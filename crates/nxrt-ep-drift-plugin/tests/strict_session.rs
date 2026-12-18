@@ -19451,6 +19451,13 @@ fn ml_classifier_graph(classes: Vec<i64>, ids: Vec<i64>, weights: Vec<f32>) -> (
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_classifiers() -> anyhow::Result<()> {
     let (binary, _) = ml_classifier_graph(vec![-10, 5], vec![0, 0], vec![0.5, 0.75]);
+    let (mut integer, id) = ml_classifier_graph(vec![-10, 5], vec![0, 0], vec![0.5, 0.75]);
+    let features = integer.inputs()[0];
+    integer.value_mut(features).set_dtype(DataType::Int64);
+    integer.node_mut(id).attributes_mut().insert(
+        "nodes_values".into(),
+        Attribute::Floats(vec![16_777_216.0, 0.0, 0.0]),
+    );
     let (mut multiclass, id) = ml_classifier_graph(vec![-10, 5, 8], vec![0, 1], vec![1.0, 2.0]);
     let mut tree = multiclass.node_mut(id);
     tree.attributes_mut().insert(
@@ -19468,6 +19475,7 @@ fn strict_ml_tree_classifiers() -> anyhow::Result<()> {
     let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
     let provider = strict_provider(&path, &device)?;
     let x = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN])?;
+    let int_x = Tensor::from_i64(&[3, 1], &[16_777_216, 16_777_217, 16_777_218])?;
     let probabilities = |centered: [f32; 3]| {
         let exps = centered.map(f32::exp);
         let total: f32 = exps.into_iter().sum();
@@ -19475,9 +19483,20 @@ fn strict_ml_tree_classifiers() -> anyhow::Result<()> {
     };
     let yes = probabilities([0.0, -0.5, -0.25]);
     let no = probabilities([-2.5, 0.0, -1.75]);
-    for (graph, expected) in [
-        (binary, vec![0.5, 0.5, 0.25, 0.75, 0.5, 0.5]),
-        (multiclass, [yes, no, yes].concat()),
+    for (graph, input, labels, expected) in [
+        (
+            binary,
+            &x,
+            [-10, 5, -10],
+            vec![0.5, 0.5, 0.25, 0.75, 0.5, 0.5],
+        ),
+        (
+            integer,
+            &int_x,
+            [-10, -10, 5],
+            vec![0.5, 0.5, 0.5, 0.5, 0.25, 0.75],
+        ),
+        (multiclass, &x, [-10, 5, -10], [yes, no, yes].concat()),
     ] {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
@@ -19486,8 +19505,8 @@ fn strict_ml_tree_classifiers() -> anyhow::Result<()> {
             .build()?;
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
         assert!(session.execution_provider_fallback_report().is_none());
-        let result = session.run(&[("x", &x)])?;
-        assert_eq!(result[0].to_vec_i64(), [-10, 5, -10]);
+        let result = session.run(&[("x", input)])?;
+        assert_eq!(result[0].to_vec_i64(), labels);
         let scores = result[1].to_vec_f32();
         assert_eq!(scores.len(), expected.len());
         for (got, want) in scores.into_iter().zip(expected) {

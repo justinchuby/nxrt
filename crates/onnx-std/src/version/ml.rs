@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, TensorData};
+use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId};
 
 use super::{
     AdaptResult, ConvertError, OpAdapter, OpsetDomain, VersionConverter, adapters::initializer,
@@ -114,6 +114,17 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
                 .attributes
                 .insert("post_transform".into(), Attribute::Int(mode));
         }
+        if encoded.cast_features {
+            let mut replacement_nodes = Vec::new();
+            let feature_input = tree_feature_cast(graph, *input, &mut replacement_nodes);
+            replacement_nodes.push(ensemble_node(
+                node,
+                feature_input,
+                *output,
+                encoded.attributes,
+            ));
+            return Ok(AdaptResult::Decomposed { replacement_nodes });
+        }
         let mut converted = graph.node_mut(node.id());
         converted.set_op_type("TreeEnsemble");
         *converted.attributes_mut() = encoded.attributes;
@@ -134,11 +145,13 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
     } else {
         *output
     };
-    let mut ensemble = Node::new(NodeId(0), "TreeEnsemble", vec![Some(*input)], vec![sum]);
-    ensemble.set_domain(OpsetDomain::Ml.name());
-    ensemble.name.clone_from(&node.name);
-    ensemble.attributes = encoded.attributes;
-    let mut replacement_nodes = vec![ensemble];
+    let mut replacement_nodes = Vec::new();
+    let feature_input = if encoded.cast_features {
+        tree_feature_cast(graph, *input, &mut replacement_nodes)
+    } else {
+        *input
+    };
+    replacement_nodes.push(ensemble_node(node, feature_input, sum, encoded.attributes));
     let mut score = sum;
     if average {
         // Legacy averaging divides once, by the number of original trees,
@@ -178,6 +191,34 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
     Ok(AdaptResult::Decomposed { replacement_nodes })
 }
 
+fn tree_feature_cast(graph: &mut Graph, input: ValueId, nodes: &mut Vec<Node>) -> ValueId {
+    let shape = graph.value(input).tensor_shape().cloned();
+    let output = graph.create_value(DataType::Float32, shape.clone().unwrap_or_default());
+    if shape.is_none() {
+        graph.mark_value_shape_unknown(output);
+    }
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![output]);
+    cast.attributes.insert(
+        "to".into(),
+        Attribute::Int(i64::from(DataType::Float32.to_onnx())),
+    );
+    nodes.push(cast);
+    output
+}
+
+fn ensemble_node(
+    source: &Node,
+    input: ValueId,
+    output: ValueId,
+    attributes: HashMap<String, Attribute>,
+) -> Node {
+    let mut ensemble = Node::new(NodeId(0), "TreeEnsemble", vec![Some(input)], vec![output]);
+    ensemble.set_domain(OpsetDomain::Ml.name());
+    ensemble.name.clone_from(&source.name);
+    ensemble.attributes = attributes;
+    ensemble
+}
+
 fn f32_tensor(dims: Vec<usize>, data: Vec<f32>) -> TensorData {
     TensorData::from_raw(
         DataType::Float32,
@@ -210,6 +251,7 @@ fn read_f32s(node: &Node, name: &str, tensor_name: &str) -> Result<Vec<f32>, Str
 struct TreeEncoding {
     attributes: HashMap<String, Attribute>,
     original_trees: usize,
+    cast_features: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -262,11 +304,22 @@ fn tree_attributes(
     let Some(input) = node.input_values().next() else {
         return Err(format!("{op} is missing its feature input"));
     };
-    if graph.value(input).tensor_dtype() != Some(DataType::Float32) {
-        return Err(format!(
-            "{op} conversion requires a Float32 feature tensor to preserve output precision"
-        ));
-    }
+    let cast_features = match graph.value(input).tensor_dtype() {
+        Some(DataType::Float32) => false,
+        Some(DataType::Int32 | DataType::Int64) => {
+            if graph.opset_import("").is_none_or(|version| version < 13) {
+                return Err(format!(
+                    "{op} integer feature conversion requires a standard ONNX import of at least 13 for Cast; upgrade the standard domain first"
+                ));
+            }
+            true
+        }
+        _ => {
+            return Err(format!(
+                "{op} conversion requires Float32, Int32, or Int64 features; retain ML opset 3 for other input precision"
+            ));
+        }
+    };
     let tree_ids = ints("nodes_treeids")?;
     let node_ids = ints("nodes_nodeids")?;
     let features = ints("nodes_featureids")?;
@@ -299,6 +352,27 @@ fn tree_attributes(
         return Err(format!(
             "{op} nodes_* vectors must have matching nonzero lengths and valid missing-value flags"
         ));
+    }
+    if cast_features && matches!(scores, TreeScores::Regressor { .. }) {
+        // Legacy regressor evaluators can compare integers without narrowing.
+        // Rounded integers outside this open interval cannot cross a split inside it.
+        const EXACT_INTEGER_EDGE: f32 = 16_777_216.0;
+        if let Some((id, threshold)) =
+            modes
+                .iter()
+                .zip(&splits)
+                .enumerate()
+                .find_map(|(id, (mode, &threshold))| {
+                    (mode.as_slice() != b"LEAF"
+                        && threshold.is_finite()
+                        && threshold.abs() >= EXACT_INTEGER_EDGE)
+                        .then_some((id, threshold))
+                })
+        {
+            return Err(format!(
+                "{op} integer split {id} threshold {threshold} is outside the safe Float32 comparison interval; retain ML opset 3 to avoid changing which leaf an integer reaches"
+            ));
+        }
     }
     let tree_name = format!("{prefix}_treeids");
     let node_name = format!("{prefix}_nodeids");
@@ -552,6 +626,7 @@ fn tree_attributes(
     Ok(TreeEncoding {
         attributes,
         original_trees: trees.len(),
+        cast_features,
     })
 }
 
@@ -689,7 +764,7 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
         },
         _ => return Err("TreeEnsembleClassifier requires at least two explicit class labels for conversion; retain ML opset 3 for implicit binary labels".into()),
     };
-    let attributes = tree_attributes(node, graph, layout)?.attributes;
+    let encoded = tree_attributes(node, graph, layout)?;
     let batch = graph
         .value(*input)
         .tensor_shape()
@@ -722,16 +797,18 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
     } else {
         (logits, None)
     };
-    let mut ensemble = Node::new(
-        NodeId(0),
-        "TreeEnsemble",
-        vec![Some(*input)],
-        vec![ensemble_output],
-    );
-    ensemble.set_domain(OpsetDomain::Ml.name());
-    ensemble.name.clone_from(&node.name);
-    ensemble.attributes = attributes;
-    let mut replacement_nodes = vec![ensemble];
+    let mut replacement_nodes = Vec::new();
+    let feature_input = if encoded.cast_features {
+        tree_feature_cast(graph, *input, &mut replacement_nodes)
+    } else {
+        *input
+    };
+    replacement_nodes.push(ensemble_node(
+        node,
+        feature_input,
+        ensemble_output,
+        encoded.attributes,
+    ));
     if let Some(complement) = complement {
         // The serialized class-0 votes carry the legacy positive probability.
         let one = initializer(graph, f32_tensor(vec![], vec![1.0]));

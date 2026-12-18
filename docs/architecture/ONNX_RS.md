@@ -1012,7 +1012,7 @@ An explicit conversion changes only the selected domain. A legacy
 `LabelEncoder` with implicit string classes is converted to explicit parallel
 key/value attributes. If legacy NaN or signed-zero keys require bitwise
 matching, the converter uses integer keys with a standard ONNX `BitCast` when
-the graph imports standard opset 26 or newer. Legacy Float32 tree rewrites
+the graph imports standard opset 26 or newer. Legacy tree rewrites
 preserve the order of multiple votes at each leaf. Regressors support `SUM`,
 `MIN`, `MAX`, and `AVERAGE`; averaging divides once by the original tree
 count. Regressor base values and averaging use standard-domain operators
@@ -1030,6 +1030,11 @@ probability `p` to `[1 - p, p]` before choosing a label. Both classifiers
 require a standard import of at least 13. Other binary layouts and the
 `SOFTMAX_ZERO` and `PROBIT` classifier transforms are not converted yet.
 String labels require managed Host storage.
+Legacy INT32 and INT64 feature inputs are cast to Float32 before traversal.
+Classifier conversion preserves the legacy Float32 comparison behavior;
+regressor conversion requires every finite split threshold to lie strictly inside
+`(-16777216, 16777216)` so cast rounding cannot change which leaf an integer
+reaches. This cast also requires a standard-domain import of at least 13.
 Generated numeric constants are inline initializers in model graphs; within a
 `FunctionProto` body they become `Constant` nodes because ONNX functions have
 no initializer table.

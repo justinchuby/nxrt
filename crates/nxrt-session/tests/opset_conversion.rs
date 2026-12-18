@@ -236,35 +236,71 @@ fn strict_ml_tree_regressor_upgrade_executes_sparse_targets_and_constant_tree() 
         "target_weights".into(),
         Attribute::Floats(vec![-2.0, 4.0, 1.0]),
     );
-    let x = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
-    for (aggregate, expected) in [
-        ("SUM", [-2.0, 1.0, 0.0, 5.0, -2.0, 1.0]),
-        ("MIN", [-2.0, 1.0, f32::MAX, 1.0, -2.0, 1.0]),
-        ("MAX", [-2.0, 1.0, -f32::MAX, 4.0, -2.0, 1.0]),
+    for (dtype, input) in [
+        (
+            DataType::Float32,
+            Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap(),
+        ),
+        (
+            DataType::Int64,
+            Tensor::from_i64(&[3, 1], &[0, 1, i64::MIN]).unwrap(),
+        ),
     ] {
-        let mut graph = graph.clone();
-        let mut node = node.clone();
-        node.attributes.insert(
-            "aggregate_function".into(),
-            Attribute::String(aggregate.as_bytes().to_vec()),
-        );
-        graph.insert_node(node);
-        let mut session = InferenceSession::builder()
-            .model_graph(graph, Default::default())
-            .option("opset_conversion", "strict")
-            .build()
-            .unwrap();
-        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
-        assert_eq!(
-            session.graph().nodes().values().next().unwrap().op_type,
-            "TreeEnsemble"
-        );
-        assert_eq!(
-            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
-            expected,
-            "{aggregate}"
-        );
+        for (aggregate, expected) in [
+            ("SUM", [-2.0, 1.0, 0.0, 5.0, -2.0, 1.0]),
+            ("MIN", [-2.0, 1.0, f32::MAX, 1.0, -2.0, 1.0]),
+            ("MAX", [-2.0, 1.0, -f32::MAX, 4.0, -2.0, 1.0]),
+        ] {
+            let mut graph = graph.clone();
+            if dtype == DataType::Int64 {
+                graph.set_opset_import("", 13);
+                graph.value_mut(x).set_dtype(dtype);
+            }
+            let mut node = node.clone();
+            node.attributes.insert(
+                "aggregate_function".into(),
+                Attribute::String(aggregate.as_bytes().to_vec()),
+            );
+            graph.insert_node(node);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            assert!(
+                session
+                    .graph()
+                    .nodes()
+                    .values()
+                    .any(|node| node.op_type == "TreeEnsemble")
+            );
+            assert_eq!(
+                session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+                expected,
+                "{dtype:?} {aggregate}"
+            );
+        }
     }
+    graph.set_opset_import("", 13);
+    graph.value_mut(x).set_dtype(DataType::Int64);
+    node.attributes.insert(
+        "nodes_values".into(),
+        Attribute::Floats(vec![16_777_216.0, 0.0, 0.0, 0.0]),
+    );
+    graph.insert_node(node);
+    let error = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .option("opset_conversion", "strict")
+        .build()
+        .err()
+        .expect("large integer splits must preserve their precision");
+    assert!(
+        error
+            .to_string()
+            .contains("safe Float32 comparison interval"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -434,6 +470,51 @@ fn strict_ml_tree_classifier_upgrade_preserves_scores_and_first_ties() {
         values[1].to_vec_f32(),
         [1., 0., 2., 0., -4., 0., 1., 0., 2.]
     );
+}
+
+#[test]
+fn strict_ml_integer_classifier_preserves_legacy_float32_threshold_rounding() {
+    let graph = ml_tree_classifier_graph(
+        Attribute::Ints(vec![10, 20]),
+        vec![0, 0, 0],
+        vec![0.25, 0.25, 0.75],
+    );
+    let x = graph.inputs()[0];
+    let tree = graph.nodes().values().next().unwrap().id();
+    for (dtype, input) in [
+        (
+            DataType::Int32,
+            Tensor::from_raw(
+                DataType::Int32,
+                vec![3, 1],
+                &[16_777_216i32, 16_777_217, 16_777_218]
+                    .into_iter()
+                    .flat_map(i32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ),
+        (
+            DataType::Int64,
+            Tensor::from_i64(&[3, 1], &[16_777_216, 16_777_217, 16_777_218]).unwrap(),
+        ),
+    ] {
+        let mut graph = graph.clone();
+        graph.value_mut(x).set_dtype(dtype);
+        graph.node_mut(tree).attributes_mut().insert(
+            "nodes_values".into(),
+            Attribute::Floats(vec![16_777_216.0, 0.0, 0.0]),
+        );
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let results = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(results[0].to_vec_i64(), [10, 10, 20]);
+        assert_eq!(results[1].to_vec_f32(), [0.5, 0.5, 0.5, 0.5, 0.25, 0.75]);
+    }
 }
 
 #[test]
