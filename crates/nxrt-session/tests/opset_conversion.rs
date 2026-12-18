@@ -304,6 +304,99 @@ fn strict_ml_tree_regressor_upgrade_executes_sparse_targets_and_constant_tree() 
 }
 
 #[test]
+fn strict_ml_fp64_regressor_keeps_split_and_score_precision_until_the_output() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 13);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([3, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([3, 1]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0, 0, 0, 1]),
+        ("nodes_nodeids", vec![0, 1, 2, 0]),
+        ("nodes_featureids", vec![0, 0, 0, 0]),
+        ("nodes_truenodeids", vec![1, 0, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0, 0]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0, 0]),
+        ("target_treeids", vec![0, 0, 0, 0, 1]),
+        ("target_nodeids", vec![1, 1, 1, 2, 0]),
+        ("target_ids", vec![0, 0, 0, 0, 0]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    let threshold = f64::from_bits(1.0f64.to_bits() + 1);
+    let next = f64::from_bits(threshold.to_bits() + 1);
+    let bytes = |data: &[f64]| {
+        data.iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    for (name, data) in [
+        ("nodes_values_as_tensor", &[threshold, 0.0, 0.0, 0.0][..]),
+        (
+            "target_weights_as_tensor",
+            &[16_777_217.0, 0.5, -16_777_216.0, 3.0, 4.0][..],
+        ),
+    ] {
+        tree.attributes.insert(
+            name.into(),
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Float64,
+                vec![data.len()],
+                bytes(data),
+            )),
+        );
+    }
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(1));
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Strings(
+            ["BRANCH_LEQ", "LEAF", "LEAF", "LEAF"]
+                .map(|s| s.as_bytes().to_vec())
+                .into(),
+        ),
+    );
+    let input = Tensor::from_raw(
+        DataType::Float64,
+        vec![3, 1],
+        &bytes(&[threshold, next, f64::NAN]),
+    )
+    .unwrap();
+    for (mode, expected) in [("SUM", [5.5, 7.0, 5.5]), ("AVERAGE", [3.0, 3.75, 3.0])] {
+        let mut graph = graph.clone();
+        let mut tree = tree.clone();
+        tree.attributes.insert(
+            "aggregate_function".into(),
+            Attribute::String(mode.as_bytes().to_vec()),
+        );
+        if mode == "AVERAGE" {
+            tree.attributes.insert(
+                "base_values_as_tensor".into(),
+                Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                    DataType::Float64,
+                    vec![1],
+                    bytes(&[0.25]),
+                )),
+            );
+        }
+        graph.insert_node(tree);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let output = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(output[0].dtype, DataType::Float32);
+        assert_eq!(output[0].to_vec_f32(), expected, "{mode}");
+    }
+}
+
+#[test]
 fn strict_ml_tree_leaf_votes_keep_order_and_average_original_trees() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 13);

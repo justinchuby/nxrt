@@ -68,6 +68,7 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
         .and_then(Attribute::as_int)
         .filter(|&n| n > 0)
         .ok_or("TreeEnsembleRegressor conversion requires a positive n_targets")?;
+    let precision = tree_precision(node, graph, *input)?;
     let transform = match node.attr("post_transform") {
         None => None,
         Some(transform) => match transform.as_str() {
@@ -94,9 +95,12 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
             }
         },
     };
+    if precision == TreePrecision::Float64 && (aggregate != 1 || transform.is_some()) {
+        return Err("Float64 TreeEnsembleRegressor conversion supports SUM and AVERAGE without a post-transform; retain ML opset 3 for other legacy Double score profiles".into());
+    }
     let base = if node.attr("base_values").is_some() || node.attr("base_values_as_tensor").is_some()
     {
-        let values = read_f32s(node, "base_values", "base_values_as_tensor")?;
+        let values = precision.read_values(node, "base_values", "base_values_as_tensor")?;
         if i64::try_from(values.len()).ok() != Some(targets) {
             return Err("TreeEnsembleRegressor requires one base value per target".into());
         }
@@ -107,70 +111,69 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
     if (average || base.is_some()) && graph.opset_import("").is_none_or(|version| version < 13) {
         return Err("TreeEnsembleRegressor conversion with averaging or base values requires a standard ONNX import of at least 13 for Div or Add; upgrade the standard domain first".into());
     }
-    let mut encoded = tree_attributes(node, graph, TreeScores::Regressor { targets, aggregate })?;
-    if !average && base.is_none() {
+    let mut encoded = tree_attributes(
+        node,
+        precision,
+        TreeScores::Regressor { targets, aggregate },
+    )?;
+    let score_ops = average || base.is_some();
+    if !score_ops {
         if let Some((_, mode)) = transform {
             encoded
                 .attributes
                 .insert("post_transform".into(), Attribute::Int(mode));
         }
-        if encoded.cast_features {
-            let mut replacement_nodes = Vec::new();
-            let feature_input = tree_feature_cast(graph, *input, &mut replacement_nodes);
-            replacement_nodes.push(ensemble_node(
-                node,
-                feature_input,
-                *output,
-                encoded.attributes,
-            ));
-            return Ok(AdaptResult::Decomposed { replacement_nodes });
+        if precision == TreePrecision::Float32 {
+            let mut converted = graph.node_mut(node.id());
+            converted.set_op_type("TreeEnsemble");
+            *converted.attributes_mut() = encoded.attributes;
+            return Ok(AdaptResult::Rewritten);
         }
-        let mut converted = graph.node_mut(node.id());
-        converted.set_op_type("TreeEnsemble");
-        *converted.attributes_mut() = encoded.attributes;
-        return Ok(AdaptResult::Rewritten);
     }
-    let shape = graph.value(*output).tensor_shape().cloned();
-    let mut intermediate = || {
-        let value = graph.create_value(DataType::Float32, shape.clone().unwrap_or_default());
-        if shape.is_none() {
-            graph.mark_value_shape_unknown(value);
-        }
-        value
-    };
-    let sum = intermediate();
-    let average_out = (average && base.is_some()).then(&mut intermediate);
-    let raw_output = if transform.is_some() {
+    let mut replacement_nodes = Vec::new();
+    let feature_input = precision.feature_input(graph, *input, &mut replacement_nodes);
+    let mut intermediate = || typed_like(graph, *output, precision.dtype());
+    let score_end = if precision == TreePrecision::Float64 {
         intermediate()
     } else {
         *output
     };
-    let mut replacement_nodes = Vec::new();
-    let feature_input = if encoded.cast_features {
-        tree_feature_cast(graph, *input, &mut replacement_nodes)
+    let ensemble_output = if score_ops { intermediate() } else { score_end };
+    let transform = transform.filter(|_| score_ops);
+    let raw_output = if transform.is_some() {
+        intermediate()
     } else {
-        *input
+        score_end
     };
-    replacement_nodes.push(ensemble_node(node, feature_input, sum, encoded.attributes));
-    let mut score = sum;
+    let average_out = if average && base.is_some() {
+        intermediate()
+    } else {
+        raw_output
+    };
+    replacement_nodes.push(ensemble_node(
+        node,
+        feature_input,
+        ensemble_output,
+        encoded.attributes,
+    ));
+    let mut score = ensemble_output;
     if average {
         // Legacy averaging divides once, by the number of original trees,
         // never by the number of v5 replicas used to preserve individual votes.
         let divisor = initializer(
             graph,
-            f32_tensor(vec![], vec![encoded.original_trees as f32]),
+            precision.tensor(vec![], vec![encoded.original_trees as f64]),
         );
-        let result = average_out.unwrap_or(raw_output);
         replacement_nodes.push(Node::new(
             NodeId(0),
             "Div",
             vec![Some(score), Some(divisor)],
-            vec![result],
+            vec![average_out],
         ));
-        score = result;
+        score = average_out;
     }
     if let Some(base) = base {
-        let offset = initializer(graph, f32_tensor(vec![base.len()], base));
+        let offset = initializer(graph, precision.tensor(vec![base.len()], base));
         replacement_nodes.push(Node::new(
             NodeId(0),
             "Add",
@@ -180,7 +183,7 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
         score = raw_output;
     }
     if let Some((kind, _)) = transform {
-        let mut transform = Node::new(NodeId(0), kind, vec![Some(score)], vec![*output]);
+        let mut transform = Node::new(NodeId(0), kind, vec![Some(score)], vec![score_end]);
         if kind == "Softmax" {
             transform
                 .attributes
@@ -188,22 +191,27 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
         }
         replacement_nodes.push(transform);
     }
+    if precision == TreePrecision::Float64 {
+        replacement_nodes.push(cast_node(score_end, *output, DataType::Float32));
+    }
     Ok(AdaptResult::Decomposed { replacement_nodes })
 }
 
-fn tree_feature_cast(graph: &mut Graph, input: ValueId, nodes: &mut Vec<Node>) -> ValueId {
+fn typed_like(graph: &mut Graph, input: ValueId, dtype: DataType) -> ValueId {
     let shape = graph.value(input).tensor_shape().cloned();
-    let output = graph.create_value(DataType::Float32, shape.clone().unwrap_or_default());
-    if shape.is_none() {
+    let ranked = shape.is_some();
+    let output = graph.create_value(dtype, shape.unwrap_or_default());
+    if !ranked {
         graph.mark_value_shape_unknown(output);
     }
-    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![output]);
-    cast.attributes.insert(
-        "to".into(),
-        Attribute::Int(i64::from(DataType::Float32.to_onnx())),
-    );
-    nodes.push(cast);
     output
+}
+
+fn cast_node(input: ValueId, output: ValueId, dtype: DataType) -> Node {
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![output]);
+    cast.attributes
+        .insert("to".into(), Attribute::Int(i64::from(dtype.to_onnx())));
+    cast
 }
 
 fn ensemble_node(
@@ -248,17 +256,101 @@ fn read_f32s(node: &Node, name: &str, tensor_name: &str) -> Result<Vec<f32>, Str
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TreePrecision {
+    Float32,
+    IntegerFeatures,
+    Float64,
+}
+
+fn tree_precision(node: &Node, graph: &Graph, input: ValueId) -> Result<TreePrecision, String> {
+    let dtype = graph.value(input).tensor_dtype();
+    let precision = match dtype {
+        Some(DataType::Float32) => return Ok(TreePrecision::Float32),
+        Some(DataType::Int32 | DataType::Int64) => TreePrecision::IntegerFeatures,
+        Some(DataType::Float64) => TreePrecision::Float64,
+        _ => {
+            return Err(format!(
+                "{} conversion requires Float32, Float64, Int32, or Int64 features; retain ML opset 3 for other input precision",
+                node.op_type
+            ));
+        }
+    };
+    if graph.opset_import("").is_none_or(|version| version < 13) {
+        return Err(format!(
+            "{} conversion for {dtype:?} features requires a standard ONNX import of at least 13 for Cast; upgrade the standard domain first",
+            node.op_type
+        ));
+    }
+    Ok(precision)
+}
+
+impl TreePrecision {
+    fn dtype(self) -> DataType {
+        match self {
+            Self::Float32 | Self::IntegerFeatures => DataType::Float32,
+            Self::Float64 => DataType::Float64,
+        }
+    }
+
+    fn feature_input(self, graph: &mut Graph, input: ValueId, nodes: &mut Vec<Node>) -> ValueId {
+        if self != Self::IntegerFeatures {
+            return input;
+        }
+        let output = typed_like(graph, input, DataType::Float32);
+        nodes.push(cast_node(input, output, DataType::Float32));
+        output
+    }
+
+    fn read_values(self, node: &Node, name: &str, tensor_name: &str) -> Result<Vec<f64>, String> {
+        if self == Self::Float64
+            && let (None, Some(Attribute::Tensor(t))) = (node.attr(name), node.attr(tensor_name))
+            && t.dtype == DataType::Float64
+        {
+            if t.dims.len() != 1 || t.dims[0].checked_mul(8) != Some(t.data.len()) {
+                return Err(format!(
+                    "{} requires {tensor_name} to be a dense rank-one Float64 tensor with matching storage",
+                    node.op_type
+                ));
+            }
+            return Ok(t
+                .data
+                .as_slice()
+                .chunks_exact(8)
+                .map(|s| f64::from_le_bytes(s.try_into().expect("eight bytes")))
+                .collect());
+        }
+        read_f32s(node, name, tensor_name).map(|values| values.into_iter().map(f64::from).collect())
+    }
+
+    fn tensor(self, dims: Vec<usize>, data: Vec<f64>) -> TensorData {
+        match self {
+            Self::Float64 => TensorData::from_raw(
+                DataType::Float64,
+                dims,
+                data.into_iter().flat_map(f64::to_le_bytes).collect(),
+            ),
+            Self::Float32 | Self::IntegerFeatures => TensorData::from_raw(
+                DataType::Float32,
+                dims,
+                data.into_iter()
+                    .flat_map(|x| (x as f32).to_le_bytes())
+                    .collect(),
+            ),
+        }
+    }
+}
+
 struct TreeEncoding {
     attributes: HashMap<String, Attribute>,
     original_trees: usize,
-    cast_features: bool,
 }
 
 #[derive(Clone, Copy)]
 struct LegacyRow {
     mode: u8,
     feature: i64,
-    threshold: f32,
+    threshold: f64,
     missing: i64,
     // Both child IDs index the source nodes before replication.
     children: [usize; 2],
@@ -286,7 +378,7 @@ enum TreeScores<'a> {
 
 fn tree_attributes(
     node: &Node,
-    graph: &Graph,
+    precision: TreePrecision,
     scores: TreeScores<'_>,
 ) -> Result<TreeEncoding, String> {
     let (prefix, target_count, aggregate) = match scores {
@@ -300,32 +392,13 @@ fn tree_attributes(
             .and_then(Attribute::as_ints)
             .ok_or_else(|| format!("{op} requires literal {name}"))
     };
-    let f32s = |name, tensor_name| read_f32s(node, name, tensor_name);
-    let Some(input) = node.input_values().next() else {
-        return Err(format!("{op} is missing its feature input"));
-    };
-    let cast_features = match graph.value(input).tensor_dtype() {
-        Some(DataType::Float32) => false,
-        Some(DataType::Int32 | DataType::Int64) => {
-            if graph.opset_import("").is_none_or(|version| version < 13) {
-                return Err(format!(
-                    "{op} integer feature conversion requires a standard ONNX import of at least 13 for Cast; upgrade the standard domain first"
-                ));
-            }
-            true
-        }
-        _ => {
-            return Err(format!(
-                "{op} conversion requires Float32, Int32, or Int64 features; retain ML opset 3 for other input precision"
-            ));
-        }
-    };
+    let values = |name, tensor_name| precision.read_values(node, name, tensor_name);
     let tree_ids = ints("nodes_treeids")?;
     let node_ids = ints("nodes_nodeids")?;
     let features = ints("nodes_featureids")?;
     let true_ids = ints("nodes_truenodeids")?;
     let false_ids = ints("nodes_falsenodeids")?;
-    let splits = f32s("nodes_values", "nodes_values_as_tensor")?;
+    let splits = values("nodes_values", "nodes_values_as_tensor")?;
     let Some(Attribute::Strings(modes)) = node.attr("nodes_modes") else {
         return Err(format!("{op} requires literal nodes_modes"));
     };
@@ -353,10 +426,11 @@ fn tree_attributes(
             "{op} nodes_* vectors must have matching nonzero lengths and valid missing-value flags"
         ));
     }
-    if cast_features && matches!(scores, TreeScores::Regressor { .. }) {
+    if precision == TreePrecision::IntegerFeatures && matches!(scores, TreeScores::Regressor { .. })
+    {
         // Legacy regressor evaluators can compare integers without narrowing.
         // Rounded integers outside this open interval cannot cross a split inside it.
-        const EXACT_INTEGER_EDGE: f32 = 16_777_216.0;
+        const EXACT_INTEGER_EDGE: f64 = 16_777_216.0;
         if let Some((id, threshold)) =
             modes
                 .iter()
@@ -382,7 +456,7 @@ fn tree_attributes(
     let target_trees = ints(tree_name.as_str())?;
     let target_nodes = ints(node_name.as_str())?;
     let targets = ints(ids_name.as_str())?;
-    let weights = f32s(weight_name.as_str(), weight_tensor_name.as_str())?;
+    let weights = values(weight_name.as_str(), weight_tensor_name.as_str())?;
     if [target_trees.len(), target_nodes.len(), targets.len()]
         .iter()
         .any(|&len| len != weights.len())
@@ -536,9 +610,14 @@ fn tree_attributes(
     let capacity = expanded.filter(|&rows| rows <= limit).ok_or_else(|| {
         format!("{op} v5 vote replication exceeds the {limit}-row expansion limit; retain ML opset 3 or reduce the source ensemble")
     })?;
+    let finite_max = if precision == TreePrecision::Float64 {
+        f64::MAX
+    } else {
+        f64::from(f32::MAX)
+    };
     let identity = match aggregate {
-        2 => f32::MAX,
-        3 => -f32::MAX,
+        2 => finite_max,
+        3 => -finite_max,
         _ => 0.0,
     };
     let mut all_rows = Vec::with_capacity(capacity);
@@ -576,7 +655,7 @@ fn tree_attributes(
             }
         }
     }
-    let floats = |data: Vec<f32>| Attribute::Tensor(f32_tensor(vec![data.len()], data));
+    let floats = |data: Vec<f64>| Attribute::Tensor(precision.tensor(vec![data.len()], data));
     let attributes = [
         ("n_targets", Attribute::Int(target_count)),
         ("aggregate_function", Attribute::Int(aggregate)),
@@ -626,13 +705,12 @@ fn tree_attributes(
     Ok(TreeEncoding {
         attributes,
         original_trees: trees.len(),
-        cast_features,
     })
 }
 
 fn validate_class_base_order(
     trees: &BTreeMap<i64, Vec<usize>>,
-    votes: &[Vec<(i64, f32)>],
+    votes: &[Vec<(i64, f64)>],
     base: &[f32],
 ) -> Result<(), String> {
     // Legacy runtimes seed the sum with the base or add it afterwards.
@@ -662,7 +740,7 @@ fn validate_class_base_order(
 
 fn validate_class_coverage(
     trees: &BTreeMap<i64, Vec<usize>>,
-    votes: &[Vec<(i64, f32)>],
+    votes: &[Vec<(i64, f64)>],
     classes: i64,
 ) -> Result<(), String> {
     let mut covered = HashSet::new();
@@ -716,6 +794,10 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
     if graph.opset_import("").is_none_or(|version| version < 13) {
         return Err("TreeEnsembleClassifier conversion requires a standard ONNX import of at least 13 for score expansion and label selection; upgrade the standard domain first".into());
     }
+    let precision = tree_precision(node, graph, *input)?;
+    if precision == TreePrecision::Float64 {
+        return Err("Float64 classifier score accumulation differs across legacy evaluators; retain ML opset 3 to preserve label selection".into());
+    }
     enum Labels<'a> {
         Integers(&'a [i64]),
         Strings(&'a [Vec<u8>]),
@@ -764,7 +846,7 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
         },
         _ => return Err("TreeEnsembleClassifier requires at least two explicit class labels for conversion; retain ML opset 3 for implicit binary labels".into()),
     };
-    let encoded = tree_attributes(node, graph, layout)?;
+    let encoded = tree_attributes(node, precision, layout)?;
     let batch = graph
         .value(*input)
         .tensor_shape()
@@ -798,11 +880,7 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
         (logits, None)
     };
     let mut replacement_nodes = Vec::new();
-    let feature_input = if encoded.cast_features {
-        tree_feature_cast(graph, *input, &mut replacement_nodes)
-    } else {
-        *input
-    };
+    let feature_input = precision.feature_input(graph, *input, &mut replacement_nodes);
     replacement_nodes.push(ensemble_node(
         node,
         feature_input,

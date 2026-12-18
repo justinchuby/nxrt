@@ -1035,6 +1035,10 @@ Classifier conversion preserves the legacy Float32 comparison behavior;
 regressor conversion requires every finite split threshold to lie strictly inside
 `(-16777216, 16777216)` so cast rounding cannot change which leaf an integer
 reaches. This cast also requires a standard-domain import of at least 13.
+Float64 regressors with `SUM` or `AVERAGE` and no post-transform retain Float64
+thresholds, weights, aggregation and base values. Only the result is cast to the
+legacy Float32 output. Float64 classifiers and other Float64 regression profiles
+are not converted.
 Generated numeric constants are inline initializers in model graphs; within a
 `FunctionProto` body they become `Constant` nodes because ONNX functions have
 no initializer table.
