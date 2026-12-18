@@ -19,6 +19,8 @@ mod packed_get_rows;
 #[cfg(target_os = "linux")]
 mod packed_projection;
 #[cfg(target_os = "linux")]
+mod pointwise;
+#[cfg(target_os = "linux")]
 mod provider;
 #[cfg(target_os = "linux")]
 mod rms_norm;
@@ -45,6 +47,7 @@ pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
         || kernel.as_any().is::<label_encoder::Lookup>()
         || kernel.as_any().is::<rotary_phase::RotaryPhase>()
         || kernel.as_any().is::<tree_ensemble::Traversal>()
+        || kernel.as_any().is::<pointwise::Pointwise>()
 }
 
 #[cfg(target_os = "linux")]

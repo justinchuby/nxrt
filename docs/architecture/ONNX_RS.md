@@ -1056,6 +1056,9 @@ schemas at opset 29, including Sigmoid and unit-alpha Swish.
 CUDA, ROCm, and Drift share native FP32 `TreeEnsemble-5` traversal. CUDA and
 ROCm also traverse Float64 trees without narrowing features, thresholds,
 membership sets, or scores. Drift remains FP32-only.
+ROCm has device-side Float64 `Div` and `Add` plus the final Float64-to-Float32
+`Cast` used by converted legacy regressors. The Float64 average-with-base
+regression is an opt-in trusted ROCm plugin hardware test.
 Drift supports `SUM`, `MIN`, and `MAX`. Its traversal declines the native
 `AVERAGE` mode because it requires FP64 intermediates; a converted legacy
 `AVERAGE` instead uses `SUM` followed by `Div`. The Drift Metal and trusted

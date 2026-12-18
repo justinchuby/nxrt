@@ -348,6 +348,98 @@ fn ml_fp64_tree_ensemble_keeps_double_scores_on_rocm() -> Result<(), Box<dyn std
     Ok(())
 }
 
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_fp64_legacy_average_converts_and_runs_on_rocm() -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 13);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([3, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([3, 1]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0, 0, 0, 1]),
+        ("nodes_nodeids", vec![0, 1, 2, 0]),
+        ("nodes_featureids", vec![0, 0, 0, 0]),
+        ("nodes_truenodeids", vec![1, 0, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0, 0]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0, 0]),
+        ("target_treeids", vec![0, 0, 0, 1]),
+        ("target_nodeids", vec![1, 1, 2, 0]),
+        ("target_ids", vec![0, 0, 0, 0]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    let threshold = f64::from_bits(1.0f64.to_bits() + 1);
+    let next = f64::from_bits(threshold.to_bits() + 1);
+    let bytes = |values: &[f64]| {
+        values
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    for (key, values) in [
+        ("nodes_values_as_tensor", &[threshold, 0.0, 0.0, 0.0][..]),
+        (
+            "target_weights_as_tensor",
+            &[16_777_217.0, 0.5, 3.0, 4.0][..],
+        ),
+        ("base_values_as_tensor", &[0.25][..]),
+    ] {
+        tree.attributes.insert(
+            key.into(),
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Float64,
+                vec![values.len()],
+                bytes(values),
+            )),
+        );
+    }
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(1));
+    tree.attributes.insert(
+        "aggregate_function".into(),
+        Attribute::String(b"AVERAGE".to_vec()),
+    );
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Strings(
+            ["BRANCH_LEQ", "LEAF", "LEAF", "LEAF"]
+                .map(|s| s.as_bytes().to_vec())
+                .into(),
+        ),
+    );
+    graph.insert_node(tree);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import(""), Some(29));
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    for partition in session.graph().nodes().values() {
+        let artifact = partition
+            .runtime_artifact::<PluginPartitionArtifact>()
+            .expect("compiled ROCm partition");
+        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    }
+    let input = Tensor::from_raw(
+        DataType::Float64,
+        vec![3, 1],
+        &bytes(&[threshold, next, f64::NAN]),
+    )?;
+    let output = session.run(&[("x", &input)])?;
+    assert_eq!(output[0].to_vec_f32(), [8_388_611.0, 3.75, 8_388_611.0]);
+    Ok(())
+}
+
 const Q8_ROWS: usize = 3;
 const Q8_WIDTH: usize = 13;
 const Q8_DEPTH: usize = 64;

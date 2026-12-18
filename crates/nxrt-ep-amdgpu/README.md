@@ -29,6 +29,11 @@ current length. Present K/V can be fed back as resident inputs; the kernel
 does not alias or update the cache in place and is not graph-captured.
 Final-axis FP32 `RMSNormalization` accepts a matching vector scale and
 symbolic leading dimensions without staging its intermediate to host memory.
+HIPRTC runs Float32 and Float64 `TreeEnsemble-5`. Standard opset-29 `Add` and
+`Div` support equally typed, dense Float32 or Float64 operands with
+multidirectional broadcasting through rank eight. `Cast` supports Float64,
+Int32, and Int64 inputs to Float32. These operations keep the average,
+base-value addition, and final cast of converted Float64 regressors on-device.
 The strict dynamic AMD Device plugin can fuse a closed opset-29 rotary phase
 into one HIP dispatch when both cosine and sine are used. It accepts rank-2
 INT64 positions with symbolic batch/sequence and a dense FP32 frequency

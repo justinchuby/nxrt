@@ -17,6 +17,7 @@ use crate::hiprtc::HipRtc;
 use crate::label_encoder;
 use crate::matmul::{self, MatMul};
 use crate::migraphx::Migraphx;
+use crate::pointwise;
 use crate::rms_norm::{self, RmsNorm};
 use crate::rotary_phase::{self, RotaryPhase};
 use crate::tree_ensemble;
@@ -43,6 +44,7 @@ pub struct AmdGpuExecutionProvider {
     rotary_phase_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_double_module: OnceLock<Result<Arc<HipKernel>>>,
+    pointwise_module: OnceLock<Result<Arc<HipKernel>>>,
 }
 
 impl AmdGpuExecutionProvider {
@@ -73,6 +75,7 @@ impl AmdGpuExecutionProvider {
             rotary_phase_module: OnceLock::new(),
             tree_module: OnceLock::new(),
             tree_double_module: OnceLock::new(),
+            pointwise_module: OnceLock::new(),
         })
     }
 
@@ -247,6 +250,20 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
+        if pointwise::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU {} compiler is unavailable: {error}",
+                    node.op_type,
+                ));
+            }
+            return match pointwise::Op::parse(node, opset)
+                .and_then(|op| op.admit(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if attention::matches(node) {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
@@ -412,6 +429,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             label_encoder::parse(node, opset)?;
         } else if tree_ensemble::matches(node) {
             tree_ensemble::parse(node, opset)?;
+        } else if pointwise::matches(node) {
+            pointwise::Op::parse(node, opset)?;
         } else if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             PackedGeometry::from_node(node, opset)?;
         } else {
@@ -426,6 +445,17 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if pointwise::matches(node) {
+            return Ok(Box::new(pointwise::Pointwise {
+                op: pointwise::Op::parse(node, opset)?,
+                kernel: self.hip_kernel(
+                    &self.pointwise_module,
+                    &pointwise::SOURCE,
+                    c"pointwise",
+                )?,
+                device: self.device,
+            }));
+        }
         if attention::matches(node) {
             return Ok(Box::new(Attention {
                 spec: attention::Spec::parse(node, opset)?,
