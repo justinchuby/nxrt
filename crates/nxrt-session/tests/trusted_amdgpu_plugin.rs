@@ -267,6 +267,87 @@ fn ml_opset_conversion_routes_tree_regression_to_the_rocm_plugin()
     Ok(())
 }
 
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_fp64_tree_ensemble_keeps_double_scores_on_rocm() -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([3, 1]));
+    let y = graph.create_named_value("y", DataType::Float64, static_shape([3, 1]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut tree = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(1));
+    for (name, data) in [
+        ("tree_roots", vec![0]),
+        ("nodes_featureids", vec![0]),
+        ("nodes_truenodeids", vec![0]),
+        ("nodes_falsenodeids", vec![1]),
+        ("nodes_trueleafs", vec![1]),
+        ("nodes_falseleafs", vec![1]),
+        ("nodes_missing_value_tracks_true", vec![1]),
+        ("leaf_targetids", vec![0, 0]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    let threshold = f64::from_bits(1.0f64.to_bits() + 1);
+    let next = f64::from_bits(threshold.to_bits() + 1);
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+            DataType::Uint8,
+            vec![1],
+            vec![0],
+        )),
+    );
+    let bytes = |values: &[f64]| {
+        values
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    for (key, values) in [
+        ("nodes_splits", &[threshold][..]),
+        ("leaf_weights", &[16_777_217.0, next][..]),
+    ] {
+        tree.attributes.insert(
+            key.into(),
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Float64,
+                vec![values.len()],
+                bytes(values),
+            )),
+        );
+    }
+    graph.insert_node(tree);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .build()?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    let partition = session.graph().nodes().values().next().unwrap();
+    let artifact = partition
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("compiled ROCm tree partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let input = Tensor::from_raw(
+        DataType::Float64,
+        vec![3, 1],
+        &bytes(&[threshold, next, f64::NAN]),
+    )?;
+    let output = session.run(&[("x", &input)])?;
+    assert_eq!(
+        output[0].as_bytes(),
+        bytes(&[16_777_217.0, next, 16_777_217.0])
+    );
+    Ok(())
+}
+
 const Q8_ROWS: usize = 3;
 const Q8_WIDTH: usize = 13;
 const Q8_DEPTH: usize = 64;

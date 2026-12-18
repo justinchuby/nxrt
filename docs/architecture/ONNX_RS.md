@@ -1053,7 +1053,9 @@ ability to convert the ML opset import.
 ANE lowers a static FP16, single-tree, single-target `TreeEnsemble-5` with
 `SUM` to MIL. The generic ANE plugin also admits its supported standard FP16
 schemas at opset 29, including Sigmoid and unit-alpha Swish.
-CUDA, ROCm, and Drift share native FP32 `TreeEnsemble-5` traversal.
+CUDA, ROCm, and Drift share native FP32 `TreeEnsemble-5` traversal. CUDA and
+ROCm also traverse Float64 trees without narrowing features, thresholds,
+membership sets, or scores. Drift remains FP32-only.
 Drift supports `SUM`, `MIN`, and `MAX`. Its traversal declines the native
 `AVERAGE` mode because it requires FP64 intermediates; a converted legacy
 `AVERAGE` instead uses `SUM` followed by `Div`. The Drift Metal and trusted

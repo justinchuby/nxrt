@@ -570,11 +570,42 @@ mod tests {
     }
 
     #[test]
+    fn double_device_program_preserves_low_words_and_rejects_float32_only_admission() {
+        let next = f64::from_bits(1.0f64.to_bits() + 1);
+        let mut node = fixture();
+        for (name, data) in [
+            ("nodes_splits", &[f64::NAN][..]),
+            ("membership_values", &[1.0, next, f64::NAN][..]),
+            ("leaf_weights", &[16_777_217.0, next][..]),
+        ] {
+            node.attributes.insert(
+                name.into(),
+                Attribute::Tensor(TensorData::from_raw(
+                    DataType::Float64,
+                    vec![data.len()],
+                    data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                )),
+            );
+        }
+        assert!(device::DeviceForest::parse_fp32(&node).is_err());
+        let program = device::DeviceForest::parse(&node).unwrap();
+        assert_eq!(program.geometry().dtype(), DataType::Float64);
+        let words = program.encode_words().unwrap();
+        let value = |start: usize| {
+            f64::from_bits(u64::from(words[start]) | (u64::from(words[start + 1]) << 32))
+        };
+        let leaves = words[3] as usize;
+        let members = words[4] as usize;
+        assert_eq!([value(leaves + 1), value(leaves + 4)], [16_777_217.0, next]);
+        assert_eq!([value(members), value(members + 2)], [1.0, next]);
+    }
+
+    #[test]
     fn device_binding_rejects_partially_overlapping_storage() {
         use nxrt_ep_api::{DevicePtr, DevicePtrMut};
         use nxrt_ir::DeviceId;
 
-        let geometry = device::Fp32Forest::parse(&fixture()).unwrap().geometry();
+        let geometry = device::DeviceForest::parse(&fixture()).unwrap().geometry();
         let device = DeviceId::cpu();
         let mut storage = [0.0f32; 6];
         let base = storage.as_mut_ptr();

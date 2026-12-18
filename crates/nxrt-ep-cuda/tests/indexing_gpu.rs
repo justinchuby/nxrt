@@ -32,6 +32,80 @@ use nxrt_loader::Model;
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn tree_ensemble_ml5_cuda_keeps_double_thresholds_members_and_weights() {
+    let ep = common::require_cuda();
+    let next = f64::from_bits(1.0f64.to_bits() + 1);
+    let next2 = f64::from_bits(next.to_bits() + 1);
+    let mut attrs = vec![("n_targets", Attribute::Int(2))];
+    for (name, data) in [
+        ("tree_roots", vec![0, 1]),
+        ("nodes_featureids", vec![0, 0]),
+        ("nodes_truenodeids", vec![0, 2]),
+        ("nodes_falsenodeids", vec![1, 3]),
+        ("nodes_trueleafs", vec![1, 1]),
+        ("nodes_falseleafs", vec![1, 1]),
+        ("nodes_missing_value_tracks_true", vec![1, 0]),
+        ("leaf_targetids", vec![0, 1, 0, 1]),
+    ] {
+        attrs.push((name, Attribute::Ints(data)));
+    }
+    attrs.push((
+        "nodes_modes",
+        Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+            DataType::Uint8,
+            vec![2],
+            vec![6, 0],
+        )),
+    ));
+    for (name, data) in [
+        ("nodes_splits", &[f64::NAN, next][..]),
+        ("membership_values", &[1.0, next2, f64::NAN][..]),
+        ("leaf_weights", &[16_777_217.0, -2.0, 0.5, next][..]),
+    ] {
+        attrs.push((
+            name,
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Float64,
+                vec![data.len()],
+                common::raw(data),
+            )),
+        ));
+    }
+    let values = [1.0f64, next, next2, f64::NAN].repeat(129);
+    let inputs = [common::input(
+        DataType::Float64,
+        &[values.len(), 1],
+        &values,
+    )];
+    let outputs = [(DataType::Float64, vec![values.len(), 2])];
+    let scores = common::run_cuda(
+        &ep,
+        "TreeEnsemble",
+        "ai.onnx.ml",
+        5,
+        &inputs,
+        &outputs,
+        &attrs,
+    );
+    let expected = [
+        16_777_217.5f64,
+        0.0,
+        0.5,
+        -2.0,
+        16_777_217.0,
+        next,
+        16_777_217.0,
+        next,
+    ]
+    .repeat(129);
+    assert_eq!(scores, [common::raw(&expected)]);
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn tree_ensemble_ml5_cuda_preserves_missing_routes_and_sparse_scores() {
     let ep = common::require_cuda();
     let mut attrs = vec![("n_targets", Attribute::Int(2))];

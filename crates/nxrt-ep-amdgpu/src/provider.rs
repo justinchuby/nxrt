@@ -42,6 +42,7 @@ pub struct AmdGpuExecutionProvider {
     label_lookup_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_phase_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_module: OnceLock<Result<Arc<HipKernel>>>,
+    tree_double_module: OnceLock<Result<Arc<HipKernel>>>,
 }
 
 impl AmdGpuExecutionProvider {
@@ -71,6 +72,7 @@ impl AmdGpuExecutionProvider {
             label_lookup_module: OnceLock::new(),
             rotary_phase_module: OnceLock::new(),
             tree_module: OnceLock::new(),
+            tree_double_module: OnceLock::new(),
         })
     }
 
@@ -459,9 +461,15 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             )?));
         }
         if tree_ensemble::matches(node) {
+            let forest = tree_ensemble::parse(node, opset)?;
+            let (module, source) = if forest.geometry().dtype() == DataType::Float64 {
+                (&self.tree_double_module, &tree_ensemble::DOUBLE_SOURCE)
+            } else {
+                (&self.tree_module, &tree_ensemble::FLOAT_SOURCE)
+            };
             return Ok(Box::new(tree_ensemble::Traversal::new(
-                tree_ensemble::parse(node, opset)?,
-                self.hip_kernel(&self.tree_module, &tree_ensemble::SOURCE, c"tree_ensemble")?,
+                forest,
+                self.hip_kernel(module, source, c"tree_ensemble")?,
                 self.hip.clone(),
                 self.device,
             )?));

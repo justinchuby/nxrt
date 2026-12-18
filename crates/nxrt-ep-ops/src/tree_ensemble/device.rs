@@ -1,39 +1,59 @@
-//! Shared FP32 tree program and binding contract for device traversals.
+//! Shared tree program and binding contract for device traversals.
 
 use nxrt_ep_api::{Result, TensorMut, TensorView};
 use nxrt_ir::{DataType, DeviceId, Node, Shape};
 
 use super::{Branch, Compare, Forest, PostTransform, invalid};
 
-pub const FP32_TRAVERSAL: &str = include_str!("fp32_traversal.h");
-pub const FP32_SOURCE: &str = concat!(
-    include_str!("fp32_cuda_hip_start.h"),
-    "\n",
-    include_str!("fp32_traversal.h"),
-    "\n  return result;\n}\n",
-    include_str!("fp32_cuda_hip_dispatch.h"),
-);
+pub const TRAVERSAL: &str = include_str!("traversal.h");
 
-pub struct Fp32Forest {
+macro_rules! traversal_source {
+    ($define:literal) => {
+        concat!(
+            $define,
+            include_str!("cuda_hip_start.h"),
+            "\n",
+            include_str!("traversal.h"),
+            "\n  return result;\n}\n",
+            include_str!("cuda_hip_dispatch.h"),
+        )
+    };
+}
+
+pub const CUDA_HIP_FLOAT_SOURCE: &str = traversal_source!("");
+pub const CUDA_HIP_DOUBLE_SOURCE: &str = traversal_source!("#define NXRT_TREE_DOUBLE\n");
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Precision {
+    Float,
+    Double,
+}
+
+pub struct DeviceForest {
     forest: Forest,
     geometry: Geometry,
 }
 
 #[derive(Clone, Copy)]
 pub struct Geometry {
+    precision: Precision,
     targets: usize,
     required_features: usize,
     post_transform: PostTransform,
 }
 
-impl Fp32Forest {
+impl DeviceForest {
     pub fn parse(node: &Node) -> Result<Self> {
         let forest = Forest::parse(node)?;
-        if forest.dtype() != DataType::Float32 {
-            return Err(invalid(
-                "GPU traversal requires Float32 tree weights and feature tensors",
-            ));
-        }
+        let precision = match forest.dtype() {
+            DataType::Float32 => Precision::Float,
+            DataType::Float64 => Precision::Double,
+            _ => {
+                return Err(invalid(
+                    "GPU traversal requires Float32 or Float64 tree weights and features",
+                ));
+            }
+        };
         if forest
             .splits
             .iter()
@@ -55,11 +75,22 @@ impl Fp32Forest {
             .max()
             .unwrap_or(0);
         let geometry = Geometry {
+            precision,
             targets: forest.targets,
             required_features,
             post_transform: forest.post_transform,
         };
         Ok(Self { forest, geometry })
+    }
+
+    pub fn parse_fp32(node: &Node) -> Result<Self> {
+        let program = Self::parse(node)?;
+        if program.geometry.precision != Precision::Float {
+            return Err(invalid(
+                "this provider requires Float32 tree weights and features",
+            ));
+        }
+        Ok(program)
     }
 
     pub fn geometry(&self) -> Geometry {
@@ -91,6 +122,21 @@ impl Fp32Forest {
             })
         }
         let forest = &self.forest;
+        let double = self.geometry.precision == Precision::Double;
+        let bits = |value: f64| {
+            if double {
+                value.to_bits()
+            } else {
+                u64::from((value as f32).to_bits())
+            }
+        };
+        let push_real = |words: &mut Vec<u32>, value| {
+            let value = bits(value);
+            words.push(value as u32);
+            if double {
+                words.push((value >> 32) as u32);
+            }
+        };
         let score_mode = forest.aggregate as u32
             | match forest.post_transform {
                 PostTransform::None => 0,
@@ -113,12 +159,12 @@ impl Fp32Forest {
             let (yes, yes_leaf) = branch(split.yes)?;
             let (no, no_leaf) = branch(split.no)?;
             let (mode, threshold, count) = match &split.compare {
-                Compare::Threshold(mode, threshold) => {
-                    (u32::from(*mode), (*threshold as f32).to_bits(), 0)
-                }
+                Compare::Threshold(mode, threshold) => (u32::from(*mode), bits(*threshold), 0),
                 Compare::Membership(values) => {
-                    let offset = word(membership.len())?;
-                    membership.extend(values.iter().map(|&v| (v as f32).to_bits()));
+                    let offset = u64::from(word(membership.len())?);
+                    for &value in values {
+                        push_real(&mut membership, value);
+                    }
                     (6, offset, word(values.len())?)
                 }
             };
@@ -129,13 +175,17 @@ impl Fp32Forest {
                 u32::from(yes_leaf) | (u32::from(no_leaf) << 1),
                 yes,
                 no,
-                threshold,
+                threshold as u32,
                 count,
             ]);
+            if double {
+                program.push((threshold >> 32) as u32);
+            }
         }
         program[3] = word(program.len())?;
         for &(target, weight) in &forest.leaves {
-            program.extend([word(target)?, (weight as f32).to_bits()]);
+            program.push(word(target)?);
+            push_real(&mut program, weight);
         }
         program[4] = word(program.len())?;
         word(program.len().saturating_add(membership.len()))?;
@@ -145,6 +195,20 @@ impl Fp32Forest {
 }
 
 impl Geometry {
+    pub fn dtype(self) -> DataType {
+        match self.precision {
+            Precision::Float => DataType::Float32,
+            Precision::Double => DataType::Float64,
+        }
+    }
+
+    pub fn cuda_hip_source(self) -> &'static str {
+        match self.precision {
+            Precision::Float => CUDA_HIP_FLOAT_SOURCE,
+            Precision::Double => CUDA_HIP_DOUBLE_SOURCE,
+        }
+    }
+
     pub fn targets(self) -> usize {
         self.targets
     }
@@ -158,8 +222,11 @@ impl Geometry {
     }
 
     pub fn admit(self, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
-        if dtypes != [DataType::Float32] {
-            return Err(invalid("GPU traversal requires one Float32 input"));
+        if dtypes != [self.dtype()] {
+            return Err(invalid(format_args!(
+                "GPU traversal requires one {:?} input matching the weights",
+                self.dtype()
+            )));
         }
         if let [shape] = shapes
             && !shape.is_empty()
@@ -189,8 +256,8 @@ impl Geometry {
         };
         if features < self.required_features
             || y.shape != [batch, self.targets]
-            || x.dtype != DataType::Float32
-            || y.dtype != DataType::Float32
+            || x.dtype != self.dtype()
+            || y.dtype != self.dtype()
             || x.device != device
             || y.device != device
             || x.is_absent()
@@ -199,24 +266,30 @@ impl Geometry {
             || !y.is_contiguous()
         {
             return Err(invalid(format_args!(
-                "bind contiguous Float32 [batch, features] and [batch, {}] on {device:?} with at least {} features",
-                self.targets, self.required_features
+                "bind contiguous {:?} [batch, features] and [batch, {}] on {device:?} with at least {} features",
+                self.dtype(),
+                self.targets,
+                self.required_features
             )));
         }
         x.validate()?;
         let lanes = y.validate()?;
         if lanes != 0 {
-            let src = x.data_ptr::<f32>();
-            let dst = y.data_ptr_mut::<f32>();
+            let src = x.data_ptr::<u8>();
+            let dst = y.data_ptr_mut::<u8>();
             let overlap = features != 0
                 && if src.addr() <= dst.addr() {
                     dst.addr() - src.addr() < x.byte_size()
                 } else {
                     src.addr() - dst.addr() < y.byte_size()
                 };
-            if overlap || (features != 0 && !src.is_aligned()) || !dst.is_aligned() {
+            let alignment = self.dtype().byte_size();
+            if overlap
+                || (features != 0 && !src.addr().is_multiple_of(alignment))
+                || !dst.addr().is_multiple_of(alignment)
+            {
                 return Err(invalid(
-                    "input and output must use disjoint, Float32-aligned storage",
+                    "input and output must use disjoint storage aligned to the element width",
                 ));
             }
         }

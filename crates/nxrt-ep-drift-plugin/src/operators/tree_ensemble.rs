@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use nxrt_ep_ops::tree_ensemble::PostTransform;
-use nxrt_ep_ops::tree_ensemble::device::{FP32_TRAVERSAL, Fp32Forest, Geometry};
+use nxrt_ep_ops::tree_ensemble::device::{DeviceForest, Geometry, TRAVERSAL};
 use nxrt_ir::{DataType, Node, Shape};
 
 use super::{
@@ -18,13 +18,13 @@ fn error(detail: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ML Drift TreeEnsemble: {detail}"))
 }
 
-fn parse(node: &Node, opset: u64) -> Result<Fp32Forest> {
+fn parse(node: &Node, opset: u64) -> Result<DeviceForest> {
     if opset != 5 || !node.overload.is_empty() || !cfg!(target_endian = "little") {
         return Err(error(
             "use the standard ML TreeEnsemble at opset 5 on a little-endian host",
         ));
     }
-    let forest = Fp32Forest::parse(node)?;
+    let forest = DeviceForest::parse_fp32(node)?;
     if forest.uses_average() {
         return Err(error(
             "AVERAGE needs the FP64 intermediate used by the reference traversal; select an EP with FP64 arithmetic",
@@ -104,8 +104,12 @@ impl Traversal {
 MAIN_FUNCTION($0) {{
   #define NXRT_TREE_WORD(i) ucl::Reinterpret<int, uint>(args.program.Read(0, 0, ucl::Convert<int>((i) / 4u))[(i) % 4u])
   #define NXRT_TREE_INPUT(i) args.data.Read(0, 0, ucl::Convert<int>((i) / 4u))[(i) % 4u]
-  #define NXRT_TREE_FEATURE(i) ucl::Reinterpret<int, uint>(NXRT_TREE_INPUT(row * {features}u + (i)))
-  #define NXRT_TREE_FLOAT(i) ucl::Reinterpret<uint, float>(i)
+  #define NXRT_TREE_FEATURE(i) ucl::Reinterpret<int, float>(NXRT_TREE_INPUT(row * {features}u + (i)))
+  #define NXRT_TREE_REAL(lo, hi) ucl::Reinterpret<uint, float>(lo)
+  #define NXRT_TREE_NAN(value) ((ucl::Reinterpret<float, uint>(value) & 0x7fffffffu) > 0x7f800000u)
+  #define NXRT_TREE_VALUE float
+  #define NXRT_TREE_MAX 3.402823466e+38f
+  #define NXRT_TREE_REAL_WORDS 1u
   #define NXRT_TREE_EXP(value) exp(value)
   int x = ucl::GetGlobalId<0>();
   int y = ucl::GetGlobalId<1>();
@@ -118,14 +122,18 @@ MAIN_FUNCTION($0) {{
     if (i >= {lanes}) break;
     uint row = ucl::Reinterpret<int, uint>(i) / {targets}u;
     uint target = ucl::Reinterpret<int, uint>(i) % {targets}u;
-    {FP32_TRAVERSAL}
+    {TRAVERSAL}
     packed[j] = {packed_value};
   }}
   args.output.Write(packed, 0, 0, slice);
   #undef NXRT_TREE_WORD
   #undef NXRT_TREE_INPUT
   #undef NXRT_TREE_FEATURE
-  #undef NXRT_TREE_FLOAT
+  #undef NXRT_TREE_REAL
+  #undef NXRT_TREE_NAN
+  #undef NXRT_TREE_VALUE
+  #undef NXRT_TREE_MAX
+  #undef NXRT_TREE_REAL_WORDS
   #undef NXRT_TREE_EXP
 }}
 "#,

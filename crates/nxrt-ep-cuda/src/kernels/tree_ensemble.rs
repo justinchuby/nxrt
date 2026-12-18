@@ -1,10 +1,10 @@
-//! Device-resident FP32 traversal for ONNX ML TreeEnsemble-5.
+//! Device-resident FP32 and FP64 traversal for ONNX ML TreeEnsemble-5.
 
 use std::sync::Arc;
 
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
-use nxrt_ep_ops::tree_ensemble::device::{FP32_SOURCE, Fp32Forest, Geometry};
+use nxrt_ep_ops::tree_ensemble::device::{DeviceForest, Geometry};
 use nxrt_ir::{DataType, DeviceId, Node, Shape};
 use nxrt_memory_api::MemoryRole;
 
@@ -21,14 +21,14 @@ impl KernelFactory for TreeEnsembleFactory {
         shapes: &[Shape],
         dtypes: &[DataType],
     ) -> Option<String> {
-        Fp32Forest::parse(node)
+        DeviceForest::parse(node)
             .and_then(|forest| forest.geometry().admit(shapes, dtypes))
             .err()
             .map(|error| error.to_string())
     }
 
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let forest = Fp32Forest::parse(node)?;
+        let forest = DeviceForest::parse(node)?;
         let bytes = forest.encode()?;
         let table = NativeDeviceAllocation::allocate(
             &self.0,
@@ -79,13 +79,18 @@ impl Kernel for Traversal {
                 "CUDA TreeEnsemble: device traversal currently requires eager execution".into(),
             ));
         }
-        let src = cuptr(x.data_ptr::<f32>().cast());
-        let dst = cuptr(y.data_ptr_mut::<f32>().cast_const().cast());
+        let src = cuptr(x.data_ptr::<u8>().cast());
+        let dst = cuptr(y.data_ptr_mut::<u8>().cast_const().cast());
         let table = self.table.ptr();
         let work = self.geometry.traversal_work_items(lanes);
+        let key = if self.geometry.dtype() == DataType::Float64 {
+            "ml_tree_ensemble_f64"
+        } else {
+            "ml_tree_ensemble_f32"
+        };
         let function =
             self.runtime
-                .nvrtc_function("ml_tree_ensemble", FP32_SOURCE, "tree_ensemble")?;
+                .nvrtc_function(key, self.geometry.cuda_hip_source(), "tree_ensemble")?;
         let stream = self.runtime.stream();
         let mut launch = stream.launch_builder(&function);
         launch

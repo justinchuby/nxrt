@@ -1,27 +1,32 @@
-//! Device-resident FP32 traversal for ONNX ML TreeEnsemble-5 through HIPRTC.
+//! Device-resident FP32 and FP64 traversal for ONNX ML TreeEnsemble-5 through HIPRTC.
 
 use std::ffi::c_void;
 use std::sync::{Arc, LazyLock};
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use nxrt_ep_ops::tree_ensemble::device::{FP32_SOURCE, Fp32Forest, Geometry};
+use nxrt_ep_ops::tree_ensemble::device::{
+    CUDA_HIP_DOUBLE_SOURCE, CUDA_HIP_FLOAT_SOURCE, DeviceForest, Geometry,
+};
 use nxrt_ir::{DeviceId, Node};
 
 use crate::hip::{HipDevice, HipKernel, ImmutableAllocation, ptr_arg};
 
-pub(crate) static SOURCE: LazyLock<String> = LazyLock::new(|| format!("{FP32_SOURCE}\0"));
+pub(crate) static FLOAT_SOURCE: LazyLock<String> =
+    LazyLock::new(|| format!("{CUDA_HIP_FLOAT_SOURCE}\0"));
+pub(crate) static DOUBLE_SOURCE: LazyLock<String> =
+    LazyLock::new(|| format!("{CUDA_HIP_DOUBLE_SOURCE}\0"));
 
 pub(crate) fn matches(node: &Node) -> bool {
     node.domain() == "ai.onnx.ml" && node.op_type == "TreeEnsemble"
 }
 
-pub(crate) fn parse(node: &Node, opset: u64) -> Result<Fp32Forest> {
+pub(crate) fn parse(node: &Node, opset: u64) -> Result<DeviceForest> {
     if opset != 5 || !node.overload.is_empty() {
         return Err(EpError::KernelFailed(format!(
             "AMD GPU TreeEnsemble requires the standard ML operator at opset 5, got {opset}; run opset conversion"
         )));
     }
-    Fp32Forest::parse(node)
+    DeviceForest::parse(node)
 }
 
 pub(crate) struct Traversal {
@@ -33,7 +38,7 @@ pub(crate) struct Traversal {
 
 impl Traversal {
     pub(crate) fn new(
-        forest: Fp32Forest,
+        forest: DeviceForest,
         kernel: Arc<HipKernel>,
         hip: Arc<HipDevice>,
         device: DeviceId,

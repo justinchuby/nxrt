@@ -628,7 +628,7 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
         ],
         ("Unique", "") => CUDA_UNIQUE_DTYPES,
         ("LabelEncoder", "ai.onnx.ml") => label_encoder::DTYPES,
-        ("TreeEnsemble", "ai.onnx.ml") => &[DataType::Float32],
+        ("TreeEnsemble", "ai.onnx.ml") => &[DataType::Float32, DataType::Float64],
         ("NonMaxSuppression", "") => CUDA_NMS_DTYPES,
         ("Einsum", "") => CUDA_EINSUM_DTYPES,
         ("DeformConv", "") => nxrt_ir::deform_conv::DTYPES,
