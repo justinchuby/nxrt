@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use nxrt_ep_ops::score_transform::probit_plan::{self, Binary, Unary};
 use nxrt_ep_ops::score_transform::{SOFTMAX_ZERO_EPSILON, softmax_zero_f16_cutoff};
 use nxrt_ep_ops::tree_ensemble::{Branch, Compare, Forest, PostTransform};
 use nxrt_ir::{DataType, Graph, Node};
@@ -238,9 +239,23 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         PostTransform::Softmax => builder.emit("Softmax", vec![score], y, softmax_parameters()),
         PostTransform::SoftmaxZero => builder.softmax_zero(score, y),
         PostTransform::Probit => {
-            return Err(unsupported(format!(
-                "TreeEnsemble {post_transform:?} is not implemented on QNN; select an EP with the requested score transform"
-            )));
+            let result = probit_plan::lower(
+                &mut ProbitQnn {
+                    builder: &mut builder,
+                    constants: 0,
+                },
+                &score,
+            )?;
+            let Some(last) = builder
+                .ops
+                .last_mut()
+                .filter(|op| op.outputs.as_slice() == std::slice::from_ref(&result))
+            else {
+                return Err(unsupported(
+                    "could not bind the final PROBIT tensor to the QNN tree output".into(),
+                ));
+            };
+            last.outputs[0] = y;
         }
     }
     if builder.ops.len() > MAX_OPS {
@@ -273,6 +288,75 @@ struct TreeOps<'a> {
     batch: u32,
     targets: u32,
     ops: Vec<LoweredQnnOp>,
+}
+
+struct ProbitQnn<'b, 'node> {
+    builder: &'b mut TreeOps<'node>,
+    constants: usize,
+}
+
+impl ProbitQnn<'_, '_> {
+    fn emit(
+        &mut self,
+        kind: &'static str,
+        dtype: Qnn_DataType_t,
+        inputs: Vec<LoweredTensor>,
+    ) -> LoweredTensor {
+        let rows = inputs.iter().map(|t| t.dims()[0]).max().unwrap_or(1);
+        let columns = inputs.iter().map(|t| t.dims()[1]).max().unwrap_or(1);
+        let output = self.builder.internal(dtype, rows, columns);
+        self.builder.emit(kind, inputs, output.clone(), Vec::new());
+        output
+    }
+}
+
+impl probit_plan::Builder for ProbitQnn<'_, '_> {
+    type Value = LoweredTensor;
+    type Error = QnnError;
+
+    fn constant(&mut self, value: f32) -> Result<LoweredTensor> {
+        let name = format!("probit_constant_{}", self.constants);
+        self.constants += 1;
+        Ok(self.builder.constant(name, 1, [f64::from(value)]))
+    }
+
+    fn unary(&mut self, op: Unary, input: &LoweredTensor) -> Result<LoweredTensor> {
+        let name = match op {
+            Unary::Log => "ElementWiseLog",
+            Unary::Sqrt => "ElementWiseSquareRoot",
+        };
+        Ok(self.emit(name, self.builder.data_type, vec![input.clone()]))
+    }
+
+    fn binary(
+        &mut self,
+        op: Binary,
+        left: &LoweredTensor,
+        right: &LoweredTensor,
+    ) -> Result<LoweredTensor> {
+        let (name, dtype) = match op {
+            Binary::Add => ("ElementWiseAdd", self.builder.data_type),
+            Binary::Sub => ("ElementWiseSubtract", self.builder.data_type),
+            Binary::Mul => ("ElementWiseMultiply", self.builder.data_type),
+            Binary::Div => ("ElementWiseDivide", self.builder.data_type),
+            Binary::Less => ("ElementWiseLess", QNN_DATATYPE_BOOL_8),
+            Binary::Equal => ("ElementWiseEqual", QNN_DATATYPE_BOOL_8),
+        };
+        Ok(self.emit(name, dtype, vec![left.clone(), right.clone()]))
+    }
+
+    fn select(
+        &mut self,
+        condition: &LoweredTensor,
+        yes: &LoweredTensor,
+        no: &LoweredTensor,
+    ) -> Result<LoweredTensor> {
+        Ok(self.emit(
+            "ElementWiseSelect",
+            self.builder.data_type,
+            vec![condition.clone(), yes.clone(), no.clone()],
+        ))
+    }
 }
 
 impl TreeOps<'_> {

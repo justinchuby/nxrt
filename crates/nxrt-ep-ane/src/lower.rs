@@ -382,7 +382,7 @@ mod tests {
             );
         }
         let id = g.insert_node(n);
-        for transform in [0, 1, 2, 3] {
+        for transform in [0, 1, 2, 3, 4] {
             g.node_mut(id)
                 .attributes_mut()
                 .insert("post_transform".into(), Attribute::Int(transform));

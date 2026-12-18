@@ -1,5 +1,7 @@
 //! Portable ONNX ML score transforms.
 
+pub mod probit_plan;
+
 pub const PROBIT_SHADER: &str = include_str!("score_transform/probit.h");
 pub const SOFTMAX_ZERO_EPSILON: f64 = 1.0e-7;
 

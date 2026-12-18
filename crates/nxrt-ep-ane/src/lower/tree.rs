@@ -1,6 +1,8 @@
 //! Lower a static FP16 TreeEnsemble-5 to native MIL comparison and selection.
 
 use ane::{Graph as Builder, Tensor};
+use nxrt_ep_api::EpError;
+use nxrt_ep_ops::score_transform::probit_plan::{self, Binary, Unary};
 use nxrt_ep_ops::tree_ensemble::{Branch, Compare, Forest, PostTransform};
 use nxrt_ir::{DataType, Node};
 use std::collections::HashMap;
@@ -145,8 +147,41 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
             b.select(&positive, &one, &otherwise).map_err(error)
         }
         PostTransform::Logistic => b.sigmoid(&score).map_err(error),
-        PostTransform::Probit => Err(error(
-            "TreeEnsemble PROBIT is not implemented on ANE; select an EP with an inverse-normal score transform",
-        )),
+        PostTransform::Probit => probit_plan::lower(&mut ProbitMil(b), &score),
+    }
+}
+
+struct ProbitMil<'a>(&'a Builder);
+
+impl probit_plan::Builder for ProbitMil<'_> {
+    type Value = Tensor;
+    type Error = EpError;
+
+    fn constant(&mut self, value: f32) -> Result<Tensor> {
+        self.0.constant(&[value], [1, 1]).map_err(error)
+    }
+
+    fn unary(&mut self, op: Unary, input: &Tensor) -> Result<Tensor> {
+        match op {
+            Unary::Log => self.0.logarithm(input, 0.0),
+            Unary::Sqrt => self.0.square_root(input),
+        }
+        .map_err(error)
+    }
+
+    fn binary(&mut self, op: Binary, left: &Tensor, right: &Tensor) -> Result<Tensor> {
+        match op {
+            Binary::Add => self.0.addition(left, right),
+            Binary::Sub => self.0.subtraction(left, right),
+            Binary::Mul => self.0.multiplication(left, right),
+            Binary::Div => self.0.division(left, right),
+            Binary::Less => self.0.less_than(left, right),
+            Binary::Equal => self.0.equal(left, right),
+        }
+        .map_err(error)
+    }
+
+    fn select(&mut self, condition: &Tensor, yes: &Tensor, no: &Tensor) -> Result<Tensor> {
+        self.0.select(condition, yes, no).map_err(error)
     }
 }
