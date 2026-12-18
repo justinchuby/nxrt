@@ -37,6 +37,7 @@ pub(super) enum Action {
     GridSample20,
     GroupNorm21,
     Quantize19,
+    Equal19,
     Erf13,
     ReduceLog28,
     Hamming29,
@@ -135,6 +136,17 @@ impl OpAdapter for Builtin {
                 Action::GridSample20 => grid_sample20(node, graph)?,
                 Action::GroupNorm21 => group_norm21(node, graph)?,
                 Action::Quantize19 => quantize19(node, graph)?,
+                Action::Equal19 => {
+                    if node
+                        .input_values()
+                        .any(|id| graph.value(id).tensor_dtype() == Some(DataType::String))
+                    {
+                        return incompatible(
+                            "Equal only admits tensor(string) starting at opset 19; export this graph with a source opset of at least 19",
+                        );
+                    }
+                    false
+                }
                 Action::Erf13 => require_float(
                     node,
                     graph,
@@ -267,6 +279,7 @@ pub(super) fn register(converter: &mut super::VersionConverter) {
     converter.register(Builtin::new("Split", 17, 18, Split18));
     converter.register(Builtin::new("LpPool", 17, 18, DefaultInt("ceil_mode", 0)));
     converter.register(Builtin::new("QuantizeLinear", 18, 19, Quantize19));
+    converter.register(Builtin::new("Equal", 18, 19, Equal19));
     converter.register(Builtin::new("DFT", 19, 20, Axis("axis", 2, 1)));
     converter.register(Builtin::new("GridSample", 19, 20, GridSample20));
     converter.register(Builtin::new("GroupNormalization", 20, 21, GroupNorm21));
