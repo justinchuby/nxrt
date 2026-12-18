@@ -19255,6 +19255,95 @@ fn strict_test_builder() -> anyhow::Result<impl Fn(Graph) -> anyhow::Result<Infe
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_probit_maps_probability_edges_and_preserves_a_small_tail() -> anyhow::Result<()> {
+    let probabilities = [
+        0.0f32,
+        0.25,
+        0.5,
+        0.75,
+        1.0,
+        -0.5,
+        1.5,
+        1e-20,
+        0.5f32.next_up(),
+    ];
+    let count = probabilities.len();
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, count]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut tree = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(count as i64));
+    tree.attributes
+        .insert("post_transform".into(), Attribute::Int(4));
+    let indices: Vec<_> = (0..count as i64).collect();
+    for (name, data) in [
+        ("tree_roots", indices.clone()),
+        ("nodes_featureids", vec![0; count]),
+        ("nodes_truenodeids", indices.clone()),
+        ("nodes_falsenodeids", indices.clone()),
+        ("nodes_trueleafs", vec![1; count]),
+        ("nodes_falseleafs", vec![1; count]),
+        ("leaf_targetids", indices),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Tensor(TensorData::from_raw(
+            DataType::Uint8,
+            vec![count],
+            vec![0; count],
+        )),
+    );
+    tree.attributes.insert(
+        "nodes_splits".into(),
+        Attribute::Tensor(TensorData::from_raw(
+            DataType::Float32,
+            vec![count],
+            vec![0; count * 4],
+        )),
+    );
+    tree.attributes.insert(
+        "leaf_weights".into(),
+        Attribute::Tensor(TensorData::from_raw(
+            DataType::Float32,
+            vec![count],
+            probabilities
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        )),
+    );
+    graph.insert_node(tree);
+    let mut session = strict_test_builder()?(graph)?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    let input = Tensor::from_f32(&[1, 1], &[0.0])?;
+    let scores = session.run(&[("x", &input)])?[0].to_vec_f32();
+    assert_eq!(scores.len(), count);
+    assert_eq!(scores[0], f32::NEG_INFINITY);
+    assert!((scores[1] + 0.674_574_2).abs() < 1e-6);
+    assert_eq!(scores[2], 0.0);
+    assert!((scores[3] - 0.674_574_2).abs() < 1e-6);
+    assert_eq!(scores[4], f32::INFINITY);
+    assert!(scores[5..7].iter().all(|v| v.is_nan()));
+    assert!((scores[7] + 9.280_11).abs() < 1e-4);
+    assert!(scores[8] > 0.0 && scores[8] < 1.0e-6);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_linear_score_transforms() -> anyhow::Result<()> {
+    check_linear_regressor(strict_test_builder()?)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_regression() -> anyhow::Result<()> {
     let mut graph = Graph::new();
     graph.set_opset_import("ai.onnx.ml", 3);

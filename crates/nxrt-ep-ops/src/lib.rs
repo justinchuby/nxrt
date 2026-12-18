@@ -34,6 +34,7 @@ pub mod non_max_suppression;
 pub mod planar_block_quant;
 pub mod range;
 pub mod resize;
+pub mod score_transform;
 pub mod sparse_kv_gather;
 pub mod tensor_metadata;
 #[cfg(test)]

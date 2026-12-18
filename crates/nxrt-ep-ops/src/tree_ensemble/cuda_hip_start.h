@@ -13,6 +13,10 @@ using uint = unsigned int;
 #define NXRT_TREE_NEG_INF NXRT_TREE_REAL(0u, 0xfff00000u)
 #define NXRT_TREE_REAL_WORDS 2u
 #define NXRT_TREE_EXP(x) exp(x)
+#define NXRT_SCORE_DOUBLE
+#define NXRT_SCORE_NAN NXRT_TREE_REAL(0u, 0x7ff80000u)
+#define NXRT_SCORE_LOG(x) log(x)
+#define NXRT_SCORE_SQRT(x) sqrt(x)
 #else
 #define NXRT_TREE_VALUE float
 #define NXRT_TREE_REAL(lo, hi) __uint_as_float(lo)
@@ -21,7 +25,13 @@ using uint = unsigned int;
 #define NXRT_TREE_NEG_INF __uint_as_float(0xff800000u)
 #define NXRT_TREE_REAL_WORDS 1u
 #define NXRT_TREE_EXP(x) expf(x)
+#define NXRT_SCORE_NAN __uint_as_float(0x7fc00000u)
+#define NXRT_SCORE_LOG(x) logf(x)
+#define NXRT_SCORE_SQRT(x) sqrtf(x)
 #endif
+#define NXRT_SCORE_VALUE NXRT_TREE_VALUE
+#define NXRT_SCORE_ISNAN(x) NXRT_TREE_NAN(x)
+#define NXRT_SCORE_INF (-NXRT_TREE_NEG_INF)
 
 __device__ __forceinline__ NXRT_TREE_VALUE nxrt_tree_score(
     const NXRT_TREE_VALUE* sample, const uint* program, unsigned long long target) {

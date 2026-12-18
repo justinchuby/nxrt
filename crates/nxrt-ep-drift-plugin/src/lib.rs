@@ -159,6 +159,7 @@ mod sample_logits;
 mod sampler;
 #[path = "operators/scatter.rs"]
 mod scatter;
+mod score_shader;
 mod select_shader;
 mod semantic_state;
 #[path = "operators/slice.rs"]

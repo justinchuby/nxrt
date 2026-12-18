@@ -60,7 +60,9 @@
       else if (aggregate == 3u && weight > result) result = weight;
     }
   }
-  if ((score_mode & 4u) != 0u) {
+  if ((score_mode & 16u) != 0u) {
+    NXRT_PROBIT(result, result);
+  } else if ((score_mode & 4u) != 0u) {
     if (result >= 0.0f) {
       result = 1.0f / (1.0f + NXRT_TREE_EXP(-result));
     } else {

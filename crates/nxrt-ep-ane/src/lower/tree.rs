@@ -126,5 +126,8 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
         PostTransform::None => Ok(score),
         PostTransform::Softmax => b.soft_max(&score, 1).map_err(error),
         PostTransform::Logistic => b.sigmoid(&score).map_err(error),
+        PostTransform::Probit => Err(error(
+            "TreeEnsemble PROBIT is not implemented on ANE; select an EP with an inverse-normal score transform",
+        )),
     }
 }

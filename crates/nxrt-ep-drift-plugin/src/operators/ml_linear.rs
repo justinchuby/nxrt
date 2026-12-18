@@ -407,29 +407,6 @@ impl Kernel for LinearModel {
     }
 }
 
-const PROBIT: &str = r#"
-  uint bits = ucl::Reinterpret<float, uint>(probability);
-  uint magnitude = bits & 0x7fffffffu;
-  float quantile;
-  if (magnitude == 0u) {
-    quantile = ucl::Reinterpret<uint, float>(0xff800000u);
-  } else if (bits == 0x3f800000u) {
-    quantile = ucl::Reinterpret<uint, float>(0x7f800000u);
-  } else if ((bits & 0x80000000u) != 0u || magnitude > 0x3f800000u) {
-    quantile = ucl::Reinterpret<uint, float>(0x7fc00000u);
-  } else {
-    float z = 2.0f * probability - 1.0f;
-    float logarithm = log(1.0f - z * z);
-    float v = 2.0f / (3.141592653589793f * 0.147f) + 0.5f * logarithm;
-    float offset = -logarithm / 0.147f;
-    float root = sqrt(v * v + offset);
-    // Rationalize the subtraction when v is nonnegative to retain small quantiles.
-    float square = v >= 0.0f ? offset / (root + v) : root - v;
-    quantile = 1.414213562373095f * sqrt(square);
-    if (z < 0.0f) quantile = -quantile;
-  }
-"#;
-
 const LABEL_START: &str = r#"
 MAIN_FUNCTION($0) {
   int row = ucl::GetGlobalId<0>();
@@ -639,8 +616,9 @@ fn transform(builder: &mut Builder<'_>, data: Value, kind: i32) -> Result<Value>
             )
         }
         4 => {
-            let code =
-                format!("float probability = value[lane];\n{PROBIT}\nresult[lane] = quantile;");
+            let header = super::score_shader::probit_header();
+            let cleanup = super::score_shader::PROBIT_CLEANUP;
+            let code = format!("{header}\nNXRT_PROBIT(value[lane], result[lane]);\n{cleanup}");
             row_shader(builder, data, None, &code)
         }
         _ => Ok(data),

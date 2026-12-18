@@ -8,6 +8,7 @@ use nxrt_ir::{DataType, Node, Shape};
 use super::{
     Backend, DeviceGraph, diagnostic,
     region::builder::{Builder, word_grid},
+    score_shader::{PROBIT_CLEANUP, probit_header},
 };
 
 pub(super) fn matches(node: &Node) -> bool {
@@ -99,9 +100,11 @@ impl Traversal {
         } else {
             ("int4", "ucl::Reinterpret<float, int>(result)")
         };
+        let probit = probit_header();
         let source = format!(
             r#"
 MAIN_FUNCTION($0) {{
+  {probit}
   #define NXRT_TREE_WORD(i) ucl::Reinterpret<int, uint>(args.program.Read(0, 0, ucl::Convert<int>((i) / 4u))[(i) % 4u])
   #define NXRT_TREE_INPUT(i) args.data.Read(0, 0, ucl::Convert<int>((i) / 4u))[(i) % 4u]
   #define NXRT_TREE_FEATURE(i) ucl::Reinterpret<int, float>(NXRT_TREE_INPUT(row * {features}u + (i)))
@@ -135,6 +138,7 @@ MAIN_FUNCTION($0) {{
   #undef NXRT_TREE_MAX
   #undef NXRT_TREE_REAL_WORDS
   #undef NXRT_TREE_EXP
+  {PROBIT_CLEANUP}
 }}
 "#,
         );

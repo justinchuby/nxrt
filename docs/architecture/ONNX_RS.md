@@ -1068,8 +1068,11 @@ selections, and ordered adds. It admits FP16 tree tensors on HTP and FP32 on
 Adreno in user-provided precision mode, subject to backend validation. Mock
 execution covers both profiles; it does not establish hardware parity.
 All of the tree execution profiles above accept `LOGISTIC` and `SOFTMAX` after
-aggregation. `SOFTMAX` normalizes across targets independently for each sample;
-`SOFTMAX_ZERO` and `PROBIT` are still declined.
+aggregation. `SOFTMAX` normalizes across targets independently for each sample.
+CPU, CUDA, ROCm, and Drift also support native `PROBIT` using the portable
+inverse-normal approximation. It returns negative/positive infinity at
+probabilities 0/1 and NaN outside `[0, 1]`. ANE and QNN do not claim `PROBIT`,
+and `SOFTMAX_ZERO` remains unsupported for trees.
 
 The device-only ML lookup regressions are
 `label_encoder_ml5_cuda_tensor_values_preserve_exact_bits` in `indexing_gpu`,

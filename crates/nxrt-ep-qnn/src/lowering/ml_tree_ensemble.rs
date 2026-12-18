@@ -252,6 +252,9 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
                 },
             ],
         ),
+        PostTransform::Probit => return Err(unsupported(
+            "TreeEnsemble PROBIT is not implemented on QNN; select an EP with an inverse-normal score transform".into(),
+        )),
     }
     Ok(LoweredUnit {
         consumed_nodes: vec![node.id()],

@@ -97,6 +97,7 @@ pub enum PostTransform {
     None,
     Softmax,
     Logistic,
+    Probit,
 }
 
 /// A checked TreeEnsemble-5 program shared by native host execution and EP
@@ -133,6 +134,7 @@ impl Forest {
             0 => PostTransform::None,
             1 => PostTransform::Softmax,
             2 => PostTransform::Logistic,
+            4 => PostTransform::Probit,
             other => {
                 return Err(invalid(format_args!(
                     "post_transform={other} is not implemented for tree traversal; use NONE (0) with an explicit score transform or select another EP"
@@ -471,6 +473,11 @@ impl Kernel for Forest {
                         *score /= sum;
                     }
                 }
+                PostTransform::Probit => {
+                    for score in &mut scores {
+                        *score = crate::score_transform::probit(*score);
+                    }
+                }
             }
             for &value in &scores {
                 match self.dtype {
@@ -567,6 +574,36 @@ mod tests {
             .execute(&[input.view()], &mut [output.view_mut()])
             .unwrap();
         assert_eq!(output.to_f32(), [(-100.0f64).exp() as f32, 0.5, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn probit_treats_zero_votes_as_zero_probability() {
+        let mut node = fixture();
+        node.attributes
+            .insert("post_transform".into(), Attribute::Int(4));
+        node.attributes.insert(
+            "leaf_weights".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float32,
+                vec![2],
+                [0.25f32, 1.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            )),
+        );
+        let kernel = TreeEnsembleFactory.create(&node, &[]).unwrap();
+        let input = Owned::f32(&[2, 1], &[0.0, f32::NAN]);
+        let mut output = Owned::f32(&[2, 2], &[f32::NAN; 4]);
+        kernel
+            .execute(&[input.view()], &mut [output.view_mut()])
+            .unwrap();
+        let scores = output.to_f32();
+        assert!((scores[0] + 0.674_574_2).abs() <= 1e-6);
+        assert_eq!(
+            &scores[1..],
+            &[f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY]
+        );
     }
 
     #[test]

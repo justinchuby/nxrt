@@ -99,6 +99,36 @@ fn tree_ensemble_ml5_cuda_keeps_double_thresholds_members_and_weights() {
     ]
     .repeat(129);
     assert_eq!(scores, [common::raw(&expected)]);
+
+    let (_, weights) = attrs
+        .iter_mut()
+        .find(|(name, _)| *name == "leaf_weights")
+        .unwrap();
+    *weights = Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+        DataType::Float64,
+        vec![4],
+        common::raw(&[0.25f64, 0.5, 0.5, 0.25]),
+    ));
+    attrs.push(("post_transform", Attribute::Int(4)));
+    let result = common::run_cuda(
+        &ep,
+        "TreeEnsemble",
+        "ai.onnx.ml",
+        5,
+        &inputs,
+        &outputs,
+        &attrs,
+    );
+    let q = 0.674_574_246_875_285_2;
+    let expected = [q, f64::NEG_INFINITY, 0.0, 0.0, -q, -q, -q, -q].repeat(129);
+    assert_eq!(result[0].len(), expected.len() * size_of::<f64>());
+    for (bytes, want) in result[0].chunks_exact(8).zip(expected) {
+        let got = f64::from_le_bytes(bytes.try_into().unwrap());
+        assert!(
+            got == want || (got - want).abs() <= 1e-7,
+            "got {got}, want {want}"
+        );
+    }
 }
 
 #[cfg_attr(

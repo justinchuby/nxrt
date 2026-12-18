@@ -13,6 +13,8 @@ macro_rules! traversal_source {
             $define,
             include_str!("cuda_hip_start.h"),
             "\n",
+            include_str!("../score_transform/probit.h"),
+            "\n",
             include_str!("traversal.h"),
             "\n  return result;\n}\n",
             include_str!("cuda_hip_dispatch.h"),
@@ -142,6 +144,7 @@ impl DeviceForest {
                 PostTransform::None => 0,
                 PostTransform::Softmax => 1 << 3,
                 PostTransform::Logistic => 1 << 2,
+                PostTransform::Probit => 1 << 4,
             };
         let mut program = vec![word(forest.roots.len())?, score_mode, 0, 0, 0];
         for &root in &forest.roots {
@@ -216,7 +219,7 @@ impl Geometry {
     /// CUDA/HIP assign one thread per score, except when normalizing a whole row.
     pub fn traversal_work_items(self, lanes: u64) -> u64 {
         match self.post_transform {
-            PostTransform::None | PostTransform::Logistic => lanes,
+            PostTransform::None | PostTransform::Logistic | PostTransform::Probit => lanes,
             PostTransform::Softmax => lanes / self.targets as u64,
         }
     }
