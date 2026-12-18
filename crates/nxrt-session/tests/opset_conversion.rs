@@ -430,6 +430,137 @@ fn strict_ml_tree_classifier_upgrade_preserves_scores_and_first_ties() {
 }
 
 #[test]
+fn strict_ml_multiclass_transforms_scores_without_reselecting_the_label() {
+    let mut graph = ml_tree_classifier_graph(
+        Attribute::Ints(vec![100, 300, 500]),
+        vec![2, 0, 1],
+        vec![2.0, 1.0, -4.0],
+    );
+    let id = graph.nodes().values().next().unwrap().id();
+    graph.node_mut(id).attributes_mut().insert(
+        "base_values_as_tensor".into(),
+        Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+            DataType::Float32,
+            vec![3],
+            [100.25f32, 104.0, 100.5]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        )),
+    );
+    let x = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
+    let logits = [
+        101.25f32, 104.0, 102.5, 100.25, 100.0, 100.5, 101.25, 104.0, 102.5,
+    ];
+    for (transform, expected) in [
+        ("NONE", logits),
+        ("LOGISTIC", [1.0; 9]),
+        ("SOFTMAX", {
+            let mut probabilities = logits;
+            for row in probabilities.chunks_exact_mut(3) {
+                let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exp = [row[0], row[1], row[2]].map(|score| (score - max).exp());
+                let sum = exp.into_iter().sum::<f32>();
+                row.copy_from_slice(&exp.map(|term| term / sum));
+            }
+            probabilities
+        }),
+    ] {
+        let mut graph = graph.clone();
+        graph.node_mut(id).attributes_mut().insert(
+            "post_transform".into(),
+            Attribute::String(transform.as_bytes().to_vec()),
+        );
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let values = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(values[0].to_vec_i64(), [300, 500, 300], "{transform}");
+        let scores = values[1].to_vec_f32();
+        assert_eq!(scores.len(), expected.len());
+        for (got, want) in scores.into_iter().zip(expected) {
+            assert!(
+                (got - want).abs() <= 1.0e-6,
+                "{transform}: got {got}, want {want}"
+            );
+        }
+    }
+}
+
+#[test]
+fn strict_ml_multiclass_requires_class_coverage_for_transform_without_base() {
+    let mut graph = ml_tree_classifier_graph(
+        Attribute::Ints(vec![100, 300, 500]),
+        vec![2, 0, 1],
+        vec![-2.0, -1.0, -4.0],
+    );
+    let id = graph.nodes().values().next().unwrap().id();
+    graph.node_mut(id).attributes_mut().insert(
+        "post_transform".into(),
+        Attribute::String(b"LOGISTIC".to_vec()),
+    );
+    let error = InferenceSession::builder()
+        .model_graph(graph.clone(), Default::default())
+        .option("opset_conversion", "strict")
+        .build()
+        .err()
+        .expect("cannot prove that each class participates in label selection");
+    assert!(
+        error
+            .to_string()
+            .contains("guaranteed vote for every class"),
+        "{error}"
+    );
+
+    let mut tree = graph.node_mut(id);
+    for (name, data) in [
+        ("class_treeids", vec![0; 6]),
+        ("class_nodeids", vec![3, 3, 3, 4, 4, 4]),
+        ("class_ids", vec![0, 1, 2, 0, 1, 2]),
+    ] {
+        tree.attributes_mut()
+            .insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes_mut().insert(
+        "class_weights".into(),
+        Attribute::Floats(vec![0.0, 1.0, -2.0, -1.0, -2.0, 0.0]),
+    );
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    let x = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
+    let result = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(result[0].to_vec_i64(), [300, 500, 300]);
+    assert_eq!(result[1].to_vec_f32()[0], 0.5);
+}
+
+#[test]
+fn strict_ml_multiclass_declines_ambiguous_base_accumulation_order() {
+    let mut graph = ml_tree_classifier_graph(
+        Attribute::Ints(vec![100, 300, 500]),
+        vec![0, 0, 1],
+        vec![16_777_216.0, -16_777_216.0, 4.0],
+    );
+    let id = graph.nodes().values().next().unwrap().id();
+    graph
+        .node_mut(id)
+        .attributes_mut()
+        .insert("base_values".into(), Attribute::Floats(vec![1.0, 0.0, 0.0]));
+    let error = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .option("opset_conversion", "strict")
+        .build()
+        .err()
+        .expect("ambiguous base order must not silently change the scores");
+    assert!(error.to_string().contains("legacy base order"), "{error}");
+}
+
+#[test]
 fn strict_ml_binary_probability_classifier_preserves_strings_and_both_scores() {
     let graph = ml_tree_classifier_graph(
         Attribute::Strings(vec![b"negative".to_vec(), b"positive".to_vec()]),

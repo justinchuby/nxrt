@@ -19353,15 +19353,17 @@ fn strict_ml_tree_regression() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires built Drift plugin and native backend libraries"]
-fn strict_ml_binary_classifier() -> anyhow::Result<()> {
+fn ml_classifier_graph(classes: Vec<i64>, ids: Vec<i64>, weights: Vec<f32>) -> (Graph, NodeId) {
     let mut graph = Graph::new();
     graph.set_opset_import("", 13);
     graph.set_opset_import("ai.onnx.ml", 3);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 1]));
     let labels = graph.create_named_value("labels", DataType::Int64, static_shape([3]));
-    let scores = graph.create_named_value("scores", DataType::Float32, static_shape([3, 2]));
+    let scores = graph.create_named_value(
+        "scores",
+        DataType::Float32,
+        static_shape([3, classes.len()]),
+    );
     graph.add_input(x);
     graph.set_outputs(vec![labels, scores]);
     let mut tree = Node::new(
@@ -19380,8 +19382,8 @@ fn strict_ml_binary_classifier() -> anyhow::Result<()> {
         ("nodes_missing_value_tracks_true", vec![1, 0, 0]),
         ("class_treeids", vec![0, 0]),
         ("class_nodeids", vec![3, 4]),
-        ("class_ids", vec![0, 0]),
-        ("classlabels_int64s", vec![-10, 5]),
+        ("class_ids", ids),
+        ("classlabels_int64s", classes),
     ] {
         tree.attributes.insert(name.into(), Attribute::Ints(data));
     }
@@ -19398,23 +19400,58 @@ fn strict_ml_binary_classifier() -> anyhow::Result<()> {
         Attribute::Floats(vec![0.5, 0.0, 0.0]),
     );
     tree.attributes
-        .insert("class_weights".into(), Attribute::Floats(vec![0.5, 0.75]));
-    graph.insert_node(tree);
+        .insert("class_weights".into(), Attribute::Floats(weights));
+    let id = graph.insert_node(tree);
+    (graph, id)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_classifiers() -> anyhow::Result<()> {
+    let (binary, _) = ml_classifier_graph(vec![-10, 5], vec![0, 0], vec![0.5, 0.75]);
+    let (mut multiclass, id) = ml_classifier_graph(vec![-10, 5, 8], vec![0, 1], vec![1.0, 2.0]);
+    let mut tree = multiclass.node_mut(id);
+    tree.attributes_mut().insert(
+        "base_values".into(),
+        Attribute::Floats(vec![100.0, 100.5, 100.75]),
+    );
+    tree.attributes_mut().insert(
+        "post_transform".into(),
+        Attribute::String(b"SOFTMAX".to_vec()),
+    );
+
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
     );
     let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, Arc::new(Default::default()))
-        .execution_provider(strict_provider(&path, &device)?)
-        .option("opset_conversion", "strict")
-        .build()?;
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
-    assert!(session.execution_provider_fallback_report().is_none());
+    let provider = strict_provider(&path, &device)?;
     let x = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN])?;
-    let result = session.run(&[("x", &x)])?;
-    assert_eq!(result[0].to_vec_i64(), [-10, 5, -10]);
-    assert_eq!(result[1].to_vec_f32(), [0.5, 0.5, 0.25, 0.75, 0.5, 0.5]);
+    let probabilities = |centered: [f32; 3]| {
+        let exps = centered.map(f32::exp);
+        let total: f32 = exps.into_iter().sum();
+        exps.map(|e| e / total)
+    };
+    let yes = probabilities([0.0, -0.5, -0.25]);
+    let no = probabilities([-2.5, 0.0, -1.75]);
+    for (graph, expected) in [
+        (binary, vec![0.5, 0.5, 0.25, 0.75, 0.5, 0.5]),
+        (multiclass, [yes, no, yes].concat()),
+    ] {
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .option("opset_conversion", "strict")
+            .build()?;
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let result = session.run(&[("x", &x)])?;
+        assert_eq!(result[0].to_vec_i64(), [-10, 5, -10]);
+        let scores = result[1].to_vec_f32();
+        assert_eq!(scores.len(), expected.len());
+        for (got, want) in scores.into_iter().zip(expected) {
+            assert!((got - want).abs() <= 1.0e-6, "got {got}, want {want}");
+        }
+    }
     Ok(())
 }
 

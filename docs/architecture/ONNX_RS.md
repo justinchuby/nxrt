@@ -1018,14 +1018,18 @@ preserve the order of multiple votes at each leaf. Regressors support `SUM`,
 count. Regressor base values and averaging use standard-domain operators
 and require an `ai.onnx` import of at least 13. Multi-target regressors
 with `LOGISTIC` apply it after aggregation and base values. Multiclass
-classifiers with multiple observed class IDs and no base values or post-transform become
-`TreeEnsemble` and `ArgMax`, followed by `Gather` for INT64 labels or
-`LabelEncoder-4` for string labels. Binary classifiers with two explicit
+classifiers with multiple observed class IDs become `TreeEnsemble` and
+`ArgMax`, followed by `Gather` for INT64 labels or `LabelEncoder-4` for
+string labels. A nonzero classifier base value is admitted only if it can
+meet at most one nonzero vote per sample, so seeding the sum and adding it
+afterwards give the same result. `LOGISTIC` and `SOFTMAX` transform the scores,
+not the label ranking; they require explicit base values or a guaranteed
+vote for every class. Binary classifiers with two explicit
 labels and only nonnegative votes for class ID 0 expand the single accumulated
 probability `p` to `[1 - p, p]` before choosing a label. Both classifiers
-require a standard import of at least 13. Other binary layouts, classifier
-base values, and post-transforms are not converted yet. String labels
-require managed Host storage.
+require a standard import of at least 13. Other binary layouts and the
+`SOFTMAX_ZERO` and `PROBIT` classifier transforms are not converted yet.
+String labels require managed Host storage.
 Generated numeric constants are inline initializers in model graphs; within a
 `FunctionProto` body they become `Constant` nodes because ONNX functions have
 no initializer table.

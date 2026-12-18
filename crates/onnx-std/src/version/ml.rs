@@ -1,6 +1,6 @@
 //! Revision history for the ONNX ML domain, independent of the standard opset.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, TensorData};
 
@@ -223,16 +223,27 @@ struct EncodedRow {
 }
 
 #[derive(Clone, Copy)]
-enum TreeScores {
-    Regressor { targets: i64, aggregate: i64 },
-    Multiclass { classes: i64 },
+enum TreeScores<'a> {
+    Regressor {
+        targets: i64,
+        aggregate: i64,
+    },
+    Multiclass {
+        classes: i64,
+        base: Option<&'a [f32]>,
+        transforms_scores: bool,
+    },
     BinaryProbability,
 }
 
-fn tree_attributes(node: &Node, graph: &Graph, scores: TreeScores) -> Result<TreeEncoding, String> {
+fn tree_attributes(
+    node: &Node,
+    graph: &Graph,
+    scores: TreeScores<'_>,
+) -> Result<TreeEncoding, String> {
     let (prefix, target_count, aggregate) = match scores {
         TreeScores::Regressor { targets, aggregate } => ("target", targets, aggregate),
-        TreeScores::Multiclass { classes } => ("class", classes, 1),
+        TreeScores::Multiclass { classes, .. } => ("class", classes, 1),
         TreeScores::BinaryProbability => ("class", 1, 1),
     };
     let op = node.op_type.as_str();
@@ -242,17 +253,6 @@ fn tree_attributes(node: &Node, graph: &Graph, scores: TreeScores) -> Result<Tre
             .ok_or_else(|| format!("{op} requires literal {name}"))
     };
     let f32s = |name, tensor_name| read_f32s(node, name, tensor_name);
-    if prefix == "class"
-        && (node
-            .attr("post_transform")
-            .is_some_and(|a| a.as_str() != Some("NONE"))
-            || node.attr("base_values").is_some()
-            || node.attr("base_values_as_tensor").is_some())
-    {
-        return Err(format!(
-            "{op} conversion currently requires no post transform or classifier base values; retain ML opset 3 for these score layouts"
-        ));
-    }
     let Some(input) = node.input_values().next() else {
         return Err(format!("{op} is missing its feature input"));
     };
@@ -433,6 +433,18 @@ fn tree_attributes(node: &Node, graph: &Graph, scores: TreeScores) -> Result<Tre
             }
         }
     }
+    if let TreeScores::Multiclass {
+        classes,
+        base,
+        transforms_scores,
+    } = scores
+    {
+        if let Some(base) = base {
+            validate_class_base_order(&trees, &votes, base)?;
+        } else if transforms_scores {
+            validate_class_coverage(&trees, &votes, classes)?;
+        }
+    }
     // v5 has one vote at each leaf. Replicate each tree once per vote ordinal
     // and keep the original ordering of trees and votes (not grouped by target).
     // A missing ordinal contributes the reduction's identity to target 0.
@@ -537,6 +549,65 @@ fn tree_attributes(node: &Node, graph: &Graph, scores: TreeScores) -> Result<Tre
     })
 }
 
+fn validate_class_base_order(
+    trees: &BTreeMap<i64, Vec<usize>>,
+    votes: &[Vec<(i64, f32)>],
+    base: &[f32],
+) -> Result<(), String> {
+    // Legacy runtimes seed the sum with the base or add it afterwards.
+    // The orders agree when a nonzero base can meet at most one nonzero vote.
+    let mut previous_trees = HashSet::new();
+    let mut tree_classes = HashSet::new();
+    let mut leaf_classes = HashSet::new();
+    for rows in trees.values() {
+        tree_classes.clear();
+        for &row in rows {
+            leaf_classes.clear();
+            for &(class, weight) in &votes[row] {
+                if weight != 0.0 && base[class as usize] != 0.0 {
+                    if previous_trees.contains(&class) || !leaf_classes.insert(class) {
+                        return Err(format!(
+                            "classifier base_values[{class}] can be combined with multiple nonzero votes; retain ML opset 3 because legacy base order can affect rounding"
+                        ));
+                    }
+                    tree_classes.insert(class);
+                }
+            }
+        }
+        previous_trees.extend(tree_classes.iter().copied());
+    }
+    Ok(())
+}
+
+fn validate_class_coverage(
+    trees: &BTreeMap<i64, Vec<usize>>,
+    votes: &[Vec<(i64, f32)>],
+    classes: i64,
+) -> Result<(), String> {
+    let mut covered = HashSet::new();
+    for rows in trees.values() {
+        let mut leaf_votes = rows
+            .iter()
+            .map(|&row| &votes[row])
+            .filter(|v| !v.is_empty());
+        if let Some(first) = leaf_votes.next() {
+            let mut common: HashSet<_> = first.iter().map(|&(class, _)| class).collect();
+            for leaf in leaf_votes {
+                if common.is_empty() {
+                    break;
+                }
+                let present: HashSet<_> = leaf.iter().map(|&(class, _)| class).collect();
+                common.retain(|class| present.contains(class));
+            }
+            covered.extend(common);
+        }
+    }
+    if i64::try_from(covered.len()).ok() != Some(classes) {
+        return Err("classifier post-transform requires explicit base values or a guaranteed vote for every class; retain ML opset 3 when absent scores can change the winning class".into());
+    }
+    Ok(())
+}
+
 struct TreeClassifier;
 
 impl OpAdapter for TreeClassifier {
@@ -577,9 +648,39 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
         _ => return Err("TreeEnsembleClassifier requires exactly one classlabels_int64s or classlabels_strings list".into()),
     };
     let class_count = i64::try_from(count).map_err(|_| "class label count exceeds INT64")?;
+    let base = if node.attr("base_values").is_some() || node.attr("base_values_as_tensor").is_some()
+    {
+        let base = read_f32s(node, "base_values", "base_values_as_tensor")?;
+        if base.len() != count
+            || base
+                .iter()
+                .any(|&value| !value.is_finite() || (value == 0.0 && value.is_sign_negative()))
+        {
+            return Err("classifier base_values must contain one finite value per class, with no negative zero; retain ML opset 3 for other representations".into());
+        }
+        Some(base)
+    } else {
+        None
+    };
+    let transform = match node.attr("post_transform") {
+        None => None,
+        Some(transform) => match transform.as_str() {
+            Some("NONE") => None,
+            Some("LOGISTIC") => Some("Sigmoid"),
+            Some("SOFTMAX") => Some("Softmax"),
+            _ => return Err(
+                "TreeEnsembleClassifier conversion supports NONE, LOGISTIC, and SOFTMAX; retain ML opset 3 for other post-transforms".into()
+            ),
+        },
+    };
     let layout = match class_count {
-        2 => TreeScores::BinaryProbability,
-        3.. => TreeScores::Multiclass { classes: class_count },
+        2 if base.is_none() && transform.is_none() => TreeScores::BinaryProbability,
+        2 => return Err("binary probability conversion requires no base values or post-transform; retain ML opset 3 for other binary score layouts".into()),
+        3.. => TreeScores::Multiclass {
+            classes: class_count,
+            base: base.as_deref(),
+            transforms_scores: transform.is_some(),
+        },
         _ => return Err("TreeEnsembleClassifier requires at least two explicit class labels for conversion; retain ML opset 3 for implicit binary labels".into()),
     };
     let attributes = tree_attributes(node, graph, layout)?.attributes;
@@ -591,22 +692,29 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
     if batch.is_none() {
         graph.mark_value_shape_unknown(indices);
     }
-    let (ensemble_output, complement) = if matches!(layout, TreeScores::BinaryProbability) {
-        let mut column = || {
-            let value = graph.create_value(
-                DataType::Float32,
-                batch
-                    .map(|dim| vec![dim, nxrt_ir::Dim::Static(1)])
-                    .unwrap_or_default(),
-            );
-            if batch.is_none() {
-                graph.mark_value_shape_unknown(value);
-            }
-            value
-        };
-        (column(), Some(column()))
+    let mut matrix = |width| {
+        let value = graph.create_value(
+            DataType::Float32,
+            batch
+                .map(|dim| vec![dim, nxrt_ir::Dim::Static(width)])
+                .unwrap_or_default(),
+        );
+        if batch.is_none() {
+            graph.mark_value_shape_unknown(value);
+        }
+        value
+    };
+    let logits = if transform.is_some() {
+        matrix(count)
     } else {
-        (*scores, None)
+        *scores
+    };
+    let (ensemble_output, complement) = if matches!(layout, TreeScores::BinaryProbability) {
+        (matrix(1), Some(matrix(1)))
+    } else if base.is_some() {
+        (matrix(count), None)
+    } else {
+        (logits, None)
     };
     let mut ensemble = Node::new(
         NodeId(0),
@@ -636,7 +744,25 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
         concat.attributes.insert("axis".into(), Attribute::Int(1));
         replacement_nodes.push(concat);
     }
-    let mut argmax = Node::new(NodeId(0), "ArgMax", vec![Some(*scores)], vec![indices]);
+    if let Some(base) = base {
+        let offset = initializer(graph, f32_tensor(vec![count], base));
+        replacement_nodes.push(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(ensemble_output), Some(offset)],
+            vec![logits],
+        ));
+    }
+    if let Some(kind) = transform {
+        let mut score_transform = Node::new(NodeId(0), kind, vec![Some(logits)], vec![*scores]);
+        if kind == "Softmax" {
+            score_transform
+                .attributes
+                .insert("axis".into(), Attribute::Int(1));
+        }
+        replacement_nodes.push(score_transform);
+    }
+    let mut argmax = Node::new(NodeId(0), "ArgMax", vec![Some(logits)], vec![indices]);
     argmax.attributes.insert("axis".into(), Attribute::Int(1));
     argmax
         .attributes
