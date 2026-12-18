@@ -1005,6 +1005,20 @@ assert!(report.is_success(), "{}", report.diagnostics());
 Native sessions use `opset_conversion=auto` under full optimization: a proven
 upgrade is committed, otherwise the source graph is retained with a diagnostic.
 `opset_conversion=strict` rejects unproven upgrades; `none` disables conversion.
+The standard domain targets 29 and the separately versioned `ai.onnx.ml`
+domain targets 5. Rust callers can choose `OpsetDomain::Ml` with
+`convert_domain`, and Python callers can specify `domain="ai.onnx.ml"`.
+An explicit conversion changes only the selected domain. A legacy
+`LabelEncoder` with implicit string classes is converted to explicit parallel
+key/value attributes. Float keys whose NaN or signed-zero matching would
+change are declined. Legacy `TreeEnsembleRegressor` converts to `TreeEnsemble`
+for Float32 single-target sums with no base values or post-transform.
+`TreeEnsembleClassifier` and other regressor variants are not converted yet.
+Native CPU supports `LabelEncoder` on numeric and managed string tensors and
+`TreeEnsemble-5` with `post_transform=NONE`. Drift supports numerical label
+tables with 32-bit or 64-bit keys and values. CUDA registers device-resident
+16-, 32-, and 64-bit numerical label tables without Host execution. These operator capabilities are
+independent of the ability to convert their domain import.
 EPContext export retains its existing single-opset policy in automatic mode.
 Rewritten nodes are checked against the selected providers' kernel capability
 and, when needed, their source-graph partition claims before compilation. The

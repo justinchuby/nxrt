@@ -7,6 +7,7 @@ use super::region::builder::{Builder, Value};
 pub(super) enum KeyMode {
     Raw,
     CanonicalFloat,
+    CanonicalDouble,
     SignExtend,
     TruncateFloat,
 }
@@ -31,6 +32,7 @@ pub(super) fn emit(
     let key_policy = match mode {
         KeyMode::Raw => "",
         KeyMode::CanonicalFloat => CANONICAL_FLOAT,
+        KeyMode::CanonicalDouble => CANONICAL_DOUBLE,
         KeyMode::SignExtend => SIGN_EXTEND,
         KeyMode::TruncateFloat => TRUNCATE_FLOAT,
     };
@@ -59,6 +61,15 @@ const CANONICAL_FLOAT: &str = r#"
   uint mag = key_low & 0x7fffffffu;
   if (mag == 0u) key_low = 0u;
   if (mag > 0x7f800000u) key_low = 0x7fc00000u;
+"#;
+
+const CANONICAL_DOUBLE: &str = r#"
+  uint mag = key_high & 0x7fffffffu;
+  if (mag == 0u && key_low == 0u) key_high = 0u;
+  if (mag > 0x7ff00000u || (mag == 0x7ff00000u && key_low != 0u)) {
+    key_high = 0x7ff80000u;
+    key_low = 0u;
+  }
 "#;
 
 const SIGN_EXTEND: &str = r#"

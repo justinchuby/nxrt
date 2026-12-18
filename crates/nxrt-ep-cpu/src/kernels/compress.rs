@@ -236,7 +236,8 @@ impl Kernel for CompressKernel {
                 "expected managed tensor(string) data and a one-dimensional Bool condition",
             ));
         };
-        let HostKernelInput::Bool {
+        let HostKernelInput::Raw {
+            dtype: DataType::Bool,
             shape: [len],
             bytes,
         } = condition

@@ -19255,6 +19255,68 @@ fn strict_test_builder() -> anyhow::Result<impl Fn(Graph) -> anyhow::Result<Infe
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_label_encoder_tensor_lookup() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 4);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([5]));
+    let y = graph.create_named_value("y", DataType::Int32, static_shape([5]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    for (name, dtype, len, bytes) in [
+        (
+            "keys_tensor",
+            DataType::Float64,
+            4,
+            [-0.0, f64::NAN, 4.0, 0.0]
+                .into_iter()
+                .flat_map(f64::to_le_bytes)
+                .collect(),
+        ),
+        (
+            "values_tensor",
+            DataType::Int32,
+            4,
+            [1, 2, i32::MIN, 4]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect(),
+        ),
+        (
+            "default_tensor",
+            DataType::Int32,
+            1,
+            (-20i32).to_le_bytes().to_vec(),
+        ),
+    ] {
+        node.attributes.insert(
+            name.into(),
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(dtype, vec![len], bytes)),
+        );
+    }
+    graph.insert_node(node);
+    let mut session = strict_test_builder()?(graph)?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    let input = Tensor::from_raw(
+        DataType::Float64,
+        vec![5],
+        &[-0.0, 0.0, f64::from_bits(0xfff8_0000_0000_0007), 4.0, 99.0]
+            .into_iter()
+            .flat_map(f64::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )?;
+    let result = session.run(&[("x", &input)])?;
+    let expected = [4, 4, 2, i32::MIN, -20]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect::<Vec<_>>();
+    assert_eq!(result[0].as_bytes(), expected);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_scalar_shape_replay() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
     check_range(&build)?;

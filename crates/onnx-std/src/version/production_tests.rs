@@ -500,6 +500,96 @@ fn custom_domain_is_preserved_and_unknown_standard_is_actionable() {
 }
 
 #[test]
+fn ml_opset_conversion_is_independent_and_transactional() {
+    let mut source = graph(13);
+    source.set_opset_import("ai.onnx.ml", 1);
+    source.set_opset_import("vendor", 9);
+    let x = input(&mut source, "x", DataType::String, &[3]);
+    let y = output(&mut source, "y", DataType::Int64, &[3]);
+    let id = node(&mut source, "labels", "LabelEncoder", &[Some(x)], &[y]);
+    source.node_mut(id).set_domain("ai.onnx.ml");
+    attr(
+        &mut source,
+        id,
+        "classes_strings",
+        Attribute::Strings(vec![b"a".to_vec(), b"b".to_vec()]),
+    );
+    attr(&mut source, id, "default_int64", Attribute::Int(-9));
+    let model = Model::new(source);
+    let upgraded = VersionConverter::new()
+        .convert_domain_copy(&model, OpsetDomain::Ml, 5)
+        .unwrap();
+    assert_eq!(model.graph.opset_import("ai.onnx.ml"), Some(1));
+    let proto = upgraded.to_proto().unwrap();
+    let graph = upgraded.graph;
+    assert_eq!(graph.opset_import(""), Some(13));
+    assert_eq!(graph.opset_import("vendor"), Some(9));
+    assert_eq!(graph.opset_import("ai.onnx.ml"), Some(5));
+    assert_eq!(
+        graph
+            .node(id)
+            .attr("values_int64s")
+            .and_then(Attribute::as_ints),
+        Some(&[0, 1][..])
+    );
+    assert!(graph.node(id).attr("classes_strings").is_none());
+    assert!(
+        proto
+            .opset_import
+            .iter()
+            .any(|entry| entry.domain == "ai.onnx.ml" && entry.version == 5)
+    );
+
+    let mut source = graph;
+    source.set_opset_import("ai.onnx.ml", 2);
+    source.node_mut(id).attributes_mut().remove("keys_strings");
+    attr(
+        &mut source,
+        id,
+        "keys_floats",
+        Attribute::Floats(vec![0.0, f32::NAN]),
+    );
+    let (candidate, report) = VersionConverter::new()
+        .convert_domain_graph_candidate(&source, OpsetDomain::Ml, 5)
+        .unwrap();
+    assert!(candidate.is_none());
+    assert!(report.diagnostics().contains("NaN and signed zero"));
+    assert_eq!(source.opset_import("ai.onnx.ml"), Some(2));
+}
+
+#[test]
+fn converted_ml_only_protobuf_does_not_gain_a_standard_import() {
+    let mut source = graph(13);
+    source.set_opset_import("ai.onnx.ml", 1);
+    let x = input(&mut source, "x", DataType::Int64, &[1, 2]);
+    let y = output(&mut source, "y", DataType::Int64, &[1, 1]);
+    let index = input(&mut source, "index", DataType::Int64, &[1]);
+    let id = node(
+        &mut source,
+        "features",
+        "ArrayFeatureExtractor",
+        &[Some(x), Some(index)],
+        &[y],
+    );
+    source.node_mut(id).set_domain("ai.onnx.ml");
+    let mut proto = Model::new(source).to_proto().unwrap();
+    proto
+        .opset_import
+        .retain(|import| import.domain == "ai.onnx.ml");
+    let model = Model::from_proto(proto).unwrap();
+    let upgraded = VersionConverter::new()
+        .convert_domain_copy(&model, OpsetDomain::Ml, 5)
+        .unwrap()
+        .to_proto()
+        .unwrap();
+    let [import] = upgraded.opset_import.as_slice() else {
+        panic!("ML-only model must retain exactly its ML import");
+    };
+    assert_eq!(import.domain, "ai.onnx.ml");
+    assert_eq!(import.version, 5);
+}
+
+#[test]
 fn model_functions_have_independent_imports_and_diagnostics() {
     let mut graph = graph(13);
     let mut body = Graph::new();
@@ -636,7 +726,7 @@ fn graph_function_defaults_decline_import_changes_transactionally() {
             );
             assert!(diagnostic.contains("\"fallback_body\""), "{diagnostic}");
             assert!(
-                diagnostic.contains("standard opset 11 to 29"),
+                diagnostic.contains("ai.onnx opset 11 to 29"),
                 "{diagnostic}"
             );
         }

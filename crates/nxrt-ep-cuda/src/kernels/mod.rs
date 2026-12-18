@@ -75,6 +75,7 @@ mod grid_sample_ort;
 pub mod group_normalization;
 pub mod group_query_attention;
 mod grouped_matmul;
+pub mod label_encoder;
 pub use grouped_matmul::PACKED_GROUPED_CAPTURE_ERROR_ROUTE;
 pub mod hardmax;
 pub mod index_share;
@@ -625,6 +626,7 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
             DataType::Int64,
         ],
         ("Unique", "") => CUDA_UNIQUE_DTYPES,
+        ("LabelEncoder", "ai.onnx.ml") => label_encoder::DTYPES,
         ("NonMaxSuppression", "") => CUDA_NMS_DTYPES,
         ("Einsum", "") => CUDA_EINSUM_DTYPES,
         ("DeformConv", "") => nxrt_ir::deform_conv::DTYPES,
@@ -933,6 +935,11 @@ pub(crate) fn build_cuda_registry_for_contract(
     conv_transpose_contract: conv_transpose::Contract,
 ) -> OpRegistry {
     let mut reg = OpRegistry::new();
+    reg.register(
+        OpKey::new("LabelEncoder", "ai.onnx.ml", 2),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(label_encoder::LabelEncoderFactory(runtime.clone())),
+    );
     reg.register(
         OpKey::new(nxrt_ir::quantized_grouped::OP, nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::Metadata,

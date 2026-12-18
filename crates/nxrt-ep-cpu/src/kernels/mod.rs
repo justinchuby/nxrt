@@ -483,6 +483,8 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
 
         ("ReverseSequence", "") => nxrt_ep_api::reverse_sequence::DTYPES,
         ("StringConcat", "") => STRING_ONLY,
+        ("LabelEncoder", "ai.onnx.ml") => nxrt_ep_ops::label_encoder::DTYPES,
+        ("TreeEnsemble", "ai.onnx.ml") => nxrt_ep_ops::tree_ensemble::DTYPES,
         ("RegexFullMatch", "") => STRING_BOOL_DTYPES,
         ("StringSplit", "") => STRING_I64_DTYPES,
 
@@ -2007,6 +2009,16 @@ pub(crate) fn build_cpu_registry_with_resources(
         OpKey::new("StringConcat", "", 20),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(text::StringConcatFactory),
+    );
+    rec.register_native_only(
+        OpKey::new("LabelEncoder", "ai.onnx.ml", 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(nxrt_ep_ops::label_encoder::LabelEncoderFactory),
+    );
+    rec.register_native_only(
+        OpKey::new("TreeEnsemble", "ai.onnx.ml", 5),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(nxrt_ep_ops::tree_ensemble::TreeEnsembleFactory),
     );
     rec.register(
         OpKey::new("StringSplit", "", 20),
@@ -4171,6 +4183,7 @@ mod tests {
             reg.len(),
             PHASE1_OPS.len()
                 + 173
+                + 2 // Native ONNX ML LabelEncoder and TreeEnsemble.
                 + 9 // Fixed pkg.gguf movement, selection, geometry and backward ops.
                 + nxrt_ir::ai_ggml::reduction::Reduction::ALL.len()
                 + nxrt_ir::ai_ggml::normalization::Kind::ALL.len()
@@ -4523,6 +4536,8 @@ mod tests {
                 nxrt_ir::qlinear_matmul::HALF_SCALE_SINCE_VERSION,
             ),
             ("Celu", "", 28),
+            ("LabelEncoder", "ai.onnx.ml", 1),
+            ("TreeEnsemble", "ai.onnx.ml", 5),
         ]
         .into_iter()
         .chain(

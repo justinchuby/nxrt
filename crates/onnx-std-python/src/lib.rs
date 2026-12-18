@@ -85,22 +85,38 @@ fn save_model(model: PyRef<'_, Model>, path: &Bound<'_, PyAny>) -> PyResult<()> 
 
 /// Return a converted copy of a model; incompatible nodes fail with diagnostics.
 #[pyfunction]
-#[pyo3(signature = (model, target_opset = 29))]
-fn convert_version(model: PyRef<'_, Model>, target_opset: i64) -> PyResult<Model> {
+#[pyo3(signature = (model, target_opset = None, *, domain = "ai.onnx"))]
+fn convert_version(
+    model: PyRef<'_, Model>,
+    target_opset: Option<i64>,
+    domain: &str,
+) -> PyResult<Model> {
+    let domain = match domain {
+        "" | "ai.onnx" => onnx::OpsetDomain::Standard,
+        "ai.onnx.ml" => onnx::OpsetDomain::Ml,
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "cannot convert domain {domain:?}; choose ai.onnx or ai.onnx.ml"
+            )));
+        }
+    };
+    let maximum = domain.latest();
+    let target_opset = target_opset.unwrap_or(i64::from(maximum));
     let target = u32::try_from(target_opset)
         .ok()
-        .filter(|target| (1..=onnx::TARGET_OPSET).contains(target))
+        .filter(|target| (1..=maximum).contains(target))
         .ok_or_else(|| {
             PyValueError::new_err(format!(
-                "target_opset must be between 1 and {}; got {target_opset}",
-                onnx::TARGET_OPSET
+                "target_opset must be between 1 and {maximum} for {}; got {target_opset}",
+                domain.name()
             ))
         })?;
     let converted = onnx::VersionConverter::new()
-        .convert_copy(&model.inner, target)
+        .convert_domain_copy(&model.inner, domain, target)
         .map_err(|error| {
             PyValueError::new_err(format!(
-                "could not convert ONNX model to opset {target}: {error}"
+                "could not convert {} model to opset {target}: {error}",
+                domain.name()
             ))
         })?;
     Ok(Model { inner: converted })
@@ -301,6 +317,7 @@ fn codec_error(operation: &str, format: &str, error: OnnxError, fix: &str) -> Py
 fn onnx_std(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", VERSION)?;
     m.add("TARGET_OPSET", onnx::TARGET_OPSET)?;
+    m.add("TARGET_ML_OPSET", onnx::OpsetDomain::Ml.latest())?;
     m.add(
         "__doc__",
         PyString::new(

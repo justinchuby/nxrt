@@ -102,6 +102,113 @@ fn softmax_graph() -> Graph {
 }
 
 #[test]
+fn strict_ml_only_session_converts_legacy_labels_in_both_directions() {
+    for (from, to, default, input) in [
+        (
+            DataType::String,
+            DataType::Int64,
+            ("default_int64", Attribute::Int(-9)),
+            Tensor::from_strings(vec![3], vec!["blue".into(), "other".into(), "red".into()])
+                .unwrap(),
+        ),
+        (
+            DataType::Int64,
+            DataType::String,
+            ("default_string", Attribute::String(b"other".to_vec())),
+            Tensor::from_i64(&[3], &[1, -3, 0]).unwrap(),
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = graph.create_named_value("x", from, static_shape([3]));
+        let y = graph.create_named_value("y", to, static_shape([3]));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes.insert(
+            "classes_strings".into(),
+            Attribute::Strings(vec![b"red".to_vec(), b"blue".to_vec()]),
+        );
+        node.attributes.insert(default.0.into(), default.1);
+        graph.insert_node(node);
+        for (policy, version) in [("none", 1), ("strict", 5)] {
+            let mut session = InferenceSession::builder()
+                .model_graph(graph.clone(), Default::default())
+                .option("opset_conversion", policy)
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(version));
+            let values = session.run(&[("x", &input)]).unwrap();
+            if to == DataType::Int64 {
+                assert_eq!(values[0].to_vec_i64(), [1, -9, 0]);
+            } else {
+                assert_eq!(values[0].as_strings().unwrap(), ["blue", "other", "red"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn strict_ml_tree_regressor_upgrade_executes_branches_and_constant_tree() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([3, 1]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0, 0, 0, 1]),
+        ("nodes_nodeids", vec![0, 3, 4, 0]),
+        ("nodes_featureids", vec![0, 0, 0, 0]),
+        ("nodes_truenodeids", vec![3, 0, 0, 0]),
+        ("nodes_falsenodeids", vec![4, 0, 0, 0]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0, 0]),
+        ("target_treeids", vec![0, 0, 1]),
+        ("target_nodeids", vec![3, 4, 0]),
+        ("target_ids", vec![0, 0, 0]),
+    ] {
+        node.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    node.attributes
+        .insert("n_targets".into(), Attribute::Int(1));
+    node.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Strings(
+            ["BRANCH_LEQ", "LEAF", "LEAF", "LEAF"]
+                .map(|s| s.as_bytes().to_vec())
+                .into(),
+        ),
+    );
+    node.attributes.insert(
+        "nodes_values".into(),
+        Attribute::Floats(vec![0.5, 0.0, 0.0, 0.0]),
+    );
+    node.attributes.insert(
+        "target_weights".into(),
+        Attribute::Floats(vec![-2.0, 4.0, 1.0]),
+    );
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert_eq!(
+        session.graph().nodes().values().next().unwrap().op_type,
+        "TreeEnsemble"
+    );
+    let x = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [-1.0, 5.0, -1.0]
+    );
+}
+
+#[test]
 fn strict_conversion_runs_before_native_fusion_and_preserves_softmax_semantics() {
     let graph = softmax_graph();
     let weights = std::sync::Arc::new(nxrt_loader::WeightStore::new());

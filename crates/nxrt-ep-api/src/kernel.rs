@@ -1411,8 +1411,9 @@ pub struct HostStringInput<'a> {
 /// Borrowed dense operands for native host kernels on managed-string nodes.
 pub enum HostKernelInput<'a> {
     Strings(HostStringInput<'a>),
-    /// One byte per BOOL element, interpreted as false for zero and true otherwise.
-    Bool {
+    /// Fixed-width dense tensor bytes in little-endian order.
+    Raw {
+        dtype: DataType,
         shape: &'a [usize],
         bytes: &'a [u8],
     },

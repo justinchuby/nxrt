@@ -31,6 +31,31 @@ fn float_output(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
+fn tree_ensemble(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let Some(input) = ctx.input_type(0) else {
+        return Ok(());
+    };
+    let invalid = |detail: &str| ShapeInferError::Invalid {
+        op: ctx.node.op_type.clone(),
+        detail: detail.into(),
+    };
+    let [batch, _] = input.shape.as_slice() else {
+        return Err(invalid("input must be rank two [batch, features]"));
+    };
+    let targets = ctx
+        .node
+        .attr("n_targets")
+        .and_then(Attribute::as_int)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| invalid("declare a positive n_targets"))?;
+    ctx.set_output(
+        0,
+        input.dtype,
+        vec![batch.clone(), DimExpr::constant(targets)],
+    );
+    Ok(())
+}
+
 /// `ArrayFeatureExtractor` replaces the trailing extent with the flattened
 /// index count and treats rank-one input as one row.
 fn array_feature_extractor(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
@@ -392,6 +417,7 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register(ML, "Scaler", 1, float_output);
     reg.register(ML, "SVMClassifier", 1, svm_classifier);
     reg.register(ML, "SVMRegressor", 1, svm_regressor);
+    reg.register(ML, "TreeEnsemble", 5, tree_ensemble);
     // Default-domain (`ai.onnx`) string ops: StringNormalizer since v10,
     // TfIdfVectorizer since v9.
     reg.register(DEFAULT, "StringNormalizer", 10, string_normalizer);

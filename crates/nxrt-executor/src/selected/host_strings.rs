@@ -96,7 +96,7 @@ impl Executor {
         let string_values = &self.string_values;
         let string_initializers = &self.string_initializers;
         let graph = &self.graph;
-        let bool_inputs = plan
+        let raw_inputs = plan
             .inputs
             .iter()
             .enumerate()
@@ -107,11 +107,11 @@ impl Executor {
                 let shape = &input_shapes[index];
                 match plan.input_dtypes[index] {
                     DataType::String => Ok(None),
-                    DataType::Bool => self
-                        .host_bool_bytes(value, shape, external)
+                    dtype if dtype.byte_size() != 0 => self
+                        .managed_host_input_bytes(value, shape, dtype, external)
                         .map(Some),
                     dtype => Err(EpError::KernelFailed(format!(
-                        "{op}: managed host input {index} has unsupported dtype {dtype:?}; expected tensor(string) or tensor(bool)"
+                        "{op}: managed host input {index} has unsupported dtype {dtype:?}; supply strings or a fixed-width tensor"
                     ))
                     .into()),
                 }
@@ -122,8 +122,9 @@ impl Executor {
             .iter()
             .enumerate()
             .map(|(index, slot)| {
-                if let Some(bytes) = &bool_inputs[index] {
-                    return Ok(HostKernelInput::Bool {
+                if let Some(bytes) = &raw_inputs[index] {
+                    return Ok(HostKernelInput::Raw {
+                        dtype: plan.input_dtypes[index],
                         shape: &input_shapes[index],
                         bytes,
                     });
@@ -237,28 +238,29 @@ impl Executor {
         Ok(())
     }
 
-    fn host_bool_bytes(
+    fn managed_host_input_bytes(
         &self,
         value: ValueId,
         shape: &[usize],
+        dtype: DataType,
         external: &ExternalBindings<'_>,
     ) -> Result<Vec<u8>> {
         let Some(binding) = external.inputs.get(&value) else {
-            return self.contiguous_bytes(value, shape, DataType::Bool);
+            return self.contiguous_bytes(value, shape, dtype);
         };
         let strides = match binding.strides.as_deref() {
             Some(strides) => strides.to_vec(),
             None => compute_contiguous_strides(shape)?,
         };
-        view_bounds(shape, &strides, 0, DataType::Bool, binding.len).map_err(|cause| {
+        view_bounds(shape, &strides, 0, dtype, binding.len).map_err(|cause| {
             RuntimeError::Internal(format!(
-                "managed host BOOL input value#{} cannot read shape {shape:?} from its external binding: {cause}; bind storage that covers the input layout",
+                "managed host {dtype:?} input value#{} cannot read shape {shape:?} from its external binding: {cause}; bind storage that covers the input layout",
                 value.0
             ))
         })?;
         let buffer = binding.readable_buffer()?;
         let mut bytes = vec![0; buffer.len()];
         self.ep.copy_to_host(&buffer, &mut bytes)?;
-        Ok(gather_view(&bytes, shape, &strides, 0, 1))
+        Ok(gather_view(&bytes, shape, &strides, 0, dtype.byte_size()))
     }
 }

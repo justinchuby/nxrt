@@ -89,6 +89,24 @@ main (float[2] X) => (int64[2] Y)
     assert 'to = "INT64"' in onnx_std.to_text(model)
 
 
+def test_conversion_selects_onnx_ml_independently():
+    model = onnx_std.from_text("""\
+<
+  ir_version: 10,
+  opset_import: ["" : 13, "ai.onnx.ml" : 2]
+>
+main (int64[2] X) => (int64[2] Y)
+{
+  Y = ai.onnx.ml.LabelEncoder<keys_int64s=[4], values_int64s=[9]>(X)
+}
+""")
+    converted = onnx_std.convert_version(model, domain="ai.onnx.ml")
+    assert onnx_std.TARGET_ML_OPSET == 5
+    assert '"ai.onnx.ml" : 5' in onnx_std.to_text(converted)
+    assert '"" : 13' in onnx_std.to_text(converted)
+    assert '"ai.onnx.ml" : 2' in onnx_std.to_text(model)
+
+
 def test_non_path_argument_has_helpful_type_error():
     with pytest.raises(TypeError) as exc_info:
         onnx_std.load_model(42)

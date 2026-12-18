@@ -1,10 +1,8 @@
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use nxrt_ir::{Attribute, DataType, Node};
+use nxrt_ep_ops::label_encoder::NumericTable;
+use nxrt_ir::{DataType, Node};
 
 use super::{
     Backend, DeviceGraph, diagnostic,
@@ -27,90 +25,25 @@ struct Table {
     rows: Vec<[i32; 4]>,
 }
 
-fn numbers(node: &Node, floats: &str, integers: &str) -> Result<(DataType, Vec<u64>)> {
-    match (node.attr(floats), node.attr(integers)) {
-        (Some(Attribute::Floats(values)), None) => Ok((
-            DataType::Float32,
-            values
-                .iter()
-                .map(|value| u64::from(value.to_bits()))
-                .collect(),
-        )),
-        (None, Some(Attribute::Ints(values))) if cfg!(target_endian = "little") => Ok((
-            DataType::Int64,
-            values.iter().map(|&value| value as u64).collect(),
-        )),
-        _ => Err(failure(format_args!(
-            "expected either {floats} or {integers}"
-        ))),
-    }
-}
-
-fn canonical_key(key: u64) -> u64 {
-    let magnitude = key & 0x7fff_ffff;
-    match magnitude {
-        0 => 0,
-        0x7f80_0001.. => 0x7fc0_0000,
-        _ => key,
-    }
-}
-
 pub(super) fn words(value: u64) -> [i32; 2] {
     [value as i32, (value >> 32) as i32]
 }
 
 impl Table {
     fn parse(node: &Node, opset: u64) -> Result<Self> {
-        if !matches!(node.inputs(), [Some(_)]) || !matches!(node.outputs(), [Some(_)]) {
-            return Err(failure("expected one input and one output"));
-        }
-        let (key_type, keys) = numbers(node, "keys_floats", "keys_int64s")?;
-        let (value_type, values) = numbers(node, "values_floats", "values_int64s")?;
-        if keys.len() != values.len() || keys.len() >= (i32::MAX / 4) as usize {
+        let table = NumericTable::parse(node, opset)?;
+        if !cfg!(target_endian = "little")
+            || [table.key_dtype, table.output_dtype]
+                .iter()
+                .any(|dtype| !matches!(dtype.byte_size(), 4 | 8))
+            || table.rows.len() >= (i32::MAX / 4) as usize
+        {
             return Err(failure(
-                "key and value tables must have the same representable length",
+                "use little-endian 32- or 64-bit numeric tensors and a GPU-indexable dictionary",
             ));
         }
-        let (default_key, default) = if value_type == DataType::Float32 {
-            let value = match node.attr("default_float") {
-                None => -0.0f32,
-                Some(Attribute::Float(value)) => *value,
-                _ => return Err(failure("default_float must be FLOAT")),
-            };
-            ("default_float", u64::from(value.to_bits()))
-        } else {
-            let value = match node.attr("default_int64") {
-                None => -1,
-                Some(Attribute::Int(value)) => *value,
-                _ => return Err(failure("default_int64 must be INT64")),
-            };
-            ("default_int64", value as u64)
-        };
-        let allowed = [
-            "keys_floats",
-            "keys_int64s",
-            "values_floats",
-            "values_int64s",
-            default_key,
-        ];
-        if let Some(name) = node
-            .attributes
-            .keys()
-            .find(|name| !allowed.contains(&name.as_str()))
-        {
-            return Err(failure(format_args!("unsupported attribute {name}")));
-        }
-        let canonical_float = opset >= 4 && key_type == DataType::Float32;
-        let mut table = BTreeMap::new();
-        for (key, value) in keys.into_iter().zip(values) {
-            let key = if canonical_float {
-                canonical_key(key)
-            } else {
-                key
-            };
-            table.insert(key, value);
-        }
         let mut rows: Vec<_> = table
+            .rows
             .into_iter()
             .map(|(key, value)| {
                 let [key_low, key_high] = words(key);
@@ -118,12 +51,12 @@ impl Table {
                 [key_low, key_high, value_low, value_high]
             })
             .collect();
-        let [low, high] = words(default);
+        let [low, high] = words(table.fallback);
         rows.push([0, 0, low, high]);
         Ok(Self {
-            key_type,
-            value_type,
-            canonical_float,
+            key_type: table.key_dtype,
+            value_type: table.output_dtype,
+            canonical_float: table.canonical_float,
             rows,
         })
     }
@@ -190,10 +123,10 @@ impl Kernel for LabelEncoder {
             .lock()
             .map_err(|_| failure("compiled graph lock is poisoned"))?;
         if cached.as_ref().is_none_or(|(count, _)| *count != elements) {
-            let mode = if self.table.canonical_float {
-                KeyMode::CanonicalFloat
-            } else {
-                KeyMode::Raw
+            let mode = match (self.table.canonical_float, self.table.key_type) {
+                (true, DataType::Float64) => KeyMode::CanonicalDouble,
+                (true, _) => KeyMode::CanonicalFloat,
+                _ => KeyMode::Raw,
             };
             let mut builder = Builder::new(&self.backend.builder_api)?;
             let input = builder.word_input([1, 1, elements, key_words])?;

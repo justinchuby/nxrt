@@ -29,6 +29,7 @@ pub mod gather;
 pub mod group_normalization;
 pub mod host_predicates;
 pub mod index_share;
+pub mod label_encoder;
 pub mod non_max_suppression;
 pub mod planar_block_quant;
 pub mod range;
@@ -37,6 +38,7 @@ pub mod sparse_kv_gather;
 pub mod tensor_metadata;
 #[cfg(test)]
 mod testutil;
+pub mod tree_ensemble;
 pub mod unique;
 
 pub mod ops {

@@ -73,6 +73,7 @@ mod graph_view;
 pub mod image_decoder;
 pub mod index_provenance;
 pub mod int16_quantization;
+pub mod label_encoder;
 mod layout;
 pub mod linalg_ops;
 pub mod linear_attention;

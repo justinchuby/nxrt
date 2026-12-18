@@ -32,6 +32,69 @@ use nxrt_loader::Model;
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn label_encoder_ml5_cuda_tensor_values_preserve_exact_bits() {
+    let ep = common::require_cuda();
+    let mut keys = vec![2.0f64; 513];
+    keys[..4].copy_from_slice(&[-0.0, f64::NAN, 4.0, 0.0]);
+    let mut table = vec![7i16; 513];
+    table[..4].copy_from_slice(&[1, 2, i16::MIN, 4]);
+    let attrs = [
+        (
+            "keys_tensor",
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Float64,
+                vec![keys.len()],
+                common::raw(&keys),
+            )),
+        ),
+        (
+            "values_tensor",
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Int16,
+                vec![table.len()],
+                common::raw(&table),
+            )),
+        ),
+        (
+            "default_tensor",
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Int16,
+                vec![1],
+                common::raw(&[-20i16]),
+            )),
+        ),
+    ];
+    let values = [
+        -0.0,
+        0.0,
+        f64::from_bits(0xfff8_0000_0000_0017),
+        4.0,
+        99.0,
+        2.0,
+    ]
+    .repeat(129);
+    let inputs = [common::input(DataType::Float64, &[values.len()], &values)];
+    let outputs = [(DataType::Int16, vec![values.len()])];
+    let result = common::run_cuda(
+        &ep,
+        "LabelEncoder",
+        "ai.onnx.ml",
+        5,
+        &inputs,
+        &outputs,
+        &attrs,
+    );
+    assert_eq!(
+        result,
+        [common::raw(&[4, 4, 2, i16::MIN, -20, 7].repeat(129))]
+    );
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn one_hot_opset28_cuda_bf16_exact_reference() {
     let ep = common::require_cuda();
     const OFF: u16 = 0x8000;
