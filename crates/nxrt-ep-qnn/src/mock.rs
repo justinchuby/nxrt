@@ -77,6 +77,7 @@ struct MockOpRecord {
     transpose_in1: bool,
     axis: u32,
     softmax_beta: f32,
+    reduce_axes: Vec<u32>,
     input_names: Vec<String>,
     output_names: Vec<String>,
 }
@@ -660,11 +661,15 @@ unsafe extern "C" fn mock_graph_add_node(
     let mut transpose_in1 = false;
     let mut axis = 0;
     let mut softmax_beta = 1.0;
+    let mut reduce_axes = Vec::new();
     if !v1.params.is_null() {
         for i in 0..v1.numOfParams as usize {
             let p = unsafe { *v1.params.add(i) };
-            if p.paramType == QNN_PARAMTYPE_SCALAR && !p.name.is_null() {
-                let pname = unsafe { CStr::from_ptr(p.name) }.to_string_lossy();
+            if p.name.is_null() {
+                continue;
+            }
+            let pname = unsafe { CStr::from_ptr(p.name) }.to_string_lossy();
+            if p.paramType == QNN_PARAMTYPE_SCALAR {
                 let sc = unsafe { p.__bindgen_anon_1.scalarParam };
                 if pname == "transpose_in0" {
                     transpose_in0 = unsafe { sc.__bindgen_anon_1.bool8Value } != 0;
@@ -686,6 +691,31 @@ unsafe extern "C" fn mock_graph_add_node(
                 {
                     softmax_beta = unsafe { sc.__bindgen_anon_1.floatValue };
                 }
+            } else if op_type == "ReduceMax"
+                && pname == "axes"
+                && p.paramType == QNN_PARAMTYPE_TENSOR
+            {
+                let tensor = unsafe { p.__bindgen_anon_1.tensorParam };
+                if tensor.version != QNN_TENSOR_VERSION_1 {
+                    return MOCK_ERR_INVALID_ARG;
+                }
+                let tensor = unsafe { tensor.__bindgen_anon_1.v1 };
+                if tensor.dataType != QNN_DATATYPE_UINT_32
+                    || tensor.memType != QNN_TENSORMEMTYPE_RAW
+                {
+                    return MOCK_ERR_INVALID_ARG;
+                }
+                let buf = unsafe { tensor.__bindgen_anon_1.clientBuf };
+                let len = buf.dataSize as usize;
+                if buf.data.is_null() || !len.is_multiple_of(4) {
+                    return MOCK_ERR_INVALID_ARG;
+                }
+                // SAFETY: QNN borrows the static parameter storage for this callback.
+                let bytes = unsafe { std::slice::from_raw_parts(buf.data.cast::<u8>(), len) };
+                reduce_axes = bytes
+                    .chunks_exact(4)
+                    .map(|x| u32::from_le_bytes(x.try_into().unwrap()))
+                    .collect();
             }
         }
     }
@@ -720,6 +750,7 @@ unsafe extern "C" fn mock_graph_add_node(
         transpose_in1,
         axis,
         softmax_beta,
+        reduce_axes,
         input_names,
         output_names,
     });
@@ -1158,6 +1189,65 @@ unsafe extern "C" fn mock_graph_execute(
                 values.insert(op.output_names[0].clone(), out);
                 shapes.insert(op.output_names[0].clone(), d);
             }
+            "ElementWiseAbs" => {
+                let input = &op.input_names[0];
+                let output = &op.output_names[0];
+                let abs = values[input].iter().map(|x| x.abs()).collect();
+                values.insert(output.clone(), abs);
+                shapes.insert(output.clone(), shapes[input].clone());
+            }
+            "ReduceMax" => {
+                let input = &op.input_names[0];
+                let output = &op.output_names[0];
+                let dims = &shapes[input];
+                let out_dims = &g.tensors[output].dims;
+                let keep_dims = out_dims.len() == dims.len();
+                if op
+                    .reduce_axes
+                    .iter()
+                    .any(|&axis| axis as usize >= dims.len())
+                {
+                    return MOCK_ERR_INVALID_ARG;
+                }
+                let reduce: Vec<_> = (0..dims.len())
+                    .map(|i| op.reduce_axes.contains(&(i as u32)))
+                    .collect();
+                let expected: Vec<_> = dims
+                    .iter()
+                    .zip(&reduce)
+                    .filter_map(|(&dim, &reduce)| {
+                        if !reduce {
+                            Some(dim)
+                        } else {
+                            keep_dims.then_some(1)
+                        }
+                    })
+                    .collect();
+                if expected != *out_dims {
+                    return MOCK_ERR_INVALID_ARG;
+                }
+                let mut out =
+                    vec![f32::NEG_INFINITY; out_dims.iter().map(|&d| d as usize).product()];
+                for (mut i, &value) in values[input].iter().enumerate() {
+                    let mut offset = 0;
+                    let mut stride = 1;
+                    for (&dim, &reduce) in dims.iter().zip(&reduce).rev() {
+                        let dim = dim as usize;
+                        if !reduce {
+                            offset += (i % dim) * stride;
+                            stride *= dim;
+                        }
+                        i /= dim;
+                    }
+                    out[offset] = if value.is_nan() || out[offset].is_nan() {
+                        f32::NAN
+                    } else {
+                        out[offset].max(value)
+                    };
+                }
+                shapes.insert(output.clone(), out_dims.clone());
+                values.insert(output.clone(), out);
+            }
             "Softmax" => {
                 let x = &values[&op.input_names[0]];
                 let dims = &shapes[&op.input_names[0]];
@@ -1260,7 +1350,7 @@ unsafe extern "C" fn mock_graph_execute(
 
 // Simple deterministic binary codec for mock `QnnContext_getBinary` / `createFromBinary`
 // and `QnnSystemContext_getMetadata`.
-const MOCK_BIN_MAGIC: &[u8; 8] = b"QNNMOCK3";
+const MOCK_BIN_MAGIC: &[u8; 8] = b"QNNMOCK4";
 
 fn encode_mock_context(ctx: &MockContext) -> Vec<u8> {
     let b = unsafe { &*ctx.backend_ptr };
@@ -1293,6 +1383,10 @@ fn encode_mock_context(ctx: &MockContext) -> Vec<u8> {
             out.push(u8::from(op.transpose_in1));
             out.extend_from_slice(&op.axis.to_le_bytes());
             out.extend_from_slice(&op.softmax_beta.to_le_bytes());
+            out.extend_from_slice(&(op.reduce_axes.len() as u32).to_le_bytes());
+            for axis in &op.reduce_axes {
+                out.extend_from_slice(&axis.to_le_bytes());
+            }
             out.extend_from_slice(&(op.input_names.len() as u32).to_le_bytes());
             for s in &op.input_names {
                 encode_str(&mut out, s);
@@ -1454,6 +1548,10 @@ fn decode_mock_binary(bytes: &[u8]) -> Option<DecodedMockBinary> {
             let transpose_in1 = c.read_u8()? != 0;
             let axis = c.read_u32()?;
             let softmax_beta = c.read_f32()?;
+            let num_axes = c.read_u32()?;
+            let reduce_axes = (0..num_axes)
+                .map(|_| c.read_u32())
+                .collect::<Option<Vec<_>>>()?;
             let ni = c.read_u32()? as usize;
             let mut input_names = Vec::with_capacity(ni);
             for _ in 0..ni {
@@ -1470,6 +1568,7 @@ fn decode_mock_binary(bytes: &[u8]) -> Option<DecodedMockBinary> {
                 transpose_in1,
                 axis,
                 softmax_beta,
+                reduce_axes,
                 input_names,
                 output_names,
             });
@@ -2036,6 +2135,117 @@ mod tests {
             } else {
                 assert_eq!(scores, [-2.0, 1.0, 0.0, 5.0, -2.0, 1.0]);
             }
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_tree_softmax_zero_distinguishes_masked_rows_and_individual_scores() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        for (dtype, config) in [
+            (DataType::Float32, QnnConfig::gpu()),
+            (DataType::Float16, QnnConfig::htp()),
+        ] {
+            let mut graph = Graph::new();
+            graph.set_opset_import("ai.onnx.ml", 5);
+            let x = add_val(&mut graph, "x", dtype, &[4, 1]);
+            let y = add_val(&mut graph, "y", dtype, &[4, 3]);
+            graph.add_input(x);
+            graph.add_output(y);
+            let mut tree = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+            tree.set_domain("ai.onnx.ml");
+            tree.attributes
+                .insert("n_targets".into(), Attribute::Int(3));
+            tree.attributes
+                .insert("post_transform".into(), Attribute::Int(3));
+            for (name, data) in [
+                ("tree_roots", vec![0, 3]),
+                ("nodes_featureids", vec![0, 0, 0, 0]),
+                ("nodes_truenodeids", vec![1, 0, 2, 4]),
+                ("nodes_falsenodeids", vec![2, 1, 3, 1]),
+                ("nodes_trueleafs", vec![0, 1, 1, 1]),
+                ("nodes_falseleafs", vec![0, 1, 1, 1]),
+                ("leaf_targetids", vec![0, 0, 0, 0, 1]),
+            ] {
+                tree.attributes.insert(name.into(), Attribute::Ints(data));
+            }
+            tree.attributes.insert(
+                "nodes_modes".into(),
+                Attribute::Tensor(TensorData::from_raw(
+                    DataType::Uint8,
+                    vec![4],
+                    vec![0, 1, 0, 1],
+                )),
+            );
+            let bytes = |data: &[f32]| {
+                if dtype == DataType::Float16 {
+                    data.iter()
+                        .flat_map(|&x| half::f16::from_f32(x).to_le_bytes())
+                        .collect::<Vec<_>>()
+                } else {
+                    data.iter()
+                        .flat_map(|x| x.to_le_bytes())
+                        .collect::<Vec<_>>()
+                }
+            };
+            for (name, data) in [
+                ("nodes_splits", &[0.0f32, 0.0, 1.0, 0.0][..]),
+                (
+                    "leaf_weights",
+                    &[
+                        -1000.0,
+                        0.0,
+                        f32::NAN,
+                        half::f16::from_bits(2).to_f32(),
+                        -1001.0,
+                    ][..],
+                ),
+            ] {
+                tree.attributes.insert(
+                    name.into(),
+                    Attribute::Tensor(TensorData::from_raw(dtype, vec![data.len()], bytes(data))),
+                );
+            }
+            graph.insert_node(tree);
+            let backend = config.backend;
+            let (runtime, telemetry) = mock_runtime(config, false, false, false);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            let partition = session.graph().nodes().values().next().unwrap();
+            assert_eq!(crate::compiled_qnn_backend(partition), Some(backend));
+            let input =
+                Tensor::from_raw(dtype, vec![4, 1], &bytes(&[-1.0, 0.0, 1.0, 2.0])).unwrap();
+            let output = session.run(&[("x", &input)]).unwrap();
+            let scores: Vec<_> = if dtype == DataType::Float16 {
+                output[0]
+                    .as_bytes()
+                    .chunks_exact(2)
+                    .map(|b| half::f16::from_le_bytes(b.try_into().unwrap()).to_f32())
+                    .collect()
+            } else {
+                output[0].to_vec_f32()
+            };
+            assert_eq!(scores.len(), 12);
+            assert!(
+                (scores[0] - 0.731_058_6).abs() <= 0.0005,
+                "{dtype:?}: {scores:?}"
+            );
+            assert!((scores[0] + scores[1] - 1.0).abs() <= 0.0005);
+            assert_eq!(scores[2], 0.0);
+            assert!(
+                scores[3..9].iter().all(|x| x.is_nan()),
+                "{dtype:?}: {scores:?}"
+            );
+            assert_eq!(scores[9..], [1.0, 0.0, 0.0]);
             assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
         }
     }

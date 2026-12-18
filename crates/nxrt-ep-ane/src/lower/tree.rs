@@ -126,13 +126,7 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
         PostTransform::None => Ok(score),
         PostTransform::Softmax => b.soft_max(&score, 1).map_err(error),
         PostTransform::SoftmaxZero => {
-            let cutoff = nxrt_ep_ops::score_transform::SOFTMAX_ZERO_EPSILON;
-            let rounded = half::f16::from_f64(cutoff);
-            let cutoff = if rounded.to_f64() > cutoff {
-                half::f16::from_bits(rounded.to_bits() - 1).to_f64()
-            } else {
-                rounded.to_f64()
-            };
+            let cutoff = nxrt_ep_ops::score_transform::softmax_zero_f16_cutoff().to_f64();
             let positive = b.greater_than(&score, &scalar(cutoff)?).map_err(error)?;
             let negative = b.less_than(&score, &scalar(-cutoff)?).map_err(error)?;
             let below_inf = b

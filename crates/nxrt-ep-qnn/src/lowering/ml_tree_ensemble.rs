@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use nxrt_ep_ops::score_transform::{SOFTMAX_ZERO_EPSILON, softmax_zero_f16_cutoff};
 use nxrt_ep_ops::tree_ensemble::{Branch, Compare, Forest, PostTransform};
 use nxrt_ir::{DataType, Graph, Node};
 
@@ -86,17 +87,14 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     let post_transform = forest.post_transform();
     let within_budget = forest
         .postorder()
-        .try_fold(
-            forest.roots().len() + usize::from(post_transform != PostTransform::None),
-            |cost, (_, split)| {
-                let compares = match &split.compare {
-                    Compare::Threshold(..) => 1,
-                    Compare::Membership(values) => values.len(),
-                };
-                cost.checked_add(compares.checked_mul(2)?.checked_add(3)?)
-                    .filter(|&cost| cost <= MAX_OPS)
-            },
-        )
+        .try_fold(forest.roots().len(), |cost, (_, split)| {
+            let compares = match &split.compare {
+                Compare::Threshold(..) => 1,
+                Compare::Membership(values) => values.len(),
+            };
+            cost.checked_add(compares.checked_mul(2)?.checked_add(3)?)
+                .filter(|&cost| cost <= MAX_OPS)
+        })
         .is_some();
     if !within_budget
         || forest.leaves().len().saturating_mul(forest.targets()) > MAX_CONSTANT_SCORES
@@ -237,31 +235,36 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     match post_transform {
         PostTransform::None => {}
         PostTransform::Logistic => builder.emit("Sigmoid", vec![score], y, Vec::new()),
-        PostTransform::Softmax => builder.emit(
-            "Softmax",
-            vec![score],
-            y,
-            vec![
-                QnnParamSpec::ScalarU32 {
-                    name: "axis",
-                    value: 1,
-                },
-                QnnParamSpec::ScalarF32 {
-                    name: "beta",
-                    value: 1.0,
-                },
-            ],
-        ),
-        PostTransform::Probit | PostTransform::SoftmaxZero => {
+        PostTransform::Softmax => builder.emit("Softmax", vec![score], y, softmax_parameters()),
+        PostTransform::SoftmaxZero => builder.softmax_zero(score, y),
+        PostTransform::Probit => {
             return Err(unsupported(format!(
                 "TreeEnsemble {post_transform:?} is not implemented on QNN; select an EP with the requested score transform"
             )));
         }
     }
+    if builder.ops.len() > MAX_OPS {
+        return Err(unsupported(format!(
+            "tree and score transform exceed the QNN expansion budget of {MAX_OPS} ops; use a traversal-based EP"
+        )));
+    }
     Ok(LoweredUnit {
         consumed_nodes: vec![node.id()],
         ops: builder.ops,
     })
+}
+
+fn softmax_parameters() -> Vec<QnnParamSpec> {
+    vec![
+        QnnParamSpec::ScalarU32 {
+            name: "axis",
+            value: 1,
+        },
+        QnnParamSpec::ScalarF32 {
+            name: "beta",
+            value: 1.0,
+        },
+    ]
 }
 
 struct TreeOps<'a> {
@@ -273,6 +276,84 @@ struct TreeOps<'a> {
 }
 
 impl TreeOps<'_> {
+    fn softmax_zero(&mut self, score: LoweredTensor, output: LoweredTensor) {
+        let cutoff = if self.data_type == QNN_DATATYPE_FLOAT_16 {
+            softmax_zero_f16_cutoff().to_f64()
+        } else {
+            SOFTMAX_ZERO_EPSILON
+        };
+        let epsilon = self.constant("mask_cutoff".into(), 1, [cutoff]);
+        let neg_inf = self.constant("masked_score".into(), 1, [f64::NEG_INFINITY]);
+        let inf = self.constant("nonfinite_score".into(), 1, [f64::INFINITY]);
+        let nan = self.constant("invalid_row".into(), 1, [f64::NAN]);
+        let zero = self.constant("safe_row".into(), 1, [0.0]);
+
+        let magnitude = self.internal_op(
+            "ElementWiseAbs",
+            vec![score.clone()],
+            self.data_type,
+            self.targets,
+            Vec::new(),
+        );
+        let masked = self.internal_op(
+            "ElementWiseLessEqual",
+            vec![magnitude, epsilon],
+            QNN_DATATYPE_BOOL_8,
+            self.targets,
+            Vec::new(),
+        );
+        let logits = self.select(masked, neg_inf, score.clone());
+
+        // Mark NaN rows before reduction and keep invalid rows out of backend Softmax.
+        let has_nan = self.internal_op(
+            "ElementWiseNotEqual",
+            vec![score.clone(), score],
+            QNN_DATATYPE_BOOL_8,
+            self.targets,
+            Vec::new(),
+        );
+        let for_maximum = self.select(has_nan, inf.clone(), logits.clone());
+        let maximum = self.internal_op(
+            "ReduceMax",
+            vec![for_maximum],
+            self.data_type,
+            1,
+            vec![
+                QnnParamSpec::TensorU32 {
+                    name: "axes",
+                    dims: vec![1],
+                    values: vec![1],
+                },
+                QnnParamSpec::ScalarBool {
+                    name: "keep_dims",
+                    value: true,
+                },
+            ],
+        );
+        let magnitude = self.internal_op(
+            "ElementWiseAbs",
+            vec![maximum],
+            self.data_type,
+            1,
+            Vec::new(),
+        );
+        let valid = self.compare("ElementWiseLess", magnitude, inf);
+        let safe = self.select(valid.clone(), logits, zero);
+        let normalized = self.internal_op(
+            "Softmax",
+            vec![safe],
+            self.data_type,
+            self.targets,
+            softmax_parameters(),
+        );
+        self.emit(
+            "ElementWiseSelect",
+            vec![valid, normalized, nan],
+            output,
+            Vec::new(),
+        );
+    }
+
     fn name(&self, suffix: &str) -> String {
         format!("qnn_{}_tree_{suffix}", self.node.id().0)
     }

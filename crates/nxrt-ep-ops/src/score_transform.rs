@@ -3,6 +3,16 @@
 pub const PROBIT_SHADER: &str = include_str!("score_transform/probit.h");
 pub const SOFTMAX_ZERO_EPSILON: f64 = 1.0e-7;
 
+/// Greatest FP16 value that is still in the masked interval.
+pub fn softmax_zero_f16_cutoff() -> half::f16 {
+    let rounded = half::f16::from_f64(SOFTMAX_ZERO_EPSILON);
+    if rounded.to_f64() > SOFTMAX_ZERO_EPSILON {
+        half::f16::from_bits(rounded.to_bits() - 1)
+    } else {
+        rounded
+    }
+}
+
 pub(crate) fn softmax(scores: &mut [f64], zero_cutoff: Option<f64>) {
     let masked = |value: f64| zero_cutoff.is_some_and(|cutoff| value.abs() <= cutoff);
     let max = scores
