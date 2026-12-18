@@ -240,6 +240,47 @@ impl HipDevice {
     }
 }
 
+pub(crate) struct ImmutableAllocation {
+    device: Arc<HipDevice>,
+    address: NonNull<c_void>,
+}
+
+// SAFETY: the opaque allocation is initialized before publication, and
+// launches synchronize before relinquishing their borrow of the owner.
+unsafe impl Send for ImmutableAllocation {}
+// SAFETY: shared borrowers can only read the allocation.
+unsafe impl Sync for ImmutableAllocation {}
+
+impl ImmutableAllocation {
+    pub(crate) fn upload(device: Arc<HipDevice>, bytes: &[u8]) -> Result<Self> {
+        let address = device.allocate(bytes.len())?;
+        let allocation = Self { device, address };
+        // SAFETY: fresh, disjoint storage and live host bytes through completion.
+        unsafe {
+            allocation.device.copy(
+                bytes.as_ptr().cast(),
+                address.as_ptr(),
+                bytes.len(),
+                CopyKind::HostToDevice,
+            )
+        }?;
+        Ok(allocation)
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const c_void {
+        self.address.as_ptr().cast_const()
+    }
+}
+
+impl Drop for ImmutableAllocation {
+    fn drop(&mut self) {
+        // SAFETY: no synchronized launch can still borrow this allocation.
+        if let Err(error) = unsafe { self.device.free(self.address.as_ptr()) } {
+            tracing::error!(%error, "AMD GPU immutable allocation release failed");
+        }
+    }
+}
+
 pub(crate) struct HipKernel {
     device: Arc<HipDevice>,
     module: NonNull<c_void>,

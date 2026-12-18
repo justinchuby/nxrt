@@ -16,6 +16,7 @@ use crate::label_encoder;
 use crate::matmul::{self, MatMul};
 use crate::migraphx::Migraphx;
 use crate::rms_norm::{self, RmsNorm};
+use crate::tree_ensemble;
 use crate::{
     PackedGeometry,
     packed_get_rows::GetRows,
@@ -36,6 +37,7 @@ pub struct AmdGpuExecutionProvider {
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
     label_lookup_module: OnceLock<Result<Arc<HipKernel>>>,
+    tree_module: OnceLock<Result<Arc<HipKernel>>>,
 }
 
 impl AmdGpuExecutionProvider {
@@ -63,6 +65,7 @@ impl AmdGpuExecutionProvider {
             attention_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
             label_lookup_module: OnceLock::new(),
+            tree_module: OnceLock::new(),
         })
     }
 
@@ -215,6 +218,27 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
+        if tree_ensemble::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU TreeEnsemble compiler is unavailable: {error}"
+                ));
+            }
+            if let ([shape], [layout]) = (shapes, layouts)
+                && layout.strides.is_some()
+                && !nxrt_ir::as_static_shape(shape).is_some_and(|s| layout.is_contiguous(&s))
+            {
+                return KernelMatch::unsupported(
+                    "AMD GPU TreeEnsemble requires dense row-major inputs; materialize noncontiguous input before binding",
+                );
+            }
+            return match tree_ensemble::parse(node, opset)
+                .and_then(|forest| forest.geometry().admit(shapes, input_dtypes))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if label_encoder::matches(node) {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
@@ -331,6 +355,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             rms_norm::Spec::parse(node, opset)?;
         } else if label_encoder::matches(node) {
             label_encoder::parse(node, opset)?;
+        } else if tree_ensemble::matches(node) {
+            tree_ensemble::parse(node, opset)?;
         } else if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             PackedGeometry::from_node(node, opset)?;
         } else {
@@ -375,6 +401,14 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     &label_encoder::SOURCE,
                     c"label_encoder",
                 )?,
+                self.hip.clone(),
+                self.device,
+            )?));
+        }
+        if tree_ensemble::matches(node) {
+            return Ok(Box::new(tree_ensemble::Traversal::new(
+                tree_ensemble::parse(node, opset)?,
+                self.hip_kernel(&self.tree_module, &tree_ensemble::SOURCE, c"tree_ensemble")?,
                 self.hip.clone(),
                 self.device,
             )?));

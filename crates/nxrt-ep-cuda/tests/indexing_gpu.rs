@@ -56,7 +56,7 @@ fn tree_ensemble_ml5_cuda_preserves_missing_routes_and_sparse_scores() {
         )),
     ));
     for (name, data) in [
-        ("nodes_splits", &[0.0f32, 0.0][..]),
+        ("nodes_splits", &[f32::NAN, 0.0][..]),
         ("membership_values", &[0.0f32, 4.0, f32::NAN][..]),
         ("leaf_weights", &[5.0f32, -3.0, 1.0][..]),
     ] {

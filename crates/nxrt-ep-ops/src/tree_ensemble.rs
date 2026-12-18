@@ -4,6 +4,8 @@ use nxrt_ep_api::tensor::host::{checked_dense_byte_len, to_dense_bytes, write_de
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use nxrt_ir::{Attribute, DataType, Node};
 
+pub mod device;
+
 pub const DTYPES: &[DataType] = &[DataType::Float16, DataType::Float32, DataType::Float64];
 
 fn invalid(detail: impl std::fmt::Display) -> EpError {
@@ -275,14 +277,6 @@ impl Forest {
         self.aggregate == 1
     }
 
-    pub fn aggregate_function(&self) -> i64 {
-        self.aggregate
-    }
-
-    pub fn splits(&self) -> &[Split] {
-        &self.splits
-    }
-
     /// Visit each reachable interior split once, after its interior children.
     pub fn postorder(&self) -> impl Iterator<Item = (usize, &Split)> {
         self.postorder.iter().map(|&id| (id, &self.splits[id]))
@@ -500,6 +494,46 @@ mod tests {
             .execute(&[input.view()], &mut [result.view_mut()])
             .unwrap();
         assert_eq!(result.to_f32(), [5.0, 0.0, 0.0, -3.0, 5.0, 0.0]);
+    }
+
+    #[test]
+    fn device_binding_rejects_partially_overlapping_storage() {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+        use nxrt_ir::DeviceId;
+
+        let geometry = device::Fp32Forest::parse(&fixture()).unwrap().geometry();
+        let device = DeviceId::cpu();
+        let mut storage = [0.0f32; 6];
+        let base = storage.as_mut_ptr();
+        let mut output = TensorMut::new(
+            DevicePtrMut(base.cast()),
+            DataType::Float32,
+            &[2, 2],
+            &[2, 1],
+            device,
+        );
+        let input_at = |offset| {
+            TensorView::new(
+                DevicePtr(base.wrapping_add(offset).cast()),
+                DataType::Float32,
+                &[2, 1],
+                &[1, 1],
+                device,
+            )
+        };
+        assert!(
+            geometry
+                .validate_io(&input_at(3), &mut output, device)
+                .unwrap_err()
+                .to_string()
+                .contains("disjoint")
+        );
+        assert_eq!(
+            geometry
+                .validate_io(&input_at(4), &mut output, device)
+                .unwrap(),
+            [4, 1, 2]
+        );
     }
 
     #[test]

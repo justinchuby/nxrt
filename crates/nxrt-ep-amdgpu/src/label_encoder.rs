@@ -1,14 +1,13 @@
 //! Device-resident ONNX ML LabelEncoder lookup through HIPRTC.
 
 use std::ffi::c_void;
-use std::ptr::NonNull;
 use std::sync::{Arc, LazyLock};
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use nxrt_ep_ops::label_encoder::{NUMERIC_LOOKUP_SOURCE, NumericTable, validate_device_io};
 use nxrt_ir::{DataType, DeviceId, Node, Shape, TensorLayout};
 
-use crate::hip::{CopyKind, HipDevice, HipKernel, ptr_arg};
+use crate::hip::{HipDevice, HipKernel, ImmutableAllocation, ptr_arg};
 
 pub(crate) static SOURCE: LazyLock<String> = LazyLock::new(|| {
     format!("#define NXRT_LOOKUP_DEVICE __device__\n{NUMERIC_LOOKUP_SOURCE}{DISPATCH}\0")
@@ -68,30 +67,10 @@ pub(crate) fn admit(
     Ok(())
 }
 
-struct Dictionary {
-    hip: Arc<HipDevice>,
-    address: NonNull<c_void>,
-}
-
-// SAFETY: this opaque HIP allocation is written only before publication.
-// Borrowers launch synchronously on the retained device, and only the owner
-// frees it, after those borrows have ended.
-unsafe impl Send for Dictionary {}
-unsafe impl Sync for Dictionary {}
-
-impl Drop for Dictionary {
-    fn drop(&mut self) {
-        // SAFETY: no kernel can still borrow this table; HIP launches synchronize.
-        if let Err(error) = unsafe { self.hip.free(self.address.as_ptr()) } {
-            tracing::error!(%error, "AMD GPU LabelEncoder dictionary release failed");
-        }
-    }
-}
-
 pub(crate) struct Lookup {
     device: DeviceId,
     kernel: Arc<HipKernel>,
-    dictionary: Dictionary,
+    dictionary: ImmutableAllocation,
     entries: u64,
     key_dtype: DataType,
     value_dtype: DataType,
@@ -105,19 +84,7 @@ impl Lookup {
         hip: Arc<HipDevice>,
         device: DeviceId,
     ) -> Result<Self> {
-        let bytes = table.word_table_bytes();
-        let address = hip.allocate(bytes.len())?;
-        let dictionary = Dictionary { hip, address };
-        // SAFETY: this new HIP allocation owns a disjoint range as large as
-        // the host bytes, which stay live through the synchronous copy.
-        unsafe {
-            dictionary.hip.copy(
-                bytes.as_ptr().cast(),
-                address.as_ptr(),
-                bytes.len(),
-                CopyKind::HostToDevice,
-            )
-        }?;
+        let dictionary = ImmutableAllocation::upload(hip, &table.word_table_bytes())?;
         Ok(Self {
             device,
             kernel,
@@ -147,7 +114,7 @@ impl Kernel for Lookup {
         }
         let mut src = input.data_ptr::<c_void>();
         let mut dst = output.data_ptr_mut::<c_void>();
-        let mut table = self.dictionary.address.as_ptr();
+        let mut table = self.dictionary.as_ptr();
         let mut entries = self.entries;
         let mut key_width = self.key_dtype.byte_size() as i32;
         let mut value_width = self.value_dtype.byte_size() as i32;

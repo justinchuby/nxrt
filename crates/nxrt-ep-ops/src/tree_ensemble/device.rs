@@ -1,0 +1,182 @@
+//! Shared FP32 tree program and binding contract for CUDA and HIP.
+
+use nxrt_ep_api::{Result, TensorMut, TensorView};
+use nxrt_ir::{DataType, DeviceId, Node, Shape};
+
+use super::{Branch, Compare, Forest, invalid};
+
+pub const FP32_SOURCE: &str = include_str!("fp32_device.h");
+
+pub struct Fp32Forest {
+    forest: Forest,
+    geometry: Geometry,
+}
+
+#[derive(Clone, Copy)]
+pub struct Geometry {
+    targets: usize,
+    required_features: usize,
+}
+
+impl Fp32Forest {
+    pub fn parse(node: &Node) -> Result<Self> {
+        let forest = Forest::parse(node)?;
+        if forest.dtype() != DataType::Float32 {
+            return Err(invalid(
+                "GPU traversal requires Float32 tree weights and feature tensors",
+            ));
+        }
+        if forest
+            .splits
+            .iter()
+            .any(|split| u32::try_from(split.feature).is_err())
+        {
+            return Err(invalid(
+                "split feature IDs must fit the GPU program's 32-bit indices",
+            ));
+        }
+        let required_features = forest
+            .postorder()
+            .filter_map(|(_, split)| {
+                if matches!((split.yes, split.no), (Branch::Leaf(a), Branch::Leaf(b)) if a == b) {
+                    None
+                } else {
+                    Some(split.feature.saturating_add(1))
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        let geometry = Geometry {
+            targets: forest.targets,
+            required_features,
+        };
+        Ok(Self { forest, geometry })
+    }
+
+    pub fn geometry(&self) -> Geometry {
+        self.geometry
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        fn word(value: usize) -> Result<u32> {
+            u32::try_from(value).map_err(|_| {
+                invalid(
+                    "tree index or table offset is too large for GPU traversal; split the ensemble",
+                )
+            })
+        }
+        let forest = &self.forest;
+        let mut program = vec![word(forest.roots.len())?, forest.aggregate as u32, 0, 0, 0];
+        for &root in &forest.roots {
+            program.push(word(root)?);
+        }
+        program[2] = word(program.len())?;
+        let branch = |branch| -> Result<(u32, bool)> {
+            match branch {
+                Branch::Interior(index) => Ok((word(index)?, false)),
+                Branch::Leaf(index) => Ok((word(index)?, true)),
+            }
+        };
+        let mut membership = Vec::new();
+        for split in &forest.splits {
+            let (yes, yes_leaf) = branch(split.yes)?;
+            let (no, no_leaf) = branch(split.no)?;
+            let (mode, threshold, count) = match &split.compare {
+                Compare::Threshold(mode, threshold) => {
+                    (u32::from(*mode), (*threshold as f32).to_bits(), 0)
+                }
+                Compare::Membership(values) => {
+                    let offset = word(membership.len())?;
+                    membership.extend(values.iter().map(|&v| (v as f32).to_bits()));
+                    (6, offset, word(values.len())?)
+                }
+            };
+            program.extend([
+                word(split.feature)?,
+                mode,
+                u32::from(split.missing),
+                u32::from(yes_leaf) | (u32::from(no_leaf) << 1),
+                yes,
+                no,
+                threshold,
+                count,
+            ]);
+        }
+        program[3] = word(program.len())?;
+        for &(target, weight) in &forest.leaves {
+            program.extend([word(target)?, (weight as f32).to_bits()]);
+        }
+        program[4] = word(program.len())?;
+        word(program.len().saturating_add(membership.len()))?;
+        program.extend(membership);
+        Ok(program.into_iter().flat_map(u32::to_le_bytes).collect())
+    }
+}
+
+impl Geometry {
+    pub fn admit(self, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
+        if dtypes != [DataType::Float32] {
+            return Err(invalid("GPU traversal requires one Float32 input"));
+        }
+        if let [shape] = shapes
+            && !shape.is_empty()
+            && (shape.len() != 2
+                || shape[1]
+                    .as_static()
+                    .is_some_and(|width| width < self.required_features))
+        {
+            return Err(invalid(format_args!(
+                "GPU traversal requires rank-two [batch, features] and at least {} feature columns",
+                self.required_features
+            )));
+        }
+        Ok(())
+    }
+
+    /// Return the lane count, feature width, and target width for the device
+    /// entry point only when the views satisfy its dense, disjoint ABI.
+    pub fn validate_io(
+        self,
+        x: &TensorView<'_>,
+        y: &mut TensorMut<'_>,
+        device: DeviceId,
+    ) -> Result<[u64; 3]> {
+        let &[batch, features] = x.shape else {
+            return Err(invalid("input must be rank two [batch, features]"));
+        };
+        if features < self.required_features
+            || y.shape != [batch, self.targets]
+            || x.dtype != DataType::Float32
+            || y.dtype != DataType::Float32
+            || x.device != device
+            || y.device != device
+            || x.is_absent()
+            || y.is_absent()
+            || !x.is_contiguous()
+            || !y.is_contiguous()
+        {
+            return Err(invalid(format_args!(
+                "bind contiguous Float32 [batch, features] and [batch, {}] on {device:?} with at least {} features",
+                self.targets, self.required_features
+            )));
+        }
+        x.validate()?;
+        let lanes = y.validate()?;
+        if lanes != 0 {
+            let src = x.data_ptr::<f32>();
+            let dst = y.data_ptr_mut::<f32>();
+            let overlap = features != 0
+                && if src.addr() <= dst.addr() {
+                    dst.addr() - src.addr() < x.byte_size()
+                } else {
+                    src.addr() - dst.addr() < y.byte_size()
+                };
+            if overlap || (features != 0 && !src.is_aligned()) || !dst.is_aligned() {
+                return Err(invalid(
+                    "input and output must use disjoint, Float32-aligned storage",
+                ));
+            }
+        }
+        Ok([lanes as u64, features as u64, self.targets as u64])
+    }
+}
