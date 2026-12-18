@@ -14516,6 +14516,18 @@ fn check_linear_regressor(
         ),
         (
             floats(&[1], &[1.0])?,
+            3,
+            vec![-1000.0, -1001.0, 0.0],
+            None,
+            "SOFTMAX_ZERO",
+            vec![
+                1.0 / (1.0 + (-1.0f32).exp()),
+                1.0 / (1.0 + 1.0f32.exp()),
+                0.0,
+            ],
+        ),
+        (
+            floats(&[1], &[1.0])?,
             7,
             vec![0.0, 0.25, 0.5, 0.75, 1.0, -1.0, 2.0],
             None,
@@ -19251,6 +19263,62 @@ fn strict_test_builder() -> anyhow::Result<impl Fn(Graph) -> anyhow::Result<Infe
             .build()
             .map_err(anyhow::Error::from)
     })
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_softmax_zero_excludes_missing_target_scores() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut tree = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(3));
+    tree.attributes
+        .insert("post_transform".into(), Attribute::Int(3));
+    for (name, data) in [
+        ("tree_roots", vec![0, 1]),
+        ("nodes_featureids", vec![0, 0]),
+        ("nodes_truenodeids", vec![0, 1]),
+        ("nodes_falsenodeids", vec![2, 2]),
+        ("nodes_trueleafs", vec![1, 1]),
+        ("nodes_falseleafs", vec![1, 1]),
+        ("leaf_targetids", vec![0, 1, 2]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Tensor(TensorData::from_raw(DataType::Uint8, vec![2], vec![0, 0])),
+    );
+    for (name, values) in [
+        ("nodes_splits", &[0.0f32, 0.0][..]),
+        ("leaf_weights", &[-1000.0f32, -1001.0, 0.0][..]),
+    ] {
+        tree.attributes.insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float32,
+                vec![values.len()],
+                values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            )),
+        );
+    }
+    graph.insert_node(tree);
+    let mut session = strict_test_builder()?(graph)?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    let x = Tensor::from_f32(&[2, 1], &[0.0, 1.0])?;
+    let scores = session.run(&[("x", &x)])?[0].to_vec_f32();
+    assert_eq!(scores.len(), 6);
+    assert!((scores[0] - 1.0 / (1.0 + (-1.0f32).exp())).abs() <= 1e-6);
+    assert!((scores[0] + scores[1] - 1.0).abs() <= 1e-6);
+    assert_eq!(scores[2], 0.0);
+    assert!(scores[3..].iter().all(|score| score.is_nan()));
+    Ok(())
 }
 
 #[test]

@@ -97,6 +97,7 @@ pub enum PostTransform {
     None,
     Softmax,
     Logistic,
+    SoftmaxZero,
     Probit,
 }
 
@@ -134,6 +135,7 @@ impl Forest {
             0 => PostTransform::None,
             1 => PostTransform::Softmax,
             2 => PostTransform::Logistic,
+            3 => PostTransform::SoftmaxZero,
             4 => PostTransform::Probit,
             other => {
                 return Err(invalid(format_args!(
@@ -462,16 +464,15 @@ impl Kernel for Forest {
                         };
                     }
                 }
-                PostTransform::Softmax => {
-                    let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let mut sum = 0.0;
-                    for score in &mut scores {
-                        *score = (*score - max).exp();
-                        sum += *score;
-                    }
-                    for score in &mut scores {
-                        *score /= sum;
-                    }
+                PostTransform::Softmax => crate::score_transform::softmax(&mut scores, None),
+                PostTransform::SoftmaxZero => {
+                    let cutoff = crate::score_transform::SOFTMAX_ZERO_EPSILON;
+                    let cutoff = if self.dtype == DataType::Float64 {
+                        cutoff
+                    } else {
+                        f64::from(cutoff as f32)
+                    };
+                    crate::score_transform::softmax(&mut scores, Some(cutoff));
                 }
                 PostTransform::Probit => {
                     for score in &mut scores {
@@ -680,26 +681,28 @@ mod tests {
     #[test]
     fn softmax_normalizes_each_row_after_traversal() {
         let mut node = fixture();
-        node.attributes
-            .insert("post_transform".into(), Attribute::Int(1));
         node.attributes.insert(
             "leaf_weights".into(),
             Attribute::Tensor(TensorData::from_raw(
                 DataType::Float32,
                 vec![2],
-                [1000.0f32, 1000.0]
+                [1000.0f32, -1000.0]
                     .into_iter()
                     .flat_map(f32::to_le_bytes)
                     .collect(),
             )),
         );
-        let kernel = TreeEnsembleFactory.create(&node, &[]).unwrap();
         let input = Owned::f32(&[2, 1], &[0.0, f32::NAN]);
-        let mut output = Owned::f32(&[2, 2], &[f32::NAN; 4]);
-        kernel
-            .execute(&[input.view()], &mut [output.view_mut()])
-            .unwrap();
-        assert_eq!(output.to_f32(), [1.0, 0.0, 0.0, 1.0]);
+        for (transform, expected) in [(1, [1.0, 0.0, 1.0, 0.0]), (3, [1.0, 0.0, 0.0, 1.0])] {
+            node.attributes
+                .insert("post_transform".into(), Attribute::Int(transform));
+            let kernel = TreeEnsembleFactory.create(&node, &[]).unwrap();
+            let mut output = Owned::f32(&[2, 2], &[f32::NAN; 4]);
+            kernel
+                .execute(&[input.view()], &mut [output.view_mut()])
+                .unwrap();
+            assert_eq!(output.to_f32(), expected, "post_transform={transform}");
+        }
     }
 
     #[test]

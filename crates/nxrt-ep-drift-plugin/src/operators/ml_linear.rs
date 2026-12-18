@@ -13,7 +13,8 @@ use super::{
     Backend, DeviceGraph, diagnostic,
     lowering_binary::{ElementwiseOperation as Binary, Operation as BinaryOperation},
     ml_preprocess::feature_input,
-    region::builder::{Builder, ReductionPrimitive as Reduce, UnaryPrimitive as Unary, Value},
+    region::builder::{Builder, UnaryPrimitive as Unary, Value},
+    score_shader::row_shader,
     word_buffer::{WordInput, with_word_output},
 };
 
@@ -599,22 +600,7 @@ fn transform(builder: &mut Builder<'_>, data: Value, kind: i32) -> Result<Value>
     match kind {
         1 => builder.unary(data, Unary::Sigmoid),
         2 => builder.softmax(data),
-        3 => {
-            let maximum = builder.reduce(data, Reduce::Maximum, 8)?;
-            let exp = row_shader(
-                builder,
-                data,
-                Some((c"stat", maximum)),
-                "result[lane] = fabs(value[lane]) > 1.0e-7f ? exp(value[lane] - stat) : 0.0f;",
-            )?;
-            let sum = builder.reduce(exp, Reduce::Sum, 8)?;
-            row_shader(
-                builder,
-                exp,
-                Some((c"stat", sum)),
-                "result[lane] = stat == 0.0f ? ucl::Reinterpret<uint, float>(0x7fc00000u) : value[lane] / stat;",
-            )
-        }
+        3 => super::score_shader::softmax_zero(builder, data),
         4 => {
             let header = super::score_shader::probit_header();
             let cleanup = super::score_shader::PROBIT_CLEANUP;
@@ -624,33 +610,6 @@ fn transform(builder: &mut Builder<'_>, data: Value, kind: i32) -> Result<Value>
         _ => Ok(data),
     }
 }
-
-fn row_shader(
-    builder: &mut Builder<'_>,
-    data: Value,
-    stat: Option<(&'static std::ffi::CStr, Value)>,
-    expression: &str,
-) -> Result<Value> {
-    let mut inputs = vec![(c"data", data)];
-    let mut shader = String::from(TRANSFORM_START);
-    if let Some(stat) = stat {
-        inputs.push(stat);
-        shader.push_str("float stat = args.stat.Read(row, 0, 0).x;\n");
-    }
-    shader.push_str("for (int lane = 0; lane < 4; ++lane) {\n");
-    shader.push_str(expression);
-    shader.push_str("\n}\nargs.output.Write(result, row, 0, s);\n}\n");
-    builder.named_shader(inputs, data.shape(), &shader)
-}
-
-const TRANSFORM_START: &str = r#"
-MAIN_FUNCTION($0) {
-  int row = ucl::GetGlobalId<0>();
-  int s = ucl::GetGlobalId<2>();
-  if (row >= args.output.Width() || s >= args.output.Slices()) return;
-  float4 value = args.data.Read(row, 0, s);
-  float4 result = ucl::Init<float4>(0.0f);
-"#;
 
 const SQUARED_DISTANCES: &str = r#"
 MAIN_FUNCTION($0) {

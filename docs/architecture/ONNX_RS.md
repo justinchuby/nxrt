@@ -1071,8 +1071,11 @@ All of the tree execution profiles above accept `LOGISTIC` and `SOFTMAX` after
 aggregation. `SOFTMAX` normalizes across targets independently for each sample.
 CPU, CUDA, ROCm, and Drift also support native `PROBIT` using the portable
 inverse-normal approximation. It returns negative/positive infinity at
-probabilities 0/1 and NaN outside `[0, 1]`. ANE and QNN do not claim `PROBIT`,
-and `SOFTMAX_ZERO` remains unsupported for trees.
+probabilities 0/1 and NaN outside `[0, 1]`. ANE and QNN do not claim `PROBIT`.
+CPU, CUDA, ROCm, Drift, and the single-target ANE lowering also accept native
+`SOFTMAX_ZERO`. It excludes scores with magnitude at most `1e-7` from
+normalization, returns zero for masked scores in a valid row, and returns NaNs
+when the entire row is masked. QNN does not claim `SOFTMAX_ZERO`.
 
 The device-only ML lookup regressions are
 `label_encoder_ml5_cuda_tensor_values_preserve_exact_bits` in `indexing_gpu`,

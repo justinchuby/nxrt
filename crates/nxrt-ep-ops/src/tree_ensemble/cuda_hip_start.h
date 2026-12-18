@@ -17,6 +17,7 @@ using uint = unsigned int;
 #define NXRT_SCORE_NAN NXRT_TREE_REAL(0u, 0x7ff80000u)
 #define NXRT_SCORE_LOG(x) log(x)
 #define NXRT_SCORE_SQRT(x) sqrt(x)
+#define NXRT_TREE_ZERO_EPS 1.0e-7
 #else
 #define NXRT_TREE_VALUE float
 #define NXRT_TREE_REAL(lo, hi) __uint_as_float(lo)
@@ -28,6 +29,7 @@ using uint = unsigned int;
 #define NXRT_SCORE_NAN __uint_as_float(0x7fc00000u)
 #define NXRT_SCORE_LOG(x) logf(x)
 #define NXRT_SCORE_SQRT(x) sqrtf(x)
+#define NXRT_TREE_ZERO_EPS 1.0e-7f
 #endif
 #define NXRT_SCORE_VALUE NXRT_TREE_VALUE
 #define NXRT_SCORE_ISNAN(x) NXRT_TREE_NAN(x)

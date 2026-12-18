@@ -125,6 +125,31 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
     match forest.post_transform() {
         PostTransform::None => Ok(score),
         PostTransform::Softmax => b.soft_max(&score, 1).map_err(error),
+        PostTransform::SoftmaxZero => {
+            let cutoff = nxrt_ep_ops::score_transform::SOFTMAX_ZERO_EPSILON;
+            let rounded = half::f16::from_f64(cutoff);
+            let cutoff = if rounded.to_f64() > cutoff {
+                half::f16::from_bits(rounded.to_bits() - 1).to_f64()
+            } else {
+                rounded.to_f64()
+            };
+            let positive = b.greater_than(&score, &scalar(cutoff)?).map_err(error)?;
+            let negative = b.less_than(&score, &scalar(-cutoff)?).map_err(error)?;
+            let below_inf = b
+                .less_than(&score, &scalar(f64::INFINITY)?)
+                .map_err(error)?;
+            let above_neg_inf = b
+                .greater_than(&score, &scalar(f64::NEG_INFINITY)?)
+                .map_err(error)?;
+            let positive = b.logical_and(&positive, &below_inf).map_err(error)?;
+            let negative = b.logical_and(&negative, &above_neg_inf).map_err(error)?;
+            let one = scalar(1.0)?;
+            // ANE admits one target: its unmasked finite score normalizes to one.
+            let otherwise = b
+                .select(&negative, &one, &scalar(f64::NAN)?)
+                .map_err(error)?;
+            b.select(&positive, &one, &otherwise).map_err(error)
+        }
         PostTransform::Logistic => b.sigmoid(&score).map_err(error),
         PostTransform::Probit => Err(error(
             "TreeEnsemble PROBIT is not implemented on ANE; select an EP with an inverse-normal score transform",

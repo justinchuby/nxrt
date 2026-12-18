@@ -68,7 +68,7 @@ pub(super) fn prepare(node: &Node, opset: u64, backend: Arc<Backend>) -> Result<
     let table_words = extent(words.len())?;
     Ok(Box::new(Traversal {
         geometry: forest.geometry(),
-        softmax: forest.post_transform() == PostTransform::Softmax,
+        transform: forest.post_transform(),
         table_words,
         table: words.into_iter().map(|word| word as i32).collect(),
         backend,
@@ -78,7 +78,7 @@ pub(super) fn prepare(node: &Node, opset: u64, backend: Arc<Backend>) -> Result<
 
 struct Traversal {
     geometry: Geometry,
-    softmax: bool,
+    transform: PostTransform,
     table_words: i32,
     table: Vec<i32>,
     backend: Arc<Backend>,
@@ -95,7 +95,11 @@ impl Traversal {
     ) -> Result<DeviceGraph> {
         let grid = word_grid(lanes as usize);
         let [gx, gy, _] = grid;
-        let (packed_type, packed_value) = if self.softmax {
+        let rowwise = matches!(
+            self.transform,
+            PostTransform::Softmax | PostTransform::SoftmaxZero
+        );
+        let (packed_type, packed_value) = if rowwise {
             ("float4", "result")
         } else {
             ("int4", "ucl::Reinterpret<float, int>(result)")
@@ -147,12 +151,16 @@ MAIN_FUNCTION($0) {{
         let program = builder.word_constant([1, 1, 1, self.table_words], &self.table)?;
         let inputs = [(c"data", data), (c"program", program)];
         let flat = [1, 1, 1, lanes];
-        let output = if self.softmax {
+        let output = if rowwise {
             let scores = builder.named_shader_grid(inputs, flat, Some(grid), &source)?;
             let width = i32::try_from(targets)
                 .map_err(|_| error("target count exceeds GPU indexing limits"))?;
             let rows = builder.reshape(scores, [1, 1, lanes / width, width])?;
-            builder.softmax(rows)?
+            if self.transform == PostTransform::SoftmaxZero {
+                super::score_shader::softmax_zero(&mut builder, rows)?
+            } else {
+                builder.softmax(rows)?
+            }
         } else {
             builder.named_word_shader(inputs, flat, Some(grid), &source)?
         };

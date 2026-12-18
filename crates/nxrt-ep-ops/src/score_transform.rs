@@ -1,6 +1,28 @@
 //! Portable ONNX ML score transforms.
 
 pub const PROBIT_SHADER: &str = include_str!("score_transform/probit.h");
+pub const SOFTMAX_ZERO_EPSILON: f64 = 1.0e-7;
+
+pub(crate) fn softmax(scores: &mut [f64], zero_cutoff: Option<f64>) {
+    let masked = |value: f64| zero_cutoff.is_some_and(|cutoff| value.abs() <= cutoff);
+    let max = scores
+        .iter()
+        .copied()
+        .filter(|&value| !masked(value))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut sum = 0.0;
+    for score in scores.iter_mut() {
+        *score = if masked(*score) {
+            0.0
+        } else {
+            (*score - max).exp()
+        };
+        sum += *score;
+    }
+    for score in scores {
+        *score /= sum;
+    }
+}
 
 /// Approximate the inverse standard-normal CDF using the ONNX ML inverse-erf
 /// approximation. Preserve the mathematical endpoint and invalid-input values.
@@ -39,6 +61,21 @@ pub fn probit(probability: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masked_softmax_uses_only_active_scores_for_the_stabilizing_maximum() {
+        let cutoff = Some(SOFTMAX_ZERO_EPSILON);
+        let mut scores = [-1000.0, -1001.0, 0.0, SOFTMAX_ZERO_EPSILON];
+        softmax(&mut scores, cutoff);
+        assert!((scores[0] - 0.731_058_578_630_004_9).abs() < 1e-14);
+        assert!((scores[0] + scores[1] - 1.0).abs() < 1e-14);
+        assert_eq!(&scores[2..], &[0.0, 0.0]);
+
+        for mut invalid in [[0.0, -0.0, SOFTMAX_ZERO_EPSILON], [1.0, 0.0, f64::NAN]] {
+            softmax(&mut invalid, cutoff);
+            assert!(invalid.into_iter().all(f64::is_nan));
+        }
+    }
 
     #[test]
     fn probit_handles_endpoints_and_remains_resolved_in_both_probability_tails() {

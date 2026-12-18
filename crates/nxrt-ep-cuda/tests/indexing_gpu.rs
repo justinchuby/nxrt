@@ -221,13 +221,34 @@ fn tree_ensemble_ml5_cuda_preserves_missing_routes_and_sparse_scores() {
         &attrs,
     );
     assert_eq!(scores[0].len(), values.len() * 2 * size_of::<f32>());
-    for (row, input) in scores[0].chunks_exact(8).zip(values) {
+    for (row, &input) in scores[0].chunks_exact(8).zip(&values) {
         let lhs = f32::from_le_bytes(row[..4].try_into().unwrap());
         let rhs = f32::from_le_bytes(row[4..].try_into().unwrap());
         let delta: f32 = if input == 1.0 { 2.0 } else { 4.0 };
         let want = 1.0 / (1.0 + (-delta).exp());
         assert!((lhs - want).abs() <= 1.0e-6);
         assert!((lhs + rhs - 1.0).abs() <= 1.0e-6);
+    }
+    attrs.last_mut().unwrap().1 = Attribute::Int(3);
+    let scores = common::run_cuda(
+        &ep,
+        "TreeEnsemble",
+        "ai.onnx.ml",
+        5,
+        &inputs,
+        &outputs,
+        &attrs,
+    );
+    assert_eq!(scores[0].len(), values.len() * 2 * size_of::<f32>());
+    for (row, &input) in scores[0].chunks_exact(8).zip(&values) {
+        let lhs = f32::from_le_bytes(row[..4].try_into().unwrap());
+        let rhs = f32::from_le_bytes(row[4..].try_into().unwrap());
+        if input == 1.0 {
+            assert_eq!([lhs, rhs], [0.0, 1.0]);
+        } else {
+            assert!((lhs - 1.0 / (1.0 + (-4.0f32).exp())).abs() <= 1e-6);
+            assert!((lhs + rhs - 1.0).abs() <= 1e-6);
+        }
     }
 }
 
