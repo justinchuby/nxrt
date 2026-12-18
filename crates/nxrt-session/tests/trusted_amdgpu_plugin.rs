@@ -4,7 +4,7 @@ use nxrt_ep_api::abi::{
     PLUGIN_FUSED_OP, PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition,
     PluginPartitionArtifact,
 };
-use nxrt_ir::{DataType, DeviceType, Graph, Node, NodeId, static_shape};
+use nxrt_ir::{Attribute, DataType, DeviceType, Graph, Node, NodeId, static_shape};
 use nxrt_session::{DevicePreference, InferenceSession, SessionBuilder, SessionError, Tensor};
 use prost::Message;
 
@@ -132,6 +132,55 @@ fn standard_opset_conversion_routes_legacy_matmul_to_the_rocm_plugin()
             .build(),
         Err(SessionError::OpsetConversion { diagnostics }) if diagnostics.contains("unsupported after conversion")
     ));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_opset_conversion_routes_label_lookup_to_the_rocm_plugin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 2);
+    let x = graph.create_named_value("x", DataType::Int64, static_shape([4]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut label = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+    label.set_domain("ai.onnx.ml");
+    label.attributes.insert(
+        "keys_int64s".into(),
+        Attribute::Ints(vec![i64::MAX, i64::MIN, 7]),
+    );
+    label.attributes.insert(
+        "values_floats".into(),
+        Attribute::Floats(vec![1.0, -2.0, 3.0]),
+    );
+    graph.insert_node(label);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let node = session.graph().nodes().values().next().unwrap();
+    let artifact = node
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("compiled ROCm partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let x = Tensor::from_i64(&[4], &[i64::MIN, 7, 0, i64::MAX])?;
+    let result = session.run(&[("x", &x)])?;
+    assert_eq!(
+        result[0]
+            .to_vec_f32()
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>(),
+        [-2.0f32, 3.0, -0.0, 1.0].map(f32::to_bits),
+    );
     Ok(())
 }
 

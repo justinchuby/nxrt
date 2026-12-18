@@ -860,25 +860,26 @@ unsafe extern "C" fn mock_graph_execute(
     ctx.telemetry.lock().unwrap().graphs_executed += 1;
 
     let mut values: HashMap<String, Vec<f32>> = HashMap::new();
+    let mut int_values: HashMap<String, Vec<i32>> = HashMap::new();
     let mut shapes: HashMap<String, Vec<u32>> = HashMap::new();
 
-    // Load context static weights first, then graph static weights.
-    for (name, rec) in &ctx.context_tensors {
-        if !rec.static_bytes.is_empty() {
-            values.insert(
-                name.clone(),
-                read_f32_buf(&rec.static_bytes, rec.data_type, Some(rec)),
+    let mut load = |name: &str, bytes: &[u8], dtype, dims: &[u32], rec| {
+        if dtype == QNN_DATATYPE_INT_32 {
+            int_values.insert(
+                name.to_owned(),
+                bytes
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                    .collect(),
             );
-            shapes.insert(name.clone(), rec.dims.clone());
         }
-    }
-    for (name, rec) in &g.tensors {
+        values.insert(name.to_owned(), read_f32_buf(bytes, dtype, rec));
+        shapes.insert(name.to_owned(), dims.to_vec());
+    };
+    // Load context static weights first, then graph static weights.
+    for (name, rec) in ctx.context_tensors.iter().chain(&g.tensors) {
         if !rec.static_bytes.is_empty() {
-            values.insert(
-                name.clone(),
-                read_f32_buf(&rec.static_bytes, rec.data_type, Some(rec)),
-            );
-            shapes.insert(name.clone(), rec.dims.clone());
+            load(name, &rec.static_bytes, rec.data_type, &rec.dims, Some(rec));
         }
     }
 
@@ -897,15 +898,49 @@ unsafe extern "C" fn mock_graph_execute(
                 unsafe { std::slice::from_raw_parts(cb.data.cast::<u8>(), cb.dataSize as usize) }
             };
             let rec = g.tensors.get(&name);
-            values.insert(name.clone(), read_f32_buf(slice, v1.dataType, rec));
             let dims = unsafe { std::slice::from_raw_parts(v1.dimensions, v1.rank as usize) };
-            shapes.insert(name, dims.to_vec());
+            load(&name, slice, v1.dataType, dims, rec);
         }
     }
 
     // Execute core ops in topological order.
     for op in &g.ops {
         match op.op_type.as_str() {
+            "ElementWiseEqual"
+                if op
+                    .input_names
+                    .iter()
+                    .all(|name| int_values.contains_key(name)) =>
+            {
+                let a = &int_values[&op.input_names[0]];
+                let b = &int_values[&op.input_names[1]];
+                let mask = (0..a.len().max(b.len()))
+                    .map(|i| i32::from(a[i % a.len()] == b[i % b.len()]))
+                    .collect();
+                int_values.insert(op.output_names[0].clone(), mask);
+            }
+            "ElementWiseSelect"
+                if op
+                    .input_names
+                    .iter()
+                    .all(|name| int_values.contains_key(name)) =>
+            {
+                let mask = &int_values[&op.input_names[0]];
+                let yes = &int_values[&op.input_names[1]];
+                let no = &int_values[&op.input_names[2]];
+                let out = mask
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &choice)| {
+                        if choice != 0 {
+                            yes[i % yes.len()]
+                        } else {
+                            no[i % no.len()]
+                        }
+                    })
+                    .collect();
+                int_values.insert(op.output_names[0].clone(), out);
+            }
             "FullyConnected" => {
                 let a = &values[&op.input_names[0]];
                 let b = &values[&op.input_names[1]];
@@ -1042,18 +1077,23 @@ unsafe extern "C" fn mock_graph_execute(
             let name = unsafe { CStr::from_ptr(v1.name) }
                 .to_string_lossy()
                 .into_owned();
-            if let Some(vals) = values.get(&name) {
-                let rec = g.tensors.get(&name);
-                let bytes = write_f32_buf(vals, v1.dataType, rec);
-                let cb = unsafe { v1.__bindgen_anon_1.clientBuf };
-                if !cb.data.is_null() && bytes.len() <= cb.dataSize as usize {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            bytes.as_ptr(),
-                            cb.data.cast::<u8>(),
-                            bytes.len(),
-                        );
-                    }
+            let bytes = if v1.dataType == QNN_DATATYPE_INT_32
+                && let Some(vals) = int_values.get(&name)
+            {
+                vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+            } else if let Some(vals) = values.get(&name) {
+                write_f32_buf(vals, v1.dataType, g.tensors.get(&name))
+            } else {
+                continue;
+            };
+            let cb = unsafe { v1.__bindgen_anon_1.clientBuf };
+            if !cb.data.is_null() && bytes.len() <= cb.dataSize as usize {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        cb.data.cast::<u8>(),
+                        bytes.len(),
+                    );
                 }
             }
         }
@@ -1654,6 +1694,81 @@ mod tests {
         let vid = add_val(g, name, DataType::Float32, dims);
         set_inline_init(g, vid, DataType::Float32, dims.to_vec(), bytes);
         vid
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_label_encoder_converts_and_executes_exact_int32_on_qnn() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 4);
+        let x = add_val(&mut graph, "x", DataType::Int32, &[2, 2]);
+        let y = add_val(&mut graph, "y", DataType::Int32, &[2, 2]);
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        for (name, values) in [
+            ("keys_tensor", vec![i32::MIN, 16_777_217, i32::MIN]),
+            ("values_tensor", vec![1, i32::MAX, i32::MIN + 7]),
+            ("default_tensor", vec![-19]),
+        ] {
+            node.attributes.insert(
+                name.into(),
+                Attribute::Tensor(TensorData::from_raw(
+                    DataType::Int32,
+                    vec![values.len()],
+                    values.into_iter().flat_map(i32::to_le_bytes).collect(),
+                )),
+            );
+        }
+        graph.insert_node(node);
+        let bytes = |values: [i32; 4]| {
+            values
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let input = Tensor::from_raw(
+            DataType::Int32,
+            vec![2, 2],
+            &bytes([16_777_216, 16_777_217, i32::MIN, 0]),
+        )
+        .unwrap();
+        for config in [QnnConfig::htp(), QnnConfig::gpu()] {
+            let backend = config.backend;
+            let (runtime, telemetry) = mock_runtime(config, false, false, false);
+            let provider = QnnExecutionProvider::with_shared_context(
+                QnnSharedContext::new(runtime).unwrap(),
+                None,
+            );
+            let mut session = InferenceSession::builder()
+                .model_graph(graph.clone(), Default::default())
+                .execution_provider(Arc::new(provider))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            let partition = session.graph().nodes().values().next().unwrap();
+            assert_eq!(crate::compiled_qnn_backend(partition), Some(backend));
+            let result = session.run(&[("x", &input)]).unwrap();
+            assert_eq!(
+                result[0].as_bytes(),
+                bytes([-19, i32::MAX, i32::MIN + 7, -19])
+            );
+            let observed = telemetry.lock().unwrap();
+            assert_eq!(
+                observed.ops_added,
+                [
+                    "ElementWiseEqual",
+                    "ElementWiseSelect",
+                    "ElementWiseEqual",
+                    "ElementWiseSelect"
+                ]
+            );
+            assert_eq!(observed.graphs_executed, 1);
+        }
     }
 
     #[test]

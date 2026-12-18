@@ -1,4 +1,4 @@
-//! Pure standard ONNX opset 21–29 -> Qualcomm QNN (`qti.aisw`) operator lowering.
+//! Standard ONNX and ONNX ML -> Qualcomm QNN (`qti.aisw`) operator lowering.
 //!
 //! Deliberately supports **zero** `com.microsoft::MatMulNBits` and **zero**
 //! `com.microsoft::GroupQueryAttention` operators: models use standard ONNX opset 21–29
@@ -6,6 +6,7 @@
 //! quantized projections are fused internally inside [`qdq_fusion`].
 
 pub mod attention;
+mod ml_label_encoder;
 pub mod multimodal;
 pub mod qdq_fusion;
 
@@ -896,6 +897,10 @@ pub fn lower_standard_node(
         node.name.clone()
     };
 
+    if domain == "ai.onnx.ml" && op == "LabelEncoder" {
+        return ml_label_encoder::lower(backend, graph, node);
+    }
+
     // Explicitly reject Microsoft contrib ops per architectural contract.
     if domain == "com.microsoft" && matches!(op, "MatMulNBits" | "GroupQueryAttention") {
         return Err(QnnError::UnsupportedOp {
@@ -916,8 +921,7 @@ pub fn lower_standard_node(
             node: node_name,
             domain: domain.to_string(),
             op_type: op.to_string(),
-            reason: "only standard ONNX default-domain operators are lowered natively by QNN EP"
-                .into(),
+            reason: "QNN lowers only registered standard ONNX and ONNX ML operators".into(),
         });
     }
 

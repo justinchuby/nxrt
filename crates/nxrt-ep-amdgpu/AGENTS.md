@@ -12,4 +12,4 @@ Follow the repository [`RULES.md`](../../RULES.md).
 - Dynamic factory/ABI registration, CPU fallback, DirectML, model/container import, session orchestration, or serving policies.
 
 ## Dependency boundary
-- Depends downward on `nxrt-ep-api` and `nxrt-ir`. No production dependencies on peer EPs, `nxrt-session`, `nxrt-engine`, or application crates.
+- Depends downward on `nxrt-ep-api`, `nxrt-ep-ops`, and `nxrt-ir`. No production dependencies on peer EPs, `nxrt-session`, `nxrt-engine`, or application crates.

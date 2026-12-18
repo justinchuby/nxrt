@@ -7,9 +7,12 @@ use nxrt_ep_api::{
     EpError, HostKernelData, HostKernelInput, HostKernelOutput, Kernel, KernelFactory, Result,
     TensorMut, TensorView,
 };
-use nxrt_ir::{Attribute, DataType, Node, TensorData};
+use nxrt_ir::{Attribute, DataType, DeviceId, Node, TensorData};
 
 const OP: &str = "LabelEncoder";
+/// Scalar lookup source for device compilers. Define `NXRT_LOOKUP_DEVICE` to
+/// the device's function qualifier before compiling; no launch is included.
+pub const NUMERIC_LOOKUP_SOURCE: &str = include_str!("numeric_label_lookup.h");
 pub const DTYPES: &[DataType] = &[
     DataType::Float32,
     DataType::Float64,
@@ -48,6 +51,16 @@ pub struct NumericTable {
 }
 
 impl NumericTable {
+    /// Encode sorted 64-bit key/value pairs followed by the default row.
+    pub fn word_table_bytes(&self) -> Vec<u8> {
+        self.rows
+            .iter()
+            .copied()
+            .chain(std::iter::once((0, self.fallback)))
+            .flat_map(|(key, value)| key.to_le_bytes().into_iter().chain(value.to_le_bytes()))
+            .collect()
+    }
+
     /// Parse the same attributes as the portable Host kernel.
     pub fn parse(node: &Node, opset: u64) -> Result<Self> {
         let parsed = Table::parse(node, opset)?;
@@ -80,6 +93,52 @@ impl NumericTable {
             fallback: value(parsed.default_index),
         })
     }
+}
+
+/// Validate the input/output contract of the shared numeric device routine.
+pub fn validate_device_io(
+    input: &TensorView<'_>,
+    output: &mut TensorMut<'_>,
+    device: DeviceId,
+    key_dtype: DataType,
+    value_dtype: DataType,
+) -> Result<usize> {
+    if !matches!(key_dtype.byte_size(), 2 | 4 | 8)
+        || !matches!(value_dtype.byte_size(), 2 | 4 | 8)
+        || input.is_absent()
+        || output.is_absent()
+        || input.device != device
+        || output.device != device
+        || input.dtype != key_dtype
+        || output.dtype != value_dtype
+        || input.shape != output.shape
+        || !input.is_contiguous()
+        || !output.is_contiguous()
+    {
+        return Err(invalid(format_args!(
+            "bind contiguous {key_dtype:?} input and {value_dtype:?} output with the same shape on {device:?}"
+        )));
+    }
+    let elements = input.validate()?;
+    output.validate()?;
+    if elements != 0 {
+        let src = input.data_ptr::<u8>().addr();
+        let dst = output.data_ptr_mut::<u8>().addr();
+        let overlap = if src <= dst {
+            dst - src < input.byte_size()
+        } else {
+            src - dst < output.byte_size()
+        };
+        if overlap
+            || !src.is_multiple_of(key_dtype.byte_size())
+            || !dst.is_multiple_of(value_dtype.byte_size())
+        {
+            return Err(invalid(
+                "bind disjoint, element-aligned input and output storage",
+            ));
+        }
+    }
+    Ok(elements)
 }
 
 fn read_table(node: &Node, attrs: [&str; 4], opset: u64) -> Result<TensorData> {

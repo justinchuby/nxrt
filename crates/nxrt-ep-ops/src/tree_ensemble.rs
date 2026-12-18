@@ -374,8 +374,20 @@ impl Kernel for Forest {
                 *score = match self.aggregate {
                     0 => round(*score + weight / self.roots.len() as f64),
                     1 => round(*score + weight),
-                    2 => score.min(weight),
-                    3 => score.max(weight),
+                    2 => {
+                        if weight < *score {
+                            weight
+                        } else {
+                            *score
+                        }
+                    }
+                    3 => {
+                        if weight > *score {
+                            weight
+                        } else {
+                            *score
+                        }
+                    }
                     _ => unreachable!("validated aggregate"),
                 };
             }

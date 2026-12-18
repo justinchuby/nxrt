@@ -12,6 +12,7 @@ use nxrt_ir::{DataType, DeviceId, DeviceType, GraphView, Node, NodeIndex, Shape,
 use crate::attention::{self, Attention};
 use crate::hip::{CopyKind, HipDevice, HipKernel};
 use crate::hiprtc::HipRtc;
+use crate::label_encoder;
 use crate::matmul::{self, MatMul};
 use crate::migraphx::Migraphx;
 use crate::rms_norm::{self, RmsNorm};
@@ -34,6 +35,7 @@ pub struct AmdGpuExecutionProvider {
     packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
+    label_lookup_module: OnceLock<Result<Arc<HipKernel>>>,
 }
 
 impl AmdGpuExecutionProvider {
@@ -60,6 +62,7 @@ impl AmdGpuExecutionProvider {
             packed_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
+            label_lookup_module: OnceLock::new(),
         })
     }
 
@@ -212,6 +215,19 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
+        if label_encoder::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU LabelEncoder compiler is unavailable: {error}"
+                ));
+            }
+            return match label_encoder::parse(node, opset)
+                .and_then(|table| label_encoder::admit(&table, shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
@@ -272,34 +288,6 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
 
     fn supports_node(&self, view: &GraphView<'_>, index: NodeIndex, opset: u64) -> KernelMatch {
         let node = view.node(index);
-        if attention::matches(node) {
-            let inputs = view.node_inputs(index);
-            return self.supports_op(
-                node,
-                opset,
-                &inputs
-                    .iter()
-                    .map(|slot| {
-                        slot.map(|id| view.value(id).shape().to_vec())
-                            .unwrap_or_default()
-                    })
-                    .collect::<Vec<_>>(),
-                &inputs
-                    .iter()
-                    .map(|slot| {
-                        slot.map(|id| view.value(id).dtype())
-                            .unwrap_or(DataType::Undefined)
-                    })
-                    .collect::<Vec<_>>(),
-                &inputs
-                    .iter()
-                    .map(|slot| {
-                        slot.map(|id| view.value(id).layout.clone())
-                            .unwrap_or_default()
-                    })
-                    .collect::<Vec<_>>(),
-            );
-        }
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN
             && view.graph().opset_import("") != Some(crate::ONNX_OPSET)
         {
@@ -307,18 +295,28 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 "AMD GPU packed operators require an ONNX opset-29 model; use the standard conversion policy",
             );
         }
-        let [Some(a), Some(b)] = view.node_inputs(index) else {
-            return KernelMatch::unsupported(
-                "AMD GPU operator requires exactly two present inputs",
-            );
-        };
-        let inputs = [view.value(*a), view.value(*b)];
+        let inputs = view.node_inputs(index);
         self.supports_op(
             node,
             opset,
-            &inputs.map(|v| v.shape().to_vec()),
-            &inputs.map(|v| v.dtype()),
-            &inputs.map(|v| v.layout.clone()),
+            &inputs
+                .iter()
+                .map(|slot| {
+                    slot.map(|id| view.value(id).shape().to_vec())
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>(),
+            &inputs
+                .iter()
+                .map(|slot| slot.map_or(DataType::Undefined, |id| view.value(id).dtype()))
+                .collect::<Vec<_>>(),
+            &inputs
+                .iter()
+                .map(|slot| {
+                    slot.map(|id| view.value(id).layout.clone())
+                        .unwrap_or_else(TensorLayout::contiguous)
+                })
+                .collect::<Vec<_>>(),
         )
     }
 
@@ -331,6 +329,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             attention::Spec::parse(node, opset)?;
         } else if rms_norm::matches(node) {
             rms_norm::Spec::parse(node, opset)?;
+        } else if label_encoder::matches(node) {
+            label_encoder::parse(node, opset)?;
         } else if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             PackedGeometry::from_node(node, opset)?;
         } else {
@@ -366,6 +366,18 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 )?,
                 device: self.device,
             }));
+        }
+        if label_encoder::matches(node) {
+            return Ok(Box::new(label_encoder::Lookup::new(
+                label_encoder::parse(node, opset)?,
+                self.hip_kernel(
+                    &self.label_lookup_module,
+                    &label_encoder::SOURCE,
+                    c"label_encoder",
+                )?,
+                self.hip.clone(),
+                self.device,
+            )?));
         }
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             return match PackedGeometry::from_node(node, opset)? {

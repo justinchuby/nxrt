@@ -9,6 +9,8 @@ mod hip;
 #[cfg(target_os = "linux")]
 mod hiprtc;
 #[cfg(target_os = "linux")]
+mod label_encoder;
+#[cfg(target_os = "linux")]
 mod matmul;
 #[cfg(target_os = "linux")]
 mod migraphx;
@@ -36,6 +38,7 @@ pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
         || kernel.as_any().is::<packed_get_rows::GetRows>()
         || kernel.as_any().is::<attention::Attention>()
         || kernel.as_any().is::<rms_norm::RmsNorm>()
+        || kernel.as_any().is::<label_encoder::Lookup>()
 }
 
 #[cfg(target_os = "linux")]

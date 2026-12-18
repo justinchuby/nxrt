@@ -69,6 +69,73 @@ fn add_f16_init(g: &mut Graph, name: &str, dims: &[usize], vals: &[f32]) -> Valu
 
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and both HTP and Adreno GPU hardware"]
+fn ml_label_encoder_converts_and_runs_exact_int32_without_host_fallback() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 4);
+    let x = add_val(&mut graph, "x", DataType::Int32, &[1, 4]);
+    let y = add_val(&mut graph, "y", DataType::Int32, &[1, 4]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    let bytes = |values: &[i32]| {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    for (name, values) in [
+        ("keys_tensor", &[16_777_217, i32::MIN][..]),
+        ("values_tensor", &[i32::MAX, i32::MIN + 7][..]),
+        ("default_tensor", &[-19][..]),
+    ] {
+        node.attributes.insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Int32,
+                vec![values.len()],
+                bytes(values),
+            )),
+        );
+    }
+    graph.insert_node(node);
+    let input = Tensor::from_raw(
+        DataType::Int32,
+        vec![1, 4],
+        &bytes(&[16_777_216, 16_777_217, i32::MIN, 0]),
+    )
+    .unwrap();
+    for config in [QnnConfig::htp(), QnnConfig::gpu()] {
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(
+                config.with_library_dir(qnn_lib_dir()),
+            )))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap_or_else(|error| {
+                panic!("{backend:?} could not build converted LabelEncoder: {error}")
+            });
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].as_bytes(),
+            bytes(&[-19, i32::MAX, i32::MIN + 7, -19])
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and both HTP and Adreno GPU hardware"]
 fn legacy_add_converts_and_runs_without_host_fallback() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::{InferenceSession, Tensor};

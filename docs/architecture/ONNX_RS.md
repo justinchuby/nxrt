@@ -1010,15 +1010,31 @@ domain targets 5. Rust callers can choose `OpsetDomain::Ml` with
 `convert_domain`, and Python callers can specify `domain="ai.onnx.ml"`.
 An explicit conversion changes only the selected domain. A legacy
 `LabelEncoder` with implicit string classes is converted to explicit parallel
-key/value attributes. Float keys whose NaN or signed-zero matching would
-change are declined. Legacy `TreeEnsembleRegressor` converts to `TreeEnsemble`
-for Float32 single-target sums with no base values or post-transform.
-`TreeEnsembleClassifier` and other regressor variants are not converted yet.
+key/value attributes. If legacy NaN or signed-zero keys require bitwise
+matching, the converter uses integer keys with a standard ONNX `BitCast` when
+the graph imports standard opset 26 or newer. For legacy Float32 trees with one score contribution per
+leaf and no base values or post-transform, the converter handles regressor
+`SUM`, `MIN` and `MAX`. Classifiers with at least three INT64 labels and multiple
+observed class IDs become `TreeEnsemble`, `ArgMax`, and a label `Gather`. The
+classifier rewrite requires a standard ONNX import of at least 13. Binary
+score expansion, multi-contribution leaves, and other score profiles are not
+converted yet.
 Native CPU supports `LabelEncoder` on numeric and managed string tensors and
 `TreeEnsemble-5` with `post_transform=NONE`. Drift supports numerical label
-tables with 32-bit or 64-bit keys and values. CUDA registers device-resident
-16-, 32-, and 64-bit numerical label tables without Host execution. These operator capabilities are
-independent of the ability to convert their domain import.
+tables with 32-bit or 64-bit keys and values. CUDA and ROCm use the same
+device-side lookup for 16-, 32-, and 64-bit numeric tables. QNN can lower a
+static INT32-to-INT32 table of at most 32 distinct keys into comparisons and
+selections, subject to the backend's operation validation. Other lookup types
+are not claimed by QNN. These execution capabilities are independent of the
+ability to convert the ML opset import.
+
+The device-only ML lookup regressions are
+`label_encoder_ml5_cuda_tensor_values_preserve_exact_bits` in `indexing_gpu`,
+`ml_opset_conversion_routes_label_lookup_to_the_rocm_plugin` in
+`trusted_amdgpu_plugin`, and
+`ml_label_encoder_converts_and_runs_exact_int32_without_host_fallback` in
+`qnn_hardware`. Enable `gpu-tests` for CUDA, or run the ignored ROCm and QNN
+tests on their respective hardware.
 EPContext export retains its existing single-opset policy in automatic mode.
 Rewritten nodes are checked against the selected providers' kernel capability
 and, when needed, their source-graph partition claims before compilation. The

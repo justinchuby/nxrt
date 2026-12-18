@@ -150,11 +150,57 @@ fn strict_ml_only_session_converts_legacy_labels_in_both_directions() {
 }
 
 #[test]
-fn strict_ml_tree_regressor_upgrade_executes_branches_and_constant_tree() {
+fn strict_ml_float_label_upgrade_preserves_signed_zero_and_nan_payloads() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 26);
+    graph.set_opset_import("ai.onnx.ml", 2);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([6]));
+    let y = graph.create_named_value("y", DataType::Int64, static_shape([6]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut label = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+    label.set_domain("ai.onnx.ml");
+    let a = f32::from_bits(0x7fc0_0007);
+    let b = f32::from_bits(0xffc0_0008);
+    label.attributes.insert(
+        "keys_floats".into(),
+        Attribute::Floats(vec![0.0, -0.0, a, b]),
+    );
+    label.attributes.insert(
+        "values_int64s".into(),
+        Attribute::Ints(vec![11, 12, 21, 22]),
+    );
+    graph.insert_node(label);
+    let input = Tensor::from_f32(&[6], &[0.0, -0.0, a, b, f32::NAN, 1.0]).unwrap();
+    for (policy, version) in [("none", 2), ("strict", 5)] {
+        let mut session = InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .option("opset_conversion", policy)
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(version));
+        if policy == "strict" {
+            assert!(
+                session
+                    .graph()
+                    .nodes()
+                    .values()
+                    .any(|node| node.op_type == "BitCast")
+            );
+        }
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_i64(),
+            [11, 12, 21, 22, -1, -1]
+        );
+    }
+}
+
+#[test]
+fn strict_ml_tree_regressor_upgrade_executes_sparse_targets_and_constant_tree() {
     let mut graph = Graph::new();
     graph.set_opset_import("ai.onnx.ml", 3);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 1]));
-    let y = graph.create_named_value("y", DataType::Float32, static_shape([3, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([3, 2]));
     graph.add_input(x);
     graph.add_output(y);
     let mut node = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
@@ -168,12 +214,12 @@ fn strict_ml_tree_regressor_upgrade_executes_branches_and_constant_tree() {
         ("nodes_missing_value_tracks_true", vec![1, 0, 0, 0]),
         ("target_treeids", vec![0, 0, 1]),
         ("target_nodeids", vec![3, 4, 0]),
-        ("target_ids", vec![0, 0, 0]),
+        ("target_ids", vec![0, 1, 1]),
     ] {
         node.attributes.insert(name.into(), Attribute::Ints(data));
     }
     node.attributes
-        .insert("n_targets".into(), Attribute::Int(1));
+        .insert("n_targets".into(), Attribute::Int(2));
     node.attributes.insert(
         "nodes_modes".into(),
         Attribute::Strings(
@@ -190,6 +236,82 @@ fn strict_ml_tree_regressor_upgrade_executes_branches_and_constant_tree() {
         "target_weights".into(),
         Attribute::Floats(vec![-2.0, 4.0, 1.0]),
     );
+    let x = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
+    for (aggregate, expected) in [
+        ("SUM", [-2.0, 1.0, 0.0, 5.0, -2.0, 1.0]),
+        ("MIN", [-2.0, 1.0, f32::MAX, 1.0, -2.0, 1.0]),
+        ("MAX", [-2.0, 1.0, -f32::MAX, 4.0, -2.0, 1.0]),
+    ] {
+        let mut graph = graph.clone();
+        let mut node = node.clone();
+        node.attributes.insert(
+            "aggregate_function".into(),
+            Attribute::String(aggregate.as_bytes().to_vec()),
+        );
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert_eq!(
+            session.graph().nodes().values().next().unwrap().op_type,
+            "TreeEnsemble"
+        );
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            expected,
+            "{aggregate}"
+        );
+    }
+}
+
+#[test]
+fn strict_ml_tree_classifier_upgrade_preserves_scores_and_first_ties() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 13);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 1]));
+    let labels = graph.create_named_value("labels", DataType::Int64, static_shape([3]));
+    let scores = graph.create_named_value("scores", DataType::Float32, static_shape([3, 3]));
+    graph.add_input(x);
+    graph.set_outputs(vec![labels, scores]);
+    let mut node = Node::new(
+        NodeId(0),
+        "TreeEnsembleClassifier",
+        vec![Some(x)],
+        vec![labels, scores],
+    );
+    node.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0, 0, 0]),
+        ("nodes_nodeids", vec![0, 3, 4]),
+        ("nodes_featureids", vec![0, 0, 0]),
+        ("nodes_truenodeids", vec![3, 0, 0]),
+        ("nodes_falsenodeids", vec![4, 0, 0]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0]),
+        ("class_treeids", vec![0, 0]),
+        ("class_nodeids", vec![3, 4]),
+        ("class_ids", vec![2, 1]),
+        ("classlabels_int64s", vec![100, 300, 500]),
+    ] {
+        node.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    node.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Strings(
+            ["BRANCH_LEQ", "LEAF", "LEAF"]
+                .map(|s| s.as_bytes().to_vec())
+                .into(),
+        ),
+    );
+    node.attributes.insert(
+        "nodes_values".into(),
+        Attribute::Floats(vec![0.5, 0.0, 0.0]),
+    );
+    node.attributes
+        .insert("class_weights".into(), Attribute::Floats(vec![2.0, -4.0]));
     graph.insert_node(node);
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
@@ -197,14 +319,19 @@ fn strict_ml_tree_regressor_upgrade_executes_branches_and_constant_tree() {
         .build()
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
-    assert_eq!(
-        session.graph().nodes().values().next().unwrap().op_type,
-        "TreeEnsemble"
+    assert!(
+        session
+            .graph()
+            .nodes()
+            .values()
+            .any(|node| node.op_type == "TreeEnsemble")
     );
     let x = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
+    let values = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(values[0].to_vec_i64(), [500, 100, 500]);
     assert_eq!(
-        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
-        [-1.0, 5.0, -1.0]
+        values[1].to_vec_f32(),
+        [0., 0., 2., 0., -4., 0., 0., 0., 2.]
     );
 }
 
