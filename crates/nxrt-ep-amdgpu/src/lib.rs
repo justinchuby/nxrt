@@ -23,6 +23,8 @@ mod provider;
 #[cfg(target_os = "linux")]
 mod rms_norm;
 #[cfg(target_os = "linux")]
+mod rotary_phase;
+#[cfg(target_os = "linux")]
 mod tree_ensemble;
 
 #[cfg(target_os = "linux")]
@@ -41,6 +43,7 @@ pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
         || kernel.as_any().is::<attention::Attention>()
         || kernel.as_any().is::<rms_norm::RmsNorm>()
         || kernel.as_any().is::<label_encoder::Lookup>()
+        || kernel.as_any().is::<rotary_phase::RotaryPhase>()
         || kernel.as_any().is::<tree_ensemble::Traversal>()
 }
 
