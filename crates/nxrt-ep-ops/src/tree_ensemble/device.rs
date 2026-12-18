@@ -1,11 +1,17 @@
-//! Shared FP32 tree program and binding contract for CUDA and HIP.
+//! Shared FP32 tree program and binding contract for device traversals.
 
 use nxrt_ep_api::{Result, TensorMut, TensorView};
 use nxrt_ir::{DataType, DeviceId, Node, Shape};
 
 use super::{Branch, Compare, Forest, invalid};
 
-pub const FP32_SOURCE: &str = include_str!("fp32_device.h");
+pub const FP32_TRAVERSAL: &str = include_str!("fp32_traversal.h");
+pub const FP32_SOURCE: &str = concat!(
+    include_str!("fp32_cuda_hip_start.h"),
+    "\n",
+    include_str!("fp32_traversal.h"),
+    "\n    output[i] = result;\n  }\n}\n",
+);
 
 pub struct Fp32Forest {
     forest: Forest,
@@ -58,6 +64,18 @@ impl Fp32Forest {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
+        Ok(self
+            .encode_words()?
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect())
+    }
+
+    pub fn uses_average(&self) -> bool {
+        self.forest.aggregate == 0
+    }
+
+    pub fn encode_words(&self) -> Result<Vec<u32>> {
         fn word(value: usize) -> Result<u32> {
             u32::try_from(value).map_err(|_| {
                 invalid(
@@ -109,11 +127,15 @@ impl Fp32Forest {
         program[4] = word(program.len())?;
         word(program.len().saturating_add(membership.len()))?;
         program.extend(membership);
-        Ok(program.into_iter().flat_map(u32::to_le_bytes).collect())
+        Ok(program)
     }
 }
 
 impl Geometry {
+    pub fn targets(self) -> usize {
+        self.targets
+    }
+
     pub fn admit(self, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
         if dtypes != [DataType::Float32] {
             return Err(invalid("GPU traversal requires one Float32 input"));

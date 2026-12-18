@@ -175,6 +175,8 @@ mod tfidf;
 mod top_k;
 #[path = "operators/transpose.rs"]
 mod transpose;
+#[path = "operators/tree_ensemble.rs"]
+mod tree_ensemble;
 mod trilu_shader;
 mod unary_shader;
 #[path = "operators/unique.rs"]
@@ -1814,6 +1816,17 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
+        if tree_ensemble::matches(node) {
+            if let Err(error) = tree_ensemble::admit(node, opset, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: nxrt_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if node.is_default_domain() && node.op_type == tfidf::OP {
             if let Err(error) = tfidf::admit(node, opset, shapes, dtypes) {
                 return KernelMatch::unsupported(error.to_string());
@@ -2592,6 +2605,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if label_encoder::matches(node, opset) {
             return label_encoder::prepare(node, opset, Arc::clone(&self.backend));
+        }
+        if tree_ensemble::matches(node) {
+            return tree_ensemble::prepare(node, opset, Arc::clone(&self.backend));
         }
         if node.is_default_domain() && node.op_type == tfidf::OP && opset >= 9 {
             return tfidf::prepare(node, Arc::clone(&self.backend));

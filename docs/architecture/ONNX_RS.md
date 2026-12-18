@@ -1032,10 +1032,11 @@ ability to convert the ML opset import.
 ANE lowers a static FP16, single-tree, single-target `TreeEnsemble-5` with
 `SUM` to MIL. The generic ANE plugin also admits its supported standard FP16
 schemas at opset 29, including Sigmoid and unit-alpha Swish.
-CUDA and ROCm run FP32 `TreeEnsemble-5` with shared native device traversal.
-CUDA's `indexing_gpu` suite covers missing routes and sparse scores;
-the trusted ROCm plugin suite covers conversion from a legacy tree regressor
-and execution without Host fallback.
+CUDA, ROCm, and Drift share native FP32 `TreeEnsemble-5` traversal.
+Drift supports `SUM`, `MIN`, and `MAX`. Its traversal declines the native
+`AVERAGE` mode because it requires FP64 intermediates; a converted legacy
+`AVERAGE` instead uses `SUM` followed by `Div`. The Drift Metal and trusted
+ROCm plugin suites cover conversion from a legacy regressor without Host fallback.
 
 The device-only ML lookup regressions are
 `label_encoder_ml5_cuda_tensor_values_preserve_exact_bits` in `indexing_gpu`,

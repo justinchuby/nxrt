@@ -19255,6 +19255,86 @@ fn strict_test_builder() -> anyhow::Result<impl Fn(Graph) -> anyhow::Result<Infe
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_regression() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let batch = Dim::Symbolic(graph.intern_symbol("batch"));
+    let x = graph.create_named_value("x", DataType::Float32, vec![batch, Dim::Static(2)]);
+    let y = graph.create_named_value("y", DataType::Float32, vec![batch, Dim::Static(2)]);
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0, 0, 0, 1]),
+        ("nodes_nodeids", vec![0, 3, 4, 0]),
+        ("nodes_featureids", vec![1, 0, 0, 0]),
+        ("nodes_truenodeids", vec![3, 0, 0, 0]),
+        ("nodes_falsenodeids", vec![4, 0, 0, 0]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0, 0]),
+        ("target_treeids", vec![0, 0, 1]),
+        ("target_nodeids", vec![3, 4, 0]),
+        ("target_ids", vec![0, 1, 1]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(2));
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Strings(
+            ["BRANCH_LEQ", "LEAF", "LEAF", "LEAF"]
+                .map(|s| s.as_bytes().to_vec())
+                .into(),
+        ),
+    );
+    tree.attributes.insert(
+        "nodes_values".into(),
+        Attribute::Floats(vec![0.5, 0.0, 0.0, 0.0]),
+    );
+    tree.attributes.insert(
+        "target_weights".into(),
+        Attribute::Floats(vec![-2.0, 4.0, 1.0]),
+    );
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let provider = strict_provider(&path, &device)?;
+    let inputs = [9.0, 0.5, -9.0, 0.75, 0.0, f32::NAN];
+    for (aggregate, expected) in [
+        ("SUM", [-2.0, 1.0, 0.0, 5.0, -2.0, 1.0]),
+        ("MIN", [-2.0, 1.0, f32::MAX, 1.0, -2.0, 1.0]),
+        ("MAX", [-2.0, 1.0, -f32::MAX, 4.0, -2.0, 1.0]),
+    ] {
+        let mut graph = graph.clone();
+        let mut tree = tree.clone();
+        tree.attributes.insert(
+            "aggregate_function".into(),
+            Attribute::String(aggregate.as_bytes().to_vec()),
+        );
+        graph.insert_node(tree);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .option("opset_conversion", "strict")
+            .build()?;
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        for rows in [3, 1, 3] {
+            let input = Tensor::from_f32(&[rows, 2], &inputs[..rows * 2])?;
+            assert_eq!(
+                session.run(&[("x", &input)])?[0].to_vec_f32(),
+                expected[..rows * 2],
+                "{aggregate} with batch {rows}",
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_label_encoder_tensor_lookup() -> anyhow::Result<()> {
     let mut graph = Graph::new();
     graph.set_opset_import("ai.onnx.ml", 4);

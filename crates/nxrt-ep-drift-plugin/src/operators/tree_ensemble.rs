@@ -1,0 +1,190 @@
+use std::sync::{Arc, Mutex};
+
+use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use nxrt_ep_ops::tree_ensemble::device::{FP32_TRAVERSAL, Fp32Forest, Geometry};
+use nxrt_ir::{DataType, Node, Shape};
+
+use super::{
+    Backend, DeviceGraph, diagnostic,
+    region::builder::{Builder, word_grid},
+};
+
+pub(super) fn matches(node: &Node) -> bool {
+    node.domain() == "ai.onnx.ml" && node.op_type == "TreeEnsemble"
+}
+
+fn error(detail: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("ML Drift TreeEnsemble: {detail}"))
+}
+
+fn parse(node: &Node, opset: u64) -> Result<Fp32Forest> {
+    if opset != 5 || !node.overload.is_empty() || !cfg!(target_endian = "little") {
+        return Err(error(
+            "use the standard ML TreeEnsemble at opset 5 on a little-endian host",
+        ));
+    }
+    let forest = Fp32Forest::parse(node)?;
+    if forest.uses_average() {
+        return Err(error(
+            "AVERAGE needs the FP64 intermediate used by the reference traversal; select an EP with FP64 arithmetic",
+        ));
+    }
+    Ok(forest)
+}
+
+fn extent(count: usize) -> Result<i32> {
+    i32::try_from(count)
+        .ok()
+        .filter(|&n| n <= i32::MAX - 3)
+        .ok_or_else(|| error("dense tree buffers exceed GPU indexing limits; reduce the batch or split the ensemble"))
+}
+
+fn word_count(rows: usize, columns: usize) -> Result<i32> {
+    extent(rows.checked_mul(columns).ok_or_else(|| {
+        error("tree buffer dimensions overflow; reduce the batch or split the ensemble")
+    })?)
+}
+
+pub(super) fn admit(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
+    let geometry = parse(node, opset)?.geometry();
+    geometry.admit(shapes, dtypes)?;
+    if let [shape] = shapes
+        && let [batch, features] = shape.as_slice()
+        && let Some(rows) = batch.as_static()
+    {
+        word_count(rows, geometry.targets())?;
+        if let Some(width) = features.as_static() {
+            word_count(rows, width)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn prepare(node: &Node, opset: u64, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
+    let forest = parse(node, opset)?;
+    let words = forest.encode_words()?;
+    let table_words = extent(words.len())?;
+    Ok(Box::new(Traversal {
+        geometry: forest.geometry(),
+        table_words,
+        table: words.into_iter().map(|word| word as i32).collect(),
+        backend,
+        cached: Mutex::new(None),
+    }))
+}
+
+struct Traversal {
+    geometry: Geometry,
+    table_words: i32,
+    table: Vec<i32>,
+    backend: Arc<Backend>,
+    cached: Mutex<Option<([u64; 2], DeviceGraph)>>,
+}
+
+impl Traversal {
+    fn compile(
+        &self,
+        input_words: i32,
+        lanes: i32,
+        features: u64,
+        targets: u64,
+    ) -> Result<DeviceGraph> {
+        let grid = word_grid(lanes as usize);
+        let [gx, gy, _] = grid;
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  #define NXRT_TREE_WORD(i) ucl::Reinterpret<int, uint>(args.program.Read(0, 0, ucl::Convert<int>((i) / 4u))[(i) % 4u])
+  #define NXRT_TREE_INPUT(i) args.data.Read(0, 0, ucl::Convert<int>((i) / 4u))[(i) % 4u]
+  #define NXRT_TREE_FEATURE(i) ucl::Reinterpret<int, uint>(NXRT_TREE_INPUT(row * {features}u + (i)))
+  #define NXRT_TREE_FLOAT(i) ucl::Reinterpret<uint, float>(i)
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= {gx} || y >= {gy}) return;
+  int slice = (ucl::GetGlobalId<2>() * {gy} + y) * {gx} + x;
+  if (slice >= args.output.Slices()) return;
+  int4 packed = ucl::Init<int4>(0);
+  for (int j = 0; j < 4; ++j) {{
+    int i = slice * 4 + j;
+    if (i >= {lanes}) break;
+    uint row = ucl::Reinterpret<int, uint>(i) / {targets}u;
+    uint target = ucl::Reinterpret<int, uint>(i) % {targets}u;
+    {FP32_TRAVERSAL}
+    packed[j] = ucl::Reinterpret<float, int>(result);
+  }}
+  args.output.Write(packed, 0, 0, slice);
+  #undef NXRT_TREE_WORD
+  #undef NXRT_TREE_INPUT
+  #undef NXRT_TREE_FEATURE
+  #undef NXRT_TREE_FLOAT
+}}
+"#,
+        );
+        let mut builder = Builder::new(&self.backend.builder_api)?;
+        let data = builder.word_input([1, 1, 1, input_words.max(1)])?;
+        let program = builder.word_constant([1, 1, 1, self.table_words], &self.table)?;
+        let output = builder.named_word_shader(
+            [(c"data", data), (c"program", program)],
+            [1, 1, 1, lanes],
+            Some(grid),
+            &source,
+        )?;
+        Ok(DeviceGraph {
+            handle: builder.finish(&[output])?,
+            backend: Arc::clone(&self.backend),
+        })
+    }
+}
+
+impl Kernel for Traversal {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
+    fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        let ([input], [output]) = (inputs, outputs) else {
+            return Err(error("bind one input and one output"));
+        };
+        if !input.device.is_host_accessible() {
+            return Err(error("bind host-accessible buffers for the Drift graph"));
+        }
+        let [lanes, features, targets] = self.geometry.validate_io(input, output, input.device)?;
+        if lanes == 0 {
+            return Ok(());
+        }
+        let input_words = extent(input.numel())?;
+        let key = [lanes, features];
+        let mut cached = self
+            .cached
+            .lock()
+            .map_err(|_| error("compiled graph lock is poisoned"))?;
+        if cached.as_ref().is_none_or(|(shape, _)| *shape != key) {
+            let graph = self.compile(input_words, extent(lanes as usize)?, features, targets)?;
+            *cached = Some((key, graph));
+        }
+        let (_, graph) = cached
+            .as_ref()
+            .ok_or_else(|| error("compiled graph is missing"))?;
+        let dummy = 0u32;
+        let source = if input_words == 0 {
+            &raw const dummy
+        } else {
+            input.data_ptr::<u32>()
+        };
+        let destination = output.data_ptr_mut::<u32>();
+        let mut diagnostic_buffer = [0; 1024];
+        // SAFETY: the aligned, disjoint buffers cover the exact compiled shapes.
+        // With zero features, only constant trees are legal and a dummy word backs the input.
+        let code = unsafe {
+            graph.handle.run(
+                &[source.cast()],
+                &[destination.cast()],
+                &mut diagnostic_buffer,
+            )
+        };
+        if code != 0 {
+            return Err(diagnostic("execute TreeEnsemble", &diagnostic_buffer));
+        }
+        Ok(())
+    }
+}
