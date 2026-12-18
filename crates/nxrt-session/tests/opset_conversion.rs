@@ -268,6 +268,68 @@ fn strict_ml_tree_regressor_upgrade_executes_sparse_targets_and_constant_tree() 
 }
 
 #[test]
+fn strict_ml_tree_leaf_votes_keep_order_and_average_original_trees() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 13);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([3, 2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0, 0, 0, 1]),
+        ("nodes_nodeids", vec![0, 1, 2, 0]),
+        ("nodes_featureids", vec![0, 0, 0, 0]),
+        ("nodes_truenodeids", vec![1, 0, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0, 0]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0, 0]),
+        ("target_treeids", vec![0, 0, 0, 0, 0, 1]),
+        ("target_nodeids", vec![1, 1, 1, 1, 2, 0]),
+        ("target_ids", vec![0, 0, 0, 1, 0, 1]),
+    ] {
+        node.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    node.attributes
+        .insert("n_targets".into(), Attribute::Int(2));
+    node.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Strings(
+            ["BRANCH_LEQ", "LEAF", "LEAF", "LEAF"]
+                .map(|s| s.as_bytes().to_vec())
+                .into(),
+        ),
+    );
+    node.attributes.insert(
+        "nodes_values".into(),
+        Attribute::Floats(vec![0.5, 0.0, 0.0, 0.0]),
+    );
+    node.attributes.insert(
+        "target_weights".into(),
+        Attribute::Floats(vec![16_777_216.0, 1.0, -16_777_216.0, 4.0, 8.0, 6.0]),
+    );
+    node.attributes.insert(
+        "aggregate_function".into(),
+        Attribute::String(b"AVERAGE".to_vec()),
+    );
+    node.attributes
+        .insert("base_values".into(), Attribute::Floats(vec![0.5, -1.0]));
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    let x = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [0.5, 4.0, 4.5, 2.0, 0.5, 4.0],
+    );
+}
+
+#[test]
 fn strict_ml_tree_classifier_upgrade_preserves_scores_and_first_ties() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 13);
@@ -291,9 +353,9 @@ fn strict_ml_tree_classifier_upgrade_preserves_scores_and_first_ties() {
         ("nodes_truenodeids", vec![3, 0, 0]),
         ("nodes_falsenodeids", vec![4, 0, 0]),
         ("nodes_missing_value_tracks_true", vec![1, 0, 0]),
-        ("class_treeids", vec![0, 0]),
-        ("class_nodeids", vec![3, 4]),
-        ("class_ids", vec![2, 1]),
+        ("class_treeids", vec![0, 0, 0]),
+        ("class_nodeids", vec![3, 3, 4]),
+        ("class_ids", vec![2, 0, 1]),
         ("classlabels_int64s", vec![100, 300, 500]),
     ] {
         node.attributes.insert(name.into(), Attribute::Ints(data));
@@ -310,8 +372,10 @@ fn strict_ml_tree_classifier_upgrade_preserves_scores_and_first_ties() {
         "nodes_values".into(),
         Attribute::Floats(vec![0.5, 0.0, 0.0]),
     );
-    node.attributes
-        .insert("class_weights".into(), Attribute::Floats(vec![2.0, -4.0]));
+    node.attributes.insert(
+        "class_weights".into(),
+        Attribute::Floats(vec![2.0, 1.0, -4.0]),
+    );
     graph.insert_node(node);
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
@@ -331,7 +395,7 @@ fn strict_ml_tree_classifier_upgrade_preserves_scores_and_first_ties() {
     assert_eq!(values[0].to_vec_i64(), [500, 100, 500]);
     assert_eq!(
         values[1].to_vec_f32(),
-        [0., 0., 2., 0., -4., 0., 0., 0., 2.]
+        [1., 0., 2., 0., -4., 0., 1., 0., 2.]
     );
 }
 

@@ -1012,13 +1012,15 @@ An explicit conversion changes only the selected domain. A legacy
 `LabelEncoder` with implicit string classes is converted to explicit parallel
 key/value attributes. If legacy NaN or signed-zero keys require bitwise
 matching, the converter uses integer keys with a standard ONNX `BitCast` when
-the graph imports standard opset 26 or newer. For legacy Float32 trees with one score contribution per
-leaf and no base values or post-transform, the converter handles regressor
-`SUM`, `MIN` and `MAX`. Classifiers with at least three INT64 labels and multiple
-observed class IDs become `TreeEnsemble`, `ArgMax`, and a label `Gather`. The
-classifier rewrite requires a standard ONNX import of at least 13. Binary
-score expansion, multi-contribution leaves, and other score profiles are not
-converted yet.
+the graph imports standard opset 26 or newer. Legacy Float32 tree rewrites
+preserve the order of multiple votes at each leaf. Regressors support `SUM`,
+`MIN`, `MAX`, and `AVERAGE`; averaging divides once by the original tree
+count. Regressor base values and averaging use standard-domain operators
+and require an `ai.onnx` import of at least 13. Classifiers with at least
+three INT64 labels and multiple observed class IDs become `TreeEnsemble`,
+`ArgMax`, and a label `Gather`, also requiring a standard import of at least
+13. Binary score expansion, classifier base values, and post-transforms
+are not converted yet.
 Native CPU supports `LabelEncoder` on numeric and managed string tensors and
 `TreeEnsemble-5` with `post_transform=NONE`. Drift supports numerical label
 tables with 32-bit or 64-bit keys and values. CUDA and ROCm use the same
@@ -1027,6 +1029,12 @@ static INT32-to-INT32 table of at most 32 distinct keys into comparisons and
 selections, subject to the backend's operation validation. Other lookup types
 are not claimed by QNN. These execution capabilities are independent of the
 ability to convert the ML opset import.
+ANE lowers a static FP16, single-tree, single-target `TreeEnsemble-5` with
+`SUM` to MIL. The generic ANE plugin also admits its supported standard FP16
+schemas at opset 29, including Sigmoid and unit-alpha Swish.
+CUDA registers numeric FP32 `TreeEnsemble-5` with native device traversal.
+The `tree_ensemble_ml5_cuda_preserves_missing_routes_and_sparse_scores`
+regression exercises it in `indexing_gpu`.
 
 The device-only ML lookup regressions are
 `label_encoder_ml5_cuda_tensor_values_preserve_exact_bits` in `indexing_gpu`,

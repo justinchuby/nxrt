@@ -72,35 +72,38 @@ fn flag(value: i64, name: &str) -> Result<bool> {
 }
 
 #[derive(Clone, Copy)]
-enum Branch {
+pub enum Branch {
     Interior(usize),
     Leaf(usize),
 }
 
-enum Compare {
+pub enum Compare {
     Threshold(u8, f64),
     Membership(Vec<f64>),
 }
 
-struct Split {
-    feature: usize,
-    compare: Compare,
-    missing: bool,
-    yes: Branch,
-    no: Branch,
+pub struct Split {
+    pub feature: usize,
+    pub compare: Compare,
+    pub missing: bool,
+    pub yes: Branch,
+    pub no: Branch,
 }
 
-struct Forest {
+/// A checked TreeEnsemble-5 program shared by native host execution and EP
+/// lowering. Indices in all child and root references are validated.
+pub struct Forest {
     dtype: DataType,
     roots: Vec<usize>,
     splits: Vec<Split>,
     leaves: Vec<(usize, f64)>,
     targets: usize,
     aggregate: i64,
+    postorder: Vec<usize>,
 }
 
 impl Forest {
-    fn parse(node: &Node) -> Result<Self> {
+    pub fn parse(node: &Node) -> Result<Self> {
         if !matches!(node.inputs(), [Some(_)]) || !matches!(node.outputs(), [Some(_)]) {
             return Err(invalid("bind exactly one input and output tensor"));
         }
@@ -219,11 +222,13 @@ impl Forest {
             return Err(invalid("tree_roots must not be empty"));
         }
         let mut marks = vec![0; splits.len()];
+        let mut postorder = Vec::new();
         for &root in &roots {
             let mut work = vec![(root, false)];
             while let Some((id, exit)) = work.pop() {
                 if exit {
                     marks[id] = 2;
+                    postorder.push(id);
                 } else if marks[id] == 1 {
                     return Err(invalid(format_args!(
                         "cycle detected at interior node {id}"
@@ -246,7 +251,41 @@ impl Forest {
             leaves,
             targets,
             aggregate,
+            postorder,
         })
+    }
+
+    pub fn dtype(&self) -> DataType {
+        self.dtype
+    }
+
+    pub fn roots(&self) -> &[usize] {
+        &self.roots
+    }
+
+    pub fn leaves(&self) -> &[(usize, f64)] {
+        &self.leaves
+    }
+
+    pub fn targets(&self) -> usize {
+        self.targets
+    }
+
+    pub fn sums(&self) -> bool {
+        self.aggregate == 1
+    }
+
+    pub fn aggregate_function(&self) -> i64 {
+        self.aggregate
+    }
+
+    pub fn splits(&self) -> &[Split] {
+        &self.splits
+    }
+
+    /// Visit each reachable interior split once, after its interior children.
+    pub fn postorder(&self) -> impl Iterator<Item = (usize, &Split)> {
+        self.postorder.iter().map(|&id| (id, &self.splits[id]))
     }
 
     fn leaf(&self, root: usize, sample: &[f64]) -> Result<(usize, f64)> {

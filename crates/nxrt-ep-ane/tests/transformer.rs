@@ -2,7 +2,8 @@
 use half::f16;
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{
-    DataType::Float16, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
+    Attribute, DataType, DataType::Float16, Graph, Node, NodeId, TensorData, ValueId, WeightRef,
+    static_shape,
 };
 use nxrt_session::{
     InferenceSession, PluginExecutionProvider, Tensor,
@@ -82,6 +83,135 @@ fn transformer<const M: usize, const D: usize>() -> (Graph, Vec<f16>) {
 fn strict_transformer() -> Result<(), Box<dyn std::error::Error>> {
     compare::<64, 128>()?;
     compare::<256, 256>()
+}
+
+#[test]
+#[ignore = "requires Apple Silicon, IOSurface access and NXRT_ANE_PLUGIN"]
+fn strict_opset_upgrade_executes_activations_on_ane() -> Result<(), Box<dyn std::error::Error>> {
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let provider = Arc::new(PluginExecutionProvider::new(
+        NativePluginSpec::host(
+            std::env::var("NXRT_ANE_PLUGIN")?.into(),
+            Some("ane".into()),
+            "ane",
+            "ane",
+            Default::default(),
+            HostPluginPlacement::Exclusive,
+        )?,
+        cpu,
+    )?);
+    let x_data = [-2.0f32, -0.5, 0.0, 2.0].repeat(16);
+    let data = x_data
+        .iter()
+        .copied()
+        .map(f16::from_f32)
+        .collect::<Vec<_>>();
+    for (name, source) in [("Sigmoid", 13), ("Swish", 24)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", source);
+        let dims = [1, x_data.len()];
+        let x = g.create_named_value("x", Float16, static_shape(dims));
+        g.add_input(x);
+        let y = op(&mut g, name, &[x], dims);
+        g.add_output(y);
+        let mut session = InferenceSession::builder()
+            .model_graph(g, Default::default())
+            .execution_provider(provider.clone())
+            .option("opset_conversion", "strict")
+            .build()?;
+        assert_eq!(session.graph().opset_import(""), Some(29));
+        assert_eq!(session.graph().num_nodes(), 1);
+        assert!(session.graph().nodes().values().all(is_plugin_fused_node));
+        let tensor = Tensor::from_raw(Float16, dims.to_vec(), bytemuck::cast_slice(&data))?;
+        let actual = session.run(&[("x", &tensor)])?;
+        let payload = actual[0].as_bytes();
+        assert_eq!(payload.len(), 2 * x_data.len());
+        for (&input, bytes) in x_data.iter().zip(payload.chunks_exact(2)) {
+            let gate = 1.0 / (1.0 + (-input).exp());
+            let expected = if name == "Swish" { input * gate } else { gate };
+            let observed = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
+            assert!(
+                (observed - expected).abs() <= 0.007,
+                "{name}({input}): {observed} != {expected}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Apple Silicon, IOSurface access and NXRT_ANE_PLUGIN"]
+fn strict_ml_tree_ensemble_executes_on_ane() -> Result<(), Box<dyn std::error::Error>> {
+    let provider = Arc::new(PluginExecutionProvider::new(
+        NativePluginSpec::host(
+            std::env::var("NXRT_ANE_PLUGIN")?.into(),
+            Some("ane".into()),
+            "ane",
+            "ane",
+            Default::default(),
+            HostPluginPlacement::Exclusive,
+        )?,
+        Arc::new(CpuExecutionProvider::new()?),
+    )?);
+    let mut g = Graph::new();
+    g.set_opset_import("ai.onnx.ml", 5);
+    let x = g.create_named_value("x", Float16, static_shape([4, 2]));
+    let y = g.create_named_value("y", Float16, static_shape([4, 1]));
+    g.add_input(x);
+    g.add_output(y);
+    let mut node = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes
+        .insert("n_targets".into(), Attribute::Int(1));
+    for (name, data) in [
+        ("tree_roots", vec![0]),
+        ("nodes_featureids", vec![1]),
+        ("nodes_truenodeids", vec![0]),
+        ("nodes_falsenodeids", vec![1]),
+        ("nodes_trueleafs", vec![1]),
+        ("nodes_falseleafs", vec![1]),
+        ("nodes_missing_value_tracks_true", vec![1]),
+        ("leaf_targetids", vec![0, 0]),
+    ] {
+        node.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    node.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Tensor(TensorData::from_raw(DataType::Uint8, vec![1], vec![0])),
+    );
+    for (name, values) in [
+        ("nodes_splits", &[0.5f32][..]),
+        ("leaf_weights", &[3.0f32, -2.0][..]),
+    ] {
+        node.attributes.insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                Float16,
+                vec![values.len()],
+                values
+                    .iter()
+                    .flat_map(|&f| f16::from_f32(f).to_le_bytes())
+                    .collect(),
+            )),
+        );
+    }
+    g.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(g, Default::default())
+        .execution_provider(provider)
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().num_nodes(), 1);
+    assert!(session.graph().nodes().values().all(is_plugin_fused_node));
+    let rows = [0.0, 0.5, 0.0, 0.75, 0.0, f32::NAN, 4.0, -0.5].map(f16::from_f32);
+    let tensor = Tensor::from_raw(Float16, vec![4, 2], bytemuck::cast_slice(&rows))?;
+    let actual = session.run(&[("x", &tensor)])?;
+    let expected = [3., -2., 3., 3.].map(f16::from_f32);
+    assert_eq!(
+        actual[0].as_bytes(),
+        bytemuck::cast_slice::<_, u8>(&expected)
+    );
+    Ok(())
 }
 
 fn compare<const M: usize, const D: usize>() -> Result<(), Box<dyn std::error::Error>> {

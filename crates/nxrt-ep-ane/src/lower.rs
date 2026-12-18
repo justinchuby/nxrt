@@ -3,6 +3,8 @@ use ane::{DataType::Float16, Graph as Builder, Tensor};
 use nxrt_ir::{ValueId, WeightRef, as_static_shape};
 use std::collections::HashMap;
 
+mod tree;
+
 pub(super) struct Plan {
     pub graph: Builder,
     pub inputs: HashMap<Tensor, usize>,
@@ -145,13 +147,18 @@ pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
 }
 
 fn op(b: &Builder, n: &Node, version: u64, args: &[Tensor]) -> Result<Tensor> {
+    if n.domain() == "ai.onnx.ml" && n.op_type == "TreeEnsemble" && n.overload.is_empty() {
+        return tree::lower(b, n, version, args);
+    }
     let unsupported = || {
         error(format!(
             "unsupported FP16 signature or attributes {:?}; use standard ONNX static operators",
             n.attributes.keys()
         ))
     };
-    if !n.domain().is_empty() || !(13..=25).contains(&version) {
+    // The FP16 schemas lowered below do not change between their most recent
+    // revisions and opset 29. Do not equate the model import with a new schema.
+    if !n.is_default_domain() || !(13..=29).contains(&version) {
         return Err(unsupported());
     }
     let only = |names: &[&str]| n.attributes.keys().all(|s| names.contains(&s.as_str()));
@@ -164,6 +171,14 @@ fn op(b: &Builder, n: &Node, version: u64, args: &[Tensor]) -> Result<Tensor> {
         ("Add", [x, y]) if only(&[]) => b.addition(x, y),
         ("Mul", [x, y]) if only(&[]) => b.multiplication(x, y),
         ("Relu", [x]) if only(&[]) => b.relu(x),
+        ("Sigmoid", [x]) if only(&[]) => b.sigmoid(x),
+        ("Swish", [x])
+            if version >= 24
+                && only(&["alpha"])
+                && n.attr("alpha").is_none_or(|a| a.as_float() == Some(1.0)) =>
+        {
+            b.sigmoid(x).and_then(|gate| b.multiplication(x, &gate))
+        }
         ("Softmax", [x]) if only(&["axis"]) => b.soft_max(x, axis()?),
         ("Transpose", [x]) if only(&["perm"]) => {
             let perm = match n.attr("perm") {
@@ -289,6 +304,98 @@ mod tests {
             .attributes_mut()
             .insert("transpose".into(), Attribute::Int(1));
         reject(&g, "transpose");
+    }
+
+    #[test]
+    fn static_fp16_partitions_admit_latest_audited_opset() {
+        let mut g = graph();
+        g.set_opset_import("", 29);
+        assert!(plan(&g, false).is_ok());
+        g.set_opset_import("", 30);
+        reject(&g, "opset 30");
+    }
+
+    #[test]
+    fn fp16_sigmoid_and_unit_swish_lower_at_opset_29() {
+        let b = Builder::new();
+        let x = b.placeholder([1, 16], Float16).unwrap();
+        for kind in ["Sigmoid", "Swish"] {
+            let mut n = Node::new(NodeId(0), kind, vec![None], vec![]);
+            let result = op(&b, &n, 29, &[x]).unwrap();
+            assert_eq!(result.shape(), x.shape());
+            assert_eq!(
+                b.program(&[result], &[Float16])
+                    .unwrap()
+                    .feed_tensors()
+                    .len(),
+                1
+            );
+            if kind == "Swish" {
+                assert!(op(&b, &n, 23, &[x]).is_err());
+                n.attributes.insert("alpha".into(), Attribute::Float(2.0));
+                assert!(op(&b, &n, 29, &[x]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn ml_tree_lowers_to_an_input_bound_fp16_program() {
+        let mut g = Graph::new();
+        g.set_opset_import("ai.onnx.ml", 5);
+        let x = g.create_named_value("x", DataType::Float16, static_shape([3, 2]));
+        let y = g.create_named_value("y", DataType::Float16, static_shape([3, 1]));
+        g.add_input(x);
+        g.add_output(y);
+        let mut n = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+        n.set_domain("ai.onnx.ml");
+        n.attributes.insert("n_targets".into(), Attribute::Int(1));
+        for (name, data) in [
+            ("tree_roots", vec![0]),
+            ("nodes_featureids", vec![1]),
+            ("nodes_truenodeids", vec![0]),
+            ("nodes_falsenodeids", vec![1]),
+            ("nodes_trueleafs", vec![1]),
+            ("nodes_falseleafs", vec![1]),
+            ("nodes_missing_value_tracks_true", vec![1]),
+            ("leaf_targetids", vec![0, 0]),
+        ] {
+            n.attributes.insert(name.into(), Attribute::Ints(data));
+        }
+        n.attributes.insert(
+            "nodes_modes".into(),
+            Attribute::Tensor(TensorData::from_raw(DataType::Uint8, vec![1], vec![0])),
+        );
+        for (name, values) in [
+            ("nodes_splits", &[0.5f32][..]),
+            ("leaf_weights", &[3.0f32, -2.0][..]),
+        ] {
+            n.attributes.insert(
+                name.into(),
+                Attribute::Tensor(TensorData::from_raw(
+                    DataType::Float16,
+                    vec![values.len()],
+                    values
+                        .iter()
+                        .flat_map(|&f| half::f16::from_f32(f).to_le_bytes())
+                        .collect(),
+                )),
+            );
+        }
+        let id = g.insert_node(n);
+        let p = plan(&g, true).unwrap();
+        assert_eq!(p.output.shape(), [3, 1]);
+        assert_eq!(
+            p.graph
+                .program(&[p.output], &[Float16])
+                .unwrap()
+                .feed_tensors()
+                .len(),
+            1
+        );
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("nodes_featureids".into(), Attribute::Ints(vec![2]));
+        reject(&g, "input width is 2");
     }
     #[test]
     fn rejects_truncated_weight() {

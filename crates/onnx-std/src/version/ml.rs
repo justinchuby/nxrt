@@ -50,49 +50,131 @@ impl OpAdapter for TreeRegressor {
     }
 
     fn adapt(&self, node: &Node, graph: &mut Graph) -> Result<AdaptResult, ConvertError> {
-        let attributes = match regressor_attributes(node, graph) {
-            Ok(attributes) => attributes,
-            Err(reason) => return Ok(AdaptResult::Incompatible { reason }),
-        };
-        let mut converted = graph.node_mut(node.id());
-        converted.set_op_type("TreeEnsemble");
-        *converted.attributes_mut() = attributes;
-        Ok(AdaptResult::Rewritten)
+        Ok(regressor_replacement(node, graph)
+            .unwrap_or_else(|reason| AdaptResult::Incompatible { reason }))
     }
 }
 
-fn regressor_attributes(node: &Node, graph: &Graph) -> Result<HashMap<String, Attribute>, String> {
+fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, String> {
+    let ([Some(input)], [Some(output)]) = (node.inputs(), node.outputs()) else {
+        return Err(
+            "TreeEnsembleRegressor requires one feature tensor and one score output".into(),
+        );
+    };
     let targets = node
         .attr("n_targets")
         .and_then(Attribute::as_int)
         .filter(|&n| n > 0)
         .ok_or("TreeEnsembleRegressor conversion requires a positive n_targets")?;
-    let aggregate = match node.attr("aggregate_function") {
-        None => 1,
+    let (aggregate, average) = match node.attr("aggregate_function") {
+        None => (1, false),
         Some(value) => match value.as_str() {
-            Some("SUM") => 1,
-            Some("MIN") => 2,
-            Some("MAX") => 3,
-            _ => return Err("TreeEnsembleRegressor conversion supports SUM, MIN and MAX; retain ML opset 3 when averaging must preserve legacy rounding".into()),
-        }
+            Some("SUM") => (1, false),
+            Some("AVERAGE") => (1, true),
+            Some("MIN") => (2, false),
+            Some("MAX") => (3, false),
+            _ => {
+                return Err(
+                    "TreeEnsembleRegressor aggregate_function must be SUM, AVERAGE, MIN or MAX"
+                        .into(),
+                );
+            }
+        },
     };
-    tree_attributes(node, graph, "target", targets, aggregate)
+    let base = if node.attr("base_values").is_some() || node.attr("base_values_as_tensor").is_some()
+    {
+        let values = read_f32s(node, "base_values", "base_values_as_tensor")?;
+        if i64::try_from(values.len()).ok() != Some(targets) {
+            return Err("TreeEnsembleRegressor requires one base value per target".into());
+        }
+        Some(values)
+    } else {
+        None
+    };
+    if (average || base.is_some()) && graph.opset_import("").is_none_or(|version| version < 13) {
+        return Err("TreeEnsembleRegressor conversion with averaging or base values requires a standard ONNX import of at least 13 for Div or Add; upgrade the standard domain first".into());
+    }
+    let encoded = tree_attributes(node, graph, "target", targets, aggregate)?;
+    if !average && base.is_none() {
+        let mut converted = graph.node_mut(node.id());
+        converted.set_op_type("TreeEnsemble");
+        *converted.attributes_mut() = encoded.attributes;
+        return Ok(AdaptResult::Rewritten);
+    }
+    let shape = graph.value(*output).tensor_shape().cloned();
+    let mut intermediate = || {
+        let value = graph.create_value(DataType::Float32, shape.clone().unwrap_or_default());
+        if shape.is_none() {
+            graph.mark_value_shape_unknown(value);
+        }
+        value
+    };
+    let sum = intermediate();
+    let average_out = (average && base.is_some()).then(&mut intermediate);
+    let mut ensemble = Node::new(NodeId(0), "TreeEnsemble", vec![Some(*input)], vec![sum]);
+    ensemble.set_domain(OpsetDomain::Ml.name());
+    ensemble.name.clone_from(&node.name);
+    ensemble.attributes = encoded.attributes;
+    let mut replacement_nodes = vec![ensemble];
+    let mut score = sum;
+    if average {
+        // Legacy averaging divides once, by the number of original trees,
+        // never by the number of v5 replicas used to preserve individual votes.
+        let divisor = constant_f32(
+            graph,
+            vec![],
+            vec![encoded.original_trees as f32],
+            &mut replacement_nodes,
+        );
+        let result = average_out.unwrap_or(*output);
+        replacement_nodes.push(Node::new(
+            NodeId(0),
+            "Div",
+            vec![Some(score), Some(divisor)],
+            vec![result],
+        ));
+        score = result;
+    }
+    if let Some(base) = base {
+        let offset = constant_f32(graph, vec![base.len()], base, &mut replacement_nodes);
+        replacement_nodes.push(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(score), Some(offset)],
+            vec![*output],
+        ));
+    }
+    Ok(AdaptResult::Decomposed { replacement_nodes })
 }
 
-fn tree_attributes(
-    node: &Node,
-    graph: &Graph,
-    prefix: &str,
-    target_count: i64,
-    aggregate: i64,
-) -> Result<HashMap<String, Attribute>, String> {
-    let op = node.op_type.as_str();
-    let ints = |name| {
-        node.attr(name)
-            .and_then(Attribute::as_ints)
-            .ok_or_else(|| format!("{op} requires literal {name}"))
-    };
-    let f32s = |name, tensor_name| match (node.attr(name), node.attr(tensor_name)) {
+fn constant_f32(
+    graph: &mut Graph,
+    dims: Vec<usize>,
+    data: Vec<f32>,
+    nodes: &mut Vec<Node>,
+) -> nxrt_ir::ValueId {
+    let value = graph.create_value(
+        DataType::Float32,
+        nxrt_ir::static_shape(dims.iter().copied()),
+    );
+    let mut constant = Node::new(NodeId(0), "Constant", vec![], vec![value]);
+    constant
+        .attributes
+        .insert("value".into(), float_tensor(dims, data));
+    nodes.push(constant);
+    value
+}
+
+fn float_tensor(dims: Vec<usize>, data: Vec<f32>) -> Attribute {
+    Attribute::Tensor(TensorData::from_raw(
+        DataType::Float32,
+        dims,
+        data.into_iter().flat_map(f32::to_le_bytes).collect(),
+    ))
+}
+
+fn read_f32s(node: &Node, name: &str, tensor_name: &str) -> Result<Vec<f32>, String> {
+    match (node.attr(name), node.attr(tensor_name)) {
         (Some(Attribute::Floats(data)), None) => Ok(data.clone()),
         (None, Some(Attribute::Tensor(t)))
             if t.dtype == DataType::Float32
@@ -106,17 +188,55 @@ fn tree_attributes(
                 .collect())
         }
         _ => Err(format!(
-            "{op} requires exactly one Float32 {name} or {tensor_name} vector; retain ML opset 3 for other representations"
+            "{} requires exactly one Float32 {name} or {tensor_name} vector; retain ML opset 3 for other representations",
+            node.op_type
         )),
+    }
+}
+
+struct TreeEncoding {
+    attributes: HashMap<String, Attribute>,
+    original_trees: usize,
+}
+
+#[derive(Clone, Copy)]
+struct LegacyRow {
+    mode: u8,
+    feature: i64,
+    threshold: f32,
+    missing: i64,
+    // Both child IDs index the source nodes before replication.
+    children: [usize; 2],
+}
+
+struct EncodedRow {
+    split: LegacyRow,
+    child_indices: [i64; 2],
+    leaf_flags: [i64; 2],
+}
+
+fn tree_attributes(
+    node: &Node,
+    graph: &Graph,
+    prefix: &str,
+    target_count: i64,
+    aggregate: i64,
+) -> Result<TreeEncoding, String> {
+    let op = node.op_type.as_str();
+    let ints = |name| {
+        node.attr(name)
+            .and_then(Attribute::as_ints)
+            .ok_or_else(|| format!("{op} requires literal {name}"))
     };
+    let f32s = |name, tensor_name| read_f32s(node, name, tensor_name);
     if node
         .attr("post_transform")
         .is_some_and(|a| a.as_str() != Some("NONE"))
-        || node.attr("base_values").is_some()
-        || node.attr("base_values_as_tensor").is_some()
+        || (prefix == "class"
+            && (node.attr("base_values").is_some() || node.attr("base_values_as_tensor").is_some()))
     {
         return Err(format!(
-            "{op} conversion currently requires no base_values or post transform; retain ML opset 3 for these score layouts"
+            "{op} conversion currently requires no post transform or classifier base values; retain ML opset 3 for these score layouts"
         ));
     }
     let Some(input) = node.input_values().next() else {
@@ -191,50 +311,44 @@ fn tree_attributes(
         ));
     }
     let mut nodes = HashMap::new();
-    let mut roots = BTreeMap::new();
+    let mut trees = BTreeMap::<i64, Vec<usize>>::new();
+    let mut local_index = Vec::with_capacity(n);
     for (i, (&tree, &id)) in tree_ids.iter().zip(node_ids).enumerate() {
         if tree < 0 || id < 0 || nodes.insert((tree, id), i).is_some() {
             return Err(format!("{op} needs unique nonnegative node IDs per tree"));
         }
-        roots.entry(tree).or_insert(i);
+        let rows = trees.entry(tree).or_default();
+        local_index.push(rows.len());
+        rows.push(i);
     }
-    let mut leaves = HashMap::new();
+    let mut votes = vec![Vec::new(); n];
     for (i, (&tree, &id)) in target_trees.iter().zip(target_nodes).enumerate() {
-        if nodes.get(&(tree, id)).is_none_or(|&i| modes[i] != b"LEAF")
-            || leaves.insert((tree, id), i as i64).is_some()
-        {
-            return Err(format!(
-                "{op} requires exactly one weight per leaf and no weights for interior nodes"
-            ));
-        }
-    }
-    let mut yes = Vec::with_capacity(n);
-    let mut no = Vec::with_capacity(n);
-    let mut yes_leaf = Vec::with_capacity(n);
-    let mut no_leaf = Vec::with_capacity(n);
-    let mut mode_codes = Vec::with_capacity(n);
-    let mut v5_features = features.to_vec();
-    let branch = |tree, id| -> Result<(i64, i64), String> {
         let row = nodes
             .get(&(tree, id))
             .copied()
-            .ok_or_else(|| format!("{op} tree {tree} references missing child {id}"))?;
-        if modes[row] == b"LEAF" {
-            let leaf = leaves
-                .get(&(tree, id))
-                .copied()
-                .ok_or_else(|| format!("{op} tree {tree} leaf {id} has no weight"))?;
-            Ok((leaf, 1))
-        } else {
-            Ok((row as i64, 0))
-        }
+            .filter(|&row| modes[row] == b"LEAF")
+            .ok_or_else(|| {
+                format!("{op} weight {i} references a nonleaf or missing node {id} in tree {tree}")
+            })?;
+        votes[row].push((targets[i], weights[i]));
+    }
+    let mut legacy = Vec::with_capacity(n);
+    let branch = |tree, id| {
+        nodes
+            .get(&(tree, id))
+            .copied()
+            .ok_or_else(|| format!("{op} tree {tree} references missing child {id}"))
     };
     for i in 0..n {
-        let (mode, true_child, false_child) = match modes[i].as_slice() {
+        let (mode, feature, children) = match modes[i].as_slice() {
             b"LEAF" => {
-                let leaf = branch(tree_ids[i], node_ids[i])?;
-                v5_features[i] = 0;
-                (0, leaf, leaf)
+                if votes[i].is_empty() {
+                    return Err(format!(
+                        "{op} tree {} leaf {} has no weights",
+                        tree_ids[i], node_ids[i]
+                    ));
+                }
+                (0, 0, [i, i])
             }
             mode => {
                 let code = match mode {
@@ -253,20 +367,25 @@ fn tree_attributes(
                 }
                 (
                     code,
-                    branch(tree_ids[i], true_ids[i])?,
-                    branch(tree_ids[i], false_ids[i])?,
+                    features[i],
+                    [
+                        branch(tree_ids[i], true_ids[i])?,
+                        branch(tree_ids[i], false_ids[i])?,
+                    ],
                 )
             }
         };
-        mode_codes.push(mode);
-        yes.push(true_child.0);
-        yes_leaf.push(true_child.1);
-        no.push(false_child.0);
-        no_leaf.push(false_child.1);
+        legacy.push(LegacyRow {
+            mode,
+            feature,
+            children,
+            threshold: splits[i],
+            missing: missing[i],
+        });
     }
     let mut visit = vec![0; n];
-    for &root in roots.values() {
-        let mut pending = vec![(root, false)];
+    for rows in trees.values() {
+        let mut pending = vec![(rows[0], false)];
         while let Some((id, exit)) = pending.pop() {
             if exit {
                 visit[id] = 2;
@@ -278,45 +397,116 @@ fn tree_attributes(
             } else if visit[id] == 0 {
                 visit[id] = 1;
                 pending.push((id, true));
-                for (child, leaf) in [(yes[id], yes_leaf[id]), (no[id], no_leaf[id])] {
-                    if leaf == 0 {
-                        pending.push((child as usize, false));
+                for child in legacy[id].children {
+                    if votes[child].is_empty() {
+                        pending.push((child, false));
                     }
                 }
             }
         }
     }
-    let floats = |data: Vec<f32>| {
-        Attribute::Tensor(TensorData::from_raw(
-            DataType::Float32,
-            vec![data.len()],
-            data.into_iter().flat_map(f32::to_le_bytes).collect(),
-        ))
+    // v5 has one vote at each leaf. Replicate each tree once per vote ordinal
+    // and keep the original ordering of trees and votes (not grouped by target).
+    // A missing ordinal contributes the reduction's identity to target 0.
+    let stages = |rows: &[usize]| rows.iter().map(|&row| votes[row].len()).max().unwrap_or(0);
+    let expanded = trees.values().try_fold(0usize, |total, rows| {
+        total.checked_add(rows.len().checked_mul(stages(rows))?)
+    });
+    let limit = nxrt_loader::OnnxLoadLimits::default().expanded_nodes.get();
+    let capacity = expanded.filter(|&rows| rows <= limit).ok_or_else(|| {
+        format!("{op} v5 vote replication exceeds the {limit}-row expansion limit; retain ML opset 3 or reduce the source ensemble")
+    })?;
+    let identity = match aggregate {
+        2 => f32::MAX,
+        3 => -f32::MAX,
+        _ => 0.0,
     };
-    Ok([
+    let mut all_rows = Vec::with_capacity(capacity);
+    let mut all_targets = Vec::new();
+    let mut all_weights = Vec::new();
+    let mut all_roots = Vec::new();
+    let mut leaf_index = vec![0i64; n];
+    for rows in trees.values() {
+        for stage in 0..stages(rows) {
+            let offset = all_rows.len();
+            all_roots.push(offset as i64);
+            for &row in rows.iter().filter(|&&row| !votes[row].is_empty()) {
+                let (target, weight) = votes[row].get(stage).copied().unwrap_or((0, identity));
+                leaf_index[row] = all_targets.len() as i64;
+                all_targets.push(target);
+                all_weights.push(weight);
+            }
+            for &row in rows {
+                let split = legacy[row];
+                let leaf_flags = split
+                    .children
+                    .map(|child| i64::from(!votes[child].is_empty()));
+                let child_indices = split.children.map(|child| {
+                    if votes[child].is_empty() {
+                        (offset + local_index[child]) as i64
+                    } else {
+                        leaf_index[child]
+                    }
+                });
+                all_rows.push(EncodedRow {
+                    split,
+                    child_indices,
+                    leaf_flags,
+                });
+            }
+        }
+    }
+    let floats = |data: Vec<f32>| float_tensor(vec![data.len()], data);
+    let attributes = [
         ("n_targets", Attribute::Int(target_count)),
         ("aggregate_function", Attribute::Int(aggregate)),
+        ("tree_roots", Attribute::Ints(all_roots)),
         (
-            "tree_roots",
-            Attribute::Ints(roots.into_values().map(|i| i as i64).collect()),
+            "nodes_featureids",
+            Attribute::Ints(all_rows.iter().map(|row| row.split.feature).collect()),
         ),
-        ("nodes_featureids", Attribute::Ints(v5_features)),
         (
             "nodes_modes",
-            Attribute::Tensor(TensorData::from_raw(DataType::Uint8, vec![n], mode_codes)),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Uint8,
+                vec![capacity],
+                all_rows.iter().map(|row| row.split.mode).collect(),
+            )),
         ),
-        ("nodes_splits", floats(splits)),
-        ("nodes_truenodeids", Attribute::Ints(yes)),
-        ("nodes_falsenodeids", Attribute::Ints(no)),
-        ("nodes_trueleafs", Attribute::Ints(yes_leaf)),
-        ("nodes_falseleafs", Attribute::Ints(no_leaf)),
-        ("nodes_missing_value_tracks_true", Attribute::Ints(missing)),
-        ("leaf_targetids", Attribute::Ints(targets.to_vec())),
-        ("leaf_weights", floats(weights)),
+        (
+            "nodes_splits",
+            floats(all_rows.iter().map(|row| row.split.threshold).collect()),
+        ),
+        (
+            "nodes_truenodeids",
+            Attribute::Ints(all_rows.iter().map(|row| row.child_indices[0]).collect()),
+        ),
+        (
+            "nodes_falsenodeids",
+            Attribute::Ints(all_rows.iter().map(|row| row.child_indices[1]).collect()),
+        ),
+        (
+            "nodes_trueleafs",
+            Attribute::Ints(all_rows.iter().map(|row| row.leaf_flags[0]).collect()),
+        ),
+        (
+            "nodes_falseleafs",
+            Attribute::Ints(all_rows.iter().map(|row| row.leaf_flags[1]).collect()),
+        ),
+        (
+            "nodes_missing_value_tracks_true",
+            Attribute::Ints(all_rows.iter().map(|row| row.split.missing).collect()),
+        ),
+        ("leaf_targetids", Attribute::Ints(all_targets)),
+        ("leaf_weights", floats(all_weights)),
     ]
     .into_iter()
     .map(|(key, value)| (key.into(), value))
-    .collect())
+    .collect();
+    Ok(TreeEncoding {
+        attributes,
+        original_trees: trees.len(),
+    })
 }
 
 struct TreeClassifier;
@@ -350,7 +540,7 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
         .filter(|classes| classes.len() >= 3 && node.attr("classlabels_strings").is_none())
         .ok_or("TreeEnsembleClassifier conversion currently requires at least three INT64 class labels; retain ML opset 3 for string labels or binary score expansion")?;
     let targets = i64::try_from(classes.len()).map_err(|_| "class label count exceeds INT64")?;
-    let attributes = tree_attributes(node, graph, "class", targets, 1)?;
+    let attributes = tree_attributes(node, graph, "class", targets, 1)?.attributes;
     let batch = graph
         .value(*input)
         .tensor_shape()

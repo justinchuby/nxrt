@@ -2765,6 +2765,7 @@ dependencies = [
  "half",
  "nxrt-ep-api",
  "nxrt-ep-cpu",
+ "nxrt-ep-ops",
  "nxrt-ep-plugin",
  "nxrt-ir",
  "nxrt-memory-api",

@@ -32,6 +32,68 @@ use nxrt_loader::Model;
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn tree_ensemble_ml5_cuda_preserves_missing_routes_and_sparse_scores() {
+    let ep = common::require_cuda();
+    let mut attrs = vec![("n_targets", Attribute::Int(2))];
+    for (name, data) in [
+        ("tree_roots", vec![0, 1]),
+        ("nodes_featureids", vec![0, 0]),
+        ("nodes_truenodeids", vec![0, 2]),
+        ("nodes_falsenodeids", vec![1, 2]),
+        ("nodes_trueleafs", vec![1, 1]),
+        ("nodes_falseleafs", vec![1, 1]),
+        ("nodes_missing_value_tracks_true", vec![1, 0]),
+        ("leaf_targetids", vec![0, 1, 1]),
+    ] {
+        attrs.push((name, Attribute::Ints(data)));
+    }
+    attrs.push((
+        "nodes_modes",
+        Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+            DataType::Uint8,
+            vec![2],
+            vec![6, 0],
+        )),
+    ));
+    for (name, data) in [
+        ("nodes_splits", &[0.0f32, 0.0][..]),
+        ("membership_values", &[0.0f32, 4.0, f32::NAN][..]),
+        ("leaf_weights", &[5.0f32, -3.0, 1.0][..]),
+    ] {
+        attrs.push((
+            name,
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![data.len()],
+                common::raw(data),
+            )),
+        ));
+    }
+    let values = [-0.0f32, 1.0, f32::NAN, 4.0].repeat(129);
+    let inputs = [common::input(
+        DataType::Float32,
+        &[values.len(), 1],
+        &values,
+    )];
+    let outputs = [(DataType::Float32, vec![values.len(), 2])];
+    let results = common::run_cuda(
+        &ep,
+        "TreeEnsemble",
+        "ai.onnx.ml",
+        5,
+        &inputs,
+        &outputs,
+        &attrs,
+    );
+    let expected = [5.0f32, 1.0, 0.0, -2.0, 5.0, 1.0, 5.0, 1.0].repeat(129);
+    assert_eq!(results, [common::raw(&expected)]);
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn label_encoder_ml5_cuda_tensor_values_preserve_exact_bits() {
     let ep = common::require_cuda();
     let mut keys = vec![2.0f64; 513];

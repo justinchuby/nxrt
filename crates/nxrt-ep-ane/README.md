@@ -27,11 +27,15 @@ variable pointing to trusted native code.
 ## Admission and execution
 
 - One computed output, statically shaped FP16 tensors of rank 1–4 with
-  positive dimensions, standard ONNX opsets 13–25.
-- MatMul with rank at least two, Add, Mul, Relu, Softmax, Transpose and
+  positive dimensions, standard ONNX opsets 13–29.
+- MatMul with rank at least two, Add, Mul, Relu, Sigmoid, unit-alpha Swish
+  (opset 24+), Softmax, Transpose and
   single-output LayerNormalization (opset 17+, last axis, vector scale and
   optional vector bias). The compiler makes the final hardware feasibility
   check. Compilation errors propagate to the caller.
+- `ai.onnx.ml::TreeEnsemble-5` lowers one FP16 tree with one target and `SUM`
+  into static feature slices, comparisons, and selections. Larger forests
+  and other aggregate functions need a traversal-based EP.
 - Host tensors cross the plugin boundary. The kernel stages inputs and outputs
   through reusable IOSurfaces and waits for completion on every call. Inline
   immutable weights become constants. Session-certified immutable boundary

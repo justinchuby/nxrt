@@ -1,0 +1,125 @@
+//! Lower a static FP16 TreeEnsemble-5 to native MIL comparison and selection.
+
+use ane::{Graph as Builder, Tensor};
+use nxrt_ep_ops::tree_ensemble::{Branch, Compare, Forest};
+use nxrt_ir::{DataType, Node};
+use std::collections::HashMap;
+
+use crate::{Result, error};
+
+pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> Result<Tensor> {
+    let [x] = args else {
+        return Err(error("TreeEnsemble needs one feature tensor"));
+    };
+    let [batch, features] = x.shape() else {
+        return Err(error(
+            "TreeEnsemble requires a static [batch, features] input",
+        ));
+    };
+    if version != 5 {
+        return Err(error("TreeEnsemble requires ai.onnx.ml opset 5"));
+    }
+    let forest = Forest::parse(node).map_err(error)?;
+    let [root] = forest.roots() else {
+        return Err(error("TreeEnsemble on ANE currently supports one tree"));
+    };
+    if forest.dtype() != DataType::Float16 || forest.targets() != 1 || !forest.sums() {
+        return Err(error(
+            "TreeEnsemble on ANE currently supports FP16 SUM with one target",
+        ));
+    }
+    // MIL materializes comparisons before the selects. Bound the total
+    // straight-line expansion, including comparisons for membership sets.
+    const MAX_PREDICATES: usize = 256;
+    let cost = forest.postorder().try_fold(0usize, |total, (_, split)| {
+        let predicates = match &split.compare {
+            Compare::Threshold(..) => 1,
+            Compare::Membership(values) => values.len(),
+        };
+        total.checked_add(predicates.checked_add(1)?)
+    });
+    if cost.is_none_or(|cost| cost > MAX_PREDICATES) {
+        return Err(error(format!(
+            "TreeEnsemble on ANE exceeds the {MAX_PREDICATES}-predicate MIL budget; use a traversal-based EP"
+        )));
+    }
+    let mut columns = HashMap::new();
+    let mut leaves = HashMap::new();
+    let mut results = HashMap::new();
+    let scalar = |value: f64| b.constant(&[value as f32], [1, 1]).map_err(error);
+    for (id, split) in forest.postorder() {
+        let mut tensor_for = |branch| match branch {
+            Branch::Interior(index) => results.get(&index).copied().ok_or_else(|| {
+                error(format!(
+                    "TreeEnsemble interior node {index} is not available in postorder"
+                ))
+            }),
+            Branch::Leaf(index) => match leaves.entry(index) {
+                std::collections::hash_map::Entry::Occupied(value) => Ok(*value.get()),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let (_, weight) = forest.leaves()[index];
+                    Ok(*slot.insert(scalar(weight)?))
+                }
+            },
+        };
+        let yes = tensor_for(split.yes)?;
+        let no = tensor_for(split.no)?;
+        if matches!((split.yes, split.no), (Branch::Leaf(a), Branch::Leaf(b)) if a == b) {
+            results.insert(id, yes);
+            continue;
+        }
+        if split.feature >= *features {
+            return Err(error(format!(
+                "TreeEnsemble node {id} needs feature {} but input width is {features}",
+                split.feature
+            )));
+        }
+        let column = match columns.entry(split.feature) {
+            std::collections::hash_map::Entry::Occupied(value) => *value.get(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                *slot.insert(b.slice(x, [0, split.feature], [*batch, 1]).map_err(error)?)
+            }
+        };
+        let value = match &split.compare {
+            Compare::Threshold(mode, value) => {
+                let threshold = scalar(*value)?;
+                let mask = match mode {
+                    0 => b.less_than_or_equal_to(&column, &threshold),
+                    1 => b.less_than(&column, &threshold),
+                    2 => b.greater_than_or_equal_to(&column, &threshold),
+                    3 => b.greater_than(&column, &threshold),
+                    4 => b.equal(&column, &threshold),
+                    5 => b.not_equal(&column, &threshold),
+                    _ => {
+                        return Err(error(
+                            "TreeEnsemble split mode is not a threshold comparator",
+                        ));
+                    }
+                }
+                .map_err(error)?;
+                b.select(&mask, &yes, &no).map_err(error)?
+            }
+            Compare::Membership(values) => {
+                let mut selected = no;
+                for member in values {
+                    let mask = b.equal(&column, &scalar(*member)?).map_err(error)?;
+                    selected = b.select(&mask, &yes, &selected).map_err(error)?;
+                }
+                selected
+            }
+        };
+        let is_nan = b.not_equal(&column, &column).map_err(error)?;
+        let missing = if split.missing { yes } else { no };
+        results.insert(id, b.select(&is_nan, &missing, &value).map_err(error)?);
+    }
+    let output = results
+        .get(root)
+        .ok_or_else(|| error("TreeEnsemble root was not lowered"))?;
+    let score = if output.shape() == [1, 1] && *batch != 1 {
+        b.tile(output, &[*batch, 1]).map_err(error)?
+    } else {
+        *output
+    };
+    // A one-tree SUM still accumulates into the schema's positive-zero seed.
+    b.addition(&score, &scalar(0.0)?).map_err(error)
+}
