@@ -1016,11 +1016,18 @@ the graph imports standard opset 26 or newer. Legacy Float32 tree rewrites
 preserve the order of multiple votes at each leaf. Regressors support `SUM`,
 `MIN`, `MAX`, and `AVERAGE`; averaging divides once by the original tree
 count. Regressor base values and averaging use standard-domain operators
-and require an `ai.onnx` import of at least 13. Classifiers with at least
-three INT64 labels and multiple observed class IDs become `TreeEnsemble`,
-`ArgMax`, and a label `Gather`, also requiring a standard import of at least
-13. Binary score expansion, classifier base values, and post-transforms
-are not converted yet.
+and require an `ai.onnx` import of at least 13. Multiclass classifiers with
+multiple observed class IDs and no base values or post-transform become
+`TreeEnsemble` and `ArgMax`, followed by `Gather` for INT64 labels or
+`LabelEncoder-4` for string labels. Binary classifiers with two explicit
+labels and only nonnegative votes for class ID 0 expand the single accumulated
+probability `p` to `[1 - p, p]` before choosing a label. Both classifiers
+require a standard import of at least 13. Other binary layouts, classifier
+base values, and post-transforms are not converted yet. String labels
+require managed Host storage.
+Generated numeric constants are inline initializers in model graphs; within a
+`FunctionProto` body they become `Constant` nodes because ONNX functions have
+no initializer table.
 Native CPU supports `LabelEncoder` on numeric and managed string tensors and
 `TreeEnsemble-5` with `post_transform=NONE`. Drift supports numerical label
 tables with 32-bit or 64-bit keys and values. CUDA and ROCm use the same

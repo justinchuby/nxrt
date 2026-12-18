@@ -329,14 +329,18 @@ fn strict_ml_tree_leaf_votes_keep_order_and_average_original_trees() {
     );
 }
 
-#[test]
-fn strict_ml_tree_classifier_upgrade_preserves_scores_and_first_ties() {
+fn ml_tree_classifier_graph(classes: Attribute, class_ids: Vec<i64>, weights: Vec<f32>) -> Graph {
+    let (label_attr, label_dtype, count) = match &classes {
+        Attribute::Ints(values) => ("classlabels_int64s", DataType::Int64, values.len()),
+        Attribute::Strings(values) => ("classlabels_strings", DataType::String, values.len()),
+        _ => panic!("test requires integer or string class labels"),
+    };
     let mut graph = Graph::new();
     graph.set_opset_import("", 13);
     graph.set_opset_import("ai.onnx.ml", 3);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 1]));
-    let labels = graph.create_named_value("labels", DataType::Int64, static_shape([3]));
-    let scores = graph.create_named_value("scores", DataType::Float32, static_shape([3, 3]));
+    let labels = graph.create_named_value("labels", label_dtype, static_shape([3]));
+    let scores = graph.create_named_value("scores", DataType::Float32, static_shape([3, count]));
     graph.add_input(x);
     graph.set_outputs(vec![labels, scores]);
     let mut node = Node::new(
@@ -355,8 +359,7 @@ fn strict_ml_tree_classifier_upgrade_preserves_scores_and_first_ties() {
         ("nodes_missing_value_tracks_true", vec![1, 0, 0]),
         ("class_treeids", vec![0, 0, 0]),
         ("class_nodeids", vec![3, 3, 4]),
-        ("class_ids", vec![2, 0, 1]),
-        ("classlabels_int64s", vec![100, 300, 500]),
+        ("class_ids", class_ids),
     ] {
         node.attributes.insert(name.into(), Attribute::Ints(data));
     }
@@ -372,11 +375,20 @@ fn strict_ml_tree_classifier_upgrade_preserves_scores_and_first_ties() {
         "nodes_values".into(),
         Attribute::Floats(vec![0.5, 0.0, 0.0]),
     );
-    node.attributes.insert(
-        "class_weights".into(),
-        Attribute::Floats(vec![2.0, 1.0, -4.0]),
-    );
+    node.attributes.insert(label_attr.into(), classes);
+    node.attributes
+        .insert("class_weights".into(), Attribute::Floats(weights));
     graph.insert_node(node);
+    graph
+}
+
+#[test]
+fn strict_ml_tree_classifier_upgrade_preserves_scores_and_first_ties() {
+    let graph = ml_tree_classifier_graph(
+        Attribute::Ints(vec![100, 300, 500]),
+        vec![2, 0, 1],
+        vec![2.0, 1.0, -4.0],
+    );
     let mut session = InferenceSession::builder()
         .model_graph(graph, Default::default())
         .option("opset_conversion", "strict")
@@ -397,6 +409,53 @@ fn strict_ml_tree_classifier_upgrade_preserves_scores_and_first_ties() {
         values[1].to_vec_f32(),
         [1., 0., 2., 0., -4., 0., 1., 0., 2.]
     );
+}
+
+#[test]
+fn strict_ml_binary_probability_classifier_preserves_strings_and_both_scores() {
+    let graph = ml_tree_classifier_graph(
+        Attribute::Strings(vec![b"negative".to_vec(), b"positive".to_vec()]),
+        vec![0, 0, 0],
+        vec![0.25, 0.25, 0.75],
+    );
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.graph().nodes().values().any(|node| {
+        node.op_type == "TreeEnsemble"
+            && node.attr("n_targets").and_then(Attribute::as_int) == Some(1)
+    }));
+    let x = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
+    let values = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(
+        values[0].as_strings().unwrap(),
+        ["negative", "positive", "negative"]
+    );
+    assert_eq!(values[1].to_vec_f32(), [0.5, 0.5, 0.25, 0.75, 0.5, 0.5]);
+}
+
+#[test]
+fn strict_ml_binary_classifier_declines_ambiguous_score_layouts() {
+    for (class_ids, weights) in [
+        (vec![0, 0, 0], vec![0.25, 0.25, -0.75]),
+        (vec![0, 0, 1], vec![0.25, 0.25, 0.75]),
+        (vec![1, 1, 1], vec![0.25, 0.25, 0.75]),
+    ] {
+        let graph = ml_tree_classifier_graph(Attribute::Ints(vec![100, 300]), class_ids, weights);
+        let error = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+            .err()
+            .expect("conversion must refuse an ambiguous binary score layout");
+        assert!(
+            error.to_string().contains("binary probability conversion"),
+            "{error}"
+        );
+    }
 }
 
 #[test]

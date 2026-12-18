@@ -590,6 +590,95 @@ fn converted_ml_only_protobuf_does_not_gain_a_standard_import() {
 }
 
 #[test]
+fn ml_function_keeps_generated_initializers_as_standard_constants_on_export() {
+    use nxrt_ir::onnx::{FunctionProto, OperatorSetIdProto};
+
+    let mut model_graph = graph(13);
+    model_graph.set_opset_import("ai.onnx.ml", 3);
+    let mut body = graph(13);
+    body.set_opset_import("ai.onnx.ml", 3);
+    let x = input(&mut body, "x", DataType::Float32, &[2, 1]);
+    let y = output(&mut body, "y", DataType::Float32, &[2, 1]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for key in [
+        "nodes_treeids",
+        "nodes_nodeids",
+        "nodes_featureids",
+        "nodes_truenodeids",
+        "nodes_falsenodeids",
+        "target_treeids",
+        "target_nodeids",
+        "target_ids",
+    ] {
+        tree.attributes.insert(key.into(), Attribute::Ints(vec![0]));
+    }
+    for (name, value) in [
+        ("nodes_values", 0.0),
+        ("target_weights", 3.25),
+        ("base_values", 0.5),
+    ] {
+        tree.attributes
+            .insert(name.into(), Attribute::Floats(vec![value]));
+    }
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(1));
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Strings(vec![b"LEAF".to_vec()]),
+    );
+    body.insert_node(tree);
+    let declaration = FunctionProto {
+        domain: "vendor.test".into(),
+        name: "Tree".into(),
+        input: vec!["x".into()],
+        output: vec!["y".into()],
+        opset_import: [("", 13), ("ai.onnx.ml", 3)]
+            .map(|(domain, version)| OperatorSetIdProto {
+                domain: domain.into(),
+                version,
+            })
+            .into(),
+        ..Default::default()
+    };
+    let function = ModelFunction { declaration, body };
+    model_graph.model_functions.insert(function.key(), function);
+    let proto = VersionConverter::new()
+        .convert_domain_copy(&Model::new(model_graph), OpsetDomain::Ml, 5)
+        .unwrap()
+        .to_proto()
+        .unwrap();
+    let function = &proto.functions[0];
+    let constant = function
+        .node
+        .iter()
+        .find(|node| node.op_type == "Constant")
+        .unwrap();
+    let add = function
+        .node
+        .iter()
+        .find(|node| node.op_type == "Add")
+        .unwrap();
+    assert_eq!(add.input[1], constant.output[0]);
+    assert_eq!(
+        constant.attribute[0].t.as_ref().unwrap().raw_data,
+        0.5f32.to_le_bytes(),
+    );
+    assert!(
+        function
+            .opset_import
+            .iter()
+            .any(|import| import.domain.is_empty() && import.version == 13)
+    );
+    assert!(
+        function
+            .opset_import
+            .iter()
+            .any(|import| import.domain == "ai.onnx.ml" && import.version == 5)
+    );
+}
+
+#[test]
 fn model_functions_have_independent_imports_and_diagnostics() {
     let mut graph = graph(13);
     let mut body = Graph::new();

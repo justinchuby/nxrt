@@ -531,7 +531,7 @@ fn constant(graph: &mut Graph, tensor: TensorData) -> ValueId {
     output
 }
 
-fn initializer(graph: &mut Graph, tensor: TensorData) -> ValueId {
+pub(super) fn initializer(graph: &mut Graph, tensor: TensorData) -> ValueId {
     let mut suffix = 0;
     let name = loop {
         let name = format!("__onnx_std_version_{suffix}");

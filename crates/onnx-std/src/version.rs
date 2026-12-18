@@ -787,15 +787,11 @@ impl VersionConverter {
             }
             graph.set_opset_import(domain.name(), u64::from(target));
         }
-        if domain == OpsetDomain::Standard
-            && kind == ScopeKind::Function
-            && report.is_success()
-            && !graph.initializers().is_empty()
-        {
-            if target >= 11 {
+        if kind == ScopeKind::Function && report.is_success() && !graph.initializers().is_empty() {
+            if graph.opset_import("").is_some_and(|version| version >= 11) {
                 function_initializers(graph, label)?;
             } else {
-                return Err(ConvertError::Graph { scope: label.into(), message: "a legacy adapter introduced an initializer, but FunctionProto cannot contain initializers; target opset 11 or newer so it can become a Constant node".into() });
+                return Err(ConvertError::Graph { scope: label.into(), message: "an adapter introduced an initializer, but FunctionProto cannot contain initializers; use standard opset 11 or newer so it can become a Constant node".into() });
             }
         }
         Ok(())

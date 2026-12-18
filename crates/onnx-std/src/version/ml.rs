@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, TensorData};
 
-use super::{AdaptResult, ConvertError, OpAdapter, OpsetDomain, VersionConverter};
+use super::{
+    AdaptResult, ConvertError, OpAdapter, OpsetDomain, VersionConverter, adapters::initializer,
+};
 
 pub(super) fn revisions(op: &str) -> Option<&'static [u32]> {
     Some(match op {
@@ -94,7 +96,7 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
     if (average || base.is_some()) && graph.opset_import("").is_none_or(|version| version < 13) {
         return Err("TreeEnsembleRegressor conversion with averaging or base values requires a standard ONNX import of at least 13 for Div or Add; upgrade the standard domain first".into());
     }
-    let encoded = tree_attributes(node, graph, "target", targets, aggregate)?;
+    let encoded = tree_attributes(node, graph, TreeScores::Regressor { targets, aggregate })?;
     if !average && base.is_none() {
         let mut converted = graph.node_mut(node.id());
         converted.set_op_type("TreeEnsemble");
@@ -120,11 +122,9 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
     if average {
         // Legacy averaging divides once, by the number of original trees,
         // never by the number of v5 replicas used to preserve individual votes.
-        let divisor = constant_f32(
+        let divisor = initializer(
             graph,
-            vec![],
-            vec![encoded.original_trees as f32],
-            &mut replacement_nodes,
+            f32_tensor(vec![], vec![encoded.original_trees as f32]),
         );
         let result = average_out.unwrap_or(*output);
         replacement_nodes.push(Node::new(
@@ -136,7 +136,7 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
         score = result;
     }
     if let Some(base) = base {
-        let offset = constant_f32(graph, vec![base.len()], base, &mut replacement_nodes);
+        let offset = initializer(graph, f32_tensor(vec![base.len()], base));
         replacement_nodes.push(Node::new(
             NodeId(0),
             "Add",
@@ -147,30 +147,12 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
     Ok(AdaptResult::Decomposed { replacement_nodes })
 }
 
-fn constant_f32(
-    graph: &mut Graph,
-    dims: Vec<usize>,
-    data: Vec<f32>,
-    nodes: &mut Vec<Node>,
-) -> nxrt_ir::ValueId {
-    let value = graph.create_value(
-        DataType::Float32,
-        nxrt_ir::static_shape(dims.iter().copied()),
-    );
-    let mut constant = Node::new(NodeId(0), "Constant", vec![], vec![value]);
-    constant
-        .attributes
-        .insert("value".into(), float_tensor(dims, data));
-    nodes.push(constant);
-    value
-}
-
-fn float_tensor(dims: Vec<usize>, data: Vec<f32>) -> Attribute {
-    Attribute::Tensor(TensorData::from_raw(
+fn f32_tensor(dims: Vec<usize>, data: Vec<f32>) -> TensorData {
+    TensorData::from_raw(
         DataType::Float32,
         dims,
         data.into_iter().flat_map(f32::to_le_bytes).collect(),
-    ))
+    )
 }
 
 fn read_f32s(node: &Node, name: &str, tensor_name: &str) -> Result<Vec<f32>, String> {
@@ -215,13 +197,19 @@ struct EncodedRow {
     leaf_flags: [i64; 2],
 }
 
-fn tree_attributes(
-    node: &Node,
-    graph: &Graph,
-    prefix: &str,
-    target_count: i64,
-    aggregate: i64,
-) -> Result<TreeEncoding, String> {
+#[derive(Clone, Copy)]
+enum TreeScores {
+    Regressor { targets: i64, aggregate: i64 },
+    Multiclass { classes: i64 },
+    BinaryProbability,
+}
+
+fn tree_attributes(node: &Node, graph: &Graph, scores: TreeScores) -> Result<TreeEncoding, String> {
+    let (prefix, target_count, aggregate) = match scores {
+        TreeScores::Regressor { targets, aggregate } => ("target", targets, aggregate),
+        TreeScores::Multiclass { classes } => ("class", classes, 1),
+        TreeScores::BinaryProbability => ("class", 1, 1),
+    };
     let op = node.op_type.as_str();
     let ints = |name| {
         node.attr(name)
@@ -292,22 +280,36 @@ fn tree_attributes(
     if [target_trees.len(), target_nodes.len(), targets.len()]
         .iter()
         .any(|&len| len != weights.len())
-        || targets
-            .iter()
-            .any(|&target| !(0..target_count).contains(&target))
     {
         return Err(format!(
-            "{op} {prefix}_* vectors must have matching lengths and IDs in 0..{target_count}"
+            "{op} {prefix}_* vectors must have matching lengths"
         ));
     }
-    if prefix == "class"
+    if matches!(scores, TreeScores::BinaryProbability)
+        && (targets.is_empty()
+            || targets.iter().any(|&target| target != 0)
+            || weights
+                .iter()
+                .any(|&weight| !weight.is_finite() || weight < 0.0))
+    {
+        return Err(format!(
+            "{op} binary probability conversion requires votes only for class ID 0 and finite, nonnegative weights; retain ML opset 3 for other binary score layouts"
+        ));
+    }
+    if targets
+        .iter()
+        .any(|&target| !(0..target_count).contains(&target))
+    {
+        return Err(format!("{op} {prefix}_ids must lie in 0..{target_count}"));
+    }
+    if matches!(scores, TreeScores::Multiclass { .. })
         && (targets
             .first()
             .is_none_or(|first| targets.iter().all(|target| target == first))
             || weights.iter().any(|weight| !weight.is_finite()))
     {
         return Err(format!(
-            "{op} conversion requires multiple observed class IDs and finite score weights; retain ML opset 3 for binary score expansion"
+            "{op} conversion requires multiple observed class IDs and finite score weights for a multiclass layout"
         ));
     }
     let mut nodes = HashMap::new();
@@ -456,7 +458,7 @@ fn tree_attributes(
             }
         }
     }
-    let floats = |data: Vec<f32>| float_tensor(vec![data.len()], data);
+    let floats = |data: Vec<f32>| Attribute::Tensor(f32_tensor(vec![data.len()], data));
     let attributes = [
         ("n_targets", Attribute::Int(target_count)),
         ("aggregate_function", Attribute::Int(aggregate)),
@@ -534,13 +536,27 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
         );
     };
     if graph.opset_import("").is_none_or(|version| version < 13) {
-        return Err("TreeEnsembleClassifier conversion requires a standard ONNX import of at least 13 for ArgMax and Gather; upgrade the standard domain first".into());
+        return Err("TreeEnsembleClassifier conversion requires a standard ONNX import of at least 13 for score expansion and label selection; upgrade the standard domain first".into());
     }
-    let classes = node.attr("classlabels_int64s").and_then(Attribute::as_ints)
-        .filter(|classes| classes.len() >= 3 && node.attr("classlabels_strings").is_none())
-        .ok_or("TreeEnsembleClassifier conversion currently requires at least three INT64 class labels; retain ML opset 3 for string labels or binary score expansion")?;
-    let targets = i64::try_from(classes.len()).map_err(|_| "class label count exceeds INT64")?;
-    let attributes = tree_attributes(node, graph, "class", targets, 1)?.attributes;
+    enum Labels<'a> {
+        Integers(&'a [i64]),
+        Strings(&'a [Vec<u8>]),
+    }
+    let (count, label_mapping) = match (
+        node.attr("classlabels_int64s"),
+        node.attr("classlabels_strings"),
+    ) {
+        (Some(Attribute::Ints(classes)), None) => (classes.len(), Labels::Integers(classes)),
+        (None, Some(Attribute::Strings(classes))) => (classes.len(), Labels::Strings(classes)),
+        _ => return Err("TreeEnsembleClassifier requires exactly one classlabels_int64s or classlabels_strings list".into()),
+    };
+    let class_count = i64::try_from(count).map_err(|_| "class label count exceeds INT64")?;
+    let layout = match class_count {
+        2 => TreeScores::BinaryProbability,
+        3.. => TreeScores::Multiclass { classes: class_count },
+        _ => return Err("TreeEnsembleClassifier requires at least two explicit class labels for conversion; retain ML opset 3 for implicit binary labels".into()),
+    };
+    let attributes = tree_attributes(node, graph, layout)?.attributes;
     let batch = graph
         .value(*input)
         .tensor_shape()
@@ -549,37 +565,97 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
     if batch.is_none() {
         graph.mark_value_shape_unknown(indices);
     }
-    let label_vector = graph.create_value(DataType::Int64, nxrt_ir::static_shape([classes.len()]));
-    let mut constants = Node::new(NodeId(0), "Constant", vec![], vec![label_vector]);
-    constants.attributes.insert(
-        "value".into(),
-        Attribute::Tensor(TensorData::from_raw(
-            DataType::Int64,
-            vec![classes.len()],
-            classes
-                .iter()
-                .flat_map(|label| label.to_le_bytes())
-                .collect(),
-        )),
+    let (ensemble_output, complement) = if matches!(layout, TreeScores::BinaryProbability) {
+        let mut column = || {
+            let value = graph.create_value(
+                DataType::Float32,
+                batch
+                    .map(|dim| vec![dim, nxrt_ir::Dim::Static(1)])
+                    .unwrap_or_default(),
+            );
+            if batch.is_none() {
+                graph.mark_value_shape_unknown(value);
+            }
+            value
+        };
+        (column(), Some(column()))
+    } else {
+        (*scores, None)
+    };
+    let mut ensemble = Node::new(
+        NodeId(0),
+        "TreeEnsemble",
+        vec![Some(*input)],
+        vec![ensemble_output],
     );
-    let mut ensemble = Node::new(NodeId(0), "TreeEnsemble", vec![Some(*input)], vec![*scores]);
     ensemble.set_domain(OpsetDomain::Ml.name());
     ensemble.name.clone_from(&node.name);
     ensemble.attributes = attributes;
+    let mut replacement_nodes = vec![ensemble];
+    if let Some(complement) = complement {
+        // The serialized class-0 votes carry the legacy positive probability.
+        let one = initializer(graph, f32_tensor(vec![], vec![1.0]));
+        replacement_nodes.push(Node::new(
+            NodeId(0),
+            "Sub",
+            vec![Some(one), Some(ensemble_output)],
+            vec![complement],
+        ));
+        let mut concat = Node::new(
+            NodeId(0),
+            "Concat",
+            vec![Some(complement), Some(ensemble_output)],
+            vec![*scores],
+        );
+        concat.attributes.insert("axis".into(), Attribute::Int(1));
+        replacement_nodes.push(concat);
+    }
     let mut argmax = Node::new(NodeId(0), "ArgMax", vec![Some(*scores)], vec![indices]);
     argmax.attributes.insert("axis".into(), Attribute::Int(1));
     argmax
         .attributes
         .insert("keepdims".into(), Attribute::Int(0));
-    let labels = Node::new(
-        NodeId(0),
-        "Gather",
-        vec![Some(label_vector), Some(indices)],
-        vec![*labels],
-    );
-    Ok(AdaptResult::Decomposed {
-        replacement_nodes: vec![ensemble, constants, argmax, labels],
-    })
+    replacement_nodes.push(argmax);
+    match label_mapping {
+        Labels::Integers(classes) => {
+            let label_vector = initializer(
+                graph,
+                TensorData::from_raw(
+                    DataType::Int64,
+                    vec![count],
+                    classes
+                        .iter()
+                        .flat_map(|label| label.to_le_bytes())
+                        .collect(),
+                ),
+            );
+            replacement_nodes.push(Node::new(
+                NodeId(0),
+                "Gather",
+                vec![Some(label_vector), Some(indices)],
+                vec![*labels],
+            ));
+        }
+        Labels::Strings(classes) => {
+            let mut labels = Node::new(
+                NodeId(0),
+                "LabelEncoder",
+                vec![Some(indices)],
+                vec![*labels],
+            );
+            labels.set_domain(OpsetDomain::Ml.name());
+            labels.attributes.insert(
+                "keys_int64s".into(),
+                Attribute::Ints((0..class_count).collect()),
+            );
+            labels.attributes.insert(
+                "values_strings".into(),
+                Attribute::Strings(classes.to_vec()),
+            );
+            replacement_nodes.push(labels);
+        }
+    }
+    Ok(AdaptResult::Decomposed { replacement_nodes })
 }
 
 struct LabelEncoder {
