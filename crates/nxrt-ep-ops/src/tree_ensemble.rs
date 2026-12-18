@@ -95,6 +95,7 @@ pub struct Split {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PostTransform {
     None,
+    Softmax,
     Logistic,
 }
 
@@ -130,6 +131,7 @@ impl Forest {
         }
         let post_transform = match attr("post_transform", 0)? {
             0 => PostTransform::None,
+            1 => PostTransform::Softmax,
             2 => PostTransform::Logistic,
             other => {
                 return Err(invalid(format_args!(
@@ -445,15 +447,32 @@ impl Kernel for Forest {
                     _ => unreachable!("validated aggregate"),
                 };
             }
-            for &value in &scores {
-                let value = match self.post_transform {
-                    PostTransform::None => value,
-                    PostTransform::Logistic if value >= 0.0 => 1.0 / (1.0 + (-value).exp()),
-                    PostTransform::Logistic => {
-                        let exp = value.exp();
-                        exp / (1.0 + exp)
+            match self.post_transform {
+                PostTransform::None => {}
+                PostTransform::Logistic => {
+                    for score in &mut scores {
+                        let value = *score;
+                        *score = if value >= 0.0 {
+                            1.0 / (1.0 + (-value).exp())
+                        } else {
+                            let exp = value.exp();
+                            exp / (1.0 + exp)
+                        };
                     }
-                };
+                }
+                PostTransform::Softmax => {
+                    let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let mut sum = 0.0;
+                    for score in &mut scores {
+                        *score = (*score - max).exp();
+                        sum += *score;
+                    }
+                    for score in &mut scores {
+                        *score /= sum;
+                    }
+                }
+            }
+            for &value in &scores {
                 match self.dtype {
                     DataType::Float16 => results.extend(half::f16::from_f64(value).to_le_bytes()),
                     DataType::Float32 => results.extend((value as f32).to_le_bytes()),
@@ -588,6 +607,31 @@ mod tests {
                 .unwrap(),
             [4, 1, 2]
         );
+    }
+
+    #[test]
+    fn softmax_normalizes_each_row_after_traversal() {
+        let mut node = fixture();
+        node.attributes
+            .insert("post_transform".into(), Attribute::Int(1));
+        node.attributes.insert(
+            "leaf_weights".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float32,
+                vec![2],
+                [1000.0f32, 1000.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            )),
+        );
+        let kernel = TreeEnsembleFactory.create(&node, &[]).unwrap();
+        let input = Owned::f32(&[2, 1], &[0.0, f32::NAN]);
+        let mut output = Owned::f32(&[2, 2], &[f32::NAN; 4]);
+        kernel
+            .execute(&[input.view()], &mut [output.view_mut()])
+            .unwrap();
+        assert_eq!(output.to_f32(), [1.0, 0.0, 0.0, 1.0]);
     }
 
     #[test]

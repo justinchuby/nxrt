@@ -228,27 +228,42 @@ fn ml_opset_conversion_routes_tree_regression_to_the_rocm_plugin()
     );
     tree.attributes
         .insert("target_weights".into(), Attribute::Floats(vec![-2.0, 4.0]));
-    graph.insert_node(tree);
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .device(DevicePreference::Explicit {
-            device_type: DeviceType::Rocm,
-            index: 0,
-        })
-        .option("opset_conversion", "strict")
-        .build()?;
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
-    assert!(session.execution_provider_fallback_report().is_none());
-    let node = session.graph().nodes().values().next().unwrap();
-    let artifact = node
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("compiled ROCm tree partition");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
     let input = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN])?;
-    assert_eq!(
-        session.run(&[("x", &input)])?[0].to_vec_f32(),
-        [-2.0, 0.0, 0.0, 4.0, -2.0, 0.0]
-    );
+    for transform in ["NONE", "SOFTMAX"] {
+        let mut graph = graph.clone();
+        let mut tree = tree.clone();
+        tree.attributes.insert(
+            "post_transform".into(),
+            Attribute::String(transform.as_bytes().to_vec()),
+        );
+        graph.insert_node(tree);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .option("opset_conversion", "strict")
+            .build()?;
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let node = session.graph().nodes().values().next().unwrap();
+        let artifact = node
+            .runtime_artifact::<PluginPartitionArtifact>()
+            .expect("compiled ROCm tree partition");
+        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+        let scores = session.run(&[("x", &input)])?[0].to_vec_f32();
+        if transform == "NONE" {
+            assert_eq!(scores, [-2.0, 0.0, 0.0, 4.0, -2.0, 0.0]);
+        } else {
+            assert_eq!(scores.len(), 6);
+            for (row, gap) in scores.chunks_exact(2).zip([2.0f32, 4.0, 2.0]) {
+                let expected = 1.0 / (1.0 + gap.exp());
+                assert!((row[0] - expected).abs() <= 1.0e-6);
+                assert!((row[0] + row[1] - 1.0).abs() <= 1.0e-6);
+            }
+        }
+    }
     Ok(())
 }
 

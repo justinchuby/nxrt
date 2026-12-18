@@ -75,7 +75,8 @@ struct MockOpRecord {
     op_type: String,
     transpose_in0: bool,
     transpose_in1: bool,
-    gather_axis: u32,
+    axis: u32,
+    softmax_beta: f32,
     input_names: Vec<String>,
     output_names: Vec<String>,
 }
@@ -657,7 +658,8 @@ unsafe extern "C" fn mock_graph_add_node(
         .into_owned();
     let mut transpose_in0 = false;
     let mut transpose_in1 = false;
-    let mut gather_axis = 0;
+    let mut axis = 0;
+    let mut softmax_beta = 1.0;
     if !v1.params.is_null() {
         for i in 0..v1.numOfParams as usize {
             let p = unsafe { *v1.params.add(i) };
@@ -672,7 +674,17 @@ unsafe extern "C" fn mock_graph_add_node(
                     && pname == "axis"
                     && sc.dataType == QNN_DATATYPE_INT_32
                 {
-                    gather_axis = unsafe { sc.__bindgen_anon_1.int32Value } as u32;
+                    axis = unsafe { sc.__bindgen_anon_1.int32Value } as u32;
+                } else if op_type == "Softmax"
+                    && pname == "axis"
+                    && sc.dataType == QNN_DATATYPE_UINT_32
+                {
+                    axis = unsafe { sc.__bindgen_anon_1.uint32Value };
+                } else if op_type == "Softmax"
+                    && pname == "beta"
+                    && sc.dataType == QNN_DATATYPE_FLOAT_32
+                {
+                    softmax_beta = unsafe { sc.__bindgen_anon_1.floatValue };
                 }
             }
         }
@@ -706,7 +718,8 @@ unsafe extern "C" fn mock_graph_add_node(
         op_type,
         transpose_in0,
         transpose_in1,
-        gather_axis,
+        axis,
+        softmax_beta,
         input_names,
         output_names,
     });
@@ -1014,7 +1027,7 @@ unsafe extern "C" fn mock_graph_execute(
                 let input = &values[&op.input_names[0]];
                 let indices = &int_values[&op.input_names[1]];
                 let dims = &shapes[&op.input_names[0]];
-                let axis = op.gather_axis as usize;
+                let axis = op.axis as usize;
                 let Some(&size) = dims.get(axis) else {
                     return MOCK_ERR_INVALID_ARG;
                 };
@@ -1145,6 +1158,42 @@ unsafe extern "C" fn mock_graph_execute(
                 values.insert(op.output_names[0].clone(), out);
                 shapes.insert(op.output_names[0].clone(), d);
             }
+            "Softmax" => {
+                let x = &values[&op.input_names[0]];
+                let dims = &shapes[&op.input_names[0]];
+                let axis = op.axis as usize;
+                let Some(&size) = dims.get(axis) else {
+                    return MOCK_ERR_INVALID_ARG;
+                };
+                let size = size as usize;
+                let inner = dims[axis + 1..]
+                    .iter()
+                    .map(|&d| d as usize)
+                    .product::<usize>();
+                if size == 0 || inner == 0 {
+                    return MOCK_ERR_INVALID_ARG;
+                }
+                let mut out: Vec<_> = x.iter().map(|&s| s * op.softmax_beta).collect();
+                for block in out.chunks_exact_mut(size * inner) {
+                    for column in 0..inner {
+                        let max = block[column..]
+                            .iter()
+                            .step_by(inner)
+                            .copied()
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        let mut sum = 0.0;
+                        for value in block[column..].iter_mut().step_by(inner) {
+                            *value = (*value - max).exp();
+                            sum += *value;
+                        }
+                        for value in block[column..].iter_mut().step_by(inner) {
+                            *value /= sum;
+                        }
+                    }
+                }
+                shapes.insert(op.output_names[0].clone(), dims.clone());
+                values.insert(op.output_names[0].clone(), out);
+            }
             "Sigmoid" => {
                 let a = &values[&op.input_names[0]];
                 let out: Vec<f32> = a.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
@@ -1211,7 +1260,7 @@ unsafe extern "C" fn mock_graph_execute(
 
 // Simple deterministic binary codec for mock `QnnContext_getBinary` / `createFromBinary`
 // and `QnnSystemContext_getMetadata`.
-const MOCK_BIN_MAGIC: &[u8; 8] = b"QNNMOCK2";
+const MOCK_BIN_MAGIC: &[u8; 8] = b"QNNMOCK3";
 
 fn encode_mock_context(ctx: &MockContext) -> Vec<u8> {
     let b = unsafe { &*ctx.backend_ptr };
@@ -1242,7 +1291,8 @@ fn encode_mock_context(ctx: &MockContext) -> Vec<u8> {
             encode_str(&mut out, &op.op_type);
             out.push(u8::from(op.transpose_in0));
             out.push(u8::from(op.transpose_in1));
-            out.extend_from_slice(&op.gather_axis.to_le_bytes());
+            out.extend_from_slice(&op.axis.to_le_bytes());
+            out.extend_from_slice(&op.softmax_beta.to_le_bytes());
             out.extend_from_slice(&(op.input_names.len() as u32).to_le_bytes());
             for s in &op.input_names {
                 encode_str(&mut out, s);
@@ -1402,7 +1452,8 @@ fn decode_mock_binary(bytes: &[u8]) -> Option<DecodedMockBinary> {
             let op_type = c.read_str()?;
             let transpose_in0 = c.read_u8()? != 0;
             let transpose_in1 = c.read_u8()? != 0;
-            let gather_axis = c.read_u32()?;
+            let axis = c.read_u32()?;
+            let softmax_beta = c.read_f32()?;
             let ni = c.read_u32()? as usize;
             let mut input_names = Vec::with_capacity(ni);
             for _ in 0..ni {
@@ -1417,7 +1468,8 @@ fn decode_mock_binary(bytes: &[u8]) -> Option<DecodedMockBinary> {
                 op_type,
                 transpose_in0,
                 transpose_in1,
-                gather_axis,
+                axis,
+                softmax_beta,
                 input_names,
                 output_names,
             });
@@ -1925,24 +1977,33 @@ mod tests {
             "target_weights".into(),
             Attribute::Floats(vec![-2.0, 4.0, 1.0]),
         );
-        graph.insert_node(tree);
+        let id = graph.insert_node(tree);
         let next = f32::from_bits(0.5f32.to_bits() + 1);
         let input = Tensor::from_f32(&[3, 2], &[9.0, 0.5, -9.0, next, 0.0, f32::NAN]).unwrap();
-        for (config, accepted) in [
-            (QnnConfig::gpu(), true),
+        for (config, accepted, softmax) in [
+            (QnnConfig::gpu(), true, false),
+            (QnnConfig::gpu(), true, true),
             (
                 QnnConfig::gpu().with_gpu(|gpu| gpu.precision = GpuPrecision::Float16),
                 false,
+                true,
             ),
-            (QnnConfig::htp(), false),
+            (QnnConfig::htp(), false, true),
         ] {
             let (runtime, telemetry) = mock_runtime(config, false, false, false);
             let provider = QnnExecutionProvider::with_shared_context(
                 QnnSharedContext::new(runtime).unwrap(),
                 None,
             );
+            let mut graph = graph.clone();
+            if softmax {
+                graph.node_mut(id).attributes_mut().insert(
+                    "post_transform".into(),
+                    Attribute::String(b"SOFTMAX".to_vec()),
+                );
+            }
             let session = InferenceSession::builder()
-                .model_graph(graph.clone(), Default::default())
+                .model_graph(graph, Default::default())
                 .execution_provider(Arc::new(provider))
                 .option("opset_conversion", "strict")
                 .build();
@@ -1964,7 +2025,17 @@ mod tests {
                 Some(QnnBackendKind::Gpu)
             );
             let result = session.run(&[("x", &input)]).unwrap();
-            assert_eq!(result[0].to_vec_f32(), [-2.0, 1.0, 0.0, 5.0, -2.0, 1.0]);
+            let scores = result[0].to_vec_f32();
+            if softmax {
+                assert_eq!(scores.len(), 6);
+                for (row, gap) in scores.chunks_exact(2).zip([3.0f32, 5.0, 3.0]) {
+                    let lhs = 1.0 / (1.0 + gap.exp());
+                    assert!((row[0] - lhs).abs() <= 1.0e-6);
+                    assert!((row[0] + row[1] - 1.0).abs() <= 1.0e-6);
+                }
+            } else {
+                assert_eq!(scores, [-2.0, 1.0, 0.0, 5.0, -2.0, 1.0]);
+            }
             assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
         }
     }
@@ -2032,7 +2103,7 @@ mod tests {
             &bytes(&[-0.0, 1.0, 4.0, f32::NAN]),
         )
         .unwrap();
-        for transform in [0, 2] {
+        for transform in [0, 1, 2] {
             let mut graph = graph.clone();
             graph
                 .node_mut(id)
@@ -2049,16 +2120,14 @@ mod tests {
                 Some(QnnBackendKind::Htp)
             );
             let result = session.run(&[("x", &input)]).unwrap();
-            let expected = [5.0f32, -3.0, 5.0, 5.0].map(|s| {
-                if transform == 2 {
-                    1.0 / (1.0 + (-s).exp())
-                } else {
-                    s
-                }
+            let expected = [5.0f32, -3.0, 5.0, 5.0].map(|s| match transform {
+                1 => 1.0,
+                2 => 1.0 / (1.0 + (-s).exp()),
+                _ => s,
             });
             assert_eq!(result[0].as_bytes(), bytes(&expected));
         }
-        assert_eq!(telemetry.lock().unwrap().graphs_executed, 2);
+        assert_eq!(telemetry.lock().unwrap().graphs_executed, 3);
     }
 
     #[test]

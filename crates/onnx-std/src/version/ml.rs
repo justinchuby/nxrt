@@ -68,13 +68,14 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
         .and_then(Attribute::as_int)
         .filter(|&n| n > 0)
         .ok_or("TreeEnsembleRegressor conversion requires a positive n_targets")?;
-    let logistic = match node.attr("post_transform") {
-        None => false,
+    let transform = match node.attr("post_transform") {
+        None => None,
         Some(transform) => match transform.as_str() {
-            Some("NONE") => false,
-            Some("LOGISTIC") if targets > 1 => true,
+            Some("NONE") => None,
+            Some("SOFTMAX") if targets > 1 => Some(("Softmax", 1)),
+            Some("LOGISTIC") if targets > 1 => Some(("Sigmoid", 2)),
             _ => return Err(
-                "TreeEnsembleRegressor conversion supports NONE and multi-target LOGISTIC; retain ML opset 3 for other legacy transform profiles".into(),
+                "TreeEnsembleRegressor conversion supports NONE and multi-target LOGISTIC or SOFTMAX; retain ML opset 3 for other legacy transform profiles".into(),
             ),
         },
     };
@@ -108,10 +109,10 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
     }
     let mut encoded = tree_attributes(node, graph, TreeScores::Regressor { targets, aggregate })?;
     if !average && base.is_none() {
-        if logistic {
+        if let Some((_, mode)) = transform {
             encoded
                 .attributes
-                .insert("post_transform".into(), Attribute::Int(2));
+                .insert("post_transform".into(), Attribute::Int(mode));
         }
         let mut converted = graph.node_mut(node.id());
         converted.set_op_type("TreeEnsemble");
@@ -128,7 +129,11 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
     };
     let sum = intermediate();
     let average_out = (average && base.is_some()).then(&mut intermediate);
-    let raw_output = if logistic { intermediate() } else { *output };
+    let raw_output = if transform.is_some() {
+        intermediate()
+    } else {
+        *output
+    };
     let mut ensemble = Node::new(NodeId(0), "TreeEnsemble", vec![Some(*input)], vec![sum]);
     ensemble.set_domain(OpsetDomain::Ml.name());
     ensemble.name.clone_from(&node.name);
@@ -161,13 +166,14 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
         ));
         score = raw_output;
     }
-    if logistic {
-        replacement_nodes.push(Node::new(
-            NodeId(0),
-            "Sigmoid",
-            vec![Some(score)],
-            vec![*output],
-        ));
+    if let Some((kind, _)) = transform {
+        let mut transform = Node::new(NodeId(0), kind, vec![Some(score)], vec![*output]);
+        if kind == "Softmax" {
+            transform
+                .attributes
+                .insert("axis".into(), Attribute::Int(1));
+        }
+        replacement_nodes.push(transform);
     }
     Ok(AdaptResult::Decomposed { replacement_nodes })
 }

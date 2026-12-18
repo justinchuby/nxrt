@@ -10,7 +10,8 @@ pub const FP32_SOURCE: &str = concat!(
     include_str!("fp32_cuda_hip_start.h"),
     "\n",
     include_str!("fp32_traversal.h"),
-    "\n    output[i] = result;\n  }\n}\n",
+    "\n  return result;\n}\n",
+    include_str!("fp32_cuda_hip_dispatch.h"),
 );
 
 pub struct Fp32Forest {
@@ -22,6 +23,7 @@ pub struct Fp32Forest {
 pub struct Geometry {
     targets: usize,
     required_features: usize,
+    post_transform: PostTransform,
 }
 
 impl Fp32Forest {
@@ -55,6 +57,7 @@ impl Fp32Forest {
         let geometry = Geometry {
             targets: forest.targets,
             required_features,
+            post_transform: forest.post_transform,
         };
         Ok(Self { forest, geometry })
     }
@@ -75,6 +78,10 @@ impl Fp32Forest {
         self.forest.aggregate == 0
     }
 
+    pub fn post_transform(&self) -> PostTransform {
+        self.forest.post_transform()
+    }
+
     pub fn encode_words(&self) -> Result<Vec<u32>> {
         fn word(value: usize) -> Result<u32> {
             u32::try_from(value).map_err(|_| {
@@ -87,6 +94,7 @@ impl Fp32Forest {
         let score_mode = forest.aggregate as u32
             | match forest.post_transform {
                 PostTransform::None => 0,
+                PostTransform::Softmax => 1 << 3,
                 PostTransform::Logistic => 1 << 2,
             };
         let mut program = vec![word(forest.roots.len())?, score_mode, 0, 0, 0];
@@ -139,6 +147,14 @@ impl Fp32Forest {
 impl Geometry {
     pub fn targets(self) -> usize {
         self.targets
+    }
+
+    /// CUDA/HIP assign one thread per score, except when normalizing a whole row.
+    pub fn traversal_work_items(self, lanes: u64) -> u64 {
+        match self.post_transform {
+            PostTransform::None | PostTransform::Logistic => lanes,
+            PostTransform::Softmax => lanes / self.targets as u64,
+        }
     }
 
     pub fn admit(self, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {

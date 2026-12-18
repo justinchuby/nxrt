@@ -198,7 +198,7 @@ fn strict_ml_tree_ensemble_executes_on_ane() -> Result<(), Box<dyn std::error::E
     let id = g.insert_node(node);
     let rows = [0.0, 0.5, 0.0, 0.75, 0.0, f32::NAN, 4.0, -0.5].map(f16::from_f32);
     let tensor = Tensor::from_raw(Float16, vec![4, 2], bytemuck::cast_slice(&rows))?;
-    for transform in [0, 2] {
+    for transform in [0, 1, 2] {
         let mut graph = g.clone();
         graph
             .node_mut(id)
@@ -212,12 +212,10 @@ fn strict_ml_tree_ensemble_executes_on_ane() -> Result<(), Box<dyn std::error::E
         assert_eq!(session.graph().num_nodes(), 1);
         assert!(session.graph().nodes().values().all(is_plugin_fused_node));
         let actual = session.run(&[("x", &tensor)])?;
-        let expected = [3.0f32, -2., 3., 3.].map(|score| {
-            if transform == 2 {
-                1.0 / (1.0 + (-score).exp())
-            } else {
-                score
-            }
+        let expected = [3.0f32, -2., 3., 3.].map(|score| match transform {
+            1 => 1.0,
+            2 => 1.0 / (1.0 + (-score).exp()),
+            _ => score,
         });
         for (got, want) in actual[0].as_bytes().chunks_exact(2).zip(expected) {
             let got = f16::from_le_bytes(got.try_into().unwrap()).to_f32();

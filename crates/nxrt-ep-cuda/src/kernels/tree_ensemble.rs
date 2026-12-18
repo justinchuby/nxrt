@@ -82,6 +82,7 @@ impl Kernel for Traversal {
         let src = cuptr(x.data_ptr::<f32>().cast());
         let dst = cuptr(y.data_ptr_mut::<f32>().cast_const().cast());
         let table = self.table.ptr();
+        let work = self.geometry.traversal_work_items(lanes);
         let function =
             self.runtime
                 .nvrtc_function("ml_tree_ensemble", FP32_SOURCE, "tree_ensemble")?;
@@ -98,7 +99,7 @@ impl Kernel for Traversal {
         // through synchronization; parsing checked all tree/leaf references.
         unsafe {
             launch.launch(LaunchConfig {
-                grid_dim: (lanes.div_ceil(128).min(65_535) as u32, 1, 1),
+                grid_dim: (work.div_ceil(128).min(65_535) as u32, 1, 1),
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             })

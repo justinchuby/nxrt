@@ -66,7 +66,8 @@ impl Kernel for Traversal {
         let mut src = input.data_ptr::<c_void>();
         let mut dst = output.data_ptr_mut::<c_void>();
         let mut table = self.table.as_ptr();
-        let blocks = lanes.div_ceil(128).min(65_535) as u32;
+        let work = self.geometry.traversal_work_items(lanes);
+        let blocks = work.div_ceil(128).min(65_535) as u32;
         let mut args = [
             ptr_arg(&mut src),
             ptr_arg(&mut dst),

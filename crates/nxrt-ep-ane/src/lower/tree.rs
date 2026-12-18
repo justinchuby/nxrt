@@ -124,6 +124,7 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
     let score = b.addition(&score, &scalar(0.0)?).map_err(error)?;
     match forest.post_transform() {
         PostTransform::None => Ok(score),
+        PostTransform::Softmax => b.soft_max(&score, 1).map_err(error),
         PostTransform::Logistic => b.sigmoid(&score).map_err(error),
     }
 }

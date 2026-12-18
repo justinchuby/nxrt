@@ -19260,7 +19260,7 @@ fn strict_ml_tree_regression() -> anyhow::Result<()> {
     graph.set_opset_import("ai.onnx.ml", 3);
     let batch = Dim::Symbolic(graph.intern_symbol("batch"));
     let x = graph.create_named_value("x", DataType::Float32, vec![batch, Dim::Static(2)]);
-    let y = graph.create_named_value("y", DataType::Float32, vec![batch, Dim::Static(2)]);
+    let y = graph.create_named_value("y", DataType::Float32, vec![batch, Dim::Static(3)]);
     graph.add_input(x);
     graph.add_output(y);
     let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
@@ -19279,7 +19279,7 @@ fn strict_ml_tree_regression() -> anyhow::Result<()> {
         tree.attributes.insert(name.into(), Attribute::Ints(data));
     }
     tree.attributes
-        .insert("n_targets".into(), Attribute::Int(2));
+        .insert("n_targets".into(), Attribute::Int(3));
     tree.attributes.insert(
         "nodes_modes".into(),
         Attribute::Strings(
@@ -19302,15 +19302,57 @@ fn strict_ml_tree_regression() -> anyhow::Result<()> {
     let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
     let provider = strict_provider(&path, &device)?;
     let inputs = [9.0, 0.5, -9.0, 0.75, 0.0, f32::NAN];
+    let softmax = |row: [f32; 3]| {
+        let exps = row.map(f32::exp);
+        let sum: f32 = exps.into_iter().sum();
+        exps.map(|e| e / sum)
+    };
+    let yes = softmax([-3.0, 0.0, -1.0]);
+    let no = softmax([-5.0, 0.0, -5.0]);
     for (aggregate, transform, expected) in [
-        ("SUM", "NONE", [-2.0, 1.0, 0.0, 5.0, -2.0, 1.0]),
-        ("MIN", "NONE", [-2.0, 1.0, f32::MAX, 1.0, -2.0, 1.0]),
-        ("MAX", "NONE", [-2.0, 1.0, -f32::MAX, 4.0, -2.0, 1.0]),
+        (
+            "SUM",
+            "NONE",
+            vec![-2.0, 1.0, 0.0, 0.0, 5.0, 0.0, -2.0, 1.0, 0.0],
+        ),
+        (
+            "MIN",
+            "NONE",
+            vec![
+                -2.0,
+                1.0,
+                f32::MAX,
+                f32::MAX,
+                1.0,
+                f32::MAX,
+                -2.0,
+                1.0,
+                f32::MAX,
+            ],
+        ),
+        (
+            "MAX",
+            "NONE",
+            vec![
+                -2.0,
+                1.0,
+                -f32::MAX,
+                -f32::MAX,
+                4.0,
+                -f32::MAX,
+                -2.0,
+                1.0,
+                -f32::MAX,
+            ],
+        ),
         (
             "SUM",
             "LOGISTIC",
-            [-2.0, 1.0, 0.0, 5.0, -2.0, 1.0].map(|s: f32| 1.0 / (1.0 + (-s).exp())),
+            [-2.0, 1.0, 0.0, 0.0, 5.0, 0.0, -2.0, 1.0, 0.0]
+                .map(|s: f32| 1.0 / (1.0 + (-s).exp()))
+                .into(),
         ),
+        ("SUM", "SOFTMAX", [yes, no, yes].concat()),
     ] {
         let mut graph = graph.clone();
         let mut tree = tree.clone();
@@ -19336,12 +19378,12 @@ fn strict_ml_tree_regression() -> anyhow::Result<()> {
             if transform == "NONE" {
                 assert_eq!(
                     actual,
-                    expected[..rows * 2],
+                    expected[..rows * 3],
                     "{aggregate} with batch {rows}"
                 );
             } else {
-                assert_eq!(actual.len(), rows * 2);
-                for (got, want) in actual.into_iter().zip(expected) {
+                assert_eq!(actual.len(), rows * 3);
+                for (got, want) in actual.into_iter().zip(expected.iter().copied()) {
                     assert!(
                         (got - want).abs() <= 1.0e-6,
                         "{aggregate} {transform}: got {got}, want {want}"

@@ -317,7 +317,7 @@ fn strict_ml_tree_leaf_votes_keep_order_and_average_original_trees() {
         .insert("base_values".into(), Attribute::Floats(vec![0.5, -1.0]));
     let x = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
     let raw = [0.5f32, 4.0, 4.5, 2.0, 0.5, 4.0];
-    for transform in ["NONE", "LOGISTIC"] {
+    for transform in ["NONE", "LOGISTIC", "SOFTMAX"] {
         let mut graph = graph.clone();
         let mut node = node.clone();
         node.attributes.insert(
@@ -334,7 +334,7 @@ fn strict_ml_tree_leaf_votes_keep_order_and_average_original_trees() {
         let actual = session.run(&[("x", &x)]).unwrap()[0].to_vec_f32();
         if transform == "NONE" {
             assert_eq!(actual, raw);
-        } else {
+        } else if transform == "LOGISTIC" {
             assert_eq!(actual.len(), raw.len());
             for (got, score) in actual.into_iter().zip(raw) {
                 let expected = 1.0 / (1.0 + (-score).exp());
@@ -342,6 +342,13 @@ fn strict_ml_tree_leaf_votes_keep_order_and_average_original_trees() {
                     (got - expected).abs() <= 1.0e-6,
                     "score {score}: expected {expected}, got {got}"
                 );
+            }
+        } else {
+            assert_eq!(actual.len(), raw.len());
+            for (row, scores) in actual.chunks_exact(2).zip(raw.chunks_exact(2)) {
+                let expected = 1.0 / (1.0 + (scores[1] - scores[0]).exp());
+                assert!((row[0] - expected).abs() <= 1.0e-6);
+                assert!((row[0] + row[1] - 1.0).abs() <= 1.0e-6);
             }
         }
     }

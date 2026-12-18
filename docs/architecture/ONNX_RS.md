@@ -1017,8 +1017,8 @@ preserve the order of multiple votes at each leaf. Regressors support `SUM`,
 `MIN`, `MAX`, and `AVERAGE`; averaging divides once by the original tree
 count. Regressor base values and averaging use standard-domain operators
 and require an `ai.onnx` import of at least 13. Multi-target regressors
-with `LOGISTIC` apply it after aggregation and base values. Multiclass
-classifiers with multiple observed class IDs become `TreeEnsemble` and
+with `LOGISTIC` or `SOFTMAX` apply it after aggregation and base values.
+Multiclass classifiers with multiple observed class IDs become `TreeEnsemble` and
 `ArgMax`, followed by `Gather` for INT64 labels or `LabelEncoder-4` for
 string labels. A nonzero classifier base value is admitted only if it can
 meet at most one nonzero vote per sample, so seeding the sum and adding it
@@ -1034,8 +1034,8 @@ Generated numeric constants are inline initializers in model graphs; within a
 `FunctionProto` body they become `Constant` nodes because ONNX functions have
 no initializer table.
 Native CPU supports `LabelEncoder` on numeric and managed string tensors and
-`TreeEnsemble-5` with `NONE` or `LOGISTIC` post-transform. Drift supports numerical label
-tables with 32-bit or 64-bit keys and values. CUDA and ROCm use the same
+`TreeEnsemble-5` with `NONE`, `LOGISTIC`, or `SOFTMAX` post-transform.
+Drift supports numerical label tables with 32-bit or 64-bit keys and values. CUDA and ROCm use the same
 device-side lookup for 16-, 32-, and 64-bit numeric tables. QNN can lower a
 static INT32-to-INT32 table of at most 32 distinct keys into comparisons and
 selections, subject to the backend's operation validation. Other lookup types
@@ -1053,8 +1053,9 @@ QNN lowers small static `SUM` forests to feature gathers, comparisons,
 selections, and ordered adds. It admits FP16 tree tensors on HTP and FP32 on
 Adreno in user-provided precision mode, subject to backend validation. Mock
 execution covers both profiles; it does not establish hardware parity.
-All of the tree execution profiles above accept `LOGISTIC` after aggregation;
-they decline the other non-`NONE` transforms.
+All of the tree execution profiles above accept `LOGISTIC` and `SOFTMAX` after
+aggregation. `SOFTMAX` normalizes across targets independently for each sample;
+`SOFTMAX_ZERO` and `PROBIT` are still declined.
 
 The device-only ML lookup regressions are
 `label_encoder_ml5_cuda_tensor_values_preserve_exact_bits` in `indexing_gpu`,

@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use nxrt_ep_ops::tree_ensemble::PostTransform;
 use nxrt_ep_ops::tree_ensemble::device::{FP32_TRAVERSAL, Fp32Forest, Geometry};
 use nxrt_ir::{DataType, Node, Shape};
 
@@ -66,6 +67,7 @@ pub(super) fn prepare(node: &Node, opset: u64, backend: Arc<Backend>) -> Result<
     let table_words = extent(words.len())?;
     Ok(Box::new(Traversal {
         geometry: forest.geometry(),
+        softmax: forest.post_transform() == PostTransform::Softmax,
         table_words,
         table: words.into_iter().map(|word| word as i32).collect(),
         backend,
@@ -75,6 +77,7 @@ pub(super) fn prepare(node: &Node, opset: u64, backend: Arc<Backend>) -> Result<
 
 struct Traversal {
     geometry: Geometry,
+    softmax: bool,
     table_words: i32,
     table: Vec<i32>,
     backend: Arc<Backend>,
@@ -91,6 +94,11 @@ impl Traversal {
     ) -> Result<DeviceGraph> {
         let grid = word_grid(lanes as usize);
         let [gx, gy, _] = grid;
+        let (packed_type, packed_value) = if self.softmax {
+            ("float4", "result")
+        } else {
+            ("int4", "ucl::Reinterpret<float, int>(result)")
+        };
         let source = format!(
             r#"
 MAIN_FUNCTION($0) {{
@@ -104,14 +112,14 @@ MAIN_FUNCTION($0) {{
   if (x >= {gx} || y >= {gy}) return;
   int slice = (ucl::GetGlobalId<2>() * {gy} + y) * {gx} + x;
   if (slice >= args.output.Slices()) return;
-  int4 packed = ucl::Init<int4>(0);
+  {packed_type} packed = ucl::Init<{packed_type}>(0);
   for (int j = 0; j < 4; ++j) {{
     int i = slice * 4 + j;
     if (i >= {lanes}) break;
     uint row = ucl::Reinterpret<int, uint>(i) / {targets}u;
     uint target = ucl::Reinterpret<int, uint>(i) % {targets}u;
     {FP32_TRAVERSAL}
-    packed[j] = ucl::Reinterpret<float, int>(result);
+    packed[j] = {packed_value};
   }}
   args.output.Write(packed, 0, 0, slice);
   #undef NXRT_TREE_WORD
@@ -125,12 +133,17 @@ MAIN_FUNCTION($0) {{
         let mut builder = Builder::new(&self.backend.builder_api)?;
         let data = builder.word_input([1, 1, 1, input_words.max(1)])?;
         let program = builder.word_constant([1, 1, 1, self.table_words], &self.table)?;
-        let output = builder.named_word_shader(
-            [(c"data", data), (c"program", program)],
-            [1, 1, 1, lanes],
-            Some(grid),
-            &source,
-        )?;
+        let inputs = [(c"data", data), (c"program", program)];
+        let flat = [1, 1, 1, lanes];
+        let output = if self.softmax {
+            let scores = builder.named_shader_grid(inputs, flat, Some(grid), &source)?;
+            let width = i32::try_from(targets)
+                .map_err(|_| error("target count exceeds GPU indexing limits"))?;
+            let rows = builder.reshape(scores, [1, 1, lanes / width, width])?;
+            builder.softmax(rows)?
+        } else {
+            builder.named_word_shader(inputs, flat, Some(grid), &source)?
+        };
         Ok(DeviceGraph {
             handle: builder.finish(&[output])?,
             backend: Arc::clone(&self.backend),

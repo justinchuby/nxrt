@@ -83,14 +83,11 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     // missing-value mask); each membership entry costs a comparison and a select.
     const MAX_OPS: usize = 256;
     const MAX_CONSTANT_SCORES: usize = 4096;
-    let post_transform = match forest.post_transform() {
-        PostTransform::None => None,
-        PostTransform::Logistic => Some("Sigmoid"),
-    };
+    let post_transform = forest.post_transform();
     let within_budget = forest
         .postorder()
         .try_fold(
-            forest.roots().len() + usize::from(post_transform.is_some()),
+            forest.roots().len() + usize::from(post_transform != PostTransform::None),
             |cost, (_, split)| {
                 let compares = match &split.compare {
                     Compare::Threshold(..) => 1,
@@ -224,7 +221,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     for (i, root) in forest.roots().iter().enumerate() {
         let vote = &splits[root];
         rows = rows.max(vote.dims()[0]);
-        let next = if i + 1 == forest.roots().len() && post_transform.is_none() {
+        let next = if i + 1 == forest.roots().len() && post_transform == PostTransform::None {
             y.clone()
         } else {
             builder.internal(data_type, rows, targets)
@@ -237,8 +234,24 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         );
         score = next;
     }
-    if let Some(op) = post_transform {
-        builder.emit(op, vec![score], y, Vec::new());
+    match post_transform {
+        PostTransform::None => {}
+        PostTransform::Logistic => builder.emit("Sigmoid", vec![score], y, Vec::new()),
+        PostTransform::Softmax => builder.emit(
+            "Softmax",
+            vec![score],
+            y,
+            vec![
+                QnnParamSpec::ScalarU32 {
+                    name: "axis",
+                    value: 1,
+                },
+                QnnParamSpec::ScalarF32 {
+                    name: "beta",
+                    value: 1.0,
+                },
+            ],
+        ),
     }
     Ok(LoweredUnit {
         consumed_nodes: vec![node.id()],
