@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use nxrt_ep_ops::tree_ensemble::{Branch, Compare, Forest};
+use nxrt_ep_ops::tree_ensemble::{Branch, Compare, Forest, PostTransform};
 use nxrt_ir::{DataType, Graph, Node};
 
 use super::{LoweredQnnOp, LoweredTensor, LoweredUnit, QnnParamSpec, require_static_dims};
@@ -60,7 +60,10 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         )));
     }
     if !forest.sums() {
-        return Err(unsupported("this QNN lowering supports SUM with no post-transform; use a traversal-based EP for other modes".into()));
+        return Err(unsupported(
+            "this QNN lowering supports SUM aggregation; use a traversal-based EP for other modes"
+                .into(),
+        ));
     }
     let input_dims = require_static_dims(backend, graph, *input)?;
     let output_dims = require_static_dims(backend, graph, *output)?;
@@ -80,16 +83,23 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     // missing-value mask); each membership entry costs a comparison and a select.
     const MAX_OPS: usize = 256;
     const MAX_CONSTANT_SCORES: usize = 4096;
+    let post_transform = match forest.post_transform() {
+        PostTransform::None => None,
+        PostTransform::Logistic => Some("Sigmoid"),
+    };
     let within_budget = forest
         .postorder()
-        .try_fold(forest.roots().len(), |cost, (_, split)| {
-            let compares = match &split.compare {
-                Compare::Threshold(..) => 1,
-                Compare::Membership(values) => values.len(),
-            };
-            cost.checked_add(compares.checked_mul(2)?.checked_add(3)?)
-                .filter(|&cost| cost <= MAX_OPS)
-        })
+        .try_fold(
+            forest.roots().len() + usize::from(post_transform.is_some()),
+            |cost, (_, split)| {
+                let compares = match &split.compare {
+                    Compare::Threshold(..) => 1,
+                    Compare::Membership(values) => values.len(),
+                };
+                cost.checked_add(compares.checked_mul(2)?.checked_add(3)?)
+                    .filter(|&cost| cost <= MAX_OPS)
+            },
+        )
         .is_some();
     if !within_budget
         || forest.leaves().len().saturating_mul(forest.targets()) > MAX_CONSTANT_SCORES
@@ -214,7 +224,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     for (i, root) in forest.roots().iter().enumerate() {
         let vote = &splits[root];
         rows = rows.max(vote.dims()[0]);
-        let next = if i + 1 == forest.roots().len() {
+        let next = if i + 1 == forest.roots().len() && post_transform.is_none() {
             y.clone()
         } else {
             builder.internal(data_type, rows, targets)
@@ -226,6 +236,9 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             Vec::new(),
         );
         score = next;
+    }
+    if let Some(op) = post_transform {
+        builder.emit(op, vec![score], y, Vec::new());
     }
     Ok(LoweredUnit {
         consumed_nodes: vec![node.id()],

@@ -2020,31 +2020,45 @@ mod tests {
                 )),
             );
         }
-        graph.insert_node(tree);
+        let id = graph.insert_node(tree);
         let (runtime, telemetry) = mock_runtime(QnnConfig::htp(), false, false, false);
-        let provider = QnnExecutionProvider::with_shared_context(
+        let provider = Arc::new(QnnExecutionProvider::with_shared_context(
             QnnSharedContext::new(runtime).unwrap(),
             None,
-        );
-        let mut session = InferenceSession::builder()
-            .model_graph(graph, Default::default())
-            .execution_provider(Arc::new(provider))
-            .build()
-            .unwrap();
-        let partition = session.graph().nodes().values().next().unwrap();
-        assert_eq!(
-            crate::compiled_qnn_backend(partition),
-            Some(QnnBackendKind::Htp)
-        );
+        ));
         let input = Tensor::from_raw(
             DataType::Float16,
             vec![4, 1],
             &bytes(&[-0.0, 1.0, 4.0, f32::NAN]),
         )
         .unwrap();
-        let result = session.run(&[("x", &input)]).unwrap();
-        assert_eq!(result[0].as_bytes(), bytes(&[5.0, -3.0, 5.0, 5.0]));
-        assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        for transform in [0, 2] {
+            let mut graph = graph.clone();
+            graph
+                .node_mut(id)
+                .attributes_mut()
+                .insert("post_transform".into(), Attribute::Int(transform));
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(provider.clone())
+                .build()
+                .unwrap();
+            let partition = session.graph().nodes().values().next().unwrap();
+            assert_eq!(
+                crate::compiled_qnn_backend(partition),
+                Some(QnnBackendKind::Htp)
+            );
+            let result = session.run(&[("x", &input)]).unwrap();
+            let expected = [5.0f32, -3.0, 5.0, 5.0].map(|s| {
+                if transform == 2 {
+                    1.0 / (1.0 + (-s).exp())
+                } else {
+                    s
+                }
+            });
+            assert_eq!(result[0].as_bytes(), bytes(&expected));
+        }
+        assert_eq!(telemetry.lock().unwrap().graphs_executed, 2);
     }
 
     #[test]

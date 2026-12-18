@@ -19302,16 +19302,25 @@ fn strict_ml_tree_regression() -> anyhow::Result<()> {
     let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
     let provider = strict_provider(&path, &device)?;
     let inputs = [9.0, 0.5, -9.0, 0.75, 0.0, f32::NAN];
-    for (aggregate, expected) in [
-        ("SUM", [-2.0, 1.0, 0.0, 5.0, -2.0, 1.0]),
-        ("MIN", [-2.0, 1.0, f32::MAX, 1.0, -2.0, 1.0]),
-        ("MAX", [-2.0, 1.0, -f32::MAX, 4.0, -2.0, 1.0]),
+    for (aggregate, transform, expected) in [
+        ("SUM", "NONE", [-2.0, 1.0, 0.0, 5.0, -2.0, 1.0]),
+        ("MIN", "NONE", [-2.0, 1.0, f32::MAX, 1.0, -2.0, 1.0]),
+        ("MAX", "NONE", [-2.0, 1.0, -f32::MAX, 4.0, -2.0, 1.0]),
+        (
+            "SUM",
+            "LOGISTIC",
+            [-2.0, 1.0, 0.0, 5.0, -2.0, 1.0].map(|s: f32| 1.0 / (1.0 + (-s).exp())),
+        ),
     ] {
         let mut graph = graph.clone();
         let mut tree = tree.clone();
         tree.attributes.insert(
             "aggregate_function".into(),
             Attribute::String(aggregate.as_bytes().to_vec()),
+        );
+        tree.attributes.insert(
+            "post_transform".into(),
+            Attribute::String(transform.as_bytes().to_vec()),
         );
         graph.insert_node(tree);
         let mut session = InferenceSession::builder()
@@ -19323,11 +19332,22 @@ fn strict_ml_tree_regression() -> anyhow::Result<()> {
         assert!(session.execution_provider_fallback_report().is_none());
         for rows in [3, 1, 3] {
             let input = Tensor::from_f32(&[rows, 2], &inputs[..rows * 2])?;
-            assert_eq!(
-                session.run(&[("x", &input)])?[0].to_vec_f32(),
-                expected[..rows * 2],
-                "{aggregate} with batch {rows}",
-            );
+            let actual = session.run(&[("x", &input)])?[0].to_vec_f32();
+            if transform == "NONE" {
+                assert_eq!(
+                    actual,
+                    expected[..rows * 2],
+                    "{aggregate} with batch {rows}"
+                );
+            } else {
+                assert_eq!(actual.len(), rows * 2);
+                for (got, want) in actual.into_iter().zip(expected) {
+                    assert!(
+                        (got - want).abs() <= 1.0e-6,
+                        "{aggregate} {transform}: got {got}, want {want}"
+                    );
+                }
+            }
         }
     }
     Ok(())

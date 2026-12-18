@@ -3,7 +3,7 @@
 use nxrt_ep_api::{Result, TensorMut, TensorView};
 use nxrt_ir::{DataType, DeviceId, Node, Shape};
 
-use super::{Branch, Compare, Forest, invalid};
+use super::{Branch, Compare, Forest, PostTransform, invalid};
 
 pub const FP32_TRAVERSAL: &str = include_str!("fp32_traversal.h");
 pub const FP32_SOURCE: &str = concat!(
@@ -84,7 +84,12 @@ impl Fp32Forest {
             })
         }
         let forest = &self.forest;
-        let mut program = vec![word(forest.roots.len())?, forest.aggregate as u32, 0, 0, 0];
+        let score_mode = forest.aggregate as u32
+            | match forest.post_transform {
+                PostTransform::None => 0,
+                PostTransform::Logistic => 1 << 2,
+            };
+        let mut program = vec![word(forest.roots.len())?, score_mode, 0, 0, 0];
         for &root in &forest.roots {
             program.push(word(root)?);
         }

@@ -1,7 +1,7 @@
 //! Lower a static FP16 TreeEnsemble-5 to native MIL comparison and selection.
 
 use ane::{Graph as Builder, Tensor};
-use nxrt_ep_ops::tree_ensemble::{Branch, Compare, Forest};
+use nxrt_ep_ops::tree_ensemble::{Branch, Compare, Forest, PostTransform};
 use nxrt_ir::{DataType, Node};
 use std::collections::HashMap;
 
@@ -121,5 +121,9 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
         *output
     };
     // A one-tree SUM still accumulates into the schema's positive-zero seed.
-    b.addition(&score, &scalar(0.0)?).map_err(error)
+    let score = b.addition(&score, &scalar(0.0)?).map_err(error)?;
+    match forest.post_transform() {
+        PostTransform::None => Ok(score),
+        PostTransform::Logistic => b.sigmoid(&score).map_err(error),
+    }
 }

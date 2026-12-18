@@ -1,5 +1,6 @@
   const uint roots = NXRT_TREE_WORD(0);
-  const uint aggregate = NXRT_TREE_WORD(1);
+  const uint score_mode = NXRT_TREE_WORD(1);
+  const uint aggregate = score_mode & 3u;
   const uint splits = NXRT_TREE_WORD(2);
   const uint leaves = NXRT_TREE_WORD(3);
   const uint members = NXRT_TREE_WORD(4);
@@ -57,5 +58,13 @@
       if (aggregate == 1u) result += weight;
       else if (aggregate == 2u && weight < result) result = weight;
       else if (aggregate == 3u && weight > result) result = weight;
+    }
+  }
+  if ((score_mode & 4u) != 0u) {
+    if (result >= 0.0f) {
+      result = 1.0f / (1.0f + NXRT_TREE_EXP(-result));
+    } else {
+      const float e = NXRT_TREE_EXP(result);
+      result = e / (1.0f + e);
     }
   }

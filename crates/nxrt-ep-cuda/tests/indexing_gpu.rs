@@ -87,6 +87,25 @@ fn tree_ensemble_ml5_cuda_preserves_missing_routes_and_sparse_scores() {
     );
     let expected = [5.0f32, 1.0, 0.0, -2.0, 5.0, 1.0, 5.0, 1.0].repeat(129);
     assert_eq!(results, [common::raw(&expected)]);
+    attrs.push(("post_transform", Attribute::Int(2)));
+    let scores = common::run_cuda(
+        &ep,
+        "TreeEnsemble",
+        "ai.onnx.ml",
+        5,
+        &inputs,
+        &outputs,
+        &attrs,
+    );
+    for (bytes, raw) in scores[0].chunks_exact(4).zip(expected) {
+        let got = f32::from_le_bytes(bytes.try_into().unwrap());
+        let want = 1.0 / (1.0 + (-raw).exp());
+        assert!(
+            (got - want).abs() <= 1.0e-6,
+            "score {raw}: got {got}, want {want}"
+        );
+    }
+    assert_eq!(scores[0].len(), values.len() * 2 * size_of::<f32>());
 }
 
 #[cfg_attr(

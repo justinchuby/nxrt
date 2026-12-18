@@ -3,6 +3,7 @@ using uint = unsigned int;
 #define NXRT_TREE_WORD(i) (program[(i)])
 #define NXRT_TREE_FEATURE(i) __float_as_uint(sample[(i)])
 #define NXRT_TREE_FLOAT(i) __uint_as_float(i)
+#define NXRT_TREE_EXP(x) expf(x)
 
 extern "C" __global__ void tree_ensemble(
     const float* input, float* output, const uint* program,

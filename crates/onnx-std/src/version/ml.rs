@@ -68,6 +68,16 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
         .and_then(Attribute::as_int)
         .filter(|&n| n > 0)
         .ok_or("TreeEnsembleRegressor conversion requires a positive n_targets")?;
+    let logistic = match node.attr("post_transform") {
+        None => false,
+        Some(transform) => match transform.as_str() {
+            Some("NONE") => false,
+            Some("LOGISTIC") if targets > 1 => true,
+            _ => return Err(
+                "TreeEnsembleRegressor conversion supports NONE and multi-target LOGISTIC; retain ML opset 3 for other legacy transform profiles".into(),
+            ),
+        },
+    };
     let (aggregate, average) = match node.attr("aggregate_function") {
         None => (1, false),
         Some(value) => match value.as_str() {
@@ -96,8 +106,13 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
     if (average || base.is_some()) && graph.opset_import("").is_none_or(|version| version < 13) {
         return Err("TreeEnsembleRegressor conversion with averaging or base values requires a standard ONNX import of at least 13 for Div or Add; upgrade the standard domain first".into());
     }
-    let encoded = tree_attributes(node, graph, TreeScores::Regressor { targets, aggregate })?;
+    let mut encoded = tree_attributes(node, graph, TreeScores::Regressor { targets, aggregate })?;
     if !average && base.is_none() {
+        if logistic {
+            encoded
+                .attributes
+                .insert("post_transform".into(), Attribute::Int(2));
+        }
         let mut converted = graph.node_mut(node.id());
         converted.set_op_type("TreeEnsemble");
         *converted.attributes_mut() = encoded.attributes;
@@ -113,6 +128,7 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
     };
     let sum = intermediate();
     let average_out = (average && base.is_some()).then(&mut intermediate);
+    let raw_output = if logistic { intermediate() } else { *output };
     let mut ensemble = Node::new(NodeId(0), "TreeEnsemble", vec![Some(*input)], vec![sum]);
     ensemble.set_domain(OpsetDomain::Ml.name());
     ensemble.name.clone_from(&node.name);
@@ -126,7 +142,7 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
             graph,
             f32_tensor(vec![], vec![encoded.original_trees as f32]),
         );
-        let result = average_out.unwrap_or(*output);
+        let result = average_out.unwrap_or(raw_output);
         replacement_nodes.push(Node::new(
             NodeId(0),
             "Div",
@@ -141,6 +157,15 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
             NodeId(0),
             "Add",
             vec![Some(score), Some(offset)],
+            vec![raw_output],
+        ));
+        score = raw_output;
+    }
+    if logistic {
+        replacement_nodes.push(Node::new(
+            NodeId(0),
+            "Sigmoid",
+            vec![Some(score)],
             vec![*output],
         ));
     }
@@ -217,11 +242,12 @@ fn tree_attributes(node: &Node, graph: &Graph, scores: TreeScores) -> Result<Tre
             .ok_or_else(|| format!("{op} requires literal {name}"))
     };
     let f32s = |name, tensor_name| read_f32s(node, name, tensor_name);
-    if node
-        .attr("post_transform")
-        .is_some_and(|a| a.as_str() != Some("NONE"))
-        || (prefix == "class"
-            && (node.attr("base_values").is_some() || node.attr("base_values_as_tensor").is_some()))
+    if prefix == "class"
+        && (node
+            .attr("post_transform")
+            .is_some_and(|a| a.as_str() != Some("NONE"))
+            || node.attr("base_values").is_some()
+            || node.attr("base_values_as_tensor").is_some())
     {
         return Err(format!(
             "{op} conversion currently requires no post transform or classifier base values; retain ML opset 3 for these score layouts"

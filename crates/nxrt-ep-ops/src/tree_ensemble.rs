@@ -92,6 +92,12 @@ pub struct Split {
     pub no: Branch,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostTransform {
+    None,
+    Logistic,
+}
+
 /// A checked TreeEnsemble-5 program shared by native host execution and EP
 /// lowering. Indices in all child and root references are validated.
 pub struct Forest {
@@ -101,6 +107,7 @@ pub struct Forest {
     leaves: Vec<(usize, f64)>,
     targets: usize,
     aggregate: i64,
+    post_transform: PostTransform,
     postorder: Vec<usize>,
 }
 
@@ -116,11 +123,20 @@ impl Forest {
             })
         };
         let aggregate = attr("aggregate_function", 1)?;
-        if !(0..=3).contains(&aggregate) || attr("post_transform", 0)? != 0 {
+        if !(0..=3).contains(&aggregate) {
             return Err(invalid(
-                "implementations here support aggregate_function 0..=3 and post_transform=NONE; use another EP or apply the post transform explicitly",
+                "aggregate_function must be 0 (AVERAGE), 1 (SUM), 2 (MIN), or 3 (MAX)",
             ));
         }
+        let post_transform = match attr("post_transform", 0)? {
+            0 => PostTransform::None,
+            2 => PostTransform::Logistic,
+            other => {
+                return Err(invalid(format_args!(
+                    "post_transform={other} is not implemented for tree traversal; use NONE (0) with an explicit score transform or select another EP"
+                )));
+            }
+        };
         let targets = usize::try_from(attr("n_targets", 0)?)
             .ok()
             .filter(|&n| n > 0)
@@ -253,6 +269,7 @@ impl Forest {
             leaves,
             targets,
             aggregate,
+            post_transform,
             postorder,
         })
     }
@@ -275,6 +292,10 @@ impl Forest {
 
     pub fn sums(&self) -> bool {
         self.aggregate == 1
+    }
+
+    pub fn post_transform(&self) -> PostTransform {
+        self.post_transform
     }
 
     /// Visit each reachable interior split once, after its interior children.
@@ -425,6 +446,14 @@ impl Kernel for Forest {
                 };
             }
             for &value in &scores {
+                let value = match self.post_transform {
+                    PostTransform::None => value,
+                    PostTransform::Logistic if value >= 0.0 => 1.0 / (1.0 + (-value).exp()),
+                    PostTransform::Logistic => {
+                        let exp = value.exp();
+                        exp / (1.0 + exp)
+                    }
+                };
                 match self.dtype {
                     DataType::Float16 => results.extend(half::f16::from_f64(value).to_le_bytes()),
                     DataType::Float32 => results.extend((value as f32).to_le_bytes()),
@@ -494,6 +523,31 @@ mod tests {
             .execute(&[input.view()], &mut [result.view_mut()])
             .unwrap();
         assert_eq!(result.to_f32(), [5.0, 0.0, 0.0, -3.0, 5.0, 0.0]);
+    }
+
+    #[test]
+    fn logistic_transforms_sparse_scores_and_retains_the_finite_negative_tail() {
+        let mut node = fixture();
+        node.attributes
+            .insert("post_transform".into(), Attribute::Int(2));
+        node.attributes.insert(
+            "leaf_weights".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float32,
+                vec![2],
+                [-100.0f32, f32::INFINITY]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            )),
+        );
+        let kernel = TreeEnsembleFactory.create(&node, &[]).unwrap();
+        let input = Owned::f32(&[2, 1], &[0.0, f32::NAN]);
+        let mut output = Owned::f32(&[2, 2], &[f32::NAN; 4]);
+        kernel
+            .execute(&[input.view()], &mut [output.view_mut()])
+            .unwrap();
+        assert_eq!(output.to_f32(), [(-100.0f64).exp() as f32, 0.5, 0.5, 1.0]);
     }
 
     #[test]

@@ -98,6 +98,7 @@ MAIN_FUNCTION($0) {{
   #define NXRT_TREE_INPUT(i) args.data.Read(0, 0, ucl::Convert<int>((i) / 4u))[(i) % 4u]
   #define NXRT_TREE_FEATURE(i) ucl::Reinterpret<int, uint>(NXRT_TREE_INPUT(row * {features}u + (i)))
   #define NXRT_TREE_FLOAT(i) ucl::Reinterpret<uint, float>(i)
+  #define NXRT_TREE_EXP(value) exp(value)
   int x = ucl::GetGlobalId<0>();
   int y = ucl::GetGlobalId<1>();
   if (x >= {gx} || y >= {gy}) return;
@@ -117,6 +118,7 @@ MAIN_FUNCTION($0) {{
   #undef NXRT_TREE_INPUT
   #undef NXRT_TREE_FEATURE
   #undef NXRT_TREE_FLOAT
+  #undef NXRT_TREE_EXP
 }}
 "#,
         );

@@ -315,18 +315,36 @@ fn strict_ml_tree_leaf_votes_keep_order_and_average_original_trees() {
     );
     node.attributes
         .insert("base_values".into(), Attribute::Floats(vec![0.5, -1.0]));
-    graph.insert_node(node);
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .option("opset_conversion", "strict")
-        .build()
-        .unwrap();
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
     let x = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
-    assert_eq!(
-        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
-        [0.5, 4.0, 4.5, 2.0, 0.5, 4.0],
-    );
+    let raw = [0.5f32, 4.0, 4.5, 2.0, 0.5, 4.0];
+    for transform in ["NONE", "LOGISTIC"] {
+        let mut graph = graph.clone();
+        let mut node = node.clone();
+        node.attributes.insert(
+            "post_transform".into(),
+            Attribute::String(transform.as_bytes().to_vec()),
+        );
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let actual = session.run(&[("x", &x)]).unwrap()[0].to_vec_f32();
+        if transform == "NONE" {
+            assert_eq!(actual, raw);
+        } else {
+            assert_eq!(actual.len(), raw.len());
+            for (got, score) in actual.into_iter().zip(raw) {
+                let expected = 1.0 / (1.0 + (-score).exp());
+                assert!(
+                    (got - expected).abs() <= 1.0e-6,
+                    "score {score}: expected {expected}, got {got}"
+                );
+            }
+        }
+    }
 }
 
 fn ml_tree_classifier_graph(classes: Attribute, class_ids: Vec<i64>, weights: Vec<f32>) -> Graph {

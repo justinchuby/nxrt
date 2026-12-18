@@ -382,16 +382,21 @@ mod tests {
             );
         }
         let id = g.insert_node(n);
-        let p = plan(&g, true).unwrap();
-        assert_eq!(p.output.shape(), [3, 1]);
-        assert_eq!(
-            p.graph
-                .program(&[p.output], &[Float16])
-                .unwrap()
-                .feed_tensors()
-                .len(),
-            1
-        );
+        for transform in [0, 2] {
+            g.node_mut(id)
+                .attributes_mut()
+                .insert("post_transform".into(), Attribute::Int(transform));
+            let p = plan(&g, true).unwrap();
+            assert_eq!(p.output.shape(), [3, 1]);
+            assert_eq!(
+                p.graph
+                    .program(&[p.output], &[Float16])
+                    .unwrap()
+                    .feed_tensors()
+                    .len(),
+                1
+            );
+        }
         g.node_mut(id)
             .attributes_mut()
             .insert("nodes_featureids".into(), Attribute::Ints(vec![2]));
