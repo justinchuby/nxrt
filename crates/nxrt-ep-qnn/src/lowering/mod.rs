@@ -7,6 +7,7 @@
 
 pub mod attention;
 mod ml_label_encoder;
+mod ml_tree_ensemble;
 pub mod multimodal;
 pub mod qdq_fusion;
 
@@ -871,7 +872,11 @@ pub fn lower_graph_candidates(
             continue;
         }
         let node = graph.node(node_id);
-        let lowered = lower_standard_node(backend, graph, node, resolver);
+        let lowered = if ml_tree_ensemble::matches(node) {
+            ml_tree_ensemble::lower(runtime, graph, node)
+        } else {
+            lower_standard_node(backend, graph, node, resolver)
+        };
         let validated = lowered.and_then(|unit| {
             validate_lowered_unit(runtime, graph, resolver, &unit)?;
             Ok(unit)

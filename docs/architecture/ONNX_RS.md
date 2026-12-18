@@ -1037,6 +1037,10 @@ Drift supports `SUM`, `MIN`, and `MAX`. Its traversal declines the native
 `AVERAGE` mode because it requires FP64 intermediates; a converted legacy
 `AVERAGE` instead uses `SUM` followed by `Div`. The Drift Metal and trusted
 ROCm plugin suites cover conversion from a legacy regressor without Host fallback.
+QNN lowers small static `SUM` forests to feature gathers, comparisons,
+selections, and ordered adds. It admits FP16 tree tensors on HTP and FP32 on
+Adreno in user-provided precision mode, subject to backend validation. Mock
+execution covers both profiles; it does not establish hardware parity.
 
 The device-only ML lookup regressions are
 `label_encoder_ml5_cuda_tensor_values_preserve_exact_bits` in `indexing_gpu`,
