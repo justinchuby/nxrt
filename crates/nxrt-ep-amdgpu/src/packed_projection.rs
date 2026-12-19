@@ -16,11 +16,20 @@ const ROW_TILE: usize = 4;
 // Keep the initial route near the measured large prefill regime. The work per
 // tile must amortize four accumulators without selecting it for short prompts.
 const TILED_MIN_ROWS: usize = 512;
-const TILED_MIN_WIDTH: usize = 4096;
-const TILED_MIN_DEPTH: usize = 512;
+const Q5_TILED_MIN_WIDTH: usize = 4096;
+const Q5_TILED_MIN_DEPTH: usize = 512;
+const Q6_TILED_WIDTH: std::ops::RangeInclusive<usize> = 768..=1024;
+const Q6_TILED_MIN_DEPTH: usize = 4096;
 
 pub(crate) const Q5_FOUR_ROWS_SOURCE: &str = concat!(
     include_str!("packed_block32.hip"),
+    include_str!("packed_projection_four_rows.hip"),
+    "\0"
+);
+pub(crate) const Q6_FOUR_ROWS_SOURCE: &str = concat!(
+    "#define NXRT_PACKED_Q6_K\n",
+    include_str!("packed_block32.hip"),
+    include_str!("packed_k_block.hip"),
     include_str!("packed_projection_four_rows.hip"),
     "\0"
 );
@@ -139,9 +148,15 @@ impl Geometry {
     }
 
     fn supports_four_row_weights(&self) -> bool {
-        matches!(self.encoding, Encoding::Q5)
-            && self.width >= TILED_MIN_WIDTH
-            && self.depth >= TILED_MIN_DEPTH
+        match self.encoding {
+            Encoding::Q5 => self.width >= Q5_TILED_MIN_WIDTH && self.depth >= Q5_TILED_MIN_DEPTH,
+            // Q6_K reuse was qualified for deep, narrow projections, not the
+            // wide Q5_0 regime or arbitrary Q6_K shapes.
+            Encoding::Q6K => {
+                Q6_TILED_WIDTH.contains(&self.width) && self.depth >= Q6_TILED_MIN_DEPTH
+            }
+            Encoding::Q8 | Encoding::Q4K => false,
+        }
     }
 
     fn validate_geometry(&self, x: &[usize], w: &[usize]) -> Result<Launch> {
@@ -294,18 +309,19 @@ impl Kernel for Projection {
 mod tests {
     use super::*;
 
-    fn q5_geometry(width: usize, depth: usize) -> Geometry {
+    fn packed_geometry(format: Format, width: usize, depth: usize) -> Geometry {
+        let (block_width, block_bytes) = format.block();
         Geometry {
-            encoding: Encoding::Q5,
+            encoding: Encoding::from_format(format).unwrap(),
             width,
             depth,
-            packed_bytes: width * (depth / 32) * 22,
+            packed_bytes: width * (depth / block_width) * block_bytes,
         }
     }
 
     #[test]
     fn four_row_grid_requires_large_q5_weights_and_complete_row_tiles() {
-        let geometry = q5_geometry(4097, 512);
+        let geometry = packed_geometry(Format::Q5_0, 4097, 512);
         for rows in [0, 1, 508, 511, 513, 515] {
             let launch = geometry
                 .validate_geometry(&[rows, 512], &[geometry.packed_bytes])
@@ -322,8 +338,8 @@ mod tests {
             );
         }
         for other in [
-            q5_geometry(4095, 512),
-            q5_geometry(4097, 480),
+            packed_geometry(Format::Q5_0, 4095, 512),
+            packed_geometry(Format::Q5_0, 4097, 480),
             Geometry {
                 encoding: Encoding::Q8,
                 packed_bytes: 4097 * 16 * 34,
@@ -338,8 +354,48 @@ mod tests {
     }
 
     #[test]
+    fn four_row_q6_grid_requires_deep_narrow_weights_and_complete_row_tiles() {
+        for (format, rows, width, depth, admitted) in [
+            (Format::Q6K, 508, 895, 4864, false),
+            (Format::Q6K, 512, 895, 4864, true),
+            (Format::Q6K, 513, 895, 4864, false),
+            (Format::Q6K, 516, 895, 4864, true),
+            (Format::Q6K, 512, 767, 4096, false),
+            (Format::Q6K, 512, 768, 4096, true),
+            (Format::Q6K, 512, 1024, 4096, true),
+            (Format::Q6K, 512, 1025, 4096, false),
+            (Format::Q6K, 512, 895, 3840, false),
+            (Format::Q4K, 512, 895, 4864, false),
+        ] {
+            let geometry = packed_geometry(format, width, depth);
+            let launch = geometry
+                .validate_geometry(&[rows, depth], &[geometry.packed_bytes])
+                .unwrap();
+            let expected = admitted.then_some((rows * width).div_ceil(32) as u32);
+            assert_eq!(
+                launch.four_row_blocks, expected,
+                "{format:?} {rows} {width} {depth}"
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires a gfx942 wave64 ROCm GPU and HIPRTC under /opt/rocm"]
     fn four_row_q5_matches_stock_and_refuses_invalid_bindings() -> Result<()> {
+        four_row_matches_stock_and_refuses_invalid_bindings(Format::Q5_0, 4097, 512)
+    }
+
+    #[test]
+    #[ignore = "requires a gfx942 wave64 ROCm GPU and HIPRTC under /opt/rocm"]
+    fn four_row_q6_matches_stock_and_refuses_invalid_bindings() -> Result<()> {
+        four_row_matches_stock_and_refuses_invalid_bindings(Format::Q6K, 895, 4864)
+    }
+
+    fn four_row_matches_stock_and_refuses_invalid_bindings(
+        format: Format,
+        width: usize,
+        depth: usize,
+    ) -> Result<()> {
         use crate::hip::{CopyKind, HipDevice, ImmutableAllocation};
         use crate::hiprtc::HipRtc;
         use nxrt_ep_api::{DevicePtr, DevicePtrMut};
@@ -365,32 +421,53 @@ mod tests {
             let code = rtc.compile_for_selected_device(source, name)?;
             Ok(Arc::new(HipKernel::load(hip.clone(), &code, name)?))
         };
-        let stock = compile(
-            CStr::from_bytes_with_nul(
+        let (stock_source, tiled_source, tiled_name) = match format {
+            Format::Q5_0 => (
                 concat!(
                     "#define NXRT_PACKED_Q5_0\n",
                     include_str!("packed_block32.hip"),
                     include_str!("packed_k_block.hip"),
                     include_str!("packed_projection.hip"),
                     "\0"
-                )
-                .as_bytes(),
-            )
-            .unwrap(),
+                ),
+                Q5_FOUR_ROWS_SOURCE,
+                c"packed_projection_four_rows",
+            ),
+            Format::Q6K => (
+                concat!(
+                    "#define NXRT_PACKED_Q6_K\n",
+                    include_str!("packed_block32.hip"),
+                    include_str!("packed_k_block.hip"),
+                    include_str!("packed_projection.hip"),
+                    "\0"
+                ),
+                Q6_FOUR_ROWS_SOURCE,
+                c"packed_projection_four_rows_q6",
+            ),
+            _ => panic!("missing four-row fixture for {format:?}"),
+        };
+        let stock = compile(
+            CStr::from_bytes_with_nul(stock_source.as_bytes()).unwrap(),
             c"packed_projection",
         )?;
         let tiled = compile(
-            CStr::from_bytes_with_nul(Q5_FOUR_ROWS_SOURCE.as_bytes()).unwrap(),
-            c"packed_projection_four_rows",
+            CStr::from_bytes_with_nul(tiled_source.as_bytes()).unwrap(),
+            tiled_name,
         )?;
-        let (width, depth) = (4097, 512);
-        let geometry = q5_geometry(width, depth);
+        let geometry = packed_geometry(format, width, depth);
         let w_shape = [geometry.packed_bytes];
+        let (_, block_bytes) = format.block();
         let mut packed = Vec::with_capacity(geometry.packed_bytes);
-        for block in 0..geometry.packed_bytes / 22 {
+        for block in 0..geometry.packed_bytes / block_bytes {
             let scale = [0x3800_u16, 0xbc00, 0x0001, 0x8000][block % 4];
-            packed.extend(scale.to_le_bytes());
-            packed.extend((0..20).map(|i| (block.wrapping_mul(17) + i * 19) as u8));
+            let payload = (0..block_bytes - 2).map(|i| (block.wrapping_mul(17) + i * 19) as u8);
+            if format == Format::Q5_0 {
+                packed.extend(scale.to_le_bytes());
+                packed.extend(payload);
+            } else {
+                packed.extend(payload);
+                packed.extend(scale.to_le_bytes());
+            }
         }
         assert_eq!(packed.len(), geometry.packed_bytes);
         let w_storage = ImmutableAllocation::upload(hip.clone(), &packed)?;
