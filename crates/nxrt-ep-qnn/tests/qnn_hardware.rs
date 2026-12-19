@@ -792,6 +792,16 @@ fn ml_svm_linear_support_votes_preserve_margin_precision_on_adreno() {
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
 fn ml_svm_binary_calibration_matches_native_cpu_on_adreno() {
+    check_ml_svm_calibration_on_adreno(2);
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_svm_multiclass_calibration_matches_native_cpu_on_adreno() {
+    check_ml_svm_calibration_on_adreno(3);
+}
+
+fn check_ml_svm_calibration_on_adreno(classes: usize) {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::{InferenceSession, Tensor};
 
@@ -800,22 +810,43 @@ fn ml_svm_binary_calibration_matches_native_cpu_on_adreno() {
     graph.set_opset_import("ai.onnx.ml", 1);
     let x = add_val(&mut graph, "x", DataType::Float32, &[rows.len(), 1]);
     let y = add_val(&mut graph, "labels", DataType::Int64, &[rows.len()]);
-    let z = add_val(&mut graph, "scores", DataType::Float32, &[rows.len(), 2]);
+    let z = add_val(
+        &mut graph,
+        "scores",
+        DataType::Float32,
+        &[rows.len(), classes],
+    );
     graph.set_inputs(vec![x]);
     graph.set_outputs(vec![y, z]);
     let mut node = Node::new(NodeId(0), "SVMClassifier", vec![Some(x)], vec![y, z]);
     node.set_domain("ai.onnx.ml");
+    let pairs = classes * (classes - 1) / 2;
     node.attributes.extend([
         (
             "classlabels_ints".into(),
-            Attribute::Ints(vec![i64::MAX - 3, i64::MIN + 7]),
+            Attribute::Ints([i64::MAX - 3, i64::MIN + 7, -99][..classes].to_vec()),
         ),
-        ("vectors_per_class".into(), Attribute::Ints(vec![1, 1])),
-        ("support_vectors".into(), Attribute::Floats(vec![1.0, -1.0])),
-        ("coefficients".into(), Attribute::Floats(vec![1.0, -1.0])),
-        ("rho".into(), Attribute::Floats(vec![0.0])),
-        ("prob_a".into(), Attribute::Floats(vec![1.0])),
-        ("prob_b".into(), Attribute::Floats(vec![0.005])),
+        (
+            "vectors_per_class".into(),
+            Attribute::Ints(vec![1; classes]),
+        ),
+        (
+            "support_vectors".into(),
+            Attribute::Floats([1.0, -1.0, 0.25][..classes].to_vec()),
+        ),
+        (
+            "coefficients".into(),
+            Attribute::Floats([1.0, -1.0, 0.5, 1.5, -2.0, 0.25][..pairs * 2].to_vec()),
+        ),
+        ("rho".into(), Attribute::Floats(vec![0.0; pairs])),
+        (
+            "prob_a".into(),
+            Attribute::Floats([1.0, 0.5, -0.5][..pairs].to_vec()),
+        ),
+        (
+            "prob_b".into(),
+            Attribute::Floats([0.005, -0.2, 0.4][..pairs].to_vec()),
+        ),
     ]);
     graph.insert_node(node);
     let x = Tensor::from_f32(&[rows.len(), 1], &rows).unwrap();

@@ -1201,9 +1201,10 @@ the Float64 operations. Nonlinear functions use the same wide evaluation
 followed by Float32 rounding as the CPU reference.
 Float32 products are accumulated in support-vector order in Float64; pair
 votes compare the widened margin before it is narrowed to Float32. Calibrated
-binary support-vector models use the same bounded coupling iterations as the
-CPU reference, including its row-specific convergence condition, for batches
-up to 256 rows. Multiclass probability calibration is not lowered.
+binary and small multiclass support-vector models use the same bounded
+coupling iterations as the CPU reference, including row-specific convergence.
+Adreno admits up to four classes for calibration, with a batch limit that
+shrinks as the unrolled graph grows.
 QNN lowers static `LinearRegressor` and `SVMRegressor` on Adreno in
 user-provided precision mode. Inputs may be Float32 or Int32; projection and
 score transforms stay Float32. Support-vector kernels compute each `LINEAR`,

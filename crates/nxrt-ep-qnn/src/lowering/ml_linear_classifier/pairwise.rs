@@ -13,15 +13,7 @@ use crate::shared_context::QuantEncoding;
 pub(super) fn validate(model: &Attributes<'_>, width: u32, batch: u32) -> Result<(), String> {
     validate_svm_classifier_transform(model).map_err(|error| error.to_string())?;
     if model.probability.is_some() {
-        if model.classes() != 2 {
-            return Err("QNN probability calibration supports two classes; select another provider for multiclass coupling".into());
-        }
-        const MAX_CALIBRATED_ROWS: u32 = 256;
-        if batch > MAX_CALIBRATED_ROWS {
-            return Err(format!(
-                "QNN probability calibration is limited to {MAX_CALIBRATED_ROWS} rows; reduce the batch or use a provider with a native coupling kernel"
-            ));
-        }
+        calibration::validate(model.classes(), batch)?;
     }
     if width as usize != model.features {
         return Err(format!(
@@ -121,15 +113,8 @@ pub(super) fn project(
             margin = lower.internal_op("ElementWiseAdd", vec![margin, rho], F64, 1, Vec::new());
             let first_wins = lower.compare("ElementWiseGreater", margin.clone(), wide_zero.clone());
             let score = lower.internal_op("Cast", vec![margin], F32, 1, Vec::new());
-            if model.classes() == 2 {
+            if model.classes() == 2 && model.probability.is_none() {
                 let index = binary_index(lower, first_wins, batch, true);
-                if let Some(parameters) = model.probability {
-                    return (
-                        index,
-                        calibration::binary(lower, score, parameters),
-                        ScoreLayout::Complete,
-                    );
-                }
                 return (index, score, ScoreLayout::Margin { svm: true });
             }
             margins.push(score);
@@ -159,13 +144,17 @@ pub(super) fn project(
         batch,
         Decision::Ordered,
     );
-    let scores = lower.internal_op(
-        "Concat",
-        margins,
-        F32,
-        model.score_count as u32,
-        concat_axis(),
-    );
+    let scores = if let Some(parameters) = model.probability {
+        calibration::couple(lower, &margins, model.classes(), parameters)
+    } else {
+        lower.internal_op(
+            "Concat",
+            margins,
+            F32,
+            model.score_count as u32,
+            concat_axis(),
+        )
+    };
     (index, scores, ScoreLayout::Complete)
 }
 
