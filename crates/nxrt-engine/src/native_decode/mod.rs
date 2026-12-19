@@ -3151,14 +3151,15 @@ impl NativeDecodeSession {
                 &self.compressed_state,
                 max_context,
             )?);
-        // Same reasoning as `recurrent_state_reservation`: where these live is a
-        // fact about the running system, not about the holder. A CPU EP session
-        // holds them in host memory.
-        let tier = if self.session.device_id().is_host_accessible() {
-            nxrt_memory_api::Tier::Host
-        } else {
-            nxrt_memory_api::Tier::Device
-        };
+        // A strict plugin's Session can present Host tensor ingress even
+        // when an enrolled Device pool owns its resident KV.
+        let tier = self.funded_kv_tier().unwrap_or_else(|| {
+            if self.session.device_id().is_host_accessible() {
+                nxrt_memory_api::Tier::Host
+            } else {
+                nxrt_memory_api::Tier::Device
+            }
+        });
         Ok((bytes, tier))
     }
 

@@ -412,12 +412,16 @@ impl NativeDecodeSession {
         Ok(())
     }
 
-    pub(crate) fn kv_commits_on_demand(&self) -> bool {
+    pub(super) fn funded_kv_tier(&self) -> Option<nxrt_memory_api::Tier> {
         self.resident_plan
             .as_ref()
             .and_then(|plan| plan.eager.as_ref())
-            .is_some_and(|geometry| geometry.funded_kv.is_some())
-            || self.commits_on_demand()
+            .and_then(|geometry| geometry.funded_kv.as_ref())
+            .map(|funding| funding.device().tier)
+    }
+
+    pub(crate) fn kv_commits_on_demand(&self) -> bool {
+        self.funded_kv_tier().is_some() || self.commits_on_demand()
     }
 
     pub(crate) fn supports_resident_stateless(&self) -> bool {
