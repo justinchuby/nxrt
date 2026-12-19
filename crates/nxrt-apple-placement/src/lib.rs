@@ -321,6 +321,7 @@ impl Drop for PlacementRun {
             padding_rows = self.counters.padding_rows(),
             paired_dispatches = self.counters.paired_dispatches(),
             pipeline_pairs = self.counters.pipeline_pairs(),
+            contraction_pairs = self.counters.contraction_pairs(),
             staged_bytes = self.counters.staged_bytes(),
             host_projection_calls = self.counters.host_projections(),
             drift_calls = self.counters.packed_calls(),

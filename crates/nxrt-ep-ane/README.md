@@ -14,8 +14,9 @@ programs. `Target` first accounts for baseline banks and distinct attention
 programs. A symbolic attention shape prevents a reliable count and disables
 speculative splits under `Target`.
 
-Each spare program can overlap consecutive feed-forward tiles or split
-independent output channels. The provider ranks static candidates together
+Each spare program can overlap consecutive feed-forward tiles, split
+independent output channels or run the two halves of a wide SwiGLU
+contraction concurrently. The provider ranks static candidates together
 by estimated compute time saved after dispatch across all tiles, including
 padded rows. A candidate must also cover its additional surface traffic at
 host staging bandwidth. This conservative check does not charge a host copy
@@ -678,11 +679,21 @@ phase split below for transferring a fixed prefix to a second executor.
 The second checkpoint was Qwen2.5-1.5B-Instruct Q4_0, SHA256
 `dcd819ff094852c38faba6873d8ff0c9d51eadb2844539e52042ae5d647bbfdb`.
 Its 8960-channel SwiGLU projection exceeded a compiler stride constraint.
-The EP now partitions wide contractions on quantization block boundaries and
-sums partial down projections inside the ANE graph. This keeps the expanded
-activation off the host. With a 128-token prompt and eight decode steps, two
-warm runs measured 150–164 ms for prefill using ANE plus Drift versus
+The EP partitions wide contractions on quantization block boundaries and
+normally sums partial down projections inside the ANE graph. This keeps
+the expanded activation off the host. With a 128-token prompt and eight decode
+steps, two warm runs measured 150–164 ms for prefill using ANE plus Drift versus
 1086–1091 ms on the host. All 18 greedy choices matched.
+
+For prefill banks with exactly two existing hidden slices and a spare
+program, the provider can run both slices in parallel even for one tile.
+The two programs read one input IOSurface. Each owns its gate and up rows
+and the corresponding down columns. The host adds the two output tiles in
+place on the first IOSurface and rounds to FP16 before residual or output
+normalization. The serial compiler can fuse the last addition, so this
+opt-in mixed precision path can differ by rounding. Three or more slices
+keep the original reduction order inside a single program. Recalibrate
+saved program grants after changing builds.
 
 The table reports median wall time in milliseconds for one pair of requests
 across three calibration rounds. Both prompts had 84 tokens and each worker

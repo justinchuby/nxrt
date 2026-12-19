@@ -145,10 +145,10 @@ plan["drift_search"].update(
 
 The whole Drift reference and each ordinary split remain candidates.
 After each split runs, the provider reports how many distinct admitted
-banks could overlap adjacent tiles. Only the consecutive eligible ranks
-starting from the first bank can be funded without wasting a slot. The
-search spreads trials up to the smaller of this count and the remaining
-fleet slots. For example, 22 profitable banks and 30 free slots yield
+banks could overlap adjacent tiles or execute independent hidden slices.
+Only the consecutive eligible ranks starting from the first bank can be
+funded without wasting a slot. The search spreads trials up to the smaller
+of this count and the remaining fleet slots. For example, 22 profitable banks and 30 free slots yield
 trials with 11 and 22 extra programs for two probes on one model. A
 single engine or zero spare slots adds no trials. Each trial
 uses a fresh pool and pays the configured setup cost per extra program.
@@ -175,12 +175,17 @@ a different program allocation.
 The provider resolves ties by graph node ID before lazy binding.
 A short first prompt cannot revoke an admitted bank's rank or change its
 estimated savings. Binding still checks the actual layout and memory limit.
-A single tile executes both stages without overlap and later requests reuse
-the same programs. Include short prompts when measuring mixed workloads.
+A single tile executes both stages of a producer/consumer pipeline without
+overlap. A wide SwiGLU already partitioned into two contraction slices can
+instead run the slices concurrently on that tile. Its estimate charges a
+second input traversal and the host reduction on shared output surfaces.
+Later requests reuse the same programs. Include short prompts when measuring
+mixed workloads.
 The measured search still decides whether the extra programs are worthwhile.
 
-Inspect `pipeline_candidates` and `pipeline_pairs` in the per-model logs.
-The latter counts scheduled overlaps across calls. A winning grant
+Inspect `pipeline_candidates`, `pipeline_pairs` and `contraction_pairs` in
+the calibration logs. The pair counts separate adjacent-tile pipelines
+from simultaneous hidden slices. A winning grant
 appears as `ane_prefill_pipelines` in the exported model assignment.
 Retries and prefix cuts do not inherit these grants. Joint trials
 measure their own demand after shared admission.

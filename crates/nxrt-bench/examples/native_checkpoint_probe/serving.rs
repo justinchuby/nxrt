@@ -2637,14 +2637,15 @@ fn verify(config: &Config, ready: &[Ready], drift: &Placement) -> anyhow::Result
         if let Some(extra) = config.models[i].pipelines {
             ensure!(
                 entry.counters.pipeline_candidates() >= extra.get()
-                    && entry.counters.pipeline_pairs() > 0,
+                    && (entry.counters.pipeline_pairs() > 0
+                        || entry.counters.contraction_pairs() > 0),
                 NoPlacement("reopened split did not execute the funded ANE pipelines")
             );
         }
         let packed = entry.counters.packed_calls();
         println!(
             "{}",
-            json!({"model":i,"whole_drift":drift.whole.contains(&i),"pipeline_cut":drift.cut(i),"split":drift.decode_only.contains(&i),"compiled":compiled,"pipeline_candidates":entry.counters.pipeline_candidates(),"pipeline_pairs":entry.counters.pipeline_pairs(),"calls":calls,"rows":rows,"drift_calls":packed,"padding_rows":entry.counters.padding_rows(),"staged_bytes":entry.counters.staged_bytes()})
+            json!({"model":i,"whole_drift":drift.whole.contains(&i),"pipeline_cut":drift.cut(i),"split":drift.decode_only.contains(&i),"compiled":compiled,"pipeline_candidates":entry.counters.pipeline_candidates(),"pipeline_pairs":entry.counters.pipeline_pairs(),"contraction_pairs":entry.counters.contraction_pairs(),"calls":calls,"rows":rows,"drift_calls":packed,"padding_rows":entry.counters.padding_rows(),"staged_bytes":entry.counters.staged_bytes()})
         );
         ensure!(
             drift.whole.contains(&i)
