@@ -276,9 +276,21 @@ impl<'a> StoredTensor<'a> {
         }
     }
 
-    fn read_row(&self, batch: usize, head: usize, seq: usize, out: &mut [f32]) {
-        debug_assert_eq!(out.len(), self.shape[3]);
-        self.data.read(self.row_offset(batch, head, seq), out);
+    fn read_rows(&self, batch: usize, head: usize, seq: usize, out: &mut [f32]) {
+        let [batches, heads, rows, dim] = self.shape;
+        if out.is_empty() {
+            return;
+        }
+        // Strided BHSD borrows guarantee a contiguous initialized head
+        // slab only. Never widen through capacity padding or the next head.
+        assert!(batch < batches && head < heads && seq < rows && out.len() <= (rows - seq) * dim);
+        if self.sequence_major && heads > 1 {
+            for (i, row) in out.chunks_mut(dim).enumerate() {
+                self.data.read(self.row_offset(batch, head, seq + i), row);
+            }
+        } else {
+            self.data.read(self.row_offset(batch, head, seq), out);
+        }
     }
 }
 
@@ -445,15 +457,20 @@ impl<'a> Cache<'a> {
         self.current.f16_row(batch, head, seq - self.past_seq())
     }
 
-    pub(crate) fn read_row(&self, batch: usize, head: usize, seq: usize, out: &mut [f32]) {
+    /// Widen one tile directly into the existing compute workspace.
+    /// A tile crossing the append boundary needs two independent reads.
+    pub(crate) fn read_rows(&self, batch: usize, head: usize, seq: usize, out: &mut [f32]) {
         if let Some(past) = &self.past
             && seq < past.shape[2]
         {
-            past.read_row(batch, head, seq, out);
-            return;
+            let n = out.len().min((past.shape[2] - seq) * self.shape[3]);
+            let (prefix, suffix) = out.split_at_mut(n);
+            past.read_rows(batch, head, seq, prefix);
+            self.current.read_rows(batch, head, 0, suffix);
+        } else {
+            self.current
+                .read_rows(batch, head, seq - self.past_seq(), out);
         }
-        self.current
-            .read_row(batch, head, seq - self.past_seq(), out);
     }
 
     pub(crate) fn write_present(&self, out: &mut TensorMut<'_>) -> Result<()> {
@@ -859,7 +876,7 @@ mod tests {
                     let full = to_dense_f32_widen("storage oracle", view).unwrap();
                     let base = (head * view.shape[2] + source_seq) * dim;
                     let mut row = vec![f32::NAN; dim];
-                    cache.read_row(0, head, seq, &mut row);
+                    cache.read_rows(0, head, seq, &mut row);
                     assert_eq!(
                         row.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
                         full[base..base + dim]
@@ -910,6 +927,37 @@ mod tests {
     }
 
     #[test]
+    fn tile_reads_cross_padded_history_and_sequence_major_current() {
+        let history = Owned::f16(
+            &[1, 2, 4, 3],
+            &(0..24).map(|v| v as f32).collect::<Vec<_>>(),
+        )
+        .with_view(&[1, 2, 2, 3], &[24, 12, 3, 1]);
+        let current = Owned::f16(&[1, 3, 6], &(24..42).map(|v| v as f32).collect::<Vec<_>>());
+        let (h, c) = (history.view(), current.view());
+        let cache = Cache::new(&c, Some(&h), "K", Some(2)).unwrap();
+        assert!(cache.borrows_storage());
+        for head in 0..2 {
+            let mut expected = Vec::new();
+            for seq in 0..5 {
+                let base = if seq < 2 {
+                    head * 12 + seq * 3
+                } else {
+                    24 + (seq - 2) * 6 + head * 3
+                };
+                expected.extend((base..base + 3).map(|v| v as f32));
+            }
+            for first in 0..5 {
+                for end in first + 1..=5 {
+                    let mut tile = vec![f32::NAN; (end - first) * 3];
+                    cache.read_rows(0, head, first, &mut tile);
+                    assert_eq!(tile, expected[first * 3..end * 3]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sequence_major_current_appends_to_head_major_cache_without_transpose() {
         let past_values: Vec<_> = (0..60).map(|value| value as f32 * 0.031).collect();
         let current_values: Vec<_> = (0..30).map(|value| 5. + value as f32 * 0.031).collect();
@@ -933,7 +981,7 @@ mod tests {
                         .map(|&value| half::bf16::from_f32(value).to_f32())
                         .collect();
                     let mut row = [0.; 5];
-                    cache.read_row(batch, head, seq, &mut row);
+                    cache.read_rows(batch, head, seq, &mut row);
                     assert_eq!(row.as_slice(), expected);
                 }
             }
@@ -952,7 +1000,7 @@ mod tests {
             for seq in 0..2 {
                 let base = (head * 2 + seq) * 5;
                 let mut row = [0.; 5];
-                cache.read_row(0, head, seq, &mut row);
+                cache.read_rows(0, head, seq, &mut row);
                 assert_eq!(row.as_slice(), &expected[base..base + 5]);
             }
         }
