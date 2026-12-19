@@ -1,6 +1,8 @@
 //! Explicit mixed-precision placement of projection, SwiGLU and attention regions.
 //! The supplied host EP retains ownership of the session and all unselected nodes.
 mod admission;
+mod runtime_budget;
+pub use runtime_budget::RuntimeBudget;
 mod attention;
 mod calibration;
 mod chain;
@@ -2428,11 +2430,25 @@ impl ExecutionProvider for MixedPrecisionProvider {
             if let Some(region) = Region::parse(req.node, shapes)
                 && self.profile.select(req.node, &region)
             {
+                let runtime = self.admission.as_ref().and_then(|a| a.runtime.as_ref());
+                if let Some(budget) = runtime
+                    && !budget.allows(
+                        req.graph,
+                        req.node,
+                        &region,
+                        self.profile,
+                        self.peer_prefill.as_ref(),
+                    )?
+                {
+                    return host();
+                }
                 let banks: Arc<[_]> = (0..region.op.bank_count())
                     .map(|i| retained(&req, region.op.weight_slot(i)))
                     .collect::<Result<_>>()?;
                 let key = BankKey::new(&region, &banks);
-                let admitted = if let Some(plan) = &self.admission {
+                let admitted = if let Some(plan) = &self.admission
+                    && runtime.is_none()
+                {
                     let Some(slot) = plan.bind(req.node.id(), region.parameters() * 2, &key)?
                     else {
                         return host();

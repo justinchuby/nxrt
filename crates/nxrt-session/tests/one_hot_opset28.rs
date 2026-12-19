@@ -1,4 +1,7 @@
 use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, static_shape};
+#[path = "support/opset.rs"]
+mod opset;
+
 use nxrt_session::{InferenceSession, Tensor};
 
 fn one_hot_graph(opset: u64, dtype: DataType) -> Graph {
@@ -41,20 +44,22 @@ fn one_hot_opset28_cpu_bf16_exact_reference() {
     const ON: u16 = 0x7fc5;
     let bytes = [OFF, ON].map(u16::to_ne_bytes).concat();
     let values = Tensor::from_raw(DataType::BFloat16, vec![2], &bytes).unwrap();
-    let output = run_cpu(28, &values);
-    let expected = [
-        ON, OFF, OFF, OFF, OFF, OFF, OFF, ON, OFF, // first indices row
-        OFF, OFF, ON, OFF, ON, OFF, OFF, OFF, OFF, // second indices row
-    ];
-    assert_eq!(output.dtype, DataType::BFloat16);
-    assert_eq!(output.shape, [2, 3, 3]);
-    assert_eq!(output.as_bytes(), expected.map(u16::to_ne_bytes).concat());
+    for opset in [11, 27, 28] {
+        let output = run_cpu(opset, &values);
+        let expected = [
+            ON, OFF, OFF, OFF, OFF, OFF, OFF, ON, OFF, // first indices row
+            OFF, OFF, ON, OFF, ON, OFF, OFF, OFF, OFF, // second indices row
+        ];
+        assert_eq!(output.dtype, DataType::BFloat16);
+        assert_eq!(output.shape, [2, 3, 3]);
+        assert_eq!(output.as_bytes(), expected.map(u16::to_ne_bytes).concat());
+    }
 }
 
 #[test]
-fn one_hot_cpu_declines_bf16_before_opset28() {
+fn one_hot_cpu_declines_bf16_before_opset28_without_conversion() {
     for opset in [9, 11, 27] {
-        let error = InferenceSession::from_graph(one_hot_graph(opset, DataType::BFloat16))
+        let error = opset::at_source(one_hot_graph(opset, DataType::BFloat16))
             .err()
             .expect("legacy OneHot must decline BF16 at session construction")
             .to_string();

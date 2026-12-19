@@ -1030,7 +1030,12 @@ assert!(report.is_success(), "{}", report.diagnostics());
 
 Native sessions use `opset_conversion=auto` under full optimization: a proven
 upgrade is committed, otherwise the source graph is retained with a diagnostic.
-`opset_conversion=strict` rejects unproven upgrades; `none` disables conversion.
+Automatic conversion accepts later operand types when the upgrade preserves
+semantics and the selected provider supports the result. For example, string
+`Equal` can run from opset 18. Type relationships, target restrictions and
+version-dependent behavior still apply. Explicit conversion and
+`opset_conversion=strict` retain source type checks. Neither replaces schema
+validation. Use `opset_conversion=none` to keep the authored versions.
 The standard domain targets 29 and the separately versioned `ai.onnx.ml`
 domain targets 5. Rust callers can choose `OpsetDomain::Ml` with
 `convert_domain`, and Python callers can specify `domain="ai.onnx.ml"`.

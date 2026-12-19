@@ -36,6 +36,7 @@ pub(super) enum Action {
     Batch14,
     GridSample20,
     GroupNorm21,
+    Compatible,
     Equal19,
     Quantize19,
     Erf13,
@@ -135,9 +136,8 @@ impl OpAdapter for Builtin {
                 Action::Batch14 => batch14(node, graph)?,
                 Action::GridSample20 => grid_sample20(node, graph)?,
                 Action::GroupNorm21 => group_norm21(node, graph)?,
+                Action::Compatible => false,
                 Action::Equal19 => {
-                    // Session conversion precedes kernel validation. Upgrading the
-                    // import alone would legalize invalid string comparisons.
                     if (0..2).any(|i| input_type(node, graph, i) == Some(DataType::String)) {
                         return incompatible(
                             "Equal does not accept tensor(string) at opset 18 or earlier. Export the model at opset 19 or later.",
@@ -171,6 +171,13 @@ impl OpAdapter for Builtin {
             other => other,
         }
     }
+}
+
+// Only checks on the old type domain belong here. A narrower target
+// (Erf, ReduceLogSum) or a shared-type constraint (QuantizeLinear) must
+// still be checked in the common adapter set below.
+pub(super) fn allow_type_widening(converter: &mut super::VersionConverter) {
+    converter.register(Builtin::new("Equal", 18, 19, Action::Compatible));
 }
 
 pub(super) fn register(converter: &mut super::VersionConverter) {

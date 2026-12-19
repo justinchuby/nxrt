@@ -15,8 +15,8 @@ use std::{
     sync::Arc,
 };
 
-/// Expected shape and traffic for ranking immutable regions at load time.
-/// Runtime cost checks still use each actual input shape.
+/// Split prefill funds regions during EP specialization. Explicit fleet
+/// assignments and host policies use their own residency constraints.
 #[derive(Clone, Debug)]
 pub struct ApplePlacement {
     pub decode: bool,
@@ -45,7 +45,8 @@ pub struct ApplePlacement {
 struct Model {
     pools: Box<[Arc<nxrt_ep_ane::prefill::ProgramPool>]>,
     next: std::sync::atomic::AtomicUsize,
-    // Destroy programs before releasing the single model-level reservation.
+    // Destroy programs before releasing their model-level grants.
+    runtime: Option<Arc<nxrt_ep_ane::prefill::RuntimeBudget>>,
     funding: OnceLock<(Vec<(u32, usize)>, nxrt_engine::ProcessorExternalAdmission)>,
 }
 
@@ -64,6 +65,8 @@ impl Model {
             })
             .collect();
         Self {
+            runtime: (policy.drift_prefill.is_some() && policy.assigned.is_none())
+                .then(Arc::default),
             pools,
             next: Default::default(),
             funding: OnceLock::new(),
@@ -87,6 +90,16 @@ impl std::fmt::Debug for Model {
 }
 
 impl ApplePlacement {
+    /// Shared model budget, with concrete projection choices made by the EP.
+    pub fn split_prefill(library: PathBuf) -> Self {
+        Self {
+            linear_prefill: true,
+            drift_prefill: Some(library),
+            decode_steps: 0,
+            ..Self::new(false)
+        }
+    }
+
     fn profile(&self) -> nxrt_ep_ane::prefill::Profile {
         nxrt_ep_ane::prefill::Profile {
             tile_rows: self.tile_rows,
@@ -132,11 +145,17 @@ impl HostPlacement for ApplePlacement {
         &self,
         cpu: Arc<dyn ExecutionProvider>,
     ) -> Result<(Arc<dyn ExecutionProvider>, Box<dyn HostPlacementRun>)> {
-        let admission = Arc::new(Admission::default());
         let mut worker_policy = self.clone();
         let model = worker_policy
             .siblings
             .get_or_insert_with(|| Arc::new(Model::new(self)));
+        let admission = Arc::new(
+            model
+                .runtime
+                .clone()
+                .map(Admission::runtime)
+                .unwrap_or_default(),
+        );
         let pool = model.attach_pool();
         let ep = if let Some(library) = &self.drift_prefill {
             provider::packed_prefill(cpu, self.profile(), library)?
@@ -183,6 +202,14 @@ impl HostPlacementRun for PlacementRun {
 
     fn has_prefill_work(&self, graph: &nxrt_ir::Graph, rows: NonZeroUsize) -> Result<bool> {
         let policy = &self.worker_policy;
+        if policy
+            .siblings
+            .as_ref()
+            .is_some_and(|m| m.runtime.is_some())
+        {
+            // No fixed mask exists. Let the EP price the packed peer as well.
+            return Ok(rows.get() > 1);
+        }
         let Some((slots, _)) = policy.siblings.as_ref().and_then(|m| m.funding.get()) else {
             return Ok(false);
         };
@@ -205,6 +232,18 @@ impl HostPlacementRun for PlacementRun {
         scope: &nxrt_engine::ProcessorAllocationScope,
     ) -> Result<()> {
         let policy = &self.worker_policy;
+        if let Some(budget) = policy.siblings.as_ref().and_then(|m| m.runtime.as_ref()) {
+            let scope = scope.clone();
+            let mut grants = Vec::new();
+            budget.initialize(policy.weight_bytes, move |bytes| {
+                let grant = scope.reserve_external(bytes, nxrt_engine::ProcessorAllocationRole::DerivedWeights)
+                    .map_err(|e| format!("could not reserve {bytes} ANE weight bytes. Reduce --ane-weight-bytes or raise the memory limit. {e:#}"))?;
+                grants.push(grant);
+                tracing::info!(bytes, "reserved additional ANE prefill weights");
+                Ok(())
+            });
+            return Ok(());
+        }
         let regions = policy.profile().estimate_regions_with_pipeline_mix(
             graph,
             policy.prompt_rows,
