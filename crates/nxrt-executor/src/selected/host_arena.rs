@@ -94,6 +94,7 @@ struct HostArenaStorage {
     pinned: FastSet<ValueId>,
     shared_buffers: FastMap<ValueId, Arc<TensorBackingOwner>>,
     sequences: HashMap<ValueId, SequenceValue>,
+    map_sequences: HashMap<ValueId, nxrt_tensor::map_sequence::MapSequence>,
     optionals: HashMap<ValueId, Option<super::optional_ops::OptionalPayload>>,
     seq_elem_values: HashMap<ValueId, SeqTensor>,
     string_values: HashMap<ValueId, Tensor>,
@@ -174,6 +175,7 @@ impl HostArenaStorage {
             pinned: Default::default(),
             shared_buffers: Default::default(),
             sequences: Default::default(),
+            map_sequences: Default::default(),
             optionals: Default::default(),
             seq_elem_values: Default::default(),
             string_values: Default::default(),
@@ -231,6 +233,7 @@ impl HostArenaStorage {
         swap(&mut self.pinned, &mut executor.pinned);
         swap(&mut self.shared_buffers, &mut executor.shared_buffers);
         swap(&mut self.sequences, &mut executor.sequences);
+        swap(&mut self.map_sequences, &mut executor.map_sequences);
         swap(&mut self.optionals, &mut executor.optionals);
         swap(&mut self.seq_elem_values, &mut executor.seq_elem_values);
         swap(&mut self.string_values, &mut executor.string_values);

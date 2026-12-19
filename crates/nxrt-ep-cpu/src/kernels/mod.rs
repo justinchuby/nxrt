@@ -483,6 +483,19 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
 
         ("ReverseSequence", "") => nxrt_ep_api::reverse_sequence::DTYPES,
         ("StringConcat", "") => STRING_ONLY,
+        ("LabelEncoder", "ai.onnx.ml") => nxrt_ep_ops::label_encoder::DTYPES,
+        ("CategoryMapper", "ai.onnx.ml") => nxrt_ep_ops::label_encoder::CATEGORY_MAPPER_DTYPES,
+        ("OneHotEncoder", "ai.onnx.ml") => nxrt_ep_ops::one_hot_encoder::DTYPES,
+        ("ArrayFeatureExtractor", "ai.onnx.ml") => nxrt_ep_ops::ml_features::EXTRACT_DTYPES,
+        ("FeatureVectorizer", "ai.onnx.ml") => nxrt_ep_ops::ml_features::VECTOR_DTYPES,
+        (
+            "LinearRegressor" | "LinearClassifier" | "SVMRegressor" | "SVMClassifier",
+            "ai.onnx.ml",
+        ) => nxrt_ep_ops::ml_linear::DTYPES,
+        ("Binarizer" | "Normalizer" | "Scaler" | "Imputer", "ai.onnx.ml") => {
+            nxrt_ep_ops::ml_preprocess::DTYPES
+        }
+        ("TreeEnsemble", "ai.onnx.ml") => nxrt_ep_ops::tree_ensemble::DTYPES,
         ("RegexFullMatch", "") => STRING_BOOL_DTYPES,
         ("StringSplit", "") => STRING_I64_DTYPES,
 
@@ -2013,6 +2026,60 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(text::StringConcatFactory),
     );
+    rec.register_native_only(
+        OpKey::new("LabelEncoder", "ai.onnx.ml", 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(nxrt_ep_ops::label_encoder::LabelEncoderFactory),
+    );
+    rec.register_native_only(
+        OpKey::new("CategoryMapper", "ai.onnx.ml", 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(nxrt_ep_ops::label_encoder::CategoryMapperFactory),
+    );
+    rec.register_native_only(
+        OpKey::new("OneHotEncoder", "ai.onnx.ml", 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(nxrt_ep_ops::one_hot_encoder::OneHotEncoderFactory),
+    );
+    rec.register_native_only(
+        OpKey::new("ArrayFeatureExtractor", "ai.onnx.ml", 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(nxrt_ep_ops::ml_features::FeatureExtractorFactory),
+    );
+    rec.register(
+        OpKey::new("FeatureVectorizer", "ai.onnx.ml", 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(nxrt_ep_ops::ml_features::FeatureVectorizerFactory),
+    );
+    rec.register(
+        OpKey::new("LinearRegressor", "ai.onnx.ml", 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(nxrt_ep_ops::ml_linear::LinearFactory),
+    );
+    rec.register(
+        OpKey::new("SVMRegressor", "ai.onnx.ml", 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(nxrt_ep_ops::ml_linear::LinearFactory),
+    );
+    for op in ["LinearClassifier", "SVMClassifier"] {
+        rec.register_native_only(
+            OpKey::new(op, "ai.onnx.ml", 1),
+            nxrt_ep_api::WorkspacePlanning::None,
+            Box::new(nxrt_ep_ops::ml_linear::LinearFactory),
+        );
+    }
+    rec.register_native_only(
+        OpKey::new("TreeEnsemble", "ai.onnx.ml", 5),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(nxrt_ep_ops::tree_ensemble::TreeEnsembleFactory),
+    );
+    for &op in nxrt_ep_ops::ml_preprocess::OPS {
+        rec.register(
+            OpKey::new(op, "ai.onnx.ml", 1),
+            nxrt_ep_api::WorkspacePlanning::None,
+            Box::new(nxrt_ep_ops::ml_preprocess::PreprocessFactory),
+        );
+    }
     rec.register(
         OpKey::new("StringSplit", "", 20),
         nxrt_ep_api::WorkspacePlanning::None,
@@ -4176,6 +4243,8 @@ mod tests {
             reg.len(),
             PHASE1_OPS.len()
                 + 174 // Includes the standalone gated convolution.
+                + 10 // Native ONNX ML labels, trees, feature assembly, categories, and linear/SVM models.
+                + nxrt_ep_ops::ml_preprocess::OPS.len()
                 + 9 // Fixed pkg.gguf movement, selection, geometry and backward ops.
                 + nxrt_ir::ai_ggml::reduction::Reduction::ALL.len()
                 + nxrt_ir::ai_ggml::normalization::Kind::ALL.len()
@@ -4532,6 +4601,13 @@ mod tests {
                 nxrt_ir::qlinear_matmul::HALF_SCALE_SINCE_VERSION,
             ),
             ("Celu", "", 28),
+            ("LabelEncoder", "ai.onnx.ml", 1),
+            ("CategoryMapper", "ai.onnx.ml", 1),
+            ("OneHotEncoder", "ai.onnx.ml", 1),
+            ("LinearClassifier", "ai.onnx.ml", 1),
+            ("SVMClassifier", "ai.onnx.ml", 1),
+            ("ArrayFeatureExtractor", "ai.onnx.ml", 1),
+            ("TreeEnsemble", "ai.onnx.ml", 5),
         ]
         .into_iter()
         .chain(

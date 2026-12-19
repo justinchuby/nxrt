@@ -5,99 +5,82 @@ use std::sync::Arc;
 
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
+use nxrt_ep_ops::group_normalization::CUDA_SOURCE;
 use nxrt_ir::{DataType, Node};
 
 use crate::error::{driver_err, not_implemented};
 use crate::runtime::{CudaRuntime, cuptr};
 
 const BLOCK: u32 = 256;
-const SOURCE: &str = r#"
-#include <cuda_fp16.h>
-#include <cuda_bf16.h>
-
-template <typename T> __device__ float load_norm(T value);
-template <> __device__ float load_norm<float>(float value) { return value; }
-template <> __device__ float load_norm<__half>(__half value) { return __half2float(value); }
-template <> __device__ float load_norm<__nv_bfloat16>(__nv_bfloat16 value) {
-  return __bfloat162float(value);
-}
-template <typename T> __device__ T store_norm(float value);
-template <> __device__ float store_norm<float>(float value) { return value; }
-template <> __device__ __half store_norm<__half>(float value) {
-  return __float2half_rn(value);
-}
-template <> __device__ __nv_bfloat16 store_norm<__nv_bfloat16>(float value) {
-  return __float2bfloat16_rn(value);
-}
-
-template <typename T>
-__device__ void normalize_group(
-    const T* x, const T* scale, const T* bias, T* y,
-    unsigned long long group_size, unsigned long long spatial,
-    unsigned long long channels_per_group, unsigned long long num_groups,
-    int per_channel, float epsilon) {
-  __shared__ float sums[256];
-  __shared__ float squares[256];
-  const unsigned long long flat_group = blockIdx.x;
-  const unsigned long long base = flat_group * group_size;
-  float sum = 0.0f;
-  for (unsigned long long offset = threadIdx.x; offset < group_size; offset += blockDim.x) {
-    sum += load_norm<T>(x[base + offset]);
-  }
-  sums[threadIdx.x] = sum;
-  __syncthreads();
-  for (unsigned int stride = blockDim.x / 2; stride != 0; stride >>= 1) {
-    if (threadIdx.x < stride) {
-      sums[threadIdx.x] += sums[threadIdx.x + stride];
-    }
-    __syncthreads();
-  }
-  const float mean = sums[0] / (float)group_size;
-  float square = 0.0f;
-  for (unsigned long long offset = threadIdx.x; offset < group_size; offset += blockDim.x) {
-    const float centered = load_norm<T>(x[base + offset]) - mean;
-    square += centered * centered;
-  }
-  squares[threadIdx.x] = square;
-  __syncthreads();
-  for (unsigned int stride = blockDim.x / 2; stride != 0; stride >>= 1) {
-    if (threadIdx.x < stride) {
-      squares[threadIdx.x] += squares[threadIdx.x + stride];
-    }
-    __syncthreads();
-  }
-  const float variance = squares[0] / (float)group_size;
-  const float inverse_std = rsqrtf(variance + epsilon);
-  const unsigned long long group = flat_group % num_groups;
-  for (unsigned long long offset = threadIdx.x; offset < group_size; offset += blockDim.x) {
-    const unsigned long long channel_in_group = offset / spatial;
-    const unsigned long long affine =
-        per_channel ? group * channels_per_group + channel_in_group : group;
-    const float value = (load_norm<T>(x[base + offset]) - mean) * inverse_std;
-    y[base + offset] =
-        store_norm<T>(value * load_norm<T>(scale[affine]) + load_norm<T>(bias[affine]));
-  }
-}
-
-#define DEFINE_NORMALIZE_GROUP(TYPE, SUFFIX) \
-extern "C" __global__ void normalize_group_##SUFFIX( \
-    const TYPE* x, const TYPE* scale, const TYPE* bias, TYPE* y, \
-    unsigned long long group_size, unsigned long long spatial, \
-    unsigned long long channels_per_group, unsigned long long num_groups, \
-    int per_channel, float epsilon) { \
-  normalize_group<TYPE>(x, scale, bias, y, group_size, spatial, \
-                        channels_per_group, num_groups, per_channel, epsilon); \
-}
-
-DEFINE_NORMALIZE_GROUP(float, f32)
-DEFINE_NORMALIZE_GROUP(__half, f16)
-DEFINE_NORMALIZE_GROUP(__nv_bfloat16, bf16)
-"#;
 
 #[derive(Clone, Copy, Debug)]
 enum Affine {
     PerGroup,
     PerChannel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stash {
+    Instance,
+    Legacy,
+    Float,
+    Double,
+    Float16,
+    BFloat16,
+}
+
+impl Stash {
+    fn read(node: &Node, opset: u64) -> Result<Self> {
+        match nxrt_ep_ops::group_normalization::declared_stash_type(node, opset)
+            .map_err(EpError::KernelFailed)?
+        {
+            None => Ok(Self::Legacy),
+            Some(1) => Ok(Self::Float),
+            Some(11) => Ok(Self::Double),
+            Some(10) => Ok(Self::Float16),
+            Some(16) => Ok(Self::BFloat16),
+            Some(stash) => Err(EpError::KernelFailed(format!(
+                "GroupNormalization stash_type={stash} is invalid; use FLOAT (1), FLOAT16 (10), DOUBLE (11), or BFLOAT16 (16)"
+            ))),
+        }
+    }
+
+    fn kernel_entry(self, dtype: DataType) -> Result<&'static str> {
+        let stash = if self == Self::Legacy {
+            match dtype {
+                DataType::Float32 => Self::Float,
+                DataType::Float64 => Self::Double,
+                DataType::Float16 => Self::Float16,
+                DataType::BFloat16 => Self::BFloat16,
+                _ => self,
+            }
+        } else {
+            self
+        };
+        match (dtype, stash) {
+            (DataType::Float64, Self::Float) => Ok("normalize_group_f64_float_stash"),
+            (DataType::Float64, Self::Double) => Ok("normalize_group_f64"),
+            (DataType::Float32, Self::Float | Self::Instance) => Ok("normalize_group_f32"),
+            (DataType::Float16, Self::Instance) => Ok("normalize_group_f16"),
+            (DataType::BFloat16, Self::Instance) => Ok("normalize_group_bf16"),
+            (DataType::Float16, Self::Float) => Ok("normalize_group_f16_float_stash"),
+            (DataType::BFloat16, Self::Float) => Ok("normalize_group_bf16_float_stash"),
+            (DataType::Float32, Self::Float16) => Ok("normalize_group_f32_f16_stash"),
+            (DataType::Float16, Self::Float16) => Ok("normalize_group_f16_f16_stash"),
+            (DataType::BFloat16, Self::Float16) => Ok("normalize_group_bf16_f16_stash"),
+            (DataType::Float64, Self::Float16) => Ok("normalize_group_f64_f16_stash"),
+            (DataType::Float32, Self::BFloat16) => Ok("normalize_group_f32_bf16_stash"),
+            (DataType::Float16, Self::BFloat16) => Ok("normalize_group_f16_bf16_stash"),
+            (DataType::BFloat16, Self::BFloat16) => Ok("normalize_group_bf16_bf16_stash"),
+            (DataType::Float64, Self::BFloat16) => Ok("normalize_group_f64_bf16_stash"),
+            (DataType::Float32, Self::Double) => Ok("normalize_group_f32_double_stash"),
+            (DataType::Float16, Self::Double) => Ok("normalize_group_f16_double_stash"),
+            (DataType::BFloat16, Self::Double) => Ok("normalize_group_bf16_double_stash"),
+            _ => Err(not_implemented(format!(
+                "normalization dtype {dtype:?} (supported: Float32, Float16, BFloat16, and Float64 for GroupNormalization)"
+            ))),
+        }
+    }
 }
 
 pub struct InstanceNormalizationFactory {
@@ -109,6 +92,7 @@ impl KernelFactory for InstanceNormalizationFactory {
         Ok(Box::new(GroupNormalizationKernel {
             runtime: self.runtime.clone(),
             groups: None,
+            stash: Stash::Instance,
             epsilon: node
                 .attr("epsilon")
                 .and_then(|attribute| attribute.as_float())
@@ -129,23 +113,32 @@ impl KernelFactory for GroupNormalizationFactory {
         node: &Node,
         opset: u64,
         _shapes: &[nxrt_ir::Shape],
-        _dtypes: &[nxrt_ir::DataType],
+        dtypes: &[nxrt_ir::DataType],
     ) -> Option<String> {
-        nxrt_ep_ops::group_normalization::unsupported_stash(node, opset)
+        Stash::read(node, opset)
+            .and_then(|stash| {
+                if let Some(&dtype) = dtypes.first() {
+                    stash.kernel_entry(dtype)?;
+                }
+                Ok(())
+            })
+            .err()
+            .map(|error| error.to_string())
     }
 
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let (groups, epsilon, affine) = parse_group_attributes(node, self.since_version)?;
+        let (groups, epsilon, affine, stash) = parse_group_attributes(node, self.since_version)?;
         Ok(Box::new(GroupNormalizationKernel {
             runtime: self.runtime.clone(),
             groups: Some(groups),
+            stash,
             epsilon,
             affine,
         }))
     }
 }
 
-fn parse_group_attributes(node: &Node, since_version: u64) -> Result<(usize, f32, Affine)> {
+fn parse_group_attributes(node: &Node, since_version: u64) -> Result<(usize, f32, Affine, Stash)> {
     let groups = node
         .attr("num_groups")
         .and_then(|attribute| attribute.as_int())
@@ -162,9 +155,6 @@ fn parse_group_attributes(node: &Node, since_version: u64) -> Result<(usize, f32
                 "cuda_ep GroupNormalization: num_groups must be positive, got {groups}"
             ))
         })?;
-    if let Some(reason) = nxrt_ep_ops::group_normalization::unsupported_stash(node, since_version) {
-        return Err(not_implemented(reason));
-    }
     Ok((
         groups,
         node.attr("epsilon")
@@ -175,12 +165,14 @@ fn parse_group_attributes(node: &Node, since_version: u64) -> Result<(usize, f32
         } else {
             Affine::PerGroup
         },
+        Stash::read(node, since_version)?,
     ))
 }
 
 struct GroupNormalizationKernel {
     runtime: Arc<CudaRuntime>,
     groups: Option<usize>,
+    stash: Stash,
     epsilon: f32,
     affine: Affine,
 }
@@ -205,15 +197,12 @@ impl Kernel for GroupNormalizationKernel {
                 "cuda_ep {op}: X must have rank at least 3"
             )));
         }
-        if !matches!(
-            x.dtype,
-            DataType::Float32 | DataType::Float16 | DataType::BFloat16
-        ) {
+        if self.groups.is_none() && x.dtype == DataType::Float64 {
             return Err(not_implemented(format!(
-                "{op} dtype {:?} (supported: Float32, Float16, BFloat16)",
-                x.dtype
+                "{op} does not support Float64 on CUDA; select a provider preserving the input precision"
             )));
         }
+        let entry = self.stash.kernel_entry(x.dtype)?;
         if inputs
             .iter()
             .any(|input| input.dtype != x.dtype || !input.is_contiguous())
@@ -262,18 +251,14 @@ impl Kernel for GroupNormalizationKernel {
                 "cuda_ep {op}: {flat_groups} groups exceed CUDA grid"
             ))
         })?;
-        let entry = match x.dtype {
-            DataType::Float32 => "normalize_group_f32",
-            DataType::Float16 => "normalize_group_f16",
-            DataType::BFloat16 => "normalize_group_bf16",
-            _ => unreachable!(),
-        };
-        if x.dtype != DataType::Float32 {
+        if matches!(x.dtype, DataType::Float16 | DataType::BFloat16)
+            || matches!(self.stash, Stash::Float16 | Stash::BFloat16)
+        {
             self.runtime.require_nvrtc_half_headers(op)?;
         }
         let function = self
             .runtime
-            .nvrtc_function("group_normalization_v1", SOURCE, entry)?;
+            .nvrtc_function("group_normalization_v4", CUDA_SOURCE, entry)?;
         let x_pointer = cuptr(x.data_ptr::<u8>() as *const c_void);
         let scale_pointer = cuptr(inputs[1].data_ptr::<u8>() as *const c_void);
         let bias_pointer = cuptr(inputs[2].data_ptr::<u8>() as *const c_void);
@@ -328,19 +313,71 @@ mod tests {
     }
 
     #[test]
-    fn opset_21_rejects_non_float_stash_type() {
+    fn opset_21_rejects_invalid_stash_type() {
         let mut node = Node::new(NodeId(0), "GroupNormalization", vec![], vec![]);
         node.attributes
             .insert("num_groups".into(), Attribute::Int(2));
         node.attributes
-            .insert("stash_type".into(), Attribute::Int(10));
+            .insert("stash_type".into(), Attribute::Int(6));
         assert!(parse_group_attributes(&node, 21).is_err());
         assert!(parse_group_attributes(&node, 18).is_ok());
         assert!(
             nxrt_ep_ops::group_normalization::unsupported_stash(&node, 21)
                 .unwrap()
-                .contains("stash_type=10")
+                .contains("stash_type=6")
         );
         assert!(nxrt_ep_ops::group_normalization::unsupported_stash(&node, 18).is_none());
+    }
+
+    #[test]
+    fn float64_group_norm_selects_the_declared_statistic_precision() {
+        let mut node = Node::new(NodeId(0), "GroupNormalization", vec![], vec![]);
+        node.attributes
+            .insert("num_groups".into(), Attribute::Int(1));
+        let (_, _, _, legacy) = parse_group_attributes(&node, 18).unwrap();
+        let (_, _, _, default) = parse_group_attributes(&node, 21).unwrap();
+        node.attributes
+            .insert("stash_type".into(), Attribute::Int(11));
+        let (_, _, _, double) = parse_group_attributes(&node, 21).unwrap();
+        assert_eq!(
+            legacy.kernel_entry(DataType::Float64).unwrap(),
+            "normalize_group_f64"
+        );
+        assert_eq!(
+            default.kernel_entry(DataType::Float64).unwrap(),
+            "normalize_group_f64_float_stash"
+        );
+        assert_eq!(
+            double.kernel_entry(DataType::Float64).unwrap(),
+            "normalize_group_f64"
+        );
+        assert_eq!(
+            double.kernel_entry(DataType::Float32).unwrap(),
+            "normalize_group_f32_double_stash"
+        );
+    }
+
+    #[test]
+    fn half_storage_distinguishes_legacy_float_and_instance_statistics() {
+        assert_eq!(
+            Stash::Legacy.kernel_entry(DataType::Float16).unwrap(),
+            "normalize_group_f16_f16_stash"
+        );
+        assert_eq!(
+            Stash::Legacy.kernel_entry(DataType::BFloat16).unwrap(),
+            "normalize_group_bf16_bf16_stash"
+        );
+        assert_eq!(
+            Stash::Float.kernel_entry(DataType::Float16).unwrap(),
+            "normalize_group_f16_float_stash"
+        );
+        assert_eq!(
+            Stash::Instance.kernel_entry(DataType::Float16).unwrap(),
+            "normalize_group_f16"
+        );
+        assert_eq!(
+            Stash::Float16.kernel_entry(DataType::Float64).unwrap(),
+            "normalize_group_f64_f16_stash"
+        );
     }
 }

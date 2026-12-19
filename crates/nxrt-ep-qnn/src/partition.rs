@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use nxrt_ir::graph_rewrite::InitializerResolver;
-use nxrt_ir::{Graph, NodeId, ValueId};
+use nxrt_ir::{Graph, Node, NodeId, ValueId, ml_maps::MapOperator};
 
 use crate::error::{QnnError, Result};
 use crate::ffi::{
@@ -17,6 +17,10 @@ use crate::lowering::{
     read_initializer_bytes, require_static_dims,
 };
 use crate::shared_context::{IoTensorSpec, OwnedQnnTensor, QnnSharedContext, QuantEncoding};
+
+pub(crate) fn is_executor_map(node: &Node) -> bool {
+    MapOperator::from_tag(&node.op_type, node.domain()).is_some()
+}
 
 /// One convex, acyclic partition of ONNX nodes validated against the QNN backend.
 #[derive(Clone, Debug)]
@@ -33,7 +37,8 @@ pub struct QnnPartition {
 
 /// Partition `graph` into maximal convex subgraphs of QNN-validated units.
 ///
-/// If `allow_partial` is `false`, returns an actionable error on the first unsupported node.
+/// If `allow_partial` is `false`, returns an error on the first unsupported
+/// node that is not an executor-owned map operation.
 pub fn partition_graph(
     shared_context: &QnnSharedContext,
     graph: &Graph,
@@ -48,6 +53,11 @@ pub fn partition_graph(
             field: "graph",
             reason: format!("graph is not a valid DAG: {err}"),
         })?;
+    let map_nodes: HashSet<_> = topo
+        .iter()
+        .copied()
+        .filter(|&id| is_executor_map(graph.node(id)))
+        .collect();
 
     // Map each consumed ONNX node -> its owning unit index.
     let mut accepted_units: Vec<LoweredUnit> = Vec::new();
@@ -55,7 +65,7 @@ pub fn partition_graph(
     let mut first_error: Option<QnnError> = None;
 
     for &nid in &topo {
-        if node_to_unit.contains_key(&nid) {
+        if node_to_unit.contains_key(&nid) || map_nodes.contains(&nid) {
             continue;
         }
         match candidates.remove(&nid) {
@@ -64,7 +74,7 @@ pub fn partition_graph(
                 if unit
                     .consumed_nodes
                     .iter()
-                    .any(|cid| node_to_unit.contains_key(cid))
+                    .any(|cid| node_to_unit.contains_key(cid) || map_nodes.contains(cid))
                 {
                     continue;
                 }
@@ -95,7 +105,10 @@ pub fn partition_graph(
         if let Some(err) = first_error {
             return Err(err);
         }
-        if let Some(&uncovered) = topo.iter().find(|nid| !node_to_unit.contains_key(nid)) {
+        if let Some(&uncovered) = topo
+            .iter()
+            .find(|nid| !node_to_unit.contains_key(nid) && !map_nodes.contains(nid))
+        {
             let node = graph.node(uncovered);
             return Err(QnnError::UnsupportedOp {
                 backend: runtime.backend(),
@@ -654,13 +667,17 @@ pub fn compile_partition(
                 );
                 Ok(owned_n)
             }
-            LoweredTensor::Internal {
-                name,
-                data_type,
-                dims,
-                quant,
-            } => {
-                let full_name = format!("{graph_name}_{name}");
+            LoweredTensor::Internal { .. } | LoweredTensor::RuntimeStatus { .. } => {
+                let (full_name, tensor_type) = match t {
+                    LoweredTensor::Internal { name, .. } => {
+                        (format!("{graph_name}_{name}"), QNN_TENSOR_TYPE_NATIVE)
+                    }
+                    LoweredTensor::RuntimeStatus { node, check } => (
+                        check.tensor_name(&graph_name, *node),
+                        QNN_TENSOR_TYPE_APP_READ,
+                    ),
+                    _ => unreachable!("matched Internal or RuntimeStatus"),
+                };
                 if let Some(existing) = internal_tensors.get(&full_name) {
                     return OwnedQnnTensor::new(
                         existing.id,
@@ -675,10 +692,10 @@ pub fn compile_partition(
                 let mut owned_i = OwnedQnnTensor::new(
                     0,
                     &full_name,
-                    QNN_TENSOR_TYPE_NATIVE,
-                    *data_type,
-                    dims,
-                    quant,
+                    tensor_type,
+                    t.data_type(),
+                    t.dims(),
+                    t.quant(),
                     None,
                 )?;
                 let mut raw = owned_i.to_raw_tensor();
@@ -687,7 +704,7 @@ pub fn compile_partition(
                 if status != QNN_SUCCESS {
                     return Err(QnnError::from_status(
                         backend,
-                        "QnnTensor_createGraphTensor(INTERNAL)",
+                        "QnnTensor_createGraphTensor(LOWERED)",
                         status,
                         format!(
                             "internal tensor '{full_name}': {}",
@@ -697,15 +714,25 @@ pub fn compile_partition(
                 }
                 let id = unsafe { qnn_tensor_id(&raw) };
                 owned_i.set_id(id);
+                if tensor_type == QNN_TENSOR_TYPE_APP_READ {
+                    io_outputs.push(IoTensorSpec::new(
+                        id,
+                        full_name.clone(),
+                        full_name.clone(),
+                        t.data_type(),
+                        t.dims().to_vec(),
+                        t.quant().clone(),
+                    )?);
+                }
                 internal_tensors.insert(
                     full_name.clone(),
                     CreatedTensorRef {
                         id,
                         name: full_name,
-                        tensor_type: QNN_TENSOR_TYPE_NATIVE,
-                        data_type: *data_type,
-                        dims: dims.clone(),
-                        quant: quant.clone(),
+                        tensor_type,
+                        data_type: t.data_type(),
+                        dims: t.dims().to_vec(),
+                        quant: t.quant().clone(),
                     },
                 );
                 Ok(owned_i)

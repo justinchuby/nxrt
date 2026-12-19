@@ -32,6 +32,843 @@ use nxrt_loader::Model;
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn svm_classifier_ml5_cuda_preserves_pairwise_votes_and_calibrates_scores() {
+    let ep = common::require_cuda();
+    let labels = [i64::MIN + 23, i64::MAX - 8, (1 << 53) + 1, -777];
+    let expected_p = [0.1f32, 0.4, 0.3, 0.2];
+    for calibrated in [false, true] {
+        let mut attrs = vec![
+            ("classlabels_ints", Attribute::Ints(labels.to_vec())),
+            (
+                "coefficients",
+                Attribute::Floats((1..=9).map(|v| v as f32).collect()),
+            ),
+            ("rho", Attribute::Floats(vec![0.0; 6])),
+            ("support_vectors", Attribute::Floats(vec![1.0, 2.0, -2.0])),
+            ("vectors_per_class", Attribute::Ints(vec![1, 0, 1, 1])),
+        ];
+        let columns = if calibrated {
+            let biases = expected_p
+                .iter()
+                .enumerate()
+                .flat_map(|(i, &p_i)| expected_p[i + 1..].iter().map(move |&p_j| (p_j / p_i).ln()))
+                .collect();
+            attrs.push(("prob_a", Attribute::Floats(vec![0.0; 6])));
+            attrs.push(("prob_b", Attribute::Floats(biases)));
+            4
+        } else {
+            6
+        };
+        let outputs = common::run_cuda(
+            &ep,
+            "SVMClassifier",
+            "ai.onnx.ml",
+            5,
+            &[common::input(DataType::Float32, &[2, 1], &[1.0f32, -1.0])],
+            &[
+                (DataType::Int64, vec![2]),
+                (DataType::Float32, vec![2, columns]),
+            ],
+            &attrs,
+        );
+        assert_eq!(outputs[0], common::raw(&[labels[0], labels[2]]));
+        if calibrated {
+            let scores: Vec<_> = outputs[1]
+                .chunks_exact(4)
+                .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+                .collect();
+            assert_eq!(scores.len(), 8);
+            for row in scores.chunks_exact(4) {
+                assert!((row.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+                for (&actual, expected) in row.iter().zip(expected_p) {
+                    assert!((actual - expected).abs() < 0.004, "{row:?}");
+                }
+            }
+        } else {
+            assert_eq!(
+                outputs[1],
+                common::raw(&[1.0f32, 8., 1., 10., -12., -2., -1., -8., -1., -10., 12., 2.])
+            );
+        }
+    }
+
+    let output = common::run_cuda(
+        &ep,
+        "SVMClassifier",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Float32, &[2, 1], &[0.25f32, 0.5])],
+        &[(DataType::Int64, vec![2]), (DataType::Float32, vec![2, 2])],
+        &[
+            ("classlabels_ints", Attribute::Ints(labels[..2].to_vec())),
+            ("coefficients", Attribute::Floats(vec![1.0, 0.0])),
+            ("rho", Attribute::Floats(vec![0.0])),
+        ],
+    );
+    assert_eq!(output[0], common::raw(&labels[..2]));
+    assert_eq!(output[1], common::raw(&[0.25f32, 0., 0.5, 0.]));
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn svm_regressor_ml5_cuda_keeps_double_rbf_distances_and_one_class_threshold() {
+    let ep = common::require_cuda();
+    let output = common::run_cuda(
+        &ep,
+        "SVMRegressor",
+        "ai.onnx.ml",
+        5,
+        &[common::input(
+            DataType::Float64,
+            &[2, 1],
+            &[16_777_217.0f64, 16_777_216.0],
+        )],
+        &[(DataType::Float32, vec![2, 1])],
+        &[
+            ("coefficients", Attribute::Floats(vec![1.0])),
+            ("n_supports", Attribute::Int(1)),
+            ("support_vectors", Attribute::Floats(vec![16_777_216.0])),
+            ("kernel_type", Attribute::String("RBF".into())),
+            ("kernel_params", Attribute::Floats(vec![1.0, 0.0, 0.0])),
+            ("rho", Attribute::Floats(vec![0.0])),
+        ],
+    );
+    let scores = output[0]
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    assert!((scores[0] - (-1.0f32).exp()).abs() < 1e-6);
+    assert_eq!(scores[1], 1.0);
+
+    let output = common::run_cuda(
+        &ep,
+        "SVMRegressor",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Int64, &[3, 1], &[-1i64, 0, 1])],
+        &[(DataType::Float32, vec![3, 1])],
+        &[
+            ("coefficients", Attribute::Floats(vec![1.0])),
+            ("n_supports", Attribute::Int(1)),
+            ("support_vectors", Attribute::Floats(vec![1.0])),
+            ("rho", Attribute::Floats(vec![0.0])),
+            ("one_class", Attribute::Int(1)),
+            ("post_transform", Attribute::String("LOGISTIC".into())),
+        ],
+    );
+    assert_eq!(output, [common::raw(&[-1.0f32, -1.0, 1.0])]);
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn linear_classifier_ml5_cuda_selects_exact_labels_before_transforming_scores() {
+    let ep = common::require_cuda();
+    let output = common::run_cuda(
+        &ep,
+        "LinearClassifier",
+        "ai.onnx.ml",
+        5,
+        &[common::input(
+            DataType::Float64,
+            &[3, 1],
+            &[-1.0f64, 0.0, 1.0],
+        )],
+        &[(DataType::Int64, vec![3]), (DataType::Float32, vec![3, 2])],
+        &[
+            ("coefficients", Attribute::Floats(vec![1.0])),
+            (
+                "classlabels_ints",
+                Attribute::Ints(vec![i64::MIN, i64::MAX]),
+            ),
+            ("post_transform", Attribute::String("LOGISTIC".into())),
+        ],
+    );
+    assert_eq!(output[0], common::raw(&[i64::MIN, i64::MIN, i64::MAX]));
+    let binary: Vec<_> = output[1]
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect();
+    for (actual, expected) in
+        binary
+            .iter()
+            .zip([0.731_058_6, 0.268_941_4, 0.5, 0.5, 0.268_941_4, 0.731_058_6])
+    {
+        assert!((actual - expected).abs() <= 1e-6, "{binary:?}");
+    }
+
+    let classes = 129;
+    let mut weights = vec![0.0; classes];
+    weights[..2].copy_from_slice(&[-1000.0, -1001.0]);
+    let labels: Vec<_> = (0..classes).map(|i| i64::MAX - i as i64).collect();
+    let output = common::run_cuda(
+        &ep,
+        "LinearClassifier",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Float32, &[1], &[1.0f32])],
+        &[
+            (DataType::Int64, vec![1]),
+            (DataType::Float32, vec![1, classes]),
+        ],
+        &[
+            ("coefficients", Attribute::Floats(weights)),
+            ("classlabels_ints", Attribute::Ints(labels.clone())),
+            ("post_transform", Attribute::String("SOFTMAX_ZERO".into())),
+        ],
+    );
+    assert_eq!(output[0], common::raw(&[labels[2]]));
+    let scores: Vec<_> = output[1]
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect();
+    assert!((scores[0] - 0.731_058_6).abs() <= 1e-6);
+    assert!((scores[1] - 0.268_941_4).abs() <= 1e-6);
+    assert!(scores[2..].iter().all(|&score| score == 0.0));
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn linear_regressor_ml5_cuda_preserves_double_precision_and_normalizes_complete_rows() {
+    let ep = common::require_cuda();
+    let output = common::run_cuda(
+        &ep,
+        "LinearRegressor",
+        "ai.onnx.ml",
+        5,
+        &[common::input(
+            DataType::Float64,
+            &[2],
+            &[16_777_217.0f64, 16_777_216.0],
+        )],
+        &[(DataType::Float32, vec![1, 2])],
+        &[
+            (
+                "coefficients",
+                Attribute::Floats(vec![1.0, -1.0, -1.0, 1.0]),
+            ),
+            ("intercepts", Attribute::Floats(vec![0.25, 2.0])),
+            ("targets", Attribute::Int(2)),
+        ],
+    );
+    assert_eq!(output, [common::raw(&[1.25f32, 1.0])]);
+
+    let targets = 129;
+    let mut weights = vec![0.0; targets];
+    weights[..2].copy_from_slice(&[-1000.0, -1001.0]);
+    let output = common::run_cuda(
+        &ep,
+        "LinearRegressor",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Int32, &[2, 1], &[1i32, 0])],
+        &[(DataType::Float32, vec![2, targets])],
+        &[
+            ("coefficients", Attribute::Floats(weights)),
+            ("targets", Attribute::Int(targets as i64)),
+            ("post_transform", Attribute::String("SOFTMAX_ZERO".into())),
+        ],
+    );
+    let scores = output[0]
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    assert!((scores[0] - 0.731_058_6).abs() < 1e-6);
+    assert!((scores[1] - 0.268_941_4).abs() < 1e-6);
+    assert!(scores[2..targets].iter().all(|&score| score == 0.0));
+    assert!(scores[targets..].iter().all(|score| score.is_nan()));
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn feature_vectorizer_ml5_cuda_copies_truncates_pads_and_casts_declared_segments() {
+    let ep = common::require_cuda();
+    let output = common::run_cuda(
+        &ep,
+        "FeatureVectorizer",
+        "ai.onnx.ml",
+        5,
+        &[
+            common::input(
+                DataType::Float64,
+                &[2, 3],
+                &[1.25f64, -0.5, 111.0, 4.0, 5.0, 999.0],
+            ),
+            common::input(DataType::Float64, &[2, 1], &[16_777_217.0f64, 7.5]),
+        ],
+        &[(DataType::Float32, vec![2, 5])],
+        &[("inputdimensions", Attribute::Ints(vec![2, 3]))],
+    );
+    assert_eq!(
+        output,
+        [common::raw(&[
+            1.25f32,
+            -0.5,
+            16_777_216.0,
+            0.0,
+            0.0,
+            4.0,
+            5.0,
+            7.5,
+            0.0,
+            0.0
+        ])]
+    );
+
+    let bits = [0x8000_0000u32, 0x7fc0_0042, 0x3f80_0000];
+    let output = common::run_cuda(
+        &ep,
+        "FeatureVectorizer",
+        "ai.onnx.ml",
+        5,
+        &[
+            common::input(DataType::Float32, &[2], &bits[..2]),
+            common::input(DataType::Float32, &[1, 1], &bits[2..]),
+        ],
+        &[(DataType::Float32, vec![1, 4])],
+        &[("inputdimensions", Attribute::Ints(vec![2, 2]))],
+    );
+    assert_eq!(output, [common::raw(&[bits[0], bits[1], bits[2], 0u32])]);
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn array_feature_extractor_ml5_cuda_keeps_bits_and_checks_flat_indices() {
+    let ep = common::require_cuda();
+    let bits = [
+        0x8000_0000_0000_0000u64,
+        0x7ff8_0000_0000_0042,
+        0x3ff0_0000_0000_0000,
+    ];
+    let selected = common::run_cuda(
+        &ep,
+        "ArrayFeatureExtractor",
+        "ai.onnx.ml",
+        5,
+        &[
+            common::input(DataType::Float64, &[3], &bits),
+            common::input(DataType::Int64, &[2, 2], &[1i64, 0, 1, 2]),
+        ],
+        &[(DataType::Float64, vec![1, 4])],
+        &[],
+    );
+    assert_eq!(
+        selected,
+        [common::raw(&[bits[1], bits[0], bits[1], bits[2]])]
+    );
+
+    let selected = common::run_cuda(
+        &ep,
+        "ArrayFeatureExtractor",
+        "ai.onnx.ml",
+        5,
+        &[
+            common::input(DataType::Int32, &[2, 3], &[10i32, 11, 12, 20, 21, 22]),
+            common::input(DataType::Int64, &[2], &[2i64, 0]),
+        ],
+        &[(DataType::Int32, vec![2, 2])],
+        &[],
+    );
+    assert_eq!(selected, [common::raw(&[12i32, 10, 22, 20])]);
+
+    let error = common::try_run_cuda(
+        &ep,
+        "ArrayFeatureExtractor",
+        "ai.onnx.ml",
+        5,
+        &[
+            common::input(DataType::Int32, &[0, 3], &[] as &[i32]),
+            common::input(DataType::Int64, &[2], &[-1i64, 3]),
+        ],
+        &[(DataType::Int32, vec![0, 2])],
+        &[],
+    )
+    .expect_err("indices must still be checked when no feature rows are copied");
+    assert!(error.to_string().contains("outside 0..3"), "{error}");
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn one_hot_encoder_ml5_cuda_preserves_category_keys_and_writes_complete_rows() {
+    let ep = common::require_cuda();
+    let edge = 9_223_372_036_854_775_808.0f64;
+    let input = common::input(
+        DataType::Float64,
+        &[2, 4],
+        &[
+            -3.9,
+            -0.75,
+            -edge,
+            edge,
+            f64::NAN,
+            f64::NEG_INFINITY,
+            7.25,
+            100.0,
+        ],
+    );
+    let scores = common::run_cuda(
+        &ep,
+        "OneHotEncoder",
+        "ai.onnx.ml",
+        5,
+        &[input],
+        &[(DataType::Float32, vec![2, 4, 6])],
+        &[(
+            "cats_int64s",
+            Attribute::Ints(vec![-3, 0, i64::MIN, i64::MAX, -3, 7]),
+        )],
+    );
+    let mut expected = vec![0.0f32; 48];
+    for (row, column) in [(0, 4), (1, 1), (2, 2), (6, 5)] {
+        expected[row * 6 + column] = 1.0;
+    }
+    assert_eq!(scores, [common::raw(&expected)]);
+
+    let first = 1i64 << 53;
+    let mut categories = (0..255).collect::<Vec<i64>>();
+    categories.extend([first, first + 1]);
+    let scores = common::run_cuda(
+        &ep,
+        "OneHotEncoder",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Int64, &[], &[first + 1])],
+        &[(DataType::Float32, vec![257])],
+        &[("cats_int64s", Attribute::Ints(categories))],
+    );
+    let mut expected = vec![0.0f32; 257];
+    expected[256] = 1.0;
+    assert_eq!(scores, [common::raw(&expected)]);
+
+    let rows = 65_536;
+    let mut values = vec![8i32; rows];
+    values[rows - 1] = -1;
+    let scores = common::run_cuda(
+        &ep,
+        "OneHotEncoder",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Int32, &[rows], &values)],
+        &[(DataType::Float32, vec![rows, 2])],
+        &[("cats_int64s", Attribute::Ints(vec![1, -1]))],
+    );
+    let mut expected = vec![0.0f32; rows * 2];
+    expected[rows * 2 - 1] = 1.0;
+    assert_eq!(scores, [common::raw(&expected)]);
+
+    let attrs = [
+        ("cats_int64s", Attribute::Ints(vec![-1, 0])),
+        ("zeros", Attribute::Int(0)),
+    ];
+    let scores = common::run_cuda(
+        &ep,
+        "OneHotEncoder",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Float32, &[2], &[-1.25f32, -0.5])],
+        &[(DataType::Float32, vec![2, 2])],
+        &attrs,
+    );
+    assert_eq!(scores, [common::raw(&[1.0f32, 0.0, 0.0, 1.0])]);
+    let error = common::try_run_cuda(
+        &ep,
+        "OneHotEncoder",
+        "ai.onnx.ml",
+        5,
+        &[common::input(
+            DataType::Float32,
+            &[2],
+            &[-1.25f32, f32::NAN],
+        )],
+        &[(DataType::Float32, vec![2, 2])],
+        &attrs,
+    )
+    .expect_err("zeros=0 must return the device-detected unknown category");
+    assert!(
+        error.to_string().contains("unknown category with zeros=0"),
+        "{error}"
+    );
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn ml_preprocessing_cuda_preserves_exact_comparisons_and_feature_layout() {
+    let ep = common::require_cuda();
+    let scores = common::run_cuda(
+        &ep,
+        "Binarizer",
+        "ai.onnx.ml",
+        5,
+        &[common::input(
+            DataType::Int64,
+            &[3],
+            &[16_777_216i64, 16_777_217, i64::MAX],
+        )],
+        &[(DataType::Int64, vec![3])],
+        &[("threshold", Attribute::Float(16_777_216.0))],
+    );
+    assert_eq!(scores, [common::raw(&[0i64, 1, 1])]);
+    let values = [
+        f64::from_bits(0x7ff8_0000_0000_0042),
+        -0.0,
+        f64::INFINITY,
+        f64::NAN,
+    ];
+    let scores = common::run_cuda(
+        &ep,
+        "Imputer",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Float64, &[2, 2], &values)],
+        &[(DataType::Float64, vec![2, 2])],
+        &[
+            ("imputed_value_floats", Attribute::Floats(vec![7.0, 9.0])),
+            ("replaced_value_float", Attribute::Float(f32::NAN)),
+        ],
+    );
+    assert_eq!(scores, [common::raw(&[7.0f64, -0.0, f64::INFINITY, 9.0])]);
+    let scores = common::run_cuda(
+        &ep,
+        "Scaler",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Int64, &[2, 2], &[1i64, 2, 3, 4])],
+        &[(DataType::Float32, vec![2, 2])],
+        &[
+            ("offset", Attribute::Floats(vec![2.0, -1.0])),
+            ("scale", Attribute::Floats(vec![0.5])),
+        ],
+    );
+    assert_eq!(scores, [common::raw(&[-0.5f32, 1.5, 0.5, 2.5])]);
+    let scores = common::run_cuda(
+        &ep,
+        "Normalizer",
+        "ai.onnx.ml",
+        5,
+        &[common::input(
+            DataType::Float32,
+            &[2, 3],
+            &[-2.0f32, -1.0, -3.0, -0.0, 0.0, 0.0],
+        )],
+        &[(DataType::Float32, vec![2, 3])],
+        &[],
+    );
+    assert_eq!(scores, [common::raw(&[2.0f32, 1.0, 3.0, -0.0, 0.0, 0.0])]);
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn tree_ensemble_ml5_cuda_keeps_double_thresholds_members_and_weights() {
+    let ep = common::require_cuda();
+    let next = f64::from_bits(1.0f64.to_bits() + 1);
+    let next2 = f64::from_bits(next.to_bits() + 1);
+    let mut attrs = vec![("n_targets", Attribute::Int(2))];
+    for (name, data) in [
+        ("tree_roots", vec![0, 1]),
+        ("nodes_featureids", vec![0, 0]),
+        ("nodes_truenodeids", vec![0, 2]),
+        ("nodes_falsenodeids", vec![1, 3]),
+        ("nodes_trueleafs", vec![1, 1]),
+        ("nodes_falseleafs", vec![1, 1]),
+        ("nodes_missing_value_tracks_true", vec![1, 0]),
+        ("leaf_targetids", vec![0, 1, 0, 1]),
+    ] {
+        attrs.push((name, Attribute::Ints(data)));
+    }
+    attrs.push((
+        "nodes_modes",
+        Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+            DataType::Uint8,
+            vec![2],
+            vec![6, 0],
+        )),
+    ));
+    for (name, data) in [
+        ("nodes_splits", &[f64::NAN, next][..]),
+        ("membership_values", &[1.0, next2, f64::NAN][..]),
+        ("leaf_weights", &[16_777_217.0, -2.0, 0.5, next][..]),
+    ] {
+        attrs.push((
+            name,
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Float64,
+                vec![data.len()],
+                common::raw(data),
+            )),
+        ));
+    }
+    let values = [1.0f64, next, next2, f64::NAN].repeat(129);
+    let inputs = [common::input(
+        DataType::Float64,
+        &[values.len(), 1],
+        &values,
+    )];
+    let outputs = [(DataType::Float64, vec![values.len(), 2])];
+    let scores = common::run_cuda(
+        &ep,
+        "TreeEnsemble",
+        "ai.onnx.ml",
+        5,
+        &inputs,
+        &outputs,
+        &attrs,
+    );
+    let expected = [
+        16_777_217.5f64,
+        0.0,
+        0.5,
+        -2.0,
+        16_777_217.0,
+        next,
+        16_777_217.0,
+        next,
+    ]
+    .repeat(129);
+    assert_eq!(scores, [common::raw(&expected)]);
+
+    let (_, weights) = attrs
+        .iter_mut()
+        .find(|(name, _)| *name == "leaf_weights")
+        .unwrap();
+    *weights = Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+        DataType::Float64,
+        vec![4],
+        common::raw(&[0.25f64, 0.5, 0.5, 0.25]),
+    ));
+    attrs.push(("post_transform", Attribute::Int(4)));
+    let result = common::run_cuda(
+        &ep,
+        "TreeEnsemble",
+        "ai.onnx.ml",
+        5,
+        &inputs,
+        &outputs,
+        &attrs,
+    );
+    let q = 0.674_574_246_875_285_2;
+    let expected = [q, f64::NEG_INFINITY, 0.0, 0.0, -q, -q, -q, -q].repeat(129);
+    assert_eq!(result[0].len(), expected.len() * size_of::<f64>());
+    for (bytes, want) in result[0].chunks_exact(8).zip(expected) {
+        let got = f64::from_le_bytes(bytes.try_into().unwrap());
+        assert!(
+            got == want || (got - want).abs() <= 1e-7,
+            "got {got}, want {want}"
+        );
+    }
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn tree_ensemble_ml5_cuda_preserves_missing_routes_and_sparse_scores() {
+    let ep = common::require_cuda();
+    let mut attrs = vec![("n_targets", Attribute::Int(2))];
+    for (name, data) in [
+        ("tree_roots", vec![0, 1]),
+        ("nodes_featureids", vec![0, 0]),
+        ("nodes_truenodeids", vec![0, 2]),
+        ("nodes_falsenodeids", vec![1, 2]),
+        ("nodes_trueleafs", vec![1, 1]),
+        ("nodes_falseleafs", vec![1, 1]),
+        ("nodes_missing_value_tracks_true", vec![1, 0]),
+        ("leaf_targetids", vec![0, 1, 1]),
+    ] {
+        attrs.push((name, Attribute::Ints(data)));
+    }
+    attrs.push((
+        "nodes_modes",
+        Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+            DataType::Uint8,
+            vec![2],
+            vec![6, 0],
+        )),
+    ));
+    for (name, data) in [
+        ("nodes_splits", &[f32::NAN, 0.0][..]),
+        ("membership_values", &[0.0f32, 4.0, f32::NAN][..]),
+        ("leaf_weights", &[5.0f32, -3.0, 1.0][..]),
+    ] {
+        attrs.push((
+            name,
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![data.len()],
+                common::raw(data),
+            )),
+        ));
+    }
+    let values = [-0.0f32, 1.0, f32::NAN, 4.0].repeat(129);
+    let inputs = [common::input(
+        DataType::Float32,
+        &[values.len(), 1],
+        &values,
+    )];
+    let outputs = [(DataType::Float32, vec![values.len(), 2])];
+    let results = common::run_cuda(
+        &ep,
+        "TreeEnsemble",
+        "ai.onnx.ml",
+        5,
+        &inputs,
+        &outputs,
+        &attrs,
+    );
+    let expected = [5.0f32, 1.0, 0.0, -2.0, 5.0, 1.0, 5.0, 1.0].repeat(129);
+    assert_eq!(results, [common::raw(&expected)]);
+    attrs.push(("post_transform", Attribute::Int(2)));
+    let scores = common::run_cuda(
+        &ep,
+        "TreeEnsemble",
+        "ai.onnx.ml",
+        5,
+        &inputs,
+        &outputs,
+        &attrs,
+    );
+    for (bytes, raw) in scores[0].chunks_exact(4).zip(expected) {
+        let got = f32::from_le_bytes(bytes.try_into().unwrap());
+        let want = 1.0 / (1.0 + (-raw).exp());
+        assert!(
+            (got - want).abs() <= 1.0e-6,
+            "score {raw}: got {got}, want {want}"
+        );
+    }
+    assert_eq!(scores[0].len(), values.len() * 2 * size_of::<f32>());
+    attrs.last_mut().unwrap().1 = Attribute::Int(1);
+    let scores = common::run_cuda(
+        &ep,
+        "TreeEnsemble",
+        "ai.onnx.ml",
+        5,
+        &inputs,
+        &outputs,
+        &attrs,
+    );
+    assert_eq!(scores[0].len(), values.len() * 2 * size_of::<f32>());
+    for (row, &input) in scores[0].chunks_exact(8).zip(&values) {
+        let lhs = f32::from_le_bytes(row[..4].try_into().unwrap());
+        let rhs = f32::from_le_bytes(row[4..].try_into().unwrap());
+        let delta: f32 = if input == 1.0 { 2.0 } else { 4.0 };
+        let want = 1.0 / (1.0 + (-delta).exp());
+        assert!((lhs - want).abs() <= 1.0e-6);
+        assert!((lhs + rhs - 1.0).abs() <= 1.0e-6);
+    }
+    attrs.last_mut().unwrap().1 = Attribute::Int(3);
+    let scores = common::run_cuda(
+        &ep,
+        "TreeEnsemble",
+        "ai.onnx.ml",
+        5,
+        &inputs,
+        &outputs,
+        &attrs,
+    );
+    assert_eq!(scores[0].len(), values.len() * 2 * size_of::<f32>());
+    for (row, &input) in scores[0].chunks_exact(8).zip(&values) {
+        let lhs = f32::from_le_bytes(row[..4].try_into().unwrap());
+        let rhs = f32::from_le_bytes(row[4..].try_into().unwrap());
+        if input == 1.0 {
+            assert_eq!([lhs, rhs], [0.0, 1.0]);
+        } else {
+            assert!((lhs - 1.0 / (1.0 + (-4.0f32).exp())).abs() <= 1e-6);
+            assert!((lhs + rhs - 1.0).abs() <= 1e-6);
+        }
+    }
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn label_encoder_ml5_cuda_tensor_values_preserve_exact_bits() {
+    let ep = common::require_cuda();
+    let mut keys = vec![2.0f64; 513];
+    keys[..4].copy_from_slice(&[-0.0, f64::NAN, 4.0, 0.0]);
+    let mut table = vec![7i16; 513];
+    table[..4].copy_from_slice(&[1, 2, i16::MIN, 4]);
+    let attrs = [
+        (
+            "keys_tensor",
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Float64,
+                vec![keys.len()],
+                common::raw(&keys),
+            )),
+        ),
+        (
+            "values_tensor",
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Int16,
+                vec![table.len()],
+                common::raw(&table),
+            )),
+        ),
+        (
+            "default_tensor",
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Int16,
+                vec![1],
+                common::raw(&[-20i16]),
+            )),
+        ),
+    ];
+    let values = [
+        -0.0,
+        0.0,
+        f64::from_bits(0xfff8_0000_0000_0017),
+        4.0,
+        99.0,
+        2.0,
+    ]
+    .repeat(129);
+    let inputs = [common::input(DataType::Float64, &[values.len()], &values)];
+    let outputs = [(DataType::Int16, vec![values.len()])];
+    let result = common::run_cuda(
+        &ep,
+        "LabelEncoder",
+        "ai.onnx.ml",
+        5,
+        &inputs,
+        &outputs,
+        &attrs,
+    );
+    assert_eq!(
+        result,
+        [common::raw(&[4, 4, 2, i16::MIN, -20, 7].repeat(129))]
+    );
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn one_hot_opset28_cuda_bf16_exact_reference() {
     let ep = common::require_cuda();
     const OFF: u16 = 0x8000;

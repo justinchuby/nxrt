@@ -119,6 +119,7 @@ pub mod hetero;
 pub mod placement;
 mod plugin_provider;
 pub use nxrt_ep_api::HostTensorRef;
+pub use nxrt_tensor::map_sequence;
 pub use nxrt_tensor::sequence;
 pub(crate) use nxrt_tensor::tensor;
 #[cfg(all(test, target_os = "macos"))]
@@ -218,7 +219,7 @@ mod error {
         },
 
         #[error(
-            "standard ONNX opset conversion failed: {diagnostics}; correct the listed nodes or set opset_conversion=none to retain their source revisions"
+            "ONNX opset conversion failed: {diagnostics}; correct the listed nodes or set opset_conversion=none to retain their source revisions"
         )]
         OpsetConversion { diagnostics: String },
 
@@ -1234,7 +1235,7 @@ impl SessionBuilder {
     /// | Key                     | Values                       | Default  | Effect |
     /// |-------------------------|------------------------------|----------|--------|
     /// | `"optimization"`        | `"none"`, `"basic"`, `"all"` | `"all"`  | Graph optimization level (see [`OptimizationLevel`]). |
-    /// | `"opset_conversion"`    | `"auto"`, `"strict"`, `"none"` | `"auto"` | Upgrade standard ONNX to opset 29 when proven compatible. |
+    /// | `"opset_conversion"`    | `"auto"`, `"strict"`, `"none"` | `"auto"` | Upgrade `ai.onnx` to opset 29 and `ai.onnx.ml` to opset 5 when proven compatible. |
     /// | `"ep.context_enable"`   | `"0"`/`"1"`/`"false"`/`"true"` | `"0"`  | Dump a `*_ctx.onnx` EPContext model after compile (§21.4 / §55.4). |
     /// | `"ep.context_file_path"`| any path                     | `<orig>_ctx.onnx` | Output path for the generated context model. |
     /// | `"ep.context_embed_mode"`| `"0"` (external) / `"1"` (embed) | `"1"` | How the compiled blob is stored in each EPContext node. |
@@ -2082,58 +2083,65 @@ fn optimize_graph(
     if level == OptimizationLevel::All
         && (conversion == OpsetConversionPolicy::Strict
             || (conversion == OpsetConversionPolicy::Auto && allow_opset_bump))
-        && has_standard_nodes(graph)
     {
-        match onnx_std::VersionConverter::new()
-            .convert_graph_candidate(graph, onnx_std::TARGET_OPSET)
-        {
-            Ok((candidate, report)) if report.is_success() => {
-                let decline = candidate.as_ref().and_then(|candidate| {
-                    providers.as_ref().and_then(|providers| {
-                        changed_provider_decline(
-                            candidate, graph, weights, &report, providers, conversion,
-                        )
-                    })
-                });
-                if let Some(decline) = decline {
-                    if conversion == OpsetConversionPolicy::Strict {
-                        return Err(SessionError::OpsetConversion {
-                            diagnostics: decline,
-                        });
-                    }
-                    tracing::warn!(diagnostics = %decline, "retaining source ONNX opset after provider validation declined the conversion");
-                } else {
-                    if let Some(candidate) = candidate {
-                        *graph = candidate;
-                    }
-                    if report.messages.is_empty() {
-                        tracing::debug!(
-                            source = report.source_opset,
-                            target = report.target_opset,
-                            converted = report.ops_converted,
-                            decomposed = report.ops_decomposed,
-                            "standard ONNX opset conversion"
-                        );
+        let mut converter = None;
+        for domain in [onnx_std::OpsetDomain::Standard, onnx_std::OpsetDomain::Ml] {
+            if !has_opset_domain_nodes(graph, domain) {
+                continue;
+            }
+            match converter
+                .get_or_insert_with(onnx_std::VersionConverter::new)
+                .convert_domain_graph_candidate(graph, domain, domain.latest())
+            {
+                Ok((candidate, report)) if report.is_success() => {
+                    let decline = candidate.as_ref().and_then(|candidate| {
+                        providers.as_ref().and_then(|providers| {
+                            changed_provider_decline(
+                                candidate, graph, weights, &report, providers, conversion,
+                            )
+                        })
+                    });
+                    if let Some(decline) = decline {
+                        if conversion == OpsetConversionPolicy::Strict {
+                            return Err(SessionError::OpsetConversion {
+                                diagnostics: decline,
+                            });
+                        }
+                        tracing::warn!(diagnostics = %decline, "retaining source ONNX opset after provider validation declined the conversion");
                     } else {
-                        tracing::warn!(source = report.source_opset, target = report.target_opset, diagnostics = %report.diagnostics(), "standard ONNX opset conversion succeeded with diagnostics");
+                        if let Some(candidate) = candidate {
+                            *graph = candidate;
+                        }
+                        if report.messages.is_empty() {
+                            tracing::debug!(
+                                source = report.source_opset,
+                                target = report.target_opset,
+                                converted = report.ops_converted,
+                                decomposed = report.ops_decomposed,
+                                domain = domain.name(),
+                                "ONNX opset conversion"
+                            );
+                        } else {
+                            tracing::warn!(domain = domain.name(), source = report.source_opset, target = report.target_opset, diagnostics = %report.diagnostics(), "ONNX opset conversion succeeded with diagnostics");
+                        }
                     }
                 }
-            }
-            Ok((_, report)) if conversion == OpsetConversionPolicy::Strict => {
-                return Err(SessionError::OpsetConversion {
-                    diagnostics: report.diagnostics(),
-                });
-            }
-            Ok((_, report)) => {
-                tracing::warn!(source = report.source_opset, target = report.target_opset, diagnostics = %report.diagnostics(), "retaining source ONNX opset; set opset_conversion=none to suppress this diagnostic");
-            }
-            Err(error) if conversion == OpsetConversionPolicy::Strict => {
-                return Err(SessionError::OpsetConversion {
-                    diagnostics: error.to_string(),
-                });
-            }
-            Err(error) => {
-                tracing::warn!(%error, "retaining source ONNX opset; set opset_conversion=none to suppress this diagnostic");
+                Ok((_, report)) if conversion == OpsetConversionPolicy::Strict => {
+                    return Err(SessionError::OpsetConversion {
+                        diagnostics: report.diagnostics(),
+                    });
+                }
+                Ok((_, report)) => {
+                    tracing::warn!(source = report.source_opset, target = report.target_opset, diagnostics = %report.diagnostics(), "retaining source ONNX opset; set opset_conversion=none to suppress this diagnostic");
+                }
+                Err(error) if conversion == OpsetConversionPolicy::Strict => {
+                    return Err(SessionError::OpsetConversion {
+                        diagnostics: error.to_string(),
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "retaining source ONNX opset; set opset_conversion=none to suppress this diagnostic");
+                }
             }
         }
     }
@@ -2228,8 +2236,11 @@ fn optimize_graph(
     Ok(())
 }
 
-fn has_standard_nodes(graph: &nxrt_ir::Graph) -> bool {
-    graph.nodes().values().any(|node| node.is_default_domain())
+fn has_opset_domain_nodes(graph: &nxrt_ir::Graph, domain: onnx_std::OpsetDomain) -> bool {
+    graph
+        .nodes()
+        .values()
+        .any(|node| domain.matches(node.domain()))
         || graph.nodes().values().any(|node| {
             node.attributes
                 .iter()
@@ -2238,24 +2249,27 @@ fn has_standard_nodes(graph: &nxrt_ir::Graph) -> bool {
                         graph
                             .subgraph(node.id(), &nxrt_ir::GraphAttribute::single(name))
                             .is_none()
-                            && has_standard_nodes(body)
+                            && has_opset_domain_nodes(body, domain)
                     }
                     nxrt_ir::Attribute::Graphs(bodies) => {
                         bodies.iter().enumerate().any(|(index, body)| {
                             graph
                                 .subgraph(node.id(), &nxrt_ir::GraphAttribute::element(name, index))
                                 .is_none()
-                                && has_standard_nodes(body)
+                                && has_opset_domain_nodes(body, domain)
                         })
                     }
                     _ => false,
                 })
         })
-        || graph.subgraphs().values().any(has_standard_nodes)
+        || graph
+            .subgraphs()
+            .values()
+            .any(|body| has_opset_domain_nodes(body, domain))
         || graph
             .model_functions
             .values()
-            .any(|function| has_standard_nodes(&function.body))
+            .any(|function| has_opset_domain_nodes(&function.body, domain))
 }
 
 fn changed_provider_decline(
@@ -2321,14 +2335,14 @@ fn changed_provider_decline(
                 changed.scope, changed.node_id.0, changed.op_type
             ));
         };
-        if !node.is_default_domain()
+        if !(node.is_default_domain() || onnx_std::OpsetDomain::Ml.matches(node.domain()))
             || (additional.is_empty() && executor::executor_owns_node(node))
         {
             continue;
         }
         let opset = scope
             .effective_opset(node)
-            .unwrap_or(u64::from(onnx_std::TARGET_OPSET));
+            .unwrap_or(u64::from(report.target_opset));
         let mut reasons = Vec::new();
         let mut supported = false;
         for (index, &provider) in providers.iter().enumerate() {
@@ -3047,9 +3061,18 @@ impl InferenceSession {
         self.exec.set_trace_context(trace);
     }
 
-    /// Run inference and preserve tensor or sequence graph-output types.
+    /// Run inference and preserve tensor, map, or sequence outputs.
     pub fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {
         self.exec.run_outputs(inputs)
+    }
+
+    /// Run with tensor inputs and explicitly declared, typed Host maps.
+    pub fn run_outputs_with_maps(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        maps: &[(&str, &map_sequence::MapValue)],
+    ) -> Result<Vec<SessionOutput>> {
+        self.exec.run_outputs_with_maps(inputs, maps)
     }
 
     /// F5 Stage 1 decode-plan memo activity counters `(primed, rebuilt, replayed,

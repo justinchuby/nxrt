@@ -10,6 +10,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Scalar boolean/ordered comparisons and fixed-width Host selection over broadcast operands.
 - Portable numeric `Constant` materialization over shared Host inline tensor storage.
 - Portable NonMaxSuppression selection shared by kernel execution and runtime output sizing.
+- Portable ONNX ML lookup and tree contracts, including shared numeric lookup and traversal source independent of device launch and allocation.
 - Portable host implementations used by multiple EPs, including exact integer `Range` sequence generation, and the block-float codecs and planar bank validation for their private operators.
 
 ## Does not own

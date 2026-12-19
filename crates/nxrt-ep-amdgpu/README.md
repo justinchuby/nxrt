@@ -29,8 +29,44 @@ current length. Present K/V can be fed back as resident inputs; the kernel
 does not alias or update the cache in place and is not graph-captured.
 Final-axis FP32 `RMSNormalization` accepts a matching vector scale and
 symbolic leading dimensions without staging its intermediate to host memory.
-FP32 `Add` accepts equal-shape contiguous tensors with shared symbolic
-extents; broadcasting is not admitted.
+HIPRTC runs Float32 and Float64 `TreeEnsemble-5`. Standard opset-29 `Add` and
+`Div` support equally typed, dense Float32 or Float64 operands with
+multidirectional broadcasting through rank eight. Equal-shape Float32 `Add`
+also accepts shared symbolic extents and uses a flat device loop instead of
+computing broadcast offsets. `Cast` supports Float64,
+Int32, and Int64 inputs to Float32. These operations keep the average,
+base-value addition, and final cast of converted Float64 regressors on-device.
+Standard opset-29 `Softmax` normalizes dense Float32 or Float64 tensors on
+the requested axis. Converted legacy tree `SOFTMAX` uses it after the required
+Float32 cast, without moving logits to Host.
+Standard opset-29 `Abs`, `Sigmoid`, `Sub`, `Mul`, `Log`, `Sqrt`, `Less`,
+`Equal`, and `Where` also run on dense Float32 and Float64 data. These
+keep the converted legacy `LOGISTIC` and `PROBIT` score programs on the
+device, including their Boolean selections.
+Standard opset-29 `ArgMax` supports dense Float32 or Float64 input, arbitrary
+axes, and either tie order. A converted numeric tree classifier uses it
+with Int64 `Gather` to select labels without transferring scores to Host.
+`Binarizer`, `Imputer`, `Normalizer`, and `Scaler` also run through HIPRTC,
+with Float32, Float64, Int32, and Int64 tensor inputs.
+Numeric `ai.onnx.ml::OneHotEncoder` uses the same input dtypes, writing Float32
+rows on-device after uploading the category table. `zeros=0` reads back only
+a status flag to report unknown categories.
+`ai.onnx.ml::ArrayFeatureExtractor` selects fixed-width numeric features
+directly from device buffers. It reads back only a status flag for invalid
+Int64 indices, which must be nonnegative and within the feature axis.
+`ai.onnx.ml::FeatureVectorizer` concatenates declared-width blocks on-device,
+truncating or zero-padding each Float32, Float64, Int32, or Int64 input block
+into the Float32 output.
+`ai.onnx.ml::LinearRegressor` supports those same input types, keeping Float64
+projections in double precision until it writes Float32 scores. Softmax
+transforms support up to 2048 targets within a 16 KiB shared row workspace.
+`ai.onnx.ml::LinearClassifier` uses the same feature dtypes with Float32
+projection, exact Int64 labels, and the same normalization workspace limit.
+`ai.onnx.ml::SVMRegressor` supports direct linear projection and `LINEAR`,
+`POLY`, `RBF`, or `SIGMOID` support-vector kernels, including one-class outputs.
+`ai.onnx.ml::SVMClassifier` supports Int64 labels and direct or pairwise
+support-vector classifiers. Voting and optional probability calibration stay
+on-device within a 16 KiB shared workspace per row.
 The strict dynamic AMD Device plugin can fuse a closed opset-29 rotary phase
 into one HIP dispatch when both cosine and sine are used. It accepts rank-2
 INT64 positions with symbolic batch/sequence and a dense FP32 frequency

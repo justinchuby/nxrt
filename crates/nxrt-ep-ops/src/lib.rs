@@ -24,19 +24,28 @@ pub mod arithmetic;
 pub mod block_dequant;
 pub mod compressed_sparse_attention;
 pub mod constant;
+mod dense_device;
 pub mod dsa_index_select;
 pub mod gather;
 pub mod group_normalization;
 pub mod host_predicates;
 pub mod index_share;
+pub mod label_encoder;
+pub mod ml_features;
+pub mod ml_linear;
+pub mod ml_maps;
+pub mod ml_preprocess;
 pub mod non_max_suppression;
+pub mod one_hot_encoder;
 pub mod planar_block_quant;
 pub mod range;
 pub mod resize;
+pub mod score_transform;
 pub mod sparse_kv_gather;
 pub mod tensor_metadata;
 #[cfg(test)]
 mod testutil;
+pub mod tree_ensemble;
 pub mod unique;
 
 pub mod ops {

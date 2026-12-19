@@ -4136,6 +4136,96 @@ fn check_packed_group_normalization(
     Ok(())
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_group_normalization_with_low_stash_after_opset_conversion() -> anyhow::Result<()> {
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let provider = strict_provider(&path, &device)?;
+    let bf16_deviation =
+        half::bf16::from_f32(0.5 / half::bf16::from_f32(0.75f32.sqrt()).to_f32()).to_f32();
+    for (opset, dtype, stash, values, normalized) in [
+        (18, DataType::Float16, 10, [0.0, 300.0], [-0.0, 0.0]),
+        (
+            18,
+            DataType::BFloat16,
+            16,
+            [16.0, 17.0],
+            [-bf16_deviation, bf16_deviation],
+        ),
+        (21, DataType::Float32, 10, [0.0, 300.0], [-0.0, 0.0]),
+        (
+            21,
+            DataType::Float32,
+            16,
+            [16.0, 17.0],
+            [-bf16_deviation, bf16_deviation],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", opset);
+        let affine = if opset == 18 { 1 } else { 2 };
+        let x = graph.create_named_value("x", dtype, static_shape([1, 2, 1]));
+        let scale = graph.create_named_value("scale", dtype, static_shape([affine]));
+        let bias = graph.create_named_value("bias", dtype, static_shape([affine]));
+        let y = graph.create_named_value("y", dtype, static_shape([1, 2, 1]));
+        graph.set_inputs(vec![x, scale, bias]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(
+            NodeId(0),
+            "GroupNormalization",
+            vec![Some(x), Some(scale), Some(bias)],
+            vec![y],
+        );
+        node.attributes
+            .insert("num_groups".into(), Attribute::Int(1));
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(0.75));
+        if opset != 18 {
+            node.attributes
+                .insert("stash_type".into(), Attribute::Int(stash));
+        }
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .option("opset_conversion", "strict")
+            .build()?;
+        assert_eq!(session.graph().opset_import(""), Some(29));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let encode = |values: &[f32]| -> Vec<u8> {
+            match dtype {
+                DataType::Float16 => values
+                    .iter()
+                    .flat_map(|&x| half::f16::from_f32(x).to_le_bytes())
+                    .collect(),
+                DataType::BFloat16 => values
+                    .iter()
+                    .flat_map(|&x| half::bf16::from_f32(x).to_le_bytes())
+                    .collect(),
+                _ => values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            }
+        };
+        let bias_values = [0.25, -0.75];
+        let expected = [
+            normalized[0] + bias_values[0],
+            normalized[1] + bias_values[affine - 1],
+        ];
+        let x = Tensor::from_raw(dtype, vec![1, 2, 1], &encode(&values))?;
+        let scale = Tensor::from_raw(dtype, vec![affine], &encode(&[1.0, 1.0][..affine]))?;
+        let bias = Tensor::from_raw(dtype, vec![affine], &encode(&bias_values[..affine]))?;
+        let output = session.run(&[("x", &x), ("scale", &scale), ("bias", &bias)])?;
+        assert_eq!(
+            output[0].as_bytes(),
+            encode(&expected),
+            "{dtype:?} stash={stash} opset={opset}"
+        );
+    }
+    Ok(())
+}
+
 fn check_packed_instance_normalization(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -13748,6 +13838,22 @@ fn check_ml_preprocess(
         "strict INT32 Binarizer bytes {:?}",
         output[0].as_bytes()
     );
+    let output = session(
+        "Binarizer",
+        i32,
+        i32,
+        &[5],
+        vec![("threshold", Attribute::Float(-0.5))],
+    )?
+    .run(&[("x", &ints)])?;
+    let expected = [0i32, 0, 1, 1, 1]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        output[0].as_bytes() == expected,
+        "strict fractional INT32 threshold"
+    );
 
     let threshold = 1i64 << 40;
     let words = Tensor::from_i64(
@@ -13767,6 +13873,238 @@ fn check_ml_preprocess(
         "strict INT64 Binarizer {:?}",
         output[0].to_vec_i64()
     );
+
+    let f64 = DataType::Float64;
+    let doubles = [
+        f64::NEG_INFINITY,
+        (-1.0f64).next_down(),
+        -1.0,
+        (-1.0f64).next_up(),
+        -f64::from_bits(1),
+        -0.0,
+        0.0,
+        f64::from_bits(1),
+        1.0f64.next_down(),
+        1.0,
+        1.0f64.next_up(),
+        f64::INFINITY,
+        f64::from_bits(0xfff8_0000_0000_0017),
+    ];
+    let input = Tensor::from_raw(
+        f64,
+        vec![doubles.len()],
+        &doubles.map(f64::to_le_bytes).concat(),
+    )?;
+    for threshold in [-1.0f32, -0.0, 1.0, f32::INFINITY, f32::NAN] {
+        let output = session(
+            "Binarizer",
+            f64,
+            f64,
+            &[doubles.len()],
+            vec![("threshold", Attribute::Float(threshold))],
+        )?
+        .run(&[("x", &input)])?;
+        let expected = doubles
+            .map(|x| f64::from(u8::from(x > f64::from(threshold))).to_le_bytes())
+            .concat();
+        anyhow::ensure!(
+            output[0].as_bytes() == expected,
+            "strict FP64 Binarizer disagrees at threshold {threshold:?}"
+        );
+    }
+
+    let nan_a = f64::from_bits(0x7ff8_0000_0000_0142);
+    let nan_b = f64::from_bits(0xfff0_0000_0000_0042);
+    let impute_input = [
+        nan_a,
+        -0.0,
+        1.0,
+        1.0f64.next_up(),
+        f64::NEG_INFINITY,
+        0.0,
+        f64::from_bits(1),
+        nan_b,
+    ];
+    let input = Tensor::from_raw(
+        f64,
+        vec![2, 4],
+        &impute_input.map(f64::to_le_bytes).concat(),
+    )?;
+    for (sentinel, replacements, expected) in [
+        (
+            f32::NAN,
+            vec![4.0, -0.0, 7.0, 8.0],
+            [
+                4.0,
+                -0.0,
+                1.0,
+                1.0f64.next_up(),
+                f64::NEG_INFINITY,
+                0.0,
+                f64::from_bits(1),
+                8.0,
+            ],
+        ),
+        (
+            -0.0,
+            vec![2.0],
+            [
+                nan_a,
+                2.0,
+                1.0,
+                1.0f64.next_up(),
+                f64::NEG_INFINITY,
+                2.0,
+                f64::from_bits(1),
+                nan_b,
+            ],
+        ),
+        (
+            1.0,
+            vec![-0.0],
+            [
+                nan_a,
+                -0.0,
+                -0.0,
+                1.0f64.next_up(),
+                f64::NEG_INFINITY,
+                0.0,
+                f64::from_bits(1),
+                nan_b,
+            ],
+        ),
+    ] {
+        let output = session(
+            "Imputer",
+            f64,
+            f64,
+            &[2, 4],
+            vec![
+                ("imputed_value_floats", Attribute::Floats(replacements)),
+                ("replaced_value_float", Attribute::Float(sentinel)),
+            ],
+        )?
+        .run(&[("x", &input)])?;
+        anyhow::ensure!(
+            output[0].as_bytes() == expected.map(f64::to_le_bytes).concat(),
+            "strict FP64 Imputer changed unexpected bits for sentinel {sentinel:?}"
+        );
+    }
+
+    let scale_inputs = [
+        16_777_217.0,
+        16_777_216.0,
+        f64::MAX,
+        -0.0,
+        f64::INFINITY,
+        f64::NAN,
+        16_777_218.0,
+        0.500_000_000_000_000_1,
+        0.5,
+        0.0,
+        -42.0,
+        -2.0,
+    ];
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 6],
+        &scale_inputs.map(f64::to_le_bytes).concat(),
+    )?;
+    for (offset, scale) in [
+        (
+            vec![16_777_216.0, 0.0, 0.0, -0.0, 0.0, 0.0],
+            vec![1.0, f32::from_bits(1), f32::MAX, -0.0, 0.0, -3.0],
+        ),
+        (vec![1.0], vec![f32::from_bits(1)]),
+    ] {
+        let output = session(
+            "Scaler",
+            DataType::Float64,
+            DataType::Float32,
+            &[2, 6],
+            vec![
+                ("offset", Attribute::Floats(offset.clone())),
+                ("scale", Attribute::Floats(scale.clone())),
+            ],
+        )?
+        .run(&[("x", &x)])?;
+        assert_eq!(output[0].shape, [2, 6]);
+        for (i, (source, actual)) in scale_inputs
+            .into_iter()
+            .zip(output[0].to_vec_f32())
+            .enumerate()
+        {
+            let column = i % 6;
+            let centered = source - f64::from(offset[column % offset.len()]);
+            let expected = (centered * f64::from(scale[column % scale.len()])) as f32;
+            anyhow::ensure!(
+                actual.to_bits() == expected.to_bits() || (actual.is_nan() && expected.is_nan()),
+                "strict FP64 Scaler at {i}: got {actual:?}, expected {expected:?}"
+            );
+        }
+    }
+
+    let denormal = f64::from_bits(1);
+    let norm_inputs = [
+        [-16_777_216.0, -16_777_217.0, -16_777_218.0, -16_777_219.0],
+        [f64::NEG_INFINITY, f64::MAX, 0.0, -denormal],
+        [-0.0, 0.0, -1.0, f64::NEG_INFINITY],
+        [f64::NAN, 1.0, 2.0, -3.0],
+        [f64::INFINITY, -1.0, 0.0, f64::NEG_INFINITY],
+        [denormal, 2.0 * denormal, 3.0 * denormal, -denormal],
+        [
+            2.0f64.powi(-537),
+            2.0f64.powi(-538),
+            -2.0f64.powi(-537),
+            0.0,
+        ],
+        [2.0f64.powi(512), -1.0, 0.0, 1.0],
+        [-0.0, 0.0, -0.0, 0.0],
+    ];
+    let bytes: Vec<_> = norm_inputs
+        .iter()
+        .flatten()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+    let norm_shape = [norm_inputs.len(), 4];
+    let input = Tensor::from_raw(DataType::Float64, norm_shape.to_vec(), &bytes)?;
+    for kind in ["MAX", "L1", "L2"] {
+        let output = session(
+            "Normalizer",
+            DataType::Float64,
+            DataType::Float32,
+            &norm_shape,
+            vec![("norm", Attribute::String(kind.into()))],
+        )?
+        .run(&[("x", &input)])?;
+        assert_eq!(output[0].shape, norm_shape);
+        for (row, (values, actual)) in norm_inputs
+            .into_iter()
+            .zip(output[0].to_vec_f32().chunks_exact(4))
+            .enumerate()
+        {
+            let norm = if kind == "MAX" {
+                values.into_iter().fold(f64::NEG_INFINITY, |a, b| {
+                    if a.is_nan() || b.is_nan() {
+                        f64::NAN
+                    } else {
+                        a.max(b)
+                    }
+                })
+            } else if kind == "L1" {
+                values.into_iter().fold(0.0, |sum, x| sum + x.abs())
+            } else {
+                values.into_iter().fold(0.0, |sum, x| sum + x * x).sqrt()
+            };
+            for (column, (value, &got)) in values.into_iter().zip(actual).enumerate() {
+                let expected = (if norm == 0.0 { value } else { value / norm }) as f32;
+                anyhow::ensure!(
+                    got.to_bits() == expected.to_bits() || (got.is_nan() && expected.is_nan()),
+                    "strict FP64 {kind} Normalizer at [{row}, {column}]: got {got:?}, expected {expected:?}"
+                );
+            }
+        }
+    }
 
     let normal = Tensor::from_f32(&[2, 3], &[-6., -3., -2., -10., 0., -5.])?;
     let output = session("Normalizer", f32, f32, &[2, 3], vec![])?.run(&[("x", &normal)])?;
@@ -13845,15 +14183,15 @@ fn check_ml_preprocess(
         .is_err(),
         "strict Scaler must fail placement when a vector length differs from the feature width"
     );
-    println!(
-        "PASS: strict Binarizer, Normalizer and Scaler across FP32, INT32 and INT64 preprocessing"
-    );
+    println!("PASS: strict ML preprocessing, including FP64 Binarizer and Imputer");
     Ok(())
 }
 
 fn check_one_hot_encoder(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
+    let edge = 9_223_372_036_854_775_808.0f64;
+    let exact = (1i64 << 53) + 2;
     let categories = [
         4_294_968_321i64,
         -3,
@@ -13868,6 +14206,14 @@ fn check_one_hot_encoder(
         (f32::from_bits(0x5effffff) as i64),
         -16_777_216,
         -4_294_968_320,
+        1 << 20,
+        1 << 21,
+        1 << 51,
+        1 << 52,
+        exact - 1,
+        exact,
+        -exact,
+        edge.next_down() as i64,
     ];
     let make_graph = |shape: &[usize], dtype, zeros| {
         let mut graph = Graph::new();
@@ -13948,6 +14294,32 @@ fn check_one_hot_encoder(
         (value >= i64::MIN as f32 && value < -(i64::MIN as f32)).then_some(value as i64)
     });
     check(Tensor::from_f32(&[2, 2, 3], &fvalues)?, &expected, None)?;
+    let doubles = [
+        -3.25,
+        -0.75,
+        ((1i64 << 20) as f64) + 0.125,
+        ((1i64 << 21) as f64) + 0.125,
+        ((1i64 << 51) as f64) + 0.5,
+        (1i64 << 52) as f64,
+        exact as f64,
+        -exact as f64,
+        edge.next_down(),
+        -edge,
+        edge,
+        (-edge).next_down(),
+        f64::INFINITY,
+        f64::NAN,
+        -0.0,
+    ];
+    let make_double = |values: &[f64]| {
+        let bytes = values
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>();
+        Tensor::from_raw(DataType::Float64, vec![values.len()], &bytes)
+    };
+    let expected = doubles.map(|value| (-edge..edge).contains(&value).then_some(value as i64));
+    check(make_double(&doubles)?, &expected, Some(1))?;
     let ivals = [i32::MIN, -3, 0, 7, 999];
     let ibytes: Vec<_> = ivals.iter().flat_map(|n| n.to_ne_bytes()).collect();
     check(
@@ -13966,16 +14338,53 @@ fn check_one_hot_encoder(
     check(Tensor::from_i64(&[2, 3], &wide)?, &wide.map(Some), Some(1))?;
     check(Tensor::from_f32(&[], &[7.5])?, &[Some(7)], None)?;
     check(
+        Tensor::from_raw(DataType::Float64, vec![], &(exact as f64).to_le_bytes())?,
+        &[Some(exact)],
+        Some(0),
+    )?;
+    check(
         Tensor::from_raw(DataType::Int32, vec![0, 3], &[])?,
         &[],
         None,
     )?;
+    check(
+        Tensor::from_raw(DataType::Int32, vec![0], &[])?,
+        &[],
+        Some(0),
+    )?;
+    let rows = 1025;
+    let mut strict = build(make_graph(&[rows], DataType::Float64, Some(0)))?;
+    let mut values = vec![exact as f64; rows];
+    let valid = make_double(&values)?;
+    let expected_column = categories.iter().position(|&value| value == exact).unwrap();
+    let expected: Vec<_> = (0..categories.len())
+        .map(|i| if i == expected_column { 1.0 } else { 0.0 })
+        .collect();
+    let check_valid = |session: &mut InferenceSession| -> anyhow::Result<()> {
+        let output = session.run(&[("x", &valid)])?;
+        assert_eq!(output[0].shape, [rows, categories.len()]);
+        assert!(
+            output[0]
+                .to_vec_f32()
+                .chunks_exact(categories.len())
+                .all(|row| row == expected)
+        );
+        Ok(())
+    };
+    check_valid(&mut strict)?;
+    values[rows - 1] = f64::NAN;
+    let unknown = make_double(&values)?;
+    let error = strict
+        .run(&[("x", &unknown)])
+        .expect_err("zeros=0 rejects unknown categories");
     anyhow::ensure!(
-        build(make_graph(&[1], DataType::Int64, Some(0))).is_err(),
-        "strict OneHotEncoder accepted unsupported zeros=0"
+        format!("{error:#}").contains("unknown category with zeros=0"),
+        "{error:#}"
     );
+    drop(strict);
+    check_valid(&mut build(make_graph(&[rows], DataType::Float64, Some(0)))?)?;
     println!(
-        "PASS: strict numeric OneHotEncoder maps truncated FP32 and exact INT32/INT64 categories"
+        "PASS: strict numeric OneHotEncoder maps all four numeric dtypes and detects unknown categories on device"
     );
     Ok(())
 }
@@ -14518,6 +14927,18 @@ fn check_linear_regressor(
         ),
         (
             floats(&[1], &[1.0])?,
+            3,
+            vec![-1000.0, -1001.0, 0.0],
+            None,
+            "SOFTMAX_ZERO",
+            vec![
+                1.0 / (1.0 + (-1.0f32).exp()),
+                1.0 / (1.0 + 1.0f32.exp()),
+                0.0,
+            ],
+        ),
+        (
+            floats(&[1], &[1.0])?,
             7,
             vec![0.0, 0.25, 0.5, 0.75, 1.0, -1.0, 2.0],
             None,
@@ -14593,6 +15014,151 @@ fn check_linear_regressor(
             "PASS: strict LinearRegressor {transform} {:?} input {:?}",
             x.dtype, x.shape
         );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_float64_regression() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let linear = |targets, coefficients, intercepts| {
+        vec![
+            ("targets", Attribute::Int(targets)),
+            ("coefficients", Attribute::Floats(coefficients)),
+            ("intercepts", Attribute::Floats(intercepts)),
+        ]
+    };
+    let huge = 2.0f64.powi(200);
+    let tiny = 2.0f64.powi(-140);
+    let denormal = f64::from_bits(1);
+    for (op, shape, input, targets, attrs, expected) in [
+        (
+            "LinearRegressor",
+            [3, 3],
+            vec![huge, huge, 1.0, tiny, 0.0, 0.0, f64::INFINITY, 0.0, 0.0],
+            2,
+            linear(2, vec![1.0, -1.0, 1.0, 0.0, 1.0, 1.0], vec![0.0, -2.0]),
+            vec![
+                1.0,
+                f32::INFINITY,
+                tiny as f32,
+                -2.0,
+                f32::INFINITY,
+                f32::NAN,
+            ],
+        ),
+        (
+            "LinearRegressor",
+            [1, 0],
+            vec![],
+            2,
+            linear(2, vec![], vec![-0.0, 2.0]),
+            vec![-0.0, 2.0],
+        ),
+        (
+            "SVMRegressor",
+            [4, 1],
+            vec![denormal, -denormal, f64::NAN, f64::INFINITY],
+            1,
+            vec![
+                ("coefficients", Attribute::Floats(vec![1.0])),
+                ("rho", Attribute::Floats(vec![0.0])),
+                ("one_class", Attribute::Int(1)),
+                ("post_transform", Attribute::String("LOGISTIC".into())),
+            ],
+            vec![1.0, -1.0, -1.0, 1.0],
+        ),
+        (
+            "SVMRegressor",
+            [1, 2],
+            vec![16_777_217.0, 16_777_216.0],
+            1,
+            vec![
+                ("coefficients", Attribute::Floats(vec![1.0, -1.0])),
+                ("rho", Attribute::Floats(vec![-0.5])),
+            ],
+            vec![0.5],
+        ),
+        (
+            "SVMRegressor",
+            [2, 2],
+            vec![huge, 1.0, 16_777_216.0, 1.0],
+            1,
+            vec![
+                ("n_supports", Attribute::Int(2)),
+                (
+                    "support_vectors",
+                    Attribute::Floats(vec![1.0, 1.0, 1.0, 0.0]),
+                ),
+                ("coefficients", Attribute::Floats(vec![1.0, -1.0])),
+                ("rho", Attribute::Floats(vec![0.5])),
+            ],
+            vec![0.5, 1.5],
+        ),
+        (
+            "SVMRegressor",
+            [2, 1],
+            vec![denormal, -denormal],
+            1,
+            vec![
+                ("n_supports", Attribute::Int(1)),
+                ("support_vectors", Attribute::Floats(vec![1.0])),
+                ("coefficients", Attribute::Floats(vec![1.0])),
+                ("rho", Attribute::Floats(vec![0.0])),
+                ("one_class", Attribute::Int(1)),
+            ],
+            vec![1.0, -1.0],
+        ),
+        (
+            "SVMRegressor",
+            [1, 0],
+            vec![],
+            1,
+            vec![
+                ("n_supports", Attribute::Int(1)),
+                ("support_vectors", Attribute::Floats(vec![])),
+                ("coefficients", Attribute::Floats(vec![-1.0])),
+                ("rho", Attribute::Floats(vec![-0.0])),
+            ],
+            vec![0.0],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 18);
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = graph.create_named_value("x", DataType::Float64, static_shape(shape));
+        let output_shape = [shape[0], targets];
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(output_shape));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes
+            .extend(attrs.into_iter().map(|(key, attr)| (key.into(), attr)));
+        graph.insert_node(node);
+        let input = Tensor::from_raw(
+            DataType::Float64,
+            shape.to_vec(),
+            &input
+                .into_iter()
+                .flat_map(f64::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )?;
+        let output = build(graph)?.run(&[("x", &input)])?;
+        assert_eq!(output[0].shape, output_shape);
+        let values = output[0].to_vec_f32();
+        assert_eq!(values.len(), expected.len());
+        for (&actual, expected) in values.iter().zip(expected) {
+            assert!(
+                if expected.is_nan() {
+                    actual.is_nan()
+                } else {
+                    actual.to_bits() == expected.to_bits()
+                },
+                "{op}: {values:?} contained {actual:?}, expected {expected:?}",
+            );
+        }
     }
     Ok(())
 }
@@ -15076,16 +15642,31 @@ fn check_linear_classifier(
         (
             Tensor::from_raw(DataType::Int64, vec![1], &(1i64 << 40).to_le_bytes())?,
             vec![2.0f32.powi(-40)],
-            vec![0.0],
+            vec![],
             vec![label0, label1],
             "LOGISTIC",
             vec![label1],
             vec![1.0 / (1.0 + 1.0f32.exp()), 1.0 / (1.0 + (-1.0f32).exp())],
         ),
         (
+            Tensor::from_raw(
+                DataType::Float64,
+                vec![2, 2],
+                &[16_777_217.0, 16_777_216.0, 16_777_218.0, 16_777_216.0]
+                    .map(f64::to_le_bytes)
+                    .concat(),
+            )?,
+            vec![1.0, -1.0, 0.0, 0.0],
+            vec![0.0, 0.5],
+            vec![label0, label1],
+            "NONE",
+            vec![label1, label0],
+            vec![0.0, 0.5, 2.0, 0.5],
+        ),
+        (
             Tensor::from_f32(&[2, 1], &[1.0, -1.0])?,
             vec![1.0, 1.0, -2.0],
-            vec![0.0, 0.0, 0.0],
+            vec![],
             vec![label0, label1, label2],
             "SOFTMAX",
             vec![label0, label2],
@@ -15143,6 +15724,62 @@ fn check_linear_classifier(
             x.dtype
         );
     }
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let features = graph.intern_symbol("features");
+    let x = graph.create_named_value(
+        "x",
+        DataType::Float32,
+        vec![Dim::Static(2), Dim::Symbolic(features)],
+    );
+    let y = graph.create_named_value("y", DataType::Int64, static_shape([2]));
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([2, 2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y, z]);
+    let mut node = Node::new(NodeId(0), "LinearClassifier", vec![Some(x)], vec![y, z]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes
+        .insert("coefficients".into(), Attribute::Floats(vec![1.0, -1.0]));
+    node.attributes.insert(
+        "classlabels_ints".into(),
+        Attribute::Ints(vec![label0, label1]),
+    );
+    graph.insert_node(node);
+    let mut session = build(graph)?;
+    for (width, values, labels, scores) in [
+        (
+            2,
+            &[2.0, 0.0, -1.0, 0.0][..],
+            [label1, label0],
+            [-1.0, 2.0, 2.0, -1.0],
+        ),
+        (
+            1,
+            &[2.0, -1.0][..],
+            [label0, label1],
+            [2.0, -2.0, -1.0, 1.0],
+        ),
+        (
+            2,
+            &[2.0, 0.0, -1.0, 0.0][..],
+            [label1, label0],
+            [-1.0, 2.0, 2.0, -1.0],
+        ),
+    ] {
+        let x = Tensor::from_f32(&[2, width], values)?;
+        let actual = session.run(&[("x", &x)])?;
+        assert_eq!(actual[0].to_vec_i64(), labels);
+        assert_eq!(actual[1].to_vec_f32(), scores);
+    }
+    let x = Tensor::from_f32(&[2, 3], &[0.0; 6])?;
+    let error = session
+        .run(&[("x", &x)])
+        .expect_err("ambiguous binary width");
+    assert!(
+        error.to_string().contains("one or two weight rows"),
+        "{error}"
+    );
     Ok(())
 }
 
@@ -15308,10 +15945,187 @@ fn check_svm_classifier(
         let actual = build(graph)?.run(&[("x", &x)])?;
         assert_eq!(actual[0].to_vec_i64(), labels[..2]);
         assert_eq!(actual[1].to_vec_f32(), [0.25, 0.0, 0.5, 0.0]);
+        let calibrated_direct = graph_for(
+            x.dtype,
+            1,
+            2,
+            &labels[..2],
+            2,
+            vec![
+                ("coefficients", Attribute::Floats(vec![1.0, 0.0])),
+                ("rho", Attribute::Floats(vec![0.0])),
+                ("prob_a", Attribute::Floats(vec![1.0])),
+                ("prob_b", Attribute::Floats(vec![0.0])),
+            ],
+        );
+        let direct_output = build(calibrated_direct)?.run(&[("x", &x)])?;
+        assert_eq!(direct_output[0].to_vec_i64(), [labels[0]; 2]);
+        assert_eq!(direct_output[1].to_vec_f32(), [0.25, 0.0, 0.5, 0.0]);
         println!(
             "PASS: strict direct SVMClassifier with exact INT64 labels and positive-weight threshold"
         );
     }
+
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 2],
+        &[16_777_217.0, 16_777_216.0, 16_777_218.0, 16_777_216.0]
+            .map(f64::to_le_bytes)
+            .concat(),
+    )?;
+    let graph = graph_for(
+        x.dtype,
+        2,
+        2,
+        &labels[..2],
+        2,
+        vec![
+            ("coefficients", Attribute::Floats(vec![1.0, -1.0, 0.0, 0.0])),
+            ("rho", Attribute::Floats(vec![0.0])),
+        ],
+    );
+    let actual = build(graph)?.run(&[("x", &x)])?;
+    assert_eq!(actual[0].to_vec_i64(), labels[..2]);
+    assert_eq!(actual[1].to_vec_f32(), [0.0, 0.0, 2.0, 0.0]);
+
+    for (kind, response) in [("LINEAR", 2.0), ("POLY", 1.0), ("SIGMOID", 1.0f32.tanh())] {
+        let graph = graph_for(
+            x.dtype,
+            2,
+            2,
+            &labels[..2],
+            2,
+            vec![
+                ("coefficients", Attribute::Floats(vec![1.0, 0.0])),
+                (
+                    "support_vectors",
+                    Attribute::Floats(vec![1.0, -1.0, 0.0, 0.0]),
+                ),
+                ("vectors_per_class", Attribute::Ints(vec![1, 1])),
+                ("rho", Attribute::Floats(vec![0.0])),
+                ("kernel_type", Attribute::String(kind.into())),
+                ("kernel_params", Attribute::Floats(vec![0.5, 0.0, 3.0])),
+            ],
+        );
+        let actual = build(graph)?.run(&[("x", &x)])?;
+        assert_eq!(actual[0].to_vec_i64(), [labels[1], labels[0]], "{kind}");
+        let scores = actual[1].to_vec_f32();
+        anyhow::ensure!(
+            scores
+                .iter()
+                .zip([0.0, 0.0, -response, response])
+                .all(|(got, want)| (got - want).abs() < 2e-6),
+            "strict FP64 {kind} SVMClassifier scores {scores:?}"
+        );
+    }
+
+    let graph = graph_for(
+        x.dtype,
+        2,
+        2,
+        &labels[..2],
+        2,
+        vec![
+            ("coefficients", Attribute::Floats(vec![1.0, 0.0])),
+            (
+                "support_vectors",
+                Attribute::Floats(vec![16_777_216.0, 16_777_216.0, 0.0, 0.0]),
+            ),
+            ("vectors_per_class", Attribute::Ints(vec![1, 1])),
+            ("rho", Attribute::Floats(vec![-0.75])),
+            ("kernel_type", Attribute::String("RBF".into())),
+            ("kernel_params", Attribute::Floats(vec![0.5, 0.0, 0.0])),
+        ],
+    );
+    let reference = InferenceSession::builder()
+        .model_graph(graph.clone(), Default::default())
+        .option("opset_conversion", "off")
+        .build()?
+        .run(&[("x", &x)])?;
+    let actual = build(graph)?.run(&[("x", &x)])?;
+    assert_eq!(actual[0].to_vec_i64(), labels[..2]);
+    assert_eq!(actual[0].as_bytes(), reference[0].as_bytes());
+    let near = 0.25;
+    let far = (-2.0f32).exp() - 0.75;
+    let scores = actual[1].to_vec_f32();
+    anyhow::ensure!(
+        scores
+            .iter()
+            .zip([-near, near, -far, far])
+            .all(|(got, want)| (got - want).abs() <= 2e-6),
+        "strict FP64-input RBF classification must cast features before subtracting: got {scores:?}"
+    );
+    assert!(
+        scores
+            .iter()
+            .zip(reference[1].to_vec_f32())
+            .all(|(got, want)| (got - want).abs() <= 2e-6)
+    );
+
+    let mid = 1.0 + 2.0f32.powi(-12);
+    for (case, counts, weights, vectors, magnitude) in [
+        (
+            "FP32 cancellation",
+            vec![2, 1],
+            vec![16_777_216.0, 1.0, -16_777_216.0],
+            vec![1.0; 3],
+            1.0,
+        ),
+        (
+            "cross-class accumulation order",
+            vec![1, 2],
+            vec![2.0f32.powi(60), -2.0f32.powi(60), 1.0],
+            vec![1.0; 3],
+            1.0,
+        ),
+        (
+            "FP32 subnormal product",
+            vec![1, 2],
+            vec![0.0, f32::from_bits(1), 0.0],
+            vec![1.0; 3],
+            f32::from_bits(1),
+        ),
+        (
+            "product rounds before accumulation",
+            vec![1, 1],
+            vec![mid, -(1.0 + 2.0f32.powi(-11))],
+            vec![mid, 1.0],
+            0.0,
+        ),
+    ] {
+        let x = Tensor::from_f32(&[3, 1], &[1.0, -1.0, 0.0])?;
+        let graph = graph_for(
+            x.dtype,
+            1,
+            3,
+            &labels[..2],
+            2,
+            vec![
+                ("coefficients", Attribute::Floats(weights)),
+                ("support_vectors", Attribute::Floats(vectors)),
+                ("vectors_per_class", Attribute::Ints(counts)),
+                ("rho", Attribute::Floats(vec![0.0])),
+            ],
+        );
+        let actual = build(graph)?.run(&[("x", &x)])?;
+        let winner = if magnitude > 0.0 {
+            labels[0]
+        } else {
+            labels[1]
+        };
+        assert_eq!(
+            actual[0].to_vec_i64(),
+            [winner, labels[1], labels[1]],
+            "{case}: scores {:?}",
+            actual[1].to_vec_f32(),
+        );
+        assert_eq!(
+            actual[1].to_vec_f32(),
+            [-magnitude, magnitude, magnitude, -magnitude, -0.0, 0.0],
+            "{case}",
+        );
+    }
+
     for calibrated in [false, true] {
         let x = Tensor::from_raw(
             DataType::Int64,
@@ -15330,6 +16144,21 @@ fn check_svm_classifier(
         if calibrated {
             attrs.push(("prob_a", Attribute::Floats(vec![-1.0])));
             attrs.push(("prob_b", Attribute::Floats(vec![0.0])));
+        } else {
+            let mut uncalibrated_probit = attrs.clone();
+            uncalibrated_probit.push(("post_transform", Attribute::String("PROBIT".into())));
+            anyhow::ensure!(
+                build(graph_for(
+                    x.dtype,
+                    1,
+                    3,
+                    &labels[..2],
+                    2,
+                    uncalibrated_probit
+                ))
+                .is_err(),
+                "Drift must not emit an undefined uncalibrated one-margin PROBIT score pair"
+            );
         }
         let graph = graph_for(x.dtype, 1, 3, &labels[..2], 2, attrs);
         let actual = build(graph)?.run(&[("x", &x)])?;
@@ -15361,19 +16190,13 @@ fn check_svm_classifier(
                 .collect::<Vec<_>>(),
         )?;
         let offsets = [0.0f32, 1.0, -1.0, 0.0, 0.0, 0.0];
-        let graph = graph_for(
-            x.dtype,
-            1,
-            2,
-            &labels,
-            6,
-            vec![
-                ("coefficients", Attribute::Floats(vec![1.0; 9])),
-                ("support_vectors", Attribute::Floats(vec![1.0, 2.0, -2.0])),
-                ("vectors_per_class", Attribute::Ints(vec![1, 0, 1, 1])),
-                ("rho", Attribute::Floats(offsets.to_vec())),
-            ],
-        );
+        let attributes = vec![
+            ("coefficients", Attribute::Floats(vec![1.0; 9])),
+            ("support_vectors", Attribute::Floats(vec![1.0, 2.0, -2.0])),
+            ("vectors_per_class", Attribute::Ints(vec![1, 0, 1, 1])),
+            ("rho", Attribute::Floats(offsets.to_vec())),
+        ];
+        let graph = graph_for(x.dtype, 1, 2, &labels, 6, attributes);
         let actual = build(graph)?.run(&[("x", &x)])?;
         let mut expected_scores = Vec::new();
         let mut expected_labels = Vec::new();
@@ -15402,6 +16225,78 @@ fn check_svm_classifier(
             "PASS: strict four-class SVMClassifier pairwise score order, empty support range and vote labels"
         );
     }
+    Ok(())
+}
+
+fn check_svm_multiclass_calibration(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let graph_for = |classes: usize| {
+        let labels = (0..classes)
+            .map(|i| (1i64 << 48) + i as i64)
+            .collect::<Vec<_>>();
+        let mut counts = vec![0; classes];
+        counts[0] = 1;
+        let mut slopes = Vec::new();
+        let mut offsets = Vec::new();
+        for i in 0..classes {
+            for j in i + 1..classes {
+                slopes.push(if i == 0 { 1.0 } else { 0.0 });
+                offsets.push(((j + 1) as f32 / (i + 1) as f32).ln());
+            }
+        }
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 1]));
+        let y = graph.create_named_value("y", DataType::Int64, static_shape([3]));
+        let z = graph.create_named_value("z", DataType::Float32, static_shape([3, classes]));
+        graph.add_input(x);
+        graph.add_output(y);
+        graph.add_output(z);
+        let mut node = Node::new(NodeId(0), "SVMClassifier", vec![Some(x)], vec![y, z]);
+        node.set_domain("ai.onnx.ml");
+        for (name, value) in [
+            ("classlabels_ints", Attribute::Ints(labels.clone())),
+            ("coefficients", Attribute::Floats(vec![1.0; classes - 1])),
+            ("support_vectors", Attribute::Floats(vec![1.0])),
+            ("vectors_per_class", Attribute::Ints(counts)),
+            ("rho", Attribute::Floats(vec![0.0; slopes.len()])),
+            ("prob_a", Attribute::Floats(slopes)),
+            ("prob_b", Attribute::Floats(offsets)),
+        ] {
+            node.attributes.insert(name.into(), value);
+        }
+        graph.insert_node(node);
+        (graph, labels)
+    };
+    for classes in [5, 21] {
+        let (graph, labels) = graph_for(classes);
+        let input = Tensor::from_f32(&[3, 1], &[1.0, -1.0, f32::NAN])?;
+        let outputs = build(graph)?.run(&[("x", &input)])?;
+        assert_eq!(
+            outputs[0].to_vec_i64(),
+            [labels[0], labels[classes - 1], labels[classes - 1]]
+        );
+        assert_eq!(outputs[1].shape, [3, classes]);
+        let scores = outputs[1].to_vec_f32();
+        for (row, feature) in scores.chunks_exact(classes).zip([1.0f32, -1.0]) {
+            let first = (-feature).exp();
+            let normalizer = first + (2..=classes).sum::<usize>() as f32;
+            assert!((row.iter().sum::<f32>() - 1.0).abs() < 3e-6, "{row:?}");
+            for (i, &actual) in row.iter().enumerate() {
+                let expected = if i == 0 { first } else { (i + 1) as f32 } / normalizer;
+                anyhow::ensure!(
+                    (actual - expected).abs() < 0.004,
+                    "{classes} classes, column {i}: {actual} vs {expected}"
+                );
+            }
+        }
+        assert!(scores[2 * classes..].iter().all(|p| p.is_nan()));
+    }
+    anyhow::ensure!(
+        build(graph_for(22).0).is_err(),
+        "Drift claimed a calibration exceeding its private array budget"
+    );
     Ok(())
 }
 
@@ -15611,6 +16506,79 @@ fn check_ml_features(
         "FeatureVectorizer must truncate and zero-pad each block: {:?}",
         result[0].to_vec_f32()
     );
+
+    let midpoint = |lower: f32, upper: f32| (f64::from(lower) + f64::from(upper)) / 2.0;
+    let min_subnormal = f32::from_bits(1);
+    let underflow_mid = midpoint(0.0, min_subnormal);
+    let subnormal_mid = midpoint(min_subnormal, f32::from_bits(2));
+    let word_boundary = f32::from_bits(1 << 20);
+    let word_mid = midpoint(word_boundary, word_boundary.next_up());
+    let normal_mid = midpoint(f32::MIN_POSITIVE.next_down(), f32::MIN_POSITIVE);
+    let even_mid = midpoint(1.0, 1.0f32.next_up());
+    let odd_mid = midpoint(1.0f32.next_up(), 1.0f32.next_up().next_up());
+    let overflow_mid = f64::from(f32::MAX) + 2.0f64.powi(103);
+    let mut cases = vec![
+        0.0,
+        f64::from_bits(1),
+        f64::INFINITY,
+        f64::from_bits(0x7ff0_1234_5678_9abc),
+    ];
+    for boundary in [
+        underflow_mid,
+        subnormal_mid,
+        word_mid,
+        normal_mid,
+        even_mid,
+        odd_mid,
+        overflow_mid,
+    ] {
+        cases.extend([boundary.next_down(), boundary, boundary.next_up()]);
+    }
+    let kept = cases.len();
+    cases.push(12345.0);
+    let width = cases.len();
+    let data: Vec<_> = cases
+        .iter()
+        .copied()
+        .chain(cases.iter().map(|&x| -x))
+        .collect();
+    let extra = [underflow_mid.next_up(), -0.0];
+    let make_double = |shape, values: &[f64]| {
+        let bytes: Vec<_> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+        Tensor::from_raw(DataType::Float64, shape, &bytes)
+    };
+    let a = make_double(vec![2, width], &data)?;
+    let b = make_double(vec![2, 1], &extra)?;
+    let inputs = [("a", &a), ("b", &b)];
+    let output = session(
+        "FeatureVectorizer",
+        &inputs,
+        DataType::Float32,
+        &[2, kept + 3],
+        vec![("inputdimensions", Attribute::Ints(vec![kept as i64, 3]))],
+    )?
+    .run(&inputs)?;
+    let actual = output[0].to_vec_f32();
+    assert_eq!(output[0].shape, [2, kept + 3]);
+    let expected = data
+        .chunks_exact(width)
+        .zip(extra)
+        .flat_map(|(row, extra)| {
+            row[..kept]
+                .iter()
+                .map(|&x| x as f32)
+                .chain([extra as f32, 0.0, 0.0])
+        });
+    for (index, (got, want)) in actual.into_iter().zip(expected).enumerate() {
+        anyhow::ensure!(
+            if want.is_nan() {
+                got.is_nan()
+            } else {
+                got.to_bits() == want.to_bits()
+            },
+            "FP64 FeatureVectorizer column {index} rounded to {got:?}, expected {want:?}"
+        );
+    }
     println!("PASS: strict ArrayFeatureExtractor, Imputer, and FeatureVectorizer");
     Ok(())
 }
@@ -18475,6 +19443,24 @@ fn check_gather(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
         .unwrap_err();
     anyhow::ensure!(error.to_string().contains("out of range"), "{error}");
 
+    let mut packed = Graph::new();
+    packed.set_opset_import("", 29);
+    let x = packed.create_named_value("x", DataType::Uint8, static_shape([3]));
+    let ids = packed.create_named_value("ids", DataType::Int64, static_shape([5]));
+    let y = packed.create_named_value("y", DataType::Uint8, static_shape([5]));
+    packed.set_inputs(vec![x, ids]);
+    packed.set_outputs(vec![y]);
+    packed.insert_node(Node::new(
+        NodeId(0),
+        "Gather",
+        vec![Some(x), Some(ids)],
+        vec![y],
+    ));
+    let x = Tensor::from_raw(DataType::Uint8, vec![3], &[255, 0, 3])?;
+    let ids = Tensor::from_i64(&[5], &[-1, 0, 1, 1, 0])?;
+    let output = build(packed)?.run(&[("x", &x), ("ids", &ids)])?;
+    assert_eq!(output[0].as_bytes(), [3, 255, 0, 0, 255]);
+
     let values = [
         i64::MIN,
         9_007_199_254_740_993,
@@ -19241,18 +20227,2038 @@ fn check_fused_binary_broadcast(
 }
 
 fn strict_test_builder() -> anyhow::Result<impl Fn(Graph) -> anyhow::Result<InferenceSession>> {
+    strict_test_builder_with_ml_conversion(false)
+}
+
+fn strict_test_builder_with_ml_conversion(
+    convert: bool,
+) -> anyhow::Result<impl Fn(Graph) -> anyhow::Result<InferenceSession>> {
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
     );
     let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
     let provider = strict_provider(&path, &device)?;
     Ok(move |graph| {
-        InferenceSession::builder()
+        let builder = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone());
+        if convert {
+            let session = builder.option("opset_conversion", "strict").build()?;
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            assert!(session.execution_provider_fallback_report().is_none());
+            Ok(session)
+        } else {
+            Ok(builder.build()?)
+        }
+    })
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_float64_preserves_wide_comparison_membership_and_root_order() -> anyhow::Result<()>
+{
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([5, 2]));
+    let y = graph.create_named_value("y", DataType::Float64, static_shape([5, 3]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("tree_roots", vec![0, 1, 2, 3]),
+        ("nodes_featureids", vec![0, 0, 1, 0]),
+        ("nodes_truenodeids", vec![0, 2, 3, 5]),
+        ("nodes_falsenodeids", vec![1, 2, 4, 5]),
+        ("nodes_trueleafs", vec![1; 4]),
+        ("nodes_falseleafs", vec![1; 4]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0, 0]),
+        ("leaf_targetids", vec![0, 0, 0, 1, 1, 1]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(3));
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Tensor(TensorData::from_raw(
+            DataType::Uint8,
+            vec![4],
+            vec![0, 0, 6, 0],
+        )),
+    );
+    let threshold = 1.0f64.next_up();
+    let tiny = f64::from_bits(1);
+    let yes = 16_777_217.0;
+    let no = 16_777_219.5;
+    let bias = -16_777_216.0;
+    for (name, data) in [
+        ("nodes_splits", &[threshold, 0.0, 0.0, 0.0][..]),
+        ("leaf_weights", &[yes, no, bias, -0.0, f64::NAN, 0.0][..]),
+        ("membership_values", &[0.0, tiny, f64::NAN][..]),
+    ] {
+        tree.attributes.insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![data.len()],
+                data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            )),
+        );
+    }
+    let tree = graph.insert_node(tree);
+    let input = Tensor::from_raw(
+        DataType::Float64,
+        vec![5, 2],
+        &[
+            threshold,
+            -0.0,
+            threshold.next_up(),
+            tiny,
+            threshold,
+            -tiny,
+            f64::NAN,
+            f64::NAN,
+            f64::INFINITY,
+            0.0,
+        ]
+        .map(f64::to_le_bytes)
+        .concat(),
+    )?;
+    for aggregate in [1, 2, 3] {
+        graph
+            .node_mut(tree)
+            .attributes_mut()
+            .insert("aggregate_function".into(), Attribute::Int(aggregate));
+        let output = build(graph.clone())?.run(&[("x", &input)])?;
+        assert_eq!(output[0].dtype, DataType::Float64);
+        assert_eq!(output[0].shape, [5, 3]);
+        let mut expected = Vec::new();
+        for (vote, member) in [
+            (yes, true),
+            (no, true),
+            (yes, false),
+            (yes, false),
+            (no, true),
+        ] {
+            expected.extend(match aggregate {
+                1 => [vote + bias, if member { 0.0 } else { f64::NAN }, 0.0],
+                2 => [bias, if member { -0.0 } else { 0.0 }, f64::MAX],
+                _ => [vote, if member { -0.0 } else { 0.0 }, -f64::MAX],
+            });
+        }
+        for (got, want) in output[0].as_bytes().chunks_exact(8).zip(expected) {
+            let got = f64::from_le_bytes(got.try_into()?);
+            assert!(
+                got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                "aggregate={aggregate}: {got:?} expected {want:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_float64_logistic_preserves_double_tails() -> anyhow::Result<()> {
+    let mut positive = vec![
+        0.0f64,
+        -0.0,
+        f64::INFINITY,
+        f64::NAN,
+        f64::from_bits(1),
+        2.0f64.powi(-30),
+        1.0,
+        0.5 * std::f64::consts::LN_2,
+        90.0,
+        709.0,
+        744.0,
+        745.0,
+        746.0,
+        f64::MAX,
+    ];
+    let mut state = 0xc98d_fbbc_3417_00acu64;
+    for i in 0..50 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let fraction = ((state >> 11) as f64) / (1u64 << 53) as f64;
+        positive.push(fraction * if i % 2 == 0 { 745.0 } else { 6.0 });
+    }
+    let scores = positive.into_iter().map(|x| [-x, x]).collect::<Vec<_>>();
+    check_float64_tree_transform(2, &scores)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_float64_softmax_keeps_logits_cutoff_and_tails_wide() -> anyhow::Result<()> {
+    let large = (1_i64 << 53) as f64;
+    check_float64_tree_transform(
+        1,
+        &[
+            [large, f64::INFINITY],
+            [large.next_up(), 1.0],
+            [f64::NEG_INFINITY, 0.0],
+        ],
+    )?;
+    check_float64_tree_transform(
+        1,
+        &[
+            [0.0, f64::NEG_INFINITY],
+            [-745.0, f64::NEG_INFINITY],
+            [f64::NEG_INFINITY; 2],
+        ],
+    )?;
+    let epsilon = nxrt_ep_ops::score_transform::SOFTMAX_ZERO_EPSILON;
+    check_float64_tree_transform(
+        3,
+        &[
+            [epsilon.next_up(), epsilon],
+            [epsilon, -epsilon],
+            [-epsilon, 0.0],
+            [-0.5, -0.0],
+        ],
+    )?;
+    check_float64_tree_transform(3, &[[1.0, f64::NAN], [f64::NAN, f64::INFINITY]])
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_float64_probit_preserves_center_tails_and_endpoints() -> anyhow::Result<()> {
+    check_float64_tree_transform(
+        4,
+        &[
+            [0.5f64.next_down(), 0.5f64.next_up()],
+            [1.0e-300, f64::from_bits(1)],
+            [1.0f64.next_down(), 1.0],
+            [0.0, -0.0],
+            [-0.5, 1.5],
+            [f64::NAN, f64::INFINITY],
+            [0.495, 0.505],
+            [0.1249, 0.875],
+            [0.25, 0.75],
+            [0.5, 2.0f64.powi(-45)],
+        ],
+    )
+}
+
+fn check_float64_tree_transform(transform: i64, raw_scores: &[[f64; 2]]) -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let targets = raw_scores.len();
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Float64, static_shape([2, targets]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    let count = targets as i64;
+    for (name, data) in [
+        ("tree_roots", (0..count).collect()),
+        ("nodes_featureids", vec![0; targets]),
+        ("nodes_truenodeids", (0..count).map(|i| 2 * i).collect()),
+        (
+            "nodes_falsenodeids",
+            (0..count).map(|i| 2 * i + 1).collect(),
+        ),
+        ("nodes_trueleafs", vec![1; targets]),
+        ("nodes_falseleafs", vec![1; targets]),
+        ("leaf_targetids", (0..count).flat_map(|i| [i; 2]).collect()),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes.extend([
+        ("n_targets".into(), Attribute::Int(count)),
+        ("post_transform".into(), Attribute::Int(transform)),
+        (
+            "nodes_modes".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Uint8,
+                vec![targets],
+                vec![0; targets],
+            )),
+        ),
+        (
+            "nodes_splits".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![targets],
+                vec![0; targets * 8],
+            )),
+        ),
+        (
+            "leaf_weights".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![targets * 2],
+                raw_scores
+                    .iter()
+                    .flat_map(|row| row.iter().flat_map(|x| x.to_le_bytes()))
+                    .collect(),
+            )),
+        ),
+    ]);
+    graph.insert_node(tree);
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 1],
+        &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
+    )?;
+    let cpu = InferenceSession::builder()
+        .model_graph(graph.clone(), Default::default())
+        .build()?
+        .run(&[("x", &x)])?;
+    let metal = build(graph)?.run(&[("x", &x)])?;
+    assert_eq!(metal[0].dtype, DataType::Float64);
+    assert_eq!(metal[0].shape, [2, targets]);
+    for (i, (actual, expected)) in metal[0]
+        .as_bytes()
+        .chunks_exact(8)
+        .zip(cpu[0].as_bytes().chunks_exact(8))
+        .enumerate()
+    {
+        let actual = f64::from_le_bytes(actual.try_into()?);
+        let expected = f64::from_le_bytes(expected.try_into()?);
+        assert!(
+            if expected.is_nan() {
+                actual.is_nan()
+            } else if !expected.is_finite() || expected == 0.0 || expected == 1.0 {
+                actual.to_bits() == expected.to_bits()
+            } else {
+                actual.to_bits().abs_diff(expected.to_bits()) <= 5
+            },
+            "transform {transform} raw score {}: Metal {actual:?}, CPU {expected:?}",
+            raw_scores[i % targets][i / targets]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_legacy_float64_scoring_casts_once_on_metal() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let threshold = 1.0f64.next_up();
+    let above_midpoint = (1.0 + 2.0f64.powi(-24)).next_up();
+    let negative_subnormal = -f64::from(f32::from_bits(1));
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let batch = Dim::Symbolic(graph.intern_symbol("rows"));
+    let x = graph.create_named_value("x", DataType::Float64, vec![batch, Dim::Static(1)]);
+    let y = graph.create_named_value("y", DataType::Float32, vec![batch, Dim::Static(1)]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0, 0, 0, 1]),
+        ("nodes_nodeids", vec![0, 1, 2, 0]),
+        ("nodes_featureids", vec![0, 0, 0, 0]),
+        ("nodes_truenodeids", vec![1, 0, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0, 0]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0, 0]),
+        ("target_treeids", vec![0, 0, 1]),
+        ("target_nodeids", vec![1, 2, 0]),
+        ("target_ids", vec![0, 0, 0]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    for (name, values) in [
+        ("nodes_values_as_tensor", &[threshold, 0.0, 0.0, 0.0][..]),
+        (
+            "target_weights_as_tensor",
+            &[above_midpoint, negative_subnormal, 0.0][..],
+        ),
+    ] {
+        tree.attributes.insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![values.len()],
+                values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            )),
+        );
+    }
+    tree.attributes.extend([
+        ("n_targets".into(), Attribute::Int(1)),
+        (
+            "nodes_modes".into(),
+            Attribute::Strings(
+                ["BRANCH_LEQ", "LEAF", "LEAF", "LEAF"]
+                    .map(|s| s.as_bytes().to_vec())
+                    .into(),
+            ),
+        ),
+    ]);
+    let tree = graph.insert_node(tree);
+    for (aggregate, base) in [
+        ("SUM", None),
+        ("AVERAGE", Some(0.125f64.next_down())),
+        ("MIN", None),
+        ("MAX", Some(0.125)),
+    ] {
+        let mut graph = graph.clone();
+        let mut node = graph.node_mut(tree);
+        node.attributes_mut().insert(
+            "aggregate_function".into(),
+            Attribute::String(aggregate.into()),
+        );
+        if let Some(base) = base {
+            node.attributes_mut().insert(
+                "base_values_as_tensor".into(),
+                Attribute::Tensor(TensorData::from_raw(
+                    DataType::Float64,
+                    vec![1],
+                    base.to_le_bytes().to_vec(),
+                )),
+            );
+        }
+        let mut session = build(graph)?;
+        assert_eq!(session.graph().opset_import(""), Some(29));
+        for cases in [
+            &[threshold, threshold.next_up(), f64::NAN][..],
+            &[threshold.next_up()][..],
+        ] {
+            let input = Tensor::from_raw(
+                DataType::Float64,
+                vec![cases.len(), 1],
+                &cases
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )?;
+            let output = session.run(&[("x", &input)])?;
+            assert_eq!(output[0].dtype, DataType::Float32);
+            assert_eq!(output[0].shape, [cases.len(), 1]);
+            let expected = cases
+                .iter()
+                .flat_map(|&x| {
+                    let vote = if x.is_nan() || x <= threshold {
+                        above_midpoint
+                    } else {
+                        negative_subnormal
+                    };
+                    let score = match aggregate {
+                        "MIN" => vote.min(0.0),
+                        "MAX" => vote.max(0.0),
+                        "AVERAGE" => vote / 2.0,
+                        _ => vote,
+                    };
+                    ((score + base.unwrap_or(0.0)) as f32).to_le_bytes()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(output[0].as_bytes(), expected, "{aggregate}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_float64_add_and_div_preserve_broadcast_and_ieee_rounding() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    let mut operands = vec![
+        0.0f64,
+        -0.0,
+        1.0,
+        2.0,
+        -2.0,
+        3.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        f64::from_bits(1),
+        f64::from_bits(3),
+        f64::from_bits(5),
+        f64::from_bits(0x000f_ffff_ffff_ffff),
+    ];
+    let mut state = 0x5afe_1234_9876_0bd5u64;
+    for _ in 0..50 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        operands.push(f64::from_bits(state));
+    }
+    let size = operands.len();
+    let raw = operands
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .collect::<Vec<_>>();
+    for op in ["Add", "Div"] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let lhs = graph.create_named_value("lhs", DataType::Float64, static_shape([size, 1]));
+        let rhs = graph.create_named_value("rhs", DataType::Float64, static_shape([1, size]));
+        let out = graph.create_named_value("out", DataType::Float64, static_shape([size, size]));
+        graph.set_inputs(vec![lhs, rhs]);
+        graph.set_outputs(vec![out]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            op,
+            vec![Some(lhs), Some(rhs)],
+            vec![out],
+        ));
+        let lhs = Tensor::from_raw(DataType::Float64, vec![size, 1], &raw)?;
+        let rhs = Tensor::from_raw(DataType::Float64, vec![1, size], &raw)?;
+        let mut session = build(graph)?;
+        assert!(session.execution_provider_fallback_report().is_none());
+        let output = session.run(&[("lhs", &lhs), ("rhs", &rhs)])?;
+        assert_eq!(output[0].shape, [size, size]);
+        assert_eq!(output[0].dtype, DataType::Float64);
+        for (i, bits) in output[0].as_bytes().chunks_exact(8).enumerate() {
+            let a = operands[i / size];
+            let b = operands[i % size];
+            let expected = if op == "Add" { a + b } else { a / b };
+            let got = f64::from_le_bytes(bits.try_into()?);
+            assert!(
+                got.to_bits() == expected.to_bits() || (got.is_nan() && expected.is_nan()),
+                "{op}({a:?}, {b:?}) = {got:?}, expected {expected:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_legacy_float64_softmax_rounds_logits_before_normalizing() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let large = (1_u64 << 53) as f64;
+    let graph = legacy_float64_tree_with_transform(
+        "SOFTMAX",
+        [large, large + 2.0, 0.0, 2.0],
+        Some([0.0, 0.5]),
+        2,
+    );
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 1],
+        &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
+    )?;
+    let result = build(graph)?.run(&[("x", &x)])?;
+    let scores = result[0].to_vec_f32();
+    let p = 1.0 / (1.0 + 2.5f32.exp());
+    assert_eq!(&scores[..2], &[0.5, 0.5]);
+    assert!((scores[2] - p).abs() <= 1e-6);
+    assert!((scores[3] - (1.0 - p)).abs() <= 1e-6);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_legacy_float64_logistic_keeps_legacy_negative_tail() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let large = (1_u64 << 25) as f64;
+    let graph = legacy_float64_tree_with_transform(
+        "LOGISTIC",
+        [large, -large, large + 31.0, -large - 28.0],
+        Some([-large - 32.0, large + 30.0]),
+        2,
+    );
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 1],
+        &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
+    )?;
+    let result = build(graph)?.run(&[("x", &x)])?;
+    assert_eq!(result[0].shape, [2, 2]);
+    let scores = result[0].to_vec_f32();
+    assert_eq!(&scores[..2], &[0.0, 1.0]);
+    assert!((scores[2] - (1.0 - 1.0 / (1.0 + (-1.0f32).exp()))).abs() <= 1e-6);
+    assert!((scores[3] - 1.0 / (1.0 + (-2.0f32).exp())).abs() <= 1e-6);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_legacy_float64_probit_keeps_the_legacy_float32_center() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let graph = legacy_float64_tree_with_transform(
+        "PROBIT",
+        [f64::from(0.5f32.next_up()), 0.25, 0.5, 0.75],
+        None,
+        2,
+    );
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 1],
+        &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
+    )?;
+    let cpu = InferenceSession::builder()
+        .model_graph(graph.clone(), Default::default())
+        .build()?
+        .run(&[("x", &x)])?;
+    let result = build(graph)?.run(&[("x", &x)])?;
+    assert_eq!(result[0].shape, [2, 2]);
+    let scores = result[0].to_vec_f32();
+    assert_eq!(scores[0].to_bits(), 0);
+    assert_eq!(scores[2].to_bits(), 0);
+    assert!((scores[1] + 0.674_574_2).abs() <= 1e-6, "{scores:?}");
+    assert!((scores[3] - 0.674_574_2).abs() <= 1e-6, "{scores:?}");
+    for (got, want) in scores.into_iter().zip(cpu[0].to_vec_f32()) {
+        assert!(got.to_bits() == want.to_bits() || (want != 0.0 && (got - want).abs() <= 1e-6));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_legacy_float64_softmax_zero_masks_sparse_targets_after_cast() -> anyhow::Result<()>
+{
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let midpoint = f64::from(1u32 << 24);
+    let graph = legacy_float64_tree_with_transform(
+        "SOFTMAX_ZERO",
+        [midpoint, midpoint + 1.0, 16.0, 17.125],
+        None,
+        3,
+    );
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 1],
+        &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
+    )?;
+    let result = build(graph)?.run(&[("x", &x)])?;
+    assert_eq!(result[0].shape, [2, 3]);
+    let scores = result[0].to_vec_f32();
+    assert_eq!(scores[..3], [0.5, 0.5, 0.0]);
+    let p = 1.0 / (1.0 + 1.125f32.exp());
+    assert!((scores[3] - p).abs() <= 1e-6);
+    assert!((scores[4] - (1.0 - p)).abs() <= 1e-6);
+    assert_eq!(scores[5].to_bits(), 0);
+    Ok(())
+}
+
+fn legacy_float64_tree_with_transform(
+    transform: &str,
+    weights: [f64; 4],
+    base: Option<[f64; 2]>,
+    targets: usize,
+) -> Graph {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, targets]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0; 3]),
+        ("nodes_nodeids", vec![0, 1, 2]),
+        ("nodes_featureids", vec![0; 3]),
+        ("nodes_truenodeids", vec![1, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0]),
+        ("target_treeids", vec![0; 4]),
+        ("target_nodeids", vec![1, 1, 2, 2]),
+        ("target_ids", vec![0, 1, 0, 1]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    for (name, scores) in std::iter::once(("target_weights_as_tensor", weights.as_slice())).chain(
+        base.as_ref()
+            .map(|base| ("base_values_as_tensor", base.as_slice())),
+    ) {
+        tree.attributes.insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![scores.len()],
+                scores.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            )),
+        );
+    }
+    tree.attributes.extend([
+        ("n_targets".into(), Attribute::Int(targets as i64)),
+        ("nodes_values".into(), Attribute::Floats(vec![0.0; 3])),
+        (
+            "nodes_modes".into(),
+            Attribute::Strings(
+                ["BRANCH_LEQ", "LEAF", "LEAF"]
+                    .map(|s| s.as_bytes().to_vec())
+                    .into(),
+            ),
+        ),
+        ("post_transform".into(), Attribute::String(transform.into())),
+    ]);
+    graph.insert_node(tree);
+    graph
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_average_rounds_wide_votes_per_root() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(2));
+    tree.attributes
+        .insert("aggregate_function".into(), Attribute::Int(0));
+    for (name, data) in [
+        ("tree_roots", vec![0; 4]),
+        ("nodes_featureids", vec![0]),
+        ("nodes_truenodeids", vec![0]),
+        ("nodes_falsenodeids", vec![1]),
+        ("nodes_trueleafs", vec![1]),
+        ("nodes_falseleafs", vec![1]),
+        ("leaf_targetids", vec![0, 1]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Tensor(TensorData::from_raw(DataType::Uint8, vec![1], vec![0])),
+    );
+    for (name, values) in [
+        ("nodes_splits", &[0.0f32][..]),
+        ("leaf_weights", &[5.0, -3.0][..]),
+    ] {
+        tree.attributes.insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float32,
+                vec![values.len()],
+                values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            )),
+        );
+    }
+    let tree = graph.insert_node(tree);
+    let x = Tensor::from_f32(&[2, 1], &[-1.0, 1.0])?;
+    let output = build(graph.clone())?.run(&[("x", &x)])?;
+    assert_eq!(output[0].to_vec_f32(), [5.0, 0.0, 0.0, -3.0]);
+
+    let mut node = graph.node_mut(tree);
+    for (name, data) in [
+        ("tree_roots", vec![0, 1, 2]),
+        ("nodes_featureids", vec![0; 3]),
+        ("nodes_truenodeids", vec![0, 2, 4]),
+        ("nodes_falsenodeids", vec![1, 3, 4]),
+        ("nodes_trueleafs", vec![1; 3]),
+        ("nodes_falseleafs", vec![1; 3]),
+        ("leaf_targetids", vec![0, 0, 0, 1, 1]),
+    ] {
+        node.attributes_mut()
+            .insert(name.into(), Attribute::Ints(data));
+    }
+    node.attributes_mut().insert(
+        "nodes_modes".into(),
+        Attribute::Tensor(TensorData::from_raw(DataType::Uint8, vec![3], vec![0; 3])),
+    );
+    for (name, values) in [
+        ("nodes_splits", &[0.0f32; 3][..]),
+        (
+            "leaf_weights",
+            &[1.0, -f32::from_bits(1), -1.0, 3.0, 3.0][..],
+        ),
+    ] {
+        node.attributes_mut().insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float32,
+                vec![values.len()],
+                values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            )),
+        );
+    }
+    let result = build(graph.clone())?.run(&[("x", &x)])?;
+    let residual = (f64::from(1.0f32 / 3.0) - 1.0f64 / 3.0) as f32;
+    assert_eq!(
+        result[0].as_bytes(),
+        [residual, 1.0, -0.0, 2.0].map(f32::to_le_bytes).concat()
+    );
+    graph
+        .node_mut(tree)
+        .attributes_mut()
+        .insert("post_transform".into(), Attribute::Int(1));
+    let output = build(graph)?.run(&[("x", &x)])?;
+    for (got, want) in output[0].to_vec_f32().into_iter().zip([
+        0.268_941_4,
+        0.731_058_6,
+        0.119_202_92,
+        0.880_797_1,
+    ]) {
+        assert!((got - want).abs() <= 1e-6, "softmax: {got} != {want}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_softmax_zero_excludes_missing_target_scores() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut tree = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(3));
+    tree.attributes
+        .insert("post_transform".into(), Attribute::Int(3));
+    for (name, data) in [
+        ("tree_roots", vec![0, 1]),
+        ("nodes_featureids", vec![0, 0]),
+        ("nodes_truenodeids", vec![0, 1]),
+        ("nodes_falsenodeids", vec![2, 2]),
+        ("nodes_trueleafs", vec![1, 1]),
+        ("nodes_falseleafs", vec![1, 1]),
+        ("leaf_targetids", vec![0, 1, 2]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Tensor(TensorData::from_raw(DataType::Uint8, vec![2], vec![0, 0])),
+    );
+    for (name, values) in [
+        ("nodes_splits", &[0.0f32, 0.0][..]),
+        ("leaf_weights", &[-1000.0f32, -1001.0, 0.0][..]),
+    ] {
+        tree.attributes.insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float32,
+                vec![values.len()],
+                values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            )),
+        );
+    }
+    graph.insert_node(tree);
+    let mut session = strict_test_builder()?(graph)?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    let x = Tensor::from_f32(&[2, 1], &[0.0, 1.0])?;
+    let scores = session.run(&[("x", &x)])?[0].to_vec_f32();
+    assert_eq!(scores.len(), 6);
+    assert!((scores[0] - 1.0 / (1.0 + (-1.0f32).exp())).abs() <= 1e-6);
+    assert!((scores[0] + scores[1] - 1.0).abs() <= 1e-6);
+    assert_eq!(scores[2], 0.0);
+    assert!(scores[3..].iter().all(|score| score.is_nan()));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_probit_maps_probability_edges_and_preserves_a_small_tail() -> anyhow::Result<()> {
+    let probabilities = [
+        0.0f32,
+        0.25,
+        0.5,
+        0.75,
+        1.0,
+        -0.5,
+        1.5,
+        1e-20,
+        0.5f32.next_up(),
+    ];
+    let count = probabilities.len();
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, count]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut tree = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(count as i64));
+    tree.attributes
+        .insert("post_transform".into(), Attribute::Int(4));
+    let indices: Vec<_> = (0..count as i64).collect();
+    for (name, data) in [
+        ("tree_roots", indices.clone()),
+        ("nodes_featureids", vec![0; count]),
+        ("nodes_truenodeids", indices.clone()),
+        ("nodes_falsenodeids", indices.clone()),
+        ("nodes_trueleafs", vec![1; count]),
+        ("nodes_falseleafs", vec![1; count]),
+        ("leaf_targetids", indices),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Tensor(TensorData::from_raw(
+            DataType::Uint8,
+            vec![count],
+            vec![0; count],
+        )),
+    );
+    tree.attributes.insert(
+        "nodes_splits".into(),
+        Attribute::Tensor(TensorData::from_raw(
+            DataType::Float32,
+            vec![count],
+            vec![0; count * 4],
+        )),
+    );
+    tree.attributes.insert(
+        "leaf_weights".into(),
+        Attribute::Tensor(TensorData::from_raw(
+            DataType::Float32,
+            vec![count],
+            probabilities
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        )),
+    );
+    graph.insert_node(tree);
+    let mut session = strict_test_builder()?(graph)?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    let input = Tensor::from_f32(&[1, 1], &[0.0])?;
+    let scores = session.run(&[("x", &input)])?[0].to_vec_f32();
+    assert_eq!(scores.len(), count);
+    assert_eq!(scores[0], f32::NEG_INFINITY);
+    assert!((scores[1] + 0.674_574_2).abs() < 1e-6);
+    assert_eq!(scores[2], 0.0);
+    assert!((scores[3] - 0.674_574_2).abs() < 1e-6);
+    assert_eq!(scores[4], f32::INFINITY);
+    assert!(scores[5..7].iter().all(|v| v.is_nan()));
+    assert!((scores[7] + 9.280_11).abs() < 1e-4);
+    assert!(scores[8] > 0.0 && scores[8] < 1.0e-6);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_preprocessing_contracts() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    check_ml_preprocess(&build)?;
+    check_ml_features(build)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_one_hot_encoder_after_opset_conversion() -> anyhow::Result<()> {
+    check_one_hot_encoder(strict_test_builder_with_ml_conversion(true)?)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_drift_classifies_before_host_zip_map() -> anyhow::Result<()> {
+    use nxrt_session::map_sequence::MapKeys;
+
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 18);
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 1]));
+    let labels = graph.create_named_value("labels", DataType::Int64, static_shape([2]));
+    let scores = graph.create_named_value("scores", DataType::Float32, static_shape([2, 2]));
+    let maps = graph.create_named_value("maps", DataType::Undefined, vec![]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![labels, maps]);
+    let mut classifier = Node::new(
+        NodeId(0),
+        "LinearClassifier",
+        vec![Some(x)],
+        vec![labels, scores],
+    );
+    classifier.set_domain("ai.onnx.ml");
+    classifier.attributes.extend([
+        ("coefficients".into(), Attribute::Floats(vec![1.0, -1.0])),
+        ("intercepts".into(), Attribute::Floats(vec![0.0, 0.0])),
+        ("classlabels_ints".into(), Attribute::Ints(vec![42, -7])),
+    ]);
+    graph.insert_node(classifier);
+    let mut zip = Node::new(NodeId(0), "ZipMap", vec![Some(scores)], vec![maps]);
+    zip.set_domain("ai.onnx.ml");
+    zip.attributes.insert(
+        "classlabels_strings".into(),
+        Attribute::Strings(vec![b"z".to_vec(), b"a".to_vec()]),
+    );
+    graph.insert_node(zip);
+    let mut session = build(graph)?;
+    let x = Tensor::from_f32(&[2, 1], &[2.0, -3.0])?;
+    let output = session.run_outputs(&[("x", &x)])?;
+    assert_eq!(output[0].as_tensor().unwrap().to_vec_i64(), [42, -7]);
+    let maps = output[1].as_map_sequence().unwrap();
+    assert!(matches!(maps.keys(), MapKeys::String(keys) if keys == &["a", "z"]));
+    assert_eq!(maps.values_at(0), Some([-2.0, 2.0].as_slice()));
+    assert_eq!(maps.values_at(1), Some([3.0, -3.0].as_slice()));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_linear_score_transforms() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    check_linear_regressor(&build)?;
+    check_linear_classifier(build)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_float64_regression_transforms_before_cast() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let cutoff = nxrt_ep_ops::score_transform::SOFTMAX_ZERO_EPSILON;
+    let large = (1_i64 << 53) as f64;
+    for (op, transform, samples, coefficients, bias) in [
+        (
+            "LinearRegressor",
+            "SOFTMAX",
+            vec![large, -large, f64::INFINITY],
+            vec![1.0, 1.0],
+            vec![0.0, 2.0],
+        ),
+        (
+            "LinearRegressor",
+            "SOFTMAX_ZERO",
+            vec![cutoff.next_up(), cutoff, 0.0],
+            vec![1.0, 0.0],
+            vec![0.0, 0.0],
+        ),
+        (
+            "SVMRegressor",
+            "LOGISTIC",
+            vec![-100.0, -0.5, 0.0, 0.5, 100.0],
+            vec![1.0],
+            vec![0.0],
+        ),
+        (
+            "LinearRegressor",
+            "PROBIT",
+            vec![
+                0.5f64.next_down(),
+                0.5,
+                0.5f64.next_up(),
+                1e-300,
+                1.0f64.next_down(),
+                0.0,
+                1.0,
+                2.0,
+            ],
+            vec![1.0],
+            vec![0.0],
+        ),
+    ] {
+        let rows = samples.len();
+        let width = coefficients.len();
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = graph.create_named_value("x", DataType::Float64, static_shape([rows, 1]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([rows, width]));
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes.extend([
+            ("post_transform".into(), Attribute::String(transform.into())),
+            ("coefficients".into(), Attribute::Floats(coefficients)),
+        ]);
+        if op == "SVMRegressor" {
+            node.attributes.extend([
+                ("n_supports".into(), Attribute::Int(1)),
+                ("support_vectors".into(), Attribute::Floats(vec![1.0])),
+                ("rho".into(), Attribute::Floats(bias)),
+            ]);
+        } else {
+            node.attributes.extend([
+                ("targets".into(), Attribute::Int(width as i64)),
+                ("intercepts".into(), Attribute::Floats(bias)),
+            ]);
+        }
+        graph.insert_node(node);
+        let x = Tensor::from_raw(
+            DataType::Float64,
+            vec![rows, 1],
+            &samples
+                .into_iter()
+                .flat_map(f64::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )?;
+        let reference = InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .build()?
+            .run(&[("x", &x)])?;
+        let outputs = build(graph)?.run(&[("x", &x)])?;
+        assert_eq!(outputs[0].shape, [rows, width]);
+        assert_eq!(outputs[0].dtype, DataType::Float32);
+        let actual = outputs[0].to_vec_f32();
+        for (got, want) in actual.into_iter().zip(reference[0].to_vec_f32()) {
+            assert!(
+                if want.is_nan() {
+                    got.is_nan()
+                } else if !want.is_finite() || want == 0.0 || want == 1.0 {
+                    got.to_bits() == want.to_bits()
+                } else {
+                    got.to_bits().abs_diff(want.to_bits()) <= 2
+                },
+                "{op}/{transform}: Metal {got:?}, CPU {want:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_float64_svm_rbf_keeps_distance_exponential_and_margin_wide() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    for (samples, support, coefficient, gamma, rho, expected_labels) in [
+        (
+            vec![16_777_217.0f64, 16_777_216.0, 16_777_218.0],
+            16_777_216.0,
+            1.0,
+            0.5,
+            -0.75,
+            vec![-1.0, 1.0, -1.0],
+        ),
+        (
+            vec![744.0f64.sqrt(), 745.0f64.sqrt(), 746.0f64.sqrt()],
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            vec![1.0, 1.0, -1.0],
+        ),
+        (
+            vec![14.0, 15.0, 20.0, f64::INFINITY, f64::NAN],
+            0.0,
+            f32::MAX,
+            0.5,
+            0.0,
+            vec![],
+        ),
+        (vec![0.0, 8.0, 10.0, 1e5], 0.0, 1e-40, -1.0, 0.0, vec![]),
+        (
+            vec![-0.0, 1e-200, 1e200, f64::INFINITY],
+            0.0,
+            1.0,
+            -0.0,
+            0.0,
+            vec![],
+        ),
+    ] {
+        check_f64_svm_kernel(
+            &build,
+            "RBF",
+            &samples,
+            [gamma, 0.0, 0.0],
+            [support, coefficient, rho],
+            &expected_labels,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_float64_svm_sigmoid_preserves_tiny_surviving_margins() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let tiny = f64::from_bits(1);
+    check_f64_svm_kernel(
+        &build,
+        "SIGMOID",
+        &[tiny, -tiny, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        &[1.0, -1.0, -1.0],
+    )?;
+    check_f64_svm_kernel(
+        &build,
+        "SIGMOID",
+        &[16_777_217.0, 16_777_216.0, 16_777_215.0],
+        [1.0, -16_777_216.0, 0.0],
+        [1.0, 1.0, 0.0],
+        &[1.0, -1.0, -1.0],
+    )?;
+    check_f64_svm_kernel(
+        &build,
+        "SIGMOID",
+        &[
+            1e-50,
+            -1e-50,
+            0.25f64.next_down(),
+            0.25,
+            0.25f64.next_up(),
+            -0.5,
+            800.0,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ],
+        [1.0, 0.0, 0.0],
+        [1.0, f32::MAX, 0.0],
+        &[],
+    )
+}
+
+fn check_f64_svm_kernel(
+    build: &impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+    kernel: &str,
+    samples: &[f64],
+    parameters: [f32; 3],
+    [support, coefficient, rho]: [f32; 3],
+    expected_labels: &[f32],
+) -> anyhow::Result<()> {
+    let one_class = !expected_labels.is_empty();
+    let rows = samples.len();
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([rows, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([rows, 1]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "SVMRegressor", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes.extend([
+        ("n_supports".into(), Attribute::Int(1)),
+        ("support_vectors".into(), Attribute::Floats(vec![support])),
+        ("coefficients".into(), Attribute::Floats(vec![coefficient])),
+        ("rho".into(), Attribute::Floats(vec![rho])),
+        ("one_class".into(), Attribute::Int(i64::from(one_class))),
+        ("kernel_type".into(), Attribute::String(kernel.into())),
+        (
+            "kernel_params".into(),
+            Attribute::Floats(parameters.to_vec()),
+        ),
+    ]);
+    graph.insert_node(node);
+    let input = Tensor::from_raw(
+        DataType::Float64,
+        vec![rows, 1],
+        &samples
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )?;
+    let cpu = InferenceSession::builder()
+        .model_graph(graph.clone(), Default::default())
+        .build()?
+        .run(&[("x", &input)])?;
+    let metal = build(graph)?.run(&[("x", &input)])?;
+    assert_eq!(metal[0].shape, [rows, 1]);
+    let got = metal[0].to_vec_f32();
+    if one_class {
+        assert_eq!(got, expected_labels);
+    }
+    for (got, want) in got.into_iter().zip(cpu[0].to_vec_f32()) {
+        assert!(
+            if want.is_nan() {
+                got.is_nan()
+            } else if !want.is_finite() || want == 0.0 {
+                got.to_bits() == want.to_bits()
+            } else {
+                got.to_bits().abs_diff(want.to_bits()) <= 2
+            },
+            "{kernel} parameters {parameters:?}, coefficient {coefficient}: Metal {got:?}, CPU {want:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_float64_svm_poly_preserves_degree_and_ieee_cases() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    check_f64_svm_kernel(
+        &build,
+        "POLY",
+        &[1.0f64.next_up(), 1.0, 1.0f64.next_down()],
+        [1.0, 0.0, 3.0],
+        [1.0, 1.0, -1.0],
+        &[1.0, -1.0, -1.0],
+    )?;
+    let endpoints = [
+        f64::NAN,
+        f64::NEG_INFINITY,
+        -2.0,
+        -1.0,
+        -0.0,
+        0.0,
+        0.5,
+        1.0,
+        2.0,
+        f64::INFINITY,
+    ];
+    for degree in [
+        0.0,
+        0.5,
+        1.5,
+        -3.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ] {
+        check_f64_svm_kernel(
+            &build,
+            "POLY",
+            &endpoints,
+            [1.0, 0.0, degree],
+            [1.0, 1.0, 0.0],
+            &[],
+        )?;
+    }
+    check_f64_svm_kernel(
+        &build,
+        "POLY",
+        &[1.0 - 2.0f64.powi(-35), 1.0, 1.0 + 2.0f64.powi(-35)],
+        [1.0, 0.0, (1 << 30) as f32],
+        [1.0, 1.0, 0.0],
+        &[],
+    )?;
+    check_f64_svm_kernel(
+        &build,
+        "POLY",
+        &[2.0, -2.0, 0.5, 1.0],
+        [1.0, 0.0, 1024.0],
+        [1.0, 0.0, 0.0],
+        &[],
+    )?;
+    check_f64_svm_kernel(
+        &build,
+        "POLY",
+        &[2.0, 1.0],
+        [1.0, 0.0, -1075.0],
+        [1.0, 1.0, 0.0],
+        &[-1.0, 1.0],
+    )?;
+    check_f64_svm_kernel(
+        &build,
+        "POLY",
+        &[1e-88, 1e90, 1e308],
+        [1.0, 0.0, 0.5],
+        [1.0, 1e-40, 0.0],
+        &[],
+    )
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_svm_regression() -> anyhow::Result<()> {
+    check_svm_regressor(strict_test_builder_with_ml_conversion(true)?)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_svm_classification() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    check_svm_classifier(&build)?;
+    check_svm_multiclass_calibration(build)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_regression() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let batch = Dim::Symbolic(graph.intern_symbol("batch"));
+    let x = graph.create_named_value("x", DataType::Float32, vec![batch, Dim::Static(2)]);
+    let y = graph.create_named_value("y", DataType::Float32, vec![batch, Dim::Static(3)]);
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0, 0, 0, 1]),
+        ("nodes_nodeids", vec![0, 3, 4, 0]),
+        ("nodes_featureids", vec![1, 0, 0, 0]),
+        ("nodes_truenodeids", vec![3, 0, 0, 0]),
+        ("nodes_falsenodeids", vec![4, 0, 0, 0]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0, 0]),
+        ("target_treeids", vec![0, 0, 1]),
+        ("target_nodeids", vec![3, 4, 0]),
+        ("target_ids", vec![0, 1, 1]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(3));
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Strings(
+            ["BRANCH_LEQ", "LEAF", "LEAF", "LEAF"]
+                .map(|s| s.as_bytes().to_vec())
+                .into(),
+        ),
+    );
+    tree.attributes.insert(
+        "nodes_values".into(),
+        Attribute::Floats(vec![0.5, 0.0, 0.0, 0.0]),
+    );
+    tree.attributes.insert(
+        "target_weights".into(),
+        Attribute::Floats(vec![-2.0, 4.0, 1.0]),
+    );
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let provider = strict_provider(&path, &device)?;
+    let inputs = [9.0, 0.5, -9.0, 0.75, 0.0, f32::NAN];
+    let softmax = |row: [f32; 3]| {
+        let exps = row.map(f32::exp);
+        let sum: f32 = exps.into_iter().sum();
+        exps.map(|e| e / sum)
+    };
+    let yes = softmax([-3.0, 0.0, -1.0]);
+    let no = softmax([-5.0, 0.0, -5.0]);
+    let masked = |gap: f32| {
+        let probability = 1.0 / (1.0 + gap.exp());
+        [probability, 1.0 - probability, 0.0]
+    };
+    for (aggregate, transform, expected) in [
+        (
+            "SUM",
+            "NONE",
+            vec![-2.0, 1.0, 0.0, 0.0, 5.0, 0.0, -2.0, 1.0, 0.0],
+        ),
+        (
+            "MIN",
+            "NONE",
+            vec![
+                -2.0,
+                1.0,
+                f32::MAX,
+                f32::MAX,
+                1.0,
+                f32::MAX,
+                -2.0,
+                1.0,
+                f32::MAX,
+            ],
+        ),
+        (
+            "MAX",
+            "NONE",
+            vec![
+                -2.0,
+                1.0,
+                -f32::MAX,
+                -f32::MAX,
+                4.0,
+                -f32::MAX,
+                -2.0,
+                1.0,
+                -f32::MAX,
+            ],
+        ),
+        (
+            "SUM",
+            "LOGISTIC",
+            [-2.0, 1.0, 0.0, 0.0, 5.0, 0.0, -2.0, 1.0, 0.0]
+                .map(|s: f32| 1.0 / (1.0 + (-s).exp()))
+                .into(),
+        ),
+        ("SUM", "SOFTMAX", [yes, no, yes].concat()),
+        (
+            "SUM",
+            "SOFTMAX_ZERO",
+            [masked(3.0), masked(5.0), masked(3.0)].concat(),
+        ),
+    ] {
+        let mut graph = graph.clone();
+        let mut tree = tree.clone();
+        tree.attributes.insert(
+            "aggregate_function".into(),
+            Attribute::String(aggregate.as_bytes().to_vec()),
+        );
+        tree.attributes.insert(
+            "post_transform".into(),
+            Attribute::String(transform.as_bytes().to_vec()),
+        );
+        if transform == "SOFTMAX_ZERO" {
+            tree.attributes
+                .insert("target_ids".into(), Attribute::Ints(vec![0, 0, 1]));
+            tree.attributes.insert(
+                "target_weights".into(),
+                Attribute::Floats(vec![-2.0, -4.0, 1.0]),
+            );
+        }
+        graph.insert_node(tree);
+        let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
             .execution_provider(provider.clone())
-            .build()
-            .map_err(anyhow::Error::from)
-    })
+            .option("opset_conversion", "strict")
+            .build()?;
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        for rows in [3, 1, 3] {
+            let input = Tensor::from_f32(&[rows, 2], &inputs[..rows * 2])?;
+            let actual = session.run(&[("x", &input)])?[0].to_vec_f32();
+            if transform == "NONE" {
+                assert_eq!(
+                    actual,
+                    expected[..rows * 3],
+                    "{aggregate} with batch {rows}"
+                );
+            } else {
+                assert_eq!(actual.len(), rows * 3);
+                for (got, want) in actual.into_iter().zip(expected.iter().copied()) {
+                    assert!(
+                        (got - want).abs() <= 1.0e-6,
+                        "{aggregate} {transform}: got {got}, want {want}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ml_classifier_graph(classes: Vec<i64>, ids: Vec<i64>, weights: Vec<f32>) -> (Graph, NodeId) {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 13);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 1]));
+    let labels = graph.create_named_value("labels", DataType::Int64, static_shape([3]));
+    let scores = graph.create_named_value(
+        "scores",
+        DataType::Float32,
+        static_shape([3, classes.len()]),
+    );
+    graph.add_input(x);
+    graph.set_outputs(vec![labels, scores]);
+    let mut tree = Node::new(
+        NodeId(0),
+        "TreeEnsembleClassifier",
+        vec![Some(x)],
+        vec![labels, scores],
+    );
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0, 0, 0]),
+        ("nodes_nodeids", vec![0, 3, 4]),
+        ("nodes_featureids", vec![0, 0, 0]),
+        ("nodes_truenodeids", vec![3, 0, 0]),
+        ("nodes_falsenodeids", vec![4, 0, 0]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0]),
+        ("class_treeids", vec![0, 0]),
+        ("class_nodeids", vec![3, 4]),
+        ("class_ids", ids),
+        ("classlabels_int64s", classes),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Strings(
+            ["BRANCH_LEQ", "LEAF", "LEAF"]
+                .map(|s| s.as_bytes().to_vec())
+                .into(),
+        ),
+    );
+    tree.attributes.insert(
+        "nodes_values".into(),
+        Attribute::Floats(vec![0.5, 0.0, 0.0]),
+    );
+    tree.attributes
+        .insert("class_weights".into(), Attribute::Floats(weights));
+    let id = graph.insert_node(tree);
+    (graph, id)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_legacy_float64_classifier_keeps_thresholds_and_exact_votes() -> anyhow::Result<()>
+{
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([3, 1]));
+    let labels = graph.create_named_value("y", DataType::Int64, static_shape([3]));
+    let scores = graph.create_named_value("z", DataType::Float32, static_shape([3, 3]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![labels, scores]);
+    let mut tree = Node::new(
+        NodeId(0),
+        "TreeEnsembleClassifier",
+        vec![Some(x)],
+        vec![labels, scores],
+    );
+    tree.set_domain("ai.onnx.ml");
+    let classes = [i64::MAX - 3, i64::MIN + 5, 19];
+    for (key, values) in [
+        ("nodes_treeids", vec![0; 3]),
+        ("nodes_nodeids", vec![0, 1, 2]),
+        ("nodes_featureids", vec![0; 3]),
+        ("nodes_truenodeids", vec![1, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0]),
+        ("class_treeids", vec![0; 6]),
+        ("class_nodeids", vec![1, 1, 1, 2, 2, 2]),
+        ("class_ids", vec![0, 1, 2, 0, 1, 2]),
+        ("classlabels_int64s", classes.to_vec()),
+    ] {
+        tree.attributes.insert(key.into(), Attribute::Ints(values));
+    }
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Strings(
+            ["BRANCH_LEQ", "LEAF", "LEAF"]
+                .map(|s| s.as_bytes().to_vec())
+                .into(),
+        ),
+    );
+    let threshold = 1.0f64.next_up();
+    for (key, values) in [
+        ("nodes_values_as_tensor", &[threshold, 0.0, 0.0][..]),
+        (
+            "class_weights_as_tensor",
+            &[0.25, 0.5, 0.25, 0.5, 0.25, 0.5][..],
+        ),
+        ("base_values_as_tensor", &[0.125, 0.25, 0.125][..]),
+    ] {
+        tree.attributes.insert(
+            key.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![values.len()],
+                values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            )),
+        );
+    }
+    let tree = graph.insert_node(tree);
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![3, 1],
+        &[threshold, threshold.next_up(), f64::NAN]
+            .map(f64::to_le_bytes)
+            .concat(),
+    )?;
+    let rows = [
+        [0.375f32, 0.75, 0.375],
+        [0.625, 0.5, 0.625],
+        [0.375, 0.75, 0.375],
+    ];
+    for kind in ["NONE", "SOFTMAX", "LOGISTIC", "SOFTMAX_ZERO", "PROBIT"] {
+        let mut graph = graph.clone();
+        graph
+            .node_mut(tree)
+            .attributes_mut()
+            .insert("post_transform".into(), Attribute::String(kind.into()));
+        let result = build(graph)?.run(&[("x", &x)])?;
+        assert_eq!(
+            result[0].to_vec_i64(),
+            [classes[1], classes[0], classes[1]],
+            "{kind}"
+        );
+        assert_eq!(result[1].shape, [3, 3]);
+        let scores = result[1].to_vec_f32();
+        if kind == "NONE" {
+            assert_eq!(scores, rows.concat());
+        } else {
+            let expected = match kind {
+                "PROBIT" => {
+                    let a = 0.318_651_32;
+                    let b = 0.674_574_3;
+                    [[-a, b, -a], [a, 0.0, a], [-a, b, -a]]
+                }
+                "LOGISTIC" => rows.map(|row| row.map(|x| 1.0 / (1.0 + (-x).exp()))),
+                _ => rows.map(|row| {
+                    let max = row.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                    let terms = row.map(|x| (x - max).exp());
+                    let sum: f32 = terms.into_iter().sum();
+                    terms.map(|term| term / sum)
+                }),
+            };
+            for (got, want) in scores.into_iter().zip(expected.into_iter().flatten()) {
+                assert!((got - want).abs() <= 1e-6, "{kind}: {got} != {want}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_legacy_float64_binary_preserves_probability_and_logistic_scores()
+-> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Int64, static_shape([2]));
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([2, 2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y, z]);
+    let mut tree = Node::new(
+        NodeId(0),
+        "TreeEnsembleClassifier",
+        vec![Some(x)],
+        vec![y, z],
+    );
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0; 3]),
+        ("nodes_nodeids", vec![0, 1, 2]),
+        ("nodes_featureids", vec![0; 3]),
+        ("nodes_truenodeids", vec![1, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0]),
+        ("class_treeids", vec![0; 2]),
+        ("class_nodeids", vec![1, 2]),
+        ("class_ids", vec![0; 2]),
+        ("classlabels_int64s", vec![i64::MAX, i64::MIN + 7]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    let p = 0.5f32.next_up();
+    tree.attributes.extend([
+        ("nodes_values".into(), Attribute::Floats(vec![0.0; 3])),
+        (
+            "nodes_modes".into(),
+            Attribute::Strings(
+                ["BRANCH_LEQ", "LEAF", "LEAF"]
+                    .map(|s| s.as_bytes().to_vec())
+                    .into(),
+            ),
+        ),
+        (
+            "class_weights_as_tensor".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![2],
+                [0.5, f64::from(p)].map(f64::to_le_bytes).concat(),
+            )),
+        ),
+    ]);
+    let tree = graph.insert_node(tree);
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 1],
+        &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
+    )?;
+    let result = build(graph.clone())?.run(&[("x", &x)])?;
+    assert_eq!(result[0].to_vec_i64(), [i64::MAX, i64::MIN + 7]);
+    assert_eq!(result[1].to_vec_f32(), [0.5, 0.5, 1.0 - p, p]);
+
+    graph.node_mut(tree).attributes_mut().extend([
+        (
+            "post_transform".into(),
+            Attribute::String("LOGISTIC".into()),
+        ),
+        (
+            "class_weights_as_tensor".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![2],
+                [-0.25, 0.75].map(f64::to_le_bytes).concat(),
+            )),
+        ),
+    ]);
+    let result = build(graph)?.run(&[("x", &x)])?;
+    assert_eq!(result[0].to_vec_i64(), [i64::MAX, i64::MIN + 7]);
+    assert_eq!(result[1].shape, [2, 2]);
+    let expected = [0.562_176_5, 0.437_823_5, 0.320_821_3, 0.679_178_7];
+    for (got, want) in result[1].to_vec_f32().into_iter().zip(expected) {
+        assert!((got - want).abs() <= 1e-6, "{got} != {want}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_classifiers() -> anyhow::Result<()> {
+    let (binary, _) = ml_classifier_graph(vec![-10, 5], vec![0, 0], vec![0.5, 0.75]);
+    let (mut integer, id) = ml_classifier_graph(vec![-10, 5], vec![0, 0], vec![0.5, 0.75]);
+    let features = integer.inputs()[0];
+    integer.value_mut(features).set_dtype(DataType::Int64);
+    integer.node_mut(id).attributes_mut().insert(
+        "nodes_values".into(),
+        Attribute::Floats(vec![16_777_216.0, 0.0, 0.0]),
+    );
+    let (mut multiclass, id) = ml_classifier_graph(vec![-10, 5, 8], vec![0, 1], vec![1.0, 2.0]);
+    let mut tree = multiclass.node_mut(id);
+    tree.attributes_mut().insert(
+        "base_values".into(),
+        Attribute::Floats(vec![100.0, 100.5, 100.75]),
+    );
+    tree.attributes_mut().insert(
+        "post_transform".into(),
+        Attribute::String(b"SOFTMAX".to_vec()),
+    );
+    let (mut masked, id) = ml_classifier_graph(vec![-10, 5, 8], vec![0, 1], vec![1.0, 0.0]);
+    let mut tree = masked.node_mut(id);
+    tree.attributes_mut().insert(
+        "base_values".into(),
+        Attribute::Floats(vec![-4.0, 0.0, 2.0]),
+    );
+    tree.attributes_mut().insert(
+        "post_transform".into(),
+        Attribute::String(b"SOFTMAX_ZERO".to_vec()),
+    );
+    // Exceed Drift's small host-scalar predicate path for Equal and Where.
+    let repeats = 11;
+    let rows = repeats * 3;
+    let input_id = masked.inputs()[0];
+    let (label_id, score_id) = (masked.outputs()[0], masked.outputs()[1]);
+    masked
+        .value_mut(input_id)
+        .set_tensor_facts(DataType::Float32, static_shape([rows, 1]));
+    masked
+        .value_mut(label_id)
+        .set_tensor_facts(DataType::Int64, static_shape([rows]));
+    masked
+        .value_mut(score_id)
+        .set_tensor_facts(DataType::Float32, static_shape([rows, 3]));
+    let (mut probit, id) = ml_classifier_graph(vec![-10, 5, 8], vec![2, 0], vec![0.25, 0.5]);
+    let mut tree = probit.node_mut(id);
+    tree.attributes_mut().insert(
+        "post_transform".into(),
+        Attribute::String(b"PROBIT".to_vec()),
+    );
+    tree.attributes_mut().insert(
+        "base_values".into(),
+        Attribute::Floats(vec![0.25, 0.5, 0.5]),
+    );
+    let input_id = probit.inputs()[0];
+    let (label_id, score_id) = (probit.outputs()[0], probit.outputs()[1]);
+    probit
+        .value_mut(input_id)
+        .set_tensor_facts(DataType::Float32, static_shape([rows, 1]));
+    probit
+        .value_mut(label_id)
+        .set_tensor_facts(DataType::Int64, static_shape([rows]));
+    probit
+        .value_mut(score_id)
+        .set_tensor_facts(DataType::Float32, static_shape([rows, 3]));
+
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let provider = strict_provider(&path, &device)?;
+    let x = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN])?;
+    let int_x = Tensor::from_i64(&[3, 1], &[16_777_216, 16_777_217, 16_777_218])?;
+    let masked_x = Tensor::from_f32(&[rows, 1], &[0.5, 0.75, f32::NAN].repeat(repeats))?;
+    let probabilities = |centered: [f32; 3]| {
+        let exps = centered.map(f32::exp);
+        let total: f32 = exps.into_iter().sum();
+        exps.map(|e| e / total)
+    };
+    let yes = probabilities([0.0, -0.5, -0.25]);
+    let no = probabilities([-2.5, 0.0, -1.75]);
+    let zero_masked = |gap: f32| {
+        let low = 1.0 / (1.0 + gap.exp());
+        [low, 0.0, 1.0 - low]
+    };
+    for (graph, input, labels, expected) in [
+        (
+            binary,
+            &x,
+            vec![-10, 5, -10],
+            vec![0.5, 0.5, 0.25, 0.75, 0.5, 0.5],
+        ),
+        (
+            integer,
+            &int_x,
+            vec![-10, -10, 5],
+            vec![0.5, 0.5, 0.5, 0.5, 0.25, 0.75],
+        ),
+        (multiclass, &x, vec![-10, 5, -10], [yes, no, yes].concat()),
+        (
+            masked,
+            &masked_x,
+            vec![8; rows],
+            [zero_masked(5.0), zero_masked(6.0), zero_masked(5.0)]
+                .concat()
+                .repeat(repeats),
+        ),
+        (
+            probit,
+            &masked_x,
+            [8, -10, 8].repeat(repeats),
+            [
+                -0.674_574_2,
+                0.0,
+                0.674_574_2,
+                0.674_574_2,
+                0.0,
+                0.0,
+                -0.674_574_2,
+                0.0,
+                0.674_574_2,
+            ]
+            .repeat(repeats),
+        ),
+    ] {
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .option("opset_conversion", "strict")
+            .build()?;
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let result = session.run(&[("x", input)])?;
+        assert_eq!(result[0].to_vec_i64(), labels);
+        let scores = result[1].to_vec_f32();
+        assert_eq!(scores.len(), expected.len());
+        for (got, want) in scores.into_iter().zip(expected) {
+            assert!((got - want).abs() <= 1.0e-6, "got {got}, want {want}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_label_encoder_tensor_lookup() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 4);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([5]));
+    let y = graph.create_named_value("y", DataType::Int32, static_shape([5]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    for (name, dtype, len, bytes) in [
+        (
+            "keys_tensor",
+            DataType::Float64,
+            4,
+            [-0.0, f64::NAN, 4.0, 0.0]
+                .into_iter()
+                .flat_map(f64::to_le_bytes)
+                .collect(),
+        ),
+        (
+            "values_tensor",
+            DataType::Int32,
+            4,
+            [1, 2, i32::MIN, 4]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect(),
+        ),
+        (
+            "default_tensor",
+            DataType::Int32,
+            1,
+            (-20i32).to_le_bytes().to_vec(),
+        ),
+    ] {
+        node.attributes.insert(
+            name.into(),
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(dtype, vec![len], bytes)),
+        );
+    }
+    graph.insert_node(node);
+    let mut session = strict_test_builder()?(graph)?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    let input = Tensor::from_raw(
+        DataType::Float64,
+        vec![5],
+        &[-0.0, 0.0, f64::from_bits(0xfff8_0000_0000_0007), 4.0, 99.0]
+            .into_iter()
+            .flat_map(f64::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )?;
+    let result = session.run(&[("x", &input)])?;
+    let expected = [4, 4, 2, i32::MIN, -20]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect::<Vec<_>>();
+    assert_eq!(result[0].as_bytes(), expected);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_label_encoder_packs_int16_keys_and_values() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let raw16 = |data: &[i16]| {
+        data.iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let raw64 = |data: &[i64]| {
+        data.iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let floats = |data: &[f64]| {
+        data.iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let keys16 = raw16(&[i16::MIN, -1, 7, i16::MIN]);
+    let vals16 = raw16(&[1, i16::MIN, i16::MAX, 12]);
+    let in16 = raw16(&[i16::MIN, -1, 7, 0, i16::MIN]);
+    let out16 = raw16(&[12, i16::MIN, i16::MAX, -23, 12]);
+    for (key_type, value_type, keys, values, default, input, expected) in [
+        (
+            DataType::Int16,
+            DataType::Int16,
+            keys16.clone(),
+            vals16.clone(),
+            raw16(&[-23]),
+            in16.clone(),
+            out16.clone(),
+        ),
+        (
+            DataType::Int16,
+            DataType::Int64,
+            keys16,
+            raw64(&[15, i64::MAX, i64::MIN + 7, i64::MAX - 1]),
+            raw64(&[-23]),
+            in16,
+            raw64(&[i64::MAX - 1, i64::MAX, i64::MIN + 7, -23, i64::MAX - 1]),
+        ),
+        (
+            DataType::Float64,
+            DataType::Int16,
+            floats(&[-0.0, f64::NAN, 4.0, 0.0]),
+            vals16,
+            raw16(&[-23]),
+            floats(&[-0.0, f64::from_bits(0xfff8_0000_0000_0007), 4.0, 99.0, 0.0]),
+            out16,
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 4);
+        let count = Dim::Symbolic(graph.intern_symbol("count"));
+        let x = graph.create_named_value("x", key_type, vec![count]);
+        let y = graph.create_named_value("y", value_type, vec![count]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        for (name, dtype, len, bytes) in [
+            ("keys_tensor", key_type, 4, keys),
+            ("values_tensor", value_type, 4, values),
+            ("default_tensor", value_type, 1, default),
+        ] {
+            node.attributes.insert(
+                name.into(),
+                Attribute::Tensor(TensorData::from_raw(dtype, vec![len], bytes)),
+            );
+        }
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        for count in [1, 4, 5, 0, 5] {
+            let x = Tensor::from_raw(
+                key_type,
+                vec![count],
+                &input[..count * key_type.byte_size()],
+            )?;
+            let result = session.run(&[("x", &x)])?;
+            assert_eq!(result[0].dtype, value_type);
+            assert_eq!(result[0].shape, [count]);
+            assert_eq!(
+                result[0].as_bytes(),
+                &expected[..count * value_type.byte_size()],
+                "{key_type:?} -> {value_type:?}, {count} elements"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]

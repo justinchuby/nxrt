@@ -4,10 +4,14 @@ use nxrt_ep_api::abi::{
     PLUGIN_FUSED_OP, PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition,
     PluginPartitionArtifact,
 };
-use nxrt_ir::{DataType, DeviceType, Graph, Node, NodeId, static_shape};
+use nxrt_ir::{Attribute, DataType, DeviceType, Graph, Node, NodeId, static_shape};
 use nxrt_session::{DevicePreference, InferenceSession, SessionBuilder, SessionError, Tensor};
 use prost::Message;
 
+#[path = "support/half_tree.rs"]
+mod half_tree;
+#[path = "support/legacy_ml_classifier.rs"]
+mod legacy_ml_classifier;
 #[path = "support/trusted_amdgpu_rotary.rs"]
 mod rotary;
 
@@ -135,6 +139,1102 @@ fn standard_opset_conversion_routes_legacy_matmul_to_the_rocm_plugin()
             .build(),
         Err(SessionError::OpsetConversion { diagnostics }) if diagnostics.contains("unsupported after conversion")
     ));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_opset_conversion_routes_calibrated_svm_classification_to_the_rocm_plugin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Int32, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Int64, static_shape([2]));
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([2, 5]));
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.add_output(z);
+    let labels = [i64::MIN + 7, (1 << 53) + 1, -17, 0, i64::MAX - 3];
+    let probabilities = [0.10f32, 0.20, 0.30, 0.25, 0.15];
+    let offsets = probabilities
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &p_i)| {
+            probabilities[i + 1..]
+                .iter()
+                .map(move |&p_j| (p_j / p_i).ln())
+        })
+        .collect();
+    let mut node = Node::new(NodeId(0), "SVMClassifier", vec![Some(x)], vec![y, z]);
+    node.set_domain("ai.onnx.ml");
+    for (name, value) in [
+        ("classlabels_ints", Attribute::Ints(labels.to_vec())),
+        ("coefficients", Attribute::Floats(vec![1.0; 4])),
+        ("support_vectors", Attribute::Floats(vec![1.0])),
+        ("vectors_per_class", Attribute::Ints(vec![1, 0, 0, 0, 0])),
+        ("rho", Attribute::Floats(vec![0.0; 10])),
+        ("prob_a", Attribute::Floats(vec![0.0; 10])),
+        ("prob_b", Attribute::Floats(offsets)),
+    ] {
+        node.attributes.insert(name.into(), value);
+    }
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("compiled ROCm partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let bytes = [1i32, -1].map(i32::to_le_bytes).concat();
+    let x = Tensor::from_raw(DataType::Int32, vec![2, 1], &bytes)?;
+    let output = session.run(&[("x", &x)])?;
+    assert_eq!(output[0].to_vec_i64(), [labels[0], labels[4]]);
+    assert_eq!(output[1].shape, [2, 5]);
+    let scores = output[1].to_vec_f32();
+    for row in scores.chunks_exact(5) {
+        for (&actual, expected) in row.iter().zip(probabilities) {
+            assert!((actual - expected).abs() < 0.004, "{row:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_opset_conversion_routes_svm_regression_to_the_rocm_plugin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([3, 1]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), "SVMRegressor", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    for (name, value) in [
+        ("coefficients", Attribute::Floats(vec![0.75, -0.25])),
+        ("n_supports", Attribute::Int(2)),
+        ("support_vectors", Attribute::Floats(vec![1.0, -2.0])),
+        ("kernel_type", Attribute::String("POLY".into())),
+        ("kernel_params", Attribute::Floats(vec![0.5, 0.25, 3.0])),
+        ("rho", Attribute::Floats(vec![-0.25])),
+        ("post_transform", Attribute::String("LOGISTIC".into())),
+    ] {
+        node.attributes.insert(name.into(), value);
+    }
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("compiled ROCm partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let features = [-1.0f32, 0.0, 2.0];
+    let x = Tensor::from_f32(&[3, 1], &features)?;
+    let scores = session.run(&[("x", &x)])?[0].to_vec_f32();
+    for (actual, feature) in scores.iter().zip(features) {
+        let score = 0.75 * (0.5 * feature + 0.25).powi(3) - 0.25 * (-feature + 0.25).powi(3) - 0.25;
+        let expected = 1.0 / (1.0 + (-score).exp());
+        assert!((actual - expected).abs() <= 1e-6, "{scores:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_opset_conversion_routes_linear_classification_to_the_rocm_plugin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Int64, static_shape([2]));
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([2, 3]));
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.add_output(z);
+    let mut node = Node::new(NodeId(0), "LinearClassifier", vec![Some(x)], vec![y, z]);
+    node.set_domain("ai.onnx.ml");
+    for (name, value) in [
+        (
+            "coefficients",
+            Attribute::Floats(vec![-1000.0, -1001.0, 0.0]),
+        ),
+        (
+            "classlabels_ints",
+            Attribute::Ints(vec![i64::MIN, i64::MAX, (1 << 53) + 1]),
+        ),
+        ("post_transform", Attribute::String("SOFTMAX_ZERO".into())),
+    ] {
+        node.attributes.insert(name.into(), value);
+    }
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("compiled ROCm partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let x = Tensor::from_f32(&[2, 1], &[1.0, -1.0])?;
+    let outputs = session.run(&[("x", &x)])?;
+    assert_eq!(outputs[0].to_vec_i64(), [(1 << 53) + 1, i64::MAX]);
+    let scores = outputs[1].to_vec_f32();
+    for (actual, expected) in
+        scores
+            .iter()
+            .zip([0.731_058_6, 0.268_941_4, 0., 0.268_941_4, 0.731_058_6, 0.])
+    {
+        assert!((actual - expected).abs() < 1e-6, "{scores:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_opset_conversion_routes_linear_regression_to_the_rocm_plugin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), "LinearRegressor", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    for (name, value) in [
+        (
+            "coefficients",
+            Attribute::Floats(vec![1.0, -1.0, -1.0, 1.0]),
+        ),
+        ("intercepts", Attribute::Floats(vec![0.25, 2.0])),
+        ("targets", Attribute::Int(2)),
+        ("post_transform", Attribute::String("SOFTMAX".into())),
+    ] {
+        node.attributes.insert(name.into(), value);
+    }
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("compiled ROCm partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let bytes = [16_777_217.0f64, 16_777_216.0]
+        .map(f64::to_le_bytes)
+        .concat();
+    let x = Tensor::from_raw(DataType::Float64, vec![2], &bytes)?;
+    let outputs = session.run(&[("x", &x)])?;
+    assert_eq!(outputs[0].shape, [1, 2]);
+    let scores = outputs[0].to_vec_f32();
+    assert!((scores[0] - 0.562_176_5).abs() <= 1e-6, "{scores:?}");
+    assert!((scores[0] + scores[1] - 1.0).abs() <= 1e-6, "{scores:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_opset_conversion_routes_feature_vectorizer_to_the_rocm_plugin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let a = graph.create_named_value("a", DataType::Int64, static_shape([2, 3]));
+    let b = graph.create_named_value("b", DataType::Int64, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 5]));
+    graph.add_input(a);
+    graph.add_input(b);
+    graph.add_output(y);
+    let mut node = Node::new(
+        NodeId(0),
+        "FeatureVectorizer",
+        vec![Some(a), Some(b)],
+        vec![y],
+    );
+    node.set_domain("ai.onnx.ml");
+    node.attributes
+        .insert("inputdimensions".into(), Attribute::Ints(vec![2, 3]));
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("compiled ROCm partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let a = Tensor::from_i64(&[2, 3], &[16_777_217, -2, 999, 4, 5, 998])?;
+    let b = Tensor::from_i64(&[2, 1], &[7, 8])?;
+    let outputs = session.run(&[("a", &a), ("b", &b)])?;
+    assert_eq!(outputs[0].shape, [2, 5]);
+    assert_eq!(
+        outputs[0].to_vec_f32(),
+        [16_777_216., -2., 7., 0., 0., 4., 5., 8., 0., 0.]
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_opset_conversion_routes_feature_extraction_to_the_rocm_plugin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([3]));
+    let indices = graph.create_named_value("indices", DataType::Int64, static_shape([2, 2]));
+    let y = graph.create_named_value("y", DataType::Float64, static_shape([1, 4]));
+    graph.add_input(x);
+    graph.add_input(indices);
+    graph.add_output(y);
+    let mut node = Node::new(
+        NodeId(0),
+        "ArrayFeatureExtractor",
+        vec![Some(x), Some(indices)],
+        vec![y],
+    );
+    node.set_domain("ai.onnx.ml");
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("compiled ROCm partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let bits = [
+        0x8000_0000_0000_0000u64,
+        0x7ff8_0000_0000_0042,
+        0x3ff0_0000_0000_0000,
+    ];
+    let input = Tensor::from_raw(
+        DataType::Float64,
+        vec![3],
+        &bits.map(u64::to_le_bytes).concat(),
+    )?;
+    let good = Tensor::from_i64(&[2, 2], &[1, 0, 1, 2])?;
+    let outputs = session.run(&[("x", &input), ("indices", &good)])?;
+    assert_eq!(outputs[0].shape, [1, 4]);
+    assert_eq!(
+        outputs[0].as_bytes(),
+        [bits[1], bits[0], bits[1], bits[2]]
+            .map(u64::to_le_bytes)
+            .concat()
+    );
+    let bad = Tensor::from_i64(&[2, 2], &[0, 1, -1, 2])?;
+    let error = session
+        .run(&[("x", &input), ("indices", &bad)])
+        .expect_err("indices must never wrap around the feature axis");
+    assert!(error.to_string().contains("outside 0..3"), "{error}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_opset_conversion_routes_one_hot_to_the_rocm_plugin() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([2, 3]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3, 5]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), "OneHotEncoder", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes.insert(
+        "cats_int64s".into(),
+        Attribute::Ints(vec![-2, i64::MIN, -2, i64::MAX, 0]),
+    );
+    let node_id = graph.insert_node(node);
+    let build = |graph| {
+        InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .option("opset_conversion", "strict")
+            .build()
+    };
+    let mut session = build(graph.clone())?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("compiled ROCm partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let edge = 9_223_372_036_854_775_808.0f64;
+    let bytes = [-2.9, -edge, edge, -0.5, f64::NAN, f64::NEG_INFINITY]
+        .map(f64::to_le_bytes)
+        .concat();
+    let x = Tensor::from_raw(DataType::Float64, vec![2, 3], &bytes)?;
+    let outputs = session.run(&[("x", &x)])?;
+    let mut expected = [0.0f32; 30];
+    expected[2] = 1.0;
+    expected[6] = 1.0;
+    expected[19] = 1.0;
+    assert_eq!(outputs[0].shape, [2, 3, 5]);
+    assert_eq!(outputs[0].to_vec_f32(), expected);
+    graph
+        .node_mut(node_id)
+        .attributes_mut()
+        .insert("zeros".into(), Attribute::Int(0));
+    let mut session = build(graph)?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let good = [-2.9, -edge, -0.5, 0.0, -edge, -2.0]
+        .map(f64::to_le_bytes)
+        .concat();
+    let good = Tensor::from_raw(DataType::Float64, vec![2, 3], &good)?;
+    let outputs = session.run(&[("x", &good)])?;
+    let mut expected = [0.0f32; 30];
+    for (row, column) in [2, 1, 4, 4, 1, 2].into_iter().enumerate() {
+        expected[row * 5 + column] = 1.0;
+    }
+    assert_eq!(outputs[0].to_vec_f32(), expected);
+    let error = session
+        .run(&[("x", &x)])
+        .expect_err("zeros=0 rejects unknown categories");
+    assert!(
+        error.to_string().contains("unknown category with zeros=0"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_opset_conversion_routes_label_lookup_to_the_rocm_plugin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 2);
+    let x = graph.create_named_value("x", DataType::Int64, static_shape([4]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut label = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+    label.set_domain("ai.onnx.ml");
+    label.attributes.insert(
+        "keys_int64s".into(),
+        Attribute::Ints(vec![i64::MAX, i64::MIN, 7]),
+    );
+    label.attributes.insert(
+        "values_floats".into(),
+        Attribute::Floats(vec![1.0, -2.0, 3.0]),
+    );
+    graph.insert_node(label);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let node = session.graph().nodes().values().next().unwrap();
+    let artifact = node
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("compiled ROCm partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let x = Tensor::from_i64(&[4], &[i64::MIN, 7, 0, i64::MAX])?;
+    let result = session.run(&[("x", &x)])?;
+    assert_eq!(
+        result[0]
+            .to_vec_f32()
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>(),
+        [-2.0f32, 3.0, -0.0, 1.0].map(f32::to_bits),
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_opset_conversion_routes_tree_regression_to_the_rocm_plugin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([3, 2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0, 0, 0]),
+        ("nodes_nodeids", vec![0, 3, 4]),
+        ("nodes_featureids", vec![0, 0, 0]),
+        ("nodes_truenodeids", vec![3, 0, 0]),
+        ("nodes_falsenodeids", vec![4, 0, 0]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0]),
+        ("target_treeids", vec![0, 0]),
+        ("target_nodeids", vec![3, 4]),
+        ("target_ids", vec![0, 1]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(2));
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Strings(
+            ["BRANCH_LEQ", "LEAF", "LEAF"]
+                .map(|s| s.as_bytes().to_vec())
+                .into(),
+        ),
+    );
+    tree.attributes.insert(
+        "nodes_values".into(),
+        Attribute::Floats(vec![0.5, 0.0, 0.0]),
+    );
+    tree.attributes
+        .insert("target_weights".into(), Attribute::Floats(vec![-2.0, 4.0]));
+    let input = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN])?;
+    for transform in ["NONE", "SOFTMAX"] {
+        let mut graph = graph.clone();
+        let mut tree = tree.clone();
+        tree.attributes.insert(
+            "post_transform".into(),
+            Attribute::String(transform.as_bytes().to_vec()),
+        );
+        graph.insert_node(tree);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .option("opset_conversion", "strict")
+            .build()?;
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let node = session.graph().nodes().values().next().unwrap();
+        let artifact = node
+            .runtime_artifact::<PluginPartitionArtifact>()
+            .expect("compiled ROCm tree partition");
+        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+        let scores = session.run(&[("x", &input)])?[0].to_vec_f32();
+        if transform == "NONE" {
+            assert_eq!(scores, [-2.0, 0.0, 0.0, 4.0, -2.0, 0.0]);
+        } else {
+            assert_eq!(scores.len(), 6);
+            for (row, gap) in scores.chunks_exact(2).zip([2.0f32, 4.0, 2.0]) {
+                let expected = 1.0 / (1.0 + gap.exp());
+                assert!((row[0] - expected).abs() <= 1.0e-6);
+                assert!((row[0] + row[1] - 1.0).abs() <= 1.0e-6);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_fp64_tree_ensemble_keeps_double_scores_on_rocm() -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([3, 1]));
+    let y = graph.create_named_value("y", DataType::Float64, static_shape([3, 1]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut tree = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(1));
+    for (name, data) in [
+        ("tree_roots", vec![0]),
+        ("nodes_featureids", vec![0]),
+        ("nodes_truenodeids", vec![0]),
+        ("nodes_falsenodeids", vec![1]),
+        ("nodes_trueleafs", vec![1]),
+        ("nodes_falseleafs", vec![1]),
+        ("nodes_missing_value_tracks_true", vec![1]),
+        ("leaf_targetids", vec![0, 0]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    let threshold = f64::from_bits(1.0f64.to_bits() + 1);
+    let next = f64::from_bits(threshold.to_bits() + 1);
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+            DataType::Uint8,
+            vec![1],
+            vec![0],
+        )),
+    );
+    let bytes = |values: &[f64]| {
+        values
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    for (key, values) in [
+        ("nodes_splits", &[threshold][..]),
+        ("leaf_weights", &[16_777_217.0, next][..]),
+    ] {
+        tree.attributes.insert(
+            key.into(),
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Float64,
+                vec![values.len()],
+                bytes(values),
+            )),
+        );
+    }
+    graph.insert_node(tree);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .build()?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    let partition = session.graph().nodes().values().next().unwrap();
+    let artifact = partition
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("compiled ROCm tree partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let input = Tensor::from_raw(
+        DataType::Float64,
+        vec![3, 1],
+        &bytes(&[threshold, next, f64::NAN]),
+    )?;
+    let output = session.run(&[("x", &input)])?;
+    assert_eq!(
+        output[0].as_bytes(),
+        bytes(&[16_777_217.0, next, 16_777_217.0])
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_fp64_legacy_average_converts_and_runs_on_rocm() -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 13);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([3, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([3, 1]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0, 0, 0, 1]),
+        ("nodes_nodeids", vec![0, 1, 2, 0]),
+        ("nodes_featureids", vec![0, 0, 0, 0]),
+        ("nodes_truenodeids", vec![1, 0, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0, 0]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0, 0]),
+        ("target_treeids", vec![0, 0, 0, 1]),
+        ("target_nodeids", vec![1, 1, 2, 0]),
+        ("target_ids", vec![0, 0, 0, 0]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    let threshold = f64::from_bits(1.0f64.to_bits() + 1);
+    let next = f64::from_bits(threshold.to_bits() + 1);
+    let bytes = |values: &[f64]| {
+        values
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    for (key, values) in [
+        ("nodes_values_as_tensor", &[threshold, 0.0, 0.0, 0.0][..]),
+        (
+            "target_weights_as_tensor",
+            &[16_777_217.0, 0.5, 3.0, 4.0][..],
+        ),
+        ("base_values_as_tensor", &[0.25][..]),
+    ] {
+        tree.attributes.insert(
+            key.into(),
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Float64,
+                vec![values.len()],
+                bytes(values),
+            )),
+        );
+    }
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(1));
+    tree.attributes.insert(
+        "aggregate_function".into(),
+        Attribute::String(b"AVERAGE".to_vec()),
+    );
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Strings(
+            ["BRANCH_LEQ", "LEAF", "LEAF", "LEAF"]
+                .map(|s| s.as_bytes().to_vec())
+                .into(),
+        ),
+    );
+    graph.insert_node(tree);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import(""), Some(29));
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    for partition in session.graph().nodes().values() {
+        let artifact = partition
+            .runtime_artifact::<PluginPartitionArtifact>()
+            .expect("compiled ROCm partition");
+        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    }
+    let input = Tensor::from_raw(
+        DataType::Float64,
+        vec![3, 1],
+        &bytes(&[threshold, next, f64::NAN]),
+    )?;
+    let output = session.run(&[("x", &input)])?;
+    assert_eq!(output[0].to_vec_f32(), [8_388_611.0, 3.75, 8_388_611.0]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_fp64_legacy_score_transforms_convert_and_run_without_host_fallback_on_rocm()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0; 3]),
+        ("nodes_nodeids", vec![0, 1, 2]),
+        ("nodes_featureids", vec![0; 3]),
+        ("nodes_truenodeids", vec![1, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0]),
+        ("target_treeids", vec![0; 4]),
+        ("target_nodeids", vec![1, 1, 2, 2]),
+        ("target_ids", vec![0, 1, 0, 1]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes.extend([
+        ("n_targets".into(), Attribute::Int(2)),
+        ("nodes_values".into(), Attribute::Floats(vec![0.0; 3])),
+        (
+            "nodes_modes".into(),
+            Attribute::Strings(
+                ["BRANCH_LEQ", "LEAF", "LEAF"]
+                    .map(|s| s.as_bytes().to_vec())
+                    .into(),
+            ),
+        ),
+    ]);
+    let high = (1_u64 << 53) as f64;
+    let large = (1_u64 << 25) as f64;
+    let p = 1.0 / (1.0 + 2.5f32.exp());
+    let masked_p = 1.0 / (1.0 + 1.125f32.exp());
+    for (transform, weights, base, expected) in [
+        (
+            "SOFTMAX",
+            [high, high.next_up(), 0.0, 2.0],
+            Some([0.0, 0.5]),
+            vec![0.5, 0.5, p, 1.0 - p],
+        ),
+        (
+            "LOGISTIC",
+            [large, -large, large + 31.0, -large - 28.0],
+            Some([-large - 32.0, large + 30.0]),
+            vec![
+                0.0,
+                1.0,
+                1.0 - 1.0 / (1.0 + (-1.0f32).exp()),
+                1.0 / (1.0 + (-2.0f32).exp()),
+            ],
+        ),
+        (
+            "SOFTMAX_ZERO",
+            [large, large + 1.0, 16.0, 17.125],
+            None,
+            vec![0.5, 0.5, 0.0, masked_p, 1.0 - masked_p, 0.0],
+        ),
+        (
+            "PROBIT",
+            [f64::from(0.5f32.next_up()), 0.25, 0.5, 0.75],
+            None,
+            vec![0.0, -0.674_574_2, 0.0, 0.674_574_2],
+        ),
+    ] {
+        let mut graph = graph.clone();
+        let mut tree = tree.clone();
+        let targets = expected.len() / 2;
+        graph.value_mut(y).set_shape(static_shape([2, targets]));
+        tree.attributes
+            .insert("n_targets".into(), Attribute::Int(targets as i64));
+        for (key, values) in std::iter::once(("target_weights_as_tensor", weights.as_slice()))
+            .chain(
+                base.as_ref()
+                    .map(|base| ("base_values_as_tensor", base.as_slice())),
+            )
+        {
+            tree.attributes.insert(
+                key.into(),
+                Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                    DataType::Float64,
+                    vec![values.len()],
+                    values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                )),
+            );
+        }
+        tree.attributes
+            .insert("post_transform".into(), Attribute::String(transform.into()));
+        graph.insert_node(tree);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .option("opset_conversion", "strict")
+            .build()?;
+        assert_eq!(session.graph().opset_import(""), Some(29));
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let partitions = session.graph().nodes();
+        assert!(!partitions.is_empty());
+        for partition in partitions.values() {
+            let artifact = partition
+                .runtime_artifact::<PluginPartitionArtifact>()
+                .expect("all converted operators must run on ROCm");
+            assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+        }
+        let x = Tensor::from_raw(
+            DataType::Float64,
+            vec![2, 1],
+            &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
+        )?;
+        let result = session.run(&[("x", &x)])?;
+        let scores = result[0].to_vec_f32();
+        assert_eq!(result[0].shape, [2, targets]);
+        for (index, (&actual, want)) in scores.iter().zip(expected).enumerate() {
+            assert!(
+                if want == 0.0 || (index < targets && transform != "PROBIT") {
+                    actual.to_bits() == want.to_bits()
+                } else {
+                    (actual - want).abs() <= 1e-6
+                },
+                "{transform}: {actual} != {want}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_fp64_legacy_classifier_runs_exact_label_selection_on_rocm()
+-> Result<(), Box<dyn std::error::Error>> {
+    legacy_ml_classifier::check_converted_classifier(strict_rocm_ml_session)
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_float16_tree_rounds_scores_on_rocm() -> Result<(), Box<dyn std::error::Error>> {
+    half_tree::check_half_tree(strict_rocm_ml_session)
+}
+
+fn strict_rocm_ml_session(graph: Graph) -> Result<InferenceSession, Box<dyn std::error::Error>> {
+    let session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    for partition in session.graph().nodes().values() {
+        let artifact = partition
+            .runtime_artifact::<PluginPartitionArtifact>()
+            .expect("all converted operators must run on ROCm");
+        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    }
+    Ok(session)
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn argmax_fp64_keeps_tie_order_and_strided_axis_on_rocm() -> Result<(), Box<dyn std::error::Error>>
+{
+    let high = 1.0f64.next_up();
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 3, 2],
+        &[
+            high,
+            f64::NAN,
+            1.0,
+            7.0,
+            high,
+            8.0,
+            f64::NAN,
+            3.0,
+            3.0,
+            3.0,
+            4.0,
+            2.0,
+        ]
+        .map(f64::to_le_bytes)
+        .concat(),
+    )?;
+    for (last, expected) in [(0, [0, 0, 0, 0]), (1, [2, 0, 0, 1])] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let input = graph.create_named_value("x", DataType::Float64, static_shape([2, 3, 2]));
+        let output = graph.create_named_value("y", DataType::Int64, static_shape([2, 2]));
+        graph.set_inputs(vec![input]);
+        graph.set_outputs(vec![output]);
+        let mut argmax = Node::new(NodeId(0), "ArgMax", vec![Some(input)], vec![output]);
+        argmax.attributes.extend([
+            ("axis".into(), Attribute::Int(-2)),
+            ("keepdims".into(), Attribute::Int(0)),
+            ("select_last_index".into(), Attribute::Int(last)),
+        ]);
+        graph.insert_node(argmax);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .option("opset_conversion", "strict")
+            .build()?;
+        assert!(session.execution_provider_fallback_report().is_none());
+        let result = session.run(&[("x", &x)])?;
+        assert_eq!(result[0].shape, [2, 2]);
+        assert_eq!(result[0].to_vec_i64(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn softmax_fp64_reduces_the_strided_axis_and_writes_every_output_on_rocm()
+-> Result<(), Box<dyn std::error::Error>> {
+    let width = 257;
+    let shape = [2, width, 2];
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape(shape));
+    let y = graph.create_named_value("y", DataType::Float64, static_shape(shape));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut softmax = Node::new(NodeId(0), "Softmax", vec![Some(x)], vec![y]);
+    softmax.attributes.insert("axis".into(), Attribute::Int(-2));
+    graph.insert_node(softmax);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    let large = (1_u64 << 53) as f64;
+    let mut logits = Vec::new();
+    for row in 0..2 {
+        for column in 0..width {
+            logits.push(large + 2.0 * (column % 7) as f64);
+            logits.push(if row == 0 {
+                f64::NEG_INFINITY
+            } else if column == 193 {
+                f64::NAN
+            } else {
+                0.0
+            });
+        }
+    }
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        shape.to_vec(),
+        &logits
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )?;
+    let result = session.run(&[("x", &x)])?;
+    assert_eq!(result[0].shape, shape);
+    assert_eq!(result[0].dtype, DataType::Float64);
+    let denominator: f64 = (0..width)
+        .map(|i| (2.0 * (i % 7) as f64 - 12.0).exp())
+        .sum();
+    for (i, bits) in result[0].as_bytes().chunks_exact(8).enumerate() {
+        let got = f64::from_le_bytes(bits.try_into()?);
+        if i % 2 == 1 {
+            assert!(got.is_nan(), "invalid slice index {i}: {got}");
+        } else {
+            let expected = (logits[i] - (large + 12.0)).exp() / denominator;
+            assert!(
+                (got - expected).abs() <= 1e-14 * expected,
+                "{got} != {expected}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_opset_upgrade_executes_preprocessing_chain_on_rocm() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut input = x;
+    for (name, attributes) in [
+        (
+            "Imputer",
+            vec![
+                ("imputed_value_floats", Attribute::Floats(vec![3.0, 4.0])),
+                ("replaced_value_float", Attribute::Float(f32::NAN)),
+            ],
+        ),
+        (
+            "Scaler",
+            vec![
+                ("offset", Attribute::Floats(vec![1.0])),
+                ("scale", Attribute::Floats(vec![2.0])),
+            ],
+        ),
+        (
+            "Normalizer",
+            vec![("norm", Attribute::String(b"L1".to_vec()))],
+        ),
+        ("Binarizer", vec![("threshold", Attribute::Float(0.5))]),
+    ] {
+        let output = if name == "Binarizer" {
+            y
+        } else {
+            graph.create_value(DataType::Float32, static_shape([2, 2]))
+        };
+        let mut node = Node::new(NodeId(0), name, vec![Some(input)], vec![output]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes
+            .extend(attributes.into_iter().map(|(key, attr)| (key.into(), attr)));
+        graph.insert_node(node);
+        input = output;
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    for partition in session.graph().nodes().values() {
+        let artifact = partition
+            .runtime_artifact::<PluginPartitionArtifact>()
+            .expect("compiled ROCm partition");
+        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    }
+    let x = Tensor::from_f32(&[2, 2], &[f32::NAN, 1.0, 1.0, f32::NAN])?;
+    assert_eq!(
+        session.run(&[("x", &x)])?[0].to_vec_f32(),
+        [1.0, 0.0, 0.0, 1.0]
+    );
     Ok(())
 }
 
@@ -958,6 +2058,268 @@ fn strict_symbolic_rocm_routes_rms_norm_with_resident_initializers()
                 "B={b} S={s} at {i}: {got} vs CPU {want}"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn strict_rocm_group_norm_uses_declared_stash_before_float64_affine()
+-> Result<(), Box<dyn std::error::Error>> {
+    let make_double = |shape, values: &[f64]| {
+        let bytes: Vec<_> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+        Tensor::from_raw(DataType::Float64, shape, &bytes)
+    };
+    let x = make_double(
+        vec![1, 4, 1],
+        &[16_777_216.0, 16_777_217.0, 16_777_216.0, 16_777_217.0],
+    )?;
+    for (opset, expected) in [
+        (18, [-1.25, 0.75, 16_777_215.5, 16_777_218.5]),
+        (29, [-0.25, -0.25, 16_777_217.0, 16_777_217.0]),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", opset);
+        let (scale, bias): (&[f64], &[f64]) = if opset == 18 {
+            (&[2.0, 3.0], &[-0.25, 16_777_217.0])
+        } else {
+            (
+                &[2.0, 2.0, 3.0, 3.0],
+                &[-0.25, -0.25, 16_777_217.0, 16_777_217.0],
+            )
+        };
+        let input = graph.create_named_value("x", DataType::Float64, static_shape([1, 4, 1]));
+        let scale_id =
+            graph.create_named_value("scale", DataType::Float64, static_shape([scale.len()]));
+        let bias_id =
+            graph.create_named_value("bias", DataType::Float64, static_shape([bias.len()]));
+        let y = graph.create_named_value("y", DataType::Float64, static_shape([1, 4, 1]));
+        graph.set_inputs(vec![input, scale_id, bias_id]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(
+            NodeId(0),
+            "GroupNormalization",
+            vec![Some(input), Some(scale_id), Some(bias_id)],
+            vec![y],
+        );
+        node.attributes
+            .insert("num_groups".into(), Attribute::Int(2));
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(0.75));
+        graph.insert_node(node);
+        let mut rocm = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("optimization", "none")
+            .option("opset_conversion", "strict")
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .build()?;
+        assert_eq!(rocm.graph().opset_import(""), Some(29));
+        assert!(rocm.execution_provider_fallback_report().is_none());
+        assert!(
+            rocm.graph()
+                .nodes()
+                .values()
+                .all(|node| node.op_type == PLUGIN_FUSED_OP)
+        );
+        let scale = make_double(vec![scale.len()], scale)?;
+        let bias = make_double(vec![bias.len()], bias)?;
+        let output = rocm.run(&[("x", &x), ("scale", &scale), ("bias", &bias)])?;
+        assert_eq!(
+            output[0].as_bytes(),
+            expected.map(f64::to_le_bytes).concat(),
+            "opset {opset}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn strict_rocm_gather_preserves_bits_and_rejects_bad_indices()
+-> Result<(), Box<dyn std::error::Error>> {
+    let data = Tensor::from_raw(
+        DataType::Uint16,
+        vec![2, 3, 2],
+        &[u16::MAX, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            .map(u16::to_le_bytes)
+            .concat(),
+    )?;
+    for (dtype, invalid) in [
+        (DataType::Int32, i64::from(i32::MIN)),
+        (DataType::Int64, i64::MIN),
+    ] {
+        let make_indices = |values: [i64; 4]| {
+            let bytes = if dtype == DataType::Int32 {
+                values.map(|x| (x as i32).to_le_bytes()).concat()
+            } else {
+                values.map(i64::to_le_bytes).concat()
+            };
+            Tensor::from_raw(dtype, vec![2, 2], &bytes)
+        };
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let x = graph.create_named_value("x", DataType::Uint16, static_shape([2, 3, 2]));
+        let indices = graph.create_named_value("indices", dtype, static_shape([2, 2]));
+        let y = graph.create_named_value("y", DataType::Uint16, static_shape([2, 2, 2, 2]));
+        graph.set_inputs(vec![x, indices]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "Gather", vec![Some(x), Some(indices)], vec![y]);
+        node.attributes.insert("axis".into(), Attribute::Int(-2));
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .option("optimization", "none")
+            .option("opset_conversion", "strict")
+            .build()?;
+        assert!(session.execution_provider_fallback_report().is_none());
+        assert_eq!(
+            session.graph().nodes().values().next().unwrap().op_type,
+            PLUGIN_FUSED_OP
+        );
+        let indices = make_indices([-1, 0, 0, 1])?;
+        let output = session.run(&[("x", &data), ("indices", &indices)])?;
+        assert_eq!(output[0].shape, [2, 2, 2, 2]);
+        assert_eq!(
+            output[0].as_bytes(),
+            [
+                4,
+                5,
+                u16::MAX,
+                1,
+                u16::MAX,
+                1,
+                2,
+                3,
+                10,
+                11,
+                6,
+                7,
+                6,
+                7,
+                8,
+                9
+            ]
+            .map(u16::to_le_bytes)
+            .concat()
+        );
+        let indices = make_indices([0, 0, 0, invalid])?;
+        let error = session
+            .run(&[("x", &data), ("indices", &indices)])
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("out of range for axis dim 3"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn strict_rocm_group_norm_preserves_float16_and_bfloat16_stashes()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (opset, dtype, stash, values) in [
+        (18, DataType::Float16, None, [0.0, 300.0, -300.0, 0.0]),
+        (18, DataType::BFloat16, None, [16.0, 17.0, -17.0, -16.0]),
+        (
+            29,
+            DataType::Float64,
+            Some(10),
+            [
+                1.000_488_281_25f64.next_up(),
+                1.0,
+                -1.0,
+                -1.000_488_281_25f64.next_up(),
+            ],
+        ),
+        (
+            29,
+            DataType::Float64,
+            Some(16),
+            [
+                1.003_906_25f64.next_up(),
+                1.0,
+                -1.0,
+                -1.003_906_25f64.next_up(),
+            ],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", opset);
+        let x = graph.create_named_value("x", dtype, static_shape([1, 2, 2]));
+        let scale = graph.create_named_value("scale", dtype, static_shape([2]));
+        let bias = graph.create_named_value("bias", dtype, static_shape([2]));
+        let y = graph.create_named_value("y", dtype, static_shape([1, 2, 2]));
+        graph.set_inputs(vec![x, scale, bias]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(
+            NodeId(0),
+            "GroupNormalization",
+            vec![Some(x), Some(scale), Some(bias)],
+            vec![y],
+        );
+        node.attributes
+            .insert("num_groups".into(), Attribute::Int(2));
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(0.75));
+        if let Some(stash) = stash {
+            node.attributes
+                .insert("stash_type".into(), Attribute::Int(stash));
+        }
+        graph.insert_node(node);
+        let mut cpu = InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .option("opset_conversion", "off")
+            .device(DevicePreference::Cpu)
+            .build()?;
+        let mut rocm = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("optimization", "none")
+            .option("opset_conversion", "strict")
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .build()?;
+        assert_eq!(rocm.graph().opset_import(""), Some(29));
+        assert!(rocm.execution_provider_fallback_report().is_none());
+        assert_eq!(rocm.graph().nodes().len(), 1);
+        assert_eq!(
+            rocm.graph().nodes().values().next().unwrap().op_type,
+            PLUGIN_FUSED_OP
+        );
+        let tensor = |shape, values: &[f64]| {
+            let bytes: Vec<_> = match dtype {
+                DataType::Float16 => values
+                    .iter()
+                    .flat_map(|&x| half::f16::from_f64(x).to_le_bytes())
+                    .collect(),
+                DataType::BFloat16 => values
+                    .iter()
+                    .flat_map(|&x| half::bf16::from_f64(x).to_le_bytes())
+                    .collect(),
+                _ => values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            };
+            Tensor::from_raw(dtype, shape, &bytes)
+        };
+        let x = tensor(vec![1, 2, 2], &values)?;
+        let scale = tensor(vec![2], &[1.0, 2.0])?;
+        let bias = tensor(vec![2], &[0.25, 0.5])?;
+        let feeds = [("x", &x), ("scale", &scale), ("bias", &bias)];
+        let expected = cpu.run(&feeds)?;
+        let output = rocm.run(&feeds)?;
+        assert_eq!(
+            output[0].as_bytes(),
+            expected[0].as_bytes(),
+            "{dtype:?} stash={stash:?}"
+        );
     }
     Ok(())
 }

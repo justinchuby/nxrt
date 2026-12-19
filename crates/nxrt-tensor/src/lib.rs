@@ -2,6 +2,7 @@
 
 mod error;
 pub mod input;
+pub mod map_sequence;
 mod owned_host_array;
 pub mod sequence;
 mod standalone_host;

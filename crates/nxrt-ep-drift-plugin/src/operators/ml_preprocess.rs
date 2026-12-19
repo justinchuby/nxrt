@@ -1,316 +1,153 @@
 use std::sync::{Arc, Mutex};
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use nxrt_ir::{Attribute, DataType, Node, Shape};
+use nxrt_ep_ops::ml_preprocess::{self, Imputation, IntegerThreshold, Norm, Operation};
+use nxrt_ir::{DataType, Node, Shape};
 
 use super::{
     Backend, DeviceGraph, as_static_shape, diagnostic,
     lowering_binary::ElementwiseOperation as Binary,
-    region::builder::{Api, Builder, ReductionPrimitive as Reduce, UnaryPrimitive as Unary, Value},
+    region::{
+        builder::{Api, Builder, ReductionPrimitive as Reduce, UnaryPrimitive as Unary, Value},
+        word_cast_shader::{ADD_BINARY64, F64_WORDS_TO_F32_BITS, MULTIPLY_BINARY64_BY_BINARY32},
+    },
     word_buffer::with_word_buffers,
 };
 
+#[path = "ml_preprocess/f64_normalize.rs"]
+mod f64_normalize;
+
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
-    node.domain() == "ai.onnx.ml"
-        && opset >= 1
-        && matches!(
-            node.op_type.as_str(),
-            "Binarizer" | "Normalizer" | "Scaler" | "Imputer"
-        )
+    ml_preprocess::matches(node, opset)
 }
 
-#[repr(i32)]
-#[derive(Clone, Copy)]
-enum Norm {
-    Max = 1,
-    L1,
-    L2,
-}
-
-enum Operation {
-    Binarizer(f32),
-    Normalizer(Norm),
-    Scaler { offset: Vec<f32>, scale: Vec<f32> },
-    Imputer(Imputation),
-}
-
-enum Imputation {
-    Float { sentinel: f32, values: Vec<f32> },
-    Integer { sentinel: i64, values: Vec<i64> },
-}
-
-impl Imputation {
-    fn count(&self) -> usize {
-        match self {
-            Self::Float { values, .. } => values.len(),
-            Self::Integer { values, .. } => values.len(),
+fn imputation_words(imputation: &Imputation, storage: i32) -> Vec<i32> {
+    match imputation {
+        Imputation::Float { values, .. } if storage == 3 => values
+            .iter()
+            .flat_map(|&value| wide_words(f64::from(value).to_bits()))
+            .collect(),
+        Imputation::Float { values, .. } => {
+            values.iter().map(|value| value.to_bits() as i32).collect()
         }
+        Imputation::Integer { values, .. } if storage == 2 => values
+            .iter()
+            .flat_map(|&value| wide_words(value as u64))
+            .collect(),
+        Imputation::Integer { values, .. } => values.iter().map(|&value| value as i32).collect(),
     }
+}
 
-    fn words(&self, storage: i32) -> Vec<i32> {
-        match self {
-            Self::Float { values, .. } => {
-                values.iter().map(|value| value.to_bits() as i32).collect()
-            }
-            Self::Integer { values, .. } if storage == 2 => values
-                .iter()
-                .flat_map(|&value| [value as i32, (value >> 32) as i32])
-                .collect(),
-            Self::Integer { values, .. } => values.iter().map(|&value| value as i32).collect(),
-        }
-    }
+fn wide_words(bits: u64) -> [i32; 2] {
+    [bits as i32, (bits >> 32) as i32]
 }
 
 fn failure(op: &str, reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ML Drift {op}: {reason}"))
 }
 
-impl Operation {
-    fn parse(node: &Node) -> Result<Self> {
-        let op = node.op_type.as_str();
-        let err = |reason| failure(op, reason);
-        if !matches!(node.inputs(), [Some(_)]) || !matches!(node.outputs(), [Some(_)]) {
-            return Err(err("expected exactly one input and one output"));
+fn geometry(
+    operation: &Operation,
+    op: &str,
+    dtype: DataType,
+    shape: &[usize],
+) -> Result<Option<[i32; 9]>> {
+    let dtype_code = match dtype {
+        DataType::Float32 => 0,
+        DataType::Int32 => 1,
+        DataType::Int64 if cfg!(target_endian = "little") => 2,
+        DataType::Float64 if cfg!(target_endian = "little") => 3,
+        _ => {
+            return Err(failure(
+                op,
+                format_args!(
+                    "expected FP32, INT32, or little-endian FP64/INT64 input, got {dtype:?}"
+                ),
+            ));
         }
-        let known = match op {
-            "Binarizer" => &["threshold"][..],
-            "Normalizer" => &["norm"][..],
-            "Imputer" => &[
-                "imputed_value_floats",
-                "imputed_value_int64s",
-                "replaced_value_float",
-                "replaced_value_int64",
-            ][..],
-            _ => &["offset", "scale"][..],
-        };
-        if let Some(name) = node
-            .attributes
-            .keys()
-            .find(|name| !known.contains(&name.as_str()))
-        {
-            return Err(failure(op, format_args!("unknown attribute {name}")));
-        }
-
-        match op {
-            "Binarizer" => match node.attr("threshold") {
-                None => Ok(Self::Binarizer(0.0)),
-                Some(Attribute::Float(value)) => Ok(Self::Binarizer(*value)),
-                _ => Err(err("threshold must be a float")),
-            },
-            "Normalizer" => {
-                let norm = match node.attr("norm") {
-                    None => "MAX",
-                    Some(value) => value.as_str().ok_or_else(|| err("norm must be a string"))?,
-                };
-                Ok(Self::Normalizer(match norm {
-                    "MAX" => Norm::Max,
-                    "L1" => Norm::L1,
-                    "L2" => Norm::L2,
-                    _ => {
-                        return Err(failure(
-                            op,
-                            format_args!("unsupported norm {norm:?}; expected MAX, L1 or L2"),
-                        ));
-                    }
-                }))
-            }
-            "Imputer" => {
-                let missing_float = node.attr("replaced_value_float");
-                let missing_int = node.attr("replaced_value_int64");
-                let imputation = match (
-                    node.attr("imputed_value_floats"),
-                    node.attr("imputed_value_int64s"),
-                ) {
-                    (Some(Attribute::Floats(values)), None)
-                        if !values.is_empty() && missing_int.is_none() =>
-                    {
-                        let sentinel = match missing_float {
-                            None => 0.0,
-                            Some(Attribute::Float(value)) => *value,
-                            _ => return Err(err("replaced_value_float must be a float")),
-                        };
-                        Imputation::Float {
-                            sentinel,
-                            values: values.clone(),
-                        }
-                    }
-                    (None, Some(Attribute::Ints(values)))
-                        if !values.is_empty() && missing_float.is_none() =>
-                    {
-                        let sentinel = match missing_int {
-                            None => 0,
-                            Some(Attribute::Int(value)) => *value,
-                            _ => return Err(err("replaced_value_int64 must be an integer")),
-                        };
-                        Imputation::Integer {
-                            sentinel,
-                            values: values.clone(),
-                        }
-                    }
-                    _ => {
-                        return Err(err(
-                            "specify one nonempty imputed value list and a matching optional replaced value",
-                        ));
-                    }
-                };
-                Ok(Self::Imputer(imputation))
-            }
-            _ => {
-                let list = |name, default| match node.attr(name) {
-                    None => Ok(vec![default]),
-                    Some(Attribute::Floats(values)) if !values.is_empty() => Ok(values.clone()),
-                    _ => Err(failure(
-                        op,
-                        format_args!("{name} must be a nonempty float list"),
-                    )),
-                };
-                Ok(Self::Scaler {
-                    offset: list("offset", 0.0)?,
-                    scale: list("scale", 1.0)?,
-                })
-            }
-        }
+    };
+    let features = shape.last().copied().unwrap_or(1);
+    operation.validate(dtype, shape.len(), Some(features))?;
+    // Binary64 norms visit a row in input order without partitioning its sum.
+    const MAX_SOFTWARE_NORM_WIDTH: usize = 65_536;
+    if dtype_code == 3
+        && matches!(operation, Operation::Normalizer(_))
+        && features > MAX_SOFTWARE_NORM_WIDTH
+    {
+        return Err(failure(
+            op,
+            format_args!(
+                "FP64 normalization width {features} exceeds the {MAX_SOFTWARE_NORM_WIDTH}-feature Metal limit; use a provider with wider native normalization"
+            ),
+        ));
     }
-
-    fn geometry(&self, op: &str, dtype: DataType, shape: &[usize]) -> Result<Option<[i32; 9]>> {
-        let dtype_code = match dtype {
-            DataType::Float32 => 0,
-            DataType::Int32 => 1,
-            DataType::Int64 if cfg!(target_endian = "little") => 2,
-            _ => {
-                return Err(failure(
-                    op,
-                    format_args!("expected FP32, INT32 or INT64 input, got {dtype:?}"),
-                ));
-            }
-        };
-        let mut descriptor = [0; 9];
-        descriptor[1] = dtype_code;
-        descriptor[0] = match self {
-            Self::Binarizer(threshold) => {
-                if dtype_code == 0 {
-                    descriptor[5] = threshold.to_bits() as i32;
-                } else {
-                    if !threshold.is_finite() || threshold.fract() != 0.0 {
-                        return Err(failure(
-                            op,
-                            "integer input requires a finite integral threshold",
-                        ));
-                    }
-                    // Compare against exact integers, including thresholds outside the input range.
-                    let exclusive_max = if dtype_code == 1 {
-                        2147483648.0
-                    } else {
-                        9223372036854775808.0
-                    };
-                    descriptor[4] = if *threshold >= exclusive_max {
-                        -1
-                    } else if *threshold < -exclusive_max {
-                        1
-                    } else {
-                        let threshold = *threshold as i64;
+    let mut descriptor = [0; 9];
+    descriptor[1] = dtype_code;
+    descriptor[0] = match operation {
+        Operation::Binarizer(threshold) => {
+            if dtype_code == 0 {
+                descriptor[5] = threshold.to_bits() as i32;
+            } else if dtype_code == 3 {
+                [descriptor[5], descriptor[6]] = wide_words(f64::from(*threshold).to_bits());
+            } else {
+                descriptor[4] = match ml_preprocess::integer_threshold(*threshold, dtype) {
+                    IntegerThreshold::Never => -1,
+                    IntegerThreshold::Always => 1,
+                    IntegerThreshold::GreaterThan(threshold) => {
                         descriptor[5] = threshold as i32;
                         descriptor[6] = (threshold >> 32) as i32;
                         0
-                    };
-                }
-                0
-            }
-            Self::Normalizer(norm) => {
-                if !(1..=2).contains(&shape.len()) {
-                    return Err(failure(
-                        op,
-                        format_args!("expects rank 1 or 2, got {shape:?}"),
-                    ));
-                }
-                *norm as i32
-            }
-            Self::Imputer(imputation) => {
-                let features = match shape {
-                    [features] | [_, features] => *features,
-                    _ => return Err(failure(op, "requires a rank-1 or rank-2 input")),
+                    }
                 };
-                let count = imputation.count();
-                if count != 1 && count != features {
-                    return Err(failure(
-                        op,
-                        format_args!("expected one or {features} imputed values, got {count}"),
-                    ));
-                }
-                match (imputation, dtype_code) {
-                    (Imputation::Float { sentinel, .. }, 0) => {
-                        descriptor[5] = sentinel.to_bits() as i32
-                    }
-                    (Imputation::Integer { sentinel, values }, 1 | 2) => {
-                        if dtype_code == 1
-                            && (i32::try_from(*sentinel).is_err()
-                                || values.iter().any(|&value| i32::try_from(value).is_err()))
-                        {
-                            return Err(failure(
-                                op,
-                                "imputed and replaced values must fit the INT32 input",
-                            ));
-                        }
-                        descriptor[5] = *sentinel as i32;
-                        descriptor[6] = (*sentinel >> 32) as i32;
-                    }
-                    _ => {
-                        return Err(failure(
-                            op,
-                            "impute attributes must match the input element type",
-                        ));
-                    }
-                }
-                descriptor[7] = i32::try_from(count)
-                    .map_err(|_| failure(op, "feature attribute is too large"))?;
-                5
             }
-            Self::Scaler { offset, scale } => {
-                let Some(&features) = shape.last() else {
-                    return Err(failure(
-                        op,
-                        "requires an input with a trailing feature axis",
-                    ));
-                };
-                for (slot, name, values) in [(7, "offset", offset), (8, "scale", scale)] {
-                    if values.len() != 1 && values.len() != features {
-                        return Err(failure(
-                            op,
-                            format_args!(
-                                "{name} requires one or {features} values, got {}",
-                                values.len()
-                            ),
-                        ));
-                    }
-                    descriptor[slot] = i32::try_from(values.len())
-                        .map_err(|_| failure(op, "feature attribute is too large"))?;
-                }
-                4
-            }
-        };
-        if shape.contains(&0) {
-            return Ok(None);
+            0
         }
-        let max_elements = (i32::MAX - 3) as usize / if dtype_code == 2 { 4 } else { 1 };
-        let elements = shape
-            .iter()
-            .try_fold(1usize, |count, dim| count.checked_mul(*dim))
-            .filter(|&count| count <= max_elements)
-            .ok_or_else(|| {
-                failure(
-                    op,
-                    format_args!("shape {shape:?} exceeds the GPU element count limit"),
-                )
-            })?;
-        let features = if matches!(self, Self::Binarizer(_)) {
-            elements
-        } else {
-            shape[shape.len() - 1]
-        };
-        descriptor[2] = (elements / features) as i32;
-        descriptor[3] = features as i32;
-        Ok(Some(descriptor))
+        Operation::Normalizer(_) => 1,
+        Operation::Imputer(imputation) => {
+            let count = imputation.count();
+            match imputation {
+                Imputation::Float { sentinel, .. } if dtype_code == 3 => {
+                    [descriptor[5], descriptor[6]] = wide_words(f64::from(*sentinel).to_bits());
+                }
+                Imputation::Float { sentinel, .. } => descriptor[5] = sentinel.to_bits() as i32,
+                Imputation::Integer { sentinel, .. } => {
+                    [descriptor[5], descriptor[6]] = wide_words(*sentinel as u64);
+                }
+            }
+            descriptor[7] =
+                i32::try_from(count).map_err(|_| failure(op, "feature attribute is too large"))?;
+            5
+        }
+        Operation::Scaler { offset, scale } => {
+            for (slot, values) in [(7, offset), (8, scale)] {
+                descriptor[slot] = i32::try_from(values.len())
+                    .map_err(|_| failure(op, "feature attribute is too large"))?;
+            }
+            4
+        }
+    };
+    if shape.contains(&0) {
+        return Ok(None);
     }
+    let max_elements = (i32::MAX - 3) as usize / if matches!(dtype_code, 2 | 3) { 4 } else { 1 };
+    let elements = shape
+        .iter()
+        .try_fold(1usize, |count, dim| count.checked_mul(*dim))
+        .filter(|&count| count <= max_elements)
+        .ok_or_else(|| {
+            failure(
+                op,
+                format_args!("shape {shape:?} exceeds the GPU element count limit"),
+            )
+        })?;
+    let features = if matches!(operation, Operation::Binarizer(_)) {
+        elements
+    } else {
+        features
+    };
+    descriptor[2] = (elements / features) as i32;
+    descriptor[3] = features as i32;
+    Ok(Some(descriptor))
 }
 
 pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
@@ -339,7 +176,7 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
             *last = feature_count;
         }
     }
-    operation.geometry(op, *dtype, &probe)?;
+    geometry(&operation, op, *dtype, &probe)?;
     Ok(())
 }
 
@@ -364,14 +201,7 @@ impl Kernel for PreprocessKernel {
         let ([input], [output]) = (inputs, outputs) else {
             return Err(failure(&self.op, "expected one input and one output"));
         };
-        let dtype = if matches!(
-            &self.operation,
-            Operation::Binarizer(_) | Operation::Imputer(_)
-        ) {
-            input.dtype
-        } else {
-            DataType::Float32
-        };
+        let dtype = self.operation.output_dtype(input.dtype);
         if input.is_absent()
             || output.is_absent()
             || output.dtype != dtype
@@ -391,10 +221,7 @@ impl Kernel for PreprocessKernel {
         }
         input.validate()?;
         output.validate()?;
-        let Some(desc) = self
-            .operation
-            .geometry(&self.op, input.dtype, input.shape)?
-        else {
+        let Some(desc) = geometry(&self.operation, &self.op, input.dtype, input.shape)? else {
             return Ok(());
         };
 
@@ -406,7 +233,7 @@ impl Kernel for PreprocessKernel {
         let graph = match cached.as_ref() {
             Some((entry, graph)) if entry == &desc => graph,
             _ => {
-                let handle = self.operation.compile(&self.backend.builder_api, desc)?;
+                let handle = compile(&self.operation, &self.backend.builder_api, desc)?;
                 &cached
                     .insert((
                         desc,
@@ -468,6 +295,36 @@ const BINARY_FLOAT: &str = r#"
   }
 "#;
 
+// Both FP64 comparisons use magnitude words, with signs retained separately.
+const DOUBLE_FIELDS: &str = r#"
+  uint value_lo = ucl::Reinterpret<int, uint>(VALUE.x);
+  uint value_hi = ucl::Reinterpret<int, uint>(VALUE.y);
+  uint bound_lo = ucl::Reinterpret<int, uint>(BOUND_LOW);
+  uint bound_hi = ucl::Reinterpret<int, uint>(BOUND_HIGH);
+  uint v = value_hi & 0x7fffffffu;
+  uint b = bound_hi & 0x7fffffffu;
+  bool v_zero = (v | value_lo) == 0u;
+  bool b_zero = (b | bound_lo) == 0u;
+  bool v_nan = v > 0x7ff00000u || (v == 0x7ff00000u && value_lo != 0u);
+  bool b_nan = b > 0x7ff00000u || (b == 0x7ff00000u && bound_lo != 0u);
+"#;
+
+const BINARY_DOUBLE: &str = r#"
+  bool v_neg = (value_hi >> 31u) != 0u;
+  bool b_neg = (bound_hi >> 31u) != 0u;
+  bool greater = false;
+  if (!v_nan && !b_nan && !(v_zero && b_zero)) {
+    if (v_neg != b_neg) {
+      greater = !v_neg;
+    } else if (v_neg) {
+      greater = v < b || (v == b && value_lo < bound_lo);
+    } else {
+      greater = v > b || (v == b && value_lo > bound_lo);
+    }
+  }
+  result.y = greater ? 0x3ff00000 : 0;
+"#;
+
 const BINARY_END: &str = r#"
   args.output.Write(result, x, 0, slice);
 }
@@ -483,6 +340,14 @@ MAIN_FUNCTION($0) {
 
 const IMPUTE_WIDE: &str = r#"
   if (result.x == args.sentinel_low && result.y == args.sentinel_high) {
+    int feature = args.scalar != 0 ? 0 : x % args.features;
+    result = args.values.Read(feature, 0, 0, 0);
+  }
+"#;
+
+const IMPUTE_DOUBLE: &str = r#"
+  if ((b_nan && v_nan) || (b_zero && v_zero) ||
+      (value_lo == bound_lo && value_hi == bound_hi)) {
     int feature = args.scalar != 0 ? 0 : x % args.features;
     result = args.values.Read(feature, 0, 0, 0);
   }
@@ -527,6 +392,7 @@ pub(super) fn feature_input(
     let shape = [1, 1, rows, features];
     match storage {
         2 => builder.i64_import(shape),
+        3 => builder.f64_import(shape),
         1 => {
             let input = builder.word_input(shape)?;
             builder.named_shader([(c"source", input)], shape, CAST_I32)
@@ -535,71 +401,111 @@ pub(super) fn feature_input(
     }
 }
 
-impl Operation {
-    fn compile(&self, api: &Api, geometry: [i32; 9]) -> Result<crate::drift::HostExecutable> {
-        let [_, storage, rows, features, mode, low, high, count, _] = geometry;
-        let mut builder = Builder::new(api)?;
-        let matrix = [1, 1, rows, features];
-        let wire = if storage == 2 {
-            [1, 1, rows * features, 2]
-        } else {
-            matrix
-        };
-        let word = |bits: i32| format!("ucl::Reinterpret<uint, int>(0x{:08x}u)", bits as u32);
-        let output = match self {
-            Self::Binarizer(_) => {
-                let body = match storage {
-                    2 => BINARY_WIDE,
-                    1 => BINARY_WORD,
-                    _ => BINARY_FLOAT,
-                };
-                let code = [BINARY_START, body, BINARY_END]
+fn compile(
+    operation: &Operation,
+    api: &Api,
+    geometry: [i32; 9],
+) -> Result<crate::drift::HostExecutable> {
+    let [_, storage, rows, features, mode, low, high, count, _] = geometry;
+    let mut builder = Builder::new(api)?;
+    let matrix = [1, 1, rows, features];
+    let wide = matches!(storage, 2 | 3);
+    let wire = if wide {
+        [1, 1, rows * features, 2]
+    } else {
+        matrix
+    };
+    let word = |bits: i32| format!("ucl::Reinterpret<uint, int>(0x{:08x}u)", bits as u32);
+    let output = match operation {
+        Operation::Binarizer(_) => {
+            let body = match storage {
+                3 => [DOUBLE_FIELDS, BINARY_DOUBLE]
                     .concat()
-                    .replace("args.low", &word(low))
-                    .replace("args.high", &word(high))
-                    .replace("args.mode", &mode.to_string());
-                if storage == 0 {
-                    let input = builder.float_input(wire)?;
-                    builder.named_shader([(c"source", input)], wire, &code)?
-                } else {
-                    let input = builder.word_input(wire)?;
-                    builder.named_word_shader([(c"source", input)], wire, None, &code)?
-                }
-            }
-            Self::Imputer(imputation) => {
+                    .replace("VALUE", "values")
+                    .replace("BOUND_LOW", "args.low")
+                    .replace("BOUND_HIGH", "args.high"),
+                2 => BINARY_WIDE.into(),
+                1 => BINARY_WORD.into(),
+                _ => BINARY_FLOAT.into(),
+            };
+            let code = [BINARY_START, &body, BINARY_END]
+                .concat()
+                .replace("args.low", &word(low))
+                .replace("args.high", &word(high))
+                .replace("args.mode", &mode.to_string());
+            if storage == 0 {
+                let input = builder.float_input(wire)?;
+                builder.named_shader([(c"source", input)], wire, &code)?
+            } else {
                 let input = builder.word_input(wire)?;
-                let replacement_shape = if storage == 2 {
-                    [1, 1, count, 2]
-                } else {
-                    [1, 1, 1, count]
-                };
-                let replacement =
-                    builder.word_constant(replacement_shape, &imputation.words(storage))?;
-                let mut parts = vec![IMPUTE_START];
-                if storage == 2 {
-                    parts.push(IMPUTE_WIDE);
-                } else {
-                    parts.push(IMPUTE_WORD);
-                    if storage == 0 {
-                        parts.push(IMPUTE_FLOAT);
-                    }
-                    parts.push(IMPUTE_REPLACE);
-                }
-                parts.push(IMPUTE_END);
-                let shader = parts
-                    .concat()
-                    .replace("args.sentinel_low", &word(low))
-                    .replace("args.sentinel_high", &word(high))
-                    .replace("args.features", &features.to_string())
-                    .replace("args.scalar", &i32::from(count == 1).to_string());
-                builder.named_word_shader(
-                    [(c"source", input), (c"values", replacement)],
-                    wire,
-                    None,
-                    &shader,
-                )?
+                builder.named_word_shader([(c"source", input)], wire, None, &code)?
             }
-            Self::Scaler { offset, scale } => {
+        }
+        Operation::Imputer(imputation) => {
+            let input = builder.word_input(wire)?;
+            let replacement_shape = if wide {
+                [1, 1, count, 2]
+            } else {
+                [1, 1, 1, count]
+            };
+            let replacement =
+                builder.word_constant(replacement_shape, &imputation_words(imputation, storage))?;
+            let double = DOUBLE_FIELDS
+                .replace("VALUE", "result")
+                .replace("BOUND_LOW", "args.sentinel_low")
+                .replace("BOUND_HIGH", "args.sentinel_high");
+            let mut parts = vec![IMPUTE_START];
+            if storage == 3 {
+                parts.extend([double.as_str(), IMPUTE_DOUBLE]);
+            } else if storage == 2 {
+                parts.push(IMPUTE_WIDE);
+            } else {
+                parts.push(IMPUTE_WORD);
+                if storage == 0 {
+                    parts.push(IMPUTE_FLOAT);
+                }
+                parts.push(IMPUTE_REPLACE);
+            }
+            parts.push(IMPUTE_END);
+            let shader = parts
+                .concat()
+                .replace("args.sentinel_low", &word(low))
+                .replace("args.sentinel_high", &word(high))
+                .replace("args.features", &features.to_string())
+                .replace("args.scalar", &i32::from(count == 1).to_string());
+            builder.named_word_shader(
+                [(c"source", input), (c"values", replacement)],
+                wire,
+                None,
+                &shader,
+            )?
+        }
+        Operation::Scaler { offset, scale } => {
+            if storage == 3 {
+                let input = builder.word_input(wire)?;
+                let offset_words: Vec<_> = offset
+                    .iter()
+                    .flat_map(|&value| wide_words((-f64::from(value)).to_bits()))
+                    .collect();
+                let scale_words: Vec<_> =
+                    scale.iter().map(|value| value.to_bits() as i32).collect();
+                let offset =
+                    builder.word_constant([1, 1, offset.len() as i32, 2], &offset_words)?;
+                let scale = builder.word_constant([1, 1, scale.len() as i32, 1], &scale_words)?;
+                let code = [
+                    SCALER_DOUBLE_START,
+                    ADD_BINARY64,
+                    MULTIPLY_BINARY64_BY_BINARY32,
+                    F64_WORDS_TO_F32_BITS,
+                    SCALER_DOUBLE_END,
+                ]
+                .concat();
+                builder.named_shader(
+                    [(c"source", input), (c"offset", offset), (c"scale", scale)],
+                    matrix,
+                    &code,
+                )?
+            } else {
                 let input = feature_input(&mut builder, rows, features, storage)?;
                 let offset = builder.float_constant([1, 1, 1, offset.len() as i32], offset)?;
                 let scale = builder.float_constant([1, 1, 1, scale.len() as i32], scale)?;
@@ -608,26 +514,52 @@ impl Operation {
                 let centered = builder.elementwise(Binary::Sub, input, offset, matrix)?;
                 builder.elementwise(Binary::Mul, centered, scale, matrix)?
             }
-            Self::Normalizer(norm) => {
-                let input = feature_input(&mut builder, rows, features, storage)?;
-                let result = match norm {
-                    Norm::Max => builder.reduce(input, Reduce::Maximum, 8)?,
-                    Norm::L1 => {
-                        let abs = builder.unary(input, Unary::Abs)?;
-                        builder.reduce(abs, Reduce::Sum, 8)?
-                    }
-                    Norm::L2 => {
-                        let square = builder.unary(input, Unary::Square)?;
-                        let sum = builder.reduce(square, Reduce::Sum, 8)?;
-                        builder.unary(sum, Unary::Sqrt)?
-                    }
-                };
-                builder.named_shader([(c"source", input), (c"norm", result)], matrix, NORMALIZE)?
-            }
-        };
-        builder.finish(&[output])
-    }
+        }
+        Operation::Normalizer(norm) if storage == 3 => {
+            let input = builder.word_input(wire)?;
+            f64_normalize::emit(&mut builder, input, rows, features, norm)?
+        }
+        Operation::Normalizer(norm) => {
+            let input = feature_input(&mut builder, rows, features, storage)?;
+            let result = match norm {
+                Norm::Max => builder.reduce(input, Reduce::Maximum, 8)?,
+                Norm::L1 => {
+                    let abs = builder.unary(input, Unary::Abs)?;
+                    builder.reduce(abs, Reduce::Sum, 8)?
+                }
+                Norm::L2 => {
+                    let square = builder.unary(input, Unary::Square)?;
+                    let sum = builder.reduce(square, Reduce::Sum, 8)?;
+                    builder.unary(sum, Unary::Sqrt)?
+                }
+            };
+            builder.named_shader([(c"source", input), (c"norm", result)], matrix, NORMALIZE)?
+        }
+    };
+    builder.finish(&[output])
 }
+
+const SCALER_DOUBLE_START: &str = r#"
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  int features = args.output.Channels();
+  for (int lane = 0; lane < 4; ++lane) {
+    int feature = 4 * slice + lane;
+    if (feature >= features) continue;
+    int4 a_words = args.source.Read(row * features + feature, 0, 0);
+    int4 b_words = args.offset.Read(args.offset.Width() == 1 ? 0 : feature, 0, 0);
+    uint multiplier = ucl::Reinterpret<int, uint>(args.scale.Read(args.scale.Width() == 1 ? 0 : feature, 0, 0).x);
+"#;
+
+const SCALER_DOUBLE_END: &str = r#"
+    result[lane] = ucl::Reinterpret<uint, float>(narrowed);
+  }
+  args.output.Write(result, row, 0, slice);
+}
+"#;
 
 const CAST_I32: &str = r#"
 MAIN_FUNCTION($0) {

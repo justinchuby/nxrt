@@ -11,4 +11,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Other EPs' kernels, `nxrt-session` orchestration, or GenAI policies.
 
 ## Dependency boundary
-- Concrete EP (reference boundary); production dependencies flow downward to `ep-api`, `ir`, `optimizer`, `cost-model`, `memory-api`, and `qnn-sys`. Must not add production dependencies on `nxrt-session`, other EPs, or `onnx-genai-*` (`[dev-dependencies]` may use them for integration tests).
+- Concrete EP (reference boundary); production dependencies flow downward to `ep-api`, `ep-ops`, `ir`, `optimizer`, `cost-model`, `memory-api`, and `qnn-sys`. Must not add production dependencies on `nxrt-session`, other EPs, or `onnx-genai-*` (`[dev-dependencies]` may use them for integration tests).

@@ -7,8 +7,10 @@ use super::region::builder::{Builder, Value};
 pub(super) enum KeyMode {
     Raw,
     CanonicalFloat,
+    CanonicalDouble,
     SignExtend,
     TruncateFloat,
+    TruncateDouble,
 }
 
 pub(super) fn emit(
@@ -28,14 +30,19 @@ pub(super) fn emit(
         })?;
     let dictionary = builder.word_constant([1, 1, table_rows, 4], rows.as_flattened())?;
     let [_, _, elements, key_words] = input.shape();
-    let key_policy = match mode {
-        KeyMode::Raw => "",
-        KeyMode::CanonicalFloat => CANONICAL_FLOAT,
-        KeyMode::SignExtend => SIGN_EXTEND,
-        KeyMode::TruncateFloat => TRUNCATE_FLOAT,
+    let key_policy: &[&str] = match mode {
+        KeyMode::Raw => &[],
+        KeyMode::CanonicalFloat => &[CANONICAL_FLOAT],
+        KeyMode::CanonicalDouble => &[CANONICAL_DOUBLE],
+        KeyMode::SignExtend => &[SIGN_EXTEND],
+        KeyMode::TruncateFloat => &[FLOAT_FIELDS, TRUNCATE_CHECK, FLOAT_SHIFT, TRUNCATE_SIGN],
+        KeyMode::TruncateDouble => &[DOUBLE_FIELDS, TRUNCATE_CHECK, DOUBLE_SHIFT, TRUNCATE_SIGN],
     };
-    let source = [START, key_policy, SEARCH]
-        .concat()
+    let source = [START]
+        .into_iter()
+        .chain(key_policy.iter().copied())
+        .chain([SEARCH])
+        .collect::<String>()
         .replace("KEY_WORDS", &key_words.to_string())
         .replace("ENTRY_COUNT", &(table_rows - 1).to_string());
     builder.named_word_shader(
@@ -61,25 +68,50 @@ const CANONICAL_FLOAT: &str = r#"
   if (mag > 0x7f800000u) key_low = 0x7fc00000u;
 "#;
 
+const CANONICAL_DOUBLE: &str = r#"
+  uint mag = key_high & 0x7fffffffu;
+  if (mag == 0u && key_low == 0u) key_high = 0u;
+  if (mag > 0x7ff00000u || (mag == 0x7ff00000u && key_low != 0u)) {
+    key_high = 0x7ff80000u;
+    key_low = 0u;
+  }
+"#;
+
 const SIGN_EXTEND: &str = r#"
   key_high = input_words.x < 0 ? 0xffffffffu : 0u;
 "#;
 
-const TRUNCATE_FLOAT: &str = r#"
+const FLOAT_FIELDS: &str = r#"
   uint bits = key_low;
-  uint fraction = bits & 0x007fffffu;
+  uint fraction_low = bits & 0x007fffffu;
+  uint fraction_high = 0u;
   int exponent = ucl::Reinterpret<uint, int>((bits >> 23u) & 255u) - 127;
   bool negative = (bits >> 31u) != 0u;
-  if (exponent > 63 || (exponent == 63 && (!negative || fraction != 0u))) {
+"#;
+
+const DOUBLE_FIELDS: &str = r#"
+  uint fraction_low = key_low;
+  uint fraction_high = key_high & 0x000fffffu;
+  int exponent = ucl::Reinterpret<uint, int>((key_high >> 20u) & 2047u) - 1023;
+  bool negative = (key_high >> 31u) != 0u;
+"#;
+
+const TRUNCATE_CHECK: &str = r#"
+  if (exponent > 63 || (exponent == 63 && (!negative || (fraction_low | fraction_high) != 0u))) {
+    int4 fallback = args.dictionary.Read(ENTRY_COUNT, 0, 0, 0);
     int4 missing = ucl::Init<int4>(0);
-    missing.x = -1;
+    missing.x = fallback.z;
+    missing.y = fallback.w;
     args.output.Write(missing, x, 0, 0);
     return;
   }
   key_low = 0u;
   key_high = 0u;
+"#;
+
+const FLOAT_SHIFT: &str = r#"
   if (exponent >= 0) {
-    uint significand = fraction | 0x00800000u;
+    uint significand = fraction_low | 0x00800000u;
     if (exponent <= 23) {
       key_low = significand >> ucl::Reinterpret<int, uint>(23 - exponent);
     } else if (exponent < 55) {
@@ -90,6 +122,29 @@ const TRUNCATE_FLOAT: &str = r#"
       key_high = significand << ucl::Reinterpret<int, uint>(exponent - 55);
     }
   }
+"#;
+
+const DOUBLE_SHIFT: &str = r#"
+  if (exponent >= 0) {
+    uint high = fraction_high | 0x00100000u;
+    if (exponent < 21) {
+      key_low = high >> ucl::Reinterpret<int, uint>(20 - exponent);
+    } else if (exponent < 52) {
+      uint shift = ucl::Reinterpret<int, uint>(52 - exponent);
+      key_low = (fraction_low >> shift) | (high << (32u - shift));
+      key_high = high >> shift;
+    } else if (exponent == 52) {
+      key_low = fraction_low;
+      key_high = high;
+    } else {
+      uint shift = ucl::Reinterpret<int, uint>(exponent - 52);
+      key_low = fraction_low << shift;
+      key_high = (high << shift) | (fraction_low >> (32u - shift));
+    }
+  }
+"#;
+
+const TRUNCATE_SIGN: &str = r#"
   if (negative) {
     key_low = 0u - key_low;
     key_high = ~key_high;

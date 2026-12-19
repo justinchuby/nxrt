@@ -1,7 +1,4 @@
-//! `ai.onnx.ml` tensor rules.
-//!
-//! These operators intentionally exclude `ZipMap`: its map-valued output
-//! cannot be represented by the tensor-only [`TypeInfo`] inference model.
+//! `ai.onnx.ml` tensor and container rules.
 //!
 //! `StringNormalizer` and `TfIdfVectorizer` are catalogued here alongside the
 //! ML transforms, but they are **default-domain** (`ai.onnx`) string ops — not
@@ -10,7 +7,7 @@
 
 use nxrt_ir::{Attribute, DataType};
 
-use crate::context::InferenceContext;
+use crate::context::{InferenceContext, TensorType, ValueType};
 use crate::dim_expr::DimExpr;
 use crate::error::ShapeInferError;
 use crate::registry::InferenceRegistry;
@@ -28,6 +25,125 @@ fn float_output(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     if let Some(shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) {
         ctx.set_output(0, DataType::Float32, shape);
     }
+    Ok(())
+}
+
+fn zip_map(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail: String| ShapeInferError::Invalid {
+        op: "ZipMap".into(),
+        detail,
+    };
+    let labels = nxrt_ir::ml_maps::Labels::zip_map(ctx.node).map_err(invalid)?;
+    if let Some(dtype) = ctx.input_dtype(0)
+        && !matches!(dtype, DataType::Float32 | DataType::Undefined)
+    {
+        return Err(invalid(format!(
+            "bind a Float32 score tensor, got {dtype:?}"
+        )));
+    }
+    if let Some(shape) = ctx.input_shape(0) {
+        let columns = match shape {
+            [columns] | [_, columns] => columns,
+            _ => {
+                return Err(invalid(
+                    "bind a [classes] or [batch, classes] score tensor".into(),
+                ));
+            }
+        };
+        if let Some(columns) = columns.as_const()
+            && usize::try_from(columns).ok() != Some(labels.count())
+        {
+            return Err(invalid(format!(
+                "score width {columns} does not match {} map keys; supply one score per class label",
+                labels.count()
+            )));
+        }
+    }
+    let map = ValueType::Map(
+        labels.key_dtype(),
+        Box::new(ValueType::Tensor(TensorType::dtype_only(DataType::Float32))),
+    );
+    ctx.set_output_value_type(0, ValueType::sequence(map));
+    Ok(())
+}
+
+fn dict_vectorizer(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail: String| ShapeInferError::Invalid {
+        op: "DictVectorizer".into(),
+        detail,
+    };
+    let vocabulary = nxrt_ir::ml_maps::Labels::dict_vectorizer(ctx.node).map_err(invalid)?;
+    let Some(input) = ctx.input_value_type(0) else {
+        return Ok(());
+    };
+    let ValueType::Map(key, value) = input else {
+        return Err(invalid(
+            "bind a map whose key type matches the vocabulary".into(),
+        ));
+    };
+    let dtype = value
+        .as_tensor()
+        .map(|value| value.dtype)
+        .filter(|&dtype| nxrt_ir::ml_maps::dict_vectorizer_types(*key, dtype));
+    let Some(dtype) = dtype.filter(|_| *key == vocabulary.key_dtype()) else {
+        return Err(invalid(
+            "bind a map with a supported value type and keys matching the vocabulary".into(),
+        ));
+    };
+    let width = i64::try_from(vocabulary.count())
+        .map_err(|_| invalid("reduce the vocabulary to fit the output dimension".into()))?;
+    ctx.set_output(
+        0,
+        dtype,
+        vec![DimExpr::constant(1), DimExpr::constant(width)],
+    );
+    Ok(())
+}
+
+fn cast_map(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail: String| ShapeInferError::Invalid {
+        op: "CastMap".into(),
+        detail,
+    };
+    let spec = nxrt_ir::ml_maps::CastMap::parse(ctx.node).map_err(invalid)?;
+    if let Some(input) = ctx.input_value_type(0)
+        && !matches!(
+            input,
+            ValueType::Map(key, value)
+                if value.as_tensor().is_some_and(|tensor| nxrt_ir::ml_maps::cast_map_types(*key, tensor.dtype))
+        )
+    {
+        return Err(invalid(
+            "bind a map with Int64 keys and Float32 or String values".into(),
+        ));
+    }
+    // The schema specifies the dtype but leaves shape inference to the consumer.
+    ctx.set_output_dtype(0, spec.target.dtype());
+    Ok(())
+}
+
+fn tree_ensemble(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let Some(input) = ctx.input_type(0) else {
+        return Ok(());
+    };
+    let invalid = |detail: &str| ShapeInferError::Invalid {
+        op: ctx.node.op_type.clone(),
+        detail: detail.into(),
+    };
+    let [batch, _] = input.shape.as_slice() else {
+        return Err(invalid("input must be rank two [batch, features]"));
+    };
+    let targets = ctx
+        .node
+        .attr("n_targets")
+        .and_then(Attribute::as_int)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| invalid("declare a positive n_targets"))?;
+    ctx.set_output(
+        0,
+        input.dtype,
+        vec![batch.clone(), DimExpr::constant(targets)],
+    );
     Ok(())
 }
 
@@ -302,18 +418,14 @@ fn label_encoder(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
-/// `CategoryMapper` changes strings to int64 or int64 to strings according to
-/// the selected default-value attribute, without changing tensor dimensions.
+/// `CategoryMapper` swaps String and Int64 without changing tensor dimensions.
 fn category_mapper(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let Some(shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());
     };
-    let dtype = match (
-        ctx.node.attr("default_string").is_some(),
-        ctx.node.attr("default_int64").is_some(),
-    ) {
-        (true, false) => DataType::String,
-        (false, true) => DataType::Int64,
+    let dtype = match ctx.input_dtype(0) {
+        Some(DataType::Int64) => DataType::String,
+        Some(DataType::String) => DataType::Int64,
         _ => return Ok(()),
     };
     ctx.set_output(0, dtype, shape);
@@ -379,7 +491,9 @@ pub fn register(reg: &mut InferenceRegistry) {
     const DEFAULT: &str = "";
     reg.register(ML, "ArrayFeatureExtractor", 1, array_feature_extractor);
     reg.register(ML, "Binarizer", 1, same_type);
+    reg.register(ML, "CastMap", 1, cast_map);
     reg.register(ML, "CategoryMapper", 1, category_mapper);
+    reg.register(ML, "DictVectorizer", 1, dict_vectorizer);
     reg.register(ML, "FeatureVectorizer", 1, feature_vectorizer);
     reg.register(ML, "Imputer", 1, same_type);
     reg.register(ML, "LabelEncoder", 1, label_encoder_v1);
@@ -392,6 +506,8 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register(ML, "Scaler", 1, float_output);
     reg.register(ML, "SVMClassifier", 1, svm_classifier);
     reg.register(ML, "SVMRegressor", 1, svm_regressor);
+    reg.register(ML, "TreeEnsemble", 5, tree_ensemble);
+    reg.register(ML, "ZipMap", 1, zip_map);
     // Default-domain (`ai.onnx`) string ops: StringNormalizer since v10,
     // TfIdfVectorizer since v9.
     reg.register(DEFAULT, "StringNormalizer", 10, string_normalizer);

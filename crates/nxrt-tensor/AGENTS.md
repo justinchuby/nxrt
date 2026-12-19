@@ -4,7 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Owns
 - Canonical owned tensors, device I/O bindings, and their allocation, alias, and completion lifetimes. Checked Host byte access cannot extend past the constructor-certified initialized prefix, regardless of allocation capacity or later shape changes.
-- ONNX sequence storage and borrowed-run input adapters over those tensors.
+- ONNX tensor-sequence and typed map-sequence storage, and borrowed-run input adapters over tensors.
 
 ## Does not own
 - Session construction, graph placement, scheduling, or plugin ABI projection.

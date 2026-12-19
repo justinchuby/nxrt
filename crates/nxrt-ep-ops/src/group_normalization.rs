@@ -2,22 +2,33 @@
 
 use nxrt_ir::Node;
 
-/// Reject unsupported accumulation precision at claim time and kernel construction.
-pub fn unsupported_stash(node: &Node, opset: u64) -> Option<String> {
+pub const CUDA_SOURCE: &str = include_str!("group_normalization_device.h");
+pub const HIP_SOURCE: &str = concat!(
+    "#define NXRT_GROUP_HIP 1\n",
+    include_str!("pack_f64_device.h"),
+    include_str!("group_normalization_device.h"),
+    "\0",
+);
+
+/// Read the stage-one precision declaration, or `None` for the legacy input-typed schema.
+pub fn declared_stash_type(node: &Node, opset: u64) -> Result<Option<i64>, String> {
     if opset < 21 {
-        return None;
+        return Ok(None);
     }
-    let stash = match node.attr("stash_type") {
-        None => 1,
-        Some(attribute) => match attribute.as_int() {
-            Some(value) => value,
-            None => {
-                return Some(
-                    "GroupNormalization stash_type must be an integer; use FLOAT stash_type=1"
-                        .into(),
-                );
-            }
-        },
+    match node.attr("stash_type") {
+        None => Ok(Some(1)),
+        Some(attribute) => attribute.as_int().map(Some).ok_or_else(|| {
+            "GroupNormalization stash_type must be an integer; use FLOAT stash_type=1".into()
+        }),
+    }
+}
+
+/// Reject unsupported accumulation precision on providers that only implement FLOAT.
+pub fn unsupported_stash(node: &Node, opset: u64) -> Option<String> {
+    let stash = match declared_stash_type(node, opset) {
+        Ok(Some(stash)) => stash,
+        Ok(None) => return None,
+        Err(reason) => return Some(reason),
     };
     (stash != 1).then(|| format!(
         "GroupNormalization stash_type={stash} is unsupported by this EP (only FLOAT stash_type=1 is implemented); retain the source opset or choose an EP that supports the requested accumulation precision"

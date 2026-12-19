@@ -101,6 +101,14 @@ pub enum QnnError {
         actual_bytes: usize,
     },
 
+    #[error("QNN {backend} graph '{graph}' runtime check '{check}' failed: {reason}")]
+    RuntimeValidation {
+        backend: QnnBackendKind,
+        graph: String,
+        check: String,
+        reason: String,
+    },
+
     #[error("QNN invalid configuration ({field}): {reason}")]
     InvalidConfig { field: &'static str, reason: String },
 

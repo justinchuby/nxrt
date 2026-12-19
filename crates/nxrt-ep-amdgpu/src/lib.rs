@@ -1,7 +1,7 @@
 //! Native AMD GPU execution through HIP and MIGraphX on Linux.
 
 #[cfg(target_os = "linux")]
-mod add;
+mod argmax;
 #[cfg(target_os = "linux")]
 mod attention;
 #[cfg(target_os = "linux")]
@@ -9,17 +9,35 @@ mod ffi;
 #[cfg(target_os = "linux")]
 mod fp32_pair;
 #[cfg(target_os = "linux")]
+mod gather;
+#[cfg(target_os = "linux")]
+mod group_normalization;
+#[cfg(target_os = "linux")]
 mod hip;
 #[cfg(target_os = "linux")]
 mod hiprtc;
+#[cfg(target_os = "linux")]
+mod label_encoder;
 #[cfg(target_os = "linux")]
 mod matmul;
 #[cfg(target_os = "linux")]
 mod migraphx;
 #[cfg(target_os = "linux")]
+mod ml_feature_extractor;
+#[cfg(target_os = "linux")]
+mod ml_feature_vectorizer;
+#[cfg(target_os = "linux")]
+mod ml_linear;
+#[cfg(target_os = "linux")]
+mod ml_one_hot;
+#[cfg(target_os = "linux")]
+mod ml_preprocess;
+#[cfg(target_os = "linux")]
 mod packed_get_rows;
 #[cfg(target_os = "linux")]
 mod packed_projection;
+#[cfg(target_os = "linux")]
+mod pointwise;
 #[cfg(target_os = "linux")]
 mod provider;
 #[cfg(target_os = "linux")]
@@ -31,7 +49,11 @@ mod rotary_embedding;
 #[cfg(target_os = "linux")]
 mod rotary_phase;
 #[cfg(target_os = "linux")]
+mod softmax;
+#[cfg(target_os = "linux")]
 mod swiglu;
+#[cfg(target_os = "linux")]
+mod tree_ensemble;
 
 #[cfg(target_os = "linux")]
 pub use provider::AmdGpuExecutionProvider;
@@ -49,9 +71,21 @@ pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
         || kernel.as_any().is::<packed_get_rows::GetRows>()
         || kernel.as_any().is::<attention::Attention>()
         || kernel.as_any().is::<rms_norm::RmsNorm>()
+        || kernel.as_any().is::<group_normalization::GroupNorm>()
+        || kernel.as_any().is::<gather::Gather>()
+        || kernel.as_any().is::<label_encoder::Lookup>()
+        || kernel.as_any().is::<ml_one_hot::OneHot>()
+        || kernel.as_any().is::<ml_feature_extractor::Extract>()
+        || kernel.as_any().is::<ml_feature_vectorizer::Vectorize>()
+        || kernel.as_any().is::<ml_linear::Linear>()
         || kernel.as_any().is::<residual_rms::ResidualRms>()
         || kernel.as_any().is::<rotary_embedding::RotaryEmbedding>()
         || kernel.as_any().is::<rotary_phase::RotaryPhase>()
+        || kernel.as_any().is::<tree_ensemble::Traversal>()
+        || kernel.as_any().is::<pointwise::Pointwise>()
+        || kernel.as_any().is::<softmax::Softmax>()
+        || kernel.as_any().is::<argmax::ArgMax>()
+        || kernel.as_any().is::<ml_preprocess::Preprocess>()
 }
 
 #[cfg(target_os = "linux")]

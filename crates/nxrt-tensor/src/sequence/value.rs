@@ -129,7 +129,7 @@ impl SequenceValue {
     }
 }
 
-fn resolve_index(
+pub(crate) fn resolve_index(
     op: &'static str,
     index: i64,
     len: usize,

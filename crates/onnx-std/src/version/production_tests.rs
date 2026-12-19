@@ -1,5 +1,5 @@
 use super::*;
-use nxrt_ir::{DataType, ModelFunction, TensorData, ValueId, WeightRef, static_shape};
+use nxrt_ir::{DataType, Dim, ModelFunction, TensorData, ValueId, WeightRef, static_shape};
 
 fn graph(opset: u32) -> Graph {
     let mut graph = Graph::new();
@@ -335,6 +335,11 @@ fn group_norm_expands_group_parameters_and_preserves_stash_dtype() {
         &[y],
     );
     attr(&mut graph, id, "num_groups", Attribute::Int(2));
+    let mut symbolic = graph.clone();
+    let channels = Dim::Symbolic(symbolic.intern_symbol("channels"));
+    let symbolic_shape = vec![Dim::Static(2), channels, Dim::Static(3)];
+    symbolic.value_mut(x).set_shape(symbolic_shape.clone());
+    symbolic.value_mut(y).set_shape(symbolic_shape);
     let report = VersionConverter::new()
         .convert_graph(&mut graph, 29)
         .unwrap();
@@ -344,8 +349,31 @@ fn group_norm_expands_group_parameters_and_preserves_stash_dtype() {
         converted.attr("stash_type").unwrap().as_int(),
         Some(DataType::Float16 as i64)
     );
+    let gathers: Vec<_> = graph
+        .nodes()
+        .values()
+        .filter(|node| node.op_type == "Gather")
+        .collect();
+    assert_eq!(gathers.len(), 2);
+    let indices = gathers[0].inputs()[1].unwrap();
+    assert_eq!(gathers[1].inputs()[1], Some(indices));
+    let WeightRef::Inline(table) = &graph.initializers()[&indices] else {
+        panic!("expected an inline Gather index table");
+    };
+    assert_eq!(table.data, [0i64, 0, 1, 1].map(i64::to_le_bytes).concat());
+    assert!(
+        !graph
+            .nodes()
+            .values()
+            .any(|node| matches!(node.op_type.as_str(), "Shape" | "Expand"))
+    );
+
+    let report = VersionConverter::new()
+        .convert_graph(&mut symbolic, 29)
+        .unwrap();
+    assert!(report.is_success(), "{}", report.diagnostics());
     assert_eq!(
-        graph
+        symbolic
             .nodes()
             .values()
             .filter(|node| node.op_type == "Expand")
@@ -500,6 +528,671 @@ fn custom_domain_is_preserved_and_unknown_standard_is_actionable() {
 }
 
 #[test]
+fn ml_opset_conversion_is_independent_and_transactional() {
+    let mut source = graph(13);
+    source.set_opset_import("ai.onnx.ml", 1);
+    source.set_opset_import("vendor", 9);
+    let x = input(&mut source, "x", DataType::String, &[3]);
+    let y = output(&mut source, "y", DataType::Int64, &[3]);
+    let id = node(&mut source, "labels", "LabelEncoder", &[Some(x)], &[y]);
+    source.node_mut(id).set_domain("ai.onnx.ml");
+    attr(
+        &mut source,
+        id,
+        "classes_strings",
+        Attribute::Strings(vec![b"a".to_vec(), b"b".to_vec()]),
+    );
+    attr(&mut source, id, "default_int64", Attribute::Int(-9));
+    let model = Model::new(source);
+    let upgraded = VersionConverter::new()
+        .convert_domain_copy(&model, OpsetDomain::Ml, 5)
+        .unwrap();
+    assert_eq!(model.graph.opset_import("ai.onnx.ml"), Some(1));
+    let proto = upgraded.to_proto().unwrap();
+    let graph = upgraded.graph;
+    assert_eq!(graph.opset_import(""), Some(13));
+    assert_eq!(graph.opset_import("vendor"), Some(9));
+    assert_eq!(graph.opset_import("ai.onnx.ml"), Some(5));
+    assert_eq!(
+        graph
+            .node(id)
+            .attr("values_int64s")
+            .and_then(Attribute::as_ints),
+        Some(&[0, 1][..])
+    );
+    assert!(graph.node(id).attr("classes_strings").is_none());
+    assert!(
+        proto
+            .opset_import
+            .iter()
+            .any(|entry| entry.domain == "ai.onnx.ml" && entry.version == 5)
+    );
+
+    let mut source = graph;
+    source.set_opset_import("ai.onnx.ml", 2);
+    source.node_mut(id).attributes_mut().remove("keys_strings");
+    attr(
+        &mut source,
+        id,
+        "keys_floats",
+        Attribute::Floats(vec![0.0, f32::NAN]),
+    );
+    let (candidate, report) = VersionConverter::new()
+        .convert_domain_graph_candidate(&source, OpsetDomain::Ml, 5)
+        .unwrap();
+    assert!(candidate.is_none());
+    assert!(report.diagnostics().contains("NaN and signed zero"));
+    assert_eq!(source.opset_import("ai.onnx.ml"), Some(2));
+}
+
+#[test]
+fn converted_ml_only_protobuf_does_not_gain_a_standard_import() {
+    let mut source = graph(13);
+    source.set_opset_import("ai.onnx.ml", 1);
+    let x = input(&mut source, "x", DataType::Int64, &[1, 2]);
+    let y = output(&mut source, "y", DataType::Int64, &[1, 1]);
+    let index = input(&mut source, "index", DataType::Int64, &[1]);
+    let id = node(
+        &mut source,
+        "features",
+        "ArrayFeatureExtractor",
+        &[Some(x), Some(index)],
+        &[y],
+    );
+    source.node_mut(id).set_domain("ai.onnx.ml");
+    let mut proto = Model::new(source).to_proto().unwrap();
+    proto
+        .opset_import
+        .retain(|import| import.domain == "ai.onnx.ml");
+    let model = Model::from_proto(proto).unwrap();
+    let upgraded = VersionConverter::new()
+        .convert_domain_copy(&model, OpsetDomain::Ml, 5)
+        .unwrap()
+        .to_proto()
+        .unwrap();
+    let [import] = upgraded.opset_import.as_slice() else {
+        panic!("ML-only model must retain exactly its ML import");
+    };
+    assert_eq!(import.domain, "ai.onnx.ml");
+    assert_eq!(import.version, 5);
+}
+
+#[test]
+fn float64_legacy_extrema_require_guaranteed_finite_unambiguous_votes() {
+    let weights = [3.0f64, -2.0, 4.0, -1.0];
+    for (targets, ids, weights, reason) in [
+        (2, [0, 1, 0, 1], weights, None),
+        (
+            2,
+            [0, 1, 0, 0],
+            weights,
+            Some("guaranteed vote for every target"),
+        ),
+        (
+            2,
+            [0, 1, 0, 1],
+            [3.0, -0.0, 4.0, -1.0],
+            Some("nonfinite or negative-zero weight"),
+        ),
+        (
+            2,
+            [0, 1, 0, 1],
+            [3.0, f64::NAN, 4.0, -1.0],
+            Some("nonfinite or negative-zero weight"),
+        ),
+        (
+            1,
+            [0; 4],
+            weights,
+            Some("multiple votes for a single target"),
+        ),
+    ] {
+        let (mut graph, tree) = float64_legacy_regressor(targets, ids, weights);
+        attr(
+            &mut graph,
+            tree,
+            "aggregate_function",
+            Attribute::String("MIN".into()),
+        );
+        let model = Model::new(graph);
+        let converted = VersionConverter::new().convert_domain_copy(&model, OpsetDomain::Ml, 5);
+        assert_eq!(model.graph.opset_import("ai.onnx.ml"), Some(3));
+        if let Some(reason) = reason {
+            let error = converted
+                .err()
+                .expect("ambiguous legacy extrema must not convert");
+            assert!(error.to_string().contains(reason), "{error}");
+        } else {
+            let graph = converted.unwrap().graph;
+            let ensemble = find(&graph, "TreeEnsemble");
+            let cast = find(&graph, "Cast");
+            assert_eq!(
+                ensemble
+                    .attr("aggregate_function")
+                    .and_then(Attribute::as_int),
+                Some(2)
+            );
+            let interim = ensemble.outputs()[0].unwrap();
+            assert_eq!(graph.value(interim).dtype(), DataType::Float64);
+            assert_eq!(cast.inputs(), &[Some(interim)]);
+        }
+    }
+}
+
+#[test]
+fn float64_legacy_softmax_casts_after_aggregation_and_preserves_base_coverage() {
+    let scores = [16_777_216.0, 16_777_217.0, 3.0, 2.0];
+    for (ids, base, accepted) in [
+        ([0, 1, 0, 1], true, true),
+        ([0, 1, 0, 0], false, true),
+        ([0, 1, 0, 0], true, false),
+    ] {
+        let (mut graph, tree) = float64_legacy_regressor(2, ids, scores);
+        attr(
+            &mut graph,
+            tree,
+            "post_transform",
+            Attribute::String("SOFTMAX".into()),
+        );
+        if base {
+            attr(
+                &mut graph,
+                tree,
+                "base_values",
+                Attribute::Floats(vec![0.0, 0.5]),
+            );
+        }
+        let result =
+            VersionConverter::new().convert_domain_copy(&Model::new(graph), OpsetDomain::Ml, 5);
+        if !accepted {
+            let error = result
+                .err()
+                .expect("legacy base on a missing target is ambiguous");
+            assert!(
+                error
+                    .to_string()
+                    .contains("guaranteed vote for every target"),
+                "{error}"
+            );
+            continue;
+        }
+        let graph = result.unwrap().graph;
+        let ensemble = find(&graph, "TreeEnsemble");
+        let cast = find(&graph, "Cast");
+        let softmax = find(&graph, "Softmax");
+        let logits = if base { find(&graph, "Add") } else { ensemble };
+        assert!(ensemble.attr("post_transform").is_none());
+        assert_eq!(cast.inputs(), logits.outputs());
+        assert_eq!(softmax.inputs(), cast.outputs());
+        assert_eq!(
+            graph.value(cast.inputs()[0].unwrap()).dtype(),
+            DataType::Float64
+        );
+        assert_eq!(
+            graph.value(softmax.inputs()[0].unwrap()).dtype(),
+            DataType::Float32
+        );
+    }
+}
+
+#[test]
+fn float64_legacy_softmax_zero_masks_exact_zeros_after_cast() {
+    for (weights, accepted) in [
+        ([3.0, -2.0, 4.0, -1.0], true),
+        ([3.0, 1e-8, 4.0, -1.0], false),
+        ([-3.0, -2.0, -4.0, -1.0], false),
+    ] {
+        let (mut graph, tree) = float64_legacy_regressor(3, [0, 1, 0, 1], weights);
+        attr(
+            &mut graph,
+            tree,
+            "post_transform",
+            Attribute::String("SOFTMAX_ZERO".into()),
+        );
+        let converted =
+            VersionConverter::new().convert_domain_copy(&Model::new(graph), OpsetDomain::Ml, 5);
+        if !accepted {
+            let error = converted
+                .err()
+                .expect("unsafe normalization must not convert")
+                .to_string();
+            assert!(
+                error.contains("near-zero interval") || error.contains("provably positive"),
+                "{error}"
+            );
+            continue;
+        }
+        let graph = converted.unwrap().graph;
+        let cast = find(&graph, "Cast");
+        let abs = find(&graph, "Abs");
+        let select = find(&graph, "Where");
+        let softmax = find(&graph, "Softmax");
+        assert_eq!(
+            graph.value(cast.inputs()[0].unwrap()).dtype(),
+            DataType::Float64
+        );
+        assert_eq!(
+            graph.value(cast.outputs()[0].unwrap()).dtype(),
+            DataType::Float32
+        );
+        assert_eq!(abs.inputs(), cast.outputs());
+        assert_eq!(select.inputs()[1], cast.outputs()[0]);
+        assert_eq!(softmax.inputs(), select.outputs());
+    }
+}
+
+#[test]
+fn float64_legacy_probit_rounds_probabilities_before_the_compatibility_calculation() {
+    let near_center = f64::from(0.5f32.next_up());
+    for (probability, accepted) in [(near_center, true), (1.0f64.next_down(), false)] {
+        let (mut graph, tree) =
+            float64_legacy_regressor(2, [0, 1, 0, 1], [probability, 0.25, 0.5, 0.75]);
+        attr(
+            &mut graph,
+            tree,
+            "post_transform",
+            Attribute::String("PROBIT".into()),
+        );
+        let result =
+            VersionConverter::new().convert_domain_copy(&Model::new(graph), OpsetDomain::Ml, 5);
+        if !accepted {
+            let error = result
+                .err()
+                .expect("rounded endpoints must not convert")
+                .to_string();
+            assert!(error.contains("after Float32 rounding"), "{error}");
+            continue;
+        }
+        let graph = result.unwrap().graph;
+        let ensemble = find(&graph, "TreeEnsemble");
+        let cast = find(&graph, "Cast");
+        let log = find(&graph, "Log");
+        assert!(ensemble.attr("post_transform").is_none());
+        assert_eq!(
+            graph.value(cast.inputs()[0].unwrap()).dtype(),
+            DataType::Float64
+        );
+        assert_eq!(
+            graph.value(cast.outputs()[0].unwrap()).dtype(),
+            DataType::Float32
+        );
+        assert_eq!(
+            graph.value(log.inputs()[0].unwrap()).dtype(),
+            DataType::Float32
+        );
+    }
+}
+
+#[test]
+fn float64_legacy_logistic_uses_float32_complement_for_negative_scores() {
+    let (mut graph, tree) = float64_legacy_regressor(2, [0, 1, 0, 1], [-30.0, 30.0, -1.0, 2.0]);
+    attr(
+        &mut graph,
+        tree,
+        "post_transform",
+        Attribute::String("LOGISTIC".into()),
+    );
+    let graph = VersionConverter::new()
+        .convert_domain_copy(&Model::new(graph), OpsetDomain::Ml, 5)
+        .unwrap()
+        .graph;
+    let cast = find(&graph, "Cast");
+    let abs = find(&graph, "Abs");
+    let sigmoid = find(&graph, "Sigmoid");
+    let sub = find(&graph, "Sub");
+    let less = find(&graph, "Less");
+    let select = find(&graph, "Where");
+    assert!(
+        !graph
+            .nodes()
+            .values()
+            .any(|node| node.op_type == "TreeEnsembleRegressor")
+    );
+    assert_eq!(
+        graph.value(cast.inputs()[0].unwrap()).dtype(),
+        DataType::Float64
+    );
+    assert_eq!(
+        graph.value(cast.outputs()[0].unwrap()).dtype(),
+        DataType::Float32
+    );
+    assert_eq!(
+        graph.value(less.outputs()[0].unwrap()).dtype(),
+        DataType::Bool
+    );
+    assert_eq!(abs.inputs(), cast.outputs());
+    assert_eq!(sigmoid.inputs(), abs.outputs());
+    assert_eq!(sub.inputs()[1], sigmoid.outputs()[0]);
+    assert_eq!(less.inputs()[0], cast.outputs()[0]);
+    assert_eq!(
+        select.inputs(),
+        &[less.outputs()[0], sub.outputs()[0], sigmoid.outputs()[0]]
+    );
+}
+
+fn float64_legacy_regressor(targets: usize, ids: [i64; 4], weights: [f64; 4]) -> (Graph, NodeId) {
+    let mut graph = graph(29);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = input(&mut graph, "x", DataType::Float64, &[3, 1]);
+    let y = output(&mut graph, "y", DataType::Float32, &[3, targets]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0, 0, 0]),
+        ("nodes_nodeids", vec![0, 1, 2]),
+        ("nodes_featureids", vec![0, 0, 0]),
+        ("nodes_truenodeids", vec![1, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0]),
+        ("target_treeids", vec![0; 4]),
+        ("target_nodeids", vec![1, 1, 2, 2]),
+        ("target_ids", ids.to_vec()),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes.extend([
+        ("n_targets".into(), Attribute::Int(targets as i64)),
+        (
+            "nodes_modes".into(),
+            Attribute::Strings(
+                ["BRANCH_LEQ", "LEAF", "LEAF"]
+                    .map(|s| s.as_bytes().to_vec())
+                    .into(),
+            ),
+        ),
+        ("nodes_values".into(), Attribute::Floats(vec![0.0; 3])),
+        (
+            "target_weights_as_tensor".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![weights.len()],
+                weights.map(f64::to_le_bytes).concat(),
+            )),
+        ),
+    ]);
+    let tree = graph.insert_node(tree);
+    (graph, tree)
+}
+
+#[test]
+fn float64_legacy_multiclass_conversion_requires_exact_sums_and_preserved_label_order() {
+    let scores = [0.25f64, 0.5, 0.25, 0.5, 0.25, 0.5];
+    for (ids, weights, base, transform, rejection) in [
+        ([0, 1, 2, 0, 1, 2], scores, None, "NONE", None),
+        (
+            [0, 1, 2, 0, 1, 1],
+            scores,
+            None,
+            "NONE",
+            Some("guaranteed vote for every class"),
+        ),
+        (
+            [0, 1, 2, 0, 1, 2],
+            [0.25f64.next_up(), 0.5, 0.25, 0.5, 0.25, 0.5],
+            None,
+            "NONE",
+            Some("exact Float32 normal score grid"),
+        ),
+        (
+            [0, 1, 2, 0, 1, 2],
+            scores,
+            Some([16_777_216.0, 0.0, 0.0]),
+            "NONE",
+            Some("rounding during Float32 accumulation"),
+        ),
+        ([0, 1, 2, 0, 1, 1], scores, Some([0.125; 3]), "NONE", None),
+        (
+            [0; 6],
+            scores,
+            Some([0.125; 3]),
+            "NONE",
+            Some("multiple observed class IDs"),
+        ),
+        (
+            [0, 1, 2, 0, 1, 2],
+            scores,
+            Some([0.125; 3]),
+            "LOGISTIC",
+            None,
+        ),
+        ([0, 1, 2, 0, 1, 2], scores, None, "SOFTMAX", None),
+        (
+            [0, 1, 2, 0, 1, 2],
+            [0.25, 0.5, 0.0, 0.5, 0.25, 0.0],
+            None,
+            "SOFTMAX_ZERO",
+            None,
+        ),
+        (
+            [0, 1, 2, 0, 1, 2],
+            [0.25, f64::from(0.25f32.next_up()), 0.125, 0.5, 0.25, 0.5],
+            None,
+            "SOFTMAX",
+            Some("can round distinct class scores to a tie"),
+        ),
+        (
+            [0, 1, 2, 0, 1, 2],
+            [30.0, 31.0, 32.0, 33.0, 34.0, 35.0],
+            None,
+            "LOGISTIC",
+            Some("can round distinct class scores to a tie"),
+        ),
+        ([0, 1, 2, 0, 1, 2], scores, Some([0.125; 3]), "PROBIT", None),
+        (
+            [0, 1, 2, 0, 1, 2],
+            [0.5, f64::from(0.5f32.next_up()), 0.125, 0.5, 0.25, 0.5],
+            None,
+            "PROBIT",
+            Some("PROBIT needs a provably separated probability grid"),
+        ),
+        (
+            [0, 1, 2, 0, 1, 2],
+            [0.0, 0.5, 0.25, 0.5, 0.25, 0.5],
+            None,
+            "PROBIT",
+            Some("not provably inside (0, 1)"),
+        ),
+    ] {
+        let mut graph = graph(29);
+        graph.set_opset_import("ai.onnx.ml", 3);
+        let x = input(&mut graph, "x", DataType::Float64, &[2, 1]);
+        let labels = output(&mut graph, "y", DataType::Int64, &[2]);
+        let score = output(&mut graph, "z", DataType::Float32, &[2, 3]);
+        let mut tree = Node::new(
+            NodeId(0),
+            "TreeEnsembleClassifier",
+            vec![Some(x)],
+            vec![labels, score],
+        );
+        tree.set_domain("ai.onnx.ml");
+        for (key, values) in [
+            ("nodes_treeids", vec![0; 3]),
+            ("nodes_nodeids", vec![0, 1, 2]),
+            ("nodes_featureids", vec![0; 3]),
+            ("nodes_truenodeids", vec![1, 0, 0]),
+            ("nodes_falsenodeids", vec![2, 0, 0]),
+            ("class_treeids", vec![0; 6]),
+            ("class_nodeids", vec![1, 1, 1, 2, 2, 2]),
+            ("class_ids", ids.to_vec()),
+            ("classlabels_int64s", vec![17, 91, -55]),
+        ] {
+            tree.attributes.insert(key.into(), Attribute::Ints(values));
+        }
+        tree.attributes.extend([
+            ("nodes_values".into(), Attribute::Floats(vec![0.0; 3])),
+            ("post_transform".into(), Attribute::String(transform.into())),
+            (
+                "nodes_modes".into(),
+                Attribute::Strings(
+                    ["BRANCH_LEQ", "LEAF", "LEAF"]
+                        .map(|s| s.as_bytes().to_vec())
+                        .into(),
+                ),
+            ),
+            (
+                "class_weights_as_tensor".into(),
+                Attribute::Tensor(TensorData::from_raw(
+                    DataType::Float64,
+                    vec![weights.len()],
+                    weights.map(f64::to_le_bytes).concat(),
+                )),
+            ),
+        ]);
+        if let Some(base) = base {
+            tree.attributes.insert(
+                "base_values_as_tensor".into(),
+                Attribute::Tensor(TensorData::from_raw(
+                    DataType::Float64,
+                    vec![3],
+                    base.map(f64::to_le_bytes).concat(),
+                )),
+            );
+        }
+        graph.insert_node(tree);
+        let upgraded =
+            VersionConverter::new().convert_domain_copy(&Model::new(graph), OpsetDomain::Ml, 5);
+        if let Some(rejection) = rejection {
+            let error = upgraded
+                .err()
+                .expect("ambiguous scores must not convert")
+                .to_string();
+            assert!(error.contains(rejection), "{error}");
+        } else {
+            let graph = upgraded.unwrap().graph;
+            let cast = find(&graph, "Cast");
+            let argmax = find(&graph, "ArgMax");
+            let logits = if base.is_some() {
+                find(&graph, "Add")
+            } else {
+                cast
+            };
+            assert_eq!(find(&graph, "TreeEnsemble").outputs(), cast.inputs());
+            assert_eq!(
+                graph.value(cast.inputs()[0].unwrap()).dtype(),
+                DataType::Float64
+            );
+            assert_eq!(
+                graph.value(cast.outputs()[0].unwrap()).dtype(),
+                DataType::Float32
+            );
+            assert_eq!(argmax.inputs(), logits.outputs());
+            match transform {
+                "LOGISTIC" => assert_eq!(find(&graph, "Abs").inputs(), logits.outputs()),
+                "SOFTMAX" => assert_eq!(find(&graph, "Softmax").inputs(), logits.outputs()),
+                "SOFTMAX_ZERO" => {
+                    assert_eq!(find(&graph, "Abs").inputs(), logits.outputs());
+                    assert_eq!(
+                        find(&graph, "Softmax").inputs(),
+                        find(&graph, "Where").outputs()
+                    );
+                }
+                "PROBIT" => {
+                    let writer = graph
+                        .nodes()
+                        .values()
+                        .find(|node| node.outputs() == [Some(score)])
+                        .unwrap();
+                    assert_eq!(writer.op_type, "Where");
+                    assert_eq!(
+                        find(&graph, "Log").inputs()[0],
+                        find(&graph, "Equal").inputs()[0]
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn ml_function_keeps_generated_initializers_as_standard_constants_on_export() {
+    use nxrt_ir::onnx::{FunctionProto, OperatorSetIdProto};
+
+    let mut model_graph = graph(13);
+    model_graph.set_opset_import("ai.onnx.ml", 3);
+    let mut body = graph(13);
+    body.set_opset_import("ai.onnx.ml", 3);
+    let x = input(&mut body, "x", DataType::Float32, &[2, 1]);
+    let y = output(&mut body, "y", DataType::Float32, &[2, 1]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for key in [
+        "nodes_treeids",
+        "nodes_nodeids",
+        "nodes_featureids",
+        "nodes_truenodeids",
+        "nodes_falsenodeids",
+        "target_treeids",
+        "target_nodeids",
+        "target_ids",
+    ] {
+        tree.attributes.insert(key.into(), Attribute::Ints(vec![0]));
+    }
+    for (name, value) in [
+        ("nodes_values", 0.0),
+        ("target_weights", 3.25),
+        ("base_values", 0.5),
+    ] {
+        tree.attributes
+            .insert(name.into(), Attribute::Floats(vec![value]));
+    }
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(1));
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Strings(vec![b"LEAF".to_vec()]),
+    );
+    body.insert_node(tree);
+    let declaration = FunctionProto {
+        domain: "vendor.test".into(),
+        name: "Tree".into(),
+        input: vec!["x".into()],
+        output: vec!["y".into()],
+        opset_import: [("", 13), ("ai.onnx.ml", 3)]
+            .map(|(domain, version)| OperatorSetIdProto {
+                domain: domain.into(),
+                version,
+            })
+            .into(),
+        ..Default::default()
+    };
+    let function = ModelFunction { declaration, body };
+    model_graph.model_functions.insert(function.key(), function);
+    let proto = VersionConverter::new()
+        .convert_domain_copy(&Model::new(model_graph), OpsetDomain::Ml, 5)
+        .unwrap()
+        .to_proto()
+        .unwrap();
+    let function = &proto.functions[0];
+    let constant = function
+        .node
+        .iter()
+        .find(|node| node.op_type == "Constant")
+        .unwrap();
+    let add = function
+        .node
+        .iter()
+        .find(|node| node.op_type == "Add")
+        .unwrap();
+    assert_eq!(add.input[1], constant.output[0]);
+    assert_eq!(
+        constant.attribute[0].t.as_ref().unwrap().raw_data,
+        0.5f32.to_le_bytes(),
+    );
+    assert!(
+        function
+            .opset_import
+            .iter()
+            .any(|import| import.domain.is_empty() && import.version == 13)
+    );
+    assert!(
+        function
+            .opset_import
+            .iter()
+            .any(|import| import.domain == "ai.onnx.ml" && import.version == 5)
+    );
+}
+
+#[test]
 fn model_functions_have_independent_imports_and_diagnostics() {
     let mut graph = graph(13);
     let mut body = Graph::new();
@@ -636,7 +1329,7 @@ fn graph_function_defaults_decline_import_changes_transactionally() {
             );
             assert!(diagnostic.contains("\"fallback_body\""), "{diagnostic}");
             assert!(
-                diagnostic.contains("standard opset 11 to 29"),
+                diagnostic.contains("ai.onnx opset 11 to 29"),
                 "{diagnostic}"
             );
         }

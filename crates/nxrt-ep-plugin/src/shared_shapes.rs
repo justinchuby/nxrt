@@ -130,7 +130,9 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
     if node.domain() == "pkg.onnax" && op == "SumToShape" && opset == 1 {
         return Some(&[1]);
     }
-    if node.domain() == "ai.onnx.ml" && op == "LabelEncoder" && opset >= 2 {
+    if node.domain() == "ai.onnx.ml"
+        && matches!((op, opset), ("LabelEncoder", 2..) | ("TreeEnsemble", 5..))
+    {
         return Some(&[]);
     }
     if node.domain() == "com.microsoft"
@@ -521,6 +523,27 @@ mod tests {
                 SharedShapeResult::Resolved(vec![vec![2, 3]])
             );
         }
+    }
+
+    #[test]
+    fn ml_tree_output_width_comes_from_targets_without_reading_features() {
+        let mut node = node_at("TreeEnsemble", 1, Some(5));
+        node.set_domain("ai.onnx.ml");
+        node.attributes
+            .insert("n_targets".into(), nxrt_ir::Attribute::Int(7));
+        let activation = view(
+            std::ptr::dangling::<u8>(),
+            DataType::Float32,
+            &[2, 3],
+            &[3, 1],
+            DeviceId::cpu(),
+        );
+        let operands = native_shape_operands(&node).expect("metadata-only tree rule");
+        assert!(operands.is_empty());
+        assert_eq!(
+            infer_native_node(&node, &[activation], |index| operands.contains(&index)),
+            SharedShapeResult::Resolved(vec![vec![2, 7]])
+        );
     }
 
     #[test]

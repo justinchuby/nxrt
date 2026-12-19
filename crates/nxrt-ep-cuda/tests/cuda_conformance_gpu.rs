@@ -1939,6 +1939,79 @@ fn group_normalization_cases() -> Vec<Case> {
             },
         });
     }
+    // Both streams span more than one 256-thread CUDA block iteration.
+    // FP32 rounds the two input values to the same number; DOUBLE retains both.
+    let wide: Vec<_> = (0..2 * 257)
+        .map(|index| 16_777_216.0f64 + (index % 2) as f64)
+        .collect();
+    for (opset, stash) in [(18, None), (29, None), (29, Some(11))] {
+        let dtype = DataType::Float64;
+        let (scale, bias): (&[f64], &[f64]) = if opset < 21 {
+            (&[2.0], &[-0.25])
+        } else {
+            (&[2.0, 3.0], &[-0.25, 16_777_217.0])
+        };
+        let mut attrs = vec![
+            ("num_groups", Attribute::Int(1)),
+            ("epsilon", Attribute::Float(0.75)),
+        ];
+        if let Some(stash) = stash {
+            attrs.push(("stash_type", Attribute::Int(stash)));
+        }
+        cases.push(Case {
+            label: format!("GroupNormalization-{opset}[Float64,stash={stash:?}]"),
+            op: "GroupNormalization",
+            domain: "",
+            opset,
+            inputs: vec![
+                input(dtype, &[1, 2, 257], &wide),
+                input(dtype, &[scale.len()], scale),
+                input(dtype, &[bias.len()], bias),
+            ],
+            outputs: vec![(dtype, vec![1, 2, 257])],
+            attrs,
+            compare: Compare::ExactBytes,
+        });
+    }
+    for (dtype, stash, values) in [
+        (DataType::Float16, 10, [0.0, 300.0]),
+        (DataType::BFloat16, 16, [16.0, 17.0]),
+        (DataType::Float32, 10, [0.0, 300.0]),
+        (DataType::Float32, 16, [16.0, 17.0]),
+        (DataType::Float64, 10, [1.000_488_281_25f64.next_up(), 1.0]),
+        (DataType::Float32, 11, [16_777_216.0, 16_777_218.0]),
+    ] {
+        let wide: Vec<_> = (0..2 * 257).map(|i| values[i % 2]).collect();
+        let shape = &[1, 2, 257];
+        let x = if dtype == DataType::Float64 {
+            input(dtype, shape, &wide)
+        } else {
+            let values: Vec<_> = wide.iter().map(|&x| x as f32).collect();
+            float_input(dtype, shape, &values)
+        };
+        let affine = |values: &[f32]| {
+            if dtype == DataType::Float64 {
+                let values: Vec<_> = values.iter().map(|&x| f64::from(x)).collect();
+                input(dtype, &[2], &values)
+            } else {
+                float_input(dtype, &[2], values)
+            }
+        };
+        cases.push(Case {
+            label: format!("GroupNormalization-29[{dtype:?},stash={stash}]"),
+            op: "GroupNormalization",
+            domain: "",
+            opset: 29,
+            inputs: vec![x, affine(&[1.0, 1.0]), affine(&[0.0, 0.25])],
+            outputs: vec![(dtype, shape.to_vec())],
+            attrs: vec![
+                ("num_groups", Attribute::Int(1)),
+                ("epsilon", Attribute::Float(0.75)),
+                ("stash_type", Attribute::Int(stash)),
+            ],
+            compare: Compare::Float { tol: 1e-6 },
+        });
+    }
     cases
 }
 

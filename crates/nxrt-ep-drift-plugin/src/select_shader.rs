@@ -7,11 +7,14 @@ use nxrt_ep_api::{EpError, Result};
 use super::{
     SelectOp,
     region::builder::{Api, Builder},
+    region::word_cast_shader::{ADD_BINARY64, DIVIDE_BINARY64},
 };
 
 type Shape = [i32; 4];
 const LANES: [char; 4] = ['x', 'y', 'z', 'w'];
 const PAIRS: [(char, char); 2] = [('x', 'y'), ('z', 'w')];
+pub(super) const F64_ADD: u32 = 31;
+pub(super) const F64_DIV: u32 = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Words {
@@ -312,6 +315,7 @@ fn word_source(code: &mut String, words: Words) -> Result<()> {
         23 | 24 => float_mod(code, words.code == 23),
         25..=29 if words.width == 8 && words.signed => integer_arithmetic(code, words.code),
         30 if words.width == 8 && words.signed => integer_division(code),
+        F64_ADD | F64_DIV if words.width == 8 => float64_arithmetic(code, words.code),
         other => {
             return Err(EpError::KernelFailed(format!(
                 "ML Drift selection has no word operation for opcode {other}"
@@ -319,6 +323,30 @@ fn word_source(code: &mut String, words: Words) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn float64_arithmetic(code: &mut String, operation: u32) {
+    for (lo, hi) in PAIRS {
+        code.push_str("  {\n");
+        if operation == F64_ADD {
+            writeln!(
+                code,
+                "    int4 a_words = ucl::Init<int4>(a.{lo}, a.{hi}, 0, 0); int4 b_words = ucl::Init<int4>(c.{lo}, c.{hi}, 0, 0);"
+            ).unwrap();
+            code.push_str(ADD_BINARY64);
+        } else {
+            writeln!(
+                code,
+                "    int4 words = ucl::Init<int4>(a.{lo}, a.{hi}, 0, 0); int4 divisor = ucl::Init<int4>(c.{lo}, c.{hi}, 0, 0);"
+            ).unwrap();
+            code.push_str(DIVIDE_BINARY64);
+        }
+        writeln!(
+            code,
+            "    result.{lo} = words.x; result.{hi} = words.y;\n  }}"
+        )
+        .unwrap();
+    }
 }
 
 fn integer_arithmetic(code: &mut String, operation: u32) {

@@ -8,6 +8,7 @@ use nxrt_ir::{Attribute, Graph, GraphAttribute, ModelFunctionKey, Node, NodeId};
 use crate::{Model, SchemaRegistry};
 
 mod adapters;
+mod ml;
 #[cfg(test)]
 mod production_tests;
 mod revisions;
@@ -37,13 +38,18 @@ enum ScopeStep {
 struct ConversionScope {
     label: String,
     steps: Vec<ScopeStep>,
+    domain: OpsetDomain,
 }
 
 impl ConversionScope {
     fn child(&self, label: String, step: ScopeStep) -> Self {
         let mut steps = self.steps.clone();
         steps.push(step);
-        Self { label, steps }
+        Self {
+            label,
+            steps,
+            domain: self.domain,
+        }
     }
 }
 
@@ -56,6 +62,49 @@ struct VersionRange {
 /// Latest standard ONNX opset understood by the converter and native importers.
 pub const TARGET_OPSET: u32 = revisions::MAX_OPSET;
 
+/// ONNX domains with a built-in opset history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpsetDomain {
+    Standard,
+    Ml,
+}
+
+impl OpsetDomain {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Standard => "ai.onnx",
+            Self::Ml => "ai.onnx.ml",
+        }
+    }
+
+    pub const fn latest(self) -> u32 {
+        match self {
+            Self::Standard => TARGET_OPSET,
+            Self::Ml => 5,
+        }
+    }
+
+    /// Whether a node or opset import belongs to this domain.
+    pub fn matches(self, domain: &str) -> bool {
+        normalize_domain(domain) == self.name()
+    }
+
+    fn revisions(self, op: &str) -> Option<&'static [u32]> {
+        match self {
+            Self::Standard => revisions::standard_revisions(op),
+            Self::Ml => ml::revisions(op),
+        }
+    }
+
+    fn compatible_revision(self, op: &str, target: u32) -> bool {
+        match self {
+            Self::Standard => revisions::compatible_revision(op, target),
+            Self::Ml => {
+                target == 3 && matches!(op, "TreeEnsembleClassifier" | "TreeEnsembleRegressor")
+            }
+        }
+    }
+}
 /// Converts one operator from a source schema version to a target version.
 pub trait OpAdapter: Send + Sync {
     /// Source `(domain, op_type, version)`.
@@ -149,9 +198,9 @@ pub struct ConvertReport {
     pub ops_decomposed: usize,
     /// Nodes that could not be converted.
     pub ops_rejected: usize,
-    /// Nested scopes whose declared default-domain import was upgraded.
+    /// Nested scopes whose selected domain import was upgraded.
     pub scopes_upgraded: usize,
-    /// Nodes whose effective standard version changed or which an adapter introduced.
+    /// Nodes whose effective version changed or which an adapter introduced.
     pub changed_nodes: Vec<ChangedNode>,
     /// Details for rejected nodes.
     pub ops_incompatible: Vec<IncompatibleOp>,
@@ -180,12 +229,22 @@ pub enum ConvertError {
         "model has no default-domain opset import; declare ai.onnx (or the empty domain) before converting"
     )]
     MissingDefaultOpset,
+    #[error("model has no opset import for {domain}; declare its source opset before converting")]
+    MissingDomainOpset { domain: &'static str },
     #[error(
         "opset downgrade from {source_version} to {target} is not supported; retain the source opset or use an explicit downgrade tool"
     )]
     DowngradeUnsupported { source_version: u32, target: u32 },
     #[error("invalid target opset {target}; supply a standard ONNX opset from 1 through {maximum}")]
     InvalidTargetOpset { target: u32, maximum: u32 },
+    #[error(
+        "invalid target opset {target} for {domain}; supply a version from 1 through {maximum}"
+    )]
+    InvalidDomainTarget {
+        domain: &'static str,
+        target: u32,
+        maximum: u32,
+    },
     #[error(
         "invalid opset import {version} for domain {domain:?} in {scope}; declare a positive version representable as u32"
     )]
@@ -230,6 +289,7 @@ impl VersionConverter {
     pub fn new() -> Self {
         let mut converter = Self::empty();
         adapters::register(&mut converter);
+        ml::register(&mut converter);
         converter
     }
 
@@ -283,7 +343,17 @@ impl VersionConverter {
         model: &mut Model,
         target_opset: u32,
     ) -> Result<ConvertReport, ConvertError> {
-        let (graph, training, report) = self.convert_model_graph(model, target_opset)?;
+        self.convert_domain(model, OpsetDomain::Standard, target_opset)
+    }
+
+    /// Convert one domain of a model transactionally, including its training graphs.
+    pub fn convert_domain(
+        &self,
+        model: &mut Model,
+        domain: OpsetDomain,
+        target_opset: u32,
+    ) -> Result<ConvertReport, ConvertError> {
+        let (graph, training, report) = self.convert_model_graph(model, domain, target_opset)?;
         if report.is_success() {
             if let Some(graph) = graph {
                 model.replace_converted_graph(graph)?;
@@ -300,7 +370,17 @@ impl VersionConverter {
     /// The input is never mutated. Rejected operators return their actionable
     /// diagnostics as an error instead of producing a partially converted copy.
     pub fn convert_copy(&self, model: &Model, target_opset: u32) -> Result<Model, ConvertError> {
-        let (graph, training, report) = self.convert_model_graph(model, target_opset)?;
+        self.convert_domain_copy(model, OpsetDomain::Standard, target_opset)
+    }
+
+    /// Return a converted copy for the selected ONNX domain.
+    pub fn convert_domain_copy(
+        &self,
+        model: &Model,
+        domain: OpsetDomain,
+        target_opset: u32,
+    ) -> Result<Model, ConvertError> {
+        let (graph, training, report) = self.convert_model_graph(model, domain, target_opset)?;
         if !report.is_success() {
             return Err(ConvertError::Rejected {
                 diagnostics: report.diagnostics(),
@@ -322,11 +402,13 @@ impl VersionConverter {
     fn convert_model_graph(
         &self,
         model: &Model,
+        domain: OpsetDomain,
         target_opset: u32,
     ) -> Result<ModelCandidate, ConvertError> {
-        let (graph, mut report) = self.convert_graph_candidate(&model.graph, target_opset)?;
+        let (graph, mut report) =
+            self.convert_domain_graph_candidate(&model.graph, domain, target_opset)?;
         let training = if let Some(source) = model.retained_proto() {
-            self.convert_training(source, target_opset, &mut report)?
+            self.convert_training(source, domain, target_opset, &mut report)?
         } else {
             None
         };
@@ -344,6 +426,7 @@ impl VersionConverter {
     fn convert_training(
         &self,
         source: &nxrt_ir::onnx::ModelProto,
+        domain: OpsetDomain,
         target: u32,
         report: &mut ConvertReport,
     ) -> Result<Option<Vec<nxrt_ir::onnx::TrainingInfoProto>>, ConvertError> {
@@ -371,7 +454,8 @@ impl VersionConverter {
                     scope: scope.clone(),
                     message: format!("could not load training graph for conversion: {error}"),
                 })?;
-                let (converted, nested) = self.convert_graph_candidate(&temp.graph, target)?;
+                let (converted, nested) =
+                    self.convert_domain_graph_candidate(&temp.graph, domain, target)?;
                 if !nested.is_success() {
                     for mut rejected in nested.ops_incompatible {
                         rejected.scope = format!("{scope}/{}", rejected.scope);
@@ -442,25 +526,59 @@ impl VersionConverter {
         graph: &Graph,
         target_opset: u32,
     ) -> Result<(Option<Graph>, ConvertReport), ConvertError> {
-        if !(1..=TARGET_OPSET).contains(&target_opset) {
-            return Err(ConvertError::InvalidTargetOpset {
-                target: target_opset,
-                maximum: TARGET_OPSET,
+        self.convert_domain_graph_candidate(graph, OpsetDomain::Standard, target_opset)
+    }
+
+    /// Prepare a graph candidate for a single ONNX domain without changing other imports.
+    pub fn convert_domain_graph_candidate(
+        &self,
+        graph: &Graph,
+        domain: OpsetDomain,
+        target_opset: u32,
+    ) -> Result<(Option<Graph>, ConvertReport), ConvertError> {
+        let maximum = domain.latest();
+        if !(1..=maximum).contains(&target_opset) {
+            return Err(if domain == OpsetDomain::Standard {
+                ConvertError::InvalidTargetOpset {
+                    target: target_opset,
+                    maximum,
+                }
+            } else {
+                ConvertError::InvalidDomainTarget {
+                    domain: domain.name(),
+                    target: target_opset,
+                    maximum,
+                }
             });
         }
-        let source = scope_opset(graph, "model")?.ok_or(ConvertError::MissingDefaultOpset)?;
-        if target_opset < source {
+        let source = scope_opset(graph, domain, "model")?;
+        if source.is_none() && domain == OpsetDomain::Standard {
+            return Err(ConvertError::MissingDefaultOpset);
+        }
+        if source.is_none()
+            && graph
+                .nodes()
+                .values()
+                .any(|node| domain.matches(node.domain()))
+        {
+            return Err(ConvertError::MissingDomainOpset {
+                domain: domain.name(),
+            });
+        }
+        if let Some(source) = source.filter(|source| target_opset < *source) {
             return Err(ConvertError::DowngradeUnsupported {
                 source_version: source,
                 target: target_opset,
             });
         }
         let mut report = ConvertReport {
-            source_opset: source,
+            source_opset: source.unwrap_or(0),
             target_opset,
             ..ConvertReport::default()
         };
-        if source == target_opset && !needs_conversion(graph, target_opset) {
+        if source.is_none_or(|source| source == target_opset)
+            && !needs_conversion(graph, domain, target_opset)
+        {
             return Ok((None, report));
         }
         let mut converted = graph.clone();
@@ -469,11 +587,12 @@ impl VersionConverter {
         infer_scope(&mut converted, graph, "model", &mut report);
         self.convert_scope(
             &mut converted,
-            Some(source),
+            source,
             target_opset,
             &ConversionScope {
                 label: "model".into(),
                 steps: Vec::new(),
+                domain,
             },
             ScopeKind::Model,
             &mut report,
@@ -482,7 +601,6 @@ impl VersionConverter {
             report.messages.push(format!("conversion was not applied because {} node(s) were rejected; retain the source opset or correct the listed nodes", report.ops_rejected));
             return Ok((None, report));
         }
-        set_default_opset(&mut converted, target_opset);
         validate_graph(&converted, "model")?;
         Ok((Some(converted), report))
     }
@@ -497,16 +615,23 @@ impl VersionConverter {
         report: &mut ConvertReport,
     ) -> Result<(), ConvertError> {
         let label = scope.label.as_str();
-        let declared = scope_opset(graph, label)?;
+        let domain = scope.domain;
+        let declared = scope_opset(graph, domain, label)?;
         let source = declared.or(inherited);
         if kind == ScopeKind::Function
             && declared.is_none()
             && graph
                 .nodes()
                 .values()
-                .any(|node| is_default_domain(node.domain()))
+                .any(|node| domain.matches(node.domain()))
         {
-            return Err(ConvertError::Graph { scope: label.into(), message: "function body uses standard operators but declares no ai.onnx opset; add a default-domain import to the FunctionProto".into() });
+            return Err(ConvertError::Graph {
+                scope: label.into(),
+                message: format!(
+                    "function body uses {} operators but declares no matching opset; add the domain import to the FunctionProto",
+                    domain.name()
+                ),
+            });
         }
         if let Some(declared) = declared
             && declared > target
@@ -528,7 +653,7 @@ impl VersionConverter {
         for id in ids {
             let node = graph.node(id).clone();
             self.convert_subgraphs(graph, id, source, target, scope, report)?;
-            if is_default_domain(node.domain()) {
+            if domain.matches(node.domain()) {
                 let effective = if let Some(version) = node.version {
                     let Some(local) = node.local_opset() else {
                         reject(
@@ -563,7 +688,17 @@ impl VersionConverter {
                     })?
                 } else {
                     let Some(source) = source else {
-                        reject(report, &node, 0, target, label, "standard node has no default-domain opset import; declare ai.onnx (or the empty domain)".into());
+                        reject(
+                            report,
+                            &node,
+                            0,
+                            target,
+                            label,
+                            format!(
+                                "node has no {} opset import; declare its original opset",
+                                domain.name()
+                            ),
+                        );
                         continue;
                     };
                     source
@@ -594,7 +729,7 @@ impl VersionConverter {
             let Some(function) = graph.model_functions.get_mut(&key) else {
                 continue;
             };
-            let source = scope_opset(&function.body, &function_scope.label)?;
+            let source = scope_opset(&function.body, domain, &function_scope.label)?;
             // These protobuf defaults are bound after conversion, outside the body walk.
             if let Some(source) = source.filter(|&source| source < target)
                 && let Some(default) = function.declaration.attribute_proto.iter().find(|default| {
@@ -606,8 +741,10 @@ impl VersionConverter {
             {
                 return Err(ConvertError::Rejected {
                     diagnostics: format!(
-                        "{}: graph-valued default attribute {:?} cannot be converted from standard opset {source} to {target}; retain the source opset or rewrite the function so it no longer relies on this graph default",
-                        function_scope.label, default.name
+                        "{}: graph-valued default attribute {:?} cannot be converted from {} opset {source} to {target}; retain the source opset or rewrite the function so it no longer relies on this graph default",
+                        function_scope.label,
+                        default.name,
+                        domain.name()
                     ),
                 });
             }
@@ -624,7 +761,7 @@ impl VersionConverter {
                     report.scopes_upgraded += 1;
                 }
                 for import in &mut function.declaration.opset_import {
-                    if is_default_domain(&import.domain) {
+                    if domain.matches(&import.domain) {
                         import.version = i64::from(target);
                     }
                 }
@@ -632,13 +769,13 @@ impl VersionConverter {
                     .declaration
                     .opset_import
                     .iter()
-                    .any(|i| is_default_domain(&i.domain))
+                    .any(|i| domain.matches(&i.domain))
                 {
                     function
                         .declaration
                         .opset_import
                         .push(nxrt_ir::onnx::OperatorSetIdProto {
-                            domain: String::new(),
+                            domain: nxrt_ir::normalize_domain(domain.name()).into(),
                             version: i64::from(target),
                         });
                 }
@@ -648,13 +785,13 @@ impl VersionConverter {
             if kind != ScopeKind::Model {
                 report.scopes_upgraded += 1;
             }
-            set_default_opset(graph, target);
+            graph.set_opset_import(domain.name(), u64::from(target));
         }
         if kind == ScopeKind::Function && report.is_success() && !graph.initializers().is_empty() {
-            if target >= 11 {
+            if graph.opset_import("").is_some_and(|version| version >= 11) {
                 function_initializers(graph, label)?;
             } else {
-                return Err(ConvertError::Graph { scope: label.into(), message: "a legacy adapter introduced an initializer, but FunctionProto cannot contain initializers; target opset 11 or newer so it can become a Constant node".into() });
+                return Err(ConvertError::Graph { scope: label.into(), message: "an adapter introduced an initializer, but FunctionProto cannot contain initializers; use standard opset 11 or newer so it can become a Constant node".into() });
             }
         }
         Ok(())
@@ -738,6 +875,7 @@ impl VersionConverter {
         count: bool,
     ) -> Result<(), ConvertError> {
         let label = scope.label.as_str();
+        let selected = scope.domain;
         let original = graph.node(node_id).clone();
         let VersionRange {
             source: source_opset,
@@ -749,7 +887,7 @@ impl VersionConverter {
 
         while current < target_opset {
             let node = graph.node(node_id).clone();
-            if !is_default_domain(node.domain()) {
+            if !selected.matches(node.domain()) {
                 break;
             }
             let domain = normalize_domain(node.domain());
@@ -762,10 +900,9 @@ impl VersionConverter {
                 next <= target_opset
             });
             let Some(adapter) = adapter else {
-                if !known_standard(&node.op_type, current) {
-                    if let Some(first) = revisions::standard_revisions(&node.op_type)
-                        .and_then(|versions| versions.first())
-                    {
+                let revisions = selected.revisions(&node.op_type);
+                if revisions.is_none_or(|versions| versions[0] > current) {
+                    if let Some(&first) = revisions.and_then(|versions| versions.first()) {
                         reject(
                             report,
                             &original,
@@ -796,9 +933,8 @@ impl VersionConverter {
                     return Ok(());
                 }
                 let next = current + 1;
-                if revisions::standard_revisions(&node.op_type)
-                    .is_some_and(|versions| versions.contains(&next))
-                    && !revisions::compatible_revision(&node.op_type, next)
+                if revisions.is_some_and(|versions| versions.contains(&next))
+                    && !selected.compatible_revision(&node.op_type, next)
                 {
                     reject(
                         report,
@@ -844,7 +980,7 @@ impl VersionConverter {
                         .filter(|id| !before.contains(id))
                         .collect::<Vec<_>>();
                     for id in inserted {
-                        if is_default_domain(graph.node(id).domain()) {
+                        if selected.matches(graph.node(id).domain()) {
                             self.convert_node(
                                 graph,
                                 id,
@@ -876,14 +1012,13 @@ impl VersionConverter {
                         })
                         .unwrap_or(0);
                     for (index, mut replacement) in replacement_nodes.into_iter().enumerate() {
-                        if is_default_domain(replacement.domain()) && replacement.version.is_none()
-                        {
+                        if selected.matches(replacement.domain()) && replacement.version.is_none() {
                             replacement.version = Some(i64::from(next));
                         }
                         if index == primary {
                             graph.replace_node(node_id, replacement);
                         } else {
-                            let helper_source = if is_default_domain(replacement.domain()) {
+                            let helper_source = if selected.matches(replacement.domain()) {
                                 let Some(source) = replacement
                                     .local_opset()
                                     .and_then(|opset| u32::try_from(opset).ok())
@@ -934,7 +1069,7 @@ impl VersionConverter {
             current = next;
         }
         let node = graph.node(node_id);
-        if is_default_domain(node.domain()) && node.version.is_some() {
+        if selected.matches(node.domain()) && node.version.is_some() {
             graph.node_mut(node_id).set_version(None);
         }
         // Record the final node once; a recursive invocation owns each standard helper.
@@ -991,29 +1126,28 @@ impl Default for VersionConverter {
     }
 }
 
-fn scope_opset(graph: &Graph, scope: &str) -> Result<Option<u32>, ConvertError> {
+fn scope_opset(
+    graph: &Graph,
+    domain: OpsetDomain,
+    scope: &str,
+) -> Result<Option<u32>, ConvertError> {
     graph
-        .opset_import("")
+        .opset_import(domain.name())
         .map(|version| {
             if version == 0 || version > u64::from(u32::MAX) {
                 return Err(ConvertError::InvalidOpset {
                     scope: scope.into(),
-                    domain: "ai.onnx".into(),
+                    domain: domain.name().into(),
                     version,
                 });
             }
             u32::try_from(version).map_err(|_| ConvertError::InvalidOpset {
                 scope: scope.into(),
-                domain: "ai.onnx".into(),
+                domain: domain.name().into(),
                 version,
             })
         })
         .transpose()
-}
-
-fn known_standard(op: &str, version: u32) -> bool {
-    revisions::standard_revisions(op)
-        .is_some_and(|versions| versions.first().is_some_and(|&first| first <= version))
 }
 
 fn inline_subgraph<'a>(node: &'a Node, key: &GraphAttribute) -> Option<&'a Graph> {
@@ -1042,9 +1176,9 @@ fn record_changed(
     });
 }
 
-fn needs_conversion(graph: &Graph, target: u32) -> bool {
+fn needs_conversion(graph: &Graph, domain: OpsetDomain, target: u32) -> bool {
     graph.nodes().values().any(|node| {
-        is_default_domain(node.domain())
+        domain.matches(node.domain())
             && node
                 .version
                 .is_some_and(|version| version != i64::from(target))
@@ -1057,37 +1191,37 @@ fn needs_conversion(graph: &Graph, target: u32) -> bool {
                         .subgraph(node.id(), &GraphAttribute::single(name))
                         .is_none()
                         && (body
-                            .opset_import("")
+                            .opset_import(domain.name())
                             .is_some_and(|version| version != u64::from(target))
-                            || needs_conversion(body, target))
+                            || needs_conversion(body, domain, target))
                 }
                 Attribute::Graphs(bodies) => bodies.iter().enumerate().any(|(index, body)| {
                     graph
                         .subgraph(node.id(), &GraphAttribute::element(name, index))
                         .is_none()
                         && (body
-                            .opset_import("")
+                            .opset_import(domain.name())
                             .is_some_and(|version| version != u64::from(target))
-                            || needs_conversion(body, target))
+                            || needs_conversion(body, domain, target))
                 }),
                 _ => false,
             })
     }) || graph.subgraphs().values().any(|body| {
-        body.opset_import("")
+        body.opset_import(domain.name())
             .is_some_and(|version| version != u64::from(target))
-            || needs_conversion(body, target)
+            || needs_conversion(body, domain, target)
     }) || graph.model_functions.values().any(|function| {
-        function.body.opset_import("").is_none()
+        function.body.opset_import(domain.name()).is_none()
             && function
                 .body
                 .nodes()
                 .values()
-                .any(|node| is_default_domain(node.domain()))
+                .any(|node| domain.matches(node.domain()))
             || function
                 .body
-                .opset_import("")
+                .opset_import(domain.name())
                 .is_some_and(|version| version != u64::from(target))
-            || needs_conversion(&function.body, target)
+            || needs_conversion(&function.body, domain, target)
     })
 }
 
@@ -1238,11 +1372,6 @@ fn function_initializers(graph: &mut Graph, scope: &str) -> Result<(), ConvertEr
         graph.insert_node(node);
     }
     Ok(())
-}
-
-fn set_default_opset(graph: &mut Graph, target: u32) {
-    graph.remove_opset_import("ai.onnx");
-    graph.set_opset_import(String::new(), u64::from(target));
 }
 
 fn is_default_domain(domain: &str) -> bool {

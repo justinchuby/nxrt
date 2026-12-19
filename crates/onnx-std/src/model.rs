@@ -227,6 +227,11 @@ impl Model {
                     Self::validate_sharding_nodes(&original.node, &converted.node)?;
                 }
             }
+            // The generic encoder adds a default import for newly authored
+            // models. A retained ML-only model must keep its declared imports.
+            encoded
+                .opset_import
+                .retain(|import| graph.opset_import(&import.domain).is_some());
             Self::merge_imports(&mut source.opset_import, encoded.opset_import);
             if let (Some(original), Some(converted)) = (&mut source.graph, encoded.graph.take()) {
                 Self::merge_graph(original, converted, &changed);

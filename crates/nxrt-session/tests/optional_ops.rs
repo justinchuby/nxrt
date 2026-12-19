@@ -204,7 +204,13 @@ fn opset_15_rejects_direct_tensor_get() {
         None,
     );
     g.add_output(value);
-    let message = InferenceSession::from_graph(g).err().unwrap().to_string();
+    let message = InferenceSession::builder()
+        .model_graph(g, Default::default())
+        .option("opset_conversion", "off")
+        .build()
+        .err()
+        .expect("opset 15 must reject a tensor operand without conversion")
+        .to_string();
     assert!(message.contains("before opset 18"), "{message}");
 }
 
