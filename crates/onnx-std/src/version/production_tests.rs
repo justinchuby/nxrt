@@ -396,12 +396,32 @@ fn quantize_revision_rejects_known_dtype_mismatch_transactionally() {
         &[y],
     );
     let before = graph.opset_import("");
-    let report = VersionConverter::new()
-        .convert_graph(&mut graph, 29)
-        .unwrap();
-    assert!(!report.is_success());
-    assert_eq!(graph.opset_import(""), before);
-    assert!(report.diagnostics().contains("x and y_scale"));
+    for converter in [VersionConverter::new(), VersionConverter::for_runtime()] {
+        let report = converter.convert_graph(&mut graph, 29).unwrap();
+        assert!(!report.is_success());
+        assert_eq!(graph.opset_import(""), before);
+        assert!(report.diagnostics().contains("x and y_scale"));
+    }
+}
+
+#[test]
+fn runtime_widening_preserves_target_type_restrictions() {
+    for (op, source) in [("Erf", 12), ("ReduceLogSum", 27), ("ReduceLogSumExp", 27)] {
+        let mut g = graph(source);
+        let x = input(&mut g, "x", DataType::Int32, &[1]);
+        let y = output(&mut g, "y", DataType::Int32, &[1]);
+        node(&mut g, "restricted", op, &[Some(x)], &[y]);
+        let report = VersionConverter::for_runtime()
+            .convert_graph(&mut g, 29)
+            .unwrap();
+        assert!(!report.is_success(), "{op}");
+        assert!(
+            report.diagnostics().contains("Int32"),
+            "{}",
+            report.diagnostics()
+        );
+        assert_eq!(g.opset_import(""), Some(u64::from(source)));
+    }
 }
 
 #[test]

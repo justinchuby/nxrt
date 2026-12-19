@@ -240,6 +240,7 @@ pub(super) fn compatible_revision(op: &str, target: u32) -> bool {
             "Cast", "Constant", "Flatten", "Gemm", "Greater", "Less", "MatMul", "PRelu",
         ],
         10 => &["AveragePool", "Dropout", "MaxPool"],
+        // OneHot-11 is excluded because it wraps negative indices that OneHot-9 leaves off.
         11 => &[
             "ArgMax",
             "ArgMin",
@@ -262,7 +263,6 @@ pub(super) fn compatible_revision(op: &str, target: u32) -> bool {
             "MaxPool",
             "MaxUnpool",
             "NonMaxSuppression",
-            "OneHot",
             "ReduceL1",
             "ReduceL2",
             "ReduceLogSum",

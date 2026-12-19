@@ -55,6 +55,29 @@ fn reference(values: &[f32], shape: [usize; 3], legacy: bool, axis: usize) -> Ve
 }
 
 #[test]
+fn auto_conversion_preserves_legacy_softmax_across_dynamic_shapes() {
+    let mut session = InferenceSession::builder()
+        .model_bytes(model(11, DataType::Float32))
+        .build()
+        .unwrap();
+    for shape in [[2, 3, 4], [1, 2, 5]] {
+        let values = (0..shape.iter().product())
+            .map(|i| (i as f32 * 0.175).cos())
+            .collect::<Vec<_>>();
+        let x = Tensor::from_f32(&shape, &values).unwrap();
+        let output = session.run(&[("X", &x)]).unwrap();
+        let expected = reference(&reference(&values, shape, true, 1), shape, true, 2);
+        assert_eq!(output[0].shape, shape);
+        for (actual, want) in output[0].to_vec_f32().iter().zip(expected) {
+            assert!(
+                (actual - want).abs() < 3e-6,
+                "{shape:?}: {actual} vs {want}"
+            );
+        }
+    }
+}
+
+#[test]
 fn both_opsets_share_one_peak_refuse_unfunded_staging_and_readmit_after_trim() {
     for opset in [11, 13] {
         for (dtype, budget) in [
@@ -82,6 +105,9 @@ fn both_opsets_share_one_peak_refuse_unfunded_staging_and_readmit_after_trim() {
                 nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
             let mut session = InferenceSession::builder()
                 .model_bytes(model(opset, dtype))
+                // Measure each native kernel directly. Converting Softmax-11
+                // inserts reshape nodes with their own workspace requirements.
+                .option("opset_conversion", "none")
                 .execution_provider(Arc::new(cpu))
                 .build()
                 .unwrap();

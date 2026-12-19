@@ -1,4 +1,7 @@
 use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, SymbolId, static_shape};
+#[path = "support/opset.rs"]
+mod opset;
+
 use nxrt_session::{InferenceSession, Tensor};
 
 fn graph(opset: u64, dtype: DataType, explicit: bool) -> Graph {
@@ -143,26 +146,28 @@ fn max_unpool_cpu_preserves_f64_bits_and_bfloat16_schema_gate() {
     );
 
     let dtype = DataType::BFloat16;
-    let rejected = InferenceSession::from_graph(graph(21, dtype, false));
+    let rejected = opset::at_source(graph(21, dtype, false));
     assert!(matches!(rejected, Err(ref error) if error.to_string().contains("BFloat16")));
-    let mut session = InferenceSession::from_graph(graph(22, dtype, false)).unwrap();
-    let payload: Vec<u8> = [0x3f80u16, 0x4000, 0x4040, 0x4080]
-        .into_iter()
-        .flat_map(u16::to_ne_bytes)
-        .collect();
-    let x = Tensor::from_raw(dtype, shape.to_vec(), &payload).unwrap();
-    let output = session.run(&[("X", &x), ("I", &i)]).unwrap();
-    let mut expected = [0u16; 16];
-    expected[2] = 0x3f80;
-    expected[5] = 0x4040;
-    expected[15] = 0x4080;
-    assert_eq!(
-        output[0].as_bytes(),
-        expected
+    for opset in [21, 22] {
+        let mut session = InferenceSession::from_graph(graph(opset, dtype, false)).unwrap();
+        let payload: Vec<u8> = [0x3f80u16, 0x4000, 0x4040, 0x4080]
             .into_iter()
             .flat_map(u16::to_ne_bytes)
-            .collect::<Vec<_>>(),
-    );
+            .collect();
+        let x = Tensor::from_raw(dtype, shape.to_vec(), &payload).unwrap();
+        let output = session.run(&[("X", &x), ("I", &i)]).unwrap();
+        let mut expected = [0u16; 16];
+        expected[2] = 0x3f80;
+        expected[5] = 0x4040;
+        expected[15] = 0x4080;
+        assert_eq!(
+            output[0].as_bytes(),
+            expected
+                .into_iter()
+                .flat_map(u16::to_ne_bytes)
+                .collect::<Vec<_>>(),
+        );
+    }
 }
 
 #[test]

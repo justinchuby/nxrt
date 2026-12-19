@@ -133,14 +133,22 @@ fn native_random_cuda_session_advances_one_stream_across_shapes() {
 fn native_random_dtype_version_and_like_inheritance_are_validated() {
     let bf16 = Some(DataType::BFloat16);
     let model = |version| random_model("RandomNormal", version, Some(1.0), bf16);
-    let error = cpu_session(&model(21)).err().expect("BF16 before opset 22");
+    let error = InferenceSession::builder()
+        .model_bytes(model(21))
+        .device(DevicePreference::Cpu)
+        .option("opset_conversion", "none")
+        .build()
+        .err()
+        .expect("BF16 before opset 22");
     assert!(
         error.to_string().contains("BF16 starting at opset 22"),
         "{error}"
     );
-    let outputs = cpu_session(&model(22)).unwrap().run(&[]).unwrap();
-    assert_eq!(outputs[0].dtype, DataType::BFloat16);
-    assert_eq!(outputs[0].as_bytes().len(), 128);
+    for opset in [21, 22] {
+        let outputs = cpu_session(&model(opset)).unwrap().run(&[]).unwrap();
+        assert_eq!(outputs[0].dtype, DataType::BFloat16);
+        assert_eq!(outputs[0].as_bytes().len(), 128);
+    }
 
     let model = |dtype| random_model("RandomUniformLike", 22, Some(1.0), dtype);
     let input = Tensor::from_raw(DataType::Int32, vec![3], &[0; 12]).unwrap();
