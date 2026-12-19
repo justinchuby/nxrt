@@ -455,13 +455,7 @@ impl Kernel for Forest {
                 PostTransform::None => {}
                 PostTransform::Logistic => {
                     for score in &mut scores {
-                        let value = *score;
-                        *score = if value >= 0.0 {
-                            1.0 / (1.0 + (-value).exp())
-                        } else {
-                            let exp = value.exp();
-                            exp / (1.0 + exp)
-                        };
+                        *score = crate::score_transform::logistic(*score);
                     }
                 }
                 PostTransform::Softmax => crate::score_transform::softmax(&mut scores, None),

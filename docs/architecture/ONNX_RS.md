@@ -1075,6 +1075,14 @@ inputs. Numeric `OneHotEncoder` truncates in-range floats to Int64 category
 keys; unknown keys produce all-zero rows or an error when `zeros=0`.
 Drift supports numeric `OneHotEncoder` on Float32, Int32 and little-endian Int64
 with `zeros=1`. Both operators retain their opset-1 contracts under ML import 5.
+Native CPU executes `LinearRegressor` and `LinearClassifier` under ML import 5.
+They accept rank-one or rank-two Float32, Float64, Int32 and Int64 features and
+return Float32 scores. Float64 regression computes in Float64 before output
+rounding. Classifiers use Float32 projection, support Int64 and String labels,
+and select them from raw scores before post-transform. The legacy one-margin
+binary layout uses a zero label threshold and complementary scores (or sigmoid
+scores for `LOGISTIC`); native CPU rejects one-margin `PROBIT` rather than
+returning untransformed scores.
 Drift supports numerical label tables with 32-bit or 64-bit keys and values. CUDA and ROCm use the same
 device-side lookup for 16-, 32-, and 64-bit numeric tables. QNN can lower a
 static INT32-to-INT32 table of at most 32 distinct keys into comparisons and

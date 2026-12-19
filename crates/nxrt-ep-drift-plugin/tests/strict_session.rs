@@ -19451,7 +19451,9 @@ fn strict_ml_one_hot_encoder_after_opset_conversion() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_linear_score_transforms() -> anyhow::Result<()> {
-    check_linear_regressor(strict_test_builder()?)
+    let build = strict_test_builder()?;
+    check_linear_regressor(&build)?;
+    check_linear_classifier(build)
 }
 
 #[test]

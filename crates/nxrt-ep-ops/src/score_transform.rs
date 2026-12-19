@@ -37,6 +37,15 @@ pub(crate) fn softmax(scores: &mut [f64], zero_cutoff: Option<f64>) {
     }
 }
 
+pub(crate) fn logistic(value: f64) -> f64 {
+    if value >= 0.0 {
+        1.0 / (1.0 + (-value).exp())
+    } else {
+        let exp = value.exp();
+        exp / (1.0 + exp)
+    }
+}
+
 /// Approximate the inverse standard-normal CDF using the ONNX ML inverse-erf
 /// approximation. Preserve the mathematical endpoint and invalid-input values.
 pub fn probit(probability: f64) -> f64 {

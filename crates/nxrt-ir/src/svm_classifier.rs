@@ -48,7 +48,7 @@ impl<'a> Attributes<'a> {
                     labels = Some(Labels::Ints(values))
                 }
                 ("classlabels_strings", Attribute::Strings(values)) if labels.is_none() => {
-                    labels = Some(Labels::Strings(values.len()))
+                    labels = Some(Labels::Strings(values))
                 }
                 ("coefficients", Attribute::Floats(values)) => {
                     coefficients = Some(values.as_slice())

@@ -468,6 +468,160 @@ fn strict_ml_upgrade_vectorizes_features_with_per_input_truncation_and_padding()
 }
 
 #[test]
+fn strict_ml_linear_regression_keeps_double_feature_precision() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), "LinearRegressor", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    for (name, value) in [
+        (
+            "coefficients",
+            Attribute::Floats(vec![1.0, -1.0, -1.0, 1.0]),
+        ),
+        ("targets", Attribute::Int(2)),
+        ("intercepts", Attribute::Floats(vec![0.25, 2.0])),
+    ] {
+        node.attributes.insert(name.into(), value);
+    }
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    let bytes = [16_777_217.0f64, 16_777_216.0]
+        .map(f64::to_le_bytes)
+        .concat();
+    let input = Tensor::from_raw(DataType::Float64, vec![2], &bytes).unwrap();
+    let output = session.run(&[("x", &input)]).unwrap();
+    assert_eq!(output[0].shape, [1, 2]);
+    assert_eq!(output[0].to_vec_f32(), [1.25, 1.0]);
+}
+
+#[test]
+fn strict_ml_linear_classifier_picks_string_labels_before_score_masking() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 1]));
+    let y = graph.create_named_value("y", DataType::String, static_shape([3]));
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([3, 3]));
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.add_output(z);
+    let mut node = Node::new(NodeId(0), "LinearClassifier", vec![Some(x)], vec![y, z]);
+    node.set_domain("ai.onnx.ml");
+    for (name, value) in [
+        (
+            "coefficients",
+            Attribute::Floats(vec![-1000.0, -1001.0, 0.0]),
+        ),
+        (
+            "classlabels_strings",
+            Attribute::Strings(vec![
+                b"first".to_vec(),
+                b"second".to_vec(),
+                b"masked".to_vec(),
+            ]),
+        ),
+        (
+            "post_transform",
+            Attribute::String(b"SOFTMAX_ZERO".to_vec()),
+        ),
+    ] {
+        node.attributes.insert(name.into(), value);
+    }
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    let input = Tensor::from_f32(&[3, 1], &[1.0, -1.0, 0.0]).unwrap();
+    let output = session.run(&[("x", &input)]).unwrap();
+    assert_eq!(
+        output[0].as_strings().unwrap(),
+        ["masked", "second", "first"]
+    );
+    let scores = output[1].to_vec_f32();
+    for (actual, expected) in
+        scores[..6]
+            .iter()
+            .zip([0.731_058_6, 0.268_941_4, 0., 0.268_941_4, 0.731_058_6, 0.])
+    {
+        assert!((actual - expected).abs() <= 1e-6, "{scores:?}");
+    }
+    assert!(scores[6..].iter().all(|score| score.is_nan()));
+}
+
+#[test]
+fn strict_ml_linear_binary_margin_preserves_label_threshold_and_score_columns() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Int64, static_shape([3, 1]));
+    let y = graph.create_named_value("y", DataType::Int64, static_shape([3]));
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([3, 2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.add_output(z);
+    let mut node = Node::new(NodeId(0), "LinearClassifier", vec![Some(x)], vec![y, z]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes
+        .insert("coefficients".into(), Attribute::Floats(vec![1.0]));
+    node.attributes.insert(
+        "classlabels_ints".into(),
+        Attribute::Ints(vec![i64::MIN, i64::MAX]),
+    );
+    let input = Tensor::from_i64(&[3, 1], &[-1, 0, 1]).unwrap();
+    for (transform, expected) in [
+        ("NONE", [2., -1., 1., 0., 0., 1.]),
+        ("SOFTMAX", [2., -1., 1., 0., 0., 1.]),
+        (
+            "LOGISTIC",
+            [0.731_058_6, 0.268_941_4, 0.5, 0.5, 0.268_941_4, 0.731_058_6],
+        ),
+    ] {
+        let mut graph = graph.clone();
+        let mut node = node.clone();
+        node.attributes.insert(
+            "post_transform".into(),
+            Attribute::String(transform.as_bytes().to_vec()),
+        );
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let output = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(output[0].to_vec_i64(), [i64::MIN, i64::MIN, i64::MAX]);
+        assert_eq!(output[1].shape, [3, 2]);
+        let scores = output[1].to_vec_f32();
+        for (actual, expected) in scores.iter().zip(expected) {
+            assert!((actual - expected).abs() <= 1e-6, "{scores:?}");
+        }
+    }
+    node.attributes.insert(
+        "post_transform".into(),
+        Attribute::String(b"PROBIT".to_vec()),
+    );
+    graph.insert_node(node);
+    let error = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .option("opset_conversion", "strict")
+        .build()
+        .err()
+        .expect("one-margin PROBIT must not silently return complementary scores");
+    assert!(error.to_string().contains("one-margin PROBIT"), "{error}");
+}
+
+#[test]
 fn strict_ml_upgrade_executes_native_preprocessing() {
     let f64_bytes = |data: &[f64]| {
         data.iter()
