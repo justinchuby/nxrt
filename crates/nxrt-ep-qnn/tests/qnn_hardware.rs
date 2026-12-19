@@ -273,6 +273,68 @@ fn ml_array_feature_extractor_runs_exact_constant_gather_without_host_fallback()
 
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn group_norm_converts_float16_and_expands_affine_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 18);
+    let dtype = DataType::Float16;
+    let x = add_val(&mut graph, "x", dtype, &[1, 2, 1]);
+    let scale = add_val(&mut graph, "scale", dtype, &[1]);
+    let bias = add_val(&mut graph, "bias", dtype, &[1]);
+    let y = add_val(&mut graph, "y", dtype, &[1, 2, 1]);
+    graph.set_inputs(vec![x, scale, bias]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(
+        NodeId(0),
+        "GroupNormalization",
+        vec![Some(x), Some(scale), Some(bias)],
+        vec![y],
+    );
+    node.attributes
+        .insert("num_groups".into(), Attribute::Int(1));
+    node.attributes
+        .insert("epsilon".into(), Attribute::Float(0.75));
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import(""), Some(29));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let nodes = session.graph().nodes();
+    assert!(!nodes.is_empty());
+    assert!(
+        nodes
+            .values()
+            .all(|node| compiled_qnn_backend(node) == Some(backend))
+    );
+    let tensor = |shape, values: &[f32]| {
+        let bytes: Vec<_> = values
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect();
+        Tensor::from_raw(dtype, shape, &bytes).unwrap()
+    };
+    let x = tensor(vec![1, 2, 1], &[0.0, 300.0]);
+    let scale = tensor(vec![1], &[1.0]);
+    let bias = tensor(vec![1], &[0.25]);
+    let output = session
+        .run(&[("x", &x), ("scale", &scale), ("bias", &bias)])
+        .unwrap();
+    assert_eq!(
+        output[0].as_bytes(),
+        tensor(vec![1, 2, 1], &[0.25, 0.25]).as_bytes()
+    );
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
 fn ml_linear_classifier_converts_and_selects_exact_labels_on_adreno() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::{InferenceSession, Tensor};

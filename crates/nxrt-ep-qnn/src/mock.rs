@@ -712,7 +712,7 @@ unsafe extern "C" fn mock_graph_add_node(
             } else if p.paramType == QNN_PARAMTYPE_TENSOR
                 && matches!(
                     (op_type.as_str(), pname.as_ref()),
-                    ("ReduceMax" | "ReduceSum", "axes")
+                    ("ReduceMax" | "ReduceSum" | "ReduceMean", "axes")
                         | ("Pad", "pad_amount")
                         | ("StridedSlice", "ranges")
                 )
@@ -1297,8 +1297,9 @@ unsafe extern "C" fn mock_graph_execute(
                 values.insert(output.clone(), result);
                 shapes.insert(output.clone(), shapes[input].clone());
             }
-            "ReduceMax" | "ReduceSum" => {
-                let sum = op.op_type == "ReduceSum";
+            "ReduceMax" | "ReduceSum" | "ReduceMean" => {
+                let mean = op.op_type == "ReduceMean";
+                let sum = mean || op.op_type == "ReduceSum";
                 let input = &op.input_names[0];
                 let output = &op.output_names[0];
                 let dims = &shapes[input];
@@ -1348,6 +1349,19 @@ unsafe extern "C" fn mock_graph_execute(
                     } else {
                         out[offset].max(value)
                     };
+                }
+                let denominator = if mean {
+                    dims.iter()
+                        .zip(&reduce)
+                        .filter(|(_, reduce)| **reduce)
+                        .map(|(&dim, _)| dim as f32)
+                        .product::<f32>()
+                } else {
+                    1.0
+                };
+                let dtype = g.tensors[output].data_type;
+                for value in &mut out {
+                    *value = round(dtype, *value / denominator);
                 }
                 shapes.insert(output.clone(), out_dims.clone());
                 values.insert(output.clone(), out);
@@ -1413,6 +1427,15 @@ unsafe extern "C" fn mock_graph_execute(
                 let output = &op.output_names[0];
                 let data = int_values[&op.input_names[0]].clone();
                 int_values.insert(output.clone(), data);
+                shapes.insert(output.clone(), g.tensors[output].dims.clone());
+            }
+            "Cast" if g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_16 => {
+                let output = &op.output_names[0];
+                let result = values[&op.input_names[0]]
+                    .iter()
+                    .map(|&x| round(QNN_DATATYPE_FLOAT_16, x))
+                    .collect();
+                values.insert(output.clone(), result);
                 shapes.insert(output.clone(), g.tensors[output].dims.clone());
             }
             "Quantize" | "Dequantize" | "Identity" | "Reshape" | "Cast" => {
@@ -2906,6 +2929,142 @@ mod tests {
                 .expect_err("unsafe feature gather must not be lowered");
             assert!(error.to_string().contains(message), "{error}");
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn group_norm_converts_and_runs_with_stash_precision_on_adreno() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        for (opset, dtype, stash, expected) in [
+            (18, DataType::Float16, None, [0.25, 0.25]),
+            (21, DataType::Float16, None, [-0.75, 0.25]),
+            (21, DataType::Float32, Some(10), [0.25, -0.75]),
+        ] {
+            let mut graph = Graph::new();
+            graph.set_opset_import("", opset);
+            let affine = if opset == 18 { 1 } else { 2 };
+            let x = add_val(&mut graph, "x", dtype, &[1, 2, 1]);
+            let scale = add_val(&mut graph, "scale", dtype, &[affine]);
+            let bias = add_val(&mut graph, "bias", dtype, &[affine]);
+            let y = add_val(&mut graph, "y", dtype, &[1, 2, 1]);
+            graph.set_inputs(vec![x, scale, bias]);
+            graph.set_outputs(vec![y]);
+            let mut node = Node::new(
+                NodeId(0),
+                "GroupNormalization",
+                vec![Some(x), Some(scale), Some(bias)],
+                vec![y],
+            );
+            node.attributes
+                .insert("num_groups".into(), Attribute::Int(1));
+            node.attributes
+                .insert("epsilon".into(), Attribute::Float(0.75));
+            if let Some(stash) = stash {
+                node.attributes
+                    .insert("stash_type".into(), Attribute::Int(stash));
+            }
+            graph.insert_node(node);
+            let mut cpu = InferenceSession::builder()
+                .model_graph(graph.clone(), Default::default())
+                .option("opset_conversion", "off")
+                .build()
+                .unwrap();
+            let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+            let mut qnn = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(qnn.graph().opset_import(""), Some(29));
+            let nodes = qnn.graph().nodes();
+            assert!(!nodes.is_empty());
+            assert!(
+                nodes
+                    .values()
+                    .all(|node| crate::compiled_qnn_backend(node) == Some(QnnBackendKind::Gpu))
+            );
+            let encode = |values: &[f32]| -> Vec<u8> {
+                if dtype == DataType::Float16 {
+                    values
+                        .iter()
+                        .flat_map(|&x| half::f16::from_f32(x).to_le_bytes())
+                        .collect()
+                } else {
+                    values.iter().flat_map(|x| x.to_le_bytes()).collect()
+                }
+            };
+            let x = Tensor::from_raw(dtype, vec![1, 2, 1], &encode(&[0.0, 300.0])).unwrap();
+            let scale =
+                Tensor::from_raw(dtype, vec![affine], &encode(&[1.0, 1.0][..affine])).unwrap();
+            let bias =
+                Tensor::from_raw(dtype, vec![affine], &encode(&[0.25, -0.75][..affine])).unwrap();
+            let feeds = [("x", &x), ("scale", &scale), ("bias", &bias)];
+            let output = qnn.run(&feeds).unwrap();
+            assert_eq!(
+                output[0].as_bytes(),
+                encode(&expected),
+                "{dtype:?} stash={stash:?}"
+            );
+            assert_eq!(output[0].as_bytes(), cpu.run(&feeds).unwrap()[0].as_bytes());
+            assert!(telemetry.lock().unwrap().graphs_executed > 0);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn static_gather_indices_preserve_negative_indexing_when_narrowed() {
+        use crate::lowering::{LoweredTensor, lower_standard_node};
+
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let x = add_val(&mut graph, "x", DataType::Float32, &[3]);
+        let indices = add_val(&mut graph, "indices", DataType::Int64, &[2]);
+        let y = add_val(&mut graph, "y", DataType::Float32, &[2]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let node = Node::new(NodeId(0), "Gather", vec![Some(x), Some(indices)], vec![y]);
+        let set_indices = |graph: &mut Graph, values: [i64; 2]| {
+            set_inline_init(
+                graph,
+                indices,
+                DataType::Int64,
+                vec![2],
+                values.map(i64::to_le_bytes).concat(),
+            );
+        };
+        let lower = |graph: &Graph| lower_standard_node(QnnBackendKind::Gpu, graph, &node, None);
+        set_indices(&mut graph, [-1, 0]);
+        let unit = lower(&graph).unwrap();
+        let LoweredTensor::StaticConstant {
+            data_type, bytes, ..
+        } = &unit.ops[0].inputs[1]
+        else {
+            panic!("expected immutable, normalized Gather indices");
+        };
+        assert_eq!(*data_type, QNN_DATATYPE_INT_32);
+        assert_eq!(bytes, &[2i32, 0].map(i32::to_le_bytes).concat());
+
+        set_indices(&mut graph, [0, i64::MIN]);
+        let error = lower(&graph).expect_err("invalid immutable index");
+        assert!(
+            error.to_string().contains("out of range for axis dim 3"),
+            "{error}"
+        );
+
+        graph.add_input(indices);
+        let unit = lower(&graph).unwrap();
+        assert!(matches!(
+            unit.ops[0].inputs[1],
+            LoweredTensor::OnnxValue {
+                data_type: QNN_DATATYPE_INT_64,
+                ..
+            }
+        ));
     }
 
     #[test]

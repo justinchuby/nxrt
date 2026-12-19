@@ -6,6 +6,7 @@
 //! quantized projections are fused internally inside [`qdq_fusion`].
 
 pub mod attention;
+mod group_normalization;
 mod ml_feature_extractor;
 mod ml_feature_vectorizer;
 mod ml_label_encoder;
@@ -879,7 +880,9 @@ pub fn lower_graph_candidates(
             continue;
         }
         let node = graph.node(node_id);
-        let lowered = if ml_tree_ensemble::matches(node) {
+        let lowered = if node.is_default_domain() && node.op_type == "GroupNormalization" {
+            group_normalization::lower(runtime, graph, node)
+        } else if ml_tree_ensemble::matches(node) {
             ml_tree_ensemble::lower(runtime, graph, node)
         } else if ml_linear::matches(node) {
             ml_linear::lower(runtime, graph, node)
@@ -1384,10 +1387,61 @@ pub fn lower_standard_node(
         // ── Indexing & movement ───────────────────────────────────────────────
         "Gather" => {
             let data = make_tensor(req_input(0)?)?;
-            let indices = make_tensor(req_input(1)?)?;
+            let index_id = req_input(1)?;
+            let mut indices = make_tensor(index_id)?;
             let y = make_tensor(req_output(0)?)?;
             let axis = node.attr("axis").and_then(Attribute::as_int).unwrap_or(0);
             let norm_axis = normalize_axis(axis, data.dims().len(), &node_name)?;
+            if indices.data_type() == QNN_DATATYPE_INT_64 && graph.is_constant_initializer(index_id)
+            {
+                let invalid_indices = |reason| QnnError::UnsupportedOp {
+                    backend,
+                    node: node_name.clone(),
+                    domain: domain.into(),
+                    op_type: op.into(),
+                    reason,
+                };
+                let dims = indices.dims().to_vec();
+                let shape: Vec<_> = dims.iter().map(|&dim| dim as usize).collect();
+                let bytes = read_initializer_bytes(graph, index_id, resolver)
+                    .filter(|bytes| {
+                        nxrt_ir::checked_expected_bytes(DataType::Int64, &shape)
+                            == Some(bytes.len())
+                    })
+                    .ok_or_else(|| {
+                        invalid_indices(
+                            "resolve one Int64 value per element of the constant Gather indices"
+                                .into(),
+                        )
+                    })?;
+                let extent = data.dims()[norm_axis as usize] as usize;
+                let capacity = bytes.len() / 2;
+                if u32::try_from(capacity).is_err() {
+                    return Err(invalid_indices(
+                        "reduce Gather indices to fit the QNN 32-bit buffer size".into(),
+                    ));
+                }
+                let mut normalized = Vec::new();
+                normalized.try_reserve_exact(capacity).map_err(|error| {
+                    invalid_indices(format!("cannot encode {capacity} bytes of Gather indices: {error}; reduce the index count"))
+                })?;
+                for word in bytes.chunks_exact(8) {
+                    let raw = i64::from_le_bytes(word.try_into().expect("checked index width"));
+                    let index = nxrt_ep_ops::gather::normalize_index(raw, extent)
+                        .map_err(|error| invalid_indices(error.to_string()))?;
+                    let index = i32::try_from(index).map_err(|_| invalid_indices(format!(
+                        "Gather index {raw} resolves to {index}, which exceeds the QNN Int32 index range"
+                    )))?;
+                    normalized.extend_from_slice(&index.to_le_bytes());
+                }
+                indices = LoweredTensor::StaticConstant {
+                    name: format!("qnn_{}_gather_indices", node.id().0),
+                    data_type: QNN_DATATYPE_INT_32,
+                    dims,
+                    quant: QuantEncoding::None,
+                    bytes: normalized,
+                };
+            }
             single_op(
                 "Gather",
                 vec![QnnParamSpec::ScalarI32 {

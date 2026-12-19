@@ -984,6 +984,9 @@ keep the shape-driven expansion. Drift Metal executes low-precision stashes
 with Float16, BFloat16, or Float32 input and applies affine in the input dtype.
 ROCm also lowers Gather for fixed-width 16-, 32-, or 64-bit data, so bounded
 static group expansions can run on device with the following normalization.
+QNN Adreno in user-provided precision mode lowers static Float16 and Float32
+GroupNormalization with FLOAT or FLOAT16 stashes, subject to backend validation.
+It bounds-checks immutable Int64 Gather indices before encoding Int32 indices.
 Scan opset 8 is rejected
 because its batch/time ABI differs from opset 9; retain the source or rewrite
 the body explicitly. Legacy Cast string `to` names are translated to the
