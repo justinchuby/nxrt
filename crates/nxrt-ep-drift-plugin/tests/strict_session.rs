@@ -19430,6 +19430,26 @@ fn strict_ml_preprocessing_contracts() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_one_hot_encoder_after_opset_conversion() -> anyhow::Result<()> {
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let provider = strict_provider(&path, &device)?;
+    check_one_hot_encoder(|graph| {
+        let session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(provider.clone())
+            .option("opset_conversion", "strict")
+            .build()?;
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        Ok(session)
+    })
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_linear_score_transforms() -> anyhow::Result<()> {
     check_linear_regressor(strict_test_builder()?)
 }

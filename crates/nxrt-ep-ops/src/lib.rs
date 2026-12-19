@@ -34,6 +34,7 @@ pub mod label_encoder;
 pub mod ml_features;
 pub mod ml_preprocess;
 pub mod non_max_suppression;
+pub mod one_hot_encoder;
 pub mod planar_block_quant;
 pub mod range;
 pub mod resize;

@@ -196,6 +196,162 @@ fn strict_ml_float_label_upgrade_preserves_signed_zero_and_nan_payloads() {
 }
 
 #[test]
+fn strict_ml_upgrade_maps_categories_in_both_directions() {
+    let wide = 9_007_199_254_740_992;
+    for (input, output_dtype, default) in [
+        (
+            Tensor::from_strings(
+                vec![2, 2],
+                ["red", "blue", "last", "?"].map(String::from).to_vec(),
+            )
+            .unwrap(),
+            DataType::Int64,
+            Some(("default_int64", Attribute::Int(-9))),
+        ),
+        (
+            Tensor::from_i64(&[2, 2], &[wide, wide + 1, wide + 2, 7]).unwrap(),
+            DataType::String,
+            None,
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = graph.create_named_value("x", input.dtype, static_shape([2, 2]));
+        let y = graph.create_named_value("y", DataType::Undefined, static_shape([2, 2]));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "CategoryMapper", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes.insert(
+            "cats_strings".into(),
+            Attribute::Strings(
+                [b"red".as_slice(), b"blue", b"red", b"last"]
+                    .map(<[u8]>::to_vec)
+                    .to_vec(),
+            ),
+        );
+        node.attributes.insert(
+            "cats_int64s".into(),
+            Attribute::Ints(vec![wide, wide, 7, wide + 1]),
+        );
+        if let Some((name, value)) = default {
+            node.attributes.insert(name.into(), value);
+        }
+        graph.insert_node(node);
+        for (policy, version) in [("none", 1), ("strict", 5)] {
+            let mut session = InferenceSession::builder()
+                .model_graph(graph.clone(), Default::default())
+                .option("opset_conversion", policy)
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(version));
+            let output = session.run(&[("x", &input)]).unwrap();
+            assert_eq!(output[0].dtype, output_dtype);
+            assert_eq!(output[0].shape, [2, 2]);
+            if output_dtype == DataType::Int64 {
+                assert_eq!(output[0].to_vec_i64(), [7, wide, wide + 1, -9]);
+            } else {
+                assert_eq!(
+                    output[0].as_strings().unwrap(),
+                    ["blue", "last", "_Unused", "red"]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn strict_ml_upgrade_one_hot_preserves_duplicate_columns_and_unknown_policy() {
+    let f64_bytes = |values: &[f64]| {
+        values
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let numeric =
+        |values| Tensor::from_raw(DataType::Float64, vec![2, 2], &f64_bytes(values)).unwrap();
+    let strings = |values: [&str; 4]| {
+        Tensor::from_strings(vec![2, 2], values.map(String::from).to_vec()).unwrap()
+    };
+    for (known, unknown, categories) in [
+        (
+            numeric(&[-2.9, i64::MIN as f64, -2.0, -2.5]),
+            numeric(&[
+                -2.0,
+                9_223_372_036_854_775_808.0,
+                f64::NAN,
+                f64::NEG_INFINITY,
+            ]),
+            (
+                "cats_int64s",
+                Attribute::Ints(vec![-2, i64::MIN, -2, i64::MAX]),
+            ),
+        ),
+        (
+            strings(["red", "blue", "red", "red"]),
+            strings(["red", "?", "", "unknown"]),
+            (
+                "cats_strings",
+                Attribute::Strings(vec![
+                    b"red".to_vec(),
+                    b"blue".to_vec(),
+                    b"red".to_vec(),
+                    b"green".to_vec(),
+                ]),
+            ),
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = graph.create_named_value("x", known.dtype, static_shape([2, 2]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2, 4]));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "OneHotEncoder", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes.insert(categories.0.into(), categories.1);
+        for allow_unknown in [true, false] {
+            let mut graph = graph.clone();
+            let mut node = node.clone();
+            if !allow_unknown {
+                node.attributes.insert("zeros".into(), Attribute::Int(0));
+            }
+            graph.insert_node(node);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            let output = session.run(&[("x", &known)]).unwrap();
+            assert_eq!(output[0].shape, [2, 2, 4]);
+            assert_eq!(
+                output[0].to_vec_f32(),
+                [
+                    0., 0., 1., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 1., 0.
+                ]
+            );
+            let result = session.run(&[("x", &unknown)]);
+            if allow_unknown {
+                assert_eq!(
+                    result.unwrap()[0].to_vec_f32(),
+                    [
+                        0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.
+                    ]
+                );
+            } else {
+                let err = result.expect_err("zeros=0 rejects unknown categories");
+                assert!(
+                    err.to_string()
+                        .contains("unknown category at flattened input index 1"),
+                    "{err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn strict_ml_upgrade_extracts_numeric_and_string_features() {
     let bytes = |values: &[f64]| {
         values

@@ -484,6 +484,8 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("ReverseSequence", "") => nxrt_ep_api::reverse_sequence::DTYPES,
         ("StringConcat", "") => STRING_ONLY,
         ("LabelEncoder", "ai.onnx.ml") => nxrt_ep_ops::label_encoder::DTYPES,
+        ("CategoryMapper", "ai.onnx.ml") => nxrt_ep_ops::label_encoder::CATEGORY_MAPPER_DTYPES,
+        ("OneHotEncoder", "ai.onnx.ml") => nxrt_ep_ops::one_hot_encoder::DTYPES,
         ("ArrayFeatureExtractor", "ai.onnx.ml") => nxrt_ep_ops::ml_features::EXTRACT_DTYPES,
         ("FeatureVectorizer", "ai.onnx.ml") => nxrt_ep_ops::ml_features::VECTOR_DTYPES,
         ("Binarizer" | "Normalizer" | "Scaler" | "Imputer", "ai.onnx.ml") => {
@@ -2019,6 +2021,16 @@ pub(crate) fn build_cpu_registry_with_resources(
         OpKey::new("LabelEncoder", "ai.onnx.ml", 1),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(nxrt_ep_ops::label_encoder::LabelEncoderFactory),
+    );
+    rec.register_native_only(
+        OpKey::new("CategoryMapper", "ai.onnx.ml", 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(nxrt_ep_ops::label_encoder::CategoryMapperFactory),
+    );
+    rec.register_native_only(
+        OpKey::new("OneHotEncoder", "ai.onnx.ml", 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(nxrt_ep_ops::one_hot_encoder::OneHotEncoderFactory),
     );
     rec.register_native_only(
         OpKey::new("ArrayFeatureExtractor", "ai.onnx.ml", 1),
@@ -4205,7 +4217,7 @@ mod tests {
             reg.len(),
             PHASE1_OPS.len()
                 + 173
-                + 4 // Native ONNX ML labels, trees, and feature assembly.
+                + 6 // Native ONNX ML labels, trees, feature assembly, and categories.
                 + nxrt_ep_ops::ml_preprocess::OPS.len()
                 + 9 // Fixed pkg.gguf movement, selection, geometry and backward ops.
                 + nxrt_ir::ai_ggml::reduction::Reduction::ALL.len()
@@ -4560,6 +4572,8 @@ mod tests {
             ),
             ("Celu", "", 28),
             ("LabelEncoder", "ai.onnx.ml", 1),
+            ("CategoryMapper", "ai.onnx.ml", 1),
+            ("OneHotEncoder", "ai.onnx.ml", 1),
             ("ArrayFeatureExtractor", "ai.onnx.ml", 1),
             ("TreeEnsemble", "ai.onnx.ml", 5),
         ]

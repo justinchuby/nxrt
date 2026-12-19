@@ -1604,18 +1604,15 @@ fn one_hot_encoder_appends_category_extent() {
 
 #[test]
 fn ml_mapping_and_feature_rules_propagate_shapes_and_types() {
-    let category = with_attr(
-        with_domain(node("CategoryMapper", 1, 1), "ai.onnx.ml"),
-        "default_string",
-        Attribute::String(b"unknown".to_vec()),
-    );
-    let output = run(
-        &category,
-        vec![tin(DataType::Int64, vec![sym(74), c(2)])],
-        25,
-    );
-    assert_eq!(out_dtype(&output), DataType::String);
-    assert_eq!(out_shape(&output), vec![sym(74), c(2)]);
+    let category = with_domain(node("CategoryMapper", 1, 1), "ai.onnx.ml");
+    for (input, output) in [
+        (DataType::Int64, DataType::String),
+        (DataType::String, DataType::Int64),
+    ] {
+        let inferred = run(&category, vec![tin(input, vec![sym(74), c(2)])], 5);
+        assert_eq!(out_dtype(&inferred), output);
+        assert_eq!(out_shape(&inferred), vec![sym(74), c(2)]);
+    }
 
     // LabelEncoder-1 chooses direction (and output dtype) by which default_*
     // attribute is set: default_int64 → int64 output (string→int64 encoding);

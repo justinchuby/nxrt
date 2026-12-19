@@ -4,7 +4,8 @@ use std::{
 };
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use nxrt_ir::{Attribute, DataType, Node};
+use nxrt_ep_ops::one_hot_encoder::{Categories, OneHotSpec};
+use nxrt_ir::{DataType, Node};
 
 use super::{
     Backend, DeviceGraph, diagnostic, label_encoder,
@@ -21,30 +22,17 @@ fn failure(reason: impl std::fmt::Display) -> EpError {
 }
 
 fn categories(node: &Node) -> Result<&[i64]> {
-    if !matches!(node.inputs(), [Some(_)]) || !matches!(node.outputs(), [Some(_)]) {
-        return Err(failure("expected one input and one output"));
-    }
-    if let Some(name) = node
-        .attributes
-        .keys()
-        .find(|name| !matches!(name.as_str(), "cats_int64s" | "zeros"))
-    {
-        return Err(failure(format_args!(
-            "unsupported attribute {name}; expected cats_int64s"
-        )));
-    }
-    if !matches!(node.attr("zeros"), None | Some(Attribute::Int(1))) {
+    let spec = OneHotSpec::parse(node)?;
+    if !spec.allow_unknown {
         return Err(failure(
             "requires zeros=1 so unknown categories encode as all zeros",
         ));
     }
-    let Some(Attribute::Ints(values)) = node.attr("cats_int64s") else {
-        return Err(failure("cats_int64s must be an integer list"));
+    let Categories::Numeric(values) = spec.categories else {
+        return Err(failure("requires numeric cats_int64s categories"));
     };
-    if values.is_empty() || values.len() >= (i32::MAX / 4) as usize {
-        return Err(failure(
-            "cats_int64s must have a nonempty GPU-indexable length",
-        ));
+    if values.len() >= (i32::MAX / 4) as usize {
+        return Err(failure("reduce cats_int64s to a GPU-indexable length"));
     }
     Ok(values)
 }

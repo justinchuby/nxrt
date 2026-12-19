@@ -327,18 +327,14 @@ fn label_encoder(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
-/// `CategoryMapper` changes strings to int64 or int64 to strings according to
-/// the selected default-value attribute, without changing tensor dimensions.
+/// `CategoryMapper` swaps String and Int64 without changing tensor dimensions.
 fn category_mapper(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let Some(shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());
     };
-    let dtype = match (
-        ctx.node.attr("default_string").is_some(),
-        ctx.node.attr("default_int64").is_some(),
-    ) {
-        (true, false) => DataType::String,
-        (false, true) => DataType::Int64,
+    let dtype = match ctx.input_dtype(0) {
+        Some(DataType::Int64) => DataType::String,
+        Some(DataType::String) => DataType::Int64,
         _ => return Ok(()),
     };
     ctx.set_output(0, dtype, shape);

@@ -1,4 +1,4 @@
-//! Portable Host lookup for ONNX ML LabelEncoder.
+//! Portable Host lookups for ONNX ML LabelEncoder and CategoryMapper.
 
 use std::collections::HashMap;
 
@@ -275,13 +275,22 @@ impl Table {
             ],
             opset,
         )?;
+        let default = default_value(node, values.dtype, opset)?;
+        Self::from_tensors(&keys, &values, &default, opset < 4)
+    }
+
+    fn from_tensors(
+        keys: &TensorData,
+        values: &TensorData,
+        default: &TensorData,
+        bitwise: bool,
+    ) -> Result<Self> {
         let count = keys.dims[0];
         if count != values.dims[0] {
             return Err(invalid(
                 "keys and values must have the same number of entries",
             ));
         }
-        let bitwise = opset < 4;
         let keys_iter: Box<dyn Iterator<Item = &[u8]>> = if keys.dtype == DataType::String {
             Box::new(keys.strings.iter().map(Vec::as_slice))
         } else {
@@ -291,7 +300,6 @@ impl Table {
             .enumerate()
             .map(|(i, key)| (key_bytes(keys.dtype, bitwise, key).into_owned(), i))
             .collect();
-        let default = default_value(node, values.dtype, opset)?;
         let table = if values.dtype == DataType::String {
             Values::Strings(
                 values
@@ -441,5 +449,158 @@ impl Kernel for Table {
             shape: shape.to_vec(),
             data,
         }])
+    }
+}
+
+pub const CATEGORY_MAPPER_DTYPES: &[DataType] = &[DataType::String, DataType::Int64];
+
+pub struct CategoryMapperFactory;
+
+struct Categories<'a> {
+    strings: &'a [Vec<u8>],
+    integers: &'a [i64],
+    default_string: &'a [u8],
+    default_int: i64,
+}
+
+fn category_error(reason: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("CategoryMapper: {reason}"))
+}
+
+impl<'a> Categories<'a> {
+    fn parse(node: &'a Node) -> Result<Self> {
+        if !matches!(node.inputs(), [Some(_)]) || !matches!(node.outputs(), [Some(_)]) {
+            return Err(category_error("bind one input and one output"));
+        }
+        if let Some(name) = node.attributes.keys().find(|name| {
+            !matches!(
+                name.as_str(),
+                "cats_strings" | "cats_int64s" | "default_string" | "default_int64"
+            )
+        }) {
+            return Err(category_error(format_args!(
+                "remove unknown attribute {name:?}"
+            )));
+        }
+        let (Some(Attribute::Strings(strings)), Some(Attribute::Ints(integers))) =
+            (node.attr("cats_strings"), node.attr("cats_int64s"))
+        else {
+            return Err(category_error("supply cats_strings and cats_int64s"));
+        };
+        if strings.len() != integers.len() {
+            return Err(category_error(
+                "cats_strings and cats_int64s must have the same length",
+            ));
+        }
+        let default_string = match node.attr("default_string") {
+            None => b"_Unused".as_slice(),
+            Some(Attribute::String(value)) => value,
+            _ => return Err(category_error("supply default_string as a string")),
+        };
+        if strings
+            .iter()
+            .any(|value| std::str::from_utf8(value).is_err())
+            || std::str::from_utf8(default_string).is_err()
+        {
+            return Err(category_error(
+                "encode cats_strings and default_string as UTF-8",
+            ));
+        }
+        let default_int = match node.attr("default_int64") {
+            None => -1,
+            Some(Attribute::Int(value)) => *value,
+            _ => return Err(category_error("supply default_int64 as an integer")),
+        };
+        Ok(Self {
+            strings,
+            integers,
+            default_string,
+            default_int,
+        })
+    }
+
+    fn compile(self) -> Result<CategoryMapper> {
+        let strings = TensorData {
+            strings: self.strings.to_vec().into(),
+            ..TensorData::from_raw(DataType::String, vec![self.strings.len()], vec![])
+        };
+        let integers = TensorData::from_raw(
+            DataType::Int64,
+            vec![self.integers.len()],
+            self.integers
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect(),
+        );
+        let default_string = TensorData {
+            strings: vec![self.default_string.to_vec()].into(),
+            ..TensorData::from_raw(DataType::String, vec![1], vec![])
+        };
+        let default_int = TensorData::from_raw(
+            DataType::Int64,
+            vec![1],
+            self.default_int.to_le_bytes().to_vec(),
+        );
+        Ok(CategoryMapper {
+            to_int: Table::from_tensors(&strings, &integers, &default_int, true)
+                .map_err(category_error)?,
+            to_string: Table::from_tensors(&integers, &strings, &default_string, true)
+                .map_err(category_error)?,
+        })
+    }
+}
+
+impl KernelFactory for CategoryMapperFactory {
+    fn unsupported_reason(
+        &self,
+        node: &Node,
+        _: u64,
+        _: &[nxrt_ir::Shape],
+        dtypes: &[DataType],
+    ) -> Option<String> {
+        if !matches!(dtypes, [DataType::String | DataType::Int64]) {
+            return Some(format!(
+                "CategoryMapper: bind one String or Int64 tensor, got {dtypes:?}"
+            ));
+        }
+        Categories::parse(node).err().map(|error| error.to_string())
+    }
+
+    fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        Ok(Box::new(Categories::parse(node)?.compile()?))
+    }
+}
+
+struct CategoryMapper {
+    to_int: Table,
+    to_string: Table,
+}
+
+impl Kernel for CategoryMapper {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
+    fn execute(&self, _: &[TensorView<'_>], _: &mut [TensorMut<'_>]) -> Result<()> {
+        Err(category_error(
+            "bind managed Host strings on either the input or output",
+        ))
+    }
+
+    fn execute_managed_host(
+        &self,
+        inputs: &[HostKernelInput<'_>],
+    ) -> Result<Vec<HostKernelOutput>> {
+        let table = match inputs {
+            [HostKernelInput::Strings(_)] => &self.to_int,
+            [
+                HostKernelInput::Raw {
+                    dtype: DataType::Int64,
+                    ..
+                },
+            ] => &self.to_string,
+            _ => return Err(category_error("bind one String or Int64 input")),
+        };
+        table.execute_managed_host(inputs).map_err(category_error)
     }
 }

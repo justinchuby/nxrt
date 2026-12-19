@@ -1069,6 +1069,12 @@ zero-based selection) and `FeatureVectorizer` (declared-width concatenation,
 truncation, and zero padding). CPU supports managed string feature extraction
 and Float64 vectorizer input; the Drift paths claim fixed-width numeric
 extraction and Float32, Int32, or Int64 vectorization.
+Native CPU also executes ML opset-1 `CategoryMapper` in both Int64/String
+directions and `OneHotEncoder` on String, Int32, Int64, Float32, and Float64
+inputs. Numeric `OneHotEncoder` truncates in-range floats to Int64 category
+keys; unknown keys produce all-zero rows or an error when `zeros=0`.
+Drift supports numeric `OneHotEncoder` on Float32, Int32 and little-endian Int64
+with `zeros=1`. Both operators retain their opset-1 contracts under ML import 5.
 Drift supports numerical label tables with 32-bit or 64-bit keys and values. CUDA and ROCm use the same
 device-side lookup for 16-, 32-, and 64-bit numeric tables. QNN can lower a
 static INT32-to-INT32 table of at most 32 distinct keys into comparisons and
