@@ -782,6 +782,48 @@ fn float64_legacy_softmax_zero_masks_exact_zeros_after_cast() {
 }
 
 #[test]
+fn float64_legacy_probit_rounds_probabilities_before_the_compatibility_calculation() {
+    let near_center = f64::from(0.5f32.next_up());
+    for (probability, accepted) in [(near_center, true), (1.0f64.next_down(), false)] {
+        let (mut graph, tree) =
+            float64_legacy_regressor(2, [0, 1, 0, 1], [probability, 0.25, 0.5, 0.75]);
+        attr(
+            &mut graph,
+            tree,
+            "post_transform",
+            Attribute::String("PROBIT".into()),
+        );
+        let result =
+            VersionConverter::new().convert_domain_copy(&Model::new(graph), OpsetDomain::Ml, 5);
+        if !accepted {
+            let error = result
+                .err()
+                .expect("rounded endpoints must not convert")
+                .to_string();
+            assert!(error.contains("after Float32 rounding"), "{error}");
+            continue;
+        }
+        let graph = result.unwrap().graph;
+        let ensemble = find(&graph, "TreeEnsemble");
+        let cast = find(&graph, "Cast");
+        let log = find(&graph, "Log");
+        assert!(ensemble.attr("post_transform").is_none());
+        assert_eq!(
+            graph.value(cast.inputs()[0].unwrap()).dtype(),
+            DataType::Float64
+        );
+        assert_eq!(
+            graph.value(cast.outputs()[0].unwrap()).dtype(),
+            DataType::Float32
+        );
+        assert_eq!(
+            graph.value(log.inputs()[0].unwrap()).dtype(),
+            DataType::Float32
+        );
+    }
+}
+
+#[test]
 fn float64_legacy_logistic_uses_float32_complement_for_negative_scores() {
     let (mut graph, tree) = float64_legacy_regressor(2, [0, 1, 0, 1], [-30.0, 30.0, -1.0, 2.0]);
     attr(

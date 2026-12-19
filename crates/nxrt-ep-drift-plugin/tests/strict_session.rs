@@ -20774,6 +20774,38 @@ fn strict_ml_tree_legacy_float64_logistic_keeps_legacy_negative_tail() -> anyhow
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_legacy_float64_probit_keeps_the_legacy_float32_center() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let graph = legacy_float64_tree_with_transform(
+        "PROBIT",
+        [f64::from(0.5f32.next_up()), 0.25, 0.5, 0.75],
+        None,
+        2,
+    );
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 1],
+        &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
+    )?;
+    let cpu = InferenceSession::builder()
+        .model_graph(graph.clone(), Default::default())
+        .build()?
+        .run(&[("x", &x)])?;
+    let result = build(graph)?.run(&[("x", &x)])?;
+    assert_eq!(result[0].shape, [2, 2]);
+    let scores = result[0].to_vec_f32();
+    assert_eq!(scores[0].to_bits(), 0);
+    assert_eq!(scores[2].to_bits(), 0);
+    assert!((scores[1] + 0.674_574_2).abs() <= 1e-6, "{scores:?}");
+    assert!((scores[3] - 0.674_574_2).abs() <= 1e-6, "{scores:?}");
+    for (got, want) in scores.into_iter().zip(cpu[0].to_vec_f32()) {
+        assert!(got.to_bits() == want.to_bits() || (want != 0.0 && (got - want).abs() <= 1e-6));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_legacy_float64_softmax_zero_masks_sparse_targets_after_cast() -> anyhow::Result<()>
 {
     let build = strict_test_builder_with_ml_conversion(true)?;

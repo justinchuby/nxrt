@@ -90,7 +90,11 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
                 (precision == TreePrecision::Float64).then_some(RegressorTransform::MaskedSoftmax),
                 Some(ScoreRangeProof::SoftmaxZero),
             ),
-            Some("PROBIT") => (4, None, Some(ScoreRangeProof::Probit)),
+            Some("PROBIT") => (
+                4,
+                (precision == TreePrecision::Float64).then_some(RegressorTransform::LegacyProbit),
+                Some(ScoreRangeProof::Probit),
+            ),
             _ => return Err(
                 "TreeEnsembleRegressor conversion supports NONE, proven PROBIT, and multi-target LOGISTIC, SOFTMAX, or proven SOFTMAX_ZERO; retain ML opset 3 for other legacy transform profiles".into(),
             ),
@@ -112,9 +116,6 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
         },
     };
     let wide_post_transform = precision == TreePrecision::Float64 && standard_transform.is_some();
-    if precision == TreePrecision::Float64 && native_transform != 0 && !wide_post_transform {
-        return Err("Float64 TreeEnsembleRegressor conversion supports NONE, multi-target LOGISTIC or SOFTMAX, and proven SOFTMAX_ZERO; retain ML opset 3 when a legacy score transform's rounding cannot be preserved".into());
-    }
     let base = if node.attr("base_values").is_some() || node.attr("base_values_as_tensor").is_some()
     {
         let values = precision.read_values(node, "base_values", "base_values_as_tensor")?;
@@ -224,6 +225,7 @@ enum RegressorTransform {
     MaskedSoftmax,
     Sigmoid,
     LegacyLogistic,
+    LegacyProbit,
 }
 
 const LEGACY_SOFTMAX_ZERO_CUTOFF: f32 = 1e-7;
@@ -284,6 +286,12 @@ impl RegressorTransform {
                     nodes.push(Node::new(NodeId(0), op, inputs, vec![out]));
                 }
             }
+            Self::LegacyProbit => ProbitOnnx {
+                graph,
+                logits: score,
+                nodes,
+            }
+            .append_legacy(output),
         }
     }
 }
@@ -1357,6 +1365,55 @@ impl ProbitOnnx<'_> {
         self.nodes
             .push(Node::new(NodeId(0), kind, inputs, vec![output]));
         output
+    }
+
+    fn append_legacy(&mut self, output: ValueId) {
+        let score = self.logits;
+        let constant =
+            |graph: &mut Graph, value| initializer(graph, f32_tensor(vec![1], vec![value]));
+        let zero = constant(self.graph, 0.0f32);
+        let one = constant(self.graph, 1.0f32);
+        let minus_one = constant(self.graph, -1.0f32);
+        let half = constant(self.graph, 0.5f32);
+        let two = constant(self.graph, 2.0f32);
+        let sqrt_two = constant(self.graph, std::f32::consts::SQRT_2);
+        let inverse_a = constant(self.graph, 1.0 / 0.147f32);
+        let center = constant(self.graph, 2.0 / (std::f32::consts::PI * 0.147f32));
+        macro_rules! float {
+            ($op:literal, $($input:expr),+) => {
+                self.emit($op, vec![$(Some($input)),+], DataType::Float32)
+            };
+        }
+
+        // The range proof keeps the legacy rounded z strictly inside (-1, 1).
+        // Preserve the original Float32 factorization and cancellation.
+        let doubled = float!("Mul", score, two);
+        let z = float!("Sub", doubled, one);
+        let negative = self.emit("Less", vec![Some(z), Some(zero)], DataType::Bool);
+        let sign = float!("Where", negative, minus_one, one);
+        let gap = float!("Sub", one, z);
+        let complement = float!("Add", one, z);
+        let product = float!("Mul", gap, complement);
+        let log = float!("Log", product);
+        let half_log = float!("Mul", half, log);
+        let v = float!("Add", center, half_log);
+        let vv = float!("Mul", v, v);
+        let scaled_log = float!("Mul", inverse_a, log);
+        let radicand = float!("Sub", vv, scaled_log);
+        let root = float!("Sqrt", radicand);
+        let candidate = float!("Sub", root, v);
+        // The legacy subtraction is exactly zero when the input to Log rounded
+        // to one. Keep device Log/Sqrt approximations from perturbing that zero.
+        let at_unit = self.emit("Equal", vec![Some(product), Some(one)], DataType::Bool);
+        let square = float!("Where", at_unit, zero, candidate);
+        let magnitude = float!("Sqrt", square);
+        let inverse_erf = float!("Mul", sign, magnitude);
+        self.nodes.push(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(inverse_erf), Some(sqrt_two)],
+            vec![output],
+        ));
     }
 }
 
