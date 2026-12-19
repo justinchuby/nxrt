@@ -66,6 +66,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - name: Verify workspace dependency sources before any Rust build
+        run: |
+          python3 -I scripts/check_internal_sources.py
+          python3 -B -m unittest discover -s scripts -p test_crate_security.py
       - name: Classify docs-only vs. code changes
         id: filter
         shell: bash

@@ -1,57 +1,41 @@
-# Reserving the `onnx-runtime-*` Crates
+# Publishing nxrt crates
 
-All twelve crates use version `0.1.0-dev.0`. Their internal dependencies are
-exact-pinned to that version, so they must be published in dependency order:
-
-1. `nxrt-ir`
-2. `nxrt-cpuinfo`
-3. `nxrt-tracer`
-4. `nxrt-shape-inference`
-5. `nxrt-loader`
-6. `nxrt-optimizer`
-7. `nxrt-ep-api`
-8. `nxrt-ep-cpu`
-9. `nxrt-ep-cuda`
-10. `nxrt-eager`
-11. `nxrt-session`
-12. `nxrt-capi`
-
-`nxrt-cpuinfo` and `nxrt-tracer` are **foundational** crates
-like `nxrt-ir`: they have **no internal (`onnx-runtime-*`)
-dependencies**, so they can be published early, before anything depends on
-them.
-
-Authenticate with either `cargo login <token>` or by setting
-`CARGO_REGISTRY_TOKEN`. Then run:
+The release set and dependency order live in
+[`scripts/crates-io-order.txt`](../../scripts/crates-io-order.txt).
+The workspace version and exact internal pins must agree. Path-only
+dev-dependencies are omitted from the published manifest. Check a trusted
+checkout before invoking Cargo, including after dependency changes.
 
 ```sh
-cargo publish -p nxrt-ir
-cargo publish -p nxrt-cpuinfo
-cargo publish -p nxrt-tracer
-cargo publish -p nxrt-shape-inference
-cargo publish -p nxrt-loader
-cargo publish -p nxrt-optimizer
-cargo publish -p nxrt-ep-api
-cargo publish -p nxrt-ep-cpu
-cargo publish -p nxrt-ep-cuda
-cargo publish -p nxrt-eager
-cargo publish -p nxrt-session
-cargo publish -p nxrt-capi
+python3 -I scripts/check_internal_sources.py
+python3 -B scripts/check_publish_order.py
+python3 -B scripts/publish_crates.py verify
 ```
 
-Wait for each version to appear in the crates.io index before publishing the
-next crate that depends on it; propagation can take a short time.
+The first command needs Python 3.11 or later. It reads the workspace
+manifests and root lockfile without resolving dependencies. It checks
+aliases, inherited dependencies and target-specific entries against actual
+member paths, and rejects external copies of internal packages. CI runs it
+before workspace builds. Review changes to the checker, the workspace
+membership, Cargo configuration and workflows themselves. Use `--locked`
+for local builds. This check does not audit third-party code or independent
+workspaces.
 
-> **`nxrt-python`** is intentionally **not** in this list. It is a
-> `cdylib` PyO3 extension (`publish = false`) distributed as the `nxrt` **wheel
-> on PyPI** via `maturin`, not as a crate on crates.io — see
-> `crates/nxrt-python/README.md`.
+The verification command checks crates.io ownership and builds the packaged
+crates together using Cargo's temporary local registry. Run it without a
+registry token. To release only Rust crates, push a tag named
+`v<workspace-version>-crates-only` on the reviewed release commit.
+The ordinary `v<workspace-version>` tag also triggers Python publishing.
 
-`nxrt-shape-inference` has a test-only dependency on
-`nxrt-loader` that is intentionally path-only, with no version. Cargo
-omits that dev-dependency from the published manifest, breaking the otherwise
-cyclic publish requirement while preserving local tests. This is why shape
-inference can be published before the loader in the order above.
+The release workflow verifies the complete set on a separate runner before
+the upload job can access the crates environment. Each existing name must
+have the sole trusted crates.io owner recorded in `scripts/publish_crates.py`.
+An existing version must also match the expected crate, version and
+publisher and must be unyanked. Stop and investigate any ownership mismatch.
+For a transient failure, rerun the workflow on the same tag. It rechecks
+the release and skips verified versions. Published versions are immutable.
+After a successful release, update the workspace version, exact pins and
+lockfiles together.
 
 ## `nxrt-ep-cuda` — publish & build considerations
 
@@ -90,11 +74,6 @@ library, C++ toolchain, or network beyond crates.io.
 The former oneDNN feature, its submodule, and its CMake/bindgen build path were
 removed. The built-in `SimdX86` backend is the x86 fast path, while Generic
 remains the portable fallback; both keep published builds offline.
-
-For a real release, replace each crate's explicit `0.1.0-dev.0` version with
-the chosen stable version, update all twelve workspace dependency pins to the
-same exact version, rebuild, and publish again in this order. Published
-prerelease versions are immutable and remain on crates.io.
 
 ## Maintained GenAI compiler dependency
 

@@ -5,13 +5,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-ane = { git = "https://github.com/computer-graphics-tools/ane", rev = "ff3dfdb0af57d5d6624fc48ba94f9773b2ea547e" }
+ane = { package = "nxrt-ane-bindings", path = "../../vendor/ane", version = "=0.1.0-dev.8" }
 nxrt-ep-api.workspace = true
 nxrt-ep-ops.workspace = true
 nxrt-ep-plugin.workspace = true
