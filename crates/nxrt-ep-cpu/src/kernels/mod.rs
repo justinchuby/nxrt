@@ -488,7 +488,9 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("OneHotEncoder", "ai.onnx.ml") => nxrt_ep_ops::one_hot_encoder::DTYPES,
         ("ArrayFeatureExtractor", "ai.onnx.ml") => nxrt_ep_ops::ml_features::EXTRACT_DTYPES,
         ("FeatureVectorizer", "ai.onnx.ml") => nxrt_ep_ops::ml_features::VECTOR_DTYPES,
-        ("LinearRegressor" | "LinearClassifier", "ai.onnx.ml") => nxrt_ep_ops::ml_linear::DTYPES,
+        ("LinearRegressor" | "LinearClassifier" | "SVMRegressor", "ai.onnx.ml") => {
+            nxrt_ep_ops::ml_linear::DTYPES
+        }
         ("Binarizer" | "Normalizer" | "Scaler" | "Imputer", "ai.onnx.ml") => {
             nxrt_ep_ops::ml_preprocess::DTYPES
         }
@@ -2045,6 +2047,11 @@ pub(crate) fn build_cpu_registry_with_resources(
     );
     rec.register(
         OpKey::new("LinearRegressor", "ai.onnx.ml", 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(nxrt_ep_ops::ml_linear::LinearFactory),
+    );
+    rec.register(
+        OpKey::new("SVMRegressor", "ai.onnx.ml", 1),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(nxrt_ep_ops::ml_linear::LinearFactory),
     );
@@ -4228,7 +4235,7 @@ mod tests {
             reg.len(),
             PHASE1_OPS.len()
                 + 173
-                + 8 // Native ONNX ML labels, trees, feature assembly, categories, and linear models.
+                + 9 // Native ONNX ML labels, trees, feature assembly, categories, and linear/SVM models.
                 + nxrt_ep_ops::ml_preprocess::OPS.len()
                 + 9 // Fixed pkg.gguf movement, selection, geometry and backward ops.
                 + nxrt_ir::ai_ggml::reduction::Reduction::ALL.len()

@@ -19267,17 +19267,29 @@ fn check_fused_binary_broadcast(
 }
 
 fn strict_test_builder() -> anyhow::Result<impl Fn(Graph) -> anyhow::Result<InferenceSession>> {
+    strict_test_builder_with_ml_conversion(false)
+}
+
+fn strict_test_builder_with_ml_conversion(
+    convert: bool,
+) -> anyhow::Result<impl Fn(Graph) -> anyhow::Result<InferenceSession>> {
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
     );
     let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
     let provider = strict_provider(&path, &device)?;
     Ok(move |graph| {
-        InferenceSession::builder()
+        let builder = InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
-            .execution_provider(provider.clone())
-            .build()
-            .map_err(anyhow::Error::from)
+            .execution_provider(provider.clone());
+        if convert {
+            let session = builder.option("opset_conversion", "strict").build()?;
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            assert!(session.execution_provider_fallback_report().is_none());
+            Ok(session)
+        } else {
+            Ok(builder.build()?)
+        }
     })
 }
 
@@ -19431,21 +19443,7 @@ fn strict_ml_preprocessing_contracts() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_one_hot_encoder_after_opset_conversion() -> anyhow::Result<()> {
-    let path = PathBuf::from(
-        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
-    );
-    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
-    let provider = strict_provider(&path, &device)?;
-    check_one_hot_encoder(|graph| {
-        let session = InferenceSession::builder()
-            .model_graph(graph, Default::default())
-            .execution_provider(provider.clone())
-            .option("opset_conversion", "strict")
-            .build()?;
-        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
-        assert!(session.execution_provider_fallback_report().is_none());
-        Ok(session)
-    })
+    check_one_hot_encoder(strict_test_builder_with_ml_conversion(true)?)
 }
 
 #[test]
@@ -19454,6 +19452,12 @@ fn strict_ml_linear_score_transforms() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
     check_linear_regressor(&build)?;
     check_linear_classifier(build)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_svm_regression() -> anyhow::Result<()> {
+    check_svm_regressor(strict_test_builder_with_ml_conversion(true)?)
 }
 
 #[test]

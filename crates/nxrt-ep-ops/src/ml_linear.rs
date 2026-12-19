@@ -1,4 +1,4 @@
-//! Portable Host projection and scoring for ONNX ML linear models.
+//! Portable Host projection and scoring for ONNX ML linear and SVM models.
 
 use nxrt_ep_api::tensor::host::{to_dense_bytes, write_dense_bytes, write_dense_f32};
 use nxrt_ep_api::{
@@ -8,6 +8,7 @@ use nxrt_ep_api::{
 use nxrt_ir::{
     DataType, Node, Shape, checked_expected_bytes, linear_classifier as classifier,
     linear_regressor::{self as regressor, Transform},
+    svm_regressor::{self as svm, KernelKind},
 };
 
 use crate::score_transform::{SOFTMAX_ZERO_EPSILON, logistic, probit, softmax};
@@ -24,10 +25,15 @@ fn invalid(op: &str, detail: impl std::fmt::Display) -> EpError {
 }
 
 #[derive(Clone, Copy)]
+enum ScoreRows {
+    Fixed { features: usize, count: usize },
+    Binary { coefficients: usize },
+}
+
+#[derive(Clone, Copy)]
 struct Layout {
     op: &'static str,
-    coefficients: usize,
-    scored: Option<usize>,
+    scored: ScoreRows,
     classes: Option<usize>,
     transform: Transform,
 }
@@ -44,25 +50,44 @@ impl Layout {
     }
 
     fn scored(self, features: usize) -> Result<usize> {
-        let scored = match (self.scored, features) {
-            (Some(scored), _) if scored.checked_mul(features) == Some(self.coefficients) => {
-                Some(scored)
+        let scored = match self.scored {
+            ScoreRows::Fixed {
+                features: expected,
+                count,
+            } => {
+                if features != expected {
+                    return Err(invalid(
+                        self.op,
+                        format_args!(
+                            "input has {features} features; supply the model's {expected} features per row"
+                        ),
+                    ));
+                }
+                count
             }
             // With two labels and no intercepts, the weight rows distinguish a
             // single binary margin from two independent class scores.
-            (None, n) if n != 0 && self.coefficients == n => Some(1),
-            (None, n) if n != 0 && n.checked_mul(2) == Some(self.coefficients) => Some(2),
-            _ => None,
-        }
-        .ok_or_else(|| {
-            invalid(
-                self.op,
-                format_args!(
-                    "input has {features} features and model has {} coefficients; supply one weight per feature in each score row (and intercepts if a zero-width binary input makes the row count ambiguous)",
-                    self.coefficients
-                ),
-            )
-        })?;
+            ScoreRows::Binary { coefficients } if features != 0 => {
+                if coefficients == features {
+                    1
+                } else if features.checked_mul(2) == Some(coefficients) {
+                    2
+                } else {
+                    return Err(invalid(
+                        self.op,
+                        format_args!(
+                            "input has {features} features but coefficients has {coefficients} entries; supply one or two weight rows of length {features}"
+                        ),
+                    ));
+                }
+            }
+            ScoreRows::Binary { .. } => {
+                return Err(invalid(
+                    self.op,
+                    "supply intercepts to disambiguate the score count for a zero-width binary input",
+                ));
+            }
+        };
         self.validate_transform(scored)?;
         Ok(scored)
     }
@@ -73,6 +98,7 @@ struct Spec<'a> {
     coefficients: &'a [f32],
     intercepts: Option<&'a [f32]>,
     labels: Option<classifier::Labels<'a>>,
+    svm: Option<svm::Attributes<'a>>,
 }
 
 impl<'a> Spec<'a> {
@@ -92,19 +118,41 @@ impl<'a> Spec<'a> {
             }
             let layout = Layout {
                 op: classifier::OP,
-                coefficients: attrs.coefficients.len(),
-                scored: attrs.scored_classes,
+                scored: match (attrs.features, attrs.scored_classes) {
+                    (Some(features), Some(count)) => ScoreRows::Fixed { features, count },
+                    _ => ScoreRows::Binary {
+                        coefficients: attrs.coefficients.len(),
+                    },
+                },
                 classes: Some(attrs.classes()),
                 transform: attrs.transform,
             };
-            if let Some(scored) = layout.scored {
-                layout.validate_transform(scored)?;
+            if let ScoreRows::Fixed { count, .. } = layout.scored {
+                layout.validate_transform(count)?;
             }
             Ok(Self {
                 layout,
                 coefficients: attrs.coefficients,
                 intercepts: attrs.intercepts,
                 labels: Some(attrs.labels),
+                svm: None,
+            })
+        } else if node.op_type == svm::OP {
+            let attrs = svm::Attributes::parse(node).map_err(|detail| invalid(svm::OP, detail))?;
+            Ok(Self {
+                layout: Layout {
+                    op: svm::OP,
+                    scored: ScoreRows::Fixed {
+                        features: attrs.features,
+                        count: 1,
+                    },
+                    classes: None,
+                    transform: attrs.transform,
+                },
+                coefficients: attrs.coefficients,
+                intercepts: None,
+                labels: None,
+                svm: Some(attrs),
             })
         } else {
             let attrs = regressor::Attributes::parse(node)
@@ -112,14 +160,17 @@ impl<'a> Spec<'a> {
             Ok(Self {
                 layout: Layout {
                     op: regressor::OP,
-                    coefficients: attrs.coefficients.len(),
-                    scored: Some(attrs.targets),
+                    scored: ScoreRows::Fixed {
+                        features: attrs.features,
+                        count: attrs.targets,
+                    },
                     classes: None,
                     transform: attrs.transform,
                 },
                 coefficients: attrs.coefficients,
                 intercepts: attrs.intercepts,
                 labels: None,
+                svm: None,
             })
         }
     }
@@ -189,6 +240,15 @@ impl KernelFactory for LinearFactory {
             coefficients: spec.coefficients.to_vec(),
             intercepts: spec.intercepts.map(<[f32]>::to_vec),
             labels,
+            svm: spec.svm.map(|attrs| SvmProjection {
+                rho: attrs.rho,
+                one_class: attrs.one_class,
+                supports: (attrs.supports > 0).then(|| SupportKernel {
+                    vectors: attrs.support_vectors.to_vec(),
+                    kind: attrs.kind,
+                    parameters: attrs.parameters,
+                }),
+            }),
         }))
     }
 }
@@ -198,6 +258,91 @@ struct LinearModel {
     coefficients: Vec<f32>,
     intercepts: Option<Vec<f32>>,
     labels: Option<Labels>,
+    svm: Option<SvmProjection>,
+}
+
+struct SvmProjection {
+    rho: f32,
+    one_class: bool,
+    supports: Option<SupportKernel>,
+}
+
+struct SupportKernel {
+    vectors: Vec<f32>,
+    kind: KernelKind,
+    parameters: [f32; 3],
+}
+
+fn dot<const DOUBLE: bool>(sample: &[f64], weights: &[f32]) -> f64 {
+    if DOUBLE {
+        sample
+            .iter()
+            .zip(weights)
+            .map(|(&x, &w)| x * f64::from(w))
+            .sum()
+    } else {
+        f64::from(
+            sample
+                .iter()
+                .zip(weights)
+                .map(|(&x, &w)| x as f32 * w)
+                .sum::<f32>(),
+        )
+    }
+}
+
+fn round<const DOUBLE: bool>(value: f64) -> f64 {
+    if DOUBLE {
+        value
+    } else {
+        f64::from(value as f32)
+    }
+}
+
+impl SupportKernel {
+    fn response<const DOUBLE: bool>(&self, sample: &[f64], index: usize) -> f64 {
+        let width = sample.len();
+        let support = &self.vectors[index * width..(index + 1) * width];
+        let [gamma, offset, degree] = self.parameters.map(f64::from);
+        match self.kind {
+            KernelKind::Linear => dot::<DOUBLE>(sample, support),
+            KernelKind::Rbf => {
+                let squared = sample.iter().zip(support).fold(0.0, |sum, (&x, &v)| {
+                    let delta = round::<DOUBLE>(x - f64::from(v));
+                    round::<DOUBLE>(sum + round::<DOUBLE>(delta * delta))
+                });
+                round::<DOUBLE>(round::<DOUBLE>(-gamma * squared).exp())
+            }
+            KernelKind::Polynomial | KernelKind::Sigmoid => {
+                let base = round::<DOUBLE>(
+                    round::<DOUBLE>(gamma * dot::<DOUBLE>(sample, support)) + offset,
+                );
+                let value = if matches!(self.kind, KernelKind::Polynomial) {
+                    base.powf(degree)
+                } else {
+                    base.tanh()
+                };
+                round::<DOUBLE>(value)
+            }
+        }
+    }
+}
+
+impl SvmProjection {
+    fn margin<const DOUBLE: bool>(&self, sample: &[f64], weights: &[f32]) -> f64 {
+        let score = if let Some(supports) = &self.supports {
+            weights
+                .iter()
+                .enumerate()
+                .fold(0.0, |sum, (index, &weight)| {
+                    let response = supports.response::<DOUBLE>(sample, index);
+                    round::<DOUBLE>(sum + round::<DOUBLE>(f64::from(weight) * response))
+                })
+        } else {
+            dot::<DOUBLE>(sample, weights)
+        };
+        round::<DOUBLE>(score + f64::from(self.rho))
+    }
 }
 
 struct Predictions {
@@ -316,26 +461,27 @@ impl LinearModel {
             for value in &mut sample {
                 *value = read(elements.next().expect("validated input byte count"));
             }
-            for (index, value) in raw.iter_mut().enumerate() {
-                let weights = &self.coefficients[index * features..(index + 1) * features];
-                let bias = self.intercepts.as_ref().map_or(0.0, |biases| biases[index]);
-                *value = if double {
-                    sample
-                        .iter()
-                        .zip(weights)
-                        .map(|(&x, &w)| x * f64::from(w))
-                        .sum::<f64>()
-                        + f64::from(bias)
+            if let Some(svm) = &self.svm {
+                let margin = if double {
+                    svm.margin::<true>(&sample, &self.coefficients)
                 } else {
-                    f64::from(
-                        sample
-                            .iter()
-                            .zip(weights)
-                            .map(|(&x, &w)| x as f32 * w)
-                            .sum::<f32>()
-                            + bias,
-                    )
+                    svm.margin::<false>(&sample, &self.coefficients)
                 };
+                if svm.one_class {
+                    scores.push(if margin > 0.0 { 1.0 } else { -1.0 });
+                    continue;
+                }
+                raw[0] = margin;
+            } else {
+                for (index, value) in raw.iter_mut().enumerate() {
+                    let weights = &self.coefficients[index * features..(index + 1) * features];
+                    let bias = self.intercepts.as_ref().map_or(0.0, |biases| biases[index]);
+                    *value = if double {
+                        dot::<true>(&sample, weights) + f64::from(bias)
+                    } else {
+                        round::<false>(dot::<false>(&sample, weights) + f64::from(bias))
+                    };
+                }
             }
             if self.labels.is_some() {
                 if let [margin] = raw.as_slice() {

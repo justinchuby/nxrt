@@ -622,6 +622,99 @@ fn strict_ml_linear_binary_margin_preserves_label_threshold_and_score_columns() 
 }
 
 #[test]
+fn strict_ml_svm_regressor_executes_all_support_kernels() {
+    let sigmoid_margin = 0.75 * 1.75f32.tanh() - 0.25 * (-0.25f32).tanh() - 0.25;
+    for (kernel, transform, expected) in [
+        ("LINEAR", "NONE", 2.25),
+        (
+            "POLY",
+            "NONE",
+            0.75 * 1.75f32.powi(3) - 0.25 * (-0.25f32).powi(3) - 0.25,
+        ),
+        (
+            "RBF",
+            "NONE",
+            0.75 * (-0.5f32).exp() - 0.25 * (-4.0f32).exp() - 0.25,
+        ),
+        ("SIGMOID", "LOGISTIC", 1.0 / (1.0 + (-sigmoid_margin).exp())),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = graph.create_named_value("x", DataType::Int32, static_shape([2]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 1]));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "SVMRegressor", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        for (name, value) in [
+            ("coefficients", Attribute::Floats(vec![0.75, -0.25])),
+            ("rho", Attribute::Floats(vec![-0.25])),
+            ("n_supports", Attribute::Int(2)),
+            (
+                "support_vectors",
+                Attribute::Floats(vec![1.0, 1.0, -1.0, 0.0]),
+            ),
+            ("kernel_type", Attribute::String(kernel.into())),
+            ("kernel_params", Attribute::Floats(vec![0.5, 0.25, 3.0])),
+            ("post_transform", Attribute::String(transform.into())),
+        ] {
+            node.attributes.insert(name.into(), value);
+        }
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let bytes = [1i32, 2].map(i32::to_le_bytes).concat();
+        let input = Tensor::from_raw(DataType::Int32, vec![2], &bytes).unwrap();
+        let output = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(output[0].shape, [1, 1]);
+        let actual = output[0].to_vec_f32()[0];
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "{kernel}: {actual}, expected {expected}"
+        );
+    }
+}
+
+#[test]
+fn strict_ml_direct_one_class_svm_uses_double_margin_without_transform() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([3, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([3, 1]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), "SVMRegressor", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    for (name, value) in [
+        ("coefficients", Attribute::Floats(vec![1.0, -1.0])),
+        ("rho", Attribute::Floats(vec![0.0])),
+        // With no supports this is a direct linear model. Kernel parameters are unused.
+        ("kernel_type", Attribute::String(b"RBF".to_vec())),
+        ("one_class", Attribute::Int(1)),
+        ("post_transform", Attribute::String(b"LOGISTIC".to_vec())),
+    ] {
+        node.attributes.insert(name.into(), value);
+    }
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    let bytes = [16_777_217.0f64, 16_777_216.0, 1.0, 1.0, 1.0, 2.0]
+        .map(f64::to_le_bytes)
+        .concat();
+    let input = Tensor::from_raw(DataType::Float64, vec![3, 2], &bytes).unwrap();
+    let output = session.run(&[("x", &input)]).unwrap();
+    assert_eq!(output[0].to_vec_f32(), [1.0, -1.0, -1.0]);
+}
+
+#[test]
 fn strict_ml_upgrade_executes_native_preprocessing() {
     let f64_bytes = |data: &[f64]| {
         data.iter()

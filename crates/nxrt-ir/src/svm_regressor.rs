@@ -65,7 +65,7 @@ impl<'a> Attributes<'a> {
         }
         let coefficients = coefficients.ok_or("coefficients must be provided as FLOATS")?;
         let rho = rho.ok_or("rho must contain a FLOAT bias")?;
-        let parameters = if matches!(kind, KernelKind::Linear) {
+        let parameters = if supports == 0 || matches!(kind, KernelKind::Linear) {
             [0.0; 3]
         } else {
             parameters.and_then(|values| values.try_into().ok()).ok_or(
