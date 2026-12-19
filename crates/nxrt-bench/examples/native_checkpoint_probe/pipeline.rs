@@ -569,10 +569,22 @@ impl MemoryAuthorityProvider for PairBudget {
     }
 }
 
-fn expected_forwards(rounds: u64, total: u64, scope: PipelineScope, rows: usize) -> [u64; 3] {
-    let split =
-        rounds * u64::from(scope.accepts(rows)) + (total - rounds) * u64::from(scope.accepts(1));
-    [total - split, split, 0]
+fn expected_forwards(
+    rounds: u64,
+    total: u64,
+    scope: PipelineScope,
+    chunks: &[usize],
+) -> Result<[u64; 3]> {
+    let decode = total - rounds;
+    let mut counts = [0u64; 3];
+    counts[usize::from(scope.accepts(1))] = decode;
+    for &rows in chunks {
+        let slot = &mut counts[usize::from(scope.accepts(rows))];
+        *slot = slot
+            .checked_add(rounds)
+            .context("too many chunked forwards, reduce runs or prompt length")?;
+    }
+    Ok(counts)
 }
 
 fn verify_forwards(engine: &mut Engine, cut: usize, expected: [u64; 3]) -> Result<()> {
@@ -602,6 +614,7 @@ struct Trial {
     choice: Choice,
     mean_prefill_ms: f64,
     pairs: usize,
+    split_workers: usize,
 }
 
 fn replicas(
@@ -626,12 +639,16 @@ fn replicas(
         .checked_add(1)
         .and_then(|r| r.checked_mul(steps.checked_add(1)?))
         .context("too many forwards")? as u64;
-    let expected = |rows| {
+    let expected = |engine: &mut Engine, prompt: &[u32]| {
+        let chunks = engine
+            .native_decode_session_mut()
+            .context("missing Native worker during chunk planning")?
+            .next_token_chunks(prompt, 0);
         expected_forwards(
             config.runs.get() as u64 + 1,
             total,
             pipeline_scope.unwrap_or_default(),
-            rows,
+            chunks.as_deref().unwrap_or(&[prompt.len()]),
         )
     };
     let source = Engine::prepare_model_source(
@@ -654,14 +671,14 @@ fn replicas(
     std::thread::scope(|scope| {
         let (start, requests) = mpsc::sync_channel(0);
         let (results, replies) = mpsc::sync_channel(0);
-        let worker = scope.spawn(move || -> Result<usize> {
+        let worker = scope.spawn(move || -> Result<(usize, bool)> {
             let mut remote = factory.build_worker()?;
             let prompt = remote.tokenize(&config.prompts[1])?;
             let mut warm = 0;
             for round in 0..=config.runs.get() {
                 // Let the caller report the original failure on early shutdown.
                 if requests.recv().is_err() {
-                    return Ok(0);
+                    return Ok((0, false));
                 }
                 let mut out = Vec::new();
                 let timing = generate(&mut remote, &prompt, steps, &mut out)?;
@@ -669,14 +686,15 @@ fn replicas(
                     warm = pairs(&mut remote)?;
                 }
                 if results.send((out, timing)).is_err() {
-                    return Ok(0);
+                    return Ok((0, false));
                 }
             }
-            verify_forwards(&mut remote, cut, expected(prompt.len()))?;
-            Ok(pairs(&mut remote)? - warm)
+            let counts = expected(&mut remote, &prompt)?;
+            verify_forwards(&mut remote, cut, counts)?;
+            Ok((pairs(&mut remote)? - warm, counts[1] > 0))
         });
         let mut warm = 0;
-        let measured = (|| -> Result<(Choice, f64)> {
+        let measured = (|| -> Result<(Choice, f64, bool)> {
             let mut prefill = Vec::new();
             let mut samples = Vec::new();
             for round in 0..=config.runs.get() {
@@ -702,7 +720,8 @@ fn replicas(
                     warm = pairs(&mut local)?;
                 }
             }
-            verify_forwards(&mut local, cut, expected(prompt.len()))?;
+            let counts = expected(&mut local, &prompt)?;
+            verify_forwards(&mut local, cut, counts)?;
             Ok((
                 Choice {
                     cut,
@@ -710,18 +729,24 @@ fn replicas(
                     seconds: median(&mut samples),
                 },
                 median(&mut prefill),
+                counts[1] > 0,
             ))
         })();
         drop(start);
         drop(replies);
-        let remote_pairs = worker
+        let (remote_pairs, remote_split) = worker
             .join()
             .map_err(|_| anyhow::anyhow!("replica panicked"))?
             .context("remote replica failed")?;
-        let (choice, mean_prefill_ms) = measured?;
+        let (choice, mean_prefill_ms, local_split) = measured?;
         Ok(Trial {
             choice,
             mean_prefill_ms,
+            split_workers: if cut == 0 {
+                0
+            } else {
+                usize::from(local_split) + usize::from(remote_split)
+            },
             pairs: remote_pairs + (pairs(&mut local)? - warm),
         })
     })
@@ -774,7 +799,7 @@ pub fn run(path: &Path) -> Result<()> {
         let parallel = replicas(&config, &reference, settings(&config), 0)?;
         println!(
             "{}",
-            json!({"serial_whole_seconds":serial.seconds,"replica_seconds":parallel.choice.seconds,"mean_prefill_ms":parallel.mean_prefill_ms,"paired_dispatches":parallel.pairs})
+            json!({"serial_whole_seconds":serial.seconds,"replica_seconds":parallel.choice.seconds,"mean_prefill_ms":parallel.mean_prefill_ms,"split_workers":parallel.split_workers,"paired_dispatches":parallel.pairs})
         );
         choose(serial, parallel.choice, 0.)
     } else {
@@ -811,11 +836,16 @@ pub fn run(path: &Path) -> Result<()> {
                 let measured = replicas(&config, &reference, target, cut)?;
                 println!(
                     "{}",
-                    json!({"replica_cut":cut,"seconds":measured.choice.seconds,"mean_prefill_ms":measured.mean_prefill_ms,"paired_dispatches":measured.pairs,"candidate_plan":plan})
+                    json!({"replica_cut":cut,"seconds":measured.choice.seconds,"mean_prefill_ms":measured.mean_prefill_ms,"split_workers":measured.split_workers,"paired_dispatches":measured.pairs,"candidate_plan":plan})
                 );
                 Ok(measured)
             };
             let mut measured = replay(&plan)?;
+            if measured.split_workers == 0 {
+                // No executed chunk matched this scope. Never deploy a plan
+                // whose only measured path was the whole-model fallback.
+                continue;
+            }
             if let Some(wait) = config.decode_pair_us.filter(|_| pairable) {
                 plan.models[0].decode_pair_us = Some(wait);
                 let paired = replay(&plan)?;
@@ -826,6 +856,32 @@ pub fn run(path: &Path) -> Result<()> {
                     measured = paired;
                 } else {
                     plan.models[0].decode_pair_us = None;
+                }
+            }
+            // A paired dispatch must share its program. Compare an unpaired
+            // replica trial against the best shared run at the same Host cap.
+            let copies = nxrt_ep_ane::engine_count()?
+                .min(plan.models[0].workers.unwrap_or(NonZeroUsize::MIN));
+            let shared_bytes = plan.ane_weight_bytes;
+            if copies.get() > 1
+                && copies.get() <= measured.split_workers
+                && let Some(bytes) = shared_bytes.checked_mul(copies.get() as u64)
+                && bytes <= config.host_bytes
+            {
+                let paired = plan.models[0].decode_pair_us.take();
+                plan.models[0].ane_replicas = Some(copies);
+                plan.ane_weight_bytes = bytes;
+                let trial = replay(&plan).map_err(|e| {
+                    eprintln!("ANE replica trial rejected for cut {cut}, retaining shared programs: {e:#}");
+                }).ok();
+                if let Some(faster) = trial.filter(|t| {
+                    choose(measured.choice, t.choice, margin).seconds < measured.choice.seconds
+                }) {
+                    measured = faster;
+                } else {
+                    plan.models[0].decode_pair_us = paired;
+                    plan.models[0].ane_replicas = None;
+                    plan.ane_weight_bytes = shared_bytes;
                 }
             }
             trials.push((measured, plan));
@@ -926,6 +982,7 @@ fn assignment(
             ane_direct_input: tile.is_some(),
             ane_tile_rows: tile,
             ane_prefill_widths: vec![],
+            ane_replicas: None,
             decode_pair_us: None,
             workers: NonZeroUsize::new(if concurrent { 2 } else { 1 }),
             route,
@@ -983,6 +1040,7 @@ fn tile_search_breaks_wall_time_ties_by_prefill_then_configured_width() {
                 choice: choice(1, seconds),
                 mean_prefill_ms,
                 pairs: 0,
+                split_workers: 2,
             },
             configured,
         )
@@ -1013,17 +1071,28 @@ fn choose(direct: Choice, candidate: Choice, margin: f64) -> Choice {
 
 #[test]
 fn verify_each_workers_phase_counts_including_warmup() {
-    assert_eq!(expected_forwards(6, 36, PipelineScope::All, 20), [0, 36, 0]);
     assert_eq!(
-        expected_forwards(6, 36, PipelineScope::Prefill, 20),
+        expected_forwards(6, 36, PipelineScope::All, &[20]).unwrap(),
+        [0, 36, 0]
+    );
+    assert_eq!(
+        expected_forwards(6, 36, PipelineScope::Prefill, &[20]).unwrap(),
         [30, 6, 0]
     );
     let exact = PipelineScope::Exact(NonZeroUsize::new(20).unwrap());
-    assert_eq!(expected_forwards(6, 36, exact, 20), [30, 6, 0]);
-    assert_eq!(expected_forwards(6, 36, exact, 3), [36, 0, 0]);
+    assert_eq!(expected_forwards(6, 36, exact, &[20]).unwrap(), [30, 6, 0]);
+    assert_eq!(expected_forwards(6, 36, exact, &[3]).unwrap(), [36, 0, 0]);
+    assert_eq!(
+        expected_forwards(6, 36, PipelineScope::Prefill, &[64, 32, 1]).unwrap(),
+        [36, 12, 0]
+    );
+    assert_eq!(
+        expected_forwards(6, 36, exact, &[20, 1]).unwrap(),
+        [36, 6, 0]
+    );
     // The peer of a long request can have a single-token prompt.
     assert_eq!(
-        expected_forwards(6, 36, PipelineScope::Prefill, 1),
+        expected_forwards(6, 36, PipelineScope::Prefill, &[1]).unwrap(),
         [36, 0, 0]
     );
 }

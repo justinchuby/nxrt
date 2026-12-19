@@ -67,17 +67,7 @@ impl DecodeBackend for NativeDecodeSession {
                 worker.decode_argmax(token_ids, 0)
             });
         }
-        let Some(chunks) = prefill_chunk_plan_with_interactive_cap(
-            self.prefill_chunk_size,
-            self.interactive_prefill_chunk_cap,
-            self.has_plugin_fused,
-            self.has_sparse_indexed_attention,
-            self.supports_padded_prefill_buckets(),
-            false,
-            self.fixed_attention_context,
-            past_len,
-            token_ids.len(),
-        ) else {
+        let Some(chunks) = self.next_token_chunks(token_ids, past_len) else {
             return self.decode_argmax_forward(token_ids, past_len);
         };
         // Only the last chunk's token is the prompt's continuation; the earlier
@@ -300,6 +290,23 @@ impl NativeDecodeSession {
             && self
                 .step_input_name(NativeStepInputSource::LogitsIndices)
                 .is_some()
+    }
+
+    /// Logical forward widths for a token-only next-token request on this
+    /// session, before any physical padding. None means one unsplit forward.
+    /// A separately routed prefill worker has its own chunk plan.
+    pub fn next_token_chunks(&self, token_ids: &[TokenId], past_len: usize) -> Option<Vec<usize>> {
+        prefill_chunk_plan_with_interactive_cap(
+            self.prefill_chunk_size,
+            self.interactive_prefill_chunk_cap,
+            self.has_plugin_fused,
+            self.has_sparse_indexed_attention,
+            self.supports_padded_prefill_buckets(),
+            false,
+            self.fixed_attention_context,
+            past_len,
+            token_ids.len(),
+        )
     }
 
     pub(crate) fn set_prefill_chunk_size(&mut self, chunk_size: Option<usize>) {

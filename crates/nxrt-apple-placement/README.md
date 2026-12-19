@@ -24,6 +24,28 @@ file, device options, program sharing checks and binding to engine policies.
    on the primary path, subject to the caller's admission policy. All routes
    use the caller's KV and append journal.
 
+## Concurrent ANE programs
+
+The ANE EP queries the engine count from AppleNeuralEngine. macOS assigns
+physical engines. A program loaded once serializes synchronous evaluations
+through the binding even when workers use separate IOSurfaces. Different
+layers and independent models can already execute concurrently.
+
+With `compare_replicas` and a catalog `id`, `--pipeline-plan` also tests
+independently loaded programs when multiple workers actually execute the
+split and multiple engines are present. It checks each worker's forward
+counts against the Native chunk plan and compares greedy tokens with whole
+Drift. The independent trial must beat the shared candidate by the configured
+margin. The winner still competes with whole Drift.
+
+A pipeline assignment with `"workers": 2, "ane_replicas": 2` reserves two
+sets of compiled weights and counts both sets against any region limit.
+Original mappings and per-worker input/output handling are unchanged. The
+adapter assigns a pool at worker attachment. Omit `ane_replicas` to share
+one set, which is required for `decode_pair_us`. Recalibrate before moving
+a replicated plan to a host with fewer engines. A single serial request
+does not automatically split across engines.
+
 ## Joint calibration across decoder architectures
 
 Set `dynamic_attention: true` on a serving-probe model whose decoder

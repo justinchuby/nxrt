@@ -56,6 +56,9 @@ pub struct Assignment {
     /// Worker topology measured by the paired checkpoint probe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<NonZeroUsize>,
+    /// Independent compiled program sets. Unspecified workers share one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ane_replicas: Option<NonZeroUsize>,
     /// Maximum rendezvous per shared SwiGLU bank for one-row calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_pair_us: Option<std::num::NonZeroU16>,
@@ -211,6 +214,16 @@ impl FleetPlan {
                     m.id
                 );
             }
+            let copies = m.ane_replicas.unwrap_or(NonZeroUsize::MIN).get();
+            if m.ane_replicas.is_some() {
+                ensure!(
+                    matches!(m.route, Route::Pipeline { .. })
+                        && m.workers.is_some_and(|w| copies <= w.get())
+                        && m.decode_pair_us.is_none(),
+                    "model '{}' needs unpaired pipeline workers covering {copies} ANE replicas. Re-run --pipeline-plan",
+                    m.id
+                );
+            }
             if let Some(workers) = m.workers {
                 ensure!(
                     workers.get() <= 2
@@ -302,8 +315,9 @@ impl FleetPlan {
                     m.id
                 );
             }
-            remaining_regions = remaining_regions.checked_sub(regions.0.len()).with_context(|| format!(
-                "model '{}' needs {} ANE regions but only {remaining_regions} remain in the shared region budget. Re-run --serve-plan", m.id, regions.0.len()
+            let total = regions.0.len().saturating_mul(copies);
+            remaining_regions = remaining_regions.checked_sub(total).with_context(|| format!(
+                "model '{}' needs {total} ANE regions across {copies} program sets but only {remaining_regions} remain in the shared region budget. Re-run --serve-plan", m.id
             ))?;
             let mut seen = HashSet::new();
             for &(node, bytes) in &regions.0 {
@@ -312,7 +326,7 @@ impl FleetPlan {
                     "duplicate ANE node {node} for model '{}'. Re-run --serve-plan",
                     m.id
                 );
-                remaining = remaining.checked_sub(bytes.get() as u64)
+                remaining = (bytes.get() as u64).checked_mul(copies as u64).and_then(|cost| remaining.checked_sub(cost))
                     .with_context(||format!("model '{}' node {node} exceeds shared ANE budget of {} bytes. Re-run --serve-plan",m.id,self.ane_weight_bytes))?;
             }
         }
@@ -341,6 +355,13 @@ impl FleetPlan {
         let m = self.models.iter().find(|m| m.id == id).with_context(|| {
             format!("model '{id}' absent from Apple plan. Re-run --serve-plan with this catalog")
         })?;
+        if let Some(replicas) = m.ane_replicas {
+            let count = nxrt_ep_ane::engine_count()?;
+            ensure!(
+                replicas <= count,
+                "model '{id}' needs {replicas} ANE engines but this host reports {count}. Re-run --pipeline-plan on this host"
+            );
+        }
         let canonical = path
             .canonicalize()
             .with_context(|| format!("resolve model '{id}' at {}", path.display()))?;
@@ -383,6 +404,7 @@ impl FleetPlan {
             p.exact_prefill = nxrt_ep_ane::prefill::ExactPrefill::new(&m.ane_prefill_widths);
             p.linear_prefill = m.ane_linear;
             p.direct_input = m.ane_direct_input;
+            p.replicas = m.ane_replicas.unwrap_or(NonZeroUsize::MIN);
             p.decode_pair_us = m.decode_pair_us;
             if let Some(rows) = m.ane_tile_rows {
                 p.tile_rows = rows;
@@ -433,12 +455,7 @@ impl FleetPlan {
                 ..
             } => {
                 let mut primary = policy(regions, false, false);
-                let shared = (!prefixes.is_empty()).then(|| {
-                    Arc::new(super::Model {
-                        pool: Arc::default(),
-                        funding: Default::default(),
-                    })
-                });
+                let shared = (!prefixes.is_empty()).then(|| Arc::new(super::Model::new(&primary)));
                 Arc::make_mut(&mut primary).siblings = shared.clone();
                 let owner = primary.assigned.clone();
                 let mut pipeline = nxrt_engine::engine::FixedPipeline::new(*cut, primary, false);
@@ -509,6 +526,7 @@ impl FleetPlan {
             model = id,
             route,
             workers = ?m.workers,
+            ane_replicas = ?m.ane_replicas,
             ane_blockwise = m.ane_blockwise,
             ane_linear = m.ane_linear,
             ane_direct_input = m.ane_direct_input,
@@ -529,6 +547,7 @@ mod tests {
         Assignment {
             id: id.into(),
             workers: None,
+            ane_replicas: None,
             decode_pair_us: None,
             ane_blockwise: false,
             ane_linear: false,
@@ -545,6 +564,57 @@ mod tests {
                 drift_projection: false,
             },
         }
+    }
+
+    #[test]
+    fn replicas_require_independent_workers_and_resident_capacity() -> Result<()> {
+        let mut m = assignment("replicated");
+        m.ane_replicas = NonZeroUsize::new(2);
+        m.workers = NonZeroUsize::new(2);
+        let mut plan = FleetPlan {
+            cpu_cores: None,
+            load: Default::default(),
+            ane_weight_bytes: 20,
+            ane_max_regions: NonZeroUsize::new(2),
+            models: vec![m],
+        };
+        assert!(plan.validate().is_err());
+        plan.models[0].route = Route::Pipeline {
+            scope: PipelineScope::All,
+            cut: NonZeroUsize::MIN,
+            regions: Regions(vec![(4, NonZeroUsize::new(10).unwrap())]),
+        };
+        let mut plan: FleetPlan = serde_json::from_str(&serde_json::to_string(&plan)?)?;
+        plan.validate()?;
+        plan.ane_weight_bytes = 19;
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("shared ANE budget")
+        );
+        plan.ane_weight_bytes = 20;
+        plan.ane_max_regions = Some(NonZeroUsize::MIN);
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("shared region budget")
+        );
+        plan.ane_max_regions = None;
+        plan.models[0].workers = Some(NonZeroUsize::MIN);
+        assert!(plan.validate().is_err());
+        plan.models[0].workers = NonZeroUsize::new(2);
+        plan.models[0].ane_direct_input = true;
+        plan.models[0].decode_pair_us = Some(std::num::NonZeroU16::MIN);
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("unpaired")
+        );
+        plan.models[0].ane_replicas = None;
+        plan.validate()
     }
 
     #[test]

@@ -3180,6 +3180,7 @@ fn with_workers<T>(
                 };
                 models.push(Assignment {
                     workers: drift.cut(i).map(|_| NonZeroUsize::MIN),
+                    ane_replicas: None,
                     decode_pair_us: None,
                     identity: ready[i]
                         .identity
