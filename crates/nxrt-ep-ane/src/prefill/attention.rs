@@ -1,6 +1,7 @@
 //! Cache-free self-attention. Split only independent heads, keeping
 //! the entire softmax reduction on the device. Identical layers share one
 //! executable and one set of ports per active lane.
+use super::parallel::{Dispatch, Worker};
 use super::*;
 use crate::lower;
 use ane::{DataType::Float32, TensorData};
@@ -132,48 +133,6 @@ pub(super) struct Banks {
     peer: Option<(Bank, Arc<Mutex<Worker>>)>,
 }
 
-// One extra worker per provider. The caller runs the other tile. Holding
-// the worker lock from send through receive ties each completion to its
-// request and avoids reentering a host thread pool under the bank lock.
-pub(super) struct Worker {
-    submit: std::sync::mpsc::SyncSender<Arc<Bank>>,
-    done: std::sync::mpsc::Receiver<Result<()>>,
-}
-
-impl Worker {
-    fn new() -> Result<Self> {
-        use std::sync::mpsc::sync_channel;
-        let (submit, jobs) = sync_channel::<Arc<Bank>>(1);
-        let (complete, done) = sync_channel(1);
-        std::thread::Builder::new()
-            .name("ane-attention".into())
-            .spawn(move || {
-                while let Ok(bank) = jobs.recv() {
-                    if complete.send(bank.run()).is_err() {
-                        break;
-                    }
-                }
-            })
-            .map_err(|e| {
-                error(format!(
-                    "cannot start ANE attention worker: {e}. Use with_serial_attention()"
-                ))
-            })?;
-        Ok(Self { submit, done })
-    }
-
-    fn join(&mut self, first: &Arc<Bank>, other: impl FnOnce() -> Result<()>) -> Result<()> {
-        let stopped = || {
-            error("ANE attention worker stopped. Reload the session or use with_serial_attention()")
-        };
-        self.submit.send(first.clone()).map_err(|_| stopped())?;
-        let result = other();
-        // Always drain before either surface can be reused, even on errors.
-        self.done.recv().map_err(|_| stopped())??;
-        result
-    }
-}
-
 struct Bank {
     ports: Ports<3>,
     result: TensorData,
@@ -221,7 +180,7 @@ impl MixedPrecisionProvider {
         }
         // Split a resident tile only when each half pays for another dispatch.
         // Otherwise use existing independent tiles, including a serial odd tail.
-        let (heads, paired) = p.head_plan(h, heads, s, d, self.parallel_attention);
+        let (heads, paired) = p.head_plan(h, heads, s, d, self.parallel);
         let scale = n
             .attr("scale")
             .and_then(Attribute::as_float)
@@ -241,13 +200,7 @@ impl MixedPrecisionProvider {
                 let first = Arc::new(Bank::new(key)?);
                 let peer = if paired {
                     // LoadedProgram serializes evaluate. Load a separate program.
-                    let worker = match &cache.attention_worker {
-                        Some(worker) => worker.clone(),
-                        None => cache
-                            .attention_worker
-                            .insert(Arc::new(Mutex::new(Worker::new()?)))
-                            .clone(),
-                    };
+                    let worker = cache.worker()?;
                     Some((Bank::new(key)?, worker))
                 } else {
                     None
@@ -270,11 +223,12 @@ impl MixedPrecisionProvider {
     }
 }
 
-impl Bank {
+impl Dispatch for Bank {
     fn run(&self) -> Result<()> {
         self.ports.run(&self.result)
     }
-
+}
+impl Bank {
     fn new(key: Key) -> Result<Self> {
         let [_, h, s, d] = key.shape;
         let g = ane::Graph::new();

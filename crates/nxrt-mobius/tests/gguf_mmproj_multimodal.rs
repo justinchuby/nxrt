@@ -2253,9 +2253,11 @@ fn original_vision_ane_matches_native_cpu() {
         let expected = reference[0].to_vec_f32();
         let mut serial_output = None;
         let compare = nxrt_ep_ane::engine_count().unwrap().get() > 1;
-        for serial in [true, false]
+        // Keep an attention-only control to isolate the marginal value
+        // of spending additional program slots on projection branches.
+        for (serial, budget) in [(true, 0), (false, 0), (false, 32)]
             .into_iter()
-            .filter(|serial| !serial || compare)
+            .filter(|&(serial, budget)| compare || (!serial && budget == 0))
         {
             let ep = MixedPrecisionProvider::new(
                 cpu.clone(),
@@ -2276,9 +2278,9 @@ fn original_vision_ane_matches_native_cpu() {
             )
             .unwrap();
             let ep = if serial {
-                ep.with_serial_attention()
+                ep.with_serial_execution()
             } else {
-                ep
+                ep.with_parallel_projection_budget(budget)
             };
             let counters = ep.counters();
             let mut session = builder().execution_provider(Arc::new(ep)).build().unwrap();
@@ -2302,10 +2304,11 @@ fn original_vision_ane_matches_native_cpu() {
                 .max(0.)
                 .sqrt();
                 eprintln!(
-                    "{size}px serial={serial} run {run} {elapsed:?} cosine={cosine} relative_l2={relative} cumulative programs/calls/rows={:?} attention={} parallel_pairs={} staged_bytes={}",
+                    "{size}px serial={serial} budget={budget} run {run} {elapsed:?} cosine={cosine} relative_l2={relative} cumulative programs/calls/rows={:?} attention={} parallel_pairs={} projection_pairs={} staged_bytes={}",
                     counters.snapshot(),
                     counters.attention_calls(),
                     counters.parallel_attention_pairs(),
+                    counters.parallel_projection_pairs(),
                     counters.staged_bytes()
                 );
                 assert!(
@@ -2313,6 +2316,9 @@ fn original_vision_ane_matches_native_cpu() {
                     "{path:?} run {run}: cosine {cosine} relative L2 {relative}"
                 );
                 assert!(counters.snapshot().1 > 0, "no ANE work on {path:?}");
+                if budget == 0 {
+                    assert_eq!(counters.parallel_projection_pairs(), 0);
+                }
                 if serial {
                     assert_eq!(counters.parallel_attention_pairs(), 0);
                     if run == 0 {
@@ -2324,10 +2330,10 @@ fn original_vision_ane_matches_native_cpu() {
                         .zip(reference)
                         .map(|(x, y)| (x - y).abs())
                         .fold(0.0f32, f32::max);
-                    eprintln!("max delta from serial attention {max_delta}");
+                    eprintln!("max delta from serial execution {max_delta}");
                     assert!(
                         max_delta <= 0.002,
-                        "parallel attention changed vision features by {max_delta}"
+                        "parallel execution changed vision features by {max_delta}"
                     );
                 }
             }

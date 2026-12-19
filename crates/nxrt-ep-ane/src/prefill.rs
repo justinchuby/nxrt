@@ -14,6 +14,7 @@ mod norm;
 mod output_heads;
 mod packed;
 mod pair;
+mod parallel;
 mod residual;
 mod rotary;
 mod tiles;
@@ -256,6 +257,7 @@ pub struct Counters {
     staged_bytes: AtomicUsize,
     region_staging: std::sync::OnceLock<HashMap<nxrt_ir::NodeId, Arc<AtomicUsize>>>,
     padding_rows: AtomicUsize,
+    parallel_projection_pairs: AtomicUsize,
     parallel_attention_pairs: AtomicUsize,
     attention_calls: AtomicUsize,
     packed_calls: AtomicUsize,
@@ -265,6 +267,10 @@ pub struct Counters {
     rows: AtomicUsize,
 }
 impl Counters {
+    /// Grouped projection tiles dispatched as two disjoint sets of outputs.
+    pub fn parallel_projection_pairs(&self) -> usize {
+        self.parallel_projection_pairs.load(Ordering::Relaxed)
+    }
     /// Pairs of independent head tiles dispatched together within one request.
     pub fn parallel_attention_pairs(&self) -> usize {
         self.parallel_attention_pairs.load(Ordering::Relaxed)
@@ -371,7 +377,8 @@ pub struct MixedPrecisionProvider {
     blockwise: bool,
     admission: Option<Arc<Admission>>,
     pool: Option<Arc<ProgramPool>>,
-    parallel_attention: bool,
+    parallel: bool,
+    projection_budget: usize,
     programs: Mutex<LocalCache>,
     counters: Arc<Counters>,
 }
@@ -384,9 +391,10 @@ impl MixedPrecisionProvider {
                 "prefill requires a host-accessible provider; select host staging",
             ));
         }
-        let parallel_attention = crate::engine_count()?.get() > 1;
+        let parallel = crate::engine_count()?.get() > 1;
         Ok(Self {
-            parallel_attention,
+            parallel,
+            projection_budget: 0,
             host,
             profile,
             packed: None,
@@ -399,9 +407,16 @@ impl MixedPrecisionProvider {
             counters: Arc::default(),
         })
     }
-    /// Disable intra-request head parallelism for multi-request serving. macOS owns physical placement.
-    pub fn with_serial_attention(mut self) -> Self {
-        self.parallel_attention = false;
+    /// Allow up to this many additional resident projection programs for
+    /// parallel prefill. Defaults to zero. Explicit admission and pooled
+    /// models retain their own grants. macOS owns physical placement.
+    pub fn with_parallel_projection_budget(mut self, extra_programs: usize) -> Self {
+        self.projection_budget = extra_programs;
+        self
+    }
+    /// Disable intra-request parallelism for multi-request serving.
+    pub fn with_serial_execution(mut self) -> Self {
+        self.parallel = false;
         self
     }
     /// Disable to measure input staging with the same residual fusion.
@@ -760,7 +775,18 @@ impl Region {
                 .map_err(error)
         };
         let mut down = None;
+        let split_columns = shared.compiled.split.is_some() && self.output_widths().len() == 1;
+        let halves = [self.n / 2; 2];
+        let physical = if split_columns {
+            &halves[..]
+        } else {
+            self.output_widths()
+        };
         let constants = match self.op {
+            Operation::Multi(_) if split_columns => Constants::Linear(vec![
+                constant(0, 0..self.n / 2, 0..self.k, [self.n, self.k])?,
+                constant(0, self.n / 2..self.n, 0..self.k, [self.n, self.k])?,
+            ]),
             Operation::Multi(ref group) => Constants::Linear(
                 group
                     .widths
@@ -847,13 +873,13 @@ impl Region {
                     .iter()
                     .enumerate()
                     .map(|(i, w)| {
-                        let width = self.output_widths()[i];
+                        let width = physical[i];
                         let shape = output_layout(rows, width).ok_or_else(|| {
                             error(format!(
                                 "cannot bind dense ANE output [{rows},{width}]. Choose a tile whose F32 output byte count is a multiple of 64"
                             ))
                         })?;
-                        let y = project(&x, w, i).map_err(error)?;
+                        let y = project(&x, w, if split_columns { 0 } else { i }).map_err(error)?;
                         let y = match self.op {
                             Operation::Activated { activation, .. } => {
                                 let y = match bias {
@@ -901,29 +927,43 @@ impl Region {
             feeds.push(x);
             outputs.push(y);
         }
-        let targets: Vec<_> = outputs
-            .iter()
-            .map(|out| (out.as_slice(), [].as_slice()))
-            .collect();
-        let programs = g.compile_shared(&targets, None).map_err(|e| {
-            let action = if program_capacity_error(&e) {
-                counters.program_denials.fetch_add(1, Ordering::Relaxed);
-                "insufficient ANE program resources. Reduce resident regions or release competing programs and retry"
-            } else {
-                "check compiler support or disable mixed precision"
-            };
-            error(format!(
-                "compile shared {:?} tile={tile} K={} N={}: {e}; {action}",
-                self.op, self.k, self.n
-            ))
-        })?;
-        if programs.len() != targets.len() {
-            return Err(error(format!(
-                "expected {} ANE procedures, compiler returned {}",
-                targets.len(),
-                programs.len()
-            )));
+        let compile = |range: std::ops::Range<usize>| -> Result<Vec<ane::Executable>> {
+            let targets: Vec<_> = outputs
+                .iter()
+                .map(|out| (&out[range.clone()], [].as_slice()))
+                .collect();
+            let programs = g.compile_shared(&targets, None).map_err(|e| {
+                let action = if program_capacity_error(&e) {
+                    counters.program_denials.fetch_add(1, Ordering::Relaxed);
+                    "insufficient ANE program resources. Reduce resident regions or release competing programs and retry"
+                } else {
+                    "check compiler support or disable mixed precision"
+                };
+                error(format!(
+                    "compile shared {:?} tile={tile} K={} N={}: {e}; {action}",
+                    self.op, self.k, self.n
+                ))
+            })?;
+            if programs.len() != targets.len() {
+                return Err(error(format!(
+                    "expected {} ANE procedures, compiler returned {}",
+                    targets.len(),
+                    programs.len()
+                )));
+            }
+            Ok(programs)
+        };
+        // MIL compilation walks only the dependencies of each target set.
+        // The input is shared read-only, each weight belongs to one set.
+        let count = physical.len();
+        let cut = shared.compiled.split.as_ref().map_or(count, |p| p.cut);
+        let programs = compile(0..cut)?;
+        let mut peers = if cut < count {
+            compile(cut..count)?
+        } else {
+            Vec::new()
         }
+        .into_iter();
         programs
             .into_iter()
             .zip(feeds)
@@ -931,13 +971,25 @@ impl Region {
             .zip(widths)
             .map(|(((executable, x), ys), width)| {
                 let input = executable.input(x).map_err(error)?.clone();
+                let peer = peers.next();
                 let outputs = ys
                     .into_iter()
-                    .map(|y| executable.output(y).cloned().map_err(error))
+                    .enumerate()
+                    .map(|(i, y)| {
+                        let owner = if i < cut {
+                            &executable
+                        } else {
+                            peer.as_ref().ok_or_else(|| error(
+                                "missing ANE projection branch. Recompile the grouped projection"
+                            ))?
+                        };
+                        owner.output(y).cloned().map_err(error)
+                    })
                     .collect::<Result<_>>()?;
                 Ok(Arc::new(Procedure {
                     width,
                     executable,
+                    peer,
                     input,
                     outputs,
                 }))
@@ -951,23 +1003,32 @@ impl Region {
 struct Procedure {
     width: usize,
     executable: ane::Executable,
+    peer: Option<ane::Executable>,
     input: ane::TensorSpec,
     outputs: Box<[ane::TensorSpec]>,
 }
 
-type CompiledBank = Mutex<Option<Vec<Arc<Procedure>>>>;
+#[derive(Default)]
+struct CompiledBank {
+    procedures: Mutex<Option<Vec<Arc<Procedure>>>>,
+    split: Option<parallel::Split>,
+}
 
 impl SharedProgram {
     fn bind_procedures(&self, region: &Region, counters: &Counters) -> Result<Vec<Program>> {
         let mut bank = self
             .compiled
+            .procedures
             .lock()
             .map_err(|_| error("ANE compilation lock poisoned; reload the model"))?;
         let procedures = match bank.as_ref() {
             Some(procedures) => procedures,
             None => {
                 let procedures = region.compile(self, counters)?;
-                counters.compiled.fetch_add(1, Ordering::Relaxed);
+                counters.compiled.fetch_add(
+                    1 + usize::from(self.compiled.split.is_some()),
+                    Ordering::Relaxed,
+                );
                 bank.insert(procedures)
             }
         };
@@ -1009,7 +1070,28 @@ impl SharedProgram {
                 .enumerate()
                 .map(|(i, spec)| surface(i + 1, spec, compiled.first().map(|p| &p.outputs[i])))
                 .collect::<Result<_>>()?;
+            let branch = if let (Some(peer), Some(split)) = (&procedure.peer, &self.compiled.split)
+            {
+                let x = *peer.feed_tensors().first().ok_or_else(|| {
+                    error("ANE projection branch needs an input. Recompile the grouped projection")
+                })?;
+                peer.input(x)
+                    .map_err(error)?
+                    .validate(&input)
+                    .map_err(error)?;
+                Some((
+                    Arc::new(parallel::Branch {
+                        executable: peer.clone(),
+                        input: input.clone(),
+                        outputs: outputs[split.cut..].into(),
+                    }),
+                    split.worker.clone(),
+                ))
+            } else {
+                None
+            };
             compiled.push(Program {
+                branch,
                 procedure: procedure.clone(),
                 input,
                 outputs,
@@ -1176,20 +1258,23 @@ struct Program {
     procedure: Arc<Procedure>,
     input: ane::TensorData,
     outputs: Box<[ane::TensorData]>,
+    branch: Option<(Arc<parallel::Branch>, Arc<Mutex<parallel::Worker>>)>,
 }
 
 impl Program {
-    fn run(&self) -> std::result::Result<(), ane::Error> {
-        // The bank lock covers input, evaluation and publication. Reuse the
-        // executable's synchronous request cache for every output arity.
-        let mut ports = [&self.outputs[0]; multi::MAX_BANKS];
-        for (port, output) in ports.iter_mut().zip(&self.outputs) {
-            *port = output;
+    fn run(&self) -> Result<()> {
+        let exe = &self.procedure.executable;
+        if let Some((peer, worker)) = &self.branch {
+            let cut = self.outputs.len() - peer.outputs.len();
+            worker
+                .lock()
+                .map_err(|_| error("ANE projection worker poisoned. Reload the session"))?
+                .join(peer, || {
+                    parallel::run(exe, &self.input, &self.outputs[..cut])
+                })
+        } else {
+            parallel::run(exe, &self.input, &self.outputs)
         }
-        self.procedure
-            .executable
-            .run(&[&self.input], Some(&ports[..self.outputs.len()]), None)?;
-        Ok(())
     }
 }
 // Address identity is valid only while all original owners are retained.
@@ -1338,7 +1423,8 @@ type SharedSurfaces = Arc<Mutex<Surfaces>>;
 #[derive(Default)]
 struct LocalCache {
     attention: HashMap<attention::Key, std::sync::Weak<Mutex<attention::Banks>>>,
-    attention_worker: Option<Arc<Mutex<attention::Worker>>>,
+    worker: Option<Arc<Mutex<parallel::Worker>>>,
+    split_banks: usize,
     banks: HashMap<BankKey, LocalProgram>,
     surfaces: SharedSurfaces,
 }
@@ -1700,13 +1786,20 @@ impl Kernel for Projection {
                     start + count
                 ))
             })?;
+            if p.branch.is_some() {
+                self.counters
+                    .parallel_projection_pairs
+                    .fetch_add(1, Ordering::Relaxed);
+                self.counters.calls.fetch_add(1, Ordering::Relaxed);
+            }
             let output_begin = timing.map(|_| std::time::Instant::now());
             let mut staged_output = 0;
             for (i, ((y, &n), surface)) in
                 outputs.iter_mut().zip(widths).zip(&p.outputs).enumerate()
             {
                 let result = surface.as_f32_slice().map_err(error)?;
-                let valid = &result[..count * n];
+                let split_columns = widths.len() == 1 && p.branch.is_some();
+                let valid = &result[..count * if split_columns { n / 2 } else { n }];
                 if let Some(Some(layout)) = self.layouts.banks.get(i) {
                     let bias = multi::bias(inputs, i)
                         .map(host::contiguous_f32_slice)
@@ -1720,7 +1813,12 @@ impl Kernel for Projection {
                 if matches!(r.op, Operation::Multi(_))
                     && let Some(bias) = multi::bias(inputs, i)
                 {
-                    multi::publish(y, start * n, valid, bias)?;
+                    if split_columns {
+                        let second = p.outputs[1].as_f32_slice().map_err(error)?;
+                        multi::publish_parts(y, start * n, &[valid, &second[..valid.len()]], bias)?;
+                    } else {
+                        multi::publish_parts(y, start * n, &[valid], bias)?;
+                    }
                     continue;
                 }
                 if let Some(skip) = skip {
@@ -2038,11 +2136,21 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         .filter(|_| {
                             self.profile.decode(&region) && self.profile.tile_rows.get() > 2
                         });
+                    // Explicit grants and pools own their program count.
+                    let split = if self.parallel && self.admission.is_none() && self.pool.is_none()
+                    {
+                        cache.reserve_split(self.profile, &region, self.projection_budget)?
+                    } else {
+                        None
+                    };
                     let candidate = SharedProgram {
                         banks: banks.clone(),
                         // Paired decode writes rows from two workers into the same bank.
                         surfaces: pairing.is_none().then(|| cache.surfaces.clone()),
-                        compiled: Arc::default(),
+                        compiled: Arc::new(CompiledBank {
+                            split,
+                            ..Default::default()
+                        }),
                         programs: Default::default(),
                         pairing,
                         tile: self.profile.tile_rows.get(),
