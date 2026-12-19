@@ -1052,6 +1052,16 @@ measured placement scores and replay. It does not raise the estimated
 benefit of moving prefill alone. Throughput can change when live traffic
 differs from the calibration workload.
 
+For a relative floor, set `large["min_decode_retention_percent"] = 65`
+to require at least 65% of that model’s isolated decode rate in every
+overlapping arrival scenario. Use an integer from 1 to 100, positive
+decode steps, multiple models and an `arrival_mix` with `Isolated` and
+at least one other schedule. The probe compares median decode durations
+for the same placement and prompt. It repeats the comparison on replay.
+Each scenario must pass regardless of weight. Keep `min_decode_tps` as
+well if a slow isolated placement would be unacceptable. The trace
+records both durations in `decode_retention_check`.
+
 To account for when each request finishes, set `completion_cost` on the
 models whose responses matter. The clock starts at that request's own
 arrival and includes queueing, prefill, handoff and all decode steps.
