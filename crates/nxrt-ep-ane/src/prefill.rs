@@ -17,6 +17,7 @@ mod pair;
 mod parallel;
 pub use parallel::ProjectionBudget;
 mod pipeline;
+pub use pipeline::PipelineTiming;
 mod residual;
 mod rotary;
 mod tiles;
@@ -260,6 +261,7 @@ pub struct Counters {
     region_staging: std::sync::OnceLock<HashMap<nxrt_ir::NodeId, Arc<AtomicUsize>>>,
     padding_rows: AtomicUsize,
     pipeline_pairs: AtomicUsize,
+    pipeline_timing: Mutex<PipelineTiming>,
     pipeline_candidates: AtomicUsize,
     parallel_projection_pairs: AtomicUsize,
     parallel_attention_pairs: AtomicUsize,
@@ -276,6 +278,12 @@ impl Counters {
     /// banks on multi-engine hosts.
     pub fn pipeline_candidates(&self) -> usize {
         self.pipeline_candidates.load(Ordering::Relaxed)
+    }
+    /// Successful paired submissions since timing was enabled. Excludes
+    /// the unpaired first producer and last consumer of each bank.
+    pub fn pipeline_timing(&self) -> Option<PipelineTiming> {
+        self.timing.get()?;
+        Some(*self.pipeline_timing.lock().ok()?)
     }
     /// Overlapping upper and lower projections from adjacent prefill tiles.
     pub fn pipeline_pairs(&self) -> usize {
@@ -1844,19 +1852,28 @@ impl Kernel for Projection {
             .get()
             .map(|t| &t[usize::from(r.rows == 1)]);
         let mut start = 0;
-        let counts = if matches!(programs.first().map(|p| &p.path), Some(Path::Pipeline(_))) {
-            pipeline::schedule(r, shared.tile).0
-        } else if let Some(shapes) = shared.exact_prefill {
-            shapes.schedule(r.rows).0
-        } else {
-            tiles::schedule(r.rows, shared.tile, shared.decode).0
-        };
-        let mut schedule = programs
-            .iter()
-            .zip(counts)
-            .flat_map(|(p, n)| std::iter::repeat_n(p, n))
-            .enumerate()
-            .peekable();
+        let (counts, narrow_first) =
+            if matches!(programs.first().map(|p| &p.path), Some(Path::Pipeline(_))) {
+                let plan = pipeline::schedule(r, shared.tile);
+                (plan.counts, plan.narrow_first)
+            } else if let Some(shapes) = shared.exact_prefill {
+                (shapes.schedule(r.rows).0, false)
+            } else {
+                (tiles::schedule(r.rows, shared.tile, shared.decode).0, false)
+            };
+        // Keep bindings widest-first for surface sharing. Only the order
+        // of launches changes. The last launch owns any padded suffix.
+        let mut groups = programs.iter().zip(counts);
+        let mut schedule = std::iter::from_fn(|| {
+            if narrow_first {
+                groups.next_back()
+            } else {
+                groups.next()
+            }
+        })
+        .flat_map(|(p, n)| std::iter::repeat_n(p, n))
+        .enumerate()
+        .peekable();
         while let Some((index, p)) = schedule.next() {
             let count = (r.rows - start).min(p.procedure.width);
             let values = count * r.k;
@@ -2909,6 +2926,7 @@ mod tests {
         });
         let counters = Arc::<Counters>::default();
         assert!(counters.timings().is_none());
+        assert!(counters.pipeline_timing().is_none());
         counters.enable_timing();
         let lengths = [32, 1, 33, 65, 31, 34, 1, 128, 129, 182, 257];
         for rows in lengths {
@@ -2987,7 +3005,11 @@ mod tests {
         }
         let guard = shared.programs.lock(false).unwrap();
         let programs = guard.value.as_ref().unwrap();
+        let stats = counters.pipeline_timing().unwrap();
+        assert_eq!(stats.pairs, counters.pipeline_pairs() as u64);
+        assert!(stats.overlap_ns <= stats.producer_ns.min(stats.consumer_ns));
         if pipeline {
+            assert!(stats.producer_ns > 0 && stats.consumer_ns > 0);
             assert_eq!(programs.len(), 4);
             assert_eq!(counters.pipeline_pairs(), 8);
             let full = &programs[0];

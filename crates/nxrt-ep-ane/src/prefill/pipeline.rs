@@ -2,7 +2,39 @@
 //! rows. Both device programs keep their own constants. Only the two FP16
 //! handoffs alternate, under the existing shared surface lease.
 use super::*;
-use parallel::{Branch, Dispatch, Worker};
+use parallel::{Branch, Dispatch, Interval, Worker};
+use std::time::Instant;
+
+/// Accumulated host wall times for paired ANE submissions. The intersection
+/// of synchronous calls includes driver waits and cannot identify physical
+/// engine residency. Worker startup and input staging can overlap.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PipelineTiming {
+    pub pairs: u64,
+    pub wall_ns: u64,
+    pub worker_start_ns: u64,
+    pub submit_ns: u64,
+    pub staging_ns: u64,
+    pub producer_ns: u64,
+    pub consumer_ns: u64,
+    pub overlap_ns: u64,
+    pub drain_ns: u64,
+}
+
+impl PipelineTiming {
+    fn record(&mut self, wall: Interval, stage: Instant, up: Interval, down: Interval) {
+        let ns = |a: Instant, b: Instant| b.saturating_duration_since(a).as_nanos() as u64;
+        self.pairs += 1;
+        self.wall_ns += ns(wall.start, wall.end);
+        self.worker_start_ns += ns(wall.start, down.start);
+        self.submit_ns += ns(wall.start, stage);
+        self.staging_ns += ns(stage, up.start);
+        self.producer_ns += ns(up.start, up.end);
+        self.consumer_ns += ns(down.start, down.end);
+        self.overlap_ns += ns(up.start.max(down.start), up.end.min(down.end));
+        self.drain_ns += ns(up.end.max(down.end), wall.end);
+    }
+}
 
 impl Profile {
     pub(super) fn pipeline_fits(self, r: &Region) -> bool {
@@ -30,23 +62,35 @@ impl Profile {
             return false;
         }
 
-        let (_, padding, overlap) = schedule(r, tile);
+        let Plan {
+            padding, overlap, ..
+        } = schedule(r, tile);
         let saved = 2. * h as f64 * overlap as f64 / (self.ane_gflops * 1000.);
         let staging = (r.rows + padding) as f64 * bytes_per_row / (self.staging_gb_s * 1000.);
         saved > r.rows.div_ceil(tile) as f64 * self.dispatch_us + staging
     }
 }
 
-// Each consumer overlaps only the next producer. Price the same
-// descending widths used at dispatch, without walking every tile.
-// The hidden dimension is a common factor for both stages.
-pub(super) fn schedule(r: &Region, tile: usize) -> (tiles::Counts, usize, u128) {
+pub(super) struct Plan {
+    pub counts: tiles::Counts,
+    pub narrow_first: bool,
+    padding: usize,
+    overlap: u128,
+}
+
+// A consumer overlaps the next producer. For adjacent widths a >= b,
+// min(a * down, b * up) >= min(b * down, a * up) when up >= down.
+// Reversing the order is equivalent to swapping the two rates. Score
+// runs of identical widths together, factoring out the hidden dimension.
+pub(super) fn schedule(r: &Region, tile: usize) -> Plan {
     let up = if matches!(r.op, Operation::SwiGlu { .. }) {
         2 * r.k
     } else {
         r.k
     };
-    tiles::schedule_by(r.rows, tile, false, |counts| {
+    let narrow_first = up < r.n;
+    let (up, down) = (up.max(r.n), up.min(r.n));
+    let (counts, padding, overlap) = tiles::schedule_by(r.rows, tile, false, |counts| {
         let mut previous = 0u128;
         let mut overlap = 0;
         for (width, count) in procedure_widths(tile, false).zip(counts) {
@@ -54,12 +98,18 @@ pub(super) fn schedule(r: &Region, tile: usize) -> (tiles::Counts, usize, u128) 
                 continue;
             }
             let producer = width as u128 * up as u128;
-            let consumer = width as u128 * r.n as u128;
+            let consumer = width as u128 * down as u128;
             overlap += previous.min(producer) + (count - 1) as u128 * consumer.min(producer);
             previous = consumer;
         }
         overlap
-    })
+    });
+    Plan {
+        counts,
+        narrow_first,
+        padding,
+        overlap,
+    }
 }
 
 pub(super) struct Pipeline {
@@ -109,14 +159,19 @@ impl Pipeline {
         // Alternate by invocation, not row offset. Adjacent procedures
         // may have different widths and alias the same two backing stores.
         let lane = index % 2;
-        let up = |p: &Program, dst: &ane::TensorData, offset: usize| -> Result<()> {
+        let up = |p: &Program, dst: &ane::TensorData, offset: usize, timed: bool| -> Result<_> {
+            let input = timed.then(Instant::now);
             stage(p, offset)?;
+            let begin = timed.then(Instant::now);
             parallel::run(&p.procedure.executable, &p.input, std::slice::from_ref(dst))?;
+            let span = input
+                .zip(begin)
+                .map(|(stage, start)| (stage, start..Instant::now()));
             counters.calls.fetch_add(1, Ordering::Relaxed);
-            Ok(())
+            Ok(span)
         };
         if start == 0 {
-            up(current, self.buffer(lane), start)?;
+            up(current, self.buffer(lane), start, false)?;
         }
         if let Some(next) = next {
             let Path::Pipeline(peer) = &next.path else {
@@ -124,12 +179,27 @@ impl Pipeline {
                     "inconsistent ANE pipeline procedures. Recompile the projection bank",
                 ));
             };
-            self.worker
+            let mut worker = self
+                .worker
                 .lock()
-                .map_err(|_| error("ANE pipeline worker poisoned. Reload the session"))?
-                .join(&self.down[lane], || {
-                    up(next, peer.buffer(1 - lane), start + current.procedure.width)
-                })?;
+                .map_err(|_| error("ANE pipeline worker poisoned. Reload the session"))?;
+            let timed = counters.timing.get().is_some();
+            let begin = timed.then(Instant::now);
+            let (producer, consumer) = worker.join_with(&self.down[lane], timed, || {
+                up(
+                    next,
+                    peer.buffer(1 - lane),
+                    start + current.procedure.width,
+                    timed,
+                )
+            })?;
+            drop(worker);
+            if let (Some(start), Some((stage, up)), Some(down)) = (begin, producer, consumer) {
+                let end = Instant::now();
+                if let Ok(mut timing) = counters.pipeline_timing.lock() {
+                    timing.record(start..end, stage, up, down);
+                }
+            }
             counters.pipeline_pairs.fetch_add(1, Ordering::Relaxed);
         } else {
             self.down[lane].run()?;
@@ -142,6 +212,149 @@ impl Pipeline {
 mod tests {
     use super::*;
     use std::num::NonZeroUsize;
+
+    #[test]
+    fn paired_timing_counts_only_intersecting_calls() {
+        let t = Instant::now();
+        let at = |n| t + std::time::Duration::from_nanos(n);
+        let mut timing = PipelineTiming::default();
+        timing.record(t..at(100), at(4), at(35)..at(85), at(8)..at(60));
+        timing.record(t..at(100), at(3), at(40)..at(90), at(2)..at(35));
+        timing.record(t..at(100), at(4), at(20)..at(40), at(10)..at(99));
+        assert_eq!(timing.pairs, 3);
+        assert_eq!(timing.wall_ns, 300);
+        assert_eq!(timing.submit_ns, 11);
+        assert_eq!(timing.worker_start_ns, 20);
+        assert_eq!(timing.staging_ns, 84);
+        assert_eq!(timing.producer_ns, 120);
+        assert_eq!(timing.consumer_ns, 174);
+        assert_eq!(timing.overlap_ns, 45);
+        assert_eq!(timing.drain_ns, 26);
+    }
+
+    #[test]
+    fn heavier_consumer_starts_on_the_narrow_tile() {
+        let mut region = Region {
+            rows: 190,
+            k: 1024,
+            n: 2048,
+            op: Operation::Activated {
+                format: Format::Q8_0,
+                activation: crate::lower::Activation::Gelu,
+                bias: false,
+                hidden: Some(4096),
+            },
+        };
+        let plan = schedule(&region, 128);
+        assert!(plan.narrow_first);
+        assert_eq!(plan.counts, [1, 0, 1, 0, 0]);
+        assert_eq!(plan.padding, 2);
+        assert_eq!(plan.overlap, 128 * 1024);
+        std::mem::swap(&mut region.k, &mut region.n);
+        let mirrored = schedule(&region, 128);
+        assert!(!mirrored.narrow_first);
+        assert_eq!(plan.overlap, mirrored.overlap);
+        assert_eq!(plan.counts, mirrored.counts);
+    }
+
+    #[test]
+    #[ignore = "requires Apple Neural Engine and IOSurface access"]
+    fn narrow_first_gelu_pair_publishes_the_padded_wide_tail() -> Result<()> {
+        // Each output reads GELU of the first feature in its input row.
+        // Distinct values across the 64/128 boundary detect stale handoffs.
+        const ROWS: usize = 190;
+        let mut up = [0u8; 34];
+        up[..2].copy_from_slice(&f16::ONE.to_le_bytes());
+        up[2] = 1;
+        let mut down = [0u8; 64];
+        down[..2].copy_from_slice(&f16::ONE.to_le_bytes());
+        let banks = [
+            nxrt_ir::TensorBytes::from(up.repeat(32)),
+            nxrt_ir::TensorBytes::from(down.repeat(64)),
+        ];
+        let shared = Arc::new(SharedProgram {
+            exact_prefill: None,
+            banks: banks.clone().into(),
+            surfaces: Some(Arc::default()),
+            programs: Default::default(),
+            pairing: None,
+            tile: 128,
+            blockwise: false,
+            decode: false,
+            compiled: Arc::new(CompiledBank {
+                split: Some(parallel::Split {
+                    schedule: parallel::Schedule::Pipeline,
+                    worker: Arc::new(Mutex::new(Worker::new()?)),
+                }),
+                ..Default::default()
+            }),
+        });
+        let counters = Arc::<Counters>::default();
+        let kernel = Projection {
+            region_staging: None,
+            layouts: Default::default(),
+            boundary: Boundary::Plain,
+            post: None,
+            shared,
+            immutable: true,
+            counters: counters.clone(),
+            region: Region {
+                rows: ROWS,
+                k: 32,
+                n: 64,
+                op: Operation::Activated {
+                    format: Format::Q8_0,
+                    activation: crate::lower::Activation::Gelu,
+                    bias: false,
+                    hidden: Some(32),
+                },
+            },
+        };
+        let mut src = vec![0f32; ROWS * 32];
+        for (i, row) in src.chunks_exact_mut(32).enumerate() {
+            row[0] = (i % 3) as f32 - 1.;
+        }
+        let cpu = DeviceId::cpu();
+        let x = TensorView::new(
+            ep::DevicePtr(src.as_ptr().cast()),
+            DataType::Float32,
+            &[ROWS, 32],
+            &[32, 1],
+            cpu,
+        );
+        let w = TensorView::new(
+            ep::DevicePtr(banks[0].as_ptr().cast()),
+            DataType::Uint8,
+            &[32, 1, 34],
+            &[34, 34, 1],
+            cpu,
+        );
+        let v = TensorView::new(
+            ep::DevicePtr(banks[1].as_ptr().cast()),
+            DataType::Float16,
+            &[64, 32],
+            &[32, 1],
+            cpu,
+        );
+        let mut out = vec![f32::NAN; ROWS * 64 + 1];
+        let y = TensorMut::new(
+            ep::DevicePtrMut(out.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[ROWS, 64],
+            &[64, 1],
+            cpu,
+        );
+        kernel.execute(&[x, w, v], &mut [y])?;
+        for (i, row) in out.chunks_exact(64).enumerate() {
+            let expected = [-0.1586553, 0., 0.8413447][i % 3];
+            assert!(row.iter().all(|v| (v - expected).abs() < 0.002), "row {i}");
+        }
+        assert!(out[ROWS * 64].is_nan());
+        assert_eq!(counters.pipeline_pairs(), 1);
+        assert_eq!(counters.padding_rows(), 2);
+        assert!(counters.pipeline_timing().is_none());
+        Ok(())
+    }
 
     #[test]
     fn pipeline_reserves_a_slot_only_for_overlappable_work() -> Result<()> {
@@ -193,7 +406,13 @@ mod tests {
         // 128 + 96 + 64 hides more work than 128 + 128 + 32
         // at the same total padding and launch count.
         r.rows = 257;
-        let (counts, padding, overlap) = schedule(&r, 128);
+        let Plan {
+            counts,
+            padding,
+            overlap,
+            narrow_first,
+        } = schedule(&r, 128);
+        assert!(!narrow_first);
         assert_eq!(counts, [1, 1, 1, 0, 0]);
         assert_eq!(padding, 31);
         assert_eq!(overlap, 224 * r.n as u128);
