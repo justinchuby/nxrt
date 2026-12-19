@@ -347,15 +347,15 @@ fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-struct QwenCudaFixture {
-    engine: Engine,
+pub(super) struct QwenCudaFixture {
+    pub(super) engine: Engine,
     manager: nxrt_memory_governor::ProcessMemoryManager,
     authority: crate::DeviceMemoryAuthority,
     registered: nxrt_memory_governor::RegisteredMemoryAuthority,
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-fn qwen_cuda_fixture(
+pub(super) fn qwen_cuda_fixture(
     funded: bool,
     speculation: crate::SpeculativeMode,
 ) -> anyhow::Result<QwenCudaFixture> {
@@ -814,7 +814,7 @@ fn funded_cuda_gguf_prompt_lookup_verifies_and_rolls_back() -> anyhow::Result<()
         assert!(seen.load(std::sync::atomic::Ordering::Acquire));
         assert!(
             format!("{error:#}")
-                .contains("verify prompt-lookup rows on the funded Device candidate")
+                .contains("verify token proposal rows on the funded Device candidate")
                 && format!("{error:#}").contains("stage host-funded CUDA KV successors"),
             "{error:#}"
         );

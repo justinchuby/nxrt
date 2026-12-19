@@ -8,6 +8,33 @@ fn specialized_opset(node: &Node) -> u64 {
     if node.domain().is_empty() { 29 } else { 1 }
 }
 
+fn validate_unbatched_packed_gather_operands(
+    lowered: &Node,
+    shapes: &[Shape],
+    input_dtypes: &[DataType],
+) -> std::result::Result<(), String> {
+    let metadata = nxrt_ir::dequantize_packed::Metadata::from_node(lowered)
+        .map_err(|error| error.to_string())?;
+    nxrt_ir::dequantize_packed_gather::row_geometry(&metadata)?;
+    if let Some(&dtype) = input_dtypes.first() {
+        metadata.validate_input_dtype(dtype)?;
+    }
+    if let Some(shape) = shapes.first() {
+        metadata.validate_input_rank(shape.len())?;
+        if let Some(shape) = nxrt_ir::as_static_shape(shape) {
+            metadata.validate_packed_bytes(shape[0])?;
+        }
+    }
+    if let Some(&dtype) = input_dtypes.get(1)
+        && !matches!(dtype, DataType::Int32 | DataType::Int64)
+    {
+        return Err(format!(
+            "packed row gather requires Int32 or Int64 indices, got {dtype:?}"
+        ));
+    }
+    Ok(())
+}
+
 fn specialize_cuda_gguf_op(
     op: &Node,
     spec: nxrt_ir::gguf_functions::VerifiedGgufOp,
@@ -16,6 +43,7 @@ fn specialize_cuda_gguf_op(
     if matches!(
         spec,
         nxrt_ir::gguf_functions::VerifiedGgufOp::PackedMulMat(_)
+            | nxrt_ir::gguf_functions::VerifiedGgufOp::PackedGetRows(_)
     ) && !matches!((op.inputs(), op.outputs()), ([Some(_), Some(_)], [Some(_)]))
     {
         return None;
@@ -61,10 +89,10 @@ fn specialize_cuda_gguf_op(
 }
 
 impl CudaExecutionProvider {
-    /// Classify a canonical function whose packed projection CUDA can preserve.
+    /// Classify a canonical function whose packed projection or gather CUDA can preserve.
     /// The actual claim still validates the call site's shapes, types and device.
     #[doc(hidden)]
-    pub fn classify_packed_projection_function(
+    pub fn classify_packed_device_function(
         function: &nxrt_ir::onnx::FunctionProto,
         opset: u64,
     ) -> u8 {
@@ -80,19 +108,31 @@ impl CudaExecutionProvider {
         );
         call.set_domain(&function.domain);
         call.overload.clone_from(&function.overload);
-        let Some(spec @ VerifiedGgufOp::PackedMulMat(_)) =
-            gguf_functions::parse_for_function(&call, function)
-        else {
+        let Some(spec) = gguf_functions::parse_for_function(&call, function) else {
             return 0;
         };
-        if specialize_cuda_gguf_op(&call, spec, None).is_some_and(|projection| {
-            projection.op_type == "BlockQuantizedMatMul"
-                && crate::kernels::block_quantized_matmul::unsupported_reason(&projection).is_none()
-        }) {
-            gguf_functions::PACKED_MUL_MAT_TAG
-        } else {
-            0
-        }
+        let tag = match &spec {
+            VerifiedGgufOp::PackedMulMat(_) => gguf_functions::PACKED_MUL_MAT_TAG,
+            VerifiedGgufOp::PackedGetRows(spec)
+                if spec.batch_dims == 0 && spec.output_dtype == DataType::Float32 =>
+            {
+                gguf_functions::PACKED_GET_ROWS_TAG
+            }
+            _ => return 0,
+        };
+        let Some(lowered) = specialize_cuda_gguf_op(&call, spec, None) else {
+            return 0;
+        };
+        let supported = match lowered.op_type.as_str() {
+            "BlockQuantizedMatMul" => {
+                crate::kernels::block_quantized_matmul::unsupported_reason(&lowered).is_none()
+            }
+            nxrt_ir::dequantize_packed_gather::OP => {
+                validate_unbatched_packed_gather_operands(&lowered, &[], &[]).is_ok()
+            }
+            _ => false,
+        };
+        if supported { tag } else { 0 }
     }
 
     /// The valid shared packed-arithmetic policy, if one was selected.
@@ -452,6 +492,13 @@ impl ExecutionProvider for CudaExecutionProvider {
         layouts: &[TensorLayout],
     ) -> KernelMatch {
         if let Some((specialized, spec_opset)) = self.specialized_gguf_node(op) {
+            if specialized.op_type == nxrt_ir::dequantize_packed_gather::OP
+                && specialized.attr("batch_dims").is_none()
+                && let Err(reason) =
+                    validate_unbatched_packed_gather_operands(&specialized, shapes, input_dtypes)
+            {
+                return KernelMatch::unsupported(format!("CUDA packed row gather: {reason}"));
+            }
             return self.supports_op(&specialized, spec_opset, shapes, input_dtypes, layouts);
         }
         // Keyed on (op_type, domain, opset) via the registry, the same single
@@ -2398,12 +2445,66 @@ mod tests {
     use nxrt_ir::{NodeId, ValueId, dequantize_packed::Format, gguf_functions};
 
     #[test]
+    fn unbatched_packed_gather_claim_checks_actual_operand_metadata() {
+        let format = Format::Q4K;
+        let (block, bytes) = format.block();
+        let rows = gguf_functions::PackedGetRows {
+            format,
+            shape: vec![256, 2048],
+            batch_dims: 0,
+            output_dtype: DataType::Float32,
+        };
+        let body = rows.function().unwrap();
+        let mut node = Node::new(
+            NodeId(0),
+            &body.name,
+            vec![Some(ValueId(0)), Some(ValueId(1))],
+            vec![ValueId(2)],
+        );
+        node.set_domain(&body.domain);
+        node.overload.clone_from(&body.overload);
+        let specialized = specialize_cuda_gguf_op(
+            &node,
+            gguf_functions::parse_for_function(&node, &body).unwrap(),
+            None,
+        )
+        .unwrap();
+        let packed = 256 * (2048 / block) * bytes;
+        let shapes = [vec![packed.into()], vec![1.into(), 3.into()]];
+        assert!(
+            validate_unbatched_packed_gather_operands(
+                &specialized,
+                &shapes,
+                &[DataType::Uint8, DataType::Int64],
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_unbatched_packed_gather_operands(
+                &specialized,
+                &shapes,
+                &[DataType::Uint8, DataType::Float32],
+            )
+            .is_err()
+        );
+        let malformed = [vec![(packed - 1).into()], shapes[1].clone()];
+        assert!(
+            validate_unbatched_packed_gather_operands(
+                &specialized,
+                &malformed,
+                &[DataType::Uint8, DataType::Int64],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn packed_projection_specialization_keeps_the_canonical_call_signature() {
         let declaration = gguf_functions::packed_mul_mat(Format::Q4K, 11008, 2048).unwrap();
         let model = nxrt_loader::build_model_function(&declaration, None, Arc::from([])).unwrap();
         let body = nxrt_loader::encode_model_function(&model).unwrap();
         assert_eq!(
-            CudaExecutionProvider::classify_packed_projection_function(&body, 1),
+            CudaExecutionProvider::classify_packed_device_function(&body, 1),
             gguf_functions::PACKED_MUL_MAT_TAG,
         );
         let mut call = Node::new(

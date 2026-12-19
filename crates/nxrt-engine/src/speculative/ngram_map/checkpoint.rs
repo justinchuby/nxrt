@@ -26,6 +26,11 @@ pub(crate) struct WorkingMap {
 }
 
 impl MapCheckpoint {
+    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn owner_identity(&self) -> usize {
+        Arc::as_ptr(&self.map) as usize
+    }
+
     #[cfg(feature = "native-backend")]
     pub(crate) fn with_equivalent_history(self, history: crate::TokenIds) -> anyhow::Result<Self> {
         anyhow::ensure!(

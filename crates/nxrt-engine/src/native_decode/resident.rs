@@ -489,9 +489,9 @@ impl NativeDecodeSession {
             .map(|funding| funding.device().tier)
     }
 
-    pub(crate) fn supports_funded_prompt_lookup(&self) -> bool {
-        // The eager plan has already certified separate append successors.
-        // Prompt lookup does not consume any optional hidden output.
+    pub(crate) fn supports_funded_token_verification(&self) -> bool {
+        // Token-only proposals do not consume hidden outputs. The eager
+        // plan has already certified separate append successors.
         self.funded_kv_tier().is_some() && !self.has_non_kv_recurrent_state()
     }
 
@@ -620,7 +620,7 @@ impl NativeDecodeSession {
         pending: &[TokenId],
     ) -> anyhow::Result<LogitsBatch> {
         ensure!(
-            self.supports_funded_prompt_lookup(),
+            self.supports_funded_token_verification(),
             "resident verification requires a funded append-only target without recurrent side state"
         );
         self.resident_eager_logits(candidate, pending, false, &[])
@@ -756,6 +756,14 @@ pub(crate) struct ResidentVerifyBase {
 }
 
 impl ResidentState {
+    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn committed_owner_identity(&self) -> Option<usize> {
+        self.0
+            .borrow()
+            .as_ref()
+            .map(|owners| Rc::as_ptr(owners) as usize)
+    }
+
     #[cfg(all(test, feature = "native-cuda"))]
     pub(crate) fn has_committed_owners(&self) -> bool {
         self.0.borrow().is_some()

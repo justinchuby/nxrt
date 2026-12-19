@@ -5,6 +5,7 @@
 //! to release events. An error consumes this cursor: mutable processor state is
 //! not claimed to support an unimplemented generic rollback operation.
 
+use super::resident::ResidentCandidate;
 use super::{NativeDecodeSession, NativeLoopAdapter, NativeLoopState};
 use crate::config::{FinishReason, GenerateOptions, GenerateResult, GenerateToken};
 use crate::decode_loop::{
@@ -63,6 +64,7 @@ impl NativeGenerationCursor {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         native: &mut NativeDecodeSession,
+        resident: Option<&mut ResidentCandidate>,
         runtime: &WorkflowRuntime,
         publication_destination: &WorkflowRuntime,
         tokenizer: &Tokenizer,
@@ -135,6 +137,9 @@ impl NativeGenerationCursor {
             let mut driver = crate::native_speculative::NativeSpeculativeDriver::from_execution(
                 native, execution,
             );
+            if let Some(candidate) = resident {
+                driver = driver.with_resident_candidate(candidate)?;
+            }
             let (workflow, next_state, pending) = driver.start_stream_cursor(
                 runtime,
                 publication_destination,
@@ -155,7 +160,7 @@ impl NativeGenerationCursor {
             let mut backend = NativeLoopAdapter {
                 session: native,
                 state: &mut backend_state,
-                resident: None,
+                resident,
             };
             let mut host = GenerationNodeHost::new(
                 &mut backend,
@@ -220,6 +225,7 @@ impl NativeGenerationCursor {
     pub(crate) fn advance(
         mut self,
         native: &mut NativeDecodeSession,
+        resident: Option<&mut ResidentCandidate>,
         runtime: &WorkflowRuntime,
         tokenizer: &Tokenizer,
         quantum: &StreamingQuantum,
@@ -292,6 +298,9 @@ impl NativeGenerationCursor {
                 let mut driver = crate::native_speculative::NativeSpeculativeDriver::from_execution(
                     native, execution,
                 );
+                if let Some(candidate) = resident {
+                    driver = driver.with_resident_candidate(candidate)?;
+                }
                 let (state, pending, finish) = driver.advance_stream_cursor(
                     runtime,
                     self.workflow.as_mut().context(
@@ -315,7 +324,7 @@ impl NativeGenerationCursor {
                 let mut backend = NativeLoopAdapter {
                     session: native,
                     state: &mut self.backend,
-                    resident: None,
+                    resident,
                 };
                 if reached_context_limit(backend.context_len(), self.options.max_context) {
                     reason = Some(FinishReason::Length);
@@ -699,6 +708,7 @@ mod tests {
         native.reset()?;
         NativeGenerationCursor::start(
             native,
+            None,
             &engine.workflow,
             &engine.workflow,
             &tokenizer,
@@ -811,6 +821,7 @@ mod tests {
         engine.native_session.as_mut().unwrap().reset()?;
         let mut cursor = NativeGenerationCursor::start(
             engine.native_session.as_mut().unwrap(),
+            None,
             &runtime,
             &engine.workflow,
             &tokenizer,
@@ -834,6 +845,7 @@ mod tests {
             let identity = native.output_authority().logical_identity();
             let pending = cursor.advance(
                 engine.native_session.as_mut().unwrap(),
+                None,
                 &runtime,
                 &tokenizer,
                 &quantum,
@@ -975,6 +987,7 @@ mod tests {
             let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
             let pending = cursor.advance(
                 engine.native_session.as_mut().unwrap(),
+                None,
                 &engine.workflow,
                 &tokenizer,
                 &quantum,
@@ -1022,6 +1035,7 @@ mod tests {
             let quantum = retry.begin_quantum()?;
             let pending = cursor.advance(
                 engine.native_session.as_mut().unwrap(),
+                None,
                 &engine.workflow,
                 &tokenizer,
                 &quantum,
@@ -1098,6 +1112,7 @@ mod tests {
                 let native_turn = engine.admit_native_cursor_test_turn()?;
                 let pending = cursor.advance(
                     engine.native_session.as_mut().unwrap(),
+                    None,
                     &engine.workflow,
                     &tokenizer,
                     &quantum,
@@ -1188,6 +1203,7 @@ mod tests {
         let native_turn = engine.admit_native_cursor_test_turn()?;
         let pending = cursor.advance(
             engine.native_session.as_mut().unwrap(),
+            None,
             &engine.workflow,
             &tokenizer,
             &quantum,
@@ -1230,6 +1246,7 @@ mod tests {
         let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
         let pending = cursor.advance(
             engine.native_session.as_mut().unwrap(),
+            None,
             &engine.workflow,
             &tokenizer,
             &quantum,
@@ -1286,6 +1303,7 @@ mod tests {
             let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
             let Err(error) = cursor.advance(
                 engine.native_session.as_mut().unwrap(),
+                None,
                 &engine.workflow,
                 &tokenizer,
                 &quantum,
@@ -1331,6 +1349,7 @@ mod tests {
         let error = cursor
             .advance(
                 engine.native_session.as_mut().unwrap(),
+                None,
                 &engine.workflow,
                 engine.tokenizer.as_ref().unwrap(),
                 &foreign,
@@ -1361,6 +1380,7 @@ mod tests {
         let native_turn = engine.admit_native_cursor_test_turn()?;
         let pending = cursor.advance(
             engine.native_session.as_mut().unwrap(),
+            None,
             &engine.workflow,
             &tokenizer,
             &quantum,
@@ -1489,6 +1509,7 @@ mod tests {
             let native_turn = engine.admit_native_cursor_test_turn()?;
             let pending = cursor.advance(
                 engine.native_session.as_mut().unwrap(),
+                None,
                 &engine.workflow,
                 &tokenizer,
                 &quantum,
@@ -1536,6 +1557,7 @@ mod tests {
         let native_turn = engine.admit_native_cursor_test_turn()?;
         let pending = cursor.advance(
             engine.native_session.as_mut().unwrap(),
+            None,
             &engine.workflow,
             engine.tokenizer.as_ref().unwrap(),
             &quantum,
@@ -1771,6 +1793,7 @@ mod tests {
         native.reset()?;
         NativeGenerationCursor::start(
             native,
+            None,
             &engine.workflow,
             &engine.workflow,
             &tokenizer,
@@ -1810,6 +1833,7 @@ mod tests {
             let turn = engine.admit_native_cursor_test_turn()?;
             let pending = cursor.advance(
                 engine.native_session.as_mut().unwrap(),
+                None,
                 &engine.workflow,
                 &tokenizer,
                 &quantum,
@@ -1864,6 +1888,7 @@ mod tests {
             let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
             let pending = cursor.advance(
                 engine.native_session.as_mut().unwrap(),
+                None,
                 &engine.workflow,
                 &tokenizer,
                 &quantum,

@@ -619,7 +619,7 @@ impl Engine {
             anyhow::ensure!(
                 self.native_session
                     .as_ref()
-                    .is_some_and(|native| native.supports_funded_prompt_lookup()),
+                    .is_some_and(|native| native.supports_funded_token_verification()),
                 "funded CUDA prompt lookup requires a pre-enrolled append-only Device target without recurrent side state"
             );
         }

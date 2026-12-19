@@ -1157,7 +1157,7 @@ mod wheel_search_tests {
 
     #[cfg(feature = "cuda")]
     #[test]
-    fn configured_extension_retains_only_supported_canonical_packed_projections() {
+    fn configured_extension_retains_only_supported_canonical_packed_functions() {
         use nxrt_ir::dequantize_packed::Format;
         use nxrt_ir::gguf_functions::{self, PACKED_MUL_MAT_TAG};
         use prost::Message;
@@ -1182,6 +1182,22 @@ mod wheel_search_tests {
         let q6 = gguf_functions::packed_mul_mat(Format::Q6K, 2048, 11008).unwrap();
         assert_eq!(classify(&q4, 1), PACKED_MUL_MAT_TAG);
         assert_eq!(classify(&q6, 1), PACKED_MUL_MAT_TAG);
+        let rows = gguf_functions::PackedGetRows {
+            format: Format::Q4K,
+            shape: vec![256, 2048],
+            batch_dims: 0,
+            output_dtype: nxrt_ir::DataType::Float32,
+        };
+        assert_eq!(
+            classify(&rows.function().unwrap(), 1),
+            gguf_functions::PACKED_GET_ROWS_TAG
+        );
+        let batched = gguf_functions::PackedGetRows {
+            shape: vec![2, 256, 2048],
+            batch_dims: 1,
+            ..rows
+        };
+        assert_eq!(classify(&batched.function().unwrap(), 1), 0);
         assert_eq!(classify(&q4, 2), 0);
         let half = gguf_functions::packed_mul_mat_typed(
             Format::Q4K,
@@ -1680,7 +1696,7 @@ mod cuda_ext_hooks {
             // SAFETY: the Native callback contract provides `len` readable bytes.
             let bytes = unsafe { std::slice::from_raw_parts(function, len) };
             nxrt_ir::onnx::FunctionProto::decode(bytes).map_or(0, |function| {
-                nxrt_ep_cuda::CudaExecutionProvider::classify_packed_projection_function(
+                nxrt_ep_cuda::CudaExecutionProvider::classify_packed_device_function(
                     &function, opset,
                 )
             })

@@ -323,6 +323,16 @@ impl NativeSpeculativeExecution {
             .checked_add(1)
             .context("Native speculative batch width overflow; reduce the configured draft width")
     }
+
+    pub(crate) fn supports_resident_target(&self) -> bool {
+        matches!(
+            self.proposer,
+            NativeProposer::PromptLookup(_)
+                | NativeProposer::NgramSimple(_)
+                | NativeProposer::NgramMap(_)
+                | NativeProposer::NgramMod(_)
+        )
+    }
 }
 
 /// Existing opaque proposers keep their exact backing funded until the draft
@@ -665,9 +675,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
         candidate: &'a mut crate::native_decode::resident::ResidentCandidate,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            matches!(&self.execution.proposer, NativeProposer::PromptLookup(_))
-                && self.session.supports_funded_prompt_lookup(),
-            "funded Device speculation requires prompt lookup and a complete append-only resident target"
+            self.execution.supports_resident_target()
+                && self.session.supports_funded_token_verification(),
+            "funded Device speculation requires a token-only proposal and a complete append-only resident target; use an admitted n-gram or prompt-lookup plan"
         );
         self.resident = Some(candidate);
         Ok(self)
@@ -1945,7 +1955,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 let rows = if let Some(candidate) = self.resident.as_deref_mut() {
                     self.session
                         .resident_verify_logits(candidate, &draft)
-                        .context("verify prompt-lookup rows on the funded Device candidate")?
+                        .context("verify token proposal rows on the funded Device candidate")?
                 } else {
                     self.session.decode_verify(&draft, base)?
                 };
