@@ -6,6 +6,7 @@ use half::f16;
 use nxrt_ir::{DataType, Graph, Node, TensorData, ValueId, WeightRef};
 use std::collections::{HashMap, HashSet};
 
+mod movement;
 mod regions;
 mod vision;
 use regions::Region;
@@ -164,6 +165,13 @@ impl Compiler<'_> {
     fn node(&mut self, n: &Node, out: ValueId) -> Result<Tensor> {
         let g = self.g;
         let id = input(n, 0)?;
+        if n.op_type == "Gather"
+            && n.inputs().len() == 2
+            && n.attributes.keys().all(|k| k == "axis")
+            && !dims(g, input(n, 1)?)?.is_empty()
+        {
+            return movement::gather(g, &self.b, n);
+        }
         let x = self.value(id)?;
         let b = &self.b;
         let target = dims(g, out)?;
@@ -171,6 +179,44 @@ impl Compiler<'_> {
         let op = n.op_type.as_str();
         match op {
             "Resize" => vision::resize(g, b, n, &x, &target),
+            "Identity" if n.inputs().len() == 1 && n.attributes.is_empty() => Ok(x),
+            "InstanceNormalization"
+                if n.inputs().len() == 3 && n.attributes.keys().all(|k| k == "epsilon") =>
+            {
+                let eps = n
+                    .attr("epsilon")
+                    .map_or(Some(1e-5), |a| a.as_float())
+                    .filter(|&v| f16::from_f32(v) > f16::ZERO && f16::from_f32(v).is_finite())
+                    .ok_or("expected a positive finite InstanceNormalization epsilon")?;
+                let [_, channels, spatial @ ..] = x.shape() else {
+                    return Err("expected batch and channels".into());
+                };
+                if spatial.is_empty() || x.shape() != dims(g, id)? {
+                    return Err("expected spatial axes".into());
+                }
+                let normalized = b.layer_norm(
+                    &x,
+                    if spatial.len() == 1 { &[-1] } else { &[-2, -1] },
+                    None,
+                    None,
+                    eps,
+                )?;
+                let mut affine = vec![1; x.shape().len()];
+                affine[1] = *channels;
+                let parameter = |i| -> Result<Tensor> {
+                    let v = input(n, i)?;
+                    if dims(g, v)? != [*channels] {
+                        return Err(
+                            "InstanceNormalization needs one affine value per channel".into()
+                        );
+                    }
+                    embed(b, &affine, floats(g, v)?.iter().copied())
+                };
+                Ok(b.addition(
+                    &b.multiplication(&normalized, &parameter(1)?)?,
+                    &parameter(2)?,
+                )?)
+            }
             "BatchNormalization" => vision::batch_norm(g, b, n, &x),
             "Clip" if n.inputs().len() == 3 && n.attributes.is_empty() => {
                 let bound = |i| -> Result<f32> {
@@ -211,14 +257,21 @@ impl Compiler<'_> {
             {
                 Ok(x)
             }
-            "Flatten"
-                if n.inputs().len() == 1
-                    && n.attributes.keys().all(|k| k == "axis")
-                    && n.attr("axis").is_none_or(|a| a.as_int() == Some(1)) =>
-            {
-                let width =
-                    nxrt_ir::checked_numel(&x.shape()[1..]).ok_or("Flatten width overflow")?;
-                reshape(b, &x, &[x.shape()[0], width])
+            "Flatten" if n.inputs().len() == 1 && n.attributes.keys().all(|k| k == "axis") => {
+                let rank = x.shape().len();
+                let axis = n
+                    .attr("axis")
+                    .map_or(Some(1), |a| a.as_int())
+                    .and_then(|a| {
+                        if a == rank as i64 {
+                            Some(rank)
+                        } else {
+                            nxrt_ir::try_resolve_axis(a, rank)
+                        }
+                    })
+                    .ok_or("invalid Flatten axis")?;
+                let (prefix, suffix) = x.shape().split_at(axis);
+                reshape(b, &x, &[prefix.iter().product(), suffix.iter().product()])
             }
             "Gemm" => vision::gemm(g, b, n, &x),
             "Conv"
@@ -291,14 +344,7 @@ impl Compiler<'_> {
                 &x,
                 &nxrt_ir::shape_transform::unsqueeze(x.shape(), &param(1)?, 1)?,
             ),
-            "Slice"
-                if param(1)? == [-1]
-                    && param(2)? == [i64::MIN]
-                    && param(3)? == [-1]
-                    && param(4)? == [-1] =>
-            {
-                Ok(b.reverse(&x, &[-1])?)
-            }
+            "Slice" => movement::slice(g, b, n, &x),
             "Sigmoid" if n.attributes.is_empty() && n.inputs().len() == 1 => logistic(b, &x),
             "Neg" => Ok(b.multiplication(&x, &scalar(b, -1.)?)?),
             "Exp" => Ok(b.exponent(&x)?),
@@ -351,35 +397,33 @@ fn build(g: &Graph) -> Result<lower::Plan> {
     let mut regions = HashMap::new();
     for &id in order.iter().rev() {
         let n = g.node(id);
-        if n.op_type == "Split"
-            && !n.outputs().is_empty()
-            && n.domain().is_empty()
-            && n.overload.is_empty()
-            && !n.has_runtime_artifact()
-            && vision::supported_opset(g, n)
-            && n.outputs().iter().all(|o| {
-                o.is_some_and(|v| !live.contains(&v) && g.value(v).dtype() == DataType::Float32)
-            })
-        {
-            // All live sections were lowered from their pre-reshape source.
-            continue;
-        }
-        let &[Some(out)] = n.outputs() else {
-            return Err(format!("expected one result at {id:?}").into());
-        };
         if n.input_values().next().is_none()
             || !n.domain().is_empty()
             || !n.overload.is_empty()
             || n.has_runtime_artifact()
             || !vision::supported_opset(g, n)
-            || g.value(out).dtype() != DataType::Float32
-            || (n.op_type != "Resize" && n.inputs().iter().any(Option::is_none))
+            || n.outputs().is_empty()
+            || n.outputs()
+                .iter()
+                .any(|o| o.is_none_or(|v| g.value(v).dtype() != DataType::Float32))
+            || (!matches!(n.op_type.as_str(), "Resize" | "Slice")
+                && n.inputs().iter().any(Option::is_none))
         {
             return Err(format!(
                 "{id:?} {} requires a supported standard FP32 signature with populated operands at opset {:?}", n.op_type, g.effective_opset(n)
             )
             .into());
         }
+        if n.op_type == "Split" {
+            // Packed head fusion may have bypassed every output.
+            if n.outputs().iter().flatten().any(|v| live.contains(v)) {
+                live.extend(n.input_values());
+            }
+            continue;
+        }
+        let &[Some(out)] = n.outputs() else {
+            return Err(format!("expected one result at {id:?}").into());
+        };
         // Validate even reshapes bypassed by a fusion. A runtime shape
         // override must not be silently replaced by the inferred dimensions.
         if n.op_type == "Reshape" {
@@ -429,6 +473,13 @@ fn build(g: &Graph) -> Result<lower::Plan> {
     }
     for id in order {
         let n = g.node(id);
+        if n.op_type == "Split" {
+            if n.outputs().iter().flatten().any(|v| live.contains(v)) {
+                c.split(n)
+                    .map_err(|e| format!("lowering Split {id:?}: {e}"))?;
+            }
+            continue;
+        }
         let out = n.outputs()[0].unwrap();
         if !live.contains(&out) {
             continue;
