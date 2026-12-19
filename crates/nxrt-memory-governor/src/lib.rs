@@ -117,8 +117,9 @@ pub use manager::{
     AllocationChargeMode, AllocationPublication, AllocationRequest, AllocationSettlementStatus,
     AllocationSettlementToken, AllocationSettlementWait, AllocationStepError,
     AllocationTransactionError, AuthorityMemorySnapshot, DeviceLossListener,
-    ExternalCapacityReservation, ExternalCapacitySnapshot, ManagedAllocation,
-    ManagedAllocationSnapshot, ManagedAllocationState, ManagedPreparedRelease, ManagedReleaseError,
+    ExternalCapacityReservation, ExternalCapacitySnapshot, MAX_MAPPED_BATCH_GRANULES,
+    ManagedAllocation, ManagedAllocationSnapshot, ManagedAllocationState, ManagedPreparedRelease,
+    ManagedReleaseError, MappedBatchItem, MappedBatchOutcome, MappedBatchResult,
     MappedPoolCheckout, MappedPoolCompletion, MappedPoolGrantId, MappedPoolOutcome,
     MappedPoolOwnerId, MappedPoolRelease, MemoryContextOperation, MemoryContextScope,
     ProcessAuthorityId, ProcessMemoryLimits, ProcessMemoryManager, ProcessMemorySnapshot,
@@ -1657,8 +1658,28 @@ impl MappedGrowthGrant {
     /// returned, and the operation guard is always released. This is the
     /// fail-closed counterpart to [`commit_bytes`](Self::commit_bytes): retained
     /// physical ownership must never be rolled back as if nothing happened.
-    pub fn settle_retained_bytes(mut self, retained_mapped_bytes: u64) -> Result<(), MemoryError> {
-        self.reduce_to_actual(retained_mapped_bytes)?;
+    pub fn settle_retained_bytes(self, retained_mapped_bytes: u64) -> Result<(), MemoryError> {
+        self.settle_retained_with_unknown(retained_mapped_bytes, 0)
+    }
+
+    fn settle_retained_with_unknown(
+        mut self,
+        retained_mapped_bytes: u64,
+        unknown_mapped_bytes: u64,
+    ) -> Result<(), MemoryError> {
+        let Some(total) = retained_mapped_bytes.checked_add(unknown_mapped_bytes) else {
+            let requested = self.requested_bytes;
+            self.retain_unknown();
+            return Err(MemoryError::InvalidRequest {
+                tier: Tier::Device.name(),
+                requested,
+                reason: "retained and unknown mapped growth overflow; the original reservation stays charged",
+            });
+        };
+        if let Err(error) = self.reduce_to_actual(total) {
+            self.retain_unknown();
+            return Err(error);
+        }
         let result = self.requester.map_reserved_retained(retained_mapped_bytes);
         self.physical_capacity.release_remaining();
         self.authority

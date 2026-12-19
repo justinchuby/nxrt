@@ -8,6 +8,11 @@ use nxrt_memory_governor::{
     RegisteredMappedPool,
 };
 use std::{ffi::c_void, mem::size_of, sync::Arc};
+mod batch;
+pub use batch::{
+    NativeBatchCompletionV1, NativeBatchGranuleV1, NativeBatchItemV1, NativeBatchOwner,
+    NativeBatchResult, NativeBatchSnapshotV1, NativeBatchV1,
+};
 
 pub const NATIVE_MAPPED_CHECKOUT_V1_SYMBOL: &[u8] = b"nxrt_ep_query_native_mapped_checkout_v1\0";
 pub const NATIVE_MAPPED_CHECKOUT_V1_VERSION: u32 = 1;
@@ -140,6 +145,9 @@ pub struct NativeMappedCheckoutApiV1 {
     pub run: Option<Run>,
     pub unpin: Option<Unpin>,
     pub dispose: Option<Dispose>,
+    /// Optional bounded-batch slots in this unshipped Native table. Ordinary
+    /// V1 and ORT tables do not carry these slots.
+    pub batch: NativeBatchV1,
 }
 
 impl NativeMappedCheckoutApiV1 {
@@ -154,6 +162,7 @@ impl NativeMappedCheckoutApiV1 {
             run: None,
             unpin: None,
             dispose: None,
+            batch: NativeBatchV1::default(),
         }
     }
 }
@@ -172,6 +181,10 @@ struct Binding {
     unpin: Unpin,
     dispose: Dispose,
     pool: Arc<RegisteredMappedPool>,
+    batch: NativeBatchV1,
+    batch_owners: std::sync::Mutex<batch::BatchOwners>,
+    last_claimed_batch: std::sync::atomic::AtomicU64,
+    batch_operation: std::sync::Mutex<()>,
 }
 
 // SAFETY: negotiation requires a retained provider for the context and a
@@ -223,6 +236,12 @@ impl NativeMappedCheckout {
                 "version, table size, or exact enrolled scope did not match",
             ));
         }
+        if !table.batch.is_valid() {
+            return Err(failure(
+                "negotiate",
+                "the optional batch slots must be supplied together",
+            ));
+        }
         let (Some(snapshot), Some(claim), Some(run), Some(unpin), Some(dispose)) = (
             table.snapshot,
             table.claim,
@@ -245,10 +264,20 @@ impl NativeMappedCheckout {
             unpin,
             dispose,
             pool,
+            batch: table.batch,
+            batch_owners: Default::default(),
+            last_claimed_batch: Default::default(),
+            batch_operation: Default::default(),
         }))))
     }
 
     pub fn checkout(&self, request: NativeMappedRequestV1) -> Result<NativeMappedResult> {
+        if self.0.batch.snapshot.is_some() {
+            return Err(failure(
+                "checkout",
+                "use the bounded batch path for this enrolled scope",
+            ));
+        }
         if request.allocation == 0
             || request.allocation_generation == 0
             || request.bytes == 0

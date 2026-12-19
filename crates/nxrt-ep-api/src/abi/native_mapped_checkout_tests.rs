@@ -20,7 +20,7 @@ const SCOPE: NativeMappedScopeV1 = NativeMappedScopeV1 {
 };
 
 #[derive(Debug)]
-struct PoolMechanism;
+pub(super) struct PoolMechanism;
 
 impl DeviceAllocator for PoolMechanism {
     fn allocate(&self, bytes: usize, _: usize) -> std::result::Result<NonNull<u8>, MemoryError> {

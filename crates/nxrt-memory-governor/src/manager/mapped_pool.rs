@@ -12,6 +12,11 @@ use nxrt_memory_api::{BindingResource, MechanismLifecycle, MemoryRole, Tier};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+mod batch;
+pub use batch::{
+    MAX_MAPPED_BATCH_GRANULES, MappedBatchItem, MappedBatchOutcome, MappedBatchResult,
+};
+
 /// One host-issued grant, valid only in the pool that currently holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MappedPoolGrantId {
@@ -74,6 +79,7 @@ struct PhysicalPool {
     standing: Option<ExternalCapacityReservation>,
     owners: HashMap<MappedPoolOwnerId, Owner>,
     backing_owner: Option<Arc<dyn BindingResource>>,
+    batch_active: bool,
     started_checkout: bool,
 }
 
@@ -94,6 +100,7 @@ impl Drop for Admission {
 struct Prepared {
     id: MappedPoolGrantId,
     grant: Option<MappedGrowthGrant>,
+    plan: Option<Vec<MappedBatchItem>>,
     // Drop the real grant (including its operation gate) before admitting
     // another checkout on this authority.
     _admission: Admission,
@@ -207,6 +214,7 @@ impl ScopedMemoryBinding {
                     standing: Some(standing),
                     owners: HashMap::new(),
                     backing_owner: None,
+                    batch_active: false,
                     started_checkout: false,
                 }),
             })?)
@@ -264,7 +272,7 @@ impl RegisteredMappedPool {
         &self,
         mapped_upper_bound: u64,
     ) -> Result<MappedPoolGrantId, AllocationTransactionError> {
-        self.prepare_inner(MappedGrowthBounds::equal(mapped_upper_bound), false)
+        self.prepare_inner(MappedGrowthBounds::equal(mapped_upper_bound), false, None)
     }
 
     /// Checked funding for one registered checkout. A known cache hit needs
@@ -280,16 +288,17 @@ impl RegisteredMappedPool {
                 "a single pool checkout may purchase zero or one physical handle",
             ));
         }
-        self.prepare_inner(bounds, true)
+        self.prepare_inner(bounds, true, None)
     }
 
     fn prepare_inner(
         &self,
         bounds: MappedGrowthBounds,
         checked: bool,
+        plan: Option<Vec<MappedBatchItem>>,
     ) -> Result<MappedPoolGrantId, AllocationTransactionError> {
         let mapped_upper_bound = bounds.mapped_bytes;
-        if mapped_upper_bound == 0 {
+        if mapped_upper_bound == 0 && !checked {
             return Err(fail(
                 "prepare grant",
                 "request a nonzero mapped upper bound",
@@ -347,6 +356,7 @@ impl RegisteredMappedPool {
         *self.pending.lock().unwrap_or_else(|p| p.into_inner()) = Some(Prepared {
             id,
             grant: Some(grant),
+            plan,
             _admission: admission,
         });
         Ok(id)
@@ -383,6 +393,12 @@ impl RegisteredMappedPool {
         provider: impl FnOnce() -> MappedPoolOutcome,
     ) -> Result<MappedPoolCompletion, AllocationTransactionError> {
         let prepared = self.take(id)?;
+        if prepared.plan.is_some() {
+            return Err(fail(
+                "check out handle",
+                "consume this grant with its prepared batch",
+            ));
+        }
         let _context = self.binding.context.begin_transaction()?;
         self.binding
             .binding
@@ -501,6 +517,12 @@ impl RegisteredMappedPool {
         release: MappedPoolRelease,
     ) -> Result<Option<MappedPoolOwnerId>, AllocationTransactionError> {
         let mut physical = self.physical();
+        if physical.batch_active {
+            return Err(fail(
+                "settle owner",
+                "a pinned batch is using the pool; retry release after it completes",
+            ));
+        }
         let mapped = match physical.owners.get(&owner) {
             Some(Owner::Mapped(bytes) | Owner::ReleaseUnproven(bytes)) => *bytes,
             Some(Owner::Cached) if release != MappedPoolRelease::Cached => 0,
