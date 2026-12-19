@@ -26,6 +26,153 @@ fn strict_rocm_add_broadcasts_one_trailing_vector() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn strict_rocm_pointwise_device_math_preserves_domains() -> Result<(), Box<dyn std::error::Error>> {
+    let provider = strict_rocm_provider()?;
+    for (name, f32_math, f64_math) in [
+        ("Log", f32::ln as fn(f32) -> f32, f64::ln as fn(f64) -> f64),
+        ("Sqrt", f32::sqrt, f64::sqrt),
+        (
+            "Sigmoid",
+            |x: f32| {
+                if x < 0.0 {
+                    x.exp() / (1.0 + x.exp())
+                } else {
+                    1.0 / (1.0 + (-x).exp())
+                }
+            },
+            |x: f64| {
+                if x < 0.0 {
+                    x.exp() / (1.0 + x.exp())
+                } else {
+                    1.0 / (1.0 + (-x).exp())
+                }
+            },
+        ),
+    ] {
+        for dtype in [DataType::Float32, DataType::Float64] {
+            let values = [
+                f64::NEG_INFINITY,
+                if dtype == DataType::Float32 {
+                    -90.0
+                } else {
+                    -710.0
+                },
+                -4.0,
+                -0.0,
+                0.0,
+                if dtype == DataType::Float32 {
+                    f64::from(f32::from_bits(1))
+                } else {
+                    f64::from_bits(1)
+                },
+                0.125,
+                0.9,
+                1.0,
+                1.1,
+                4.0,
+                f64::INFINITY,
+                f64::NAN,
+            ];
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 29);
+            let count = graph.intern_symbol("count");
+            let shape = vec![Dim::Symbolic(count)];
+            let x = graph.create_named_value("x", dtype, shape.clone());
+            let y = graph.create_named_value("y", dtype, shape);
+            graph.set_inputs(vec![x]);
+            graph.set_outputs(vec![y]);
+            graph.insert_node(Node::new(NodeId(0), name, vec![Some(x)], vec![y]));
+            let session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(provider.clone())
+                .option("optimization", "none")
+                .option("opset_conversion", "none")
+                .build()?;
+            assert!(session.execution_provider_fallback_report().is_none());
+            assert_eq!(session.graph().num_nodes(), 1);
+            assert_eq!(
+                session.graph().nodes().values().next().unwrap().op_type,
+                PLUGIN_FUSED_OP
+            );
+            let read =
+                provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])?;
+            let (bytes, expected, epsilon, least_nonzero) = if dtype == DataType::Float32 {
+                let values = values.map(|x| x as f32);
+                (
+                    values
+                        .into_iter()
+                        .flat_map(f32::to_ne_bytes)
+                        .collect::<Vec<_>>(),
+                    values.map(|x| f64::from(f32_math(x))),
+                    f64::from(f32::EPSILON),
+                    f64::from(f32::from_bits(1)),
+                )
+            } else {
+                (
+                    values.into_iter().flat_map(f64::to_ne_bytes).collect(),
+                    values.map(f64_math),
+                    f64::EPSILON,
+                    f64::from_bits(1),
+                )
+            };
+            let extents = HashMap::from([(count, values.len())]);
+            let input = read.upload_input(0, &bytes, Some(&extents))?;
+            let result = read.run(vec![PluginDeviceInput::Resident(&input)], Some(&extents))?;
+            let [PluginDeviceOutput::Host(actual)] = result.as_slice() else {
+                panic!("{name} must return its requested output");
+            };
+            assert_eq!(actual.len(), bytes.len());
+            for (i, (lane, want)) in actual
+                .chunks_exact(dtype.byte_size())
+                .zip(expected)
+                .enumerate()
+            {
+                let got = if dtype == DataType::Float32 {
+                    f64::from(f32::from_ne_bytes(lane.try_into()?))
+                } else {
+                    f64::from_ne_bytes(lane.try_into()?)
+                };
+                let matches = if want.is_nan() {
+                    got.is_nan()
+                } else if want == 0.0 || want.is_infinite() {
+                    got.to_bits() == want.to_bits()
+                } else {
+                    got != 0.0
+                        && (got - want).abs() <= 8.0 * (epsilon * want.abs()).max(least_nonzero)
+                };
+                assert!(
+                    matches,
+                    "{name} {dtype:?} at {:?}: expected {want:?}, got {got:?}",
+                    values[i]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn strict_rocm_provider() -> Result<Arc<PluginExecutionProvider>, Box<dyn std::error::Error>> {
+    // SAFETY: Load the trusted bundled plugin; each call explicitly binds any
+    // symbolic dimensions declared by the test graph.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            discover_amdgpu_plugin_library()?,
+            None,
+            AMDGPU_PROVIDER_NAME,
+            DeviceType::Rocm,
+            Default::default(),
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Symbolic,
+        )
+    }?;
+    Ok(Arc::new(PluginExecutionProvider::new(
+        spec,
+        Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
+    )?))
+}
+
 fn check_resident_add(vector_on_left: Option<bool>) -> Result<(), Box<dyn std::error::Error>> {
     const WIDTH: usize = 37;
     let mut graph = Graph::new();
@@ -53,23 +200,7 @@ fn check_resident_add(vector_on_left: Option<bool>) -> Result<(), Box<dyn std::e
         vec![Some(x), Some(other)]
     };
     graph.insert_node(Node::new(NodeId(0), "Add", add_inputs, vec![y]));
-    // SAFETY: Load the trusted bundled plugin and bind every symbolic axis
-    // explicitly for each invocation.
-    let spec = unsafe {
-        StrictDevicePluginSpec::new(
-            discover_amdgpu_plugin_library()?,
-            None,
-            AMDGPU_PROVIDER_NAME,
-            DeviceType::Rocm,
-            Default::default(),
-            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
-            PluginDeviceGeometry::Symbolic,
-        )
-    }?;
-    let provider = Arc::new(PluginExecutionProvider::new(
-        spec,
-        Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
-    )?);
+    let provider = strict_rocm_provider()?;
     let session = InferenceSession::builder()
         .model_graph(graph, Default::default())
         .execution_provider(provider.clone())
