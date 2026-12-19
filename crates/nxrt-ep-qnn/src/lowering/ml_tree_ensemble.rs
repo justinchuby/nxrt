@@ -63,7 +63,9 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     }
     let average_divisor = match forest.try_prescale_exact_average() {
         Ok(()) => None,
-        Err(_) if dtype == DataType::Float32 && adreno => Some(forest.roots().len() as f64),
+        Err(_) if matches!(dtype, DataType::Float16 | DataType::Float32) && adreno => {
+            Some(forest.roots().len() as f64)
+        }
         Err(error) => return Err(unsupported(error.to_string())),
     };
     let vote_type = if average_divisor.is_some() {

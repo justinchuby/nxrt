@@ -2,8 +2,22 @@ use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, TensorLayout, stati
 use nxrt_session::{InferenceSession, SessionError, Tensor};
 use std::sync::{Arc, Mutex};
 
+#[path = "support/half_tree.rs"]
+mod half_tree;
 #[path = "support/legacy_ml_classifier.rs"]
 mod legacy_ml_classifier;
+
+#[test]
+fn strict_ml_float16_tree_preserves_native_score_rounding_on_cpu()
+-> Result<(), Box<dyn std::error::Error>> {
+    half_tree::check_half_tree(|graph| {
+        Ok(InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .device(nxrt_session::DevicePreference::Cpu)
+            .option("opset_conversion", "strict")
+            .build()?)
+    })
+}
 
 #[test]
 fn strict_ml_float64_legacy_classifier_preserves_scores_and_labels_on_cpu()

@@ -3,7 +3,9 @@
 #define NXRT_TREE_LESS(a, b) ((a) < (b))
 #define NXRT_TREE_LEQ(a, b) ((a) <= (b))
 #define NXRT_TREE_EQUAL(a, b) ((a) == (b))
+#ifndef NXRT_TREE_ADD
 #define NXRT_TREE_ADD(a, b) ((a) += (b))
+#endif
 #define NXRT_TREE_NATIVE_ARITHMETIC
 #endif
 #ifndef NXRT_TREE_LEAF_WORDS
@@ -70,7 +72,9 @@
 #endif
       const NXRT_TREE_VALUE weight = NXRT_TREE_REAL(NXRT_TREE_WORD(entry + 1u), NXRT_TREE_WORD(entry + 2u));
 #ifdef NXRT_TREE_FP64
-      if (aggregate == 0u) result = (NXRT_TREE_VALUE)((double)result + (double)weight / (double)roots);
+      if (aggregate == 0u) {
+        result = NXRT_TREE_ROUND((double)result + (double)weight / (double)roots);
+      }
 #endif
       if (aggregate == 1u) { NXRT_TREE_ADD(result, weight); }
       else if (aggregate == 2u && NXRT_TREE_LESS(weight, result)) result = weight;

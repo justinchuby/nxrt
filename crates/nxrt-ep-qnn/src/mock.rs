@@ -1642,10 +1642,18 @@ unsafe extern "C" fn mock_graph_execute(
             }
             "Cast" if g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_16 => {
                 let output = &op.output_names[0];
-                let result = values[&op.input_names[0]]
-                    .iter()
-                    .map(|&x| round(QNN_DATATYPE_FLOAT_16, x))
-                    .collect();
+                let input = &op.input_names[0];
+                let result = if let Some(data) = wide_values.get(input) {
+                    data.iter()
+                        .map(|&x| half::f16::from_f64(x).to_f32())
+                        .collect()
+                } else if let Some(data) = values.get(input) {
+                    data.iter()
+                        .map(|&x| round(QNN_DATATYPE_FLOAT_16, x))
+                        .collect()
+                } else {
+                    return MOCK_ERR_INVALID_ARG;
+                };
                 values.insert(output.clone(), result);
                 shapes.insert(output.clone(), g.tensors[output].dims.clone());
             }
@@ -6440,34 +6448,36 @@ mod tests {
     fn ml_tree_average_keeps_wide_votes_and_rounds_each_root_on_adreno() {
         use nxrt_session::InferenceSession;
 
-        let (graph, input, expected) = super::tree_average::float32_average();
-        let mut cpu = InferenceSession::builder()
-            .model_graph(graph.clone(), Default::default())
-            .device(nxrt_session::DevicePreference::Cpu)
-            .build()
-            .unwrap();
-        assert_eq!(cpu.run(&[("x", &input)]).unwrap()[0].as_bytes(), expected);
-        let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
-        let mut session = InferenceSession::builder()
-            .model_graph(graph, Default::default())
-            .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
-                QnnSharedContext::new(runtime).unwrap(),
-                None,
-            )))
-            .option("opset_conversion", "strict")
-            .build()
-            .unwrap();
-        assert!(session.execution_provider_fallback_report().is_none());
-        let nodes = session.graph().nodes();
-        assert_eq!(nodes.len(), 1);
-        assert_eq!(
-            crate::compiled_qnn_backend(nodes.values().next().unwrap()),
-            Some(QnnBackendKind::Gpu)
-        );
-        let output = session.run(&[("x", &input)]).unwrap();
-        assert_eq!(output[0].shape, [3, 2]);
-        assert_eq!(output[0].as_bytes(), expected);
-        assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        for dtype in [DataType::Float16, DataType::Float32] {
+            let (graph, input, expected) = super::tree_average::average_fixture(dtype);
+            let mut cpu = InferenceSession::builder()
+                .model_graph(graph.clone(), Default::default())
+                .device(nxrt_session::DevicePreference::Cpu)
+                .build()
+                .unwrap();
+            assert_eq!(cpu.run(&[("x", &input)]).unwrap()[0].as_bytes(), expected);
+            let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert!(session.execution_provider_fallback_report().is_none());
+            let nodes = session.graph().nodes();
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(
+                crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+                Some(QnnBackendKind::Gpu)
+            );
+            let output = session.run(&[("x", &input)]).unwrap();
+            assert_eq!(output[0].shape, [3, 2]);
+            assert_eq!(output[0].as_bytes(), expected, "{dtype:?}");
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        }
     }
 
     #[test]

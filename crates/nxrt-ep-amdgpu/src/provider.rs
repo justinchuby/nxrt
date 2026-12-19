@@ -71,6 +71,7 @@ pub struct AmdGpuExecutionProvider {
     rotary_phase_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_double_module: OnceLock<Result<Arc<HipKernel>>>,
+    tree_half_module: OnceLock<Result<Arc<HipKernel>>>,
     pointwise_module: OnceLock<Result<Arc<HipKernel>>>,
     softmax_module: OnceLock<Result<Arc<HipKernel>>>,
     argmax_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -114,6 +115,7 @@ impl AmdGpuExecutionProvider {
             rotary_phase_module: OnceLock::new(),
             tree_module: OnceLock::new(),
             tree_double_module: OnceLock::new(),
+            tree_half_module: OnceLock::new(),
             pointwise_module: OnceLock::new(),
             softmax_module: OnceLock::new(),
             argmax_module: OnceLock::new(),
@@ -820,10 +822,15 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         }
         if tree_ensemble::matches(node) {
             let forest = tree_ensemble::parse(node, opset)?;
-            let (module, source) = if forest.geometry().dtype() == DataType::Float64 {
-                (&self.tree_double_module, &tree_ensemble::DOUBLE_SOURCE)
-            } else {
-                (&self.tree_module, &tree_ensemble::FLOAT_SOURCE)
+            let (module, source) = match forest.geometry().dtype() {
+                DataType::Float16 => (&self.tree_half_module, &tree_ensemble::HALF_SOURCE),
+                DataType::Float32 => (&self.tree_module, &tree_ensemble::FLOAT_SOURCE),
+                DataType::Float64 => (&self.tree_double_module, &tree_ensemble::DOUBLE_SOURCE),
+                dtype => {
+                    return Err(EpError::KernelFailed(format!(
+                        "AMD GPU TreeEnsemble cannot launch for {dtype:?}; use Float16, Float32, or Float64"
+                    )));
+                }
             };
             return Ok(Box::new(tree_ensemble::Traversal::new(
                 forest,

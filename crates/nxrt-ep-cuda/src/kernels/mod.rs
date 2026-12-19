@@ -638,7 +638,7 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
         ("ArrayFeatureExtractor" | "FeatureVectorizer", "ai.onnx.ml") => nxrt_ep_ops::ml_features::VECTOR_DTYPES,
         ("LinearRegressor" | "LinearClassifier" | "SVMRegressor" | "SVMClassifier", "ai.onnx.ml") => nxrt_ep_ops::ml_linear::DTYPES,
         ("Binarizer" | "Normalizer" | "Scaler" | "Imputer", "ai.onnx.ml") => nxrt_ep_ops::ml_preprocess::DTYPES,
-        ("TreeEnsemble", "ai.onnx.ml") => &[DataType::Float32, DataType::Float64],
+        ("TreeEnsemble", "ai.onnx.ml") => &[DataType::Float16, DataType::Float32, DataType::Float64],
         ("NonMaxSuppression", "") => CUDA_NMS_DTYPES,
         ("Einsum", "") => CUDA_EINSUM_DTYPES,
         ("DeformConv", "") => nxrt_ir::deform_conv::DTYPES,

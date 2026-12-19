@@ -633,24 +633,26 @@ fn ml_tree_average_rounds_wide_votes_per_root_on_adreno() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::InferenceSession;
 
-    let (graph, input, expected) = tree_average::float32_average();
-    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
-    let backend = config.backend;
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
-        .build()
-        .unwrap();
-    assert!(session.execution_provider_fallback_report().is_none());
-    let nodes = session.graph().nodes();
-    assert_eq!(nodes.len(), 1);
-    assert_eq!(
-        compiled_qnn_backend(nodes.values().next().unwrap()),
-        Some(backend)
-    );
-    let output = session.run(&[("x", &input)]).unwrap();
-    assert_eq!(output[0].as_bytes(), expected);
+    for dtype in [DataType::Float16, DataType::Float32] {
+        let (graph, input, expected) = tree_average::average_fixture(dtype);
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        let output = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(output[0].as_bytes(), expected, "{dtype:?}");
+    }
 }
 #[path = "common/legacy_float64_tree.rs"]
 mod legacy_float64_tree;

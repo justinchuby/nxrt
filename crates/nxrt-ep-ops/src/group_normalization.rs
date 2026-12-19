@@ -5,6 +5,7 @@ use nxrt_ir::Node;
 pub const CUDA_SOURCE: &str = include_str!("group_normalization_device.h");
 pub const HIP_SOURCE: &str = concat!(
     "#define NXRT_GROUP_HIP 1\n",
+    include_str!("pack_f64_device.h"),
     include_str!("group_normalization_device.h"),
     "\0",
 );

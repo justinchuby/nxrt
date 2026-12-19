@@ -1309,7 +1309,9 @@ and targets for `SUM`, `MIN`, and `MAX`. It merges roots in their declared
 order. The generic ANE plugin also admits its supported standard FP16 schemas at
 opset 29, including Sigmoid and unit-alpha Swish.
 CUDA, ROCm, and Drift share native FP32 `TreeEnsemble-5` traversal. CUDA and
-ROCm also traverse Float64 trees without narrowing features, thresholds,
+ROCm also accept FP16 features and scores, rounding after each tree and
+normalizing in Float64 without rounding exponentials early. They also
+traverse Float64 trees without narrowing features, thresholds,
 membership sets, or scores. Drift uses the same program for Float64 trees,
 comparing packed binary64 features and accumulating scores in binary64.
 The Metal fixture covers membership, missing values, signed-zero ties, and
@@ -1322,11 +1324,11 @@ have opt-in Metal and ROCm plugin hardware fixtures.
 Drift, ANE, and QNN also accept `AVERAGE` when every reachable vote divided
 by the original tree count is exactly representable in the tree dtype.
 They prescale these votes and retain the original accumulation order; other
-native `AVERAGE` profiles require wider intermediates. Drift and QNN's
-user-provided precision mode on Adreno can keep the scaled votes of Float32
-trees in Float64. They add each vote in Float64 and round the running score
-to Float32 before the next tree. Drift uses packed binary64 arithmetic and
-QNN requires QAIRT validation. A converted legacy
+native `AVERAGE` profiles require wider intermediates. Drift supports wide
+votes for Float32 trees; Adreno in user-provided precision mode supports
+them for Float16 and Float32 trees. They add each vote in Float64 and round
+the running score to the tree dtype before the next root. Drift uses packed
+binary64 arithmetic and QNN requires QAIRT validation. A converted legacy
 `AVERAGE` instead uses `SUM` followed by `Div`. The Drift Metal and trusted
 ROCm plugin suites cover conversion from a legacy regressor without Host fallback.
 QNN lowers small static `SUM`, `MIN`, and `MAX` forests to feature gathers,

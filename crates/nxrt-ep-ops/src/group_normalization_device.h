@@ -15,32 +15,6 @@ __device__ T group_store(double value) { return static_cast<T>(value); }
 struct GroupHalf { unsigned short bits; };
 struct GroupBfloat { unsigned short bits; };
 
-// Integer rounding avoids a Float32 intermediate and a dependence on vendor half headers.
-template <int BIAS, int FRACTION>
-__device__ unsigned short group_pack_f64(double value) {
-  const auto bits = __builtin_bit_cast(unsigned long long, value);
-  const unsigned short sign = static_cast<unsigned short>((bits >> 48) & 0x8000u);
-  const unsigned short infinity = static_cast<unsigned short>((2 * BIAS + 1) << FRACTION);
-  const auto fraction = bits & ((1ull << 52) - 1);
-  const int exponent = static_cast<int>((bits >> 52) & 2047u) - 1023;
-  if (exponent == 1024) {
-    const unsigned short payload = fraction == 0 ? 0
-        : static_cast<unsigned short>((fraction >> (52 - FRACTION)) | (1u << (FRACTION - 1)));
-    return sign | infinity | payload;
-  }
-  if (exponent > BIAS) return sign | infinity;
-  if (exponent < -BIAS - FRACTION) return sign;
-  const int min_normal = 1 - BIAS;
-  const int shift = 52 - FRACTION + (exponent < min_normal ? min_normal - exponent : 0);
-  const auto significand = (1ull << 52) | fraction;
-  const auto truncated = significand >> shift;
-  const auto halfway = 1ull << (shift - 1);
-  const auto remainder = significand & ((1ull << shift) - 1);
-  const auto rounded = truncated + (remainder > halfway || (remainder == halfway && (truncated & 1u)));
-  const auto exponent_base = exponent >= min_normal ? (exponent + BIAS - 1) << FRACTION : 0;
-  return sign | static_cast<unsigned short>(exponent_base + rounded);
-}
-
 template <typename Acc>
 __device__ Acc group_load(GroupHalf value) {
   return static_cast<Acc>(__builtin_bit_cast(_Float16, value.bits));
@@ -49,8 +23,8 @@ template <typename Acc>
 __device__ Acc group_load(GroupBfloat value) {
   return static_cast<Acc>(__builtin_bit_cast(float, static_cast<unsigned int>(value.bits) << 16));
 }
-template <> __device__ GroupHalf group_store<GroupHalf>(double value) { return {group_pack_f64<15, 10>(value)}; }
-template <> __device__ GroupBfloat group_store<GroupBfloat>(double value) { return {group_pack_f64<127, 7>(value)}; }
+template <> __device__ GroupHalf group_store<GroupHalf>(double value) { return {nxrt_pack_f64<15, 10>(value)}; }
+template <> __device__ GroupBfloat group_store<GroupBfloat>(double value) { return {nxrt_pack_f64<127, 7>(value)}; }
 #else
 using GroupHalf = __half;
 using GroupBfloat = __nv_bfloat16;

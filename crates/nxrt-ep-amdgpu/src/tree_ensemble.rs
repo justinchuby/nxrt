@@ -1,11 +1,11 @@
-//! Device-resident FP32 and FP64 traversal for ONNX ML TreeEnsemble-5 through HIPRTC.
+//! Device-resident traversal for ONNX ML TreeEnsemble-5 through HIPRTC.
 
 use std::ffi::c_void;
 use std::sync::{Arc, LazyLock};
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use nxrt_ep_ops::tree_ensemble::device::{
-    CUDA_HIP_DOUBLE_SOURCE, CUDA_HIP_FLOAT_SOURCE, DeviceForest, Geometry,
+    CUDA_HIP_DOUBLE_SOURCE, CUDA_HIP_FLOAT_SOURCE, CUDA_HIP_HALF_SOURCE, DeviceForest, Geometry,
 };
 use nxrt_ir::{DeviceId, Node};
 
@@ -15,6 +15,8 @@ pub(crate) static FLOAT_SOURCE: LazyLock<String> =
     LazyLock::new(|| format!("{CUDA_HIP_FLOAT_SOURCE}\0"));
 pub(crate) static DOUBLE_SOURCE: LazyLock<String> =
     LazyLock::new(|| format!("{CUDA_HIP_DOUBLE_SOURCE}\0"));
+pub(crate) static HALF_SOURCE: LazyLock<String> =
+    LazyLock::new(|| format!("{CUDA_HIP_HALF_SOURCE}\0"));
 
 pub(crate) fn matches(node: &Node) -> bool {
     node.domain() == "ai.onnx.ml" && node.op_type == "TreeEnsemble"

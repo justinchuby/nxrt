@@ -8,9 +8,9 @@ use super::{Branch, Compare, Forest, PostTransform, invalid};
 pub const TRAVERSAL: &str = include_str!("traversal.h");
 
 macro_rules! traversal_source {
-    ($define:literal) => {
+    ($($prefix:expr),+ $(,)?) => {
         concat!(
-            $define,
+            $($prefix,)+
             include_str!("cuda_hip_start.h"),
             "\n",
             include_str!("../score_transform/probit.h"),
@@ -26,9 +26,14 @@ macro_rules! traversal_source {
 
 pub const CUDA_HIP_FLOAT_SOURCE: &str = traversal_source!("");
 pub const CUDA_HIP_DOUBLE_SOURCE: &str = traversal_source!("#define NXRT_TREE_DOUBLE\n");
+pub const CUDA_HIP_HALF_SOURCE: &str = traversal_source!(
+    "#define NXRT_TREE_HALF\n",
+    include_str!("../pack_f64_device.h"),
+);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Precision {
+    Half,
     Float,
     Double,
 }
@@ -50,11 +55,12 @@ impl DeviceForest {
     pub fn parse(node: &Node) -> Result<Self> {
         let forest = Forest::parse(node)?;
         let precision = match forest.dtype() {
+            DataType::Float16 => Precision::Half,
             DataType::Float32 => Precision::Float,
             DataType::Float64 => Precision::Double,
             _ => {
                 return Err(invalid(
-                    "GPU traversal requires Float32 or Float64 tree weights and features",
+                    "GPU traversal requires Float16, Float32, or Float64 tree weights and features",
                 ));
             }
         };
@@ -214,6 +220,7 @@ impl DeviceForest {
 impl Geometry {
     pub fn dtype(self) -> DataType {
         match self.precision {
+            Precision::Half => DataType::Float16,
             Precision::Float => DataType::Float32,
             Precision::Double => DataType::Float64,
         }
@@ -221,6 +228,7 @@ impl Geometry {
 
     pub fn cuda_hip_source(self) -> &'static str {
         match self.precision {
+            Precision::Half => CUDA_HIP_HALF_SOURCE,
             Precision::Float => CUDA_HIP_FLOAT_SOURCE,
             Precision::Double => CUDA_HIP_DOUBLE_SOURCE,
         }

@@ -1,4 +1,4 @@
-//! Device-resident FP32 and FP64 traversal for ONNX ML TreeEnsemble-5.
+//! Device-resident traversal for ONNX ML TreeEnsemble-5.
 
 use std::sync::Arc;
 
@@ -83,10 +83,15 @@ impl Kernel for Traversal {
         let dst = cuptr(y.data_ptr_mut::<u8>().cast_const().cast());
         let table = self.table.ptr();
         let work = self.geometry.traversal_work_items(lanes);
-        let key = if self.geometry.dtype() == DataType::Float64 {
-            "ml_tree_ensemble_f64"
-        } else {
-            "ml_tree_ensemble_f32"
+        let key = match self.geometry.dtype() {
+            DataType::Float16 => "ml_tree_ensemble_f16",
+            DataType::Float32 => "ml_tree_ensemble_f32",
+            DataType::Float64 => "ml_tree_ensemble_f64",
+            dtype => {
+                return Err(EpError::KernelFailed(format!(
+                    "CUDA TreeEnsemble cannot launch for {dtype:?}; use Float16, Float32, or Float64"
+                )));
+            }
         };
         let function =
             self.runtime

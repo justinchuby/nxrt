@@ -29,6 +29,11 @@ fn parse(node: &Node, opset: u64) -> Result<(DeviceForest, bool)> {
         ));
     }
     let mut forest = DeviceForest::parse(node)?;
+    if forest.geometry().dtype() == DataType::Float16 {
+        return Err(error(
+            "ML Drift tree traversal requires Float32 or Float64; select an EP with Float16 traversal",
+        ));
+    }
     let wide_average = match forest.try_prescale_exact_average() {
         Ok(()) => false,
         Err(_) if forest.geometry().dtype() == DataType::Float32 => true,

@@ -11,6 +11,8 @@ use nxrt_session::{
     plugin_interop::StrictDevicePluginSpec,
 };
 
+#[path = "support/half_tree.rs"]
+mod half_tree;
 #[path = "support/legacy_ml_classifier.rs"]
 mod legacy_ml_classifier;
 
@@ -18,6 +20,18 @@ mod legacy_ml_classifier;
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn ml_fp64_legacy_classifier_runs_exact_label_selection_on_cuda()
 -> Result<(), Box<dyn std::error::Error>> {
+    legacy_ml_classifier::check_converted_classifier(strict_cuda_ml_builder()?)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn ml_float16_tree_rounds_scores_on_cuda() -> Result<(), Box<dyn std::error::Error>> {
+    half_tree::check_half_tree(strict_cuda_ml_builder()?)
+}
+
+type SessionResult = Result<InferenceSession, Box<dyn std::error::Error>>;
+
+fn strict_cuda_ml_builder() -> Result<impl Fn(Graph) -> SessionResult, Box<dyn std::error::Error>> {
     let library = cuda_plugin_path()?;
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
         Default::default(),
@@ -35,7 +49,7 @@ fn ml_fp64_legacy_classifier_runs_exact_label_selection_on_cuda()
         )
     }?;
     let plugin = Arc::new(PluginExecutionProvider::new(spec, cpu)?);
-    legacy_ml_classifier::check_converted_classifier(|graph| {
+    Ok(move |graph| {
         let session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_provider(plugin.clone())

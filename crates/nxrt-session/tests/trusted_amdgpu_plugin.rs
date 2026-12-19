@@ -8,6 +8,8 @@ use nxrt_ir::{Attribute, DataType, DeviceType, Graph, Node, NodeId, static_shape
 use nxrt_session::{DevicePreference, InferenceSession, SessionBuilder, SessionError, Tensor};
 use prost::Message;
 
+#[path = "support/half_tree.rs"]
+mod half_tree;
 #[path = "support/legacy_ml_classifier.rs"]
 mod legacy_ml_classifier;
 #[path = "support/trusted_amdgpu_rotary.rs"]
@@ -1019,23 +1021,31 @@ fn ml_fp64_legacy_score_transforms_convert_and_run_without_host_fallback_on_rocm
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn ml_fp64_legacy_classifier_runs_exact_label_selection_on_rocm()
 -> Result<(), Box<dyn std::error::Error>> {
-    legacy_ml_classifier::check_converted_classifier(|graph| {
-        let session = InferenceSession::builder()
-            .model_graph(graph, Default::default())
-            .device(DevicePreference::Explicit {
-                device_type: DeviceType::Rocm,
-                index: 0,
-            })
-            .option("opset_conversion", "strict")
-            .build()?;
-        for partition in session.graph().nodes().values() {
-            let artifact = partition
-                .runtime_artifact::<PluginPartitionArtifact>()
-                .expect("all converted operators must run on ROCm");
-            assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-        }
-        Ok(session)
-    })
+    legacy_ml_classifier::check_converted_classifier(strict_rocm_ml_session)
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_float16_tree_rounds_scores_on_rocm() -> Result<(), Box<dyn std::error::Error>> {
+    half_tree::check_half_tree(strict_rocm_ml_session)
+}
+
+fn strict_rocm_ml_session(graph: Graph) -> Result<InferenceSession, Box<dyn std::error::Error>> {
+    let session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    for partition in session.graph().nodes().values() {
+        let artifact = partition
+            .runtime_artifact::<PluginPartitionArtifact>()
+            .expect("all converted operators must run on ROCm");
+        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    }
+    Ok(session)
 }
 
 #[test]
