@@ -113,6 +113,10 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
         "Publish nxrt-server wheels to PyPI",
         "publish",
     ),
+    "runtime-conformance.yml": (
+        "contracts",
+        "sanitizer",
+    ),
     "squad-ci.yml": (
         "test",
     ),
@@ -163,9 +167,9 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
 # printing a line byte-identical to a clean tree. See #2210.
 #
 # An empty set means "these jobs run unconditionally", which is the right
-# default for a gate: a check that can decline to run is not a gate. `ci.yml` is
-# the sole exception and carries the repo's docs-only guard, which is reasoned
-# about at length above `_ALLOWED_JOB_IF`.
+# default for a gate: a check that can decline to run is not a gate. `ci.yml`
+# allows the docs-only guard described above `_ALLOWED_JOB_IF`. Runtime
+# conformance runs its sanitizer matrix on scheduled and manual runs, not PRs.
 #
 # The membership itself is the assertion, in both directions: a recorded file
 # that stops firing on `pull_request` is refused, and a file that *starts*
@@ -197,6 +201,7 @@ PR_TRIGGERED_WORKFLOWS: dict[str, frozenset[str]] = {
     "fuzz.yml": frozenset(),
     "hostlock.yml": frozenset(),
     "miri.yml": frozenset(),
+    "runtime-conformance.yml": frozenset({"github.event_name != 'pull_request'"}),
     "squad-ci.yml": frozenset(),
     "visualizer-test.yml": frozenset(),
     "weight-cache-guard.yml": frozenset(),
