@@ -9,6 +9,8 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::{Attribute, DataType, Node, Shape, checked_expected_bytes, checked_numel};
 
+pub mod device;
+
 pub const DTYPES: &[DataType] = &[
     DataType::Float32,
     DataType::Float64,

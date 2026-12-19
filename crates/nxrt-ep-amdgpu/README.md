@@ -36,6 +36,8 @@ Int32, and Int64 inputs to Float32. These operations keep the average,
 base-value addition, and final cast of converted Float64 regressors on-device.
 `Binarizer`, `Imputer`, `Normalizer`, and `Scaler` also run through HIPRTC,
 with Float32, Float64, Int32, and Int64 tensor inputs.
+Numeric `ai.onnx.ml::OneHotEncoder` uses the same input dtypes with `zeros=1`,
+writing Float32 rows entirely on-device after uploading the category table.
 The strict dynamic AMD Device plugin can fuse a closed opset-29 rotary phase
 into one HIP dispatch when both cosine and sine are used. It accepts rank-2
 INT64 positions with symbolic batch/sequence and a dense FP32 frequency

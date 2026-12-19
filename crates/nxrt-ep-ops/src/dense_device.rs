@@ -10,6 +10,23 @@ pub(crate) fn validate_unary(
     input_dtype: DataType,
     output_dtype: DataType,
 ) -> Result<usize> {
+    if input.shape != output.shape {
+        return Err(EpError::KernelFailed(format!(
+            "{op}: bind contiguous {input_dtype:?} input and {output_dtype:?} output with the same shape on {device:?}"
+        )));
+    }
+    validate_bindings(op, input, output, device, input_dtype, output_dtype)
+}
+
+/// Check device storage and typed views independently of the output shape rule.
+pub(crate) fn validate_bindings(
+    op: &str,
+    input: &TensorView<'_>,
+    output: &mut TensorMut<'_>,
+    device: DeviceId,
+    input_dtype: DataType,
+    output_dtype: DataType,
+) -> Result<usize> {
     let error = |detail| EpError::KernelFailed(format!("{op}: {detail}"));
     let in_width = input_dtype.byte_size();
     let out_width = output_dtype.byte_size();
@@ -21,12 +38,11 @@ pub(crate) fn validate_unary(
         || output.device != device
         || input.dtype != input_dtype
         || output.dtype != output_dtype
-        || input.shape != output.shape
         || !input.is_contiguous()
         || !output.is_contiguous()
     {
         return Err(EpError::KernelFailed(format!(
-            "{op}: bind contiguous {input_dtype:?} input and {output_dtype:?} output with the same shape on {device:?}"
+            "{op}: bind contiguous {input_dtype:?} input and {output_dtype:?} output on {device:?}"
         )));
     }
     let elements = input.validate()?;

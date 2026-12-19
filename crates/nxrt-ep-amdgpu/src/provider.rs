@@ -7,6 +7,7 @@ use nxrt_ep_api::{
     Cost, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, GraphKernelRequest,
     GraphKernelScope, Kernel, KernelMatch, NodeRunState, Result, WorkspacePlanning,
 };
+use nxrt_ep_ops::one_hot_encoder::device as one_hot_spec;
 use nxrt_ir::{
     DataType, DeviceId, DeviceType, Graph, GraphView, Node, NodeId, NodeIndex, Shape, TensorLayout,
 };
@@ -17,6 +18,7 @@ use crate::hiprtc::HipRtc;
 use crate::label_encoder;
 use crate::matmul::{self, MatMul};
 use crate::migraphx::Migraphx;
+use crate::ml_one_hot;
 use crate::ml_preprocess;
 use crate::pointwise;
 use crate::rms_norm::{self, RmsNorm};
@@ -42,6 +44,7 @@ pub struct AmdGpuExecutionProvider {
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
     label_lookup_module: OnceLock<Result<Arc<HipKernel>>>,
+    one_hot_module: OnceLock<Result<Arc<HipKernel>>>,
     ml_preprocess_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_phase_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -74,6 +77,7 @@ impl AmdGpuExecutionProvider {
             attention_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
             label_lookup_module: OnceLock::new(),
+            one_hot_module: OnceLock::new(),
             ml_preprocess_module: OnceLock::new(),
             rotary_phase_module: OnceLock::new(),
             tree_module: OnceLock::new(),
@@ -253,6 +257,19 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
+        if one_hot_spec::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU OneHotEncoder compiler is unavailable: {error}"
+                ));
+            }
+            return match one_hot_spec::NumericSpec::parse(node, opset)
+                .and_then(|_| ml_one_hot::admit(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if nxrt_ep_ops::ml_preprocess::matches(node, opset) {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
@@ -444,6 +461,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             rms_norm::Spec::parse(node, opset)?;
         } else if label_encoder::matches(node) {
             label_encoder::parse(node, opset)?;
+        } else if one_hot_spec::matches(node) {
+            one_hot_spec::NumericSpec::parse(node, opset)?;
         } else if tree_ensemble::matches(node) {
             tree_ensemble::parse(node, opset)?;
         } else if nxrt_ep_ops::ml_preprocess::matches(node, opset) {
@@ -464,6 +483,14 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if one_hot_spec::matches(node) {
+            return Ok(Box::new(ml_one_hot::OneHot::new(
+                one_hot_spec::NumericSpec::parse(node, opset)?,
+                self.hip_kernel(&self.one_hot_module, &ml_one_hot::SOURCE, c"ml_one_hot")?,
+                self.hip.clone(),
+                self.device,
+            )?));
+        }
         if nxrt_ep_ops::ml_preprocess::matches(node, opset) {
             return Ok(Box::new(ml_preprocess::Preprocess::new(
                 nxrt_ep_ops::ml_preprocess::Operation::parse(node)?,

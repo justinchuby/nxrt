@@ -32,6 +32,79 @@ use nxrt_loader::Model;
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn one_hot_encoder_ml5_cuda_preserves_category_keys_and_writes_complete_rows() {
+    let ep = common::require_cuda();
+    let edge = 9_223_372_036_854_775_808.0f64;
+    let input = common::input(
+        DataType::Float64,
+        &[2, 4],
+        &[
+            -3.9,
+            -0.75,
+            -edge,
+            edge,
+            f64::NAN,
+            f64::NEG_INFINITY,
+            7.25,
+            100.0,
+        ],
+    );
+    let scores = common::run_cuda(
+        &ep,
+        "OneHotEncoder",
+        "ai.onnx.ml",
+        5,
+        &[input],
+        &[(DataType::Float32, vec![2, 4, 6])],
+        &[(
+            "cats_int64s",
+            Attribute::Ints(vec![-3, 0, i64::MIN, i64::MAX, -3, 7]),
+        )],
+    );
+    let mut expected = vec![0.0f32; 48];
+    for (row, column) in [(0, 4), (1, 1), (2, 2), (6, 5)] {
+        expected[row * 6 + column] = 1.0;
+    }
+    assert_eq!(scores, [common::raw(&expected)]);
+
+    let first = 1i64 << 53;
+    let mut categories = (0..255).collect::<Vec<i64>>();
+    categories.extend([first, first + 1]);
+    let scores = common::run_cuda(
+        &ep,
+        "OneHotEncoder",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Int64, &[], &[first + 1])],
+        &[(DataType::Float32, vec![257])],
+        &[("cats_int64s", Attribute::Ints(categories))],
+    );
+    let mut expected = vec![0.0f32; 257];
+    expected[256] = 1.0;
+    assert_eq!(scores, [common::raw(&expected)]);
+
+    let rows = 65_536;
+    let mut values = vec![8i32; rows];
+    values[rows - 1] = -1;
+    let scores = common::run_cuda(
+        &ep,
+        "OneHotEncoder",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Int32, &[rows], &values)],
+        &[(DataType::Float32, vec![rows, 2])],
+        &[("cats_int64s", Attribute::Ints(vec![1, -1]))],
+    );
+    let mut expected = vec![0.0f32; rows * 2];
+    expected[rows * 2 - 1] = 1.0;
+    assert_eq!(scores, [common::raw(&expected)]);
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn ml_preprocessing_cuda_preserves_exact_comparisons_and_feature_layout() {
     let ep = common::require_cuda();
     let scores = common::run_cuda(

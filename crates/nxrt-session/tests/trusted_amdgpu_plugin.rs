@@ -140,6 +140,57 @@ fn standard_opset_conversion_routes_legacy_matmul_to_the_rocm_plugin()
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_opset_conversion_routes_one_hot_to_the_rocm_plugin() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([2, 3]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3, 5]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), "OneHotEncoder", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes.insert(
+        "cats_int64s".into(),
+        Attribute::Ints(vec![-2, i64::MIN, -2, i64::MAX, 0]),
+    );
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("compiled ROCm partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let edge = 9_223_372_036_854_775_808.0f64;
+    let bytes = [-2.9, -edge, edge, -0.5, f64::NAN, f64::NEG_INFINITY]
+        .map(f64::to_le_bytes)
+        .concat();
+    let x = Tensor::from_raw(DataType::Float64, vec![2, 3], &bytes)?;
+    let outputs = session.run(&[("x", &x)])?;
+    let mut expected = [0.0f32; 30];
+    expected[2] = 1.0;
+    expected[6] = 1.0;
+    expected[19] = 1.0;
+    assert_eq!(outputs[0].shape, [2, 3, 5]);
+    assert_eq!(outputs[0].to_vec_f32(), expected);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn ml_opset_conversion_routes_label_lookup_to_the_rocm_plugin()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = Graph::new();
