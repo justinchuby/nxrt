@@ -291,7 +291,11 @@ fn resolve_rotary(i: &GgufIndex<'_>, proj_type: &str, head_dim: usize) -> Result
     let theta = opt_number(i, "clip.vision.rope.freq_base")?
         .or(opt_number(i, "clip.vision.rope_theta")?)
         .or(opt_number(i, "clip.rope.freq_base")?)
-        .unwrap_or(10_000.0);
+        .unwrap_or(if matches!(proj_type, "gemma4v" | "gemma4uv") {
+            100.
+        } else {
+            10_000.
+        });
     if !head_dim.is_multiple_of(4) {
         return Ok(VisionRotary::None);
     }
@@ -351,8 +355,10 @@ fn resolve_projector(
             .or_else(|| opt_linear(tensors, "mm.soft_emb_proj"))
     {
         let norm = opt_norm(tensors, "mm.soft_emb_norm", NormKind::RmsNorm)
-            .or_else(|| opt_norm(tensors, "mm.input_norm", NormKind::RmsNorm))
-            .ok_or_else(|| bad("mm.soft_emb_norm.weight", "Gemma vision norm missing"))?;
+            .or_else(|| opt_norm(tensors, "mm.input_norm", NormKind::RmsNorm));
+        if norm.is_none() && proj_type != "gemma4v" {
+            return Err(bad("mm.soft_emb_norm.weight", "Gemma vision norm missing"));
+        }
         let pshape = tensor_shape(tensors, &proj.weight)?;
         let transpose = pshape.len() == 2 && pshape[0] == trunk_width && pshape[1] != trunk_width;
         return Ok(VisionProjector::AvgPool2dLinear {
@@ -739,6 +745,12 @@ fn resolve_vision(
             q_norm: opt_norm(&tensors, &format!("{stem}.attn_q_norm"), default_norm),
             k_norm: opt_norm(&tensors, &format!("{stem}.attn_k_norm"), default_norm),
             attention_output,
+            attention_post_norm: opt_norm(
+                &tensors,
+                &format!("{stem}.attn_post_norm"),
+                default_norm,
+            ),
+            ffn_post_norm: opt_norm(&tensors, &format!("{stem}.ffn_post_norm"), default_norm),
             ls1: tensors.contains_key(&ls1).then_some(ls1),
             norm2,
             ffn,
@@ -926,7 +938,25 @@ fn resolve_vision(
     let row_break = tensors
         .contains_key("v.token_embd.img_break")
         .then(|| "v.token_embd.img_break".to_string());
+    let mut bounds = BTreeMap::new();
+    if proj_type == "gemma4v" {
+        for key in tensors
+            .keys()
+            .filter(|k| k.starts_with("v.") || k.starts_with("mm.input_projection."))
+        {
+            let Some(stem) = key.strip_suffix(".weight") else {
+                continue;
+            };
+            let names = ["input_min", "input_max", "output_min", "output_max"]
+                .map(|suffix| format!("{stem}.{suffix}"));
+            if names.iter().any(|n| tensors.contains_key(n)) {
+                bounds.insert(key.clone(), names);
+            }
+        }
+    }
     let definition = ClipDefinition {
+        bounds,
+        normalize_values: proj_type == "gemma4v",
         image_size: image.image_size,
         patch_size: image.patch_size,
         hidden,

@@ -51,6 +51,16 @@ pub(super) fn supports_arity(inputs: usize, outputs: usize) -> bool {
 }
 
 impl Group {
+    /// One biased matrix has the same [activation, weight, bias] port layout
+    /// as the first bank of a grouped projection.
+    pub(super) fn biased(format: Format, width: usize) -> Self {
+        Self {
+            formats: Box::new([format]),
+            widths: Box::new([width]),
+            biases: Box::new([true]),
+        }
+    }
+
     pub fn parse(node: &Node, shapes: &[Vec<usize>]) -> Option<Region> {
         if !node.attributes.keys().all(|a| {
             matches!(
@@ -138,7 +148,12 @@ impl Group {
     }
 
     pub fn validate(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<()> {
-        if !supports_arity(inputs.len(), outputs.len()) {
+        let valid = if self.widths.len() == 1 {
+            inputs.len() == 3 && outputs.len() == 1
+        } else {
+            supports_arity(inputs.len(), outputs.len())
+        };
+        if !valid {
             return Err(error(
                 "ANE multi-projection expects interleaved weights and optional biases",
             ));

@@ -117,7 +117,7 @@ impl Profile {
                 && packed::candidate(g, &residual::plain(n));
         }
         candidate(g, n)
-            || (self.linear_prefill && (packed::candidate(g, n) || multi::candidate(g, n)))
+            || (self.linear_prefill && (packed::prefill_candidate(g, n) || multi::candidate(g, n)))
     }
     fn decode(self, s: &Region) -> bool {
         self.min_rows.get() == 1 && matches!(s.op, Operation::SwiGlu { .. })
@@ -162,7 +162,7 @@ impl Profile {
         let ops = 2. * s.rows as f64 * s.parameters() as f64;
         let (cpu_rate, ane_rate) = if s.rows == 1 {
             (self.host_gemv_gflops, self.ane_gemv_gflops)
-        } else if matches!(s.op, Operation::Multi(_)) {
+        } else if s.output_widths().len() > 1 {
             (self.host_multi_gflops, self.ane_gflops)
         } else {
             (self.host_gflops, self.ane_gflops)
@@ -503,7 +503,11 @@ impl Region {
                 rows,
                 k,
                 n,
-                op: Operation::Linear(format),
+                op: if shapes.len() == 3 {
+                    Operation::Multi(multi::Group::biased(format, n))
+                } else {
+                    Operation::Linear(format)
+                },
             });
         }
         if let Some(count) = residual::projection_inputs(node) {
@@ -1344,7 +1348,8 @@ impl Kernel for Projection {
         for (y, n) in outputs.iter().zip(widths) {
             if y.shape.split_last() != Some((n, prefix))
                 || y.dtype != DataType::Float32
-                || (!y.is_contiguous() && (r.rows > self.shared.tile || widths.len() > 1))
+                || (!y.is_contiguous()
+                    && (r.rows > self.shared.tile || matches!(r.op, Operation::Multi(_))))
             {
                 return Err(error(format!(
                     "expected dense F32 projection output [{},{n}], got {:?} {:?}",
@@ -1530,7 +1535,7 @@ impl Kernel for Projection {
                     }
                     continue;
                 }
-                if widths.len() > 1
+                if matches!(r.op, Operation::Multi(_))
                     && let Some(bias) = multi::bias(inputs, i)
                 {
                     multi::publish(y, start * n, valid, bias)?;
@@ -2482,7 +2487,8 @@ mod tests {
         let exact = ExactPrefill::new(
             &[433, 379, 307, 84].map(|n| std::num::NonZeroUsize::new(n).unwrap()),
         );
-        check_linear_bank::<64, 32>(Format::Q8_0, 433, exact)?;
+        check_linear_bank::<64, 32>(Format::Q8_0, 433, exact, false)?;
+        check_linear_bank::<64, 32>(Format::Q8_0, 128, None, true)?;
         check_linear_rows::<64, 32>(Format::Q4_0, 128)?;
         check_linear_rows::<64, 32>(Format::Q8_0, 224)?;
         check_linear_rows::<64, 32>(Format::Q8_0, 320)?;
@@ -2494,13 +2500,14 @@ mod tests {
         format: Format,
         tile: usize,
     ) -> Result<()> {
-        check_linear_bank::<K, N>(format, tile, None)
+        check_linear_bank::<K, N>(format, tile, None, false)
     }
 
     fn check_linear_bank<const K: usize, const N: usize>(
         format: Format,
         tile: usize,
         exact_prefill: Option<ExactPrefill>,
+        biased: bool,
     ) -> Result<()> {
         // Select N consecutive values from the second half of each input row.
         let (block, size) = format.block();
@@ -2564,7 +2571,11 @@ mod tests {
                         rows,
                         k: K,
                         n: N,
-                        op: Operation::Linear(format),
+                        op: if biased {
+                            Operation::Multi(multi::Group::biased(format, N))
+                        } else {
+                            Operation::Linear(format)
+                        },
                     },
                     shared: shared.clone(),
                     immutable: false,
@@ -2605,14 +2616,27 @@ mod tests {
                 kernel.set_constant_inputs(&[false, false]);
                 assert!(kernel.execute(&[x, w], &mut [y()]).is_err());
                 kernel.set_constant_inputs(&[false, true]);
-                kernel.execute(&[x, w], &mut [y()])?;
+                let bias: Vec<_> = (0..N).map(|i| (i + index) as f32 / 97.).collect();
+                if biased {
+                    let shape = [N];
+                    let view = TensorView::new(
+                        ep::DevicePtr(bias.as_ptr().cast()),
+                        DataType::Float32,
+                        &shape,
+                        &[1],
+                        DeviceId::cpu(),
+                    );
+                    assert!(!kernel.can_run_in_place(0));
+                    kernel.execute(&[x, w, view], &mut [y()])?;
+                } else {
+                    kernel.execute(&[x, w], &mut [y()])?;
+                }
                 assert!(out[0].is_nan() && out[rows * N + 1].is_nan());
                 for (x, y) in data.chunks_exact(K).zip(out[1..].chunks_exact(N)) {
                     let expected = &x[K / 2..K / 2 + N];
-                    if index % 2 == 0 {
-                        assert_eq!(expected, y);
-                    } else {
-                        assert!(expected.iter().rev().eq(y));
+                    for (i, &value) in y.iter().enumerate() {
+                        let col = if index % 2 == 0 { i } else { N - 1 - i };
+                        assert_eq!(value, expected[col] + if biased { bias[i] } else { 0. });
                     }
                 }
             }
@@ -2627,7 +2651,10 @@ mod tests {
                 counters.padding_rows(),
                 if exact_prefill.is_some() { 0 } else { padded }
             );
-            assert_eq!(counters.staged_bytes(), rows * (K + N) * 4);
+            assert_eq!(
+                counters.staged_bytes(),
+                rows * (K + if biased { 0 } else { N }) * 4
+            );
             let (allocated, reused) = counters.surface_bytes();
             assert!(allocated > 0);
             assert_eq!(allocated, reused);

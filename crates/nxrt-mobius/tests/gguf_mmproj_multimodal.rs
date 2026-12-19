@@ -859,6 +859,76 @@ fn original_omni_weights_project_encoded_rectangles_on_native_cpu() {
 }
 
 #[test]
+fn gemma4v_clipped_projections_and_unit_norm_match_reference() {
+    let (h, ff, proj, img, patch) = (16usize, 16usize, 6usize, 8usize, 2usize);
+    let mut b = MmprojBuilder::new();
+    b.bool("clip.has_vision_encoder", true);
+    b.str("clip.vision.projector_type", "gemma4v");
+    b.u32("clip.vision.image_size", img as u32);
+    b.u32("clip.vision.patch_size", patch as u32);
+    b.u32("clip.vision.embedding_length", h as u32);
+    b.u32("clip.vision.feed_forward_length", ff as u32);
+    b.u32("clip.vision.projection_dim", proj as u32);
+    b.u32("clip.vision.attention.head_count", 2);
+    b.u32("clip.vision.block_count", 1);
+
+    b.f32("clip.vision.attention.layer_norm_epsilon", 1e-6);
+
+    b.add_f32("v.patch_embd.weight", &[h, 3, patch, patch], 11, 0.08);
+    b.add_f32("v.position_embd.weight", &[2, 4, h], 12, 0.02);
+    for name in ["ln1", "ln2", "attn_post_norm", "ffn_post_norm"] {
+        b.add_ones(&format!("v.blk.0.{name}.weight"), &[h]);
+    }
+    for name in ["attn_q_norm", "attn_k_norm"] {
+        b.add_ones(&format!("v.blk.0.{name}.weight"), &[h / 2]);
+    }
+    b.add_f32("mm.input_projection.weight", &[proj, h], 20, 0.06);
+    for (i, name) in [
+        "attn_q", "attn_k", "attn_v", "attn_out", "ffn_gate", "ffn_up", "ffn_down",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let base = format!("v.blk.0.{name}");
+        b.add_f32(&format!("{base}.weight"), &[h, h], 13 + i as u32, 0.05);
+        for (bound, value) in [
+            ("input_min", -0.7),
+            ("input_max", 0.6),
+            ("output_min", -0.08),
+            ("output_max", 0.07),
+        ] {
+            b.add_values(&format!("{base}.{bound}"), &[1], std::iter::once(value));
+        }
+    }
+    // Independent float64 reference on pix1. Rotate X and Y at frequencies
+    // [1, 0.1] per head. Pool only the complete 3x3 window of the 4x4 grid.
+    let actual = run_vision_case("clipped-gemma4v", &b, img, 1, proj);
+    let expected = [
+        0.02347918,
+        -0.17833098,
+        0.07856695,
+        -0.08359682,
+        0.006758,
+        0.03040355,
+    ];
+    for (a, e) in actual.iter().zip(expected) {
+        assert!((a - e).abs() < 2e-5, "{actual:?} vs {expected:?}");
+    }
+    b.tensors.pop().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (policy, opened) = b.build_source(dir.path(), "partial.gguf");
+    let source = opened.admit_and_map(policy, || Ok(())).unwrap();
+    let idx = source.gguf_index().unwrap();
+    let err = clip::build(&idx, opts())
+        .err()
+        .expect("partial bounds must fail");
+    assert!(
+        err.to_string().contains("v.blk.0.ffn_down.output_max"),
+        "{err}"
+    );
+}
+
+#[test]
 fn vision_mmproj_families_execute_on_native_cpu() {
     let (h, ff, proj, img, patch) = (8usize, 16usize, 12usize, 8usize, 2usize);
     let grid = img / patch; // 4x4 = 16 patches
@@ -1216,7 +1286,15 @@ fn vision_mmproj_families_execute_on_native_cpu() {
         b.add_q8_0("v.blk.0.ffn_down.weight", qh, qff, 96);
         b.add_q8_0("mm.0.weight", qh * 4, qh * 4, 97);
         b.add_q8_0("mm.2.weight", qproj, qh * 4, 98);
-        run_vision_case("qwen3vl_q8_0", &b, img, 4, qproj);
+        let single = run_vision_case("qwen3vl_q8_0", &b, img, 4, qproj);
+        // Static Qwen4 images feed the same pixels to both temporal kernels.
+        // Splitting a kernel into two equal halves must preserve the projection.
+        b.tensors.retain(|(name, ..)| name != "v.patch_embd.weight");
+        for key in ["v.patch_embd.weight", "v.patch_embd.weight.1"] {
+            b.add_f32(key, &[qh, 3, patch, patch], 91, 0.025);
+        }
+        let temporal = run_vision_case("temporal_q8_0", &b, img, 4, qproj);
+        assert_eq!(single, temporal);
 
         // Multi-image batched execution matches independent per-image runs
         let dir = tempfile::tempdir().unwrap();
