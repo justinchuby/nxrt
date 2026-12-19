@@ -35,7 +35,10 @@ pub(super) fn proposals(
     let Some(search) = &config.drift_search else {
         return Ok(vec![]);
     };
-    if !placement.cuts.is_empty() || placement.recovery.is_some() || !placement.pipelines.is_empty()
+    if !placement.packed_prefill.is_empty()
+        || !placement.cuts.is_empty()
+        || placement.recovery.is_some()
+        || !placement.pipelines.is_empty()
     {
         return Ok(vec![]);
     }

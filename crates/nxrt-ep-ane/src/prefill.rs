@@ -417,6 +417,7 @@ pub struct MixedPrecisionProvider {
     host: Arc<dyn ExecutionProvider>,
     profile: Profile,
     packed: Option<PackedTarget>,
+    peer_prefill: Option<packed::Prefill>,
     calibrate: bool,
     direct_normalization: bool,
     blockwise: bool,
@@ -443,6 +444,7 @@ impl MixedPrecisionProvider {
             host,
             profile,
             packed: None,
+            peer_prefill: None,
             calibrate: false,
             direct_normalization: true,
             blockwise: false,
@@ -495,6 +497,32 @@ impl MixedPrecisionProvider {
         }
         self.calibrate = true;
         Ok(self)
+    }
+    /// Offer unfunded multi-row linear projections to a packed peer.
+    /// Its format set and compute rate are explicit placement inputs.
+    pub fn with_packed_prefill(
+        mut self,
+        target: PackedTarget,
+        gflops: f64,
+        formats: &'static [Format],
+    ) -> Result<Self> {
+        target.validate()?;
+        if !gflops.is_finite() || gflops <= 0. || formats.is_empty() {
+            return Err(error(
+                "packed prefill needs a positive finite compute rate and at least one supported weight format",
+            ));
+        }
+        self.peer_prefill = Some(packed::Prefill {
+            target,
+            gflops,
+            formats,
+        });
+        Ok(self)
+    }
+    fn projection_candidate(&self, g: &Graph, n: &Node) -> bool {
+        self.profile.candidate(g, n)
+            || (self.peer_prefill.is_some()
+                && (packed::prefill_candidate(g, n) || multi::candidate(g, n)))
     }
     pub fn with_packed_target(mut self, target: PackedTarget) -> Result<Self> {
         target.validate()?;
@@ -2298,7 +2326,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
             if ((self.profile.linear_prefill
                 && self.admission.is_none()
                 && attention::candidate(g, node))
-                || self.profile.candidate(g, node)
+                || self.projection_candidate(g, node)
                 || (self.packed.is_some() && packed::candidate(g, node)))
                 && !claimed.contains(&id)
             {
@@ -2347,23 +2375,33 @@ impl ExecutionProvider for MixedPrecisionProvider {
                 }
                 return Ok(kernel);
             }
-            if !self.profile.linear_prefill {
+            if !self.profile.linear_prefill && self.peer_prefill.is_none() {
                 return self.host.get_kernel(req.node, shapes, v);
             }
         }
-        if self.profile.candidate(req.graph, req.node) && req.inputs == req.node.inputs() {
+        if self.projection_candidate(req.graph, req.node) && req.inputs == req.node.inputs() {
             let residual = residual::projection_inputs(req.node);
             let heads = heads::Heads::compile(req.node, shapes)?;
             let attention = || context::Attention::compile(self.host.as_ref(), req.node, shapes);
             let host = || -> Result<Box<dyn Kernel>> {
+                let peer = self
+                    .peer_prefill
+                    .as_ref()
+                    .map(|p| p.compile(&req, shapes, self.profile, self.counters.clone()))
+                    .transpose()?
+                    .flatten();
                 if let Some(count) = residual {
-                    let projection = self.host.get_kernel(
-                        &residual::plain(req.node),
-                        shapes
-                            .get(..count)
-                            .ok_or_else(|| error("missing residual projection weight shapes"))?,
-                        v,
-                    )?;
+                    let projection = if let Some(kernel) = peer {
+                        kernel
+                    } else {
+                        self.host.get_kernel(
+                            &residual::plain(req.node),
+                            shapes.get(..count).ok_or_else(|| {
+                                error("missing residual projection weight shapes")
+                            })?,
+                            v,
+                        )?
+                    };
                     let transform = if req.node.attr(context::OPSET).is_some() {
                         Some(HostInput::Attention(attention()?))
                     } else if let Some(layout) = heads {
@@ -2378,6 +2416,8 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         transform,
                         post: norm::Post::compile(self.host.as_ref(), req.node, shapes)?,
                     }))
+                } else if let Some(kernel) = peer {
+                    Ok(kernel)
                 } else if req.node.op_type == HALF_OP {
                     self.host
                         .get_graph_kernel(ep::GraphKernelRequest { ..req }, shapes, v)

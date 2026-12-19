@@ -289,6 +289,84 @@ mod tests {
     }
 
     #[test]
+    fn packed_peer_keeps_group_order_and_constant_bias() -> Result<()> {
+        use nxrt_ir::{TensorData, WeightRef};
+        let (mut g, id) = graph_fixture();
+        let (_, shapes) = fixture();
+        let peer = packed::Prefill {
+            target: PackedTarget {
+                provider: Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+                host_gb_s: 40.,
+                device_gb_s: 200.,
+                dispatch_us: 0.01,
+                staging_gb_s: 1000.,
+            },
+            gflops: 5000.,
+            formats: &[Format::Q4_0],
+        };
+        let profile = super::super::tests::profile();
+        let request = |graph: &Graph| {
+            let n = graph.node(id);
+            let req = ep::GraphKernelRequest {
+                graph,
+                node: n,
+                inputs: n.inputs(),
+                scope: ep::GraphKernelScope::Unscoped,
+                execution_resources: None,
+                initializer_resolver: None,
+            };
+            let r = Region::parse(n, &shapes).unwrap();
+            if graph.inputs().len() > 1 {
+                // Dynamic bias cannot be captured by a constant-only body.
+                assert!(
+                    peer.compile(&req, &shapes, profile, Arc::default())?
+                        .is_none()
+                );
+            }
+            packed::build_graph(&req, &shapes[0], &r, n.inputs().len())
+        };
+        assert!(request(&g).is_err());
+        let bias = g.remove_input(1);
+        g.set_initializer(
+            bias,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![32],
+                bytemuck::cast_slice(&[2f32; 32]).to_vec(),
+            ))),
+        );
+        let (body, ids) = request(&g)?;
+        assert_eq!(body.inputs().len(), 1);
+        assert_eq!(ids.len(), 3);
+        let [a, b, add] = ids[..] else { unreachable!() };
+        assert_eq!(body.node(a).inputs()[0], body.node(b).inputs()[0]);
+        assert_eq!(body.node(b).outputs()[0], body.node(add).inputs()[0]);
+        assert_eq!(body.node(add).op_type, "Add");
+        assert_eq!(
+            body.outputs(),
+            &[
+                body.node(a).outputs()[0].unwrap(),
+                body.node(add).outputs()[0].unwrap()
+            ]
+        );
+        for (slot, op, port) in [(1, a, 1), (3, b, 1), (4, add, 1)] {
+            let WeightRef::Inline(original) =
+                g.initializer(g.node(id).inputs()[slot].unwrap()).unwrap()
+            else {
+                unreachable!()
+            };
+            let WeightRef::Inline(bound) = body
+                .initializer(body.node(op).inputs()[port].unwrap())
+                .unwrap()
+            else {
+                unreachable!()
+            };
+            assert_eq!(original.data.as_ptr(), bound.data.as_ptr());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fold_only_private_profitable_rms_and_retain_bank_positions() -> Result<()> {
         use nxrt_ir::{TensorData, WeightRef, graph_rewrite::PassContext, static_shape};
         for (direct, exposed, slow_host, expected) in [
