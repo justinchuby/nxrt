@@ -134,6 +134,9 @@ MAIN_FUNCTION($0) {
 // Alignment retains guard/round/sticky bits for one binary64 rounding.
 pub(crate) const ADD_BINARY64: &str = include_str!("add_binary64.ucl");
 
+// Multiply binary64 `words.xy` by binary64 `factor.xy`, rounding back into `words.xy`.
+pub(crate) const MULTIPLY_BINARY64: &str = include_str!("multiply_binary64.ucl");
+
 // Multiply binary64 `words.xy` by the binary32 bit pattern `multiplier`.
 // Round to binary64 first, except for results already outside the Float32 range.
 pub(crate) const MULTIPLY_BINARY64_BY_BINARY32: &str =

@@ -5,11 +5,10 @@ use nxrt_ep_ops::ml_preprocess::Norm;
 
 use crate::region::{
     builder::{Builder, Value},
-    word_cast_shader::{ADD_BINARY64, F64_WORDS_TO_F32_BITS},
+    word_cast_shader::{ADD_BINARY64, F64_WORDS_TO_F32_BITS, MULTIPLY_BINARY64},
 };
 
 const DIVIDE_BINARY64: &str = include_str!("../../region/divide_binary64_to_binary32.ucl");
-const SQUARE_BINARY64: &str = include_str!("../../region/square_binary64.ucl");
 // The L2 sum supplies a nonnegative value or NaN.
 const SQRT_BINARY64: &str = include_str!("../../region/sqrt_binary64.ucl");
 
@@ -33,7 +32,8 @@ pub(super) fn emit(
         .concat(),
         Norm::L2 => [
             SUM_START,
-            SQUARE_BINARY64,
+            "int4 factor = words;\n",
+            MULTIPLY_BINARY64,
             TERM_END,
             ADD_BINARY64,
             SUM_END,

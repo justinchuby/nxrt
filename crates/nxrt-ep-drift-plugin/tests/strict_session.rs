@@ -15018,6 +15018,120 @@ fn check_linear_regressor(
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_float64_regression() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let linear = |targets, coefficients, intercepts| {
+        vec![
+            ("targets", Attribute::Int(targets)),
+            ("coefficients", Attribute::Floats(coefficients)),
+            ("intercepts", Attribute::Floats(intercepts)),
+        ]
+    };
+    let huge = 2.0f64.powi(200);
+    let tiny = 2.0f64.powi(-140);
+    let denormal = f64::from_bits(1);
+    for (op, shape, input, targets, attrs, expected) in [
+        (
+            "LinearRegressor",
+            [3, 3],
+            vec![huge, huge, 1.0, tiny, 0.0, 0.0, f64::INFINITY, 0.0, 0.0],
+            2,
+            linear(2, vec![1.0, -1.0, 1.0, 0.0, 1.0, 1.0], vec![0.0, -2.0]),
+            vec![
+                1.0,
+                f32::INFINITY,
+                tiny as f32,
+                -2.0,
+                f32::INFINITY,
+                f32::NAN,
+            ],
+        ),
+        (
+            "LinearRegressor",
+            [1, 0],
+            vec![],
+            2,
+            linear(2, vec![], vec![-0.0, 2.0]),
+            vec![-0.0, 2.0],
+        ),
+        (
+            "SVMRegressor",
+            [4, 1],
+            vec![denormal, -denormal, f64::NAN, f64::INFINITY],
+            1,
+            vec![
+                ("coefficients", Attribute::Floats(vec![1.0])),
+                ("rho", Attribute::Floats(vec![0.0])),
+                ("one_class", Attribute::Int(1)),
+                ("post_transform", Attribute::String("LOGISTIC".into())),
+            ],
+            vec![1.0, -1.0, -1.0, 1.0],
+        ),
+        (
+            "SVMRegressor",
+            [1, 2],
+            vec![16_777_217.0, 16_777_216.0],
+            1,
+            vec![
+                ("coefficients", Attribute::Floats(vec![1.0, -1.0])),
+                ("rho", Attribute::Floats(vec![-0.5])),
+            ],
+            vec![0.5],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 18);
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = graph.create_named_value("x", DataType::Float64, static_shape(shape));
+        let output_shape = [shape[0], targets];
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(output_shape));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes
+            .extend(attrs.into_iter().map(|(key, attr)| (key.into(), attr)));
+        if shape == [3, 3] {
+            let mut nonlinear = graph.clone();
+            let mut transformed = node.clone();
+            transformed
+                .attributes
+                .insert("post_transform".into(), Attribute::String("SOFTMAX".into()));
+            nonlinear.insert_node(transformed);
+            assert!(
+                build(nonlinear).is_err(),
+                "strict Metal must not narrow Float64 scores before softmax"
+            );
+        }
+        graph.insert_node(node);
+        let input = Tensor::from_raw(
+            DataType::Float64,
+            shape.to_vec(),
+            &input
+                .into_iter()
+                .flat_map(f64::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )?;
+        let output = build(graph)?.run(&[("x", &input)])?;
+        assert_eq!(output[0].shape, output_shape);
+        let values = output[0].to_vec_f32();
+        assert_eq!(values.len(), expected.len());
+        for (&actual, expected) in values.iter().zip(expected) {
+            assert!(
+                if expected.is_nan() {
+                    actual.is_nan()
+                } else {
+                    actual.to_bits() == expected.to_bits()
+                },
+                "{op}: {values:?} contained {actual:?}, expected {expected:?}",
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_narrow_swish() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
     let alpha = -1.7033_f32;

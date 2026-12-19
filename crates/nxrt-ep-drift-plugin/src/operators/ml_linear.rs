@@ -19,6 +19,8 @@ use super::{
     word_buffer::{WordInput, with_word_output},
 };
 
+#[path = "ml_linear/f64_projection.rs"]
+mod f64_projection;
 #[path = "ml_linear/f64_rbf.rs"]
 mod f64_rbf;
 #[path = "ml_linear/svm_probability.rs"]
@@ -198,7 +200,14 @@ impl<'a> ModelAttributes<'a> {
 
     fn f64_features(&self) -> F64Features {
         if self.labels.is_none() {
-            F64Features::Regression
+            let direct = self.svm.as_ref().is_none_or(|model| model.supports == 0);
+            let needs_transform = !matches!(self.transform, regressor::Transform::None)
+                && !self.svm.as_ref().is_some_and(|model| model.one_class);
+            if direct && !needs_transform {
+                F64Features::WideProjection
+            } else {
+                F64Features::UnsupportedRegression
+            }
         } else if self
             .svm_classifier
             .as_ref()
@@ -215,8 +224,11 @@ impl<'a> ModelAttributes<'a> {
 enum F64Features {
     RoundBeforeProjection,
     RbfDeltas,
-    Regression,
+    WideProjection,
+    UnsupportedRegression,
 }
+
+const F64_PROJECTION: i32 = 5;
 
 fn storage(dtype: DataType, f64_features: F64Features) -> Result<i32> {
     match dtype {
@@ -226,12 +238,13 @@ fn storage(dtype: DataType, f64_features: F64Features) -> Result<i32> {
         DataType::Float64 if cfg!(target_endian = "little") => match f64_features {
             F64Features::RoundBeforeProjection => Ok(3),
             F64Features::RbfDeltas => Ok(4),
-            F64Features::Regression => Err(error(
-                "FP64 regression must preserve FP64 arithmetic until score output; choose a provider supporting that projection precision",
+            F64Features::WideProjection => Ok(F64_PROJECTION),
+            F64Features::UnsupportedRegression => Err(error(
+                "FP64 regression with support vectors or a score transform requires a provider that preserves FP64 through those operations",
             )),
         },
         _ => Err(error(format_args!(
-            "requires FP32, INT32, little-endian INT64, or little-endian FP64 classifier features; use a provider preserving the input dtype for {dtype:?}"
+            "requires FP32, INT32, little-endian INT64, or supported little-endian FP64 features; use a provider preserving the input dtype for {dtype:?}"
         ))),
     }
 }
@@ -263,6 +276,9 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
         .or_else(|| attrs.projection.fixed_features());
     if let Some(features) = features {
         let targets = attrs.projection.resolve(features)?;
+        if code == F64_PROJECTION {
+            f64_projection::validate(features, targets)?;
+        }
         validate_linear_transform(
             attrs.labels.is_some() && attrs.svm_classifier.is_none(),
             targets,
@@ -300,7 +316,7 @@ fn validate_linear_transform(
 }
 
 fn validate_geometry(rows: usize, features: usize, targets: usize, storage: i32) -> Result<()> {
-    let input_limit = if matches!(storage, 2..=4) {
+    let input_limit = if matches!(storage, 2..=F64_PROJECTION) {
         LIMIT / 4
     } else {
         LIMIT
@@ -437,6 +453,9 @@ impl Kernel for LinearModel {
             }
         };
         let targets = self.projection.resolve(features)?;
+        if code == F64_PROJECTION {
+            f64_projection::validate(features, targets)?;
+        }
         validate_linear_transform(
             self.labels.is_some() && self.svm_classifier.is_none(),
             targets,
@@ -605,6 +624,25 @@ impl LinearModel {
             storage,
         } = geometry;
         let mut builder = Builder::new(&self.backend.builder_api)?;
+        if storage == F64_PROJECTION {
+            let input = if features == 0 {
+                builder.word_input([1; 4])?
+            } else {
+                builder.word_input([1, 1, rows * features, 2])?
+            };
+            let bias = self.svm.as_ref().map(|svm| [svm.rho]);
+            let scores = f64_projection::emit(
+                &mut builder,
+                input,
+                [rows, features, targets],
+                &self.coefficients,
+                bias.as_ref()
+                    .map(|bias| bias.as_slice())
+                    .or(self.intercepts.as_deref()),
+                self.svm.as_ref().is_some_and(|svm| svm.one_class),
+            )?;
+            return builder.finish(&[scores]);
+        }
         let input = if features == 0 {
             builder.float_input([1; 4])?
         } else if storage == 4 {
