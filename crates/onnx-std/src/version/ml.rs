@@ -716,7 +716,9 @@ fn tree_attributes(
         transform,
     } = scores
     {
-        if let Some(base) = base {
+        if precision == TreePrecision::Float64 {
+            validate_wide_classifier_scores(&trees, &votes, classes, base)?;
+        } else if let Some(base) = base {
             validate_class_base_order(&trees, &votes, base)?;
         } else if matches!(
             transform,
@@ -1099,6 +1101,113 @@ fn validate_wide_extrema(
     Ok(())
 }
 
+#[derive(Clone, Copy, Default)]
+struct ExactF32Sum {
+    units: u64,
+    exponent: i32,
+}
+
+impl ExactF32Sum {
+    fn from_vote(vote: f64) -> Option<Self> {
+        let value = vote as f32;
+        if !vote.is_finite() || f64::from(value) != vote || vote.to_bits() == (-0.0f64).to_bits() {
+            return None;
+        }
+        let bits = value.abs().to_bits();
+        if bits == 0 {
+            return Some(Self::default());
+        }
+        let biased = (bits >> 23) as i32;
+        let significand = if biased == 0 {
+            bits
+        } else {
+            (bits & 0x7f_ffff) | 0x80_0000
+        };
+        let shift = significand.trailing_zeros();
+        Some(Self {
+            units: u64::from(significand >> shift),
+            exponent: biased.max(1) - 150 + shift as i32,
+        })
+    }
+
+    fn combine(self, other: Self, mutually_exclusive: bool) -> Option<Self> {
+        if other.units == 0 {
+            return Some(self);
+        }
+        if self.units == 0 {
+            return Some(other);
+        }
+        let exponent = self.exponent.min(other.exponent);
+        let aligned = |sum: Self| {
+            sum.units
+                .checked_mul(1u64.checked_shl((sum.exponent - exponent) as u32)?)
+        };
+        let a = aligned(self)?;
+        let b = aligned(other)?;
+        let units = if mutually_exclusive {
+            a.max(b)
+        } else {
+            a.checked_add(b)?
+        };
+        (units <= (1 << 24) && (units as f64) * 2f64.powi(exponent) <= f64::from(f32::MAX))
+            .then_some(Self { units, exponent })
+    }
+}
+
+fn validate_wide_classifier_scores(
+    trees: &BTreeMap<i64, Vec<usize>>,
+    votes: &[Vec<(i64, f64)>],
+    classes: i64,
+    base: Option<&[f32]>,
+) -> Result<(), String> {
+    if base.is_none() && i64::try_from(guaranteed_targets(trees, votes).len()).ok() != Some(classes)
+    {
+        return Err("Float64 classifier conversion needs base values or a guaranteed vote for every class; retain ML opset 3 when absent scores can change the label".into());
+    }
+    let update = |sums: &mut HashMap<i64, ExactF32Sum>, target, bound, alternatives| {
+        let sum = sums.entry(target).or_default();
+        *sum = sum.combine(bound, alternatives).ok_or_else(|| {
+            format!("Float64 classifier class {target} can require rounding during Float32 accumulation; retain ML opset 3 to preserve label selection")
+        })?;
+        Ok::<(), String>(())
+    };
+    let mut forest = HashMap::new();
+    let mut tree = HashMap::new();
+    let mut leaf = HashMap::new();
+    for rows in trees.values() {
+        tree.clear();
+        for &row in rows {
+            leaf.clear();
+            for &(target, vote) in &votes[row] {
+                let bound = ExactF32Sum::from_vote(vote).filter(|bound| {
+                    // A nonzero dyadic on this grid cannot be flushed to zero.
+                    bound.units == 0 || bound.exponent >= -126
+                }).ok_or_else(|| format!(
+                    "Float64 classifier class {target} has a weight outside the exact Float32 normal score grid; retain ML opset 3 to preserve label selection"
+                ))?;
+                update(&mut leaf, target, bound, false)?;
+            }
+            for (&target, &bound) in &leaf {
+                update(&mut tree, target, bound, true)?;
+            }
+        }
+        for (&target, &bound) in &tree {
+            update(&mut forest, target, bound, false)?;
+        }
+    }
+    if let Some(base) = base {
+        for (target, &vote) in base.iter().enumerate() {
+            let bound = ExactF32Sum::from_vote(f64::from(vote))
+                .filter(|bound| bound.units == 0 || bound.exponent >= -126)
+                .ok_or_else(|| format!(
+                    "Float64 classifier class {target} has a base value outside the exact Float32 normal score grid; retain ML opset 3"
+                ))?;
+            update(&mut forest, target as i64, bound, false)?;
+        }
+    }
+    Ok(())
+}
+
 struct TreeClassifier;
 
 impl OpAdapter for TreeClassifier {
@@ -1127,9 +1236,6 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
         return Err("TreeEnsembleClassifier conversion requires a standard ONNX import of at least 13 for score expansion and label selection; upgrade the standard domain first".into());
     }
     let precision = tree_precision(node, graph, *input)?;
-    if precision == TreePrecision::Float64 {
-        return Err("Float64 classifier score accumulation differs across legacy evaluators; retain ML opset 3 to preserve label selection".into());
-    }
     enum Labels<'a> {
         Integers(&'a [i64]),
         Strings(&'a [Vec<u8>]),
@@ -1145,13 +1251,16 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
     let class_count = i64::try_from(count).map_err(|_| "class label count exceeds INT64")?;
     let base = if node.attr("base_values").is_some() || node.attr("base_values_as_tensor").is_some()
     {
-        let base = read_f32s(node, "base_values", "base_values_as_tensor")?;
+        let wide_base = precision.read_values(node, "base_values", "base_values_as_tensor")?;
+        let base: Vec<_> = wide_base.iter().map(|&value| value as f32).collect();
         if base.len() != count
-            || base
-                .iter()
-                .any(|&value| !value.is_finite() || (value == 0.0 && value.is_sign_negative()))
+            || base.iter().zip(wide_base).any(|(&value, source)| {
+                !value.is_finite()
+                    || value.to_bits() == (-0.0f32).to_bits()
+                    || f64::from(value) != source
+            })
         {
-            return Err("classifier base_values must contain one finite value per class, with no negative zero; retain ML opset 3 for other representations".into());
+            return Err("classifier base_values must contain one finite, exactly Float32-representable value per class, with no negative zero; retain ML opset 3 for other representations".into());
         }
         Some(base)
     } else {
@@ -1170,6 +1279,9 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
             ),
         },
     };
+    if precision == TreePrecision::Float64 && (class_count < 3 || transform.is_some()) {
+        return Err("Float64 classifier conversion requires at least three classes and post_transform=NONE; retain ML opset 3 for other legacy label or score layouts".into());
+    }
     let layout = match class_count {
         2 if base.is_none() && transform.is_none() => TreeScores::BinaryProbability,
         2 => return Err("binary probability conversion requires no base values or post-transform; retain ML opset 3 for other binary score layouts".into()),
@@ -1215,12 +1327,20 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
     };
     let mut replacement_nodes = Vec::new();
     let feature_input = precision.feature_input(graph, *input, &mut replacement_nodes);
+    let leaf_output = if precision == TreePrecision::Float64 {
+        typed_like(graph, ensemble_output, DataType::Float64)
+    } else {
+        ensemble_output
+    };
     replacement_nodes.push(ensemble_node(
         node,
         feature_input,
-        ensemble_output,
+        leaf_output,
         encoded.attributes,
     ));
+    if leaf_output != ensemble_output {
+        replacement_nodes.push(cast_node(leaf_output, ensemble_output, DataType::Float32));
+    }
     if let Some(complement) = complement {
         // The serialized class-0 votes carry the legacy positive probability.
         let one = initializer(graph, f32_tensor(vec![], vec![1.0]));

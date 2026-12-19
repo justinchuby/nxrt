@@ -914,6 +914,123 @@ fn float64_legacy_regressor(targets: usize, ids: [i64; 4], weights: [f64; 4]) ->
 }
 
 #[test]
+fn float64_legacy_multiclass_conversion_requires_order_independent_float32_sums() {
+    let scores = [0.25f64, 0.5, 0.25, 0.5, 0.25, 0.5];
+    for (ids, weights, base, rejection) in [
+        ([0, 1, 2, 0, 1, 2], scores, None, None),
+        (
+            [0, 1, 2, 0, 1, 1],
+            scores,
+            None,
+            Some("guaranteed vote for every class"),
+        ),
+        (
+            [0, 1, 2, 0, 1, 2],
+            [0.25f64.next_up(), 0.5, 0.25, 0.5, 0.25, 0.5],
+            None,
+            Some("exact Float32 normal score grid"),
+        ),
+        (
+            [0, 1, 2, 0, 1, 2],
+            scores,
+            Some([16_777_216.0, 0.0, 0.0]),
+            Some("rounding during Float32 accumulation"),
+        ),
+        ([0, 1, 2, 0, 1, 1], scores, Some([0.125; 3]), None),
+        (
+            [0; 6],
+            scores,
+            Some([0.125; 3]),
+            Some("multiple observed class IDs"),
+        ),
+    ] {
+        let mut graph = graph(29);
+        graph.set_opset_import("ai.onnx.ml", 3);
+        let x = input(&mut graph, "x", DataType::Float64, &[2, 1]);
+        let labels = output(&mut graph, "y", DataType::Int64, &[2]);
+        let score = output(&mut graph, "z", DataType::Float32, &[2, 3]);
+        let mut tree = Node::new(
+            NodeId(0),
+            "TreeEnsembleClassifier",
+            vec![Some(x)],
+            vec![labels, score],
+        );
+        tree.set_domain("ai.onnx.ml");
+        for (key, values) in [
+            ("nodes_treeids", vec![0; 3]),
+            ("nodes_nodeids", vec![0, 1, 2]),
+            ("nodes_featureids", vec![0; 3]),
+            ("nodes_truenodeids", vec![1, 0, 0]),
+            ("nodes_falsenodeids", vec![2, 0, 0]),
+            ("class_treeids", vec![0; 6]),
+            ("class_nodeids", vec![1, 1, 1, 2, 2, 2]),
+            ("class_ids", ids.to_vec()),
+            ("classlabels_int64s", vec![17, 91, -55]),
+        ] {
+            tree.attributes.insert(key.into(), Attribute::Ints(values));
+        }
+        tree.attributes.extend([
+            ("nodes_values".into(), Attribute::Floats(vec![0.0; 3])),
+            (
+                "nodes_modes".into(),
+                Attribute::Strings(
+                    ["BRANCH_LEQ", "LEAF", "LEAF"]
+                        .map(|s| s.as_bytes().to_vec())
+                        .into(),
+                ),
+            ),
+            (
+                "class_weights_as_tensor".into(),
+                Attribute::Tensor(TensorData::from_raw(
+                    DataType::Float64,
+                    vec![weights.len()],
+                    weights.map(f64::to_le_bytes).concat(),
+                )),
+            ),
+        ]);
+        if let Some(base) = base {
+            tree.attributes.insert(
+                "base_values_as_tensor".into(),
+                Attribute::Tensor(TensorData::from_raw(
+                    DataType::Float64,
+                    vec![3],
+                    base.map(f64::to_le_bytes).concat(),
+                )),
+            );
+        }
+        graph.insert_node(tree);
+        let upgraded =
+            VersionConverter::new().convert_domain_copy(&Model::new(graph), OpsetDomain::Ml, 5);
+        if let Some(rejection) = rejection {
+            let error = upgraded
+                .err()
+                .expect("ambiguous scores must not convert")
+                .to_string();
+            assert!(error.contains(rejection), "{error}");
+        } else {
+            let graph = upgraded.unwrap().graph;
+            let cast = find(&graph, "Cast");
+            let argmax = find(&graph, "ArgMax");
+            let logits = if base.is_some() {
+                find(&graph, "Add")
+            } else {
+                cast
+            };
+            assert_eq!(find(&graph, "TreeEnsemble").outputs(), cast.inputs());
+            assert_eq!(
+                graph.value(cast.inputs()[0].unwrap()).dtype(),
+                DataType::Float64
+            );
+            assert_eq!(
+                graph.value(cast.outputs()[0].unwrap()).dtype(),
+                DataType::Float32
+            );
+            assert_eq!(argmax.inputs(), logits.outputs());
+        }
+    }
+}
+
+#[test]
 fn ml_function_keeps_generated_initializers_as_standard_constants_on_export() {
     use nxrt_ir::onnx::{FunctionProto, OperatorSetIdProto};
 
