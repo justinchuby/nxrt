@@ -39,6 +39,8 @@ mod pointwise;
 #[cfg(target_os = "linux")]
 mod provider;
 #[cfg(target_os = "linux")]
+mod residual_rms;
+#[cfg(target_os = "linux")]
 mod rms_norm;
 #[cfg(target_os = "linux")]
 mod rotary_embedding;
@@ -72,6 +74,7 @@ pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
         || kernel.as_any().is::<ml_feature_extractor::Extract>()
         || kernel.as_any().is::<ml_feature_vectorizer::Vectorize>()
         || kernel.as_any().is::<ml_linear::Linear>()
+        || kernel.as_any().is::<residual_rms::ResidualRms>()
         || kernel.as_any().is::<rotary_embedding::RotaryEmbedding>()
         || kernel.as_any().is::<rotary_phase::RotaryPhase>()
         || kernel.as_any().is::<tree_ensemble::Traversal>()
