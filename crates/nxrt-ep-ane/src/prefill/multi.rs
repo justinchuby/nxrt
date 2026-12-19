@@ -519,7 +519,7 @@ mod tests {
         for (blockwise, paired) in [(false, false), (true, false), (false, true), (true, true)] {
             let split = if paired {
                 Some(parallel::Split {
-                    cut: 1,
+                    schedule: parallel::Schedule::Outputs(1),
                     worker: Arc::new(Mutex::new(parallel::Worker::new()?)),
                 })
             } else {
@@ -699,7 +699,7 @@ mod tests {
             let programs = guard.value.as_ref().unwrap();
             for p in programs {
                 assert_ne!(p.outputs[0].base_address(), p.outputs[1].base_address());
-                if let Some((branch, _)) = &p.branch {
+                if let Path::Outputs(branch, _) = &p.path {
                     assert_eq!(branch.input.base_address(), p.input.base_address());
                     assert_eq!(
                         branch.outputs[0].base_address(),
