@@ -17,6 +17,7 @@ use nxrt_ir::{
 
 use crate::argmax;
 use crate::attention::{self, Attention};
+use crate::cache_attention;
 use crate::fp32_pair::{self, Fp32Pair};
 use crate::gather;
 use crate::group_normalization;
@@ -57,6 +58,7 @@ pub struct AmdGpuExecutionProvider {
     q6_k_module: OnceLock<Result<Arc<HipKernel>>>,
     packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
+    cache_attention_module: OnceLock<Result<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
     group_normalization_module: OnceLock<Result<Arc<HipKernel>>>,
     gather_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -102,6 +104,7 @@ impl AmdGpuExecutionProvider {
             q6_k_module: OnceLock::new(),
             packed_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
+            cache_attention_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
             group_normalization_module: OnceLock::new(),
             gather_module: OnceLock::new(),
@@ -245,6 +248,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 Box::new(rotary_phase::Fuse),
                 Box::new(swiglu::Fuse),
                 Box::new(residual_rms::Fuse),
+                Box::new(cache_attention::Fuse),
             ]
         } else {
             Vec::new()
@@ -264,6 +268,9 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 claims.push(node.id());
             } else if residual_rms::matches(node) {
                 residual_rms::check_node(graph, node, opset)?;
+                claims.push(node.id());
+            } else if cache_attention::matches(node) {
+                cache_attention::check_node(graph, node, opset)?;
                 claims.push(node.id());
             }
         }
@@ -312,6 +319,22 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     c"residual_rms",
                 )?,
                 device: self.device,
+            }));
+        }
+        if cache_attention::matches(request.node) {
+            return Ok(Box::new(Attention {
+                spec: cache_attention::check_node(request.graph, request.node, opset)?,
+                kernel: self.hip_kernel(
+                    &self.cache_attention_module,
+                    concat!(
+                        "#define NXRT_F16_CACHE\n",
+                        include_str!("attention.hip"),
+                        "\0"
+                    ),
+                    c"causal_attention_f16_cache",
+                )?,
+                device: self.device,
+                cache: attention::Cache::Float16,
             }));
         }
         rotary_phase::check_node(request.graph, request.node, opset)?;
@@ -777,6 +800,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     c"causal_attention",
                 )?,
                 device: self.device,
+                cache: attention::Cache::Float32,
             }));
         }
         if rms_norm::matches(node) {

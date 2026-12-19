@@ -1,7 +1,31 @@
-extern "C" __global__ void causal_attention(
+#ifdef NXRT_F16_CACHE
+using Cache = _Float16;
+#define NXRT_ATTENTION_ENTRY causal_attention_f16_cache
+
+__device__ static Cache cache_roundtrip(Cache value) {
+    // Stock attention widens before writing present. Preserve the conversion
+    // of NaNs, including quieting signaling NaNs across a real FP32 boundary.
+    if ((__builtin_bit_cast(unsigned short, value) & 0x7fffu) > 0x7c00u) {
+        volatile float widened = static_cast<float>(value);
+        return static_cast<Cache>(widened);
+    }
+    return value;
+}
+#else
+using Cache = float;
+#define NXRT_ATTENTION_ENTRY causal_attention
+#endif
+
+__device__ static float read_kv(const Cache* prior, const float* current,
+                                bool cached, unsigned long long i) {
+    return cached ? static_cast<float>(prior[i])
+                  : static_cast<float>(static_cast<Cache>(current[i]));
+}
+
+extern "C" __global__ void NXRT_ATTENTION_ENTRY(
     const float* query, const float* key, const float* value,
-    const float* past_key, const float* past_value,
-    float* output, float* present_key, float* present_value,
+    const Cache* past_key, const Cache* past_value,
+    float* output, Cache* present_key, Cache* present_value,
     unsigned long long seq, unsigned long long past,
     unsigned long long q_heads, unsigned long long kv_heads,
     unsigned long long key_width, unsigned long long value_width,
@@ -20,12 +44,17 @@ extern "C" __global__ void causal_attention(
         const U token = row % total;
         const U group = row / total;
         const U d = i % width;
-        const float* prior = copy_key ? past_key : past_value;
+        const Cache* prior = copy_key ? past_key : past_value;
         const float* current = copy_key ? key : value;
-        float* cache = copy_key ? present_key : present_value;
-        cache[i] = token < past
-            ? prior[(group * past + token) * width + d]
-            : current[((group / kv_heads * seq + token - past) * kv_heads + group % kv_heads) * width + d];
+        Cache* cache = copy_key ? present_key : present_value;
+        const bool cached = token < past;
+        const U offset = cached ? (group * past + token) * width + d
+            : ((group / kv_heads * seq + token - past) * kv_heads + group % kv_heads) * width + d;
+#ifdef NXRT_F16_CACHE
+        cache[i] = cache_roundtrip(cached ? prior[offset] : static_cast<Cache>(current[offset]));
+#else
+        cache[i] = read_kv(prior, current, cached, offset);
+#endif
         return;
     }
 
@@ -50,10 +79,10 @@ extern "C" __global__ void causal_attention(
         const bool cached = token < past;
         const U kv_row = cached ? group * past + token
                                 : (batch * seq + token - past) * kv_heads + kv_head;
-        const float* k = (cached ? past_key : key) + kv_row * key_width;
         float local = 0.0f;
         for (U i = lane; i < key_width; i += blockDim.x)
-            local = __builtin_fmaf(q[i] * root_scale, k[i] * root_scale, local);
+            local = __builtin_fmaf(q[i] * root_scale,
+                read_kv(past_key, key, cached, kv_row * key_width + i) * root_scale, local);
         sum[lane] = local;
         __syncthreads();
         for (U step = blockDim.x / 2; step != 0; step /= 2) {
@@ -72,8 +101,8 @@ extern "C" __global__ void causal_attention(
         const float weight = __builtin_expf(score - next_max);
         denominator = denominator * old + weight;
         if (d < value_width) {
-            const float* v = cached ? past_value : value;
-            result = result * old + static_cast<double>(weight) * v[kv_row * value_width + d];
+            result = result * old + static_cast<double>(weight)
+                * read_kv(past_value, value, cached, kv_row * value_width + d);
         }
         max_score = next_max;
     }
