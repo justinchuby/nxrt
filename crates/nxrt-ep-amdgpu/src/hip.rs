@@ -240,6 +240,61 @@ impl HipDevice {
     }
 }
 
+pub(crate) struct StatusFlag {
+    device: Arc<HipDevice>,
+    address: NonNull<c_void>,
+}
+
+// SAFETY: the flag is an opaque allocation on the retained HIP device;
+// mutation requires exclusive access and every use synchronizes.
+unsafe impl Send for StatusFlag {}
+
+impl StatusFlag {
+    pub(crate) fn new(device: Arc<HipDevice>) -> Result<Self> {
+        let address = device.allocate(size_of::<u32>())?;
+        Ok(Self { device, address })
+    }
+
+    pub(crate) fn reset(&mut self) -> Result<*mut c_void> {
+        let address = self.address.as_ptr();
+        // SAFETY: the flag is live and exclusively borrowed; the host value
+        // outlives the synchronous copy.
+        unsafe {
+            self.device.copy(
+                ptr::from_ref(&0u32).cast(),
+                address,
+                size_of::<u32>(),
+                CopyKind::HostToDevice,
+            )?;
+        }
+        Ok(address)
+    }
+
+    pub(crate) fn is_set(&mut self) -> Result<bool> {
+        let mut value = 0u32;
+        // SAFETY: the synchronized launch has completed and the borrowed
+        // allocation and host destination both cover a u32.
+        unsafe {
+            self.device.copy(
+                self.address.as_ptr(),
+                ptr::from_mut(&mut value).cast(),
+                size_of::<u32>(),
+                CopyKind::DeviceToHost,
+            )?;
+        }
+        Ok(value != 0)
+    }
+}
+
+impl Drop for StatusFlag {
+    fn drop(&mut self) {
+        // SAFETY: this flag uniquely owns the allocation; its uses are synchronous.
+        if let Err(error) = unsafe { self.device.free(self.address.as_ptr()) } {
+            tracing::error!(%error, "AMD GPU status flag release failed");
+        }
+    }
+}
+
 pub(crate) struct ImmutableAllocation {
     device: Arc<HipDevice>,
     address: NonNull<c_void>,

@@ -1,15 +1,17 @@
 use std::{
     ffi::c_void,
-    sync::{Arc, LazyLock},
+    ptr,
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use nxrt_ep_ops::one_hot_encoder::device::{
-    NumericSpec, SOURCE as DEVICE_SOURCE, launch_geometry, validate_device_io,
+use nxrt_ep_ops::one_hot_encoder::{
+    check_device_unknown_category,
+    device::{NumericSpec, SOURCE as DEVICE_SOURCE, launch_geometry, validate_device_io},
 };
 use nxrt_ir::{DataType, DeviceId, Shape, TensorLayout};
 
-use crate::hip::{HipDevice, HipKernel, ImmutableAllocation, ptr_arg};
+use crate::hip::{HipDevice, HipKernel, ImmutableAllocation, StatusFlag, ptr_arg};
 
 pub(crate) static SOURCE: LazyLock<String> = LazyLock::new(|| format!("{DEVICE_SOURCE}\0"));
 
@@ -34,6 +36,7 @@ pub(crate) struct OneHot {
     device: DeviceId,
     kernel: Arc<HipKernel>,
     dictionary: ImmutableAllocation,
+    status: Option<Mutex<StatusFlag>>,
     entries: u64,
     width: u64,
 }
@@ -46,11 +49,16 @@ impl OneHot {
         device: DeviceId,
     ) -> Result<Self> {
         let (entries, bytes) = spec.dictionary();
+        let status = spec
+            .requires_status()
+            .then(|| StatusFlag::new(hip.clone()).map(Mutex::new))
+            .transpose()?;
         let dictionary = ImmutableAllocation::upload(hip, &bytes)?;
         Ok(Self {
             device,
             kernel,
             dictionary,
+            status,
             entries,
             width: spec.width(),
         })
@@ -79,6 +87,22 @@ impl Kernel for OneHot {
         let mut width = self.width;
         let mut dtype = input.dtype.to_onnx() as u32;
         let (blocks, threads) = launch_geometry(elements, width);
+        let mut flag = self
+            .status
+            .as_ref()
+            .map(|status| {
+                status.lock().map_err(|_| {
+                    EpError::KernelFailed(
+                        "AMD GPU OneHotEncoder: status lock was poisoned; rebuild the session"
+                            .into(),
+                    )
+                })
+            })
+            .transpose()?;
+        let mut status = match flag.as_mut() {
+            Some(flag) => flag.reset()?,
+            None => ptr::null_mut(),
+        };
         let mut args = [
             ptr_arg(&mut src),
             ptr_arg(&mut dst),
@@ -87,9 +111,14 @@ impl Kernel for OneHot {
             ptr_arg(&mut entries),
             ptr_arg(&mut width),
             ptr_arg(&mut dtype),
+            ptr_arg(&mut status),
         ];
         // SAFETY: the ABI matches the shared kernel and all bounded views and
         // the immutable dictionary remain borrowed until the HIP launch completes.
-        unsafe { self.kernel.launch(blocks, threads, &mut args) }
+        unsafe { self.kernel.launch(blocks, threads, &mut args) }?;
+        match flag.as_mut() {
+            Some(flag) => check_device_unknown_category(flag.is_set()?),
+            None => Ok(()),
+        }
     }
 }

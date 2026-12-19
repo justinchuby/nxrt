@@ -5,7 +5,7 @@ use std::{
 };
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use nxrt_ep_ops::one_hot_encoder::{Categories, OneHotSpec};
+use nxrt_ep_ops::one_hot_encoder::{Categories, OneHotSpec, check_device_unknown_category};
 use nxrt_ir::{DataType, Node};
 
 use super::{
@@ -175,12 +175,7 @@ impl Kernel for OneHotEncoder {
         if code != 0 {
             return Err(diagnostic("execute OneHotEncoder", &error));
         }
-        if !self.allow_unknown && unknown != 0.0 {
-            return Err(failure(
-                "unknown category with zeros=0; add it to cats_int64s or set zeros=1",
-            ));
-        }
-        Ok(())
+        check_device_unknown_category(!self.allow_unknown && unknown != 0.0)
     }
 }
 

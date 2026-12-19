@@ -1,5 +1,4 @@
 use std::ffi::c_void;
-use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
@@ -10,7 +9,7 @@ use nxrt_ir::{
     gguf_functions::PackedGetRows,
 };
 
-use crate::hip::{CopyKind, HipDevice, HipKernel, overlaps, ptr_arg};
+use crate::hip::{HipDevice, HipKernel, StatusFlag, overlaps, ptr_arg};
 
 const THREADS: u32 = 256;
 
@@ -76,24 +75,6 @@ impl Geometry {
     }
 }
 
-struct StatusFlag {
-    hip: Arc<HipDevice>,
-    address: NonNull<c_void>,
-}
-
-// SAFETY: The flag is an opaque allocation on the retained HIP device;
-// all access and destruction is serialized by the owning kernel's mutex.
-unsafe impl Send for StatusFlag {}
-
-impl Drop for StatusFlag {
-    fn drop(&mut self) {
-        // SAFETY: This flag uniquely owns the allocation; its uses are synchronous.
-        if let Err(error) = unsafe { self.hip.free(self.address.as_ptr()) } {
-            tracing::error!(%error, "AMD GPU packed GetRows status release failed");
-        }
-    }
-}
-
 pub(crate) struct GetRows {
     geometry: Geometry,
     kernel: Arc<HipKernel>,
@@ -108,12 +89,12 @@ impl GetRows {
         hip: Arc<HipDevice>,
         device: DeviceId,
     ) -> Result<Self> {
-        let address = hip.allocate(size_of::<u32>())?;
+        let status = StatusFlag::new(hip)?;
         Ok(Self {
             geometry,
             kernel,
             device,
-            status: Mutex::new(StatusFlag { hip, address }),
+            status: Mutex::new(status),
         })
     }
 }
@@ -169,11 +150,11 @@ impl Kernel for GetRows {
                 ));
             }
         }
-        let flag = self
+        let mut flag = self
             .status
             .lock()
             .map_err(|_| invalid("index validation lock was poisoned; rebuild the session"))?;
-        let mut flag_ptr = flag.address.as_ptr();
+        let mut flag_ptr = flag.reset()?;
         let mut lanes = layout.lanes as u64;
         let mut width = layout.row_elements as u64;
         let mut rows = layout.rows as i64;
@@ -199,26 +180,11 @@ impl Kernel for GetRows {
             .lanes
             .div_ceil(THREADS as usize)
             .min((u32::MAX / THREADS) as usize) as u32;
-        let mut failed = 0_u32;
         // SAFETY: Device extents are validated, input/output borrows cover the
         // synchronized launch, and this invocation exclusively owns the flag.
-        unsafe {
-            flag.hip.copy(
-                std::ptr::from_ref(&failed).cast(),
-                flag_ptr,
-                size_of::<u32>(),
-                CopyKind::HostToDevice,
-            )?;
-            self.kernel.launch(blocks, THREADS, &mut args)?;
-            flag.hip.copy(
-                flag_ptr,
-                std::ptr::from_mut(&mut failed).cast(),
-                size_of::<u32>(),
-                CopyKind::DeviceToHost,
-            )?;
-        }
+        unsafe { self.kernel.launch(blocks, THREADS, &mut args) }?;
 
-        if failed != 0 {
+        if flag.is_set()? {
             return Err(EpError::InvalidTensorData {
                 reason: format!(
                     "AMD GPU {} GetRows: index outside [{}, {}); supply valid embedding IDs",

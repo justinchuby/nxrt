@@ -98,6 +98,39 @@ fn one_hot_encoder_ml5_cuda_preserves_category_keys_and_writes_complete_rows() {
     let mut expected = vec![0.0f32; rows * 2];
     expected[rows * 2 - 1] = 1.0;
     assert_eq!(scores, [common::raw(&expected)]);
+
+    let attrs = [
+        ("cats_int64s", Attribute::Ints(vec![-1, 0])),
+        ("zeros", Attribute::Int(0)),
+    ];
+    let scores = common::run_cuda(
+        &ep,
+        "OneHotEncoder",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Float32, &[2], &[-1.25f32, -0.5])],
+        &[(DataType::Float32, vec![2, 2])],
+        &attrs,
+    );
+    assert_eq!(scores, [common::raw(&[1.0f32, 0.0, 0.0, 1.0])]);
+    let error = common::try_run_cuda(
+        &ep,
+        "OneHotEncoder",
+        "ai.onnx.ml",
+        5,
+        &[common::input(
+            DataType::Float32,
+            &[2],
+            &[-1.25f32, f32::NAN],
+        )],
+        &[(DataType::Float32, vec![2, 2])],
+        &attrs,
+    )
+    .expect_err("zeros=0 must return the device-detected unknown category");
+    assert!(
+        error.to_string().contains("unknown category with zeros=0"),
+        "{error}"
+    );
 }
 
 #[cfg_attr(

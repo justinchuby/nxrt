@@ -1074,9 +1074,10 @@ directions and `OneHotEncoder` on String, Int32, Int64, Float32, and Float64
 inputs. Numeric `OneHotEncoder` truncates in-range floats to Int64 category
 keys; unknown keys produce all-zero rows or an error when `zeros=0`.
 Drift supports numeric `OneHotEncoder` on Float32, Int32, and little-endian
-Float64 and Int64. For `zeros=0`, Drift reduces the unknown-category flag on
-device before returning an error. CUDA and ROCm support the same numeric
-dtypes with `zeros=1`. Both operators retain their opset-1 contracts under ML import 5.
+Float64 and Int64. CUDA and ROCm support the same numeric dtypes. For
+`zeros=0`, the device backends report unknown categories via a scalar status
+readback, without copying features back to Host. Both operators retain their
+opset-1 contracts under ML import 5.
 Native CPU executes `LinearRegressor` and `LinearClassifier` under ML import 5.
 They accept rank-one or rank-two Float32, Float64, Int32 and Int64 features and
 return Float32 scores. Float64 regression computes in Float64 before output

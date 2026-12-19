@@ -27,6 +27,7 @@ pub fn matches(node: &Node) -> bool {
 
 pub struct NumericSpec<'a> {
     categories: &'a [i64],
+    reject_unknown: bool,
 }
 
 impl<'a> NumericSpec<'a> {
@@ -42,12 +43,10 @@ impl<'a> NumericSpec<'a> {
                 "device execution requires numeric cats_int64s categories",
             ));
         };
-        if !spec.allow_unknown {
-            return Err(invalid(
-                "device execution requires zeros=1; choose a provider supporting errors on unknown categories for zeros=0",
-            ));
-        }
-        Ok(Self { categories })
+        Ok(Self {
+            categories,
+            reject_unknown: !spec.allow_unknown,
+        })
     }
 
     pub fn validate_dtype(dtypes: &[DataType]) -> Result<()> {
@@ -61,6 +60,10 @@ impl<'a> NumericSpec<'a> {
 
     pub fn width(&self) -> u64 {
         self.categories.len() as u64
+    }
+
+    pub fn requires_status(&self) -> bool {
+        self.reject_unknown
     }
 
     pub fn dictionary(&self) -> (u64, Vec<u8>) {
@@ -116,7 +119,7 @@ mod tests {
     use nxrt_ir::{Attribute, NodeId, ValueId};
 
     #[test]
-    fn numeric_device_spec_keeps_original_columns_and_rejects_strict_unknowns() {
+    fn numeric_device_spec_keeps_original_columns_and_requests_strict_status() {
         let mut node = Node::new(
             NodeId(0),
             "OneHotEncoder",
@@ -130,6 +133,7 @@ mod tests {
         );
         let spec = NumericSpec::parse(&node, 5).unwrap();
         let (entries, bytes) = spec.dictionary();
+        assert!(!spec.requires_status());
         assert_eq!(spec.width(), 4);
         assert_eq!(entries, 3);
         let words = bytes
@@ -138,12 +142,6 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(words, [7, 3, i64::MIN as u64, 0, u64::MAX, 2, 0, u64::MAX]);
         node.attributes.insert("zeros".into(), Attribute::Int(0));
-        assert!(
-            NumericSpec::parse(&node, 5)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("zeros=0")
-        );
+        assert!(NumericSpec::parse(&node, 5).unwrap().requires_status());
     }
 }

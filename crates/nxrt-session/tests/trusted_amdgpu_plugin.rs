@@ -154,15 +154,18 @@ fn ml_opset_conversion_routes_one_hot_to_the_rocm_plugin() -> Result<(), Box<dyn
         "cats_int64s".into(),
         Attribute::Ints(vec![-2, i64::MIN, -2, i64::MAX, 0]),
     );
-    graph.insert_node(node);
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .device(DevicePreference::Explicit {
-            device_type: DeviceType::Rocm,
-            index: 0,
-        })
-        .option("opset_conversion", "strict")
-        .build()?;
+    let node_id = graph.insert_node(node);
+    let build = |graph| {
+        InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .option("opset_conversion", "strict")
+            .build()
+    };
+    let mut session = build(graph.clone())?;
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
     assert!(session.execution_provider_fallback_report().is_none());
     let artifact = session
@@ -186,6 +189,30 @@ fn ml_opset_conversion_routes_one_hot_to_the_rocm_plugin() -> Result<(), Box<dyn
     expected[19] = 1.0;
     assert_eq!(outputs[0].shape, [2, 3, 5]);
     assert_eq!(outputs[0].to_vec_f32(), expected);
+    graph
+        .node_mut(node_id)
+        .attributes_mut()
+        .insert("zeros".into(), Attribute::Int(0));
+    let mut session = build(graph)?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let good = [-2.9, -edge, -0.5, 0.0, -edge, -2.0]
+        .map(f64::to_le_bytes)
+        .concat();
+    let good = Tensor::from_raw(DataType::Float64, vec![2, 3], &good)?;
+    let outputs = session.run(&[("x", &good)])?;
+    let mut expected = [0.0f32; 30];
+    for (row, column) in [2, 1, 4, 4, 1, 2].into_iter().enumerate() {
+        expected[row * 5 + column] = 1.0;
+    }
+    assert_eq!(outputs[0].to_vec_f32(), expected);
+    let error = session
+        .run(&[("x", &x)])
+        .expect_err("zeros=0 rejects unknown categories");
+    assert!(
+        error.to_string().contains("unknown category with zeros=0"),
+        "{error}"
+    );
     Ok(())
 }
 

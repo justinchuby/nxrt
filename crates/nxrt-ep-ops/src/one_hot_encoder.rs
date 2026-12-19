@@ -33,6 +33,15 @@ fn invalid(reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("OneHotEncoder: {reason}"))
 }
 
+pub fn check_device_unknown_category(found: bool) -> Result<()> {
+    if found {
+        return Err(invalid(
+            "unknown category with zeros=0; add it to cats_int64s or set zeros=1",
+        ));
+    }
+    Ok(())
+}
+
 impl<'a> OneHotSpec<'a> {
     pub fn parse(node: &'a Node) -> Result<Self> {
         if !matches!(node.inputs(), [Some(_)]) || !matches!(node.outputs(), [Some(_)]) {
