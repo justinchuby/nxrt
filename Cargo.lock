@@ -2792,6 +2792,7 @@ dependencies = [
  "nxrt-ep-ops",
  "nxrt-ep-plugin",
  "nxrt-ir",
+ "nxrt-loader",
  "nxrt-memory-api",
  "nxrt-quantization",
  "nxrt-session",
