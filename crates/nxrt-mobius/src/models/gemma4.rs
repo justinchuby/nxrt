@@ -232,21 +232,15 @@ pub(crate) struct Gemma4 {
 }
 
 impl Gemma4 {
-    /// True when every own-KV Gemma 4 layer stores Float32 caches so the
-    /// standard ONNX `attention_mask` (`Int64 [1, total_tokens]`, binary
-    /// right-padded prefix) can feed fixed-capacity opset-25 `Attention`
-    /// directly without intervening past-cache casts: own layers via
-    /// `Attention(..., attn_mask, past_k, past_v)` with `is_causal = 1` +
-    /// optional `left_window_size`, and KV-shared layers via
-    /// `Attention(q, k, v, None, None, None, nonpad_kv_seqlen)` driven by
-    /// `ReduceSum(attention_mask, axes=[1], keepdims=0)`. Narrow-dtype caches
-    /// keep `PortMode::Bounded` on sliding-window layers instead of expanding
-    /// to full-context append storage.
+    /// True when the standard ONNX `attention_mask` (`Int64 [1, total_tokens]`,
+    /// binary right-padded prefix) can drive fixed-capacity opset-25
+    /// `Attention`: own layers via `Attention(..., attn_mask, past_k, past_v)`
+    /// with `is_causal = 1` + optional `left_window_size`, and KV-shared layers
+    /// via `Attention(q, k, v, None, None, None, nonpad_kv_seqlen)` driven by
+    /// `ReduceSum(attention_mask, axes=[1], keepdims=0)`. Narrow K/V storage
+    /// widens at the Attention boundary, as in the dense decoders.
     pub(crate) fn supports_attention_mask(&self) -> bool {
-        self.layers.iter().all(|l| {
-            !matches!(l.attn.kv, Gemma4KvSource::Own { .. })
-                || l.attn.cache_dtype == DataType::Float32
-        })
+        true
     }
 
     pub(crate) fn build_with_inputs(

@@ -529,6 +529,13 @@ impl Region {
                 .any(|&value| graph.has_uses(value) || session.has_lexical_capture(value))
     }
 
+    /// Whether a `Shape`/`Size` query reads a present cache. Ordinary
+    /// consumers read the same retained storage before and after lowering;
+    /// a metadata query would observe the physical extent once it is bound.
+    pub fn has_present_shape_observers(&self) -> bool {
+        !self.output_shape_users.is_empty()
+    }
+
     pub fn apply(self, graph: &mut Graph) -> Result<(), PatternError> {
         let Some(current) = graph.try_node(self.source.id) else {
             return Err(PatternError::predicate(

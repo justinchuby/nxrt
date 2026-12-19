@@ -4617,6 +4617,16 @@ fn capacity_form_attention_mask_input_classifier() {
     assert!(!is_capacity_form_attention_mask_input(&capacity, 0));
     assert!(!is_capacity_form_attention_mask_input(&capacity, 4));
 
+    // The private storage-precision lowering keeps the same positional
+    // contract, so its retained narrow K/V binds at physical capacity too.
+    let mut storage = capacity_form_attention(4, q, q, q);
+    storage.op_type = nxrt_ir::storage_attention::OP.into();
+    storage.set_domain(nxrt_ir::RUNTIME_DOMAIN);
+    assert!(kernel_input_uses_physical_capacity(&storage, 4));
+    assert!(is_capacity_form_attention_mask_input(&storage, 3));
+    storage.set_domain("com.example");
+    assert!(!kernel_input_uses_physical_capacity(&storage, 4));
+
     let mut causal = capacity_form_attention(1, q, q, q);
     causal
         .attributes
