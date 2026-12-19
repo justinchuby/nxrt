@@ -5,6 +5,8 @@ mod attention;
 #[cfg(target_os = "linux")]
 mod ffi;
 #[cfg(target_os = "linux")]
+mod fp32_pair;
+#[cfg(target_os = "linux")]
 mod gather;
 #[cfg(target_os = "linux")]
 mod group_normalization;
@@ -43,6 +45,8 @@ mod rotary_embedding;
 #[cfg(target_os = "linux")]
 mod rotary_phase;
 #[cfg(target_os = "linux")]
+mod swiglu;
+#[cfg(target_os = "linux")]
 mod tree_ensemble;
 
 #[cfg(target_os = "linux")]
@@ -55,7 +59,8 @@ pub const ONNX_OPSET: u64 = 29;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
-    kernel.as_any().is::<matmul::MatMul>()
+    kernel.as_any().is::<fp32_pair::Fp32Pair>()
+        || kernel.as_any().is::<matmul::MatMul>()
         || kernel.as_any().is::<packed_projection::Projection>()
         || kernel.as_any().is::<packed_get_rows::GetRows>()
         || kernel.as_any().is::<attention::Attention>()
