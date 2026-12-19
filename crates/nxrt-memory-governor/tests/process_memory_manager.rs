@@ -345,50 +345,84 @@ fn mapped_pool_checks_grant_scope_and_generation_before_calling_provider() {
 
 #[test]
 fn mapped_pool_converts_against_fixed_process_delegation_even_after_limit_growth() {
-    let (fixture, pool) = mapped_pool_fixture(8);
-    let grant = pool.prepare(8).unwrap();
-    fixture.governor.ledger().set_limit(Tier::Device, 16);
-    let other = fixture
-        .governor
-        .reserve(Tier::Device, 8, MemoryRole::Weights, HolderId::new(72))
-        .unwrap();
-    assert_eq!(fixture.governor.available(Tier::Device), 0);
-    assert!(
-        matches!(
+    for checked in [false, true] {
+        let (fixture, pool) = mapped_pool_fixture(8);
+        let grant = if checked {
+            pool.prepare_with_bounds(MappedGrowthBounds::equal(8))
+                .unwrap()
+        } else {
+            pool.prepare(8).unwrap()
+        };
+        fixture.governor.ledger().set_limit(Tier::Device, 16);
+        let other = fixture
+            .governor
+            .reserve(Tier::Device, 8, MemoryRole::Weights, HolderId::new(72))
+            .unwrap();
+        assert_eq!(fixture.governor.available(Tier::Device), 0);
+        assert!(
+            matches!(
+                fixture
+                    .manager
+                    .validate_mapped_pool_authority(&fixture.authority, &fixture.holder),
+                Err(AllocationTransactionError::StaleProcessDelegation {
+                    delegated: 8,
+                    local_extent: 16,
+                    ..
+                })
+            ),
+            "the live grant must not hide an authority ceiling above process delegation"
+        );
+        let mut ran = false;
+        assert!(
+            unsafe {
+                pool.checkout(grant, MappedPoolCheckout::New, || {
+                    ran = true;
+                    MappedPoolOutcome::Applied { mapped_bytes: 8 }
+                })
+            }
+            .is_err()
+        );
+        assert!(
+            !ran,
+            "a live grant cannot spend beyond the standing process delegation"
+        );
+        assert_eq!(fixture.governor.used(Tier::Device), 8);
+        assert!(
             fixture
                 .manager
-                .validate_mapped_pool_authority(&fixture.authority, &fixture.holder),
-            Err(AllocationTransactionError::StaleProcessDelegation {
-                delegated: 8,
-                local_extent: 16,
-                ..
-            })
-        ),
-        "the live grant must not hide an authority ceiling above process delegation"
+                .validate_mapped_pool_authority(&fixture.authority, &fixture.holder)
+                .is_err()
+        );
+        assert!(pool.prepare(8).is_err());
+        drop(other);
+    }
+}
+
+#[test]
+fn mapped_pool_proven_rollback_refunds_even_if_admission_limit_fell() {
+    let (fixture, pool) = mapped_pool_fixture(8);
+    let grant = pool
+        .prepare_with_bounds(MappedGrowthBounds::equal(8))
+        .unwrap();
+    let result = unsafe {
+        pool.checkout(grant, MappedPoolCheckout::New, || {
+            assert_eq!(fixture.governor.used(Tier::Device), 8);
+            fixture.governor.ledger().set_limit(Tier::Device, 4);
+            MappedPoolOutcome::RolledBack
+        })
+    }
+    .unwrap();
+    assert!(result.owner.is_none());
+    assert_eq!(
+        fixture.manager.snapshot().unwrap().external_capacities[0].bytes,
+        0
     );
-    let mut ran = false;
+    assert_eq!(fixture.governor.used(Tier::Device), 0);
+    assert_eq!(fixture.governor.available(Tier::Device), 4);
     assert!(
-        unsafe {
-            pool.checkout(grant, MappedPoolCheckout::New, || {
-                ran = true;
-                MappedPoolOutcome::Applied { mapped_bytes: 8 }
-            })
-        }
-        .is_err()
-    );
-    assert!(
-        !ran,
-        "a live grant cannot spend beyond the standing process delegation"
-    );
-    assert_eq!(fixture.governor.used(Tier::Device), 8);
-    assert!(
-        fixture
-            .manager
-            .validate_mapped_pool_authority(&fixture.authority, &fixture.holder)
+        pool.prepare_with_bounds(MappedGrowthBounds::equal(8))
             .is_err()
     );
-    assert!(pool.prepare(8).is_err());
-    drop(other);
 }
 
 #[test]

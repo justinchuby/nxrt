@@ -594,12 +594,7 @@ impl LeaseLedger {
         Ok((next, reserved - bytes))
     }
 
-    fn refund_mapped_growth(
-        &self,
-        tier: Tier,
-        bytes: u64,
-        role: MemoryRole,
-    ) -> Result<(), MemoryError> {
+    fn refund_mapped_growth(&self, tier: Tier, bytes: u64) -> Result<(), MemoryError> {
         let _gate = self.claim_gate(tier);
         let index = tier.index();
         let used = self.used[index].load(Ordering::Acquire);
@@ -618,17 +613,8 @@ impl LeaseLedger {
                 requested: bytes,
                 reason: "mapped-growth capacity refund overflows the authority reservation",
             })?;
-        let limit = self.limits[index].load(Ordering::Acquire);
-        if used - bytes + next_reserved > limit {
-            return Err(MemoryError::TierExhausted {
-                tier: tier.name(),
-                requested: bytes,
-                used,
-                limit,
-                available: limit.saturating_sub(used.saturating_add(reserved)),
-                role,
-            });
-        }
+        // A proven rollback moves existing capacity back to the grant; it
+        // cannot increase used + reserved. Only a later spend re-admits it.
         self.used[index].store(used - bytes, Ordering::Release);
         self.mapped_growth_reserved[index].store(next_reserved, Ordering::Release);
         Ok(())
@@ -644,7 +630,7 @@ pub struct MappedPhysicalCapacityToken {
     role: MemoryRole,
     owner_id: usize,
     remaining: u64,
-    reserved_bytes: u64,
+    spends: Vec<(u64, u64)>,
     physical_ceiling: u64,
 }
 
@@ -661,7 +647,7 @@ impl MappedPhysicalCapacityToken {
         self.owner_id
     }
 
-    fn consume(&mut self, bytes: u64) -> Result<(), MemoryError> {
+    fn consume(&mut self, lease: u64, bytes: u64) -> Result<(), MemoryError> {
         if bytes > self.remaining {
             return Err(MemoryError::InvalidRequest {
                 tier: self.tier.name(),
@@ -669,22 +655,43 @@ impl MappedPhysicalCapacityToken {
                 reason: "mapped-growth capacity token cannot be consumed beyond its reservation",
             });
         }
+        let index = self.spends.iter().position(|&(id, _)| id == lease);
+        if index.is_none() {
+            self.spends
+                .try_reserve(1)
+                .map_err(|_| MemoryError::InvalidRequest {
+                    tier: self.tier.name(),
+                    requested: bytes,
+                    reason: "cannot track the physical lease for this grant; no capacity was spent",
+                })?;
+        }
         self.ledger
             .consume_mapped_growth(self.tier, bytes, self.role, self.physical_ceiling)?;
         self.remaining -= bytes;
+        if let Some(index) = index {
+            self.spends[index].1 += bytes;
+        } else {
+            self.spends.push((lease, bytes));
+        }
         Ok(())
     }
 
-    fn refund(&mut self, bytes: u64) -> Result<(), MemoryError> {
-        let remaining = self.remaining.checked_add(bytes).filter(|&next| next <= self.reserved_bytes)
+    fn refund(&mut self, lease: u64, bytes: u64) -> Result<(), MemoryError> {
+        let index = self
+            .spends
+            .iter()
+            .position(|&(id, spent)| id == lease && bytes <= spent)
             .ok_or(MemoryError::InvalidRequest {
                 tier: self.tier.name(),
                 requested: bytes,
-                reason: "mapped growth may refund only physical bytes it converted, not pre-existing pool credit",
+                reason: "refund exceeds what this grant spent on the exact standing lease",
             })?;
-        self.ledger
-            .refund_mapped_growth(self.tier, bytes, self.role)?;
-        self.remaining = remaining;
+        self.ledger.refund_mapped_growth(self.tier, bytes)?;
+        self.remaining += bytes;
+        self.spends[index].1 -= bytes;
+        if self.spends[index].1 == 0 {
+            self.spends.swap_remove(index);
+        }
         Ok(())
     }
 
@@ -1290,7 +1297,7 @@ impl MappedGrowthAuthority {
                 role: requester.role(),
                 owner_id: Arc::as_ptr(&requester.inner) as usize,
                 remaining: physical_reserved,
-                reserved_bytes: physical_reserved,
+                spends: Vec::new(),
                 physical_ceiling: u64::MAX,
             },
             unassigned_bytes: 0,
@@ -1830,6 +1837,7 @@ pub struct MemoryLease {
     role: MemoryRole,
     holder: HolderId,
     accounting: Arc<dyn LeaseAccounting>,
+    mapped_spend_id: u64,
 }
 
 impl MemoryLease {
@@ -1852,6 +1860,7 @@ impl MemoryLease {
             role,
             holder,
             accounting,
+            mapped_spend_id: 0,
         }
     }
 
@@ -1990,7 +1999,19 @@ impl MemoryLease {
                 requested: extra,
                 reason: "mapped-growth lease conversion overflows lease bytes",
             })?;
-        token.consume(extra)?;
+        if extra != 0 {
+            if self.mapped_spend_id == 0 {
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                self.mapped_spend_id = NEXT
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                    .map_err(|_| MemoryError::InvalidRequest {
+                        tier: self.tier.name(),
+                        requested: extra,
+                        reason: "mapped physical lease generations are exhausted; recreate the runtime",
+                    })?;
+            }
+            token.consume(self.mapped_spend_id, extra)?;
+        }
         self.bytes = next;
         Ok(())
     }
@@ -2007,10 +2028,18 @@ impl MemoryLease {
                 reason: "mapped-growth capacity token belongs to a different lease authority",
             });
         }
-        let returned = bytes.min(self.bytes);
-        token.refund(returned)?;
-        self.bytes -= returned;
-        Ok(returned)
+        if bytes > self.bytes {
+            return Err(MemoryError::InvalidRequest {
+                tier: self.tier.name(),
+                requested: bytes,
+                reason: "physical rollback exceeds what the exact lease still owns",
+            });
+        }
+        if bytes != 0 {
+            token.refund(self.mapped_spend_id, bytes)?;
+            self.bytes -= bytes;
+        }
+        Ok(bytes)
     }
 
     /// Give back `bytes`, keeping the rest of the lease.
@@ -3031,6 +3060,42 @@ mod tests {
         );
         // The fixture now supplies a terminal context witness.
         requester.confirm_context_terminated();
+    }
+
+    #[test]
+    fn mapped_grant_refund_cannot_replay_spend_from_another_lease() {
+        let governor = LedgerGovernor::new(LeaseLedger::new(16, 0, 0));
+        let role = MemoryRole::KvCache;
+        let holder = HolderId::new(2);
+        let requester = mapped_allowance(&governor, 16, role, 2);
+        let mut cached = governor.reserve(Tier::Device, 8, role, holder).unwrap();
+        let mut standing = governor.reserve(Tier::Device, 0, role, holder).unwrap();
+        let mut grant = governor
+            .prepare_mapped_growth_with_bounds(&requester, MappedGrowthBounds::new(16, 8).unwrap())
+            .unwrap();
+        standing
+            .grow_from_mapped_capacity(grant.physical_capacity(), 8)
+            .unwrap();
+        assert!(
+            cached
+                .shrink_to_mapped_capacity(grant.physical_capacity(), 8)
+                .is_err()
+        );
+        assert_eq!(cached.bytes(), 8);
+        assert_eq!(grant.physical_capacity().remaining_bytes(), 0);
+        assert!(
+            standing
+                .grow_from_mapped_capacity(grant.physical_capacity(), 8)
+                .is_err()
+        );
+        standing
+            .shrink_to_mapped_capacity(grant.physical_capacity(), 8)
+            .unwrap();
+        standing
+            .grow_from_mapped_capacity(grant.physical_capacity(), 8)
+            .unwrap();
+        grant.commit_bytes(16).unwrap();
+        assert_eq!(governor.used(Tier::Device), 16);
     }
 
     #[test]
