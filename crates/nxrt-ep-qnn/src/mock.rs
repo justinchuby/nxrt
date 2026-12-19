@@ -2910,6 +2910,134 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_linear_classifier_keeps_exact_labels_and_ordered_winners_on_adreno() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let make_graph = |transform, intercepts: Vec<f32>, one_margin| {
+            let class_labels = if one_margin {
+                vec![i64::MAX, i64::MAX - 1]
+            } else {
+                vec![i64::MAX, i64::MAX - 1, i64::MIN + 7]
+            };
+            let mut graph = Graph::new();
+            graph.set_opset_import("ai.onnx.ml", 1);
+            let x = add_val(&mut graph, "x", DataType::Int32, &[3, 2]);
+            let labels = add_val(&mut graph, "labels", DataType::Int64, &[3]);
+            let scores = add_val(
+                &mut graph,
+                "scores",
+                DataType::Float32,
+                &[3, class_labels.len()],
+            );
+            graph.set_inputs(vec![x]);
+            graph.set_outputs(vec![labels, scores]);
+            let mut node = Node::new(
+                NodeId(0),
+                "LinearClassifier",
+                vec![Some(x)],
+                vec![labels, scores],
+            );
+            node.set_domain("ai.onnx.ml");
+            for (name, value) in [
+                (
+                    "coefficients",
+                    Attribute::Floats(if one_margin {
+                        vec![1.0, 0.0]
+                    } else {
+                        vec![1.0, 0.0, 1.0, 1.0, -1.0, 0.0]
+                    }),
+                ),
+                ("intercepts", Attribute::Floats(intercepts)),
+                ("classlabels_ints", Attribute::Ints(class_labels)),
+                ("post_transform", Attribute::String(transform)),
+            ] {
+                node.attributes.insert(name.into(), value);
+            }
+            graph.insert_node(node);
+            graph
+        };
+        let x = Tensor::from_raw(
+            DataType::Int32,
+            vec![3, 2],
+            &[2, 0, 0, 2, -1, 0].map(i32::to_le_bytes).concat(),
+        )
+        .unwrap();
+        for (transform, intercepts, one_margin, winners) in [
+            (
+                "SOFTMAX",
+                vec![0.0, 0.0, 0.0],
+                false,
+                [i64::MAX, i64::MAX - 1, i64::MIN + 7],
+            ),
+            (
+                "NONE",
+                vec![0.0, f32::NAN, 1.0],
+                false,
+                [i64::MAX, i64::MIN + 7, i64::MIN + 7],
+            ),
+            ("NONE", vec![f32::NAN, 0.0, 0.0], false, [i64::MAX; 3]),
+            ("SOFTMAX", vec![], true, [i64::MAX - 1, i64::MAX, i64::MAX]),
+            (
+                "LOGISTIC",
+                vec![0.0],
+                true,
+                [i64::MAX - 1, i64::MAX, i64::MAX],
+            ),
+        ] {
+            let graph = make_graph(transform.into(), intercepts, one_margin);
+            let mut cpu = InferenceSession::builder()
+                .model_graph(graph.clone(), Default::default())
+                .option("opset_conversion", "off")
+                .build()
+                .unwrap();
+            let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+            let mut qnn = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(qnn.graph().opset_import("ai.onnx.ml"), Some(5));
+            let nodes = qnn.graph().nodes();
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(
+                crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+                Some(QnnBackendKind::Gpu)
+            );
+            let actual = qnn.run(&[("x", &x)]).unwrap();
+            let expected = cpu.run(&[("x", &x)]).unwrap();
+            assert_eq!(actual[0].shape, [3]);
+            assert_eq!(actual[1].shape, [3, if one_margin { 2 } else { 3 }]);
+            assert_eq!(actual[0].as_bytes(), winners.map(i64::to_le_bytes).concat());
+            assert_eq!(actual[0].as_bytes(), expected[0].as_bytes());
+            for (actual, expected) in actual[1]
+                .to_vec_f32()
+                .into_iter()
+                .zip(expected[1].to_vec_f32())
+            {
+                assert!(
+                    (actual - expected).abs() <= 1e-6 || (actual.is_nan() && expected.is_nan()),
+                    "{actual} != {expected}"
+                );
+            }
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        }
+
+        let (runtime, _) = mock_runtime(QnnConfig::gpu(), false, false, false);
+        let graph = make_graph("PROBIT".into(), vec![], true);
+        let error = crate::lowering::lower_graph_candidates(&runtime, &graph, None)
+            .into_values()
+            .next()
+            .unwrap()
+            .expect_err("one-margin PROBIT has no supported score layout");
+        assert!(error.to_string().contains("one-margin PROBIT"), "{error}");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
     fn ml_regression_converts_and_runs_without_narrowing_on_adreno() {
         use nxrt_session::{InferenceSession, Tensor};
 

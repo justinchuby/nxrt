@@ -1117,6 +1117,13 @@ Float32 projection on the same feature types. They pick labels from the raw
 scores before post-transform, use the same bound for normalized multiclass
 scores, and keep the legacy single-margin binary score layout. Managed string
 labels require a provider with string support.
+QNN Adreno in user-provided precision mode lowers static Float32 or Int32
+`LinearClassifier` with two to 32 complete score rows and Int64 labels,
+subject to backend validation of Int64 Gather. It chooses the first maximum
+from raw scores before the Float32 post-transform and gathers labels without
+narrowing. The two-label single-margin layout uses a zero label threshold and
+returns complementary margins, or paired sigmoid scores for `LOGISTIC`.
+That layout does not support `PROBIT`. Managed string labels require another provider.
 QNN lowers static `LinearRegressor` and `SVMRegressor` on Adreno in
 user-provided precision mode. Inputs may be Float32 or Int32; projection and
 score transforms stay Float32. Support-vector kernels compute each `LINEAR`,

@@ -187,175 +187,6 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         );
         score = biased;
     }
-
-    fn fits_f32_buffer(shape: &[u32]) -> bool {
-        shape
-            .iter()
-            .try_fold(4u32, |n, &dim| n.checked_mul(dim))
-            .is_some()
-    }
-
-    fn static_table(
-        lower: &ScoreOps<'_>,
-        name: &str,
-        dims: Vec<u32>,
-        values: &[f32],
-        unsupported: &impl Fn(String) -> QnnError,
-    ) -> Result<LoweredTensor> {
-        let bytes = values
-            .len()
-            .checked_mul(size_of::<f32>())
-            .filter(|&bytes| u32::try_from(bytes).is_ok())
-            .ok_or_else(|| unsupported(format!("reduce {name} to fit QNN's 32-bit buffer size")))?;
-        let mut table = Vec::new();
-        table.try_reserve_exact(bytes).map_err(|error| {
-            unsupported(format!(
-                "cannot stage {bytes} bytes for {name}; reduce its size: {error}"
-            ))
-        })?;
-        table.extend(values.iter().flat_map(|x| x.to_le_bytes()));
-        Ok(LoweredTensor::StaticConstant {
-            name: lower.name(name),
-            data_type: QNN_DATATYPE_FLOAT_32,
-            dims,
-            quant: QuantEncoding::None,
-            bytes: table,
-        })
-    }
-
-    fn projection(
-        lower: &mut ScoreOps<'_>,
-        x: LoweredTensor,
-        table: LoweredTensor,
-        y: LoweredTensor,
-    ) {
-        lower.emit(
-            "MatMul",
-            vec![x, table],
-            y,
-            vec![
-                QnnParamSpec::ScalarBool {
-                    name: "transpose_in0",
-                    value: false,
-                },
-                QnnParamSpec::ScalarBool {
-                    name: "transpose_in1",
-                    value: true,
-                },
-            ],
-        );
-    }
-
-    fn svm_responses(
-        lower: &mut ScoreOps<'_>,
-        x: LoweredTensor,
-        support: &svm_regressor::Attributes<'_>,
-        batch: u32,
-        count: u32,
-        width: u32,
-        unsupported: &impl Fn(String) -> QnnError,
-    ) -> Result<LoweredTensor> {
-        let dtype = QNN_DATATYPE_FLOAT_32;
-        let [gamma, offset, degree] = support.parameters.map(f64::from);
-        if matches!(support.kind, KernelKind::Rbf) {
-            let rows = lower.internal_shaped(dtype, vec![batch, 1, width]);
-            lower.emit("Reshape", vec![x], rows.clone(), Vec::new());
-            let vectors = static_table(
-                lower,
-                "support_vectors",
-                vec![1, count, width],
-                support.support_vectors,
-                unsupported,
-            )?;
-            let delta = lower.internal_shaped(dtype, vec![batch, count, width]);
-            lower.emit(
-                "ElementWiseSubtract",
-                vec![rows, vectors],
-                delta.clone(),
-                Vec::new(),
-            );
-            let squared = lower.internal_shaped(dtype, vec![batch, count, width]);
-            lower.emit(
-                "ElementWiseMultiply",
-                vec![delta.clone(), delta],
-                squared.clone(),
-                Vec::new(),
-            );
-            let distance = lower.internal_op(
-                "ReduceSum",
-                vec![squared],
-                dtype,
-                count,
-                vec![
-                    QnnParamSpec::TensorU32 {
-                        name: "axes",
-                        dims: vec![1],
-                        values: vec![2],
-                    },
-                    QnnParamSpec::ScalarBool {
-                        name: "keep_dims",
-                        value: false,
-                    },
-                ],
-            );
-            let neg_gamma = lower.constant("neg_gamma".into(), 1, [-gamma]);
-            let exponent = lower.internal_op(
-                "ElementWiseMultiply",
-                vec![distance, neg_gamma],
-                dtype,
-                count,
-                Vec::new(),
-            );
-            return Ok(lower.internal_op(
-                "ElementWiseExp",
-                vec![exponent],
-                dtype,
-                count,
-                Vec::new(),
-            ));
-        }
-
-        let vectors = static_table(
-            lower,
-            "support_vectors",
-            vec![count, width],
-            support.support_vectors,
-            unsupported,
-        )?;
-        let dots = lower.internal(dtype, batch, count);
-        projection(lower, x, vectors, dots.clone());
-        if matches!(support.kind, KernelKind::Linear) {
-            return Ok(dots);
-        }
-        let gamma = lower.constant("gamma".into(), 1, [gamma]);
-        let offset = lower.constant("offset".into(), 1, [offset]);
-        let scaled = lower.internal_op(
-            "ElementWiseMultiply",
-            vec![dots, gamma],
-            dtype,
-            count,
-            Vec::new(),
-        );
-        let base = lower.internal_op(
-            "ElementWiseAdd",
-            vec![scaled, offset],
-            dtype,
-            count,
-            Vec::new(),
-        );
-        Ok(if matches!(support.kind, KernelKind::Polynomial) {
-            let degree = lower.constant("degree".into(), 1, [degree]);
-            lower.internal_op(
-                "ElementWisePower",
-                vec![base, degree],
-                dtype,
-                count,
-                Vec::new(),
-            )
-        } else {
-            lower.internal_op("Tanh", vec![base], dtype, count, Vec::new())
-        })
-    }
     if one_class {
         let zero = lower.constant("zero".into(), 1, [0.0]);
         let one = lower.constant("one".into(), 1, [1.0]);
@@ -373,5 +204,168 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     Ok(LoweredUnit {
         consumed_nodes: vec![node.id()],
         ops: lower.ops,
+    })
+}
+
+pub(super) fn fits_f32_buffer(shape: &[u32]) -> bool {
+    shape
+        .iter()
+        .try_fold(4u32, |n, &dim| n.checked_mul(dim))
+        .is_some()
+}
+
+pub(super) fn static_table(
+    lower: &ScoreOps<'_>,
+    name: &str,
+    dims: Vec<u32>,
+    values: &[f32],
+    unsupported: &impl Fn(String) -> QnnError,
+) -> Result<LoweredTensor> {
+    let bytes = values
+        .len()
+        .checked_mul(size_of::<f32>())
+        .filter(|&bytes| u32::try_from(bytes).is_ok())
+        .ok_or_else(|| unsupported(format!("reduce {name} to fit QNN's 32-bit buffer size")))?;
+    let mut table = Vec::new();
+    table.try_reserve_exact(bytes).map_err(|error| {
+        unsupported(format!(
+            "cannot stage {bytes} bytes for {name}; reduce its size: {error}"
+        ))
+    })?;
+    table.extend(values.iter().flat_map(|x| x.to_le_bytes()));
+    Ok(LoweredTensor::StaticConstant {
+        name: lower.name(name),
+        data_type: QNN_DATATYPE_FLOAT_32,
+        dims,
+        quant: QuantEncoding::None,
+        bytes: table,
+    })
+}
+
+pub(super) fn projection(
+    lower: &mut ScoreOps<'_>,
+    x: LoweredTensor,
+    table: LoweredTensor,
+    y: LoweredTensor,
+) {
+    lower.emit(
+        "MatMul",
+        vec![x, table],
+        y,
+        vec![
+            QnnParamSpec::ScalarBool {
+                name: "transpose_in0",
+                value: false,
+            },
+            QnnParamSpec::ScalarBool {
+                name: "transpose_in1",
+                value: true,
+            },
+        ],
+    );
+}
+
+fn svm_responses(
+    lower: &mut ScoreOps<'_>,
+    x: LoweredTensor,
+    support: &svm_regressor::Attributes<'_>,
+    batch: u32,
+    count: u32,
+    width: u32,
+    unsupported: &impl Fn(String) -> QnnError,
+) -> Result<LoweredTensor> {
+    let dtype = QNN_DATATYPE_FLOAT_32;
+    let [gamma, offset, degree] = support.parameters.map(f64::from);
+    if matches!(support.kind, KernelKind::Rbf) {
+        let rows = lower.internal_shaped(dtype, vec![batch, 1, width]);
+        lower.emit("Reshape", vec![x], rows.clone(), Vec::new());
+        let vectors = static_table(
+            lower,
+            "support_vectors",
+            vec![1, count, width],
+            support.support_vectors,
+            unsupported,
+        )?;
+        let delta = lower.internal_shaped(dtype, vec![batch, count, width]);
+        lower.emit(
+            "ElementWiseSubtract",
+            vec![rows, vectors],
+            delta.clone(),
+            Vec::new(),
+        );
+        let squared = lower.internal_shaped(dtype, vec![batch, count, width]);
+        lower.emit(
+            "ElementWiseMultiply",
+            vec![delta.clone(), delta],
+            squared.clone(),
+            Vec::new(),
+        );
+        let distance = lower.internal_op(
+            "ReduceSum",
+            vec![squared],
+            dtype,
+            count,
+            vec![
+                QnnParamSpec::TensorU32 {
+                    name: "axes",
+                    dims: vec![1],
+                    values: vec![2],
+                },
+                QnnParamSpec::ScalarBool {
+                    name: "keep_dims",
+                    value: false,
+                },
+            ],
+        );
+        let neg_gamma = lower.constant("neg_gamma".into(), 1, [-gamma]);
+        let exponent = lower.internal_op(
+            "ElementWiseMultiply",
+            vec![distance, neg_gamma],
+            dtype,
+            count,
+            Vec::new(),
+        );
+        return Ok(lower.internal_op("ElementWiseExp", vec![exponent], dtype, count, Vec::new()));
+    }
+
+    let vectors = static_table(
+        lower,
+        "support_vectors",
+        vec![count, width],
+        support.support_vectors,
+        unsupported,
+    )?;
+    let dots = lower.internal(dtype, batch, count);
+    projection(lower, x, vectors, dots.clone());
+    if matches!(support.kind, KernelKind::Linear) {
+        return Ok(dots);
+    }
+    let gamma = lower.constant("gamma".into(), 1, [gamma]);
+    let offset = lower.constant("offset".into(), 1, [offset]);
+    let scaled = lower.internal_op(
+        "ElementWiseMultiply",
+        vec![dots, gamma],
+        dtype,
+        count,
+        Vec::new(),
+    );
+    let base = lower.internal_op(
+        "ElementWiseAdd",
+        vec![scaled, offset],
+        dtype,
+        count,
+        Vec::new(),
+    );
+    Ok(if matches!(support.kind, KernelKind::Polynomial) {
+        let degree = lower.constant("degree".into(), 1, [degree]);
+        lower.internal_op(
+            "ElementWisePower",
+            vec![base, degree],
+            dtype,
+            count,
+            Vec::new(),
+        )
+    } else {
+        lower.internal_op("Tanh", vec![base], dtype, count, Vec::new())
     })
 }
