@@ -302,13 +302,9 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
         .shape = original_shape;
     let mut half = options(false);
     half.cache_dtype = DataType::Float16;
-    assert!(
-        gguf::inspect_headers(&index, half, None)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("Float32")
-    );
+    assert!(gguf::inspect_headers(&index, half, None).is_ok());
+    half.cache_dtype = DataType::Int8;
+    assert!(gguf::inspect_headers(&index, half, None).is_err());
     assert!(
         gguf::inspect_headers(&index, options(false), None).is_ok(),
         "healthy source retries after every rejection"

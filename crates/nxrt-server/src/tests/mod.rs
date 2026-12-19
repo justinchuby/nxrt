@@ -4810,6 +4810,9 @@ fn kv_cache_dtype_parses_all_accepted_values() {
     use nxrt_engine::KvDType;
 
     for (input, expected) in [
+        ("f16", KvDType::F16),
+        ("FP16", KvDType::F16),
+        ("float16", KvDType::F16),
         ("f32", KvDType::F32),
         ("fp32", KvDType::F32),
         ("float32", KvDType::F32),
@@ -4838,13 +4841,13 @@ fn kv_cache_dtype_rejects_garbage_values() {
 }
 
 #[test]
-fn server_config_engine_config_kv_cache_dtype_defaults_to_f32() {
+fn server_config_engine_config_kv_cache_dtype_defaults_to_f16() {
     use nxrt_engine::KvDType;
     let config = ServerConfig::default();
     assert_eq!(
         config.engine_config.kv_cache_dtype,
-        KvDType::F32,
-        "default ServerConfig must use F32 KV storage"
+        KvDType::F16,
+        "default ServerConfig must use F16 KV storage"
     );
 }
 

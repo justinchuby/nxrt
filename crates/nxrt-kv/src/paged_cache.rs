@@ -1158,6 +1158,7 @@ mod tests {
                 residency,
                 data: vec![0.0; layout.f32_len],
                 quantized_data: vec![0; layout.int8_len],
+                f16_data: vec![half::f16::ZERO; layout.f16_len],
                 fp8_data: vec![0; layout.fp8_len],
                 quant_scales: vec![1.0; layout.scale_len],
                 fail_copy: Arc::clone(&self.fail_copy),
@@ -1170,6 +1171,7 @@ mod tests {
         residency: Device,
         data: Vec<f32>,
         quantized_data: Vec<i8>,
+        f16_data: Vec<half::f16>,
         fp8_data: Vec<u8>,
         quant_scales: Vec<f32>,
         fail_copy: Arc<AtomicBool>,
@@ -1183,6 +1185,7 @@ mod tests {
         fn allocated_bytes(&self) -> u64 {
             (self.data.len() * std::mem::size_of::<f32>()
                 + self.quantized_data.len()
+                + self.f16_data.len() * std::mem::size_of::<half::f16>()
                 + self.fp8_data.len()
                 + self.quant_scales.len() * std::mem::size_of::<f32>()) as u64
         }
@@ -1190,6 +1193,7 @@ mod tests {
         fn reset_storage(&mut self) {
             self.data.fill(0.0);
             self.quantized_data.fill(0);
+            self.f16_data.fill(half::f16::ZERO);
             self.fp8_data.fill(0);
             self.quant_scales.fill(1.0);
         }
@@ -1198,6 +1202,7 @@ mod tests {
             Some(HostPageStoreView {
                 data: &self.data,
                 quantized_data: &self.quantized_data,
+                f16_data: &self.f16_data,
                 fp8_data: &self.fp8_data,
                 quant_scales: &self.quant_scales,
             })
@@ -1207,6 +1212,7 @@ mod tests {
             Some(HostPageStoreViewMut {
                 data: &mut self.data,
                 quantized_data: &mut self.quantized_data,
+                f16_data: &mut self.f16_data,
                 fp8_data: &mut self.fp8_data,
                 quant_scales: &mut self.quant_scales,
             })
@@ -1230,6 +1236,7 @@ mod tests {
         fn copy_from_host(&mut self, source: HostPageStoreView<'_>) -> Result<(), KvError> {
             self.data.copy_from_slice(source.data);
             self.quantized_data.copy_from_slice(source.quantized_data);
+            self.f16_data.copy_from_slice(source.f16_data);
             self.fp8_data.copy_from_slice(source.fp8_data);
             self.quant_scales.copy_from_slice(source.quant_scales);
             Ok(())
@@ -1262,6 +1269,7 @@ mod tests {
                 residency,
                 data: vec![0.0; layout.f32_len],
                 quantized_data: vec![0; layout.int8_len],
+                f16_data: vec![half::f16::ZERO; layout.f16_len],
                 fp8_data: vec![0; layout.fp8_len],
                 quant_scales: vec![1.0; layout.scale_len],
                 ledger: Arc::clone(&self.ledger),
@@ -1278,6 +1286,7 @@ mod tests {
         residency: Device,
         data: Vec<f32>,
         quantized_data: Vec<i8>,
+        f16_data: Vec<half::f16>,
         fp8_data: Vec<u8>,
         quant_scales: Vec<f32>,
         ledger: Arc<nxrt_memory_governor::LeaseLedger>,
@@ -1306,6 +1315,7 @@ mod tests {
         fn allocated_bytes(&self) -> u64 {
             (self.data.len() * std::mem::size_of::<f32>()
                 + self.quantized_data.len()
+                + self.f16_data.len() * std::mem::size_of::<half::f16>()
                 + self.fp8_data.len()
                 + self.quant_scales.len() * std::mem::size_of::<f32>()) as u64
         }
@@ -1313,6 +1323,7 @@ mod tests {
         fn reset_storage(&mut self) {
             self.data.fill(0.0);
             self.quantized_data.fill(0);
+            self.f16_data.fill(half::f16::ZERO);
             self.fp8_data.fill(0);
             self.quant_scales.fill(1.0);
         }
@@ -1321,6 +1332,7 @@ mod tests {
             Some(HostPageStoreView {
                 data: &self.data,
                 quantized_data: &self.quantized_data,
+                f16_data: &self.f16_data,
                 fp8_data: &self.fp8_data,
                 quant_scales: &self.quant_scales,
             })
@@ -1330,6 +1342,7 @@ mod tests {
             Some(HostPageStoreViewMut {
                 data: &mut self.data,
                 quantized_data: &mut self.quantized_data,
+                f16_data: &mut self.f16_data,
                 fp8_data: &mut self.fp8_data,
                 quant_scales: &mut self.quant_scales,
             })
@@ -1357,6 +1370,7 @@ mod tests {
         fn copy_from_host(&mut self, source: HostPageStoreView<'_>) -> Result<(), KvError> {
             self.data.copy_from_slice(source.data);
             self.quantized_data.copy_from_slice(source.quantized_data);
+            self.f16_data.copy_from_slice(source.f16_data);
             self.fp8_data.copy_from_slice(source.fp8_data);
             self.quant_scales.copy_from_slice(source.quant_scales);
             Ok(())
@@ -1367,6 +1381,7 @@ mod tests {
                 residency: self.residency,
                 data: self.data.clone(),
                 quantized_data: self.quantized_data.clone(),
+                f16_data: self.f16_data.clone(),
                 fp8_data: self.fp8_data.clone(),
                 quant_scales: self.quant_scales.clone(),
                 ledger: Arc::clone(&self.ledger),
@@ -2532,6 +2547,32 @@ mod tests {
     }
 
     #[test]
+    fn half_pages_store_two_bytes_per_element_without_scales() {
+        let config = small_config(KvDType::F16);
+        let mut cache = PagedKvCache::new_with_tensor_config(config, 2);
+        let seq = cache.create_sequence();
+        let token = small_layers([1.0003, -0.003, 0.75, 65504.]);
+        cache
+            .append_token_kv(seq, &borrowed_layers(&token))
+            .unwrap();
+        let page = &cache.page_table.pages[&cache.page_table.get_sequence(seq).unwrap()[0]];
+        let view = page.host_view().unwrap();
+        assert!(view.data.is_empty() && view.quant_scales.is_empty());
+        assert_eq!(view.f16_data.len(), config.f32_len_per_page());
+        assert_eq!(page.allocated_bytes(), 2 * config.f32_len_per_page() as u64);
+        let materialized = cache.materialize_sequence(seq).unwrap();
+        let rounded = |v: &[f32]| {
+            v.iter()
+                .map(|&x| half::f16::from_f32(x).to_f32())
+                .collect::<Vec<_>>()
+        };
+        for (layer, (key, value)) in materialized.layers.iter().zip(&token) {
+            assert_eq!(layer.key, rounded(key));
+            assert_eq!(layer.value, rounded(value));
+        }
+    }
+
+    #[test]
     fn int8_quantize_dequantize_round_trip_is_within_tolerance() {
         let mut cache = PagedKvCache::new_with_tensor_config(small_config(KvDType::Int8), 2);
         let seq = cache.create_sequence();
@@ -2681,7 +2722,7 @@ mod tests {
         );
         assert_eq!(
             KvDType::from_metadata_name("float16").unwrap(),
-            KvDType::F32
+            KvDType::F16
         );
     }
 

@@ -78,9 +78,9 @@ impl HybridCausalLMTask {
                 "valid_tokens prefix masking requires fixed-capacity QSA",
             ));
         }
-        if matches!(cache_dtype, DataType::Float16 | DataType::Float8E4M3FN) && !fixed_kv {
+        if cache_dtype == DataType::Float8E4M3FN && !fixed_kv {
             return Err(invalid(
-                "F16/FP8 QSA K/V requires a fixed-capacity cache profile",
+                "FP8 QSA K/V requires a fixed-capacity cache profile",
             ));
         }
         if g.context == 0 || i64::try_from(g.context).is_err() {
@@ -237,7 +237,7 @@ impl HybridCausalLMTask {
                         i,
                         "key",
                         &[1, g.kv_heads as i64, 0, g.key_width as i64],
-                        DataType::Float32,
+                        cache_dtype,
                         PortMode::Append {
                             max: context,
                             role: StatePortRole::Key,
@@ -248,7 +248,7 @@ impl HybridCausalLMTask {
                         i,
                         "value",
                         &[1, g.kv_heads as i64, 0, g.value_width as i64],
-                        DataType::Float32,
+                        cache_dtype,
                         PortMode::Append {
                             max: context,
                             role: StatePortRole::Value,

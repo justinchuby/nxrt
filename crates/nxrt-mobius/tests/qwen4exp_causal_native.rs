@@ -545,17 +545,21 @@ fn qwen4exp_fixed_sparse_qsa_matches_growing_cache_past_budget() {
 }
 
 #[test]
-fn qwen4exp_fixed_f16_kv_keeps_prefill_and_decode_consistent() {
+fn qwen4exp_f16_kv_keeps_prefill_and_decode_consistent() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("actual.gguf");
     std::fs::write(&path, SyntheticQwen4Fixture::new().single_file()).unwrap();
-    for (limit, chunks, sparse) in [(5, &[3, 1, 1][..], false), (7, &[4, 1, 1, 1][..], true)] {
+    for (limit, chunks, fixed, sparse) in [
+        (5, &[3, 1, 1][..], true, false),
+        (7, &[4, 1, 1, 1][..], true, true),
+        (7, &[4, 1, 1, 1][..], false, false),
+    ] {
         let (_, whole, whole_steps) = run_with_qsa_profiles(
             &path,
             &[limit],
             Some(limit),
             None,
-            true,
+            fixed,
             sparse,
             DataType::Float16,
         );
@@ -564,7 +568,7 @@ fn qwen4exp_fixed_f16_kv_keeps_prefill_and_decode_consistent() {
             chunks,
             Some(limit),
             None,
-            true,
+            fixed,
             sparse,
             DataType::Float16,
         );
@@ -625,6 +629,8 @@ fn qwen4exp_task_refuses_unbound_media_and_changed_state_precision_then_healthy_
     assert!(error.to_string().contains("lexical IDs"), "{error}");
     options.sequence_source = SequenceInputKind::TokenIds;
     options.cache_dtype = DataType::Float16;
+    assert!(gguf::inspect_headers(&index, options, None).is_ok());
+    options.cache_dtype = DataType::Float8E4M3FN;
     let error = gguf::inspect_headers(&index, options, None).err().unwrap();
     assert!(error.to_string().contains("fixed-capacity"), "{error}");
     options.cache_dtype = DataType::Float32;

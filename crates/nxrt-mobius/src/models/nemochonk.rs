@@ -158,6 +158,7 @@ pub(crate) struct Definition {
 }
 
 pub(crate) struct NemoChonk {
+    cache_dtype: DataType,
     def: Definition,
 }
 
@@ -174,7 +175,7 @@ enum LayerPast {
 }
 
 impl NemoChonk {
-    pub(crate) fn new(def: Definition) -> Result<Self> {
+    pub(crate) fn new(def: Definition, cache_dtype: DataType) -> Result<Self> {
         if def.hidden == 0
             || def.context == 0
             || matches!(&def.topology, Topology::Trunk { layers, .. } if layers.is_empty())
@@ -183,7 +184,7 @@ impl NemoChonk {
                 "requires positive hidden/context and at least one original layer",
             ));
         }
-        Ok(Self { def })
+        Ok(Self { def, cache_dtype })
     }
 
     pub(crate) fn source_context(&self) -> usize {
@@ -427,16 +428,8 @@ impl NemoChonk {
         let q = split(op, &m.q, h)?;
         let k = split(op, &m.k, 1)?;
         let v = split(op, &m.v, 1)?;
-        let present_k = op.onnx(
-            "Concat",
-            &[Input::Value(past_k), Input::Value(&k)],
-            &[("axis", Attribute::Int(2))],
-        )?;
-        let present_v = op.onnx(
-            "Concat",
-            &[Input::Value(past_v), Input::Value(&v)],
-            &[("axis", Attribute::Int(2))],
-        )?;
+        let present_k = super::state_ports::append_kv(op, past_k, &k, self.cache_dtype)?;
+        let present_v = super::state_ports::append_kv(op, past_v, &v, self.cache_dtype)?;
         let causal = self.causal(op, past_k, &present_k)?;
         let (mask, idx) = if let Some(past_idx) = past_idx {
             let (mask, idx) = self.sparse(op, m, x, past_idx, &causal)?;
@@ -447,12 +440,14 @@ impl NemoChonk {
                 None,
             )
         };
+        let keys = op.cast(&present_k, DataType::Float32)?;
+        let values = op.cast(&present_v, DataType::Float32)?;
         let ctx = op.onnx(
             "Attention",
             &[
                 Input::Value(&q),
-                Input::Value(&present_k),
-                Input::Value(&present_v),
+                Input::Value(&keys),
+                Input::Value(&values),
                 Input::Value(&mask),
             ],
             &[
@@ -714,7 +709,7 @@ impl NemoChonk {
                 layer,
                 name,
                 &[1, 1, 0, self.def.attn_dim as i64],
-                DataType::Float32,
+                self.cache_dtype,
                 PortMode::Append { max: context, role },
             )
         };

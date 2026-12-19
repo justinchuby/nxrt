@@ -211,11 +211,11 @@ fn resolve_for_task(
     draft: bool,
 ) -> Result<NemoChonk> {
     let layers = validate_common_header(index, P, options)?;
-    if options.cache_dtype != DataType::Float32 {
+    if !matches!(options.cache_dtype, DataType::Float32 | DataType::Float16) {
         return Err(invalid(
             "cache dtype",
             format!(
-                "NemoChonk uses Float32 state in this importer, got {:?}; select Float32 GGUF cache storage",
+                "unsupported NemoChonk KV type {:?}. Select F16 or F32",
                 options.cache_dtype
             ),
         ));
@@ -684,44 +684,47 @@ fn resolve_for_task(
             ffn,
         });
     }
-    NemoChonk::new(Definition {
-        hidden,
-        context,
-        input_vocab,
-        output_vocab,
-        epsilon,
-        idx_epsilon,
-        lanes,
-        groups,
-        state,
-        inner,
-        conv,
-        decay_min,
-        idx_heads,
-        idx_dim,
-        top_k,
-        attn_heads,
-        attn_dim,
-        selected,
-        moe_scale,
-        moe_norm,
-        bias_logit: bias_space,
-        embedding,
-        output,
-        topology: if let Some((head, output_norm)) = trunk_head {
-            Topology::Trunk {
-                head,
-                output_norm,
-                layers: resolved,
-            }
-        } else {
-            Topology::Draft(
-                draft_block
-                    .ok_or_else(|| invalid("MTP topology", "missing resolved draft block"))?,
-            )
+    NemoChonk::new(
+        Definition {
+            hidden,
+            context,
+            input_vocab,
+            output_vocab,
+            epsilon,
+            idx_epsilon,
+            lanes,
+            groups,
+            state,
+            inner,
+            conv,
+            decay_min,
+            idx_heads,
+            idx_dim,
+            top_k,
+            attn_heads,
+            attn_dim,
+            selected,
+            moe_scale,
+            moe_norm,
+            bias_logit: bias_space,
+            embedding,
+            output,
+            topology: if let Some((head, output_norm)) = trunk_head {
+                Topology::Trunk {
+                    head,
+                    output_norm,
+                    layers: resolved,
+                }
+            } else {
+                Topology::Draft(
+                    draft_block
+                        .ok_or_else(|| invalid("MTP topology", "missing resolved draft block"))?,
+                )
+            },
+            tensors,
         },
-        tensors,
-    })
+        options.cache_dtype,
+    )
 }
 
 fn resolved_stream(

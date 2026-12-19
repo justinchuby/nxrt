@@ -3087,6 +3087,7 @@ version = "0.1.0-dev.8"
 dependencies = [
  "async-trait",
  "cap-std",
+ "half",
  "libc",
  "nxrt-memory-api",
  "nxrt-memory-governor",

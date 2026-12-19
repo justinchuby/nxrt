@@ -1217,8 +1217,8 @@ impl PreparedImport {
         let codec = tokenizer.inner().byte_decoder_info();
         let byte_level = codec.byte_level || codec.byte_fallback;
         ensure!(
-            config.kv_cache_dtype == KvDType::F32,
-            "bare GGUF import requires the F32 logical paged KV codec; select kv_cache_dtype=F32 and use gguf_import.kv_storage for explicit F32/F16/BF16/FP8 graph storage"
+            matches!(config.kv_cache_dtype, KvDType::F16 | KvDType::F32),
+            "bare GGUF requires a floating-point paged KV mirror. Select f16 or f32 for --kv-cache-dtype and use --gguf-kv-storage to set graph storage"
         );
         let dtype = match policy.kv_storage {
             super::ImportedKvStorage::Float32 => nxrt_ir::DataType::Float32,
