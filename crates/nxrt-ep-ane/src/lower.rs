@@ -681,6 +681,83 @@ mod tests {
         reject(&g, "input width is 2");
     }
     #[test]
+    fn ml_forest_compiles_multiple_fp16_roots_and_sparse_targets() {
+        let mut g = Graph::new();
+        g.set_opset_import("ai.onnx.ml", 5);
+        let x = g.create_named_value("x", DataType::Float16, static_shape([2, 1]));
+        let y = g.create_named_value("y", DataType::Float16, static_shape([2, 2]));
+        g.set_inputs(vec![x]);
+        g.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes
+            .insert("n_targets".into(), Attribute::Int(2));
+        for (name, data) in [
+            ("tree_roots", vec![0, 1, 2]),
+            ("nodes_featureids", vec![0, 0, 0]),
+            ("nodes_truenodeids", vec![0, 1, 3]),
+            ("nodes_falsenodeids", vec![0, 2, 3]),
+            ("nodes_trueleafs", vec![1; 3]),
+            ("nodes_falseleafs", vec![1; 3]),
+            ("leaf_targetids", vec![0, 0, 1, 0]),
+        ] {
+            node.attributes.insert(name.into(), Attribute::Ints(data));
+        }
+        node.attributes.insert(
+            "nodes_modes".into(),
+            Attribute::Tensor(TensorData::from_raw(DataType::Uint8, vec![3], vec![0; 3])),
+        );
+        for (name, values) in [
+            ("nodes_splits", &[0.0, 0.5, 0.0][..]),
+            ("leaf_weights", &[2048.0, 1.0, 2.0, -2048.0][..]),
+        ] {
+            node.attributes.insert(
+                name.into(),
+                Attribute::Tensor(TensorData::from_raw(
+                    DataType::Float16,
+                    vec![values.len()],
+                    values
+                        .iter()
+                        .flat_map(|&f| half::f16::from_f32(f).to_le_bytes())
+                        .collect(),
+                )),
+            );
+        }
+        let id = g.insert_node(node);
+        for aggregate in [1, 2, 3] {
+            g.node_mut(id)
+                .attributes_mut()
+                .insert("aggregate_function".into(), Attribute::Int(aggregate));
+            for transform in [0, 1, 2, 3, 4] {
+                g.node_mut(id)
+                    .attributes_mut()
+                    .insert("post_transform".into(), Attribute::Int(transform));
+                let p = plan(&g, true).unwrap();
+                assert_eq!(p.outputs[0].shape(), [2, 2]);
+                assert_eq!(
+                    p.graph
+                        .program(&p.outputs, &[Float16])
+                        .unwrap()
+                        .feed_tensors()
+                        .len(),
+                    1
+                );
+            }
+        }
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("aggregate_function".into(), Attribute::Int(0));
+        reject(&g, "AVERAGE needs wider intermediates");
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("aggregate_function".into(), Attribute::Int(1));
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("tree_roots".into(), Attribute::Ints(vec![0; 257]));
+        reject(&g, "MIL budget");
+    }
+
+    #[test]
     fn convolution_preserves_output_order_and_requires_static_weights() {
         let mut g = Graph::new();
         g.set_opset_import("", 17);

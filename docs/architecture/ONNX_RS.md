@@ -1196,9 +1196,11 @@ static INT32-to-INT32 table of at most 32 distinct keys into comparisons and
 selections, subject to the backend's operation validation. Other lookup types
 are not claimed by QNN. These execution capabilities are independent of the
 ability to convert the ML opset import.
-ANE lowers a static FP16, single-tree, single-target `TreeEnsemble-5` with
-`SUM` to MIL. The generic ANE plugin also admits its supported standard FP16
-schemas at opset 29, including Sigmoid and unit-alpha Swish.
+ANE lowers bounded, static FP16 `TreeEnsemble-5` forests with multiple trees
+and targets for `SUM`, `MIN`, and `MAX`. It merges roots in their declared
+order and does not claim `AVERAGE`, which needs wider intermediates. The
+generic ANE plugin also admits its supported standard FP16 schemas at
+opset 29, including Sigmoid and unit-alpha Swish.
 CUDA, ROCm, and Drift share native FP32 `TreeEnsemble-5` traversal. CUDA and
 ROCm also traverse Float64 trees without narrowing features, thresholds,
 membership sets, or scores. Drift remains FP32-only.

@@ -101,6 +101,15 @@ pub enum PostTransform {
     Probit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Aggregation {
+    Average = 0,
+    Sum = 1,
+    Min = 2,
+    Max = 3,
+}
+
 /// A checked TreeEnsemble-5 program shared by native host execution and EP
 /// lowering. Indices in all child and root references are validated.
 pub struct Forest {
@@ -109,7 +118,7 @@ pub struct Forest {
     splits: Vec<Split>,
     leaves: Vec<(usize, f64)>,
     targets: usize,
-    aggregate: i64,
+    aggregate: Aggregation,
     post_transform: PostTransform,
     postorder: Vec<usize>,
 }
@@ -125,12 +134,17 @@ impl Forest {
                     .ok_or_else(|| invalid(format_args!("{name} must be an integer")))
             })
         };
-        let aggregate = attr("aggregate_function", 1)?;
-        if !(0..=3).contains(&aggregate) {
-            return Err(invalid(
-                "aggregate_function must be 0 (AVERAGE), 1 (SUM), 2 (MIN), or 3 (MAX)",
-            ));
-        }
+        let aggregate = match attr("aggregate_function", 1)? {
+            0 => Aggregation::Average,
+            1 => Aggregation::Sum,
+            2 => Aggregation::Min,
+            3 => Aggregation::Max,
+            _ => {
+                return Err(invalid(
+                    "aggregate_function must be 0 (AVERAGE), 1 (SUM), 2 (MIN), or 3 (MAX)",
+                ));
+            }
+        };
         let post_transform = match attr("post_transform", 0)? {
             0 => PostTransform::None,
             1 => PostTransform::Softmax,
@@ -297,7 +311,11 @@ impl Forest {
     }
 
     pub fn sums(&self) -> bool {
-        self.aggregate == 1
+        self.aggregate == Aggregation::Sum
+    }
+
+    pub fn aggregation(&self) -> Aggregation {
+        self.aggregate
     }
 
     pub fn post_transform(&self) -> PostTransform {
@@ -412,8 +430,8 @@ impl Kernel for Forest {
             _ => f64::MAX,
         };
         let initial = match self.aggregate {
-            2 => finite_max,
-            3 => -finite_max,
+            Aggregation::Min => finite_max,
+            Aggregation::Max => -finite_max,
             _ => 0.0,
         };
         let round = |value| match self.dtype {
@@ -432,23 +450,22 @@ impl Kernel for Forest {
                 let (target, weight) = self.leaf(root, sample)?;
                 let score = &mut scores[target];
                 *score = match self.aggregate {
-                    0 => round(*score + weight / self.roots.len() as f64),
-                    1 => round(*score + weight),
-                    2 => {
+                    Aggregation::Average => round(*score + weight / self.roots.len() as f64),
+                    Aggregation::Sum => round(*score + weight),
+                    Aggregation::Min => {
                         if weight < *score {
                             weight
                         } else {
                             *score
                         }
                     }
-                    3 => {
+                    Aggregation::Max => {
                         if weight > *score {
                             weight
                         } else {
                             *score
                         }
                     }
-                    _ => unreachable!("validated aggregate"),
                 };
             }
             match self.post_transform {

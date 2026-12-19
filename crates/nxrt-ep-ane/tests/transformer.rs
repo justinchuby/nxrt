@@ -205,6 +205,103 @@ fn strict_group_normalization_upgrade_executes_on_ane() -> Result<(), Box<dyn st
 
 #[test]
 #[ignore = "requires Apple Silicon, IOSurface access and NXRT_ANE_PLUGIN"]
+fn strict_ml_forest_preserves_fp16_root_order_and_sparse_targets_on_ane()
+-> Result<(), Box<dyn std::error::Error>> {
+    let provider = Arc::new(PluginExecutionProvider::new(
+        NativePluginSpec::host(
+            std::env::var("NXRT_ANE_PLUGIN")?.into(),
+            Some("ane".into()),
+            "ane",
+            "ane",
+            Default::default(),
+            HostPluginPlacement::Exclusive,
+        )?,
+        Arc::new(CpuExecutionProvider::new()?),
+    )?);
+    let mut g = Graph::new();
+    g.set_opset_import("ai.onnx.ml", 5);
+    let x = g.create_named_value("x", Float16, static_shape([2, 1]));
+    let y = g.create_named_value("y", Float16, static_shape([2, 2]));
+    g.set_inputs(vec![x]);
+    g.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes
+        .insert("n_targets".into(), Attribute::Int(2));
+    for (name, data) in [
+        ("tree_roots", vec![0, 1, 2]),
+        ("nodes_featureids", vec![0, 0, 0]),
+        ("nodes_truenodeids", vec![0, 1, 3]),
+        ("nodes_falsenodeids", vec![0, 2, 3]),
+        ("nodes_trueleafs", vec![1; 3]),
+        ("nodes_falseleafs", vec![1; 3]),
+        ("leaf_targetids", vec![0, 0, 1, 0]),
+    ] {
+        node.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    node.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Tensor(TensorData::from_raw(DataType::Uint8, vec![3], vec![0; 3])),
+    );
+    for (name, values) in [
+        ("nodes_splits", &[0.0, 0.5, 0.0][..]),
+        ("leaf_weights", &[2048.0, 1.0, 2.0, -2048.0][..]),
+    ] {
+        node.attributes.insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                Float16,
+                vec![values.len()],
+                values
+                    .iter()
+                    .flat_map(|&f| f16::from_f32(f).to_le_bytes())
+                    .collect(),
+            )),
+        );
+    }
+    let id = g.insert_node(node);
+    let x = Tensor::from_raw(
+        Float16,
+        vec![2, 1],
+        &[0.0, 1.0].map(f16::from_f32).map(f16::to_le_bytes).concat(),
+    )?;
+    for (aggregate, transform, expected) in [
+        (1, 0, [0.0, 0.0, 0.0, 2.0]),
+        (2, 0, [-2048.0, 65504.0, -2048.0, 2.0]),
+        (3, 0, [2048.0, -65504.0, 2048.0, 2.0]),
+        (1, 3, [f32::NAN, f32::NAN, 0.0, 1.0]),
+    ] {
+        let mut graph = g.clone();
+        graph
+            .node_mut(id)
+            .attributes_mut()
+            .insert("aggregate_function".into(), Attribute::Int(aggregate));
+        graph
+            .node_mut(id)
+            .attributes_mut()
+            .insert("post_transform".into(), Attribute::Int(transform));
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(provider.clone())
+            .option("opset_conversion", "strict")
+            .build()?;
+        assert!(session.execution_provider_fallback_report().is_none());
+        assert!(session.graph().nodes().values().all(is_plugin_fused_node));
+        let result = session.run(&[("x", &x)])?;
+        assert_eq!(result[0].shape, [2, 2]);
+        for (got, want) in result[0].as_bytes().chunks_exact(2).zip(expected) {
+            let got = f16::from_le_bytes(got.try_into().unwrap()).to_f32();
+            assert!(
+                got == want || (got.is_nan() && want.is_nan()),
+                "{aggregate}/{transform}: {got} != {want}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Apple Silicon, IOSurface access and NXRT_ANE_PLUGIN"]
 fn strict_ml_tree_ensemble_executes_on_ane() -> Result<(), Box<dyn std::error::Error>> {
     let provider = Arc::new(PluginExecutionProvider::new(
         NativePluginSpec::host(

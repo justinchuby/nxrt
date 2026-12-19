@@ -2,7 +2,7 @@
 
 use ane::{Graph as Builder, Tensor};
 use nxrt_ep_api::EpError;
-use nxrt_ep_ops::tree_ensemble::{Branch, Compare, Forest, PostTransform};
+use nxrt_ep_ops::tree_ensemble::{Aggregation, Branch, Compare, Forest, PostTransform};
 use nxrt_ir::ml_probit::{self, Binary, Unary};
 use nxrt_ir::{DataType, Node};
 use std::collections::HashMap;
@@ -22,27 +22,48 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
         return Err(error("TreeEnsemble requires ai.onnx.ml opset 5"));
     }
     let forest = Forest::parse(node).map_err(error)?;
-    let [root] = forest.roots() else {
-        return Err(error("TreeEnsemble on ANE currently supports one tree"));
-    };
-    if forest.dtype() != DataType::Float16 || forest.targets() != 1 || !forest.sums() {
+    if forest.dtype() != DataType::Float16 {
         return Err(error(
-            "TreeEnsemble on ANE currently supports FP16 SUM with one target",
+            "TreeEnsemble on ANE requires FP16 split and leaf tensors",
         ));
     }
+    let finite_max = half::f16::MAX.to_f32();
+    let initial = match forest.aggregation() {
+        Aggregation::Sum => 0.0,
+        Aggregation::Min => finite_max,
+        Aggregation::Max => -finite_max,
+        Aggregation::Average => {
+            return Err(error(
+                "TreeEnsemble AVERAGE needs wider intermediates than ANE FP16 MIL; use SUM/MIN/MAX or a provider preserving the AVERAGE rounding",
+            ));
+        }
+    };
+    let targets = forest.targets();
     // MIL materializes comparisons before the selects. Bound the total
     // straight-line expansion, including comparisons for membership sets.
     const MAX_PREDICATES: usize = 256;
-    let cost = forest.postorder().try_fold(0usize, |total, (_, split)| {
-        let predicates = match &split.compare {
-            Compare::Threshold(..) => 1,
-            Compare::Membership(values) => values.len(),
-        };
-        total.checked_add(predicates.checked_add(1)?)
-    });
+    const MAX_SCORE_CELLS: usize = 1 << 20;
+    let cost = forest
+        .postorder()
+        .try_fold(forest.roots().len(), |total, (_, split)| {
+            let predicates = match &split.compare {
+                Compare::Threshold(..) => 1,
+                Compare::Membership(values) => values.len(),
+            };
+            total.checked_add(predicates.checked_add(1)?)
+        });
     if cost.is_none_or(|cost| cost > MAX_PREDICATES) {
         return Err(error(format!(
             "TreeEnsemble on ANE exceeds the {MAX_PREDICATES}-predicate MIL budget; use a traversal-based EP"
+        )));
+    }
+    if cost
+        .and_then(|n| n.checked_mul(*batch))
+        .and_then(|n| n.checked_mul(targets))
+        .is_none_or(|cells| cells > MAX_SCORE_CELLS)
+    {
+        return Err(error(format!(
+            "TreeEnsemble batch, targets and selections exceed the {MAX_SCORE_CELLS}-cell MIL budget; use a smaller batch or a traversal-based EP"
         )));
     }
     let mut columns = HashMap::new();
@@ -59,8 +80,10 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
             Branch::Leaf(index) => match leaves.entry(index) {
                 std::collections::hash_map::Entry::Occupied(value) => Ok(*value.get()),
                 std::collections::hash_map::Entry::Vacant(slot) => {
-                    let (_, weight) = forest.leaves()[index];
-                    Ok(*slot.insert(scalar(weight)?))
+                    let (target, weight) = forest.leaves()[index];
+                    let mut row = vec![initial; targets];
+                    row[target] = weight as f32;
+                    Ok(*slot.insert(b.constant(&row, [1, targets]).map_err(error)?))
                 }
             },
         };
@@ -114,20 +137,34 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
         let missing = if split.missing { yes } else { no };
         results.insert(id, b.select(&is_nan, &missing, &value).map_err(error)?);
     }
-    let output = results
-        .get(root)
-        .ok_or_else(|| error("TreeEnsemble root was not lowered"))?;
-    let score = if output.shape() == [1, 1] && *batch != 1 {
-        b.tile(output, &[*batch, 1]).map_err(error)?
-    } else {
-        *output
-    };
-    // A one-tree SUM still accumulates into the schema's positive-zero seed.
-    let score = b.addition(&score, &scalar(0.0)?).map_err(error)?;
+    let mut score = b
+        .constant(&vec![initial; targets], [1, targets])
+        .map_err(error)?;
+    // Root order is observable for FP16 SUM. Ordered comparisons preserve
+    // the previous score on ties and ignore NaN weights for MIN/MAX.
+    for root in forest.roots() {
+        let value = results
+            .get(root)
+            .ok_or_else(|| error("TreeEnsemble root was not lowered"))?;
+        score = match forest.aggregation() {
+            Aggregation::Sum => b.addition(&score, value),
+            Aggregation::Min => b
+                .less_than(value, &score)
+                .and_then(|better| b.select(&better, value, &score)),
+            Aggregation::Max => b
+                .greater_than(value, &score)
+                .and_then(|better| b.select(&better, value, &score)),
+            Aggregation::Average => unreachable!("ANE rejects wider intermediate precision above"),
+        }
+        .map_err(error)?;
+    }
+    if score.shape() == [1, targets] && *batch != 1 {
+        score = b.tile(&score, &[*batch, 1]).map_err(error)?;
+    }
     match forest.post_transform() {
         PostTransform::None => Ok(score),
         PostTransform::Softmax => b.soft_max(&score, 1).map_err(error),
-        PostTransform::SoftmaxZero => {
+        PostTransform::SoftmaxZero if targets == 1 => {
             let cutoff = nxrt_ep_ops::score_transform::softmax_zero_f16_cutoff().to_f64();
             let positive = b.greater_than(&score, &scalar(cutoff)?).map_err(error)?;
             let negative = b.less_than(&score, &scalar(-cutoff)?).map_err(error)?;
@@ -145,6 +182,22 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
                 .select(&negative, &one, &scalar(f64::NAN)?)
                 .map_err(error)?;
             b.select(&positive, &one, &otherwise).map_err(error)
+        }
+        PostTransform::SoftmaxZero => {
+            let cutoff = nxrt_ep_ops::score_transform::softmax_zero_f16_cutoff().to_f64();
+            let cutoff = scalar(cutoff)?;
+            let negative_infinity = scalar(f64::NEG_INFINITY)?;
+            let zero = scalar(0.0)?;
+            (|| {
+                let masked = b.less_than_or_equal_to(&b.absolute(&score)?, &cutoff)?;
+                let logits = b.select(&masked, &negative_infinity, &score)?;
+                let maximum = b.reduction_maximum(&logits, &[-1])?;
+                let terms = b.exponent(&b.subtraction(&logits, &maximum)?)?;
+                let terms = b.select(&masked, &zero, &terms)?;
+                let total = b.reduction_sum(&terms, &[-1])?;
+                b.division(&terms, &total)
+            })()
+            .map_err(error)
         }
         PostTransform::Logistic => b.sigmoid(&score).map_err(error),
         PostTransform::Probit => ml_probit::lower(&mut ProbitMil(b), &score),
