@@ -107,8 +107,22 @@ impl Region {
                 let (padded, length, basis) = if let Ok(dft) = prev(id, "DFT") {
                     let r = prev(input(dft, 0)?, "Reshape")?;
                     let attr = |name| dft.attr(name).and_then(|a| a.as_int());
+                    let axis = if g.effective_opset(dft).is_some_and(|v| v >= 20) {
+                        if dft.attr("axis").is_some() {
+                            return Err(
+                                "DFT opset 20+ requires an axis input, not an attribute".into()
+                            );
+                        }
+                        match dft.inputs() {
+                            [_, _] => -2,
+                            [_, _, Some(axis)] if dims(g, *axis)?.is_empty() => ints(g, *axis)?[0],
+                            _ => return Err("expected an immutable scalar DFT axis".into()),
+                        }
+                    } else {
+                        attr("axis").ok_or("expected an explicit DFT axis")?
+                    };
                     if dims(g, input(dft, 0)?)?.last() != Some(&1)
-                        || attr("axis") != Some(-2)
+                        || axis != -2
                         || attr("onesided") != Some(1)
                         || attr("inverse").unwrap_or(0) != 0
                     {

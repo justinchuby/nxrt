@@ -49,8 +49,10 @@ variable pointing to trusted native code.
 
 - One or more computed outputs, statically shaped FP16 tensors of rank 1–4 with
   positive dimensions, standard ONNX opsets 13–29. Conv, MaxPool,
-  AveragePool, Concat, Add and Relu also accept the same signatures
-  starting at opset 7.
+  AveragePool, Concat, Add, Mul, Relu, LeakyRelu, Elu, HardSigmoid,
+  Softplus, Softsign and spatial GlobalAveragePool / GlobalMaxPool
+  (rank 3 or 4) accept the same signatures starting at opset 7.
+  HardSwish requires opset 14 or later.
 - MatMul with rank at least two, Add, Sub, Mul, Div, Pow, binary Max,
   Relu, Softmax, Sigmoid, unit-alpha Swish (opset 24+), Abs, Log, Sqrt,
   Transpose, Concat, NCHW Conv with
@@ -78,15 +80,23 @@ specializes to one. The default FP16 plugin admission contract stays separate.
 The in-process compiler needs full immutable weight payloads for Conv and
 constant projections. It does not obtain them through plugin shape metadata.
 
-The general FP32 specialization targets opset 18. The convolutional
-subset also accepts opsets 7–17. It supports spatial inference
+The FP32 compiler accepts supported signatures through opset 29.
+Clip requires two finite, ordered, immutable scalar bounds and maps
+the interval [0, 6] to ReLU6. The one-sided DFT region reads the
+axis input at opset 20 and later. The convolutional subset also
+accepts selected opset 7–17 signatures. It supports spatial inference
 BatchNormalization with four immutable channel vectors, padded MaxPool,
 GlobalAveragePool, axis-one Flatten and unit-coefficient Gemm with
 transposed immutable weights and optional channel bias. Single-output
-Dropout with only an activation input is an identity at opsets 7–11.
+inference Dropout supports the legacy ratio attribute at opsets 7–11
+and an optional immutable scalar ratio input at opset 12 and later.
 Training and non-spatial normalization are excluded.
 
-The ignored `strict_graph` test accepts `NXRT_ANE_PROTO_ITEMS` to configure
+The ignored `strict_graph` test upgrades the loaded graph in memory with
+the runtime version converter, then runs constant folding and standard
+operator fusion before ANE compilation. It reports the resulting opset
+and fails if conversion is unproven. The source file is unchanged.
+It accepts `NXRT_ANE_PROTO_ITEMS` to configure
 the loader's protobuf item limit for files with large repeated float
 fields. For example, the ONNX Model Zoo ResNet-18 v1 opset 8 file needs
 a higher bound than the loader default. Use `16000000` for that file.
