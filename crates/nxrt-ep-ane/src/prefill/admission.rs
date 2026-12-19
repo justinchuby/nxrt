@@ -216,7 +216,11 @@ impl Profile {
 
 impl Region {
     pub(super) fn from_graph(g: &Graph, node: &Node, rows: usize) -> Option<Self> {
-        let depth = usize::try_from(node.attr("K")?.as_int()?).ok()?;
+        let depth = if node.op_type == nxrt_ir::packed_matmul::HALF_OP {
+            Self::half_shape(node)?[1]
+        } else {
+            usize::try_from(node.attr("K")?.as_int()?).ok()?
+        };
         let mut shapes = vec![vec![rows, depth]];
         // Preserve optional bias positions in interleaved multi-projections.
         for slot in &node.inputs()[1..] {
@@ -570,6 +574,137 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn half_graph() -> (Graph, NodeId) {
+        let mut g = Graph::new();
+        g.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+        let x = g.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([128, 1024]));
+        let w = g.create_named_value("w", DataType::Float16, nxrt_ir::static_shape([512, 1024]));
+        let y = g.create_named_value("y", DataType::Float32, nxrt_ir::static_shape([128, 512]));
+        let mut op = Node::new(NodeId(0), HALF_OP, vec![Some(x), Some(w)], vec![y])
+            .with_domain(nxrt_ir::RUNTIME_DOMAIN);
+        op.attributes
+            .insert("shape".into(), Attribute::Ints(vec![512, 1024]));
+        op.attributes.insert(
+            "weight_dtype".into(),
+            Attribute::Int(DataType::Float16 as i64),
+        );
+        let id = g.insert_node(op);
+        (g, id)
+    }
+
+    fn bind_half(g: &mut Graph, id: NodeId) {
+        let w = g.node(id).inputs()[1].unwrap();
+        let mut bytes = vec![0; 512 * 1024 * 2];
+        for (i, row) in bytes.chunks_exact_mut(2048).enumerate() {
+            let offset = 2 * (1023 - i);
+            row[offset..offset + 2].copy_from_slice(&f16::ONE.to_le_bytes());
+        }
+        g.set_initializer(
+            w,
+            nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData {
+                name: None,
+                dtype: DataType::Float16,
+                dims: vec![512, 1024],
+                data: bytes.into(),
+                strings: Default::default(),
+            })),
+        );
+    }
+
+    #[test]
+    fn half_prefill_requires_native_storage_and_prices_the_original_bank() -> Result<()> {
+        let (mut g, id) = half_graph();
+        let mut p = Profile {
+            linear_prefill: true,
+            ..super::super::tests::profile()
+        };
+        let rows = NonZeroUsize::new(128).unwrap();
+        assert!(p.estimate_regions(&g, rows)?.is_empty());
+        bind_half(&mut g, id);
+        let estimates = p.estimate_regions(&g, rows)?;
+        assert_eq!(estimates.len(), 1);
+        assert_eq!(estimates[0].weight_bytes.get(), 1024 * 512 * 2);
+        assert_eq!(estimates[0].decode_saved_us, 0.);
+        assert!(p.estimate_regions(&g, NonZeroUsize::MIN)?.is_empty());
+        p.max_program_bytes = 1024 * 512 * 2 - 1;
+        assert!(p.estimate_regions(&g, rows)?.is_empty());
+        let shapes = [vec![2, 64, 1024], vec![512, 1024]];
+        assert_eq!(Region::parse(g.node(id), &shapes).unwrap().rows, 128);
+        assert!(Region::parse(g.node(id), &[vec![128, 1024], vec![1024, 512]]).is_none());
+        for (key, value) in [
+            ("weight_dtype", DataType::BFloat16 as i64),
+            ("output_dtype", DataType::Float16 as i64),
+            ("transpose", 1),
+        ] {
+            let mut node = g.node(id).clone();
+            node.attributes.insert(key.into(), Attribute::Int(value));
+            assert!(Region::parse(&node, &shapes).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Apple Neural Engine"]
+    fn half_prefill_uses_transposed_initializer_with_blockwise_enabled() -> Result<()> {
+        let (mut g, id) = half_graph();
+        bind_half(&mut g, id);
+        let node = g.node(id);
+        let provider = MixedPrecisionProvider::new(
+            Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+            Profile {
+                linear_prefill: true,
+                ..super::super::tests::profile()
+            },
+        )?
+        .with_blockwise_weights();
+        let mut kernel = provider.get_graph_kernel(
+            ep::GraphKernelRequest {
+                graph: &g,
+                node,
+                inputs: node.inputs(),
+                scope: ep::GraphKernelScope::Unscoped,
+                execution_resources: None,
+                initializer_resolver: None,
+            },
+            &[vec![128, 1024], vec![512, 1024]],
+            1,
+        )?;
+        kernel.set_constant_inputs(&[false, true]);
+        let data: Vec<_> = (0..128 * 1024).map(|i| (i % 251) as f32).collect();
+        let mut out = vec![f32::NAN; 128 * 512];
+        let x = TensorView::new(
+            ep::DevicePtr(data.as_ptr().cast()),
+            DataType::Float32,
+            &[128, 1024],
+            &[1024, 1],
+            DeviceId::cpu(),
+        );
+        let nxrt_ir::WeightRef::Inline(w) = g.initializer(node.inputs()[1].unwrap()).unwrap()
+        else {
+            unreachable!()
+        };
+        let bank = TensorView::new(
+            ep::DevicePtr(w.data.as_ptr().cast()),
+            DataType::Float16,
+            &[512, 1024],
+            &[1024, 1],
+            DeviceId::cpu(),
+        );
+        let y = TensorMut::new(
+            ep::DevicePtrMut(out.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[128, 512],
+            &[512, 1],
+            DeviceId::cpu(),
+        );
+        kernel.execute(&[x, bank], &mut [y])?;
+        assert_eq!(provider.counters().snapshot().1, 1);
+        for (i, &v) in out.iter().enumerate() {
+            assert_eq!(v, data[i / 512 * 1024 + 1023 - i % 512]);
+        }
+        Ok(())
     }
 
     fn linear_graph() -> (Graph, NodeId) {

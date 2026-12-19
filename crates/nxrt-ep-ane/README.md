@@ -205,7 +205,16 @@ Enable `Profile::linear_prefill` (probe flag `--ane-linear`) to include
 Float32 `BlockQuantizedMatMul` nodes with an immutable packed bank and
 optional Float32 vector bias. The EP applies bias while publishing valid
 rows from the output IOSurface, avoiding a separate pass over the output.
-Fused activation epilogues remain on the host. The EP uses the same geometry and resident-weight budget for offers
+Fused activation epilogues remain on the host.
+
+The same option admits `TransposedHalfMatMul` with Float32 ports and
+immutable Float16 weights in native `[N,K]` order. Compilation uses the
+retained initializer bytes directly. The input row must meet the IOSurface
+alignment requirement. BFloat16 and narrow outputs stay on the host.
+The cost model charges two resident bytes per weight and both activation
+transfers. Single-row calls retain the host provider's graph kernel.
+
+The EP uses the same geometry and resident-weight budget for offers
 and concrete dispatch. Both feature dimensions must fit the 8192-channel
 limit used by the lowering, with full blocks along K. A single row stays
 on the host or configured packed target. A small multi-row input can

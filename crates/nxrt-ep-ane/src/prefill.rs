@@ -1,4 +1,4 @@
-//! Explicit mixed-precision placement of packed linear and SwiGLU regions.
+//! Explicit mixed-precision placement of linear and SwiGLU regions.
 //! The supplied host EP retains ownership of the session and all unselected nodes.
 mod admission;
 mod calibration;
@@ -21,6 +21,7 @@ use half::f16;
 use nxrt_ep_api::{
     self as ep, ExecutionProvider, Kernel, KernelMatch, Result, TensorMut, TensorView, tensor::host,
 };
+use nxrt_ir::packed_matmul::{HALF_OP, half_metadata, half_output_dtype};
 use nxrt_ir::{
     Attribute, DataType, DeviceId, DeviceType, Graph, Node, Shape, TensorLayout,
     dequantize_packed::Format, graph_rewrite::OptimizationPass,
@@ -47,7 +48,7 @@ pub struct Profile {
     pub exact_prefill: Option<ExactPrefill>,
     /// Restrict mixed precision to large batches or include one-token decode.
     pub min_rows: std::num::NonZeroUsize,
-    /// Offer standalone and grouped packed projections for multi-row ANE execution.
+    /// Offer standalone FP16 and packed projections plus grouped packed banks for multi-row ANE execution.
     pub linear_prefill: bool,
     pub host_gflops: f64,
     /// Sustained throughput for banks sharing the same activation on the host.
@@ -115,6 +116,20 @@ impl Profile {
                 && residual::projection_inputs(n) == Some(2)
                 && n.inputs()[2].is_some_and(|id| g.value(id).dtype() == DataType::Float32)
                 && packed::candidate(g, &residual::plain(n));
+        }
+        if n.op_type == HALF_OP {
+            let [Some(x), Some(w)] = n.inputs() else {
+                return false;
+            };
+            return self.linear_prefill
+                && n.domain() == nxrt_ir::RUNTIME_DOMAIN
+                && n.overload.is_empty()
+                && g.effective_opset(n) == Some(1)
+                && g.is_constant_initializer(*w)
+                && g.value(*w).dtype() == DataType::Float16
+                && g.value(*x).dtype() == DataType::Float32
+                && matches!(n.outputs(),[Some(y)] if g.value(*y).dtype()==DataType::Float32)
+                && Region::half_shape(n).is_some();
         }
         candidate(g, n)
             || (self.linear_prefill && (packed::prefill_candidate(g, n) || multi::candidate(g, n)))
@@ -411,6 +426,7 @@ impl MixedPrecisionProvider {
 enum Operation {
     Multi(multi::Group),
     Linear(Format),
+    Half,
     SwiGlu { hidden: usize, formats: [Format; 3] },
 }
 impl Operation {
@@ -421,8 +437,15 @@ impl Operation {
             1 + bank
         }
     }
-    fn formats(&self) -> &[Format] {
+    fn bank_count(&self) -> usize {
         match self {
+            Self::Half => 1,
+            _ => self.packed_formats().len(),
+        }
+    }
+    fn packed_formats(&self) -> &[Format] {
+        match self {
+            Self::Half => &[],
             Self::Multi(group) => &group.formats,
             Self::Linear(f) => std::slice::from_ref(f),
             Self::SwiGlu { formats, .. } => formats,
@@ -477,18 +500,48 @@ impl Region {
 
     fn parameters(&self) -> usize {
         match self.op {
-            Operation::Multi(_) | Operation::Linear(_) => self.k * self.n,
+            Operation::Multi(_) | Operation::Linear(_) | Operation::Half => self.k * self.n,
             Operation::SwiGlu { hidden, .. } => hidden * (2 * self.k + self.n),
         }
     }
     fn max_width(&self) -> usize {
         let width = self.k.max(self.n);
         match self.op {
-            Operation::Multi(_) | Operation::Linear(_) => width,
+            Operation::Multi(_) | Operation::Linear(_) | Operation::Half => width,
             Operation::SwiGlu { hidden, .. } => width.max(hidden),
         }
     }
+    fn half_shape(node: &Node) -> Option<[usize; 2]> {
+        let ([n, k], dtype) = half_metadata(node).ok()?;
+        (dtype == DataType::Float16
+            && half_output_dtype(node).ok()? == DataType::Float32
+            && n.max(k) <= MAX_CHANNELS
+            && k.is_multiple_of(ane::DataType::Float32.aligned_row_stride(1))
+            && node
+                .attributes
+                .keys()
+                .all(|a| matches!(a.as_str(), "shape" | "weight_dtype" | "output_dtype")))
+        .then_some([n, k])
+    }
+
     fn parse(node: &Node, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.domain() == nxrt_ir::RUNTIME_DOMAIN && node.op_type == HALF_OP {
+            let [x, w] = shapes else {
+                return None;
+            };
+            let [n, k] = Self::half_shape(node)?;
+            let rows = packed::activation_rows(x, k)?;
+            if w.as_slice() != [n, k] || rows == 0 || rows > i32::MAX as usize {
+                return None;
+            }
+            rows.checked_mul(k.max(n))?.checked_mul(4)?;
+            return Some(Self {
+                rows,
+                k,
+                n,
+                op: Operation::Half,
+            });
+        }
         if node.domain() == nxrt_ir::RUNTIME_DOMAIN && node.op_type == multi::OP {
             return multi::Group::parse(node, shapes);
         }
@@ -607,8 +660,8 @@ impl Region {
             ));
         }
         let g = ane::Graph::new();
-        let formats = self.op.formats();
-        if weights.len() != formats.len() {
+        let formats = self.op.packed_formats();
+        if weights.len() != self.op.bank_count() {
             return Err(error(
                 "ANE projection weight count mismatch; rebuild the session",
             ));
@@ -652,6 +705,24 @@ impl Region {
                     .map(|(i, &n)| constant(i, 0..n, 0..self.k, [n, self.k]))
                     .collect::<Result<_>>()?,
             ),
+            Operation::Half => {
+                // The retained initializer already has the native [N,K] layout.
+                // Avoid allocating a second decoded bank during compilation.
+                let bytes = &weights[0];
+                if bytes.len() != self.n * self.k * 2 {
+                    return Err(error(format!(
+                        "expected {} bytes for FP16 projection [{},{}], got {}. Check initializer storage",
+                        self.n * self.k * 2,
+                        self.n,
+                        self.k,
+                        bytes.len()
+                    )));
+                }
+                Constants::Linear(vec![
+                    g.constant_with_bytes(bytes, [self.n, self.k], ane::DataType::Float16)
+                        .map_err(error)?,
+                ])
+            }
             Operation::Linear(_) => {
                 Constants::Linear(vec![constant(0, 0..self.n, 0..self.k, [self.n, self.k])?])
             }
@@ -683,7 +754,7 @@ impl Region {
             // The binding's linear operator only accepts literal constants.
             // A constexpr weight requires an explicit transposed RHS matmul.
             let project = |x: &ane::Tensor, w: &ane::Tensor, index: usize| {
-                if blockwise && formats[index] == Format::Q4_0 {
+                if blockwise && formats.get(index) == Some(&Format::Q4_0) {
                     g.matrix_multiplication(x, w, false, true)
                 } else {
                     g.linear(x, w, None)
@@ -1793,6 +1864,9 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         transform,
                         post: norm::Post::compile(self.host.as_ref(), req.node, shapes)?,
                     }))
+                } else if req.node.op_type == HALF_OP {
+                    self.host
+                        .get_graph_kernel(ep::GraphKernelRequest { ..req }, shapes, v)
                 } else {
                     self.host.get_kernel(req.node, shapes, v)
                 }
@@ -1800,7 +1874,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
             if let Some(region) = Region::parse(req.node, shapes)
                 && self.profile.select(req.node, &region)
             {
-                let banks: Arc<[_]> = (0..region.op.formats().len())
+                let banks: Arc<[_]> = (0..region.op.bank_count())
                     .map(|i| retained(&req, region.op.weight_slot(i)))
                     .collect::<Result<_>>()?;
                 let key = BankKey::new(&region, &banks);
