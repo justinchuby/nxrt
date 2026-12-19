@@ -1124,6 +1124,10 @@ from raw scores before the Float32 post-transform and gathers labels without
 narrowing. The two-label single-margin layout uses a zero label threshold and
 returns complementary margins, or paired sigmoid scores for `LOGISTIC`.
 That layout does not support `PROBIT`. Managed string labels require another provider.
+Under the same device, precision, and dtype constraints, QNN also lowers
+direct (zero-support-vector) `SVMClassifier`. It applies the legacy binary
+threshold to raw scores only when probability attributes are absent, before
+any score transform. Support-vector voting and calibration are not lowered.
 QNN lowers static `LinearRegressor` and `SVMRegressor` on Adreno in
 user-provided precision mode. Inputs may be Float32 or Int32; projection and
 score transforms stay Float32. Support-vector kernels compute each `LINEAR`,

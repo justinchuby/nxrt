@@ -1,9 +1,8 @@
 //! Lower ONNX ML classifiers without narrowing integer labels.
 
 use nxrt_ir::{
-    DataType, Graph, Node,
-    linear_classifier::{Attributes, Labels},
-    linear_regressor::Transform,
+    DataType, Graph, Node, linear_classifier, linear_classifier::Labels,
+    linear_regressor::Transform, svm_classifier,
 };
 
 use super::{
@@ -18,6 +17,91 @@ use crate::ffi::{QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64
 use crate::runtime::QnnRuntime;
 use crate::shared_context::QuantEncoding;
 
+pub(super) fn matches(node: &Node) -> bool {
+    node.domain() == linear_classifier::DOMAIN
+        && matches!(
+            node.op_type.as_str(),
+            linear_classifier::OP | svm_classifier::OP
+        )
+}
+
+#[derive(Clone, Copy)]
+enum Decision {
+    Ordered,
+    Threshold {
+        comparison: &'static str,
+        value: f64,
+    },
+    Margin,
+}
+
+struct Classification<'a> {
+    labels: Labels<'a>,
+    weights: &'a [f32],
+    biases: Option<&'a [f32]>,
+    scored: usize,
+    transform: Transform,
+    decision: Decision,
+}
+
+impl<'a> Classification<'a> {
+    fn parse(node: &'a Node, width: usize) -> std::result::Result<Self, String> {
+        if node.op_type == svm_classifier::OP {
+            let attrs = svm_classifier::Attributes::parse(node)?;
+            if attrs.supports != 0 {
+                return Err("QNN supports direct SVMClassifier coefficients only; choose a provider supporting support-vector voting and its accumulation precision".into());
+            }
+            let decision = if attrs.classes() == 2 && attrs.probability.is_none() {
+                if attrs.coefficients.iter().all(|&weight| weight >= 0.0) {
+                    Decision::Threshold {
+                        comparison: "ElementWiseGreaterEqual",
+                        value: 0.5,
+                    }
+                } else {
+                    Decision::Threshold {
+                        comparison: "ElementWiseGreater",
+                        value: 0.0,
+                    }
+                }
+            } else {
+                Decision::Ordered
+            };
+            Ok(Self {
+                labels: attrs.labels,
+                weights: attrs.coefficients,
+                biases: Some(&attrs.rho[..1]),
+                scored: attrs.classes(),
+                transform: attrs.transform,
+                decision,
+            })
+        } else {
+            let attrs = linear_classifier::Attributes::parse(node)?;
+            let scored = attrs.scored_classes.unwrap_or(
+                if attrs.classes() == 2 && attrs.coefficients.len() == width {
+                    1
+                } else {
+                    attrs.classes()
+                },
+            );
+            if scored == 1 && matches!(attrs.transform, Transform::Probit) {
+                return Err("one-margin PROBIT is undefined; supply two explicit score rows or select a compatible score transform".into());
+            }
+            Ok(Self {
+                labels: attrs.labels,
+                weights: attrs.coefficients,
+                biases: attrs.intercepts,
+                scored,
+                transform: attrs.transform,
+                decision: if scored == 1 {
+                    Decision::Margin
+                } else {
+                    Decision::Ordered
+                },
+            })
+        }
+    }
+}
+
 pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<LoweredUnit> {
     let backend = runtime.backend();
     let unsupported = |reason: String| QnnError::UnsupportedOp {
@@ -29,7 +113,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     };
     if !matches!(graph.effective_opset(node), Some(1..=5)) || !node.overload.is_empty() {
         return Err(unsupported(
-            "use the standard ML LinearClassifier schema under ML import 1 through 5".into(),
+            "use a standard ML classifier schema under ML import 1 through 5".into(),
         ));
     }
     if backend != QnnBackendKind::Gpu
@@ -38,20 +122,6 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         return Err(unsupported(
             "Float32 classification requires Adreno in user-provided precision mode; choose that mode or another provider".into(),
         ));
-    }
-    let attrs = Attributes::parse(node).map_err(unsupported)?;
-    let Labels::Ints(labels) = attrs.labels else {
-        return Err(unsupported(
-            "use Int64 class labels or a provider supporting managed strings".into(),
-        ));
-    };
-    // The ordered winner scan expands into a fixed number of operations per class.
-    const MAX_CLASSES: usize = 32;
-    if labels.len() > MAX_CLASSES {
-        return Err(unsupported(format!(
-            "QNN ordered classification supports up to {MAX_CLASSES} classes, got {}; choose another provider for larger class tables",
-            labels.len()
-        )));
     }
     let ([Some(input)], [Some(label_output), Some(score_output)]) = (node.inputs(), node.outputs())
     else {
@@ -67,27 +137,30 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             )));
         }
     };
-    let classes = labels.len() as u32;
-    let scored = attrs.scored_classes.unwrap_or(
-        if classes == 2 && attrs.coefficients.len() == width as usize {
-            1
-        } else {
+    let attrs = Classification::parse(node, width as usize).map_err(unsupported)?;
+    let Labels::Ints(labels) = attrs.labels else {
+        return Err(unsupported(
+            "use Int64 class labels or a provider supporting managed strings".into(),
+        ));
+    };
+    // The ordered winner scan expands into a fixed number of operations per class.
+    const MAX_CLASSES: usize = 32;
+    if labels.len() > MAX_CLASSES {
+        return Err(unsupported(format!(
+            "QNN ordered classification supports up to {MAX_CLASSES} classes, got {}; choose another provider for larger class tables",
             labels.len()
-        },
-    );
+        )));
+    }
+    let classes = labels.len() as u32;
+    let scored = attrs.scored;
     if batch == 0
         || width == 0
         || (scored != labels.len() && !(classes == 2 && scored == 1))
-        || (width as usize).checked_mul(scored) != Some(attrs.coefficients.len())
+        || (width as usize).checked_mul(scored) != Some(attrs.weights.len())
     {
         return Err(unsupported(format!(
             "bind nonempty feature rows and {width} coefficients per score row; supply one row per class or one margin for two classes"
         )));
-    }
-    if scored == 1 && matches!(attrs.transform, Transform::Probit) {
-        return Err(unsupported(
-            "one-margin PROBIT is undefined; supply two explicit score rows or select a compatible score transform".into(),
-        ));
     }
     let scored = scored as u32;
     let x_dtype = match graph.value(*input).dtype() {
@@ -95,7 +168,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         DataType::Int32 => QNN_DATATYPE_INT_32,
         dtype => {
             return Err(unsupported(format!(
-                "Adreno LinearClassifier supports Float32 or Int32 features, got {dtype:?}; choose another provider for that input dtype"
+                "Adreno classification supports Float32 or Int32 features, got {dtype:?}; choose another provider for that input dtype"
             )));
         }
     };
@@ -120,14 +193,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     }
 
     let f32_dtype = QNN_DATATYPE_FLOAT_32;
-    let mut lower = ScoreOps::new(
-        node,
-        backend,
-        "linear_classifier",
-        f32_dtype,
-        batch,
-        classes,
-    );
+    let mut lower = ScoreOps::new(node, backend, "ml_classifier", f32_dtype, batch, classes);
     let mut x = LoweredTensor::OnnxValue {
         value_id: *input,
         data_type: x_dtype,
@@ -146,13 +212,17 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         &lower,
         "weights",
         vec![scored, width],
-        attrs.coefficients,
+        attrs.weights,
         &unsupported,
     )?;
     let mut scores = lower.internal(f32_dtype, batch, scored);
     projection(&mut lower, x, weights, scores.clone());
-    if let Some(bias) = attrs.intercepts {
-        let bias = lower.constant("bias".into(), scored, bias.iter().map(|&v| f64::from(v)));
+    if let Some(bias) = attrs.biases {
+        let bias = lower.constant(
+            "bias".into(),
+            bias.len() as u32,
+            bias.iter().map(|&v| f64::from(v)),
+        );
         scores = lower.internal_op(
             "ElementWiseAdd",
             vec![scores, bias],
@@ -162,7 +232,8 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         );
     }
 
-    let margin_zero = (scored == 1).then(|| lower.constant("zero".into(), 1, [0.0]));
+    let margin_zero =
+        matches!(attrs.decision, Decision::Margin).then(|| lower.constant("zero".into(), 1, [0.0]));
     let index = if let Some(zero) = &margin_zero {
         let positive = lower.compare("ElementWiseGreater", scores.clone(), zero.clone());
         let one = index_constant(&lower, 1, vec![1, 1]);
@@ -176,7 +247,13 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         );
         flatten_indices(&mut lower, column, batch)
     } else {
-        first_max(&mut lower, scores.clone(), classes as i32, batch)
+        first_max(
+            &mut lower,
+            scores.clone(),
+            classes as i32,
+            batch,
+            attrs.decision,
+        )
     };
     let table = LoweredTensor::StaticConstant {
         name: lower.name("labels"),
@@ -255,6 +332,7 @@ fn first_max(
     scores: LoweredTensor,
     classes: i32,
     batch: u32,
+    decision: Decision,
 ) -> LoweredTensor {
     let f32_dtype = QNN_DATATYPE_FLOAT_32;
     let i32_dtype = QNN_DATATYPE_INT_32;
@@ -278,7 +356,7 @@ fn first_max(
             gather_axis(1),
         );
         let better = lower.compare("ElementWiseGreater", score.clone(), best_score.clone());
-        if column + 1 < classes {
+        if column + 1 < classes || matches!(decision, Decision::Threshold { .. }) {
             best_score = lower.internal_op(
                 "ElementWiseSelect",
                 vec![better.clone(), score, best_score],
@@ -291,6 +369,18 @@ fn first_max(
         best_index = lower.internal_op(
             "ElementWiseSelect",
             vec![better, index, best_index],
+            i32_dtype,
+            1,
+            Vec::new(),
+        );
+    }
+    if let Decision::Threshold { comparison, value } = decision {
+        let threshold = lower.constant("label_threshold".into(), 1, [value]);
+        let force_second = lower.compare(comparison, best_score, threshold);
+        let second = index_constant(lower, 1, vec![1, 1]);
+        best_index = lower.internal_op(
+            "ElementWiseSelect",
+            vec![force_second, second, best_index],
             i32_dtype,
             1,
             Vec::new(),

@@ -332,6 +332,71 @@ fn ml_linear_classifier_converts_and_selects_exact_labels_on_adreno() {
 
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_svm_direct_classifier_converts_and_keeps_raw_label_threshold_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = add_val(&mut graph, "x", DataType::Float32, &[2, 1]);
+    let labels = add_val(&mut graph, "labels", DataType::Int64, &[2]);
+    let scores = add_val(&mut graph, "scores", DataType::Float32, &[2, 2]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![labels, scores]);
+    let mut node = Node::new(
+        NodeId(0),
+        "SVMClassifier",
+        vec![Some(x)],
+        vec![labels, scores],
+    );
+    node.set_domain("ai.onnx.ml");
+    node.attributes.extend([
+        ("coefficients".into(), Attribute::Floats(vec![1.0, 0.0])),
+        ("rho".into(), Attribute::Floats(vec![0.25])),
+        (
+            "classlabels_ints".into(),
+            Attribute::Ints(vec![i64::MAX, i64::MIN]),
+        ),
+        (
+            "post_transform".into(),
+            Attribute::String("LOGISTIC".into()),
+        ),
+    ]);
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    let nodes = session.graph().nodes();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        compiled_qnn_backend(nodes.values().next().unwrap()),
+        Some(backend)
+    );
+    let x = Tensor::from_f32(&[2, 1], &[0.0, 0.25]).unwrap();
+    let output = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(output[0].shape, [2]);
+    assert_eq!(output[1].shape, [2, 2]);
+    assert_eq!(
+        output[0].as_bytes(),
+        [i64::MAX, i64::MIN].map(i64::to_le_bytes).concat()
+    );
+    for (actual, raw) in output[1]
+        .to_vec_f32()
+        .into_iter()
+        .zip([0.25f32, 0.25, 0.5, 0.25])
+    {
+        assert!((actual - 1.0 / (1.0 + (-raw).exp())).abs() < 1e-5);
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
 fn ml_linear_regressor_converts_and_runs_without_host_fallback_on_adreno() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::{InferenceSession, Tensor};

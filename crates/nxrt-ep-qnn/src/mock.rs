@@ -3038,6 +3038,94 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_svm_direct_classifier_uses_legacy_binary_threshold_before_post_transform() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let class0 = i64::MAX - 1;
+        let class1 = i64::MIN + 7;
+        let x = Tensor::from_f32(&[3, 1], &[0.0, 0.25, -1.0]).unwrap();
+        for (second_weight, bias, probability_attrs, winners) in [
+            (0.0, 0.25, false, [class0, class1, class1]),
+            (-1.0, 0.0, false, [class0, class1, class1]),
+            (0.0, 0.25, true, [class0, class0, class1]),
+        ] {
+            let mut graph = Graph::new();
+            graph.set_opset_import("ai.onnx.ml", 1);
+            let features = add_val(&mut graph, "x", DataType::Float32, &[3, 1]);
+            let labels = add_val(&mut graph, "labels", DataType::Int64, &[3]);
+            let scores = add_val(&mut graph, "scores", DataType::Float32, &[3, 2]);
+            graph.set_inputs(vec![features]);
+            graph.set_outputs(vec![labels, scores]);
+            let mut node = Node::new(
+                NodeId(0),
+                "SVMClassifier",
+                vec![Some(features)],
+                vec![labels, scores],
+            );
+            node.set_domain("ai.onnx.ml");
+            node.attributes.extend([
+                (
+                    "coefficients".into(),
+                    Attribute::Floats(vec![1.0, second_weight]),
+                ),
+                ("rho".into(), Attribute::Floats(vec![bias])),
+                (
+                    "classlabels_ints".into(),
+                    Attribute::Ints(vec![class0, class1]),
+                ),
+                (
+                    "post_transform".into(),
+                    Attribute::String("LOGISTIC".into()),
+                ),
+            ]);
+            if probability_attrs {
+                node.attributes
+                    .insert("prob_a".into(), Attribute::Floats(vec![1.0]));
+                node.attributes
+                    .insert("prob_b".into(), Attribute::Floats(vec![0.0]));
+            }
+            graph.insert_node(node);
+            let mut cpu = InferenceSession::builder()
+                .model_graph(graph.clone(), Default::default())
+                .option("opset_conversion", "off")
+                .build()
+                .unwrap();
+            let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+            let mut qnn = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(qnn.graph().opset_import("ai.onnx.ml"), Some(5));
+            let nodes = qnn.graph().nodes();
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(
+                crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+                Some(QnnBackendKind::Gpu)
+            );
+            let actual = qnn.run(&[("x", &x)]).unwrap();
+            let expected = cpu.run(&[("x", &x)]).unwrap();
+            assert_eq!(actual[0].shape, [3]);
+            assert_eq!(actual[1].shape, [3, 2]);
+            assert_eq!(actual[0].as_bytes(), winners.map(i64::to_le_bytes).concat());
+            assert_eq!(actual[0].as_bytes(), expected[0].as_bytes());
+            for (actual, expected) in actual[1]
+                .to_vec_f32()
+                .into_iter()
+                .zip(expected[1].to_vec_f32())
+            {
+                assert!((actual - expected).abs() <= 1e-6, "{actual} != {expected}");
+            }
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
     fn ml_regression_converts_and_runs_without_narrowing_on_adreno() {
         use nxrt_session::{InferenceSession, Tensor};
 
