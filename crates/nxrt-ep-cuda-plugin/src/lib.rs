@@ -36,6 +36,9 @@
 //! device-resident dynamically sized `Unique` outputs and governed workspace.
 
 #[cfg(feature = "cuda")]
+mod native_cold_pool;
+
+#[cfg(feature = "cuda")]
 mod cuda_impl {
     use std::ffi::c_void;
     use std::ptr;

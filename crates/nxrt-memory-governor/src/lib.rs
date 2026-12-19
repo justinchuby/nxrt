@@ -543,6 +543,7 @@ impl LeaseLedger {
         tier: Tier,
         bytes: u64,
         role: MemoryRole,
+        physical_ceiling: u64,
     ) -> Result<(), MemoryError> {
         let _gate = self.claim_gate(tier);
         let index = tier.index();
@@ -560,7 +561,9 @@ impl LeaseLedger {
             requested: bytes,
             reason: "mapped-growth capacity conversion overflows tier usage",
         })?;
-        let limit = self.limits[index].load(Ordering::Acquire);
+        let limit = self.limits[index]
+            .load(Ordering::Acquire)
+            .min(physical_ceiling);
         if next.saturating_add(reserved - bytes) > limit {
             return Err(MemoryError::TierExhausted {
                 tier: tier.name(),
@@ -626,6 +629,7 @@ pub struct MappedPhysicalCapacityToken {
     role: MemoryRole,
     owner_id: usize,
     remaining: u64,
+    physical_ceiling: u64,
 }
 
 impl MappedPhysicalCapacityToken {
@@ -650,7 +654,7 @@ impl MappedPhysicalCapacityToken {
             });
         }
         self.ledger
-            .consume_mapped_growth(self.tier, bytes, self.role)?;
+            .consume_mapped_growth(self.tier, bytes, self.role, self.physical_ceiling)?;
         self.remaining -= bytes;
         Ok(())
     }
@@ -1198,6 +1202,7 @@ impl MappedGrowthAuthority {
                 role: requester.role(),
                 owner_id: Arc::as_ptr(&requester.inner) as usize,
                 remaining: physical_reserved,
+                physical_ceiling: u64::MAX,
             },
             unassigned_bytes: 0,
             transferred_bytes: 0,
@@ -1974,6 +1979,12 @@ pub trait MemoryGovernor {
     /// only when they deliberately share one physical-memory ledger.
     fn authority_id(&self, tier: Tier) -> MemoryAuthorityId;
 
+    /// Configured physical ceiling, before deducting usage or pending grants.
+    /// A delegated allocator must not infer this from available capacity.
+    fn configured_byte_limit(&self, _tier: Tier) -> Option<u64> {
+        None
+    }
+
     /// Optional authority/tier pressure capability. Return clones of one stable
     /// registry per tier, using the same books as reserve and every granted
     /// lease's grow/sibling accounting. None means
@@ -2163,6 +2174,10 @@ impl LedgerGovernor {
 }
 
 impl MemoryGovernor for LedgerGovernor {
+    fn configured_byte_limit(&self, tier: Tier) -> Option<u64> {
+        Some(self.ledger.limit(tier))
+    }
+
     fn pressure_registry(&self, tier: Tier) -> Option<PressureRegistry> {
         Some(self.ledger.pressure_registry(tier))
     }

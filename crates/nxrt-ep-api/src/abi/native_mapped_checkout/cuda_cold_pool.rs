@@ -1,0 +1,248 @@
+use super::*;
+use crate::abi::code::{NativeCodeImage, NativeCodePin};
+use nxrt_memory_api::{
+    AllocationReleaseOutcome, DeviceAllocator, DeviceKey, MemoryError, MemoryRole,
+};
+use nxrt_memory_governor::{
+    ProcessMemoryManager, RegisteredMemoryAuthority, RegisteredMemoryContext,
+    RegisteredMemoryHolder, RegisteredMemoryMechanism,
+};
+use std::{
+    fmt,
+    io::Write,
+    path::Path,
+    ptr::NonNull,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+struct Factory {
+    handle: NonNull<c_void>,
+    scope: NativeMappedScopeV1,
+    release: ReleaseCudaColdPoolV1,
+    device: DeviceKey,
+    _code: NativeCodePin,
+}
+
+// SAFETY: this Native factory synchronizes independent callbacks and the
+// library stays loaded until its factory's final release returns.
+unsafe impl Send for Factory {}
+unsafe impl Sync for Factory {}
+
+impl fmt::Debug for Factory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Native CUDA cold pool")
+            .field("device", &self.device)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Factory {
+    fn drop(&mut self) {
+        unsafe { (self.release)(self.handle.as_ptr(), &self.scope) };
+    }
+}
+
+impl DeviceAllocator for Factory {
+    fn allocate(&self, bytes: usize, _: usize) -> std::result::Result<NonNull<u8>, MemoryError> {
+        Err(MemoryError::InvalidRequest {
+            tier: "device",
+            requested: bytes as u64,
+            reason: "this registered CUDA allocator accepts only its enrolled Native cold checkout",
+        })
+    }
+
+    unsafe fn release(&self, _: NonNull<u8>, _: usize, _: usize) -> AllocationReleaseOutcome {
+        AllocationReleaseOutcome::failed("release this CUDA handle by its Native owner receipt")
+    }
+
+    fn device(&self) -> DeviceKey {
+        self.device
+    }
+}
+
+/// Retires only the context and mechanism established by this bootstrap, not
+/// the surrounding authority/holder. A mapped-pool owner retains it until
+/// disposal, so this cleanup runs after the pool's binding and lease drop.
+#[derive(Debug)]
+struct Registration {
+    manager: ProcessMemoryManager,
+    context: RegisteredMemoryContext,
+    mechanism: Option<RegisteredMemoryMechanism>,
+    _factory: Arc<Factory>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let result = (|| {
+            if let Some(mechanism) = &self.mechanism {
+                self.manager.retire(mechanism)?;
+                self.manager.remove_mechanism(mechanism)?;
+            }
+            self.manager.remove_provider_context(&self.context)
+        })();
+        if let Err(error) = result {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "Native CUDA cold pool could not retire its registration: {error}; retain the original context until its owners are settled"
+            );
+        }
+    }
+}
+
+/// Explicit opt-in Native factory for one actual CUDA physical granule. It
+/// owns the real provider context and cannot allocate through ordinary V1.
+pub struct CudaHostFundedColdPool {
+    checkout: NativeMappedCheckout,
+    request: NativeMappedRequestV1,
+}
+
+impl CudaHostFundedColdPool {
+    /// # Safety
+    /// `path` must select a trusted CUDA Native plugin. It must implement the
+    /// cold bootstrap contract on the device selected by `authority`.
+    pub unsafe fn open(
+        path: &Path,
+        manager: &ProcessMemoryManager,
+        authority: &RegisteredMemoryAuthority,
+        holder: &RegisteredMemoryHolder,
+        enable_lending: bool,
+    ) -> Result<Self> {
+        if !enable_lending {
+            return Err(failure(
+                "create CUDA pool",
+                "explicitly enable lending for the Native cold factory",
+            ));
+        }
+        manager
+            .validate_mapped_pool_authority(authority, holder)
+            .map_err(host_error)?;
+        let device = authority.device();
+        let library = unsafe { libloading::Library::new(path) }.map_err(|error| {
+            failure(
+                "open CUDA factory",
+                &format!("cannot load {}: {error}", path.display()),
+            )
+        })?;
+        // Resolve every required slot before creating the provider context.
+        // Never fall back to a governed V1 factory for this explicit route.
+        let create =
+            unsafe { load::<CreateCudaColdPoolV1>(&library, CREATE_CUDA_COLD_POOL_SYMBOL) }?;
+        let enroll =
+            unsafe { load::<EnrollCudaColdPoolV1>(&library, ENROLL_CUDA_COLD_POOL_SYMBOL) }?;
+        let release =
+            unsafe { load::<ReleaseCudaColdPoolV1>(&library, RELEASE_CUDA_COLD_POOL_SYMBOL) }?;
+        let query = unsafe {
+            load::<QueryNativeMappedCheckoutV1>(&library, NATIVE_MAPPED_CHECKOUT_V1_SYMBOL)
+        }?;
+        // The last cold-factory release may defer VA/context cleanup until a
+        // capture drains, so the callback image must remain resident.
+        let code = NativeCodeImage::new(library).retain_for_callback()?;
+        static NEXT_ENROLLMENT: AtomicU64 = AtomicU64::new(1);
+        let authority_stamp = NEXT_ENROLLMENT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| {
+                failure(
+                    "create CUDA pool",
+                    "enrollment generations are exhausted; restart the process",
+                )
+            })?;
+        let mut bootstrap = CudaColdPoolBootstrapV1::query();
+        let status = unsafe { create(device.index, authority_stamp, &mut bootstrap) };
+        let factory = NonNull::new(bootstrap.factory).map(|handle| {
+            Arc::new(Factory {
+                handle,
+                scope: bootstrap.scope,
+                release,
+                device,
+                _code: code,
+            })
+        });
+        if status != 0 {
+            return Err(status_error("reserve CUDA pool", status));
+        }
+        let factory = factory
+            .ok_or_else(|| failure("reserve CUDA pool", "provider returned no factory owner"))?;
+        if bootstrap.version != NATIVE_MAPPED_CHECKOUT_V1_VERSION
+            || bootstrap.struct_size != size_of::<CudaColdPoolBootstrapV1>() as u32
+            || !bootstrap.scope.is_valid()
+            || bootstrap.scope.authority_generation != authority_stamp
+            || bootstrap.request.allocation == 0
+            || bootstrap.request.allocation_generation == 0
+            || bootstrap.request.offset != 0
+            || bootstrap.request.bytes == 0
+        {
+            return Err(failure(
+                "reserve CUDA pool",
+                "provider returned an invalid reservation or different enrollment generation",
+            ));
+        }
+        let context = manager
+            .register_provider_context(device, "Native CUDA cold pool context", factory.clone())
+            .map_err(|error| host_error(error.into()))?;
+        let mut registration = Registration {
+            manager: manager.clone(),
+            context,
+            mechanism: None,
+            _factory: factory.clone(),
+        };
+        let mechanism = manager
+            .register_allocator(
+                &registration.context,
+                authority,
+                "Native CUDA cold pool allocator",
+                factory.clone(),
+            )
+            .map_err(host_error)?;
+        registration.mechanism = Some(mechanism.clone());
+        let registration = Arc::new(registration);
+        let binding = manager.bind_registered(&mechanism).map_err(host_error)?;
+        let pool = Arc::new(
+            binding
+                .register_mapped_pool(holder, MemoryRole::KvCache, bootstrap.request.bytes)
+                .map_err(host_error)?,
+        );
+        let status = unsafe { enroll(factory.handle.as_ptr(), &bootstrap.scope) };
+        if status != 0 {
+            return Err(status_error("enroll CUDA pool", status));
+        }
+        let checkout = unsafe {
+            NativeMappedCheckout::negotiate(
+                factory.handle.as_ptr(),
+                Some(query),
+                bootstrap.scope,
+                pool,
+                registration.clone(),
+            )
+        }?
+        .ok_or_else(|| {
+            failure(
+                "enroll CUDA pool",
+                "enrolled provider refused the Native checkout protocol",
+            )
+        })?;
+        Ok(Self {
+            checkout,
+            request: bootstrap.request,
+        })
+    }
+
+    pub fn request(&self) -> NativeMappedRequestV1 {
+        self.request
+    }
+
+    pub fn checkout(&self, request: NativeMappedRequestV1) -> Result<NativeMappedResult> {
+        self.checkout.checkout(request)
+    }
+}
+
+unsafe fn load<T: Copy>(library: &libloading::Library, name: &[u8]) -> Result<T> {
+    unsafe { library.get::<T>(name) }
+        .map(|slot| *slot)
+        .map_err(|error| {
+            let name = String::from_utf8_lossy(&name[..name.len() - 1]);
+            failure(
+                "open CUDA factory",
+                &format!("{name} unavailable: {error}; select a Native cold-checkout plugin build"),
+            )
+        })
+}

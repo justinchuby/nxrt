@@ -2468,31 +2468,8 @@ fn validate_capacity_request(
             "allocation alignment must be a non-zero power of two",
         ));
     }
-    let delegated_bytes = authority
-        .process_delegations
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&request.tier)
-        .map(|lease| lease.bytes);
-    if let (Some(delegated), Some(governor)) = (delegated_bytes, authority.governor.as_ref()) {
-        let used = governor.used(request.tier);
-        let oversubscribed = governor.oversubscribed_bytes(request.tier);
-        let local_extent = used.checked_add(governor.available(request.tier)).ok_or(
-            MemoryError::InvalidRequest {
-                tier: request.tier.name(),
-                requested: request.authority_reserve_bytes,
-                reason: "the local authority extent overflows its byte counter",
-            },
-        )?;
-        if oversubscribed != 0 || local_extent > delegated {
-            return Err(AllocationTransactionError::StaleProcessDelegation {
-                authority: authority.id,
-                tier: request.tier,
-                delegated,
-                local_extent: local_extent.saturating_add(oversubscribed),
-            });
-        }
-    }
+    let delegated_bytes =
+        validate_process_delegation(authority, request.tier, request.authority_reserve_bytes)?;
     match request.charge_mode {
         AllocationChargeMode::Managed if authority.governor.is_none() => {
             Err(AllocationTransactionError::MissingGovernor(authority.id))
@@ -2520,6 +2497,39 @@ fn validate_capacity_request(
         }
         _ => Ok(()),
     }
+}
+
+fn validate_process_delegation(
+    authority: &AuthorityRecord,
+    tier: Tier,
+    requested: u64,
+) -> Result<Option<u64>, AllocationTransactionError> {
+    let delegated_bytes = authority
+        .process_delegations
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&tier)
+        .map(|lease| lease.bytes);
+    if let (Some(delegated), Some(governor)) = (delegated_bytes, authority.governor.as_ref()) {
+        let used = governor.used(tier);
+        let oversubscribed = governor.oversubscribed_bytes(tier);
+        let local_extent =
+            used.checked_add(governor.available(tier))
+                .ok_or(MemoryError::InvalidRequest {
+                    tier: tier.name(),
+                    requested,
+                    reason: "the local authority extent overflows its byte counter",
+                })?;
+        if oversubscribed != 0 || local_extent > delegated {
+            return Err(AllocationTransactionError::StaleProcessDelegation {
+                authority: authority.id,
+                tier,
+                delegated,
+                local_extent: local_extent.saturating_add(oversubscribed),
+            });
+        }
+    }
+    Ok(delegated_bytes)
 }
 
 // One pressure/admission implementation for allocator transactions and

@@ -1,0 +1,243 @@
+//! A single real CUDA granule explicitly funded by a Native host. The pool
+//! does not enter the ordinary pool registry or own a second physical lease.
+
+use super::*;
+use crate::release::block_bytes;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Empty,
+    Owned,
+    Unknown,
+}
+
+#[derive(Debug)]
+pub enum ColdPoolOutcome {
+    Applied {
+        mapped_bytes: u64,
+    },
+    RolledBack(CommitFailure),
+    Retained {
+        mapped_bytes: u64,
+        failure: CommitFailure,
+    },
+    Unknown,
+}
+
+/// One reserved CUDA granule, with the same physical pool and VMM rollback
+/// machinery as ordinary arenas. No device pointer escapes this cold scope.
+pub struct NativeColdCudaPool {
+    backing: Option<ColdBacking>,
+    state: State,
+}
+
+struct ColdBacking {
+    backing: CudaVirtualBacking,
+    reservation: CudaReservation,
+}
+
+impl NativeColdCudaPool {
+    /// Reserve virtual address space without acquiring a physical handle or
+    /// installing an ordinary standing lease.
+    ///
+    /// # Safety
+    /// For dynamically loaded code, the caller must keep this image
+    /// resident through deferred cleanup, which can run after capture.
+    pub unsafe fn reserve(ordinal: u32) -> Result<Self, VirtualMemoryError> {
+        let _section =
+            crate::capture_gate::try_synchronizing_outside_capture().ok_or_else(|| {
+                bootstrap_error("retry the cold reservation after CUDA graph capture".into())
+            })?;
+        let device_ordinal = i32::try_from(ordinal).map_err(|error| {
+            bootstrap_error(format!("invalid CUDA device ordinal {ordinal}: {error}"))
+        })?;
+        CudaVirtualBacking::check("cuInit", unsafe { cu::cuInit(0) })?;
+        let _restore = preserve_current()?;
+        let context = CudaContext::new(ordinal as usize)
+            .map_err(|error| bootstrap_error(format!("could not open CUDA context: {error}")))?;
+        let context_identity = physical_pool_context_identity(&context).map_err(bootstrap_error)?;
+        let granularity = allocation_granularity(device_ordinal);
+        let pool = Arc::new(PhysicalHandlePool {
+            context,
+            context_identity,
+            device_ordinal,
+            location: PhysicalLocation::Device {
+                ordinal: device_ordinal,
+            },
+            granularity,
+            // This private tag never leaves the isolated backing; host
+            // enrollment uses the exact Native factory/pool generation.
+            authority: MemoryAuthorityId::new(nxrt_memory_api::DeviceKey::device(ordinal)),
+            max_retained_bytes: 0,
+            host_funded_cold: true,
+            authority_gate: Arc::new(RwLock::new(())),
+            state: Mutex::new(PoolState {
+                available: Vec::new(),
+                quarantined: Vec::new(),
+                lease: None,
+                pending_lease_shrink: 0,
+                shared: HashMap::new(),
+            }),
+            lease_checkout: Mutex::new(()),
+            counters: Arc::new(PoolCounters::default()),
+            context_terminated: AtomicBool::new(false),
+        });
+        let backing = CudaVirtualBacking::with_physical_pool(pool);
+        let reservation = backing.reserve(granularity)?;
+        Ok(Self {
+            backing: Some(ColdBacking {
+                backing,
+                reservation,
+            }),
+            state: State::Empty,
+        })
+    }
+
+    pub fn handle_bytes(&self) -> u64 {
+        self.backing
+            .as_ref()
+            .expect("live cold backing")
+            .backing
+            .granularity() as u64
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.state == State::Empty
+    }
+
+    /// # Safety
+    /// The caller must consume a one-shot host grant against the standing
+    /// lease enrolled for *this* pool before entering. The host must retain
+    /// that charge until the outcome and ordered disposal justify refunding it.
+    pub unsafe fn commit_funded(&mut self) -> ColdPoolOutcome {
+        if !self.is_empty() {
+            return ColdPoolOutcome::Unknown;
+        }
+        let Some(_section) = crate::capture_gate::try_synchronizing_outside_capture() else {
+            return ColdPoolOutcome::RolledBack(CommitFailure::clean(bootstrap_error(
+                "retry the cold checkout after CUDA graph capture".into(),
+            )));
+        };
+        let _restore = match preserve_current() {
+            Ok(restore) => restore,
+            Err(error) => return ColdPoolOutcome::RolledBack(CommitFailure::clean(error)),
+        };
+        let ColdBacking {
+            backing,
+            reservation,
+        } = self.backing.as_mut().expect("live cold backing");
+        let pool = backing.physical_pool().expect("cold pool construction");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let checkout = pool.create_charged_handle().map_err(CommitFailure::clean)?;
+            backing.map_pooled_checkouts(reservation, pool, &[0], &[checkout])
+        }));
+        match result {
+            Ok(Ok(())) => {
+                self.state = State::Owned;
+                ColdPoolOutcome::Applied {
+                    mapped_bytes: self.handle_bytes(),
+                }
+            }
+            Ok(Err(failure)) if failure.unwound_cleanly() => ColdPoolOutcome::RolledBack(failure),
+            Ok(Err(failure)) => {
+                self.state = State::Owned;
+                ColdPoolOutcome::Retained {
+                    mapped_bytes: block_bytes(&failure.residual_mapped),
+                    failure,
+                }
+            }
+            Err(payload) => {
+                std::mem::forget(payload);
+                self.retain_unknown();
+                ColdPoolOutcome::Unknown
+            }
+        }
+    }
+
+    /// Retire the exclusive handle only when VMM release has proved both
+    /// unmapping and disposal. A quarantined unmapped handle is not retried.
+    pub fn try_dispose(&mut self) -> bool {
+        if self.state == State::Unknown {
+            return false;
+        }
+        let Some(_section) = crate::capture_gate::try_synchronizing_outside_capture() else {
+            return false;
+        };
+        let Ok(_restore) = preserve_current() else {
+            return false;
+        };
+        let ColdBacking {
+            backing,
+            reservation,
+        } = self.backing.as_mut().expect("live cold backing");
+        let blocks = reservation.mapped_blocks().to_vec();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            backing.release_blocks_reporting(reservation, blocks)
+        }));
+        let report = match result {
+            Ok(report) => report,
+            Err(payload) => {
+                std::mem::forget(payload);
+                self.retain_unknown();
+                return false;
+            }
+        };
+        let complete = report.is_complete()
+            && backing
+                .physical_pool()
+                .expect("cold pool construction")
+                .stats()
+                .snapshot()
+                .total_owned_bytes
+                == 0;
+        if complete {
+            self.state = State::Empty;
+        }
+        complete
+    }
+
+    fn retain_unknown(&mut self) {
+        self.state = State::Unknown;
+        self.backing
+            .as_mut()
+            .expect("live cold backing")
+            .reservation
+            .retain_unknown_commit();
+    }
+}
+
+impl Drop for NativeColdCudaPool {
+    fn drop(&mut self) {
+        if !self.is_empty() {
+            self.retain_unknown();
+        }
+        let backing = self.backing.take().expect("live cold backing");
+        crate::capture_gate::defer_for_pending_capture(move || {
+            let Ok(_restore) = preserve_current() else {
+                std::mem::forget(backing);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Native CUDA cold pool: retaining the reservation because teardown could not preserve the current CUDA context"
+                );
+                return;
+            };
+            drop(backing);
+        });
+    }
+}
+
+fn bootstrap_error(reason: String) -> VirtualMemoryError {
+    VirtualMemoryError::Os {
+        operation: "reserving an unfunded Native CUDA pool",
+        reason,
+        code: 0,
+    }
+}
+
+fn preserve_current() -> Result<RestoreCurrentCudaContext, VirtualMemoryError> {
+    let mut previous = std::ptr::null_mut();
+    CudaVirtualBacking::check("cuCtxGetCurrent", unsafe {
+        cu::cuCtxGetCurrent(&mut previous)
+    })?;
+    Ok(RestoreCurrentCudaContext(previous))
+}

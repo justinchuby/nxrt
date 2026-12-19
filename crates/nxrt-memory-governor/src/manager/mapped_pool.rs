@@ -3,9 +3,9 @@
 //! actual mapping and release evidence; the manager only moves its leases.
 
 use super::{
-    AllocationTransactionError, ExternalCapacityReservation, ManagerInner, MemoryContextOperation,
-    ProcessAuthorityId, ProcessMemoryManager, RegisteredMemoryAuthority, RegisteredMemoryHolder,
-    ScopedMemoryBinding,
+    AllocationTransactionError, AuthorityRecord, ExternalCapacityReservation, ManagerInner,
+    MemoryContextOperation, ProcessAuthorityId, ProcessMemoryManager, RegisteredMemoryAuthority,
+    RegisteredMemoryHolder, ScopedMemoryBinding, validate_process_delegation,
 };
 use crate::{MappedAllowance, MappedGrowthGrant, MemoryLease};
 use nxrt_memory_api::{BindingResource, MechanismLifecycle, MemoryRole, Tier};
@@ -105,8 +105,58 @@ pub struct RegisteredMappedPool {
     binding: ScopedMemoryBinding,
     allowance: MappedAllowance,
     handle_bytes: u64,
+    physical_ceiling: u64,
     pending: Mutex<Option<Prepared>>,
     physical: Mutex<PhysicalPool>,
+}
+
+impl ProcessMemoryManager {
+    /// Validate the exact live host enrollment before creating provider resources.
+    /// This is a preflight: registration still rechecks the owner after creation.
+    pub fn validate_mapped_pool_authority(
+        &self,
+        authority: &RegisteredMemoryAuthority,
+        holder: &RegisteredMemoryHolder,
+    ) -> Result<(), AllocationTransactionError> {
+        self.ensure_manager(authority.manager, "mapped pool authority")?;
+        self.ensure_manager(holder.manager, "mapped pool holder")?;
+        if holder.authority() != authority.identity() {
+            return Err(AllocationTransactionError::HolderAuthorityMismatch {
+                holder: holder.id(),
+                holder_authority: holder.authority(),
+                binding_authority: authority.identity(),
+            });
+        }
+        if authority.device().tier != Tier::Device {
+            return Err(fail(
+                "enroll backing",
+                "select a Device authority with an existing process quota delegation",
+            ));
+        }
+        let state = self.inner.lock_state();
+        if !state
+            .authority_views
+            .contains_key(&authority.binding_identity())
+        {
+            return Err(AllocationTransactionError::Unregistered(
+                "mapped pool authority",
+            ));
+        }
+        if !state.holders.contains_key(&holder.id()) {
+            return Err(AllocationTransactionError::Unregistered(
+                "mapped pool holder",
+            ));
+        }
+        if state.lost_devices.contains(&authority.device()) {
+            return Err(fail(
+                "enroll backing",
+                "the Device is lost; use a live registered authority",
+            ));
+        }
+        drop(state);
+        device_delegation(&authority.record, 0)?;
+        Ok(())
+    }
 }
 
 impl ScopedMemoryBinding {
@@ -126,12 +176,7 @@ impl ScopedMemoryBinding {
                 "use a Device binding and a nonzero physical handle size",
             ));
         }
-        if !authority.has_process_delegation(Tier::Device) {
-            return Err(fail(
-                "register pool",
-                "delegate this Device authority its existing process quota before opening the pool",
-            ));
-        }
+        let physical_ceiling = device_delegation(&self.authority, handle_bytes)?;
         drop(self.context.begin_transaction()?);
         check_active(self)?;
         let manager = ProcessMemoryManager {
@@ -156,6 +201,7 @@ impl ScopedMemoryBinding {
                 binding: self.clone(),
                 allowance,
                 handle_bytes,
+                physical_ceiling,
                 pending: Mutex::new(None),
                 physical: Mutex::new(PhysicalPool {
                     standing: Some(standing),
@@ -260,7 +306,11 @@ impl RegisteredMappedPool {
             .governor
             .as_ref()
             .ok_or(AllocationTransactionError::MissingGovernor(authority))?;
-        let grant = governor.prepare_mapped_growth(&self.allowance, mapped_upper_bound)?;
+        device_delegation(&self.binding.authority, mapped_upper_bound)?;
+        let mut grant = governor.prepare_mapped_growth(&self.allowance, mapped_upper_bound)?;
+        // The atomic physical conversion must obey process delegation even
+        // when someone changes the underlying authority limit after prepare.
+        grant.physical_capacity().physical_ceiling = self.physical_ceiling;
         let _context = self.enter()?;
         *self.pending.lock().unwrap_or_else(|p| p.into_inner()) = Some(Prepared {
             id,
@@ -523,6 +573,31 @@ fn check_active(binding: &ScopedMemoryBinding) -> Result<(), AllocationTransacti
         ));
     }
     Ok(())
+}
+
+fn device_delegation(
+    authority: &AuthorityRecord,
+    requested: u64,
+) -> Result<u64, AllocationTransactionError> {
+    let delegated =
+        validate_process_delegation(authority, Tier::Device, requested)?.ok_or_else(|| {
+            fail(
+                "enroll backing",
+                "delegate this Device authority its existing process quota before opening the pool",
+            )
+        })?;
+    let local_extent = authority.governor.as_ref()
+        .and_then(|governor| governor.configured_byte_limit(Tier::Device))
+        .ok_or_else(|| fail("enroll backing", "the Device authority must expose its exact configured physical ceiling before opening a delegated pool"))?;
+    if local_extent > delegated {
+        return Err(AllocationTransactionError::StaleProcessDelegation {
+            authority: authority.id,
+            tier: Tier::Device,
+            delegated,
+            local_extent,
+        });
+    }
+    Ok(delegated)
 }
 
 fn fail(stage: &'static str, reason: &'static str) -> AllocationTransactionError {

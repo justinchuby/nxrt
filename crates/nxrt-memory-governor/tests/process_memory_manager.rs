@@ -342,6 +342,54 @@ fn mapped_pool_checks_grant_scope_and_generation_before_calling_provider() {
 }
 
 #[test]
+fn mapped_pool_converts_against_fixed_process_delegation_even_after_limit_growth() {
+    let (fixture, pool) = mapped_pool_fixture(8);
+    let grant = pool.prepare(8).unwrap();
+    fixture.governor.ledger().set_limit(Tier::Device, 16);
+    let other = fixture
+        .governor
+        .reserve(Tier::Device, 8, MemoryRole::Weights, HolderId::new(72))
+        .unwrap();
+    assert_eq!(fixture.governor.available(Tier::Device), 0);
+    assert!(
+        matches!(
+            fixture
+                .manager
+                .validate_mapped_pool_authority(&fixture.authority, &fixture.holder),
+            Err(AllocationTransactionError::StaleProcessDelegation {
+                delegated: 8,
+                local_extent: 16,
+                ..
+            })
+        ),
+        "the live grant must not hide an authority ceiling above process delegation"
+    );
+    let mut ran = false;
+    assert!(
+        unsafe {
+            pool.checkout(grant, MappedPoolCheckout::New, || {
+                ran = true;
+                MappedPoolOutcome::Applied { mapped_bytes: 8 }
+            })
+        }
+        .is_err()
+    );
+    assert!(
+        !ran,
+        "a live grant cannot spend beyond the standing process delegation"
+    );
+    assert_eq!(fixture.governor.used(Tier::Device), 8);
+    assert!(
+        fixture
+            .manager
+            .validate_mapped_pool_authority(&fixture.authority, &fixture.holder)
+            .is_err()
+    );
+    assert!(pool.prepare(8).is_err());
+    drop(other);
+}
+
+#[test]
 fn mapped_pool_cache_hit_at_full_capacity_does_not_spend_again() {
     let (fixture, pool) = mapped_pool_fixture(8);
     let owner = unsafe {

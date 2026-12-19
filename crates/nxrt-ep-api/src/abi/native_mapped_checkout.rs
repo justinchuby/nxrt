@@ -13,6 +13,9 @@ pub const NATIVE_MAPPED_CHECKOUT_V1_SYMBOL: &[u8] = b"nxrt_ep_query_native_mappe
 pub const NATIVE_MAPPED_CHECKOUT_V1_VERSION: u32 = 1;
 pub const CHECKOUT_UNSUPPORTED: i32 = 1;
 pub const OWNER_RELEASE_PENDING: i32 = 1;
+pub const CREATE_CUDA_COLD_POOL_SYMBOL: &[u8] = b"nxrt_ep_create_cuda_cold_pool_v1\0";
+pub const ENROLL_CUDA_COLD_POOL_SYMBOL: &[u8] = b"nxrt_ep_enroll_cuda_cold_pool_v1\0";
+pub const RELEASE_CUDA_COLD_POOL_SYMBOL: &[u8] = b"nxrt_ep_release_cuda_cold_pool_v1\0";
 
 /// Provider-issued generation stamps. A host must first prove that this exact
 /// provider scope uses its registered standing pool lease; equal stamps alone
@@ -44,6 +47,38 @@ pub struct NativeMappedRequestV1 {
     pub offset: u64,
     pub bytes: u64,
 }
+
+/// Cold bootstrap owns an unfunded virtual reservation. The provider cannot
+/// expose a checkout table until this exact scope is enrolled by the host.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CudaColdPoolBootstrapV1 {
+    pub struct_size: u32,
+    pub version: u32,
+    pub factory: *mut c_void,
+    pub scope: NativeMappedScopeV1,
+    pub request: NativeMappedRequestV1,
+}
+
+impl CudaColdPoolBootstrapV1 {
+    pub fn query() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            version: NATIVE_MAPPED_CHECKOUT_V1_VERSION,
+            factory: std::ptr::null_mut(),
+            scope: NativeMappedScopeV1::default(),
+            request: NativeMappedRequestV1::default(),
+        }
+    }
+}
+
+pub type CreateCudaColdPoolV1 = unsafe extern "C" fn(u32, u64, *mut CudaColdPoolBootstrapV1) -> i32;
+pub type EnrollCudaColdPoolV1 =
+    unsafe extern "C" fn(*mut c_void, *const NativeMappedScopeV1) -> i32;
+pub type ReleaseCudaColdPoolV1 = unsafe extern "C" fn(*mut c_void, *const NativeMappedScopeV1);
+
+mod cuda_cold_pool;
+pub use cuda_cold_pool::CudaHostFundedColdPool;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -90,6 +125,9 @@ type Dispose = unsafe extern "C" fn(*mut c_void, u64) -> i32;
 /// idempotently for that receipt and returns zero only after ordered unmapping
 /// and exact physical disposal; pending or unknown completion never implies
 /// disposal. Callbacks are thread-safe and may not unwind.
+/// The caller supplies initialized, aligned inputs and aligned writable,
+/// non-aliasing output slots for the duration of the call; outputs need not
+/// be initialized. The bootstrap/query header is initialized by the caller.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NativeMappedCheckoutApiV1 {

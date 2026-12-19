@@ -295,6 +295,187 @@ fn request(generation: u64) -> NativeMappedRequestV1 {
 }
 
 #[test]
+#[ignore = "requires an NVIDIA GPU and the separately built CUDA-enabled cdylib; set ONNX_GENAI_CUDA_EP_LIB"]
+fn dynamic_cuda_cold_pool_enrollment_spends_once_and_closes_without_v1_fallback() {
+    const LIMIT: u64 = 64 << 20;
+    let path = std::path::PathBuf::from(
+        std::env::var_os("ONNX_GENAI_CUDA_EP_LIB").expect("CUDA plugin path"),
+    )
+    .canonicalize()
+    .unwrap();
+    let device = DeviceKey::device(0);
+    let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        device_bytes: LIMIT,
+        ..ProcessMemoryLimits::UNLIMITED
+    })
+    .unwrap();
+    let ledger = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        device, LIMIT, 0, 0,
+    )));
+    let authority = manager
+        .register_authority(
+            device,
+            "H200 Device authority",
+            Arc::new(()),
+            ledger.clone(),
+        )
+        .unwrap();
+    manager
+        .delegate_authority_capacity(&authority, Tier::Device, LIMIT)
+        .unwrap();
+    let holder = manager
+        .register_holder(&authority, "Native CUDA cold pool", None)
+        .unwrap();
+    assert!(
+        unsafe { CudaHostFundedColdPool::open(&path, &manager, &authority, &holder, false) }
+            .is_err()
+    );
+    let other_manager = ProcessMemoryManager::new().unwrap();
+    let other_authority = other_manager
+        .register_authority(device, "foreign owner", Arc::new(()), ledger.clone())
+        .unwrap();
+    let foreign_holder = other_manager
+        .register_holder(&other_authority, "foreign holder", None)
+        .unwrap();
+    assert!(
+        unsafe { CudaHostFundedColdPool::open(&path, &manager, &authority, &foreign_holder, true) }
+            .is_err()
+    );
+    assert_eq!(ledger.used(Tier::Device), 0);
+    let initial = manager.snapshot().unwrap();
+    assert!(
+        initial.external_capacities.is_empty(),
+        "failed enrollment must not leave a standing lease"
+    );
+    assert!(
+        initial.mechanism_snapshots.is_empty(),
+        "failed enrollment must retire its provider registration"
+    );
+
+    let pool = unsafe { CudaHostFundedColdPool::open(&path, &manager, &authority, &holder, true) }
+        .unwrap();
+    let request = pool.request();
+    let granule = request.bytes;
+    assert!(granule > 0 && granule <= LIMIT);
+    let opened = manager.snapshot().unwrap();
+    assert_eq!(opened.external_capacities.len(), 1);
+    assert_eq!(opened.external_capacities[0].bytes, 0);
+    assert_eq!(
+        ledger.used(Tier::Device),
+        0,
+        "bootstrap reserves only virtual space"
+    );
+    assert!(
+        pool.checkout(NativeMappedRequestV1 {
+            allocation_generation: request.allocation_generation + 1,
+            ..request
+        })
+        .is_err()
+    );
+    assert_eq!(
+        ledger.used(Tier::Device),
+        0,
+        "stale generation cannot spend"
+    );
+
+    let pressure = ledger
+        .reserve_mapped_allowance(Tier::Device, LIMIT, MemoryRole::Weights, HolderId::new(91))
+        .unwrap();
+    assert!(
+        pool.checkout(request).is_err(),
+        "mapped allowance pressure refuses the checkout"
+    );
+    assert_eq!(
+        ledger.used(Tier::Device),
+        0,
+        "refused grant cannot create a handle"
+    );
+    drop(pressure);
+    let result = pool.checkout(request).unwrap();
+    assert_eq!(
+        result.outcome,
+        MappedPoolOutcome::Applied {
+            mapped_bytes: granule
+        }
+    );
+    let mut owner = result.owner.unwrap();
+    assert_eq!(ledger.used(Tier::Device), granule);
+    let mapped = manager.snapshot().unwrap();
+    assert_eq!(mapped.external_capacities.len(), 1);
+    assert_eq!(mapped.external_capacities[0].bytes, granule);
+    assert_eq!(
+        manager.process_used(Tier::Device),
+        LIMIT,
+        "uses the one delegated process budget"
+    );
+    assert!(
+        pool.checkout(request).is_err(),
+        "a live scope cannot buy or remap a second granule"
+    );
+    assert_eq!(ledger.used(Tier::Device), granule);
+
+    drop(pool);
+    assert_eq!(
+        ledger.used(Tier::Device),
+        granule,
+        "the owner pins the real plugin/context after its facade drops"
+    );
+    assert!(owner.try_dispose().unwrap());
+    assert_eq!(ledger.used(Tier::Device), 0);
+    drop(owner);
+    let closed = manager.snapshot().unwrap();
+    assert!(closed.external_capacities.is_empty());
+    assert!(closed.mechanism_snapshots.is_empty());
+    println!(
+        "Native CUDA cold pool: stale, foreign enrollment and pressured checkout refused; \
+         one grant mapped and charged {granule} B; close left 0 physical bytes and no registration"
+    );
+}
+
+#[test]
+fn cold_cuda_pool_rejects_foreign_registration_before_loading_the_plugin() {
+    use nxrt_memory_governor::AllocationTransactionError;
+
+    let device = DeviceKey::device(0);
+    let ledger = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        device, 32, 0, 0,
+    )));
+    let manager = ProcessMemoryManager::new().unwrap();
+    let authority = manager
+        .register_authority(device, "request authority", Arc::new(()), ledger.clone())
+        .unwrap();
+    manager
+        .delegate_authority_capacity(&authority, Tier::Device, 32)
+        .unwrap();
+    let elsewhere = ProcessMemoryManager::new().unwrap();
+    let foreign = elsewhere
+        .register_authority(device, "foreign authority", Arc::new(()), ledger)
+        .unwrap();
+    let holder = elsewhere
+        .register_holder(&foreign, "foreign holder", None)
+        .unwrap();
+    let outcome = unsafe {
+        CudaHostFundedColdPool::open(
+            std::path::Path::new("unreachable-cuda-plugin"),
+            &manager,
+            &authority,
+            &holder,
+            true,
+        )
+    };
+    let Err(EpError::Backend { source, .. }) = outcome else {
+        panic!("host registration must be checked before accessing the plugin path");
+    };
+    assert!(matches!(
+        source.downcast_ref::<AllocationTransactionError>(),
+        Some(AllocationTransactionError::ForeignHandle(
+            "mapped pool holder"
+        ))
+    ));
+    assert!(manager.snapshot().unwrap().mechanism_snapshots.is_empty());
+}
+
+#[test]
 fn native_mapped_checkout_is_optional_and_validates_exact_scope() {
     let fixture = Fixture::new();
     assert!(fixture.negotiate(SCOPE, None).unwrap().is_none());
