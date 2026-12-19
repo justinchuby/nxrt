@@ -13,7 +13,22 @@ fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(items) = std::env::var("NXRT_ANE_PROTO_ITEMS") {
         limits.proto_items = items.parse()?;
     }
-    let g = nxrt_loader::load_model(&path, &limits)?;
+    use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+    let mut g = nxrt_loader::load_model(&path, &limits)?;
+    // This direct kernel probe bypasses session preparation. Use the same
+    // runtime converter and fail visibly if a graph cannot upgrade.
+    let target = onnx_std::OpsetDomain::Standard.latest();
+    let report = onnx_std::VersionConverter::for_runtime().convert_graph(&mut g, target)?;
+    if !report.is_success() {
+        return Err(format!(
+            "cannot upgrade {path} to opset {target}. {}",
+            report.diagnostics()
+        )
+        .into());
+    }
+    nxrt_optimizer::ConstantFolding.run(&mut g, &PassContext::new())?;
+    nxrt_optimizer::StandardOpFusion::new().run(&mut g, &PassContext::new())?;
+    println!("standard opset {:?}", g.opset_import(""));
     let ep = AneExecutionProvider;
     let start = Instant::now();
     let &[id] = g.inputs() else {

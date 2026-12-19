@@ -78,6 +78,12 @@ fn floats(g: &Graph, id: ValueId) -> Result<&[f32]> {
     let w = constant(g, id, DataType::Float32)?;
     bytemuck::try_cast_slice(&w.data).map_err(|_| "expected aligned inline FP32 data".into())
 }
+fn scalar_float(g: &Graph, id: ValueId) -> Result<f32> {
+    if !dims(g, id)?.is_empty() {
+        return Err(format!("expected an immutable FP32 scalar at {id:?}").into());
+    }
+    Ok(floats(g, id)?[0])
+}
 fn reshape(b: &Builder, x: &Tensor, dims: &[usize]) -> Result<Tensor> {
     Ok(match *dims {
         [a] => b.reshape(x, [a])?,
@@ -165,6 +171,36 @@ impl Compiler<'_> {
         let op = n.op_type.as_str();
         match op {
             "BatchNormalization" => vision::batch_norm(g, b, n, &x),
+            "Clip" if n.inputs().len() == 3 && n.attributes.is_empty() => {
+                let bound = |i| -> Result<f32> {
+                    let value = scalar_float(g, input(n, i)?)?;
+                    if !f16::from_f32(value).is_finite() {
+                        return Err("Clip bounds must fit finite FP16".into());
+                    }
+                    Ok(value)
+                };
+                let (min, max) = (bound(1)?, bound(2)?);
+                if min >= max {
+                    return Err("ANE Clip requires a lower bound below its upper bound".into());
+                }
+                if min == 0. && max == 6. {
+                    Ok(b.relu6(&x)?)
+                } else {
+                    Ok(b.clamp(&x, min, max)?)
+                }
+            }
+            // Without a training input, modern single-output Dropout
+            // preserves its activation. Conversion may supply a scalar ratio.
+            "Dropout"
+                if g.effective_opset(n).is_some_and(|v| v >= 12)
+                    && n.attributes.is_empty()
+                    && n.inputs().len() <= 2 =>
+            {
+                if n.inputs().len() == 2 && !(0.0..1.).contains(&scalar_float(g, input(n, 1)?)?) {
+                    return Err("expected an inference Dropout ratio in [0, 1)".into());
+                }
+                Ok(x)
+            }
             "Dropout"
                 if n.inputs().len() == 1
                     && n.attributes.iter().all(|(k, a)| {
@@ -173,11 +209,6 @@ impl Compiler<'_> {
                     && g.effective_opset(n).is_some_and(|v| v < 12) =>
             {
                 Ok(x)
-            }
-            "GlobalAveragePool"
-                if n.inputs().len() == 1 && n.attributes.is_empty() && x.shape().len() == 4 =>
-            {
-                Ok(b.reduction_mean(&x, &[2, 3])?)
             }
             "Flatten"
                 if n.inputs().len() == 1

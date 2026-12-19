@@ -299,7 +299,20 @@ fn convolution(
 pub(super) fn stable_since_seven(n: &Node) -> bool {
     matches!(
         n.op_type.as_str(),
-        "Conv" | "MaxPool" | "AveragePool" | "Concat" | "Add" | "Relu"
+        "Conv"
+            | "MaxPool"
+            | "AveragePool"
+            | "Concat"
+            | "Add"
+            | "Relu"
+            | "Mul"
+            | "GlobalAveragePool"
+            | "GlobalMaxPool"
+            | "HardSigmoid"
+            | "LeakyRelu"
+            | "Elu"
+            | "Softplus"
+            | "Softsign"
     )
 }
 
@@ -330,6 +343,19 @@ pub(super) fn op(
         return Err(unsupported());
     }
     let only = |names: &[&str]| n.attributes.keys().all(|s| names.contains(&s.as_str()));
+    // MIL scalar activation parameters are stored in FP16.
+    let parameter = |name, default| {
+        n.attr(name).map_or(Ok(default), |a| {
+            a.as_float()
+                .filter(|&v| half::f16::from_f32(v).is_finite())
+                .ok_or_else(|| {
+                    error(format!(
+                        "{} requires finite FP16-range {name}. Check the activation attributes",
+                        n.op_type
+                    ))
+                })
+        })
+    };
     let axis = || {
         n.attr("axis")
             .map_or(Ok(-1), |a| a.as_int().ok_or_else(unsupported))
@@ -367,6 +393,27 @@ pub(super) fn op(
             );
         }
         ("Tanh", [x]) if only(&[]) => b.tanh(x),
+        ("HardSigmoid", [x]) if only(&["alpha", "beta"]) => {
+            b.hard_sigmoid(x, parameter("alpha", 0.2)?, parameter("beta", 0.5)?)
+        }
+        ("HardSwish", [x]) if version >= 14 && only(&[]) => {
+            let gate = b.hard_sigmoid(x, 1. / 6., 0.5).map_err(error)?;
+            b.multiplication(x, &gate)
+        }
+        ("Elu", [x]) if only(&["alpha"]) => b.elu(x, parameter("alpha", 1.)?),
+        ("LeakyRelu", [x]) if only(&["alpha"]) => b.leaky_relu(x, parameter("alpha", 0.01)?),
+        ("Softplus", [x]) if only(&[]) => b.softplus(x),
+        ("Softsign", [x]) if only(&[]) => b.softsign(x),
+        ("GlobalAveragePool" | "GlobalMaxPool", [x])
+            if only(&[]) && (3..=4).contains(&x.shape().len()) =>
+        {
+            let axes = &[2, 3][..x.shape().len() - 2];
+            if n.op_type == "GlobalMaxPool" {
+                b.reduction_maximum(x, axes)
+            } else {
+                b.reduction_mean(x, axes)
+            }
+        }
         ("GroupNormalization", _) => return group_normalization::lower(b, n, version, args),
         ("Conv", [x, w, rest @ ..]) if rest.len() <= 1 => {
             return convolution(b, n, x, w, rest.first(), materialize);
@@ -635,6 +682,49 @@ mod tests {
         g.value_mut(x).set_dim(0, nxrt_ir::Dim::Static(0));
         reject(&g, "static nonempty");
     }
+    #[test]
+    fn activation_parameters_and_global_pooling_follow_onnx_signatures() {
+        for kind in [
+            "HardSigmoid",
+            "LeakyRelu",
+            "Elu",
+            "Softplus",
+            "Softsign",
+            "HardSwish",
+        ] {
+            let mut g = Graph::new();
+            let since = if kind == "HardSwish" { 14 } else { 7 };
+            g.set_opset_import("", since);
+            let mut value = |shape| g.create_value(DataType::Float16, static_shape(shape));
+            let x = value([1, 8, 32]);
+            let y = value([1, 8, 32]);
+            let z = value([1, 8, 1]);
+            g.add_input(x);
+            let id = g.insert_node(Node::new(NodeId(0), kind, vec![Some(x)], vec![y]));
+            g.insert_node(Node::new(
+                NodeId(1),
+                "GlobalMaxPool",
+                vec![Some(y)],
+                vec![z],
+            ));
+            g.add_output(z);
+            for materialize in [false, true] {
+                assert_eq!(plan(&g, materialize).unwrap().outputs[0].shape(), [1, 8, 1]);
+            }
+            g.set_opset_import("", since - 1);
+            reject(&g, "opset");
+            g.set_opset_import("", 22);
+            for bad in [
+                Attribute::Int(1),
+                Attribute::Float(f32::INFINITY),
+                Attribute::Float(1e9),
+            ] {
+                g.node_mut(id).attributes_mut().insert("alpha".into(), bad);
+                reject(&g, "alpha");
+            }
+        }
+    }
+
     #[test]
     fn rejects_unknown_attributes_and_revisions() {
         let mut g = graph();
