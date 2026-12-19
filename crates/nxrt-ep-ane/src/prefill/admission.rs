@@ -319,11 +319,41 @@ impl Profile {
 pub struct Admission {
     selected: OnceLock<HashMap<NodeId, Slot>>,
 }
+#[derive(Clone, Copy)]
+struct PipelineOffer {
+    pub rank: usize,
+    pub saved_us: f64,
+}
+
 pub(super) struct Slot {
-    pub pipeline_rank: Option<usize>,
+    pipeline: Option<PipelineOffer>,
     bytes: usize,
     binding: OnceLock<BankKey>,
 }
+impl Slot {
+    pub(super) fn pool_mode(
+        &self,
+        profile: Profile,
+        region: &Region,
+        counters: &Counters,
+    ) -> Result<PoolMode> {
+        // Binding fixes the executable for all later lengths and siblings.
+        // Recheck physical eligibility, but keep the committed workload price.
+        let Some(offer) = self
+            .pipeline
+            .filter(|_| profile.pipeline_hidden(region).is_some())
+        else {
+            return Ok(PoolMode::Shared);
+        };
+        counters
+            .pipeline_candidates
+            .lock()
+            .map_err(|_| error("ANE pipeline estimates poisoned. Reload the session"))?
+            .insert(offer.rank, offer.saved_us);
+        Ok(PoolMode::Pipeline { rank: offer.rank })
+    }
+}
+
 impl Admission {
     pub fn commit<'a>(&self, selected: impl IntoIterator<Item = &'a RegionEstimate>) -> Result<()> {
         let mut slots = HashMap::new();
@@ -342,7 +372,7 @@ impl Admission {
                 .insert(
                     region.node,
                     Slot {
-                        pipeline_rank: None,
+                        pipeline: None,
                         bytes: region.weight_bytes.get(),
                         binding: OnceLock::new(),
                     },
@@ -357,11 +387,11 @@ impl Admission {
         }
         // Rank only funded banks. A replay can bind nodes in a different
         // order than calibration without changing which grants they get.
-        for (rank, id) in parallel::ranked(candidates).enumerate() {
-            slots
-                .get_mut(&id)
-                .expect("selected candidate")
-                .pipeline_rank = Some(rank);
+        for (rank, (id, gain)) in parallel::ranked(candidates).enumerate() {
+            slots.get_mut(&id).expect("selected candidate").pipeline = Some(PipelineOffer {
+                rank,
+                saved_us: gain,
+            });
         }
         self.selected.set(slots).map_err(|_| {
             error("ANE placement is already committed; open another session to change it")

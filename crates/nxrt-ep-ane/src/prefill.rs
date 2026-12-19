@@ -2330,16 +2330,14 @@ impl ExecutionProvider for MixedPrecisionProvider {
                     .map(|i| retained(&req, region.op.weight_slot(i)))
                     .collect::<Result<_>>()?;
                 let key = BankKey::new(&region, &banks);
-                let rank = if let Some(plan) = &self.admission {
+                let admitted = if let Some(plan) = &self.admission {
                     let Some(slot) = plan.bind(req.node.id(), region.parameters() * 2, &key)?
                     else {
                         return host();
                     };
-                    slot.pipeline_rank
+                    Some(slot)
                 } else {
-                    // Pools without an admission plan have no graph-wide
-                    // ranking. The shared hard cap still applies.
-                    Some(0)
+                    None
                 };
                 let mut cache = self
                     .programs
@@ -2383,21 +2381,11 @@ impl ExecutionProvider for MixedPrecisionProvider {
                     };
                     let mode = if !self.parallel {
                         PoolMode::Serial
-                    } else if let Some(rank) = rank
-                        && (self.admission.is_some() || self.pool.is_some())
-                        && let gain = self.profile.pipeline_saved_us(&region)
-                        && gain > 0.
-                    {
-                        if self.admission.is_some() {
-                            self.counters
-                                .pipeline_candidates
-                                .lock()
-                                .map_err(|_| {
-                                    error("ANE pipeline estimates poisoned. Reload the session")
-                                })?
-                                .insert(rank, gain);
-                        }
-                        PoolMode::Pipeline { rank }
+                    } else if let Some(slot) = admitted {
+                        slot.pool_mode(self.profile, &region, &self.counters)?
+                    } else if self.pool.is_some() && self.profile.pipeline_saved_us(&region) > 0. {
+                        // Unplanned pools have no ranking. The shared cap still applies.
+                        PoolMode::Pipeline { rank: 0 }
                     } else {
                         PoolMode::Shared
                     };
@@ -2693,15 +2681,27 @@ mod tests {
         let admission = Admission::default();
         admission.commit(offers[..3].iter().rev())?;
         let pool = ProgramPool::with_prefill_pipelines(NonZeroUsize::MIN);
+        let counters = Counters::default();
         for i in [0, 2, 1, 3] {
             let id = ids[i];
-            let region = Region::from_graph(&g, g.node(id), 512).unwrap();
+            // A one-tile request binds first. It has no local overlap,
+            // but cannot revoke the grant for later long prompts.
+            let region = Region::from_graph(&g, g.node(id), 128).unwrap();
+            assert_eq!(p.pipeline_saved_us(&region), 0.);
             let banks: [_; 3] = std::array::from_fn(|_| nxrt_ir::TensorBytes::from(vec![1; 16]));
             let key = BankKey::new(&region, &banks);
             let Some(slot) = admission.bind(id, offers[i].weight_bytes.get(), &key)? else {
                 assert_eq!(i, 3);
                 continue;
             };
+            let insufficient = Profile {
+                max_program_bytes: 1,
+                ..p
+            };
+            assert!(matches!(
+                slot.pool_mode(insufficient, &region, &counters)?,
+                PoolMode::Shared
+            ));
             let bank = pool.bind(
                 id,
                 &key,
@@ -2716,12 +2716,14 @@ mod tests {
                     blockwise: false,
                     decode: false,
                 },
-                PoolMode::Pipeline {
-                    rank: slot.pipeline_rank.unwrap(),
-                },
+                slot.pool_mode(p, &region, &counters)?,
             )?;
             assert_eq!(bank.compiled.split.is_some(), i == 1);
         }
+        assert_eq!(
+            counters.pipeline_savings_us(),
+            [1, 2, 0].map(|i| offers[i].pipeline_saved_us)
+        );
         admission.verify_bindings()
     }
 
@@ -3059,17 +3061,11 @@ mod tests {
             }
         }
         let bank = nxrt_ir::TensorBytes::from(bytes);
-        let shared = Arc::new(SharedProgram {
+        let candidate = SharedProgram {
             exact_prefill: None,
             banks: vec![bank.clone(); 3].into(),
             surfaces: None,
-            compiled: Arc::new(CompiledBank {
-                split: pipeline.then(|| parallel::Split {
-                    schedule: parallel::Schedule::Pipeline,
-                    worker: Arc::new(Mutex::new(parallel::Worker::new().unwrap())),
-                }),
-                ..Default::default()
-            }),
+            compiled: Arc::default(),
             programs: Default::default(),
             pairing: pair.then(|| Pairing {
                 active: Arc::default(),
@@ -3078,22 +3074,53 @@ mod tests {
             tile: 128,
             blockwise,
             decode: !pipeline,
-        });
+        };
         let counters = Arc::<Counters>::default();
+        let region_for = |rows| Region {
+            rows,
+            k: K,
+            n: K,
+            op: Operation::SwiGlu {
+                hidden: K,
+                formats: [Format::Q4_0; 3],
+            },
+        };
+        let lengths = [32, 1, 33, 65, 31, 34, 1, 128, 129, 182, 257];
+        let shared = if pipeline {
+            use std::num::NonZeroUsize;
+            let first = region_for(lengths[0]);
+            let key = BankKey::new(&first, &candidate.banks);
+            let profile = Profile {
+                min_rows: NonZeroUsize::new(2).unwrap(),
+                ..profile()
+            };
+            let offer = RegionEstimate {
+                node: nxrt_ir::NodeId(0),
+                weight_bytes: NonZeroUsize::new(first.parameters() * 2).unwrap(),
+                prefill_saved_us: 2.,
+                decode_saved_us: 0.,
+                pipeline_saved_us: 1.,
+            };
+            let admission = Admission::default();
+            admission.commit([&offer])?;
+            let slot = admission
+                .bind(offer.node, offer.weight_bytes.get(), &key)?
+                .unwrap();
+            let pool = ProgramPool::with_prefill_pipelines(NonZeroUsize::MIN);
+            pool.bind(
+                offer.node,
+                &key,
+                candidate,
+                slot.pool_mode(profile, &first, &counters)?,
+            )?
+        } else {
+            Arc::new(candidate)
+        };
         assert!(counters.timings().is_none());
         assert!(counters.pipeline_timing().is_none());
         counters.enable_timing();
-        let lengths = [32, 1, 33, 65, 31, 34, 1, 128, 129, 182, 257];
         for rows in lengths {
-            let region = Region {
-                rows,
-                k: K,
-                n: K,
-                op: Operation::SwiGlu {
-                    hidden: K,
-                    formats: [Format::Q4_0; 3],
-                },
-            };
+            let region = region_for(rows);
             let mut projection = Projection {
                 region_staging: None,
                 layouts: Default::default(),

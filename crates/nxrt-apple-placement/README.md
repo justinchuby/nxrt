@@ -158,7 +158,10 @@ Within each grant the ANE provider ranks admitted banks by estimated
 microseconds saved from overlapping tiles at the anchor prompt length.
 This is separate from the weighted prefill gain used to choose resident
 weights. The provider resolves ties by graph node ID before lazy binding.
-A shorter prompt can leave a slot idle if a winner cannot overlap tiles.
+A short first prompt cannot revoke an admitted bank's rank or change its
+estimated savings. Binding still checks the actual layout and memory limit.
+A single tile executes both stages without overlap and later requests reuse
+the same programs. Include short prompts when measuring mixed workloads.
 The measured search still decides whether the extra programs are worthwhile.
 
 Inspect `pipeline_candidates` and `pipeline_pairs` in the per-model logs.

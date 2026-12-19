@@ -25,9 +25,9 @@ pub enum ProjectionBudget {
 // a conservative eligibility check only. The extra traffic stays on
 // IOSurfaces, so charging host copy time would skew the ranking against
 // wide intermediate activations. Rank the saved work net of launches.
-pub(super) fn ranked(mut candidates: Vec<(NodeId, f64)>) -> impl Iterator<Item = NodeId> {
+pub(super) fn ranked(mut candidates: Vec<(NodeId, f64)>) -> impl Iterator<Item = (NodeId, f64)> {
     candidates.sort_unstable_by(|(a, x), (b, y)| y.total_cmp(x).then_with(|| a.0.cmp(&b.0)));
-    candidates.into_iter().map(|(id, _)| id)
+    candidates.into_iter()
 }
 
 impl Profile {
@@ -83,7 +83,10 @@ impl Profile {
             ProjectionBudget::Extra(n) => n,
             ProjectionBudget::Target(n) => n.saturating_sub(baseline),
         };
-        (spare, ranked(candidates).take(spare).collect())
+        (
+            spare,
+            ranked(candidates).take(spare).map(|(id, _)| id).collect(),
+        )
     }
 }
 
@@ -331,7 +334,9 @@ mod tests {
         let pipeline = p.split_offer(&r).unwrap().1;
         assert!(single < pipeline && pipeline < full);
         assert_eq!(
-            ranked(vec![(NodeId(0), pipeline), (NodeId(1), full)]).next(),
+            ranked(vec![(NodeId(0), pipeline), (NodeId(1), full)])
+                .next()
+                .map(|(id, _)| id),
             Some(NodeId(1))
         );
     }
