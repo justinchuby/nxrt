@@ -312,7 +312,7 @@ impl Profile {
             };
             let prefill_saved_us = self.savings_us(node, &region);
             let pipeline_saved_us =
-                if prefill_saved_us <= 0. || self.pipeline_hidden(&region).is_none() {
+                if prefill_saved_us <= 0. || self.feed_forward(&region).is_none() {
                     0.
                 } else if mix.is_empty() {
                     self.pipeline_saved_us(&region)
@@ -371,10 +371,7 @@ impl Slot {
     ) -> Result<PoolMode> {
         // Binding fixes the executable for all later lengths and siblings.
         // Recheck physical eligibility, but keep the committed workload price.
-        let Some(offer) = self
-            .pipeline
-            .filter(|_| profile.pipeline_hidden(region).is_some())
-        else {
+        let Some((offer, split)) = self.pipeline.zip(profile.feed_forward(region)) else {
             return Ok(PoolMode::Shared);
         };
         counters
@@ -382,7 +379,10 @@ impl Slot {
             .lock()
             .map_err(|_| error("ANE pipeline estimates poisoned. Reload the session"))?
             .insert(offer.rank, offer.saved_us);
-        Ok(PoolMode::Pipeline { rank: offer.rank })
+        Ok(PoolMode::Pipeline {
+            rank: offer.rank,
+            schedule: split.schedule(),
+        })
     }
 }
 

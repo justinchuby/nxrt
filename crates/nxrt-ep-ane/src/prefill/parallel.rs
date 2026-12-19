@@ -189,6 +189,7 @@ impl Worker {
 #[derive(Clone, Copy)]
 pub(super) enum Schedule {
     Outputs(usize),
+    Contraction,
     Pipeline,
 }
 
@@ -204,14 +205,14 @@ impl Profile {
     pub(super) fn split_at(self, region: &Region) -> Option<usize> {
         match self.split_offer(region)?.0 {
             Schedule::Outputs(cut) => Some(cut),
-            Schedule::Pipeline => None,
+            Schedule::Pipeline | Schedule::Contraction => None,
         }
     }
 
     fn split_offer(self, region: &Region) -> Option<(Schedule, f64)> {
         let Operation::Multi(group) = &region.op else {
             let saved = self.pipeline_saved_us(region);
-            return (saved > 0.).then_some((Schedule::Pipeline, saved));
+            return (saved > 0.).then_some((self.feed_forward(region)?.schedule(), saved));
         };
         let (cut, saved) = if let [n] = group.widths.as_ref() {
             // A biased single matrix has a dense host destination. Both

@@ -261,6 +261,7 @@ pub struct Counters {
     region_staging: std::sync::OnceLock<HashMap<nxrt_ir::NodeId, Arc<AtomicUsize>>>,
     padding_rows: AtomicUsize,
     pipeline_pairs: AtomicUsize,
+    contraction_pairs: AtomicUsize,
     pipeline_timing: Mutex<PipelineTiming>,
     pipeline_candidates: Mutex<std::collections::BTreeMap<usize, f64>>,
     parallel_projection_pairs: AtomicUsize,
@@ -304,6 +305,10 @@ impl Counters {
     /// Overlapping upper and lower projections from adjacent prefill tiles.
     pub fn pipeline_pairs(&self) -> usize {
         self.pipeline_pairs.load(Ordering::Relaxed)
+    }
+    /// Wide feed-forward tiles reduced from two independently executed hidden slices.
+    pub fn contraction_pairs(&self) -> usize {
+        self.contraction_pairs.load(Ordering::Relaxed)
     }
     /// Grouped projection tiles dispatched as two disjoint sets of outputs.
     pub fn parallel_projection_pairs(&self) -> usize {
@@ -818,7 +823,11 @@ impl Region {
         let split_columns = matches!(schedule, Some(parallel::Schedule::Outputs(_)))
             && self.output_widths().len() == 1;
         let halves = [self.n / 2; 2];
-        let physical = if split_columns {
+        let contraction = matches!(schedule, Some(parallel::Schedule::Contraction));
+        let partials = [self.n; 2];
+        let physical = if contraction {
+            &partials[..]
+        } else if split_columns {
             &halves[..]
         } else {
             self.output_widths()
@@ -963,7 +972,7 @@ impl Region {
                     })
                     .collect::<Result<Vec<_>>>()?,
                 Constants::SwiGlu { banks, half, one } => {
-                    let mut sum = None;
+                    let mut results = Vec::new();
                     for (gate, up, down) in banks {
                         let a = project(&x, gate, 0).map_err(error)?;
                         let b = project(&x, up, 1).map_err(error)?;
@@ -977,12 +986,18 @@ impl Region {
                             .map_err(error)?;
                         let activation = g.multiplication(&activated, &b).map_err(error)?;
                         let partial = project(&link(activation)?, down, 2).map_err(error)?;
-                        sum = Some(match sum {
-                            None => partial,
-                            Some(previous) => g.addition(&previous, &partial).map_err(error)?,
-                        });
+                        if !contraction && let Some(previous) = results.pop() {
+                            results.push(g.addition(&previous, &partial).map_err(error)?);
+                        } else {
+                            results.push(partial);
+                        }
                     }
-                    vec![sum.ok_or_else(|| error("empty SwiGLU contraction"))?]
+                    if results.len() != physical.len() {
+                        return Err(error(
+                            "unexpected SwiGLU partial count. Recompile for the active contraction width",
+                        ));
+                    }
+                    results
                 }
             };
             if let Some(mid) = handoff {
@@ -1036,6 +1051,9 @@ impl Region {
                     compile(0..count, None)?,
                     0,
                 )
+            }
+            Some(parallel::Schedule::Contraction) => {
+                (compile(0..1, None)?, compile(1..2, None)?, 1)
             }
             Some(parallel::Schedule::Outputs(cut)) => {
                 (compile(0..cut, None)?, compile(cut..count, None)?, cut)
@@ -1155,17 +1173,20 @@ impl SharedProgram {
                     error("ANE projection branch needs an input. Recompile the grouped projection")
                 })?;
                 let spec = peer.input(x).map_err(error)?;
+                let branch = |cut: usize| -> Result<_> {
+                    spec.validate(&input).map_err(error)?;
+                    Ok(Arc::new(parallel::Branch {
+                        executable: peer.clone(),
+                        input: input.clone(),
+                        outputs: outputs[cut..].into(),
+                    }))
+                };
                 match split.schedule {
                     parallel::Schedule::Outputs(cut) => {
-                        spec.validate(&input).map_err(error)?;
-                        Path::Outputs(
-                            Arc::new(parallel::Branch {
-                                executable: peer.clone(),
-                                input: input.clone(),
-                                outputs: outputs[cut..].into(),
-                            }),
-                            split.worker.clone(),
-                        )
+                        Path::Outputs(branch(cut)?, split.worker.clone())
+                    }
+                    parallel::Schedule::Contraction => {
+                        Path::Contraction(branch(1)?, split.worker.clone())
                     }
                     parallel::Schedule::Pipeline => {
                         let full = |lane| match &compiled.first()?.path {
@@ -1359,6 +1380,7 @@ struct Program {
 enum Path {
     Single,
     Outputs(Arc<parallel::Branch>, Arc<Mutex<parallel::Worker>>),
+    Contraction(Arc<parallel::Branch>, Arc<Mutex<parallel::Worker>>),
     Pipeline(pipeline::Pipeline),
 }
 
@@ -1370,14 +1392,29 @@ impl Program {
             Path::Pipeline(_) => Err(error(
                 "missing ANE pipeline row schedule. Execute the entire prefill region",
             )),
-            Path::Outputs(peer, worker) => {
+            Path::Outputs(peer, worker) | Path::Contraction(peer, worker) => {
                 let cut = self.outputs.len() - peer.outputs.len();
                 worker
                     .lock()
                     .map_err(|_| error("ANE projection worker poisoned. Reload the session"))?
                     .join(peer, || {
                         parallel::run(exe, &self.input, &self.outputs[..cut])
-                    })
+                    })?;
+                if matches!(self.path, Path::Contraction(..)) {
+                    // Both branches have finished. Reuse the first surface for
+                    // the original FP16 add before any residual or output norm.
+                    let mut left = self.outputs[0].as_f32_slice_mut().map_err(error)?;
+                    let right = self.outputs[1].as_f32_slice().map_err(error)?;
+                    if left.len() != right.len() {
+                        return Err(error(
+                            "ANE contraction outputs have different lengths. Recompile both hidden slices with the same output layout",
+                        ));
+                    }
+                    for (a, b) in left.iter_mut().zip(right.iter()) {
+                        *a = f16::from_f32(*a + *b).to_f32();
+                    }
+                }
+                Ok(())
             }
         }
     }
@@ -1433,7 +1470,10 @@ struct Pairing {
 enum PoolMode {
     Serial,
     Shared,
-    Pipeline { rank: usize },
+    Pipeline {
+        rank: usize,
+        schedule: parallel::Schedule,
+    },
 }
 
 impl ProgramPool {
@@ -1551,7 +1591,7 @@ impl ProgramPool {
         // Freeze the schedule on first binding, under the same lock as
         // weight identity. Siblings cannot consume a second slot or compile
         // another copy when their first prompt has a different length.
-        if let PoolMode::Pipeline { rank } = mode
+        if let PoolMode::Pipeline { rank, schedule } = mode
             && rank < entries.pipeline_limit
             && entries.pipelines < entries.pipeline_limit
         {
@@ -1563,10 +1603,7 @@ impl ProgramPool {
                     .clone(),
             };
             candidate.compiled = Arc::new(CompiledBank {
-                split: Some(parallel::Split {
-                    schedule: parallel::Schedule::Pipeline,
-                    worker,
-                }),
+                split: Some(parallel::Split { schedule, worker }),
                 ..Default::default()
             });
             entries.pipelines += 1;
@@ -1980,10 +2017,13 @@ impl Kernel for Projection {
                 })?;
                 begin
             };
-            if matches!(p.path, Path::Outputs(..)) {
-                self.counters
-                    .parallel_projection_pairs
-                    .fetch_add(1, Ordering::Relaxed);
+            let paired = match p.path {
+                Path::Outputs(..) => Some(&self.counters.parallel_projection_pairs),
+                Path::Contraction(..) => Some(&self.counters.contraction_pairs),
+                _ => None,
+            };
+            if let Some(counter) = paired {
+                counter.fetch_add(1, Ordering::Relaxed);
                 self.counters.calls.fetch_add(1, Ordering::Relaxed);
             }
             let output_begin = timing.map(|_| std::time::Instant::now());
@@ -2383,9 +2423,15 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         PoolMode::Serial
                     } else if let Some(slot) = admitted {
                         slot.pool_mode(self.profile, &region, &self.counters)?
-                    } else if self.pool.is_some() && self.profile.pipeline_saved_us(&region) > 0. {
+                    } else if self.pool.is_some()
+                        && let Some(split) = self.profile.feed_forward(&region)
+                        && self.profile.pipeline_saved_us(&region) > 0.
+                    {
                         // Unplanned pools have no ranking. The shared cap still applies.
-                        PoolMode::Pipeline { rank: 0 }
+                        PoolMode::Pipeline {
+                            rank: 0,
+                            schedule: split.schedule(),
+                        }
                     } else {
                         PoolMode::Shared
                     };
@@ -2951,7 +2997,10 @@ mod tests {
                     decode: false,
                 },
                 if parallel {
-                    PoolMode::Pipeline { rank: 0 }
+                    PoolMode::Pipeline {
+                        rank: 0,
+                        schedule: parallel::Schedule::Pipeline,
+                    }
                 } else {
                     PoolMode::Serial
                 },

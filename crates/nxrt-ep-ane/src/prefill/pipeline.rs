@@ -36,28 +36,50 @@ impl PipelineTiming {
     }
 }
 
+pub(super) enum FeedForward {
+    Stages { hidden: usize },
+    Contraction { smaller: usize },
+}
+
+impl FeedForward {
+    pub(super) fn schedule(&self) -> parallel::Schedule {
+        match self {
+            Self::Stages { .. } => parallel::Schedule::Pipeline,
+            Self::Contraction { .. } => parallel::Schedule::Contraction,
+        }
+    }
+}
+
 impl Profile {
-    // A shared bank must support the split for every invocation. The number
-    // of rows changes how much overlap we get, not the compiled procedures.
-    pub(super) fn pipeline_hidden(self, r: &Region) -> Option<usize> {
-        let h = match r.op {
-            Operation::Activated {
-                hidden: Some(h), ..
-            } => h,
-            // Keep one program for all decode widths and for contractions
-            // spanning more than one private hidden bank.
-            Operation::SwiGlu { hidden, .. } if hidden <= MAX_CHANNELS && !self.decode(r) => hidden,
-            _ => return None,
-        };
+    // Geometry is fixed when the first prompt binds the shared program.
+    pub(super) fn feed_forward(self, r: &Region) -> Option<FeedForward> {
         if self.exact_prefill.is_some()
+            || self.decode(r)
             || !r
                 .n
                 .is_multiple_of(ane::DataType::Float32.aligned_row_stride(1))
         {
             return None;
         }
-        let stride = ane::DataType::Float16.aligned_row_stride(h);
-        (stride <= self.max_program_bytes / 4 / self.tile_rows).then_some(h)
+        let hidden = match r.op {
+            Operation::Activated {
+                hidden: Some(h), ..
+            } => h,
+            Operation::SwiGlu { hidden, formats } if hidden > MAX_CHANNELS => {
+                // Preserve the existing reduction tree. Only a single add
+                // can move to the host without regrouping partial sums.
+                let mut parts = hidden_slices(hidden, formats[2]);
+                let smaller = parts.next()?.len().min(parts.next()?.len());
+                return (parts.next().is_none()
+                    && r.n <= self.max_program_bytes / 8 / self.tile_rows)
+                    .then_some(FeedForward::Contraction { smaller });
+            }
+            Operation::SwiGlu { hidden, .. } => hidden,
+            _ => return None,
+        };
+        let stride = ane::DataType::Float16.aligned_row_stride(hidden);
+        (stride <= self.max_program_bytes / 4 / self.tile_rows)
+            .then_some(FeedForward::Stages { hidden })
     }
 
     pub(super) fn pipeline_saved_us(self, r: &Region) -> f64 {
@@ -68,8 +90,19 @@ impl Profile {
     // cannot overlap any work. Preserve that loss until the workload sum.
     pub(super) fn pipeline_delta_us(self, r: &Region) -> f64 {
         let tile = self.tile_rows.get();
-        let Some(h) = self.pipeline_hidden(r) else {
-            return 0.;
+        let h = match self.feed_forward(r) {
+            Some(FeedForward::Stages { hidden }) => hidden,
+            Some(FeedForward::Contraction { smaller }) => {
+                let rows = executed_rows(r.rows, tile, false) as f64;
+                let saved = 2. * rows * smaller as f64 * (2. * r.k as f64 + r.n as f64)
+                    / (self.ane_gflops * 1000.);
+                // Second input traversal plus reading both partials and
+                // updating one output in place before normal publication.
+                let traffic = 4. * (rows * r.k as f64 + 3. * r.rows as f64 * r.n as f64)
+                    / (self.staging_gb_s * 1000.);
+                return saved - r.rows.div_ceil(tile) as f64 * self.dispatch_us - traffic;
+            }
+            None => return 0.,
         };
         let bytes_per_row = ane::DataType::Float16.aligned_row_stride(h) as f64 * 4.;
         let Plan {
@@ -456,7 +489,158 @@ mod tests {
             hidden: MAX_CHANNELS + 32,
             formats: [Format::Q4_0; 3],
         };
+        // Two existing hidden slices can run in parallel even for a
+        // single tile. A third slice would change the reduction tree.
+        r.rows = 128;
+        assert!(profile.pipeline_saved_us(&r) > 0.);
+        let mut cache = LocalCache::default();
+        let slot = cache
+            .reserve_split(profile, nxrt_ir::NodeId(3), &r, 1)?
+            .unwrap();
+        assert!(matches!(slot.schedule, parallel::Schedule::Contraction));
+        assert!(
+            cache
+                .reserve_split(profile, nxrt_ir::NodeId(4), &r, 1)?
+                .is_none()
+        );
+        assert!(matches!(
+            profile.feed_forward(&r),
+            Some(FeedForward::Contraction { smaller: 4096 })
+        ));
+        assert!(
+            Profile {
+                staging_gb_s: 0.1,
+                ..profile
+            }
+            .pipeline_saved_us(&r)
+                == 0.
+        );
+        assert!(
+            Profile {
+                max_program_bytes: 8 * 128 * r.n - 1,
+                ..profile
+            }
+            .feed_forward(&r)
+            .is_none()
+        );
+        r.op = Operation::SwiGlu {
+            hidden: 2 * MAX_CHANNELS + 32,
+            formats: [Format::Q4_0; 3],
+        };
         assert!(profile.pipeline_saved_us(&r) == 0.);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Apple Neural Engine and IOSurface access"]
+    fn contraction_shares_input_and_tracks_serial_and_f64() -> Result<()> {
+        const K: usize = 64;
+        const H: usize = MAX_CHANNELS + 32;
+        let region = Region {
+            rows: 96,
+            k: K,
+            n: K,
+            op: Operation::SwiGlu {
+                hidden: H,
+                formats: [Format::Q4_0; 3],
+            },
+        };
+        let make = |seed: usize| {
+            let mut bytes = vec![0u8; K * H / 32 * 18];
+            for (i, block) in bytes.chunks_exact_mut(18).enumerate() {
+                block[..2].copy_from_slice(&f16::from_f32(0.0078125).to_le_bytes());
+                for (j, x) in block[2..].iter_mut().enumerate() {
+                    *x = ((i * seed + j * 29 + i / 13) % 256) as u8;
+                }
+            }
+            nxrt_ir::TensorBytes::from(bytes)
+        };
+        let banks: Arc<[_]> = vec![make(7), make(17), make(23)].into();
+        let input = |i: usize| ((i * 37 % 97) as f32 - 48.) / 13.;
+        // Independent F64 reference over the original Q4_0 nibbles.
+        let dot = |bank: usize, row: usize, x: &[f64]| -> f64 {
+            x.iter()
+                .enumerate()
+                .map(|(j, &v)| {
+                    let offset = (row * x.len() + j) / 32 * 18;
+                    let pair = banks[bank][offset + 2 + j % 16];
+                    let q = if j % 32 < 16 { pair & 15 } else { pair >> 4 };
+                    (f64::from(q) - 8.) * v / 128.
+                })
+                .sum()
+        };
+        let x: Vec<_> = (0..K).map(|i| f64::from(input(i))).collect();
+        let hidden: Vec<_> = (0..H)
+            .map(|i| {
+                let a = dot(0, i, &x);
+                a / (1. + (-a).exp()) * dot(1, i, &x)
+            })
+            .collect();
+        let expected: Vec<_> = (0..K).map(|i| dot(2, i, &hidden) as f32).collect();
+        for blockwise in [false, true] {
+            let run = |split| -> Result<Vec<f32>> {
+                let shared = SharedProgram {
+                    banks: banks.clone(),
+                    tile: 96,
+                    blockwise,
+                    decode: false,
+                    pairing: None,
+                    surfaces: None,
+                    programs: Default::default(),
+                    exact_prefill: None,
+                    compiled: Arc::new(CompiledBank {
+                        split,
+                        ..Default::default()
+                    }),
+                };
+                let programs = shared.bind_procedures(&region, &Counters::default())?;
+                let mut output = Vec::new();
+                for p in &programs {
+                    for (i, x) in p
+                        .input
+                        .as_f32_slice_mut()
+                        .map_err(error)?
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        *x = input(i);
+                    }
+                    if let Path::Contraction(peer, _) = &p.path {
+                        assert_eq!(
+                            p.input.as_f32_slice().map_err(error)?.as_ptr(),
+                            peer.input.as_f32_slice().map_err(error)?.as_ptr()
+                        );
+                    }
+                    p.run()?;
+                    let result = p.outputs[0].as_f32_slice().map_err(error)?;
+                    output.extend_from_slice(&result);
+                }
+                Ok(output)
+            };
+            let reference = run(None)?;
+            let parallel = run(Some(parallel::Split {
+                schedule: parallel::Schedule::Contraction,
+                worker: Arc::new(Mutex::new(Worker::new()?)),
+            }))?;
+            assert!(reference.iter().any(|x| x.abs() > 0.001));
+            assert_eq!(reference.len(), parallel.len());
+            // The serial compiler can fuse the last add into the down
+            // projection. Separate FP16 boundaries may differ by rounding.
+            for (i, (&a, &b)) in reference.iter().zip(&parallel).enumerate() {
+                assert!(
+                    (a - b).abs() <= 0.001 * (1. + a.abs()),
+                    "element {i}, blockwise={blockwise}: {a} vs {b}"
+                );
+            }
+            for result in [&reference, &parallel] {
+                for (&x, &y) in result.iter().zip(&expected) {
+                    assert!(
+                        (x - y).abs() < 0.004 * (1. + y.abs()),
+                        "{x} vs expected {y}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }
