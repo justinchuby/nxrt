@@ -119,11 +119,12 @@ pub use manager::{
     AllocationTransactionError, AuthorityMemorySnapshot, DeviceLossListener,
     ExternalCapacityReservation, ExternalCapacitySnapshot, ManagedAllocation,
     ManagedAllocationSnapshot, ManagedAllocationState, ManagedPreparedRelease, ManagedReleaseError,
-    MemoryContextOperation, MemoryContextScope, ProcessAuthorityId, ProcessMemoryLimits,
-    ProcessMemoryManager, ProcessMemorySnapshot, RegisteredMemoryAuthority,
-    RegisteredMemoryContext, RegisteredMemoryHolder, RegisteredMemoryMechanism, ReleaseHealth,
-    ScopedAllocationContext, ScopedMemoryBinding, ScopedVirtualBacking, SharedPhysicalIdentity,
-    WeakProcessMemoryManager,
+    MappedPoolCheckout, MappedPoolCompletion, MappedPoolGrantId, MappedPoolOutcome,
+    MappedPoolOwnerId, MappedPoolRelease, MemoryContextOperation, MemoryContextScope,
+    ProcessAuthorityId, ProcessMemoryLimits, ProcessMemoryManager, ProcessMemorySnapshot,
+    RegisteredMappedPool, RegisteredMemoryAuthority, RegisteredMemoryContext,
+    RegisteredMemoryHolder, RegisteredMemoryMechanism, ReleaseHealth, ScopedAllocationContext,
+    ScopedMemoryBinding, ScopedVirtualBacking, SharedPhysicalIdentity, WeakProcessMemoryManager,
 };
 mod capacity;
 pub use capacity::{CapacityRange, InvalidCapacityRange};

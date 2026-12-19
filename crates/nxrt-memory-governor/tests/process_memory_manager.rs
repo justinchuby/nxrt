@@ -12,7 +12,9 @@ use nxrt_memory_api::{
 use nxrt_memory_governor::{
     AllocationChargeMode, AllocationPublication, AllocationRequest, AllocationStepError,
     AllocationTransactionError, CapacityRange, HolderId, LeaseLedger, LedgerGovernor,
-    MemoryGovernor, ProcessMemoryLimits, ProcessMemoryManager, RegisteredMemoryAuthority,
+    MappedAllowance, MappedPoolCheckout, MappedPoolOutcome, MappedPoolRelease, MappedReclaimReport,
+    MemoryGovernor, MemoryLease, ProcessMemoryLimits, ProcessMemoryManager,
+    ReclaimableMappedHolder, RegisteredMappedPool, RegisteredMemoryAuthority,
     RegisteredMemoryContext, RegisteredMemoryHolder, RegisteredMemoryMechanism,
 };
 
@@ -256,6 +258,301 @@ impl Fixture {
 
 fn unlimited() -> ProcessMemoryLimits {
     ProcessMemoryLimits::UNLIMITED
+}
+
+fn mapped_pool_fixture(limit: u64) -> (Fixture, RegisteredMappedPool) {
+    let fixture = Fixture::new(
+        DeviceKey::device(0),
+        limit,
+        ProcessMemoryLimits {
+            device_bytes: limit,
+            ..unlimited()
+        },
+    );
+    fixture
+        .manager
+        .delegate_authority_capacity(&fixture.authority, Tier::Device, limit)
+        .unwrap();
+    let pool = fixture
+        .manager
+        .bind_registered(&fixture.mechanism)
+        .unwrap()
+        .register_mapped_pool(&fixture.holder, MemoryRole::KvCache, 8)
+        .unwrap();
+    (fixture, pool)
+}
+
+#[test]
+fn mapped_pool_checks_grant_scope_and_generation_before_calling_provider() {
+    let (fixture, pool) = mapped_pool_fixture(32);
+    let (_, foreign) = mapped_pool_fixture(32);
+    let binding = fixture.manager.bind_registered(&fixture.mechanism).unwrap();
+    let sibling = binding
+        .register_mapped_pool(&fixture.holder, MemoryRole::KvCache, 8)
+        .unwrap();
+    let grant = pool.prepare(8).unwrap();
+    let mut calls = 0;
+    for wrong_pool in [&foreign, &sibling] {
+        assert!(
+            unsafe {
+                wrong_pool.checkout(grant, MappedPoolCheckout::New, || {
+                    calls += 1;
+                    MappedPoolOutcome::RolledBack
+                })
+            }
+            .is_err()
+        );
+    }
+    let outcome = unsafe {
+        pool.checkout(grant, MappedPoolCheckout::New, || {
+            calls += 1;
+            assert_eq!(fixture.governor.used(Tier::Device), 8);
+            assert_eq!(binding.mechanism_snapshot().unwrap().active_operations, 1);
+            MappedPoolOutcome::Applied { mapped_bytes: 8 }
+        })
+    }
+    .unwrap();
+    assert!(
+        unsafe {
+            pool.checkout(grant, MappedPoolCheckout::New, || {
+                calls += 1;
+                MappedPoolOutcome::RolledBack
+            })
+        }
+        .is_err()
+    );
+    assert_eq!(calls, 1);
+    assert_eq!(pool.mapped_bytes(), 8);
+    assert_eq!(fixture.manager.process_used(Tier::Device), 32);
+    unsafe { pool.release(outcome.owner.unwrap(), MappedPoolRelease::Disposed) }.unwrap();
+    assert_eq!(fixture.governor.used(Tier::Device), 0);
+    let grant = pool.prepare(8).unwrap();
+    fixture.manager.retire(&fixture.mechanism).unwrap();
+    assert!(
+        unsafe {
+            pool.checkout(grant, MappedPoolCheckout::New, || {
+                calls += 1;
+                MappedPoolOutcome::RolledBack
+            })
+        }
+        .is_err()
+    );
+    assert_eq!(calls, 1);
+    assert_eq!(fixture.governor.available(Tier::Device), 32);
+}
+
+#[test]
+fn mapped_pool_cache_hit_at_full_capacity_does_not_spend_again() {
+    let (fixture, pool) = mapped_pool_fixture(8);
+    let owner = unsafe {
+        pool.checkout(pool.prepare(8).unwrap(), MappedPoolCheckout::New, || {
+            MappedPoolOutcome::Applied { mapped_bytes: 8 }
+        })
+    }
+    .unwrap()
+    .owner
+    .unwrap();
+    let cached = unsafe { pool.release(owner, MappedPoolRelease::Cached) }
+        .unwrap()
+        .unwrap();
+    assert_eq!(pool.mapped_bytes(), 0);
+    assert_eq!(
+        fixture.governor.used(Tier::Device),
+        8,
+        "return to pool must not refund physical ownership"
+    );
+    let replacement = unsafe {
+        pool.checkout(
+            pool.prepare(8).unwrap(),
+            MappedPoolCheckout::Cached(cached),
+            || {
+                assert_eq!(fixture.governor.used(Tier::Device), 8);
+                MappedPoolOutcome::Applied { mapped_bytes: 8 }
+            },
+        )
+    }
+    .unwrap()
+    .owner
+    .unwrap();
+    assert_ne!(replacement, cached);
+    assert!(unsafe { pool.release(cached, MappedPoolRelease::Disposed) }.is_err());
+    assert_eq!(fixture.governor.used(Tier::Device), 8);
+    let cached = unsafe { pool.release(replacement, MappedPoolRelease::Cached) }
+        .unwrap()
+        .unwrap();
+    unsafe { pool.release(cached, MappedPoolRelease::Unproven) }.unwrap();
+    let mut started = false;
+    assert!(
+        unsafe {
+            pool.checkout(
+                pool.prepare(8).unwrap(),
+                MappedPoolCheckout::Cached(cached),
+                || {
+                    started = true;
+                    MappedPoolOutcome::Applied { mapped_bytes: 8 }
+                },
+            )
+        }
+        .is_err()
+    );
+    assert!(!started);
+    assert_eq!(fixture.governor.used(Tier::Device), 8);
+    unsafe { pool.release(cached, MappedPoolRelease::Disposed) }.unwrap();
+}
+
+#[test]
+fn mapped_pool_partial_mapping_and_proven_rollback_settle_different_axes() {
+    let (fixture, pool) = mapped_pool_fixture(32);
+    let owner = unsafe {
+        pool.checkout(pool.prepare(16).unwrap(), MappedPoolCheckout::New, || {
+            MappedPoolOutcome::Retained { mapped_bytes: 4 }
+        })
+    }
+    .unwrap()
+    .owner
+    .unwrap();
+    assert_eq!(pool.mapped_bytes(), 4);
+    assert_eq!(fixture.governor.used(Tier::Device), 8);
+    assert_eq!(fixture.governor.available(Tier::Device), 24);
+    let snapshot = fixture.manager.snapshot().unwrap();
+    assert_eq!(snapshot.external_capacities.len(), 1);
+    assert_eq!(snapshot.external_capacities[0].bytes, 8);
+    assert_eq!(snapshot.external_capacities[0].process_reserved_bytes, 0);
+    let rolled_back = unsafe {
+        pool.checkout(pool.prepare(16).unwrap(), MappedPoolCheckout::New, || {
+            assert_eq!(fixture.governor.used(Tier::Device), 16);
+            MappedPoolOutcome::RolledBack
+        })
+    }
+    .unwrap();
+    assert!(rolled_back.owner.is_none());
+    assert_eq!(pool.mapped_bytes(), 4);
+    assert_eq!(fixture.governor.used(Tier::Device), 8);
+    assert_eq!(fixture.governor.available(Tier::Device), 24);
+    for _ in 0..2 {
+        assert_eq!(
+            unsafe { pool.release(owner, MappedPoolRelease::Unproven) }.unwrap(),
+            Some(owner)
+        );
+        assert_eq!(pool.mapped_bytes(), 4);
+        assert_eq!(fixture.governor.used(Tier::Device), 8);
+    }
+    unsafe { pool.release(owner, MappedPoolRelease::Disposed) }.unwrap();
+    assert!(unsafe { pool.release(owner, MappedPoolRelease::Disposed) }.is_err());
+    assert_eq!(pool.mapped_bytes(), 0);
+    assert_eq!(fixture.governor.used(Tier::Device), 0);
+}
+
+#[test]
+fn mapped_pool_unknown_checkout_pins_physical_owner_on_close() {
+    let (fixture, pool) = mapped_pool_fixture(32);
+    let unknown = unsafe {
+        pool.checkout(pool.prepare(16).unwrap(), MappedPoolCheckout::New, || {
+            panic!("fake provider lost completion after claiming physical capacity")
+        })
+    }
+    .unwrap();
+    assert_eq!(unknown.outcome, MappedPoolOutcome::Unknown);
+    assert_eq!(
+        pool.mapped_bytes(),
+        0,
+        "unknown must not invent a mapping size"
+    );
+    assert_eq!(fixture.governor.used(Tier::Device), 8);
+    assert!(unsafe { pool.release(unknown.owner.unwrap(), MappedPoolRelease::Disposed) }.is_err());
+    assert!(pool.prepare(8).is_err());
+    drop(pool);
+    assert_eq!(
+        fixture.governor.used(Tier::Device),
+        8,
+        "drop cannot invent a physical refund"
+    );
+    assert!(fixture.manager.unregister_holder(&fixture.holder).is_err());
+}
+
+#[test]
+fn mapped_pool_prepare_allows_reentrant_release_without_allowing_a_second_grant() {
+    struct Victim {
+        allowance: MappedAllowance,
+        lease: Mutex<MemoryLease>,
+        pool: Arc<RegisteredMappedPool>,
+        cached: nxrt_memory_governor::MappedPoolOwnerId,
+        called: AtomicBool,
+    }
+    impl ReclaimableMappedHolder for Victim {
+        fn allowance(&self) -> MappedAllowance {
+            self.allowance.clone()
+        }
+        fn reclaim_priority(&self) -> u32 {
+            0
+        }
+        fn mapped_bytes(&self) -> u64 {
+            self.allowance.mapped_bytes()
+        }
+        fn reclaim_mapped(&self, bytes: u64) -> Result<MappedReclaimReport, MemoryError> {
+            assert!(
+                self.pool.prepare(1).is_err(),
+                "reentrant checkout cannot wait on itself"
+            );
+            unsafe { self.pool.release(self.cached, MappedPoolRelease::Disposed) }.unwrap();
+            let reclaimed = self.allowance.unmap(bytes);
+            self.lease.lock().unwrap().shrink(reclaimed);
+            self.called.store(true, Ordering::Release);
+            Ok(MappedReclaimReport {
+                target_bytes: bytes,
+                reclaimed_bytes: reclaimed,
+            })
+        }
+    }
+    let (fixture, pool) = mapped_pool_fixture(32);
+    let pool = Arc::new(pool);
+    let initial = unsafe {
+        pool.checkout(pool.prepare(8).unwrap(), MappedPoolCheckout::New, || {
+            MappedPoolOutcome::Applied { mapped_bytes: 8 }
+        })
+    }
+    .unwrap()
+    .owner
+    .unwrap();
+    let cached = unsafe { pool.release(initial, MappedPoolRelease::Cached) }
+        .unwrap()
+        .unwrap();
+    let holder = HolderId::new(fixture.holder.id().get() + 10);
+    let allowance = fixture
+        .governor
+        .reserve_mapped_allowance(Tier::Device, 24, MemoryRole::Weights, holder)
+        .unwrap();
+    allowance.try_map(24).unwrap();
+    let lease = fixture
+        .governor
+        .reserve(Tier::Device, 24, MemoryRole::Weights, holder)
+        .unwrap();
+    let victim = Arc::new(Victim {
+        allowance,
+        lease: Mutex::new(lease),
+        pool: pool.clone(),
+        cached,
+        called: AtomicBool::new(false),
+    });
+    let erased: Arc<dyn ReclaimableMappedHolder> = victim.clone();
+    let _registration = fixture
+        .governor
+        .register_reclaimable_mapped_holder(&erased)
+        .unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker_pool = pool.clone();
+    let worker = thread::spawn(move || {
+        sender.send(worker_pool.prepare(16)).unwrap();
+    });
+    let grant = receiver
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("reclaim callback must complete without waiting for a host checkout lock")
+        .unwrap();
+    worker.join().unwrap();
+    assert!(victim.called.load(Ordering::Acquire));
+    assert_eq!(fixture.governor.used(Tier::Device), 16);
+    assert_eq!(pool.mapped_bytes(), 0);
+    pool.cancel(grant).unwrap();
 }
 
 #[test]

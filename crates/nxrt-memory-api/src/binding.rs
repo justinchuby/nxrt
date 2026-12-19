@@ -1771,6 +1771,18 @@ impl MemoryBinding {
         self.mechanism.snapshot()
     }
 
+    /// Run one external backing operation on this registered mechanism.
+    /// Admission checks and pins the exact generation before calling `run`;
+    /// neither the mechanism lock nor registry lock is held during the call.
+    pub fn with_active_mechanism<R>(
+        &self,
+        operation: &'static str,
+        run: impl FnOnce() -> R,
+    ) -> Result<R, BindingError> {
+        let _active = self.mechanism.begin_active(operation)?;
+        Ok(run())
+    }
+
     pub(crate) fn mechanism(&self) -> &Arc<MechanismEntry> {
         &self.mechanism
     }

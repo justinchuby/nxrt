@@ -42,6 +42,8 @@ use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
 
 mod context_activity;
 use context_activity::{AdmissionError, ContextActivity, ContextLifecycle};
+mod mapped_pool;
+pub use mapped_pool::*;
 
 static NEXT_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -418,6 +420,7 @@ struct ManagerState {
     device_loss_generation: HashMap<DeviceKey, u64>,
     lost_devices: HashSet<DeviceKey>,
     external_capacities: HashMap<u64, ExternalCapacitySnapshot>,
+    mapped_pool_admissions: HashSet<ProcessAuthorityId>,
 }
 
 impl fmt::Debug for ManagerState {

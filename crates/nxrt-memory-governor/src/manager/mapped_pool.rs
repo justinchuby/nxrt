@@ -1,0 +1,499 @@
+//! Host-side funding for one exclusive mapped-pool checkout per grant.
+//! This is not a foreign ABI. A caller must own the physical pool and report
+//! actual mapping and release evidence; the manager only moves its leases.
+
+use super::{
+    AllocationTransactionError, ExternalCapacityReservation, ManagerInner, MemoryContextOperation,
+    ProcessAuthorityId, ProcessMemoryManager, RegisteredMemoryAuthority, RegisteredMemoryHolder,
+    ScopedMemoryBinding,
+};
+use crate::{MappedAllowance, MappedGrowthGrant, MemoryLease};
+use nxrt_memory_api::{MechanismLifecycle, MemoryRole, Tier};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// One host-issued grant, valid only in the pool that currently holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MappedPoolGrantId {
+    manager: u64,
+    generation: u64,
+}
+
+/// One exclusive physical-handle generation. Returning or reusing a handle
+/// issues a new generation even when its physical address stays the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MappedPoolOwnerId(MappedPoolGrantId);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MappedPoolCheckout {
+    New,
+    Cached(MappedPoolOwnerId),
+}
+
+/// Evidence for the independent mapped and physical ownership axes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MappedPoolOutcome {
+    Applied {
+        mapped_bytes: u64,
+    },
+    /// No new mapping or handle remains. A cached input is reusable again.
+    RolledBack,
+    /// The physical handle remains charged, even when no mapping survived.
+    Retained {
+        mapped_bytes: u64,
+    },
+    /// No mapping extent or refund can be proved.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MappedPoolRelease {
+    /// The mapping is gone and the same handle can be checked out again.
+    Cached,
+    /// Both mapping and physical ownership have ended.
+    Disposed,
+    /// No terminal release is known. Keep this generation and its charge.
+    Unproven,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MappedPoolCompletion {
+    pub outcome: MappedPoolOutcome,
+    /// Also returned for a rolled-back cache hit; that handle still exists.
+    pub owner: Option<MappedPoolOwnerId>,
+}
+
+enum Owner {
+    Cached,
+    Mapped(u64),
+    ReleaseUnproven(u64),
+    Unknown,
+}
+
+struct PhysicalPool {
+    standing: Option<ExternalCapacityReservation>,
+    owners: HashMap<MappedPoolOwnerId, Owner>,
+}
+
+struct Admission {
+    manager: Arc<ManagerInner>,
+    authority: ProcessAuthorityId,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.manager
+            .lock_state()
+            .mapped_pool_admissions
+            .remove(&self.authority);
+    }
+}
+
+struct Prepared {
+    id: MappedPoolGrantId,
+    grant: Option<MappedGrowthGrant>,
+    // Drop the real grant (including its operation gate) before admitting
+    // another checkout on this authority.
+    _admission: Admission,
+}
+
+/// Host owner of a standing, manager-registered pool lease. The checkpoint
+/// admits only exclusive checkouts under an existing Device quota delegation.
+pub struct RegisteredMappedPool {
+    binding: ScopedMemoryBinding,
+    allowance: MappedAllowance,
+    handle_bytes: u64,
+    pending: Mutex<Option<Prepared>>,
+    physical: Mutex<PhysicalPool>,
+}
+
+impl ScopedMemoryBinding {
+    pub fn register_mapped_pool(
+        &self,
+        holder: &RegisteredMemoryHolder,
+        role: MemoryRole,
+        handle_bytes: u64,
+    ) -> Result<RegisteredMappedPool, AllocationTransactionError> {
+        let authority = RegisteredMemoryAuthority {
+            manager: self.manager.id,
+            record: Arc::clone(&self.authority),
+        };
+        if authority.device().tier != Tier::Device || handle_bytes == 0 {
+            return Err(fail(
+                "register pool",
+                "use a Device binding and a nonzero physical handle size",
+            ));
+        }
+        if !authority.has_process_delegation(Tier::Device) {
+            return Err(fail(
+                "register pool",
+                "delegate this Device authority its existing process quota before opening the pool",
+            ));
+        }
+        drop(self.context.begin_transaction()?);
+        check_active(self)?;
+        let manager = ProcessMemoryManager {
+            inner: Arc::clone(&self.manager),
+        };
+        // The zero-byte lease establishes an owner, not a byte claim.
+        // All physical growth of this owner must convert an admitted grant.
+        let standing =
+            manager.reserve_external_capacity(&authority, holder, Tier::Device, role, 0)?;
+        let governor =
+            self.authority
+                .governor
+                .as_ref()
+                .ok_or(AllocationTransactionError::MissingGovernor(
+                    self.authority.id,
+                ))?;
+        let allowance = governor.reserve_mapped_allowance(Tier::Device, 0, role, holder.id())?;
+        let _context = self.context.begin_transaction()?;
+        Ok(self
+            .binding
+            .with_active_mechanism("registering a mapped pool", || RegisteredMappedPool {
+                binding: self.clone(),
+                allowance,
+                handle_bytes,
+                pending: Mutex::new(None),
+                physical: Mutex::new(PhysicalPool {
+                    standing: Some(standing),
+                    owners: HashMap::new(),
+                }),
+            })?)
+    }
+}
+
+impl RegisteredMappedPool {
+    fn next_id(&self) -> Result<MappedPoolGrantId, AllocationTransactionError> {
+        Ok(MappedPoolGrantId {
+            manager: self.binding.manager.id,
+            generation: self.binding.manager.next()?,
+        })
+    }
+
+    fn physical(&self) -> MutexGuard<'_, PhysicalPool> {
+        self.physical
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn enter(&self) -> Result<MemoryContextOperation, AllocationTransactionError> {
+        let operation = self.binding.context.begin_transaction()?;
+        check_active(&self.binding)?;
+        Ok(operation)
+    }
+
+    /// Prepare a grant before entering any provider, capture, or pool lock.
+    /// Reclaim may inspect or settle existing owners, but attempting a second
+    /// checkout on the same registered authority fails instead of waiting.
+    pub fn prepare(
+        &self,
+        mapped_upper_bound: u64,
+    ) -> Result<MappedPoolGrantId, AllocationTransactionError> {
+        if mapped_upper_bound == 0 {
+            return Err(fail(
+                "prepare grant",
+                "request a nonzero mapped upper bound",
+            ));
+        }
+        drop(self.enter()?);
+        let id = self.next_id()?;
+        let authority = self.binding.authority.id;
+        if !self
+            .binding
+            .manager
+            .lock_state()
+            .mapped_pool_admissions
+            .insert(authority)
+        {
+            return Err(fail(
+                "prepare grant",
+                "this authority already has a pool checkout in progress; finish or cancel it first",
+            ));
+        }
+        let admission = Admission {
+            manager: Arc::clone(&self.binding.manager),
+            authority,
+        };
+        if self
+            .physical()
+            .owners
+            .values()
+            .any(|owner| matches!(owner, Owner::Unknown))
+        {
+            return Err(fail(
+                "prepare grant",
+                "pool owns a checkout with unknown completion; keep the owner and resolve its context before further growth",
+            ));
+        }
+        let governor = self
+            .binding
+            .authority
+            .governor
+            .as_ref()
+            .ok_or(AllocationTransactionError::MissingGovernor(authority))?;
+        let grant = governor.prepare_mapped_growth(&self.allowance, mapped_upper_bound)?;
+        let _context = self.enter()?;
+        *self.pending.lock().unwrap_or_else(|p| p.into_inner()) = Some(Prepared {
+            id,
+            grant: Some(grant),
+            _admission: admission,
+        });
+        Ok(id)
+    }
+
+    fn take(&self, id: MappedPoolGrantId) -> Result<Prepared, AllocationTransactionError> {
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        match pending.as_ref() {
+            Some(prepared) if prepared.id == id => Ok(pending.take().expect("checked live grant")),
+            _ => Err(fail(
+                "consume grant",
+                "grant is foreign, stale, or already consumed; use this pool's current grant",
+            )),
+        }
+    }
+
+    pub fn cancel(&self, grant: MappedPoolGrantId) -> Result<(), AllocationTransactionError> {
+        drop(self.take(grant)?);
+        Ok(())
+    }
+
+    /// Spend only on a new handle, then run one physical checkout without
+    /// holding any host lock. The grant cannot be replayed, even on failure.
+    ///
+    /// # Safety
+    /// `provider` must act on this exact registered pool and checkout. It
+    /// must only report `RolledBack` after proving no newly acquired handle
+    /// survives (and returning a cached handle to the pool). It may not
+    /// publish a mapping to device work before the host accepts its outcome.
+    pub unsafe fn checkout(
+        &self,
+        id: MappedPoolGrantId,
+        checkout: MappedPoolCheckout,
+        provider: impl FnOnce() -> MappedPoolOutcome,
+    ) -> Result<MappedPoolCompletion, AllocationTransactionError> {
+        let prepared = self.take(id)?;
+        let _context = self.binding.context.begin_transaction()?;
+        self.binding
+            .binding
+            .with_active_mechanism("checking out a mapped pool handle", || {
+                self.checkout_active(prepared, checkout, provider)
+            })?
+    }
+
+    fn checkout_active(
+        &self,
+        mut prepared: Prepared,
+        checkout: MappedPoolCheckout,
+        provider: impl FnOnce() -> MappedPoolOutcome,
+    ) -> Result<MappedPoolCompletion, AllocationTransactionError> {
+        let id = prepared.id;
+        let mut grant = prepared.grant.take().expect("checked live grant");
+        {
+            let mut physical = self.physical();
+            match checkout {
+                MappedPoolCheckout::New => {
+                    let standing = physical.standing.as_mut().expect("live standing owner");
+                    standing
+                        ._grant
+                        .as_mut()
+                        .expect("registered standing lease")
+                        .grow_from_mapped_capacity(grant.physical_capacity(), self.handle_bytes)?;
+                    standing.refresh_pool_bytes();
+                }
+                MappedPoolCheckout::Cached(owner) => match physical.owners.get(&owner) {
+                    Some(Owner::Cached) => {
+                        physical.owners.remove(&owner);
+                    }
+                    _ => {
+                        return Err(fail(
+                            "reuse checkout",
+                            "owner is not a live cached handle of this pool; use its current cache generation",
+                        ));
+                    }
+                },
+            }
+        }
+        let mut outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(provider)) {
+            Ok(outcome) => outcome,
+            Err(payload) => {
+                std::mem::forget(payload);
+                MappedPoolOutcome::Unknown
+            }
+        };
+        let id = MappedPoolOwnerId(id);
+        let owner = match outcome {
+            MappedPoolOutcome::Applied { mapped_bytes }
+            | MappedPoolOutcome::Retained { mapped_bytes }
+                if mapped_bytes > grant.requested_bytes() || mapped_bytes > self.handle_bytes =>
+            {
+                outcome = MappedPoolOutcome::Unknown;
+                grant.retain_unknown();
+                Some(Owner::Unknown)
+            }
+            MappedPoolOutcome::Applied { mapped_bytes }
+            | MappedPoolOutcome::Retained { mapped_bytes } => {
+                // Record the physical owner even if the existing authority's
+                // final attribution fails. Its lease must stay charged.
+                let result = if matches!(outcome, MappedPoolOutcome::Applied { .. }) {
+                    grant.commit_bytes(mapped_bytes)
+                } else {
+                    grant.settle_retained_bytes(mapped_bytes)
+                };
+                if let Err(error) = result {
+                    self.physical().owners.insert(id, Owner::Unknown);
+                    return Err(error.into());
+                }
+                Some(Owner::Mapped(mapped_bytes))
+            }
+            MappedPoolOutcome::RolledBack => match checkout {
+                MappedPoolCheckout::New => {
+                    let mut physical = self.physical();
+                    let standing = physical.standing.as_mut().expect("live standing owner");
+                    standing
+                        ._grant
+                        .as_mut()
+                        .expect("registered standing lease")
+                        .shrink_to_mapped_capacity(grant.physical_capacity(), self.handle_bytes)?;
+                    standing.refresh_pool_bytes();
+                    None
+                }
+                MappedPoolCheckout::Cached(_) => Some(Owner::Cached),
+            },
+            MappedPoolOutcome::Unknown => {
+                grant.retain_unknown();
+                Some(Owner::Unknown)
+            }
+        };
+        Ok(MappedPoolCompletion {
+            outcome,
+            owner: owner.map(|owner| {
+                self.physical().owners.insert(id, owner);
+                id
+            }),
+        })
+    }
+
+    /// Settle one exact physical owner, including a known residual whose
+    /// deferred release has now completed. Unknown growth cannot be refunded
+    /// through this receipt: it has no exact mapped settlement.
+    /// A cache return yields a fresh owner; an unproven release preserves its
+    /// owner but prevents that generation from being checked out.
+    ///
+    /// # Safety
+    /// The caller must attest the disposition for this exact generation after
+    /// an ordered release. In particular, `Disposed` requires completed
+    /// unmapping *and* confirmed physical disposal, not a queued action.
+    pub unsafe fn release(
+        &self,
+        owner: MappedPoolOwnerId,
+        release: MappedPoolRelease,
+    ) -> Result<Option<MappedPoolOwnerId>, AllocationTransactionError> {
+        let mut physical = self.physical();
+        let mapped = match physical.owners.get(&owner) {
+            Some(Owner::Mapped(bytes) | Owner::ReleaseUnproven(bytes)) => *bytes,
+            Some(Owner::Cached) if release != MappedPoolRelease::Cached => 0,
+            _ => {
+                return Err(fail(
+                    "settle owner",
+                    "owner is foreign, stale, or has no exact release proof; keep its charge until ownership is settled",
+                ));
+            }
+        };
+        if release == MappedPoolRelease::Unproven {
+            physical
+                .owners
+                .insert(owner, Owner::ReleaseUnproven(mapped));
+            return Ok(Some(owner));
+        }
+        let cached = (release == MappedPoolRelease::Cached)
+            .then(|| self.next_id())
+            .transpose()?
+            .map(MappedPoolOwnerId);
+        let refund: Option<MemoryLease> = if cached.is_none() {
+            let standing = physical.standing.as_mut().expect("live standing owner");
+            let refund = standing
+                ._grant
+                .as_mut()
+                .expect("registered standing lease")
+                .split_off(self.handle_bytes)?;
+            standing.refresh_pool_bytes();
+            Some(refund)
+        } else {
+            None
+        };
+        physical.owners.remove(&owner);
+        self.allowance.unmap(mapped);
+        if let Some(cached) = cached {
+            physical.owners.insert(cached, Owner::Cached);
+        }
+        drop(physical);
+        drop(refund);
+        Ok(cached)
+    }
+
+    pub fn mapped_bytes(&self) -> u64 {
+        self.allowance.mapped_bytes()
+    }
+}
+
+impl Drop for RegisteredMappedPool {
+    fn drop(&mut self) {
+        let physical = self.physical.get_mut().unwrap_or_else(|p| p.into_inner());
+        if !physical.owners.is_empty()
+            || physical
+                .standing
+                .as_ref()
+                .is_some_and(|standing| standing.bytes() != 0)
+        {
+            // A forgotten callback or unknown outcome cannot advertise free
+            // Device capacity. Keep its actual owner and context registration.
+            std::mem::forget((
+                physical.standing.take(),
+                self.binding.clone(),
+                self.allowance.clone(),
+            ));
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "process memory: retaining mapped pool {:?} and its Device charge; no terminal release was proved for {} owner(s)",
+                self.binding.identity(),
+                physical.owners.len()
+            );
+        }
+    }
+}
+
+impl ExternalCapacityReservation {
+    fn refresh_pool_bytes(&mut self) {
+        self.bytes = self
+            ._grant
+            .as_ref()
+            .expect("registered standing lease")
+            .bytes();
+        self.manager
+            .inner
+            .lock_state()
+            .external_capacities
+            .get_mut(&self.id)
+            .expect("live standing owner")
+            .bytes = self.bytes;
+    }
+}
+
+fn check_active(binding: &ScopedMemoryBinding) -> Result<(), AllocationTransactionError> {
+    if binding.mechanism_snapshot()?.lifecycle != MechanismLifecycle::Active {
+        return Err(fail(
+            "pin pool",
+            "the registered mechanism is no longer active; use a live Device binding",
+        ));
+    }
+    Ok(())
+}
+
+fn fail(stage: &'static str, reason: &'static str) -> AllocationTransactionError {
+    AllocationTransactionError::Step {
+        stage,
+        reason: reason.into(),
+    }
+}
