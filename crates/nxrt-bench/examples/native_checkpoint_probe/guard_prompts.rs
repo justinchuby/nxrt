@@ -101,6 +101,11 @@ pub(super) fn compare(
         .context("guard calibration requires an arrival mix")?;
     let mut costs = [0.; 2];
     let mut eligible = [true; 2];
+    let mut retention = [
+        DecodeRetention::checks(config),
+        DecodeRetention::checks(config),
+    ];
+    let phases = ["guard_whole", "guard_trial"];
     for arrival in mix {
         let mut pair = [RoundSamples::default(), RoundSamples::default()];
         for round in 0..config.runs.get() {
@@ -110,7 +115,7 @@ pub(super) fn compare(
                 let (wall, requests) = trial_case(
                     workers,
                     arrival.schedule,
-                    ["guard_whole", "guard_trial"][side],
+                    phases[side],
                     round,
                     reference,
                     PromptCase {
@@ -129,11 +134,16 @@ pub(super) fn compare(
             }
         }
         for (i, sample) in pair.iter_mut().enumerate() {
-            let (cost, pass) =
-                sample.summarize(config, arrival.schedule, ["guard_whole", "guard_trial"][i]);
+            let (cost, misses) = sample.summarize(config, arrival.schedule, phases[i], index);
+            for check in &mut retention[i] {
+                check.observe(arrival.schedule, &mut sample.latency);
+            }
             costs[i] += cost * f64::from(arrival.weight.get());
-            eligible[i] &= pass;
+            eligible[i] &= misses.is_empty();
         }
+    }
+    for i in 0..2 {
+        eligible[i] &= retention[i].iter().all(|check| check.passes(phases[i]));
     }
     let weight: f64 = mix.iter().map(|a| f64::from(a.weight.get())).sum();
     let [whole, guard] = costs.map(|v| v / weight);

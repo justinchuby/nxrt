@@ -5,6 +5,35 @@ use nxrt_metadata::{
     LiteralValue, ShapeRecurrence, StateAliasing, StateKind, StateUpdate, TensorDimension,
 };
 
+/// A permission to attempt an exclusive append. Each invocation must still
+/// prove the producer, positions, storage and ownership allow it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FixedKvAccess {
+    Separate,
+    MayAlias,
+}
+
+pub(crate) fn fixed_kv_access(
+    group: &nxrt_metadata::DecoderStateGroup,
+    port: &nxrt_metadata::DecoderStatePort,
+    update: &StateUpdate,
+) -> Option<FixedKvAccess> {
+    use nxrt_metadata::StatePortRole;
+    if group.kind != StateKind::FullAttention
+        || !matches!(port.role, Some(StatePortRole::Key | StatePortRole::Value))
+        || !matches!(update, StateUpdate::Replace)
+    {
+        return None;
+    }
+    Some(
+        if group.layout == "head_major_bnsh" && group.aliasing == StateAliasing::Permitted {
+            FixedKvAccess::MayAlias
+        } else {
+            FixedKvAccess::Separate
+        },
+    )
+}
+
 pub(super) struct NativeStateBindings(HashMap<String, NativeStateBinding>);
 pub(super) struct NativeStateBinding {
     // Resolve the inverse port map once. The append journal can retain an
@@ -418,6 +447,41 @@ fn complete_tail_shape(
         .then_some(())
 }
 
+pub(crate) struct FixedStageSeed(SeedBytes);
+
+impl FixedStageSeed {
+    pub(crate) fn initialize(&self, tensor: &mut Tensor) -> anyhow::Result<()> {
+        self.0.write(tensor.unique_host_bytes_mut()?)
+    }
+
+    pub(crate) fn initialize_zeroed(&self, tensor: &mut Tensor) -> anyhow::Result<()> {
+        if matches!(&self.0, SeedBytes::Scalar(bytes) if bytes.iter().all(|&b| b == 0)) {
+            return Ok(());
+        }
+        self.initialize(tensor)
+    }
+}
+
+/// Resolve standalone stream seeds in stage order using the same contracts
+/// as whole-graph decode. Only exact static shapes can reuse fixed buffers.
+pub(crate) fn fixed_stage_seeds(
+    session: &InferenceSession,
+    io: &DecoderAbi,
+    ports: &[(String, String)],
+) -> anyhow::Result<Vec<FixedStageSeed>> {
+    let pairs = ports.iter().map(|(i, o)| (o.clone(), i.clone())).collect();
+    let mut bindings = NativeStateBindings::resolve(session, Some(io), &pairs)?.0;
+    ports.iter().map(|(input, _)| {
+        let binding = bindings.remove(input)
+            .with_context(|| format!("missing fixed state '{input}'. Use whole-graph execution"))?;
+        anyhow::ensure!(
+            binding.shape.iter().map(|d| d.as_static()).eq(binding.seed_shape.iter().copied().map(Some)),
+            "pipeline state '{input}' needs a static shape matching its initializer. Use whole-graph execution"
+        );
+        Ok(FixedStageSeed(binding.seed))
+    }).collect()
+}
+
 impl NativeStateBindings {
     pub fn resolve(
         session: &InferenceSession,
@@ -693,22 +757,9 @@ impl NativeStateBindings {
                     _ => None,
                 }
             };
-            let fixed_kv = declared.is_some_and(|(group, port)| {
-                group.kind == StateKind::FullAttention
-                    && matches!(
-                        port.role,
-                        Some(
-                            nxrt_metadata::StatePortRole::Key | nxrt_metadata::StatePortRole::Value
-                        )
-                    )
-                    && matches!(update, StateUpdate::Replace)
-            });
+            let fixed_kv = declared.and_then(|(group, port)| fixed_kv_access(group, port, &update));
             let positions = io.and_then(|io| io.position_ids_input.as_deref());
-            let aliasable = fixed_kv
-                && declared.is_some_and(|(group, _)| {
-                    group.layout == "head_major_bnsh"
-                        && group.aliasing == nxrt_metadata::StateAliasing::Permitted
-                });
+            let aliasable = fixed_kv == Some(FixedKvAccess::MayAlias);
             let multi_slot_alias_producer = if aliasable {
                 positions.and_then(|positions| {
                     fixed_multi_slot_partition(session.graph(), input, output, positions)
@@ -732,7 +783,7 @@ impl NativeStateBindings {
                 });
             let verify_contract = positions
                 .filter(|_| {
-                    fixed_kv
+                    fixed_kv.is_some()
                         && matches!(meta.dtype, DataType::Float16 | DataType::Float8E4M3FN)
                         && declared.is_some_and(|(group, _)| {
                             nxrt_metadata::named_state_kv_layout(&group.layout)
@@ -950,7 +1001,13 @@ impl NativeStateBinding {
     }
 
     pub(super) fn write_seed(&self, output: &mut [u8]) -> anyhow::Result<()> {
-        match &self.seed {
+        self.seed.write(output)
+    }
+}
+
+impl SeedBytes {
+    pub(crate) fn write(&self, output: &mut [u8]) -> anyhow::Result<()> {
+        match self {
             SeedBytes::Scalar(pattern) => {
                 if let Some(&byte) = pattern.first()
                     && pattern.iter().all(|&b| b == byte)
@@ -973,7 +1030,9 @@ impl NativeStateBinding {
         }
         Ok(())
     }
+}
 
+impl NativeStateBinding {
     pub fn seed(&self, session: &InferenceSession, batch: usize) -> anyhow::Result<Tensor> {
         let mut shape = self.seed_shape.clone();
         if let Some(axis) = self.batch_axis {

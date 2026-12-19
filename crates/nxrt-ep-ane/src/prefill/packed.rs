@@ -122,10 +122,16 @@ impl PackedTarget {
     }
 }
 pub(super) fn candidate(g: &Graph, n: &Node) -> bool {
-    let [Some(x), Some(w)] = n.inputs() else {
+    n.inputs().len() == 2 && prefill_candidate(g, n)
+}
+
+pub(super) fn prefill_candidate(g: &Graph, n: &Node) -> bool {
+    let [Some(x), Some(w), rest @ ..] = n.inputs() else {
         return false;
     };
     n.domain() == nxrt_ir::RUNTIME_DOMAIN
+        && n.overload.is_empty()
+        && (rest.is_empty() || matches!(rest, [Some(b)] if g.value(*b).dtype()==DataType::Float32))
         && n.op_type == "BlockQuantizedMatMul"
         && g.effective_opset(n) == Some(1)
         && g.is_constant_initializer(*w)
@@ -142,10 +148,15 @@ fn geometry(node: &Node, shapes: &[Vec<usize>]) -> Option<(usize, usize, usize)>
 }
 
 pub(super) fn matrix(node: &Node, shapes: &[Vec<usize>]) -> Option<(usize, usize, usize, Format)> {
-    let [x, w] = shapes else {
+    let [x, w, rest @ ..] = shapes else {
         return None;
     };
     let Bank { k, n, format, .. } = bank(node, w)?;
+    if node.inputs().len() != shapes.len()
+        || !(rest.is_empty() || matches!(rest, [bias] if bias.as_slice()==[n]))
+    {
+        return None;
+    }
     Some((activation_rows(x, k)?, k, n, format))
 }
 
@@ -164,12 +175,16 @@ struct Bank {
     bytes: usize,
 }
 fn bank(node: &Node, w: &[usize]) -> Option<Bank> {
-    if !node.attributes.keys().all(|key| {
-        matches!(
-            key.as_str(),
-            "K" | "N" | "format" | "_nxrt_stream_decoded_rows"
-        )
-    }) {
+    use nxrt_ir::packed_arithmetic::{ActivationArithmetic, is_attribute};
+    if ActivationArithmetic::from_node(node).ok()? != ActivationArithmetic::Float32
+        || !node.attributes.keys().all(|key| {
+            is_attribute(key)
+                || matches!(
+                    key.as_str(),
+                    "K" | "N" | "format" | "_nxrt_stream_decoded_rows"
+                )
+        })
+    {
         return None;
     }
     let k = usize::try_from(node.attr("K")?.as_int()?).ok()?;

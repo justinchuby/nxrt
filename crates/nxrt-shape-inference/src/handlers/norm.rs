@@ -330,6 +330,7 @@ pub fn register(reg: &mut InferenceRegistry) {
     );
     reg.register("", "Softmax", 1, softmax);
     reg.register("", "LogSoftmax", 1, softmax);
+    reg.register("", "BatchNormalization", 7, batch_norm);
     reg.register("", "BatchNormalization", 9, batch_norm);
     reg.register("", "BatchNormalization", 14, batch_norm);
     reg.register("", "BatchNormalization", 15, batch_norm);

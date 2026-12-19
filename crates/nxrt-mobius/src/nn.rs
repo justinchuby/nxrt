@@ -161,6 +161,7 @@ pub(crate) fn read_flattened_parameter_rows(
 
 #[derive(Clone)]
 pub struct Linear {
+    bounds: Option<Box<[Parameter; 4]>>,
     weight: Parameter,
     bias: Option<Parameter>,
     dtype: DataType,
@@ -191,10 +192,31 @@ impl Linear {
             )));
         }
         Ok(Self {
+            bounds: None,
             weight,
             bias,
             dtype,
         })
+    }
+    /// Apply scalar bounds before and after a projection in compute dtype.
+    pub(crate) fn with_bounds(mut self, bounds: [Parameter; 4]) -> Self {
+        self.bounds = Some(Box::new(bounds));
+        self
+    }
+    fn clip(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: Value,
+        low: &Parameter,
+        high: &Parameter,
+    ) -> Result<Value> {
+        let mut scalar = |p| {
+            let v = read_parameter(op, p, self.dtype)?;
+            op.onnx("Squeeze", &[(&v).into(), Input::Ints(&[0])], &[])
+        };
+        let lo = scalar(low)?;
+        let hi = scalar(high)?;
+        op.onnx("Clip", &[(&x).into(), (&lo).into(), (&hi).into()], &[])
     }
     pub fn input_width(&self) -> usize {
         self.weight.binding().logical_shape[1]
@@ -208,14 +230,19 @@ impl Module for Linear {
     type Outputs = Value;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         op.type_info(&input)?;
+        let input = match self.bounds.as_deref() {
+            Some([lo, hi, _, _]) => self.clip(op, input, lo, hi)?,
+            None => input,
+        };
         let weight = read_parameter(op, &self.weight, self.dtype)?;
-        let output = op.matmul_transposed_rhs(&input, &weight)?;
-        match &self.bias {
+        let mut output = op.matmul_transposed_rhs(&input, &weight)?;
+        if let Some(bias) = &self.bias {
+            let bias = read_parameter(op, bias, self.dtype)?;
+            output = op.add(&output, &bias)?;
+        }
+        match self.bounds.as_deref() {
+            Some([_, _, lo, hi]) => self.clip(op, output, lo, hi),
             None => Ok(output),
-            Some(bias) => {
-                let bias = read_parameter(op, bias, self.dtype)?;
-                op.add(&output, &bias)
-            }
         }
     }
 }

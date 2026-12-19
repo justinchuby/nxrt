@@ -205,3 +205,81 @@ fn one_sided_spectrum_requires_an_identity_frame_bank() {
             .contains("identity frames")
     );
 }
+
+#[test]
+fn spatial_inference_uses_one_runtime_feed_and_rejects_overrides() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 8);
+    let x = g.create_value(DataType::Float32, static_shape([1, 16, 8, 8]));
+    g.add_input(x);
+    let scale = weight(&mut g, DataType::Float32, &[16], &[1f32; 16]);
+    let offset = weight(&mut g, DataType::Float32, &[16], &[0f32; 16]);
+    let y = op(
+        &mut g,
+        "BatchNormalization",
+        &[x, scale, offset, offset, scale],
+        &[1, 16, 8, 8],
+        &[("spatial", Attribute::Int(1))],
+    );
+    let y = op(
+        &mut g,
+        "MaxPool",
+        &[y],
+        &[1, 16, 4, 4],
+        &[
+            ("kernel_shape", Attribute::Ints(vec![3, 3])),
+            ("strides", Attribute::Ints(vec![2, 2])),
+            ("pads", Attribute::Ints(vec![1, 1, 1, 1])),
+        ],
+    );
+    let y = op(
+        &mut g,
+        "Dropout",
+        &[y],
+        &[1, 16, 4, 4],
+        &[("ratio", Attribute::Float(0.5))],
+    );
+    let y = op(&mut g, "GlobalAveragePool", &[y], &[1, 16, 1, 1], &[]);
+    let y = op(&mut g, "Flatten", &[y], &[1, 16], &[]);
+    let w = weight(&mut g, DataType::Float32, &[16, 16], &[1f32; 256]);
+    let y = op(
+        &mut g,
+        "Gemm",
+        &[y, w, offset],
+        &[1, 16],
+        &[("transB", Attribute::Int(1))],
+    );
+    g.add_output(y);
+    let plan = build(&g).unwrap();
+    assert_eq!(plan.outputs[0].shape(), [1, 16]);
+    assert_eq!(
+        plan.graph
+            .program(&plan.outputs, &[Float32])
+            .unwrap()
+            .feed_tensors()
+            .len(),
+        1
+    );
+    g.node_mut(NodeId(0))
+        .attributes_mut()
+        .insert("spatial".into(), Attribute::Int(0));
+    assert!(build(&g).is_err());
+    g.node_mut(NodeId(0))
+        .attributes_mut()
+        .insert("spatial".into(), Attribute::Int(1));
+    g.add_input(scale);
+    assert!(build(&g).err().unwrap().to_string().contains("immutable"));
+}
+
+#[test]
+fn legacy_dropout_lowering_is_scoped_to_inference_revisions() {
+    let mut g = Graph::new();
+    let x = g.create_value(DataType::Float32, static_shape([1, 16]));
+    g.add_input(x);
+    let y = op(&mut g, "Dropout", &[x], &[1, 16], &[]);
+    g.add_output(y);
+    g.set_opset_import("", 6);
+    assert!(build(&g).is_err());
+    g.set_opset_import("", 18);
+    assert!(build(&g).is_err());
+}

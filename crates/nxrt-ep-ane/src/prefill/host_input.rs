@@ -10,6 +10,7 @@ use std::alloc::Layout;
 pub(super) enum HostInput {
     Rms(Norm),
     Heads(heads::Heads),
+    Attention(context::Attention),
 }
 
 impl HostInput {
@@ -17,6 +18,7 @@ impl HostInput {
         matches!(
             self,
             Self::Heads(_)
+                | Self::Attention(_)
                 | Self::Rms(Norm {
                     kind: Kind::Linear,
                     ..
@@ -28,6 +30,7 @@ impl HostInput {
         match self {
             Self::Rms(n) => (n.rows, n.width),
             Self::Heads(h) => (h.rows, h.width),
+            Self::Attention(a) => (a.layout.rows, a.layout.width),
         }
     }
 
@@ -39,7 +42,7 @@ impl HostInput {
     ) -> Result<WorkspaceRequirement> {
         let rms = match self {
             Self::Rms(n) => n.requirement()?,
-            Self::Heads(_) => WorkspaceRequirement::NONE,
+            Self::Heads(_) | Self::Attention(_) => WorkspaceRequirement::NONE,
         };
         let bytes = usize::try_from(
             rms.capacity
@@ -78,16 +81,20 @@ impl HostInput {
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
         ctx: KernelExecutionContext<'_>,
+        layouts: &output_heads::Layouts,
     ) -> Result<()> {
         // The packed multi-matmul schema admits at most eight banks, each
         // with an optional bias. Keep view descriptors on the stack.
         const BANKS: usize = multi::MAX_BANKS;
         const PORTS: usize = 1 + 2 * BANKS;
+        let (inputs, extra) = context::split(inputs, matches!(self, Self::Attention(_)))?;
+        let (inputs, gate) = heads::split_gate(inputs, matches!(self, Self::Heads(h) if h.gated))?;
         let Some((trailing, args @ [x, ..])) = inputs.split_last() else {
             return Err(error(
                 "host projection requires an activation and a scale or residual",
             ));
         };
+        let (args, cache) = layouts.bind(args)?;
         let valid = if matches!(
             self,
             Self::Rms(Norm {
@@ -128,6 +135,7 @@ impl HostInput {
                 tmp.ptr(),
                 ctx.for_workspace(Some(scratch)),
             )?,
+            Self::Attention(a) => a.run(x, extra, tmp.ptr())?,
             Self::Heads(layout) => {
                 layout.validate(x.shape)?;
                 // SAFETY: the bound scratch is disjoint, F32-aligned, and exactly
@@ -138,9 +146,13 @@ impl HostInput {
                         src.len(),
                     )
                 };
-                layout.pack(src, 0, dst.len(), |offset, data| {
-                    dst[offset..offset + data.len()].write_copy_of_slice(data);
-                })?;
+                if let Some(gate) = gate {
+                    layout.write_gated(src, gate, 0, dst, std::mem::MaybeUninit::new)?;
+                } else {
+                    layout.pack(src, 0, dst.len(), |offset, data| {
+                        dst[offset..offset + data.len()].write_copy_of_slice(data);
+                    })?;
+                }
             }
         }
         let mut views = [*x; PORTS];
@@ -154,6 +166,13 @@ impl HostInput {
             DeviceId::cpu(),
         );
         projection.execute_in_context(views, outputs, ctx.for_workspace(Some(scratch)))?;
+        // The projection has finished reading its activation. Reuse it one
+        // bank at a time, without extending the workspace lifetime or size.
+        for (layout, y) in layouts.banks.iter().zip(outputs) {
+            if let Some(layout) = layout {
+                layout.reorder_host(y, tmp, cache)?;
+            }
+        }
         Ok(())
     }
 }

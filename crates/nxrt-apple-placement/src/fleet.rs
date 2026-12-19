@@ -2,6 +2,7 @@
 //! weight budget a second time on each model's independent local ranking.
 use super::ApplePlacement;
 use anyhow::{Context, Result, ensure};
+use nxrt_engine::engine::PipelineScope;
 use nxrt_engine::{EngineConfig, NativeDecodeDevice, NativePluginHostResources};
 use nxrt_ep_ane::prefill::RegionEstimate;
 use serde::{Deserialize, Serialize};
@@ -48,9 +49,16 @@ pub struct Assignment {
     /// Preserve the procedure width used for costing and execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ane_tile_rows: Option<NonZeroUsize>,
+    /// Exact widths compiled together during calibration, including lengths
+    /// later kept on Drift. Empty preserves the general tile schedule.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ane_prefill_widths: Vec<NonZeroUsize>,
     /// Worker topology measured by the paired checkpoint probe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<NonZeroUsize>,
+    /// Independent compiled program sets. Unspecified workers share one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ane_replicas: Option<NonZeroUsize>,
     /// Maximum rendezvous per shared SwiGLU bank for one-row calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_pair_us: Option<std::num::NonZeroU16>,
@@ -65,7 +73,7 @@ pub enum Route {
     DynamicDrift,
     Pipeline {
         #[serde(default)]
-        prefill_only: bool,
+        scope: PipelineScope,
         cut: NonZeroUsize,
         regions: Regions,
     },
@@ -180,6 +188,16 @@ impl FleetPlan {
                     m.id
                 );
             }
+            if !m.ane_prefill_widths.is_empty() {
+                let shapes = nxrt_ep_ane::prefill::ExactPrefill::new(&m.ane_prefill_widths);
+                ensure!(
+                    matches!(&m.route, Route::DecodeGuard { extra_rows, .. } if extra_rows.iter().chain([&m.prompt_rows]).all(|r| m.ane_prefill_widths.contains(r)))
+                        && shapes.is_some_and(|s| Some(s.tile_rows()) == m.ane_tile_rows
+                            && s.tile_rows() <= m.context),
+                    "invalid ane_prefill_widths for '{}'. Recalibrate a single-launch guard covering every routed length within context",
+                    m.id
+                );
+            }
             if m.decode_pair_us.is_some() {
                 ensure!(
                     m.workers == NonZeroUsize::new(2)
@@ -188,11 +206,21 @@ impl FleetPlan {
                         && matches!(
                             m.route,
                             Route::Pipeline {
-                                prefill_only: false,
+                                scope: PipelineScope::All,
                                 ..
                             }
                         ),
                     "model '{}' requires two pipeline workers, direct normalization and tiles wider than two for decode pairing. Re-run --pipeline-plan",
+                    m.id
+                );
+            }
+            let copies = m.ane_replicas.unwrap_or(NonZeroUsize::MIN).get();
+            if m.ane_replicas.is_some() {
+                ensure!(
+                    matches!(m.route, Route::Pipeline { .. })
+                        && m.workers.is_some_and(|w| copies <= w.get())
+                        && m.decode_pair_us.is_none(),
+                    "model '{}' needs unpaired pipeline workers covering {copies} ANE replicas. Re-run --pipeline-plan",
                     m.id
                 );
             }
@@ -208,15 +236,11 @@ impl FleetPlan {
                     m.id
                 );
             }
-            if let Route::Pipeline {
-                regions,
-                prefill_only,
-                ..
-            } = &m.route
-            {
+            if let Route::Pipeline { regions, scope, .. } = &m.route {
                 ensure!(
-                    !prefill_only || m.prompt_rows.get() > 1,
-                    "prefill pipeline '{}' needs a multi-row calibration prompt. Re-run --serve-plan",
+                    *scope == PipelineScope::All
+                        || (m.prompt_rows.get() > 1 && scope.accepts(m.prompt_rows.get())),
+                    "prefill pipeline '{}' needs a multi-row calibration prompt matching {scope:?}. Re-run --serve-plan",
                     m.id
                 );
                 ensure!(
@@ -291,8 +315,9 @@ impl FleetPlan {
                     m.id
                 );
             }
-            remaining_regions = remaining_regions.checked_sub(regions.0.len()).with_context(|| format!(
-                "model '{}' needs {} ANE regions but only {remaining_regions} remain in the shared region budget. Re-run --serve-plan", m.id, regions.0.len()
+            let total = regions.0.len().saturating_mul(copies);
+            remaining_regions = remaining_regions.checked_sub(total).with_context(|| format!(
+                "model '{}' needs {total} ANE regions across {copies} program sets but only {remaining_regions} remain in the shared region budget. Re-run --serve-plan", m.id
             ))?;
             let mut seen = HashSet::new();
             for &(node, bytes) in &regions.0 {
@@ -301,7 +326,7 @@ impl FleetPlan {
                     "duplicate ANE node {node} for model '{}'. Re-run --serve-plan",
                     m.id
                 );
-                remaining = remaining.checked_sub(bytes.get() as u64)
+                remaining = (bytes.get() as u64).checked_mul(copies as u64).and_then(|cost| remaining.checked_sub(cost))
                     .with_context(||format!("model '{}' node {node} exceeds shared ANE budget of {} bytes. Re-run --serve-plan",m.id,self.ane_weight_bytes))?;
             }
         }
@@ -330,6 +355,13 @@ impl FleetPlan {
         let m = self.models.iter().find(|m| m.id == id).with_context(|| {
             format!("model '{id}' absent from Apple plan. Re-run --serve-plan with this catalog")
         })?;
+        if let Some(replicas) = m.ane_replicas {
+            let count = nxrt_ep_ane::engine_count()?;
+            ensure!(
+                replicas <= count,
+                "model '{id}' needs {replicas} ANE engines but this host reports {count}. Re-run --pipeline-plan on this host"
+            );
+        }
         let canonical = path
             .canonicalize()
             .with_context(|| format!("resolve model '{id}' at {}", path.display()))?;
@@ -369,8 +401,10 @@ impl FleetPlan {
             let mut p = ApplePlacement::new(decode);
             p.prompt_rows = m.prompt_rows;
             p.blockwise = m.ane_blockwise;
+            p.exact_prefill = nxrt_ep_ane::prefill::ExactPrefill::new(&m.ane_prefill_widths);
             p.linear_prefill = m.ane_linear;
             p.direct_input = m.ane_direct_input;
+            p.replicas = m.ane_replicas.unwrap_or(NonZeroUsize::MIN);
             p.decode_pair_us = m.decode_pair_us;
             if let Some(rows) = m.ane_tile_rows {
                 p.tile_rows = rows;
@@ -421,16 +455,11 @@ impl FleetPlan {
                 ..
             } => {
                 let mut primary = policy(regions, false, false);
-                let shared = (!prefixes.is_empty()).then(|| {
-                    Arc::new(super::Model {
-                        pool: Arc::default(),
-                        funding: Default::default(),
-                    })
-                });
+                let shared = (!prefixes.is_empty()).then(|| Arc::new(super::Model::new(&primary)));
                 Arc::make_mut(&mut primary).siblings = shared.clone();
                 let owner = primary.assigned.clone();
                 let mut pipeline = nxrt_engine::engine::FixedPipeline::new(*cut, primary, false);
-                pipeline.prefill_only = true;
+                pipeline.scope = PipelineScope::Prefill;
                 for branch in prefixes {
                     let mut other = policy(&branch.regions, false, false);
                     let p = Arc::make_mut(&mut other);
@@ -448,16 +477,16 @@ impl FleetPlan {
             Route::Pipeline {
                 cut,
                 regions,
-                prefill_only,
+                scope,
             } => {
                 let mut pipeline = nxrt_engine::engine::FixedPipeline::new(
                     *cut,
-                    policy(regions, !prefill_only, false),
+                    policy(regions, scope.accepts(1), false),
                     false,
                 );
-                pipeline.prefill_only = *prefill_only;
+                pipeline.scope = *scope;
                 config.fixed_pipeline = Some(pipeline);
-                if *prefill_only {
+                if !scope.accepts(1) {
                     "prefill_pipeline"
                 } else {
                     "pipeline"
@@ -497,10 +526,12 @@ impl FleetPlan {
             model = id,
             route,
             workers = ?m.workers,
+            ane_replicas = ?m.ane_replicas,
             ane_blockwise = m.ane_blockwise,
             ane_linear = m.ane_linear,
             ane_direct_input = m.ane_direct_input,
             ane_tile_rows = ?m.ane_tile_rows,
+            ane_prefill_widths = ?m.ane_prefill_widths,
             context = m.context.get(),
             "applied Apple fleet placement"
         );
@@ -516,11 +547,13 @@ mod tests {
         Assignment {
             id: id.into(),
             workers: None,
+            ane_replicas: None,
             decode_pair_us: None,
             ane_blockwise: false,
             ane_linear: false,
             ane_direct_input: false,
             ane_tile_rows: None,
+            ane_prefill_widths: vec![],
             identity: [1; 32],
             path: std::env::current_dir().unwrap().canonicalize().unwrap(),
             context: NonZeroUsize::new(16).unwrap(),
@@ -531,6 +564,57 @@ mod tests {
                 drift_projection: false,
             },
         }
+    }
+
+    #[test]
+    fn replicas_require_independent_workers_and_resident_capacity() -> Result<()> {
+        let mut m = assignment("replicated");
+        m.ane_replicas = NonZeroUsize::new(2);
+        m.workers = NonZeroUsize::new(2);
+        let mut plan = FleetPlan {
+            cpu_cores: None,
+            load: Default::default(),
+            ane_weight_bytes: 20,
+            ane_max_regions: NonZeroUsize::new(2),
+            models: vec![m],
+        };
+        assert!(plan.validate().is_err());
+        plan.models[0].route = Route::Pipeline {
+            scope: PipelineScope::All,
+            cut: NonZeroUsize::MIN,
+            regions: Regions(vec![(4, NonZeroUsize::new(10).unwrap())]),
+        };
+        let mut plan: FleetPlan = serde_json::from_str(&serde_json::to_string(&plan)?)?;
+        plan.validate()?;
+        plan.ane_weight_bytes = 19;
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("shared ANE budget")
+        );
+        plan.ane_weight_bytes = 20;
+        plan.ane_max_regions = Some(NonZeroUsize::MIN);
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("shared region budget")
+        );
+        plan.ane_max_regions = None;
+        plan.models[0].workers = Some(NonZeroUsize::MIN);
+        assert!(plan.validate().is_err());
+        plan.models[0].workers = NonZeroUsize::new(2);
+        plan.models[0].ane_direct_input = true;
+        plan.models[0].decode_pair_us = Some(std::num::NonZeroU16::MIN);
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("unpaired")
+        );
+        plan.models[0].ane_replicas = None;
+        plan.validate()
     }
 
     #[test]
@@ -667,13 +751,13 @@ mod tests {
         plan.models[0].ane_linear = false;
         let cut = NonZeroUsize::new(3).unwrap();
         plan.models[0].route = Route::Pipeline {
-            prefill_only: false,
+            scope: PipelineScope::All,
             cut,
             regions: Regions(vec![]),
         };
         assert!(plan.validate().is_err());
         plan.models[0].route = Route::Pipeline {
-            prefill_only: false,
+            scope: PipelineScope::All,
             cut,
             regions: Regions(vec![(1, NonZeroUsize::new(10).unwrap())]),
         };
@@ -688,8 +772,8 @@ mod tests {
         plan.configure("local", path, &mut pipeline)?;
         assert!(pipeline.gguf_import.fixed_attention);
         assert_eq!(pipeline.fixed_pipeline.unwrap().cut, cut);
-        if let Route::Pipeline { prefill_only, .. } = &mut plan.models[0].route {
-            *prefill_only = true;
+        if let Route::Pipeline { scope, .. } = &mut plan.models[0].route {
+            *scope = PipelineScope::Prefill;
         }
         assert!(plan.validate().is_err());
         plan.models[0].decode_pair_us = None;
@@ -698,7 +782,21 @@ mod tests {
         plan.models[0].prompt_rows = NonZeroUsize::new(2).unwrap();
         let mut prompt = base.clone();
         plan.configure("local", path, &mut prompt)?;
-        assert!(prompt.fixed_pipeline.unwrap().prefill_only);
+        assert_eq!(prompt.fixed_pipeline.unwrap().scope, PipelineScope::Prefill);
+        if let Route::Pipeline { scope, .. } = &mut plan.models[0].route {
+            *scope = PipelineScope::Exact(NonZeroUsize::new(4).unwrap());
+        }
+        assert!(plan.validate().is_err());
+        plan.models[0].prompt_rows = NonZeroUsize::new(4).unwrap();
+        let mut exact = base.clone();
+        let wire = serde_json::to_value(&plan)?;
+        assert_eq!(wire["models"][0]["route"]["pipeline"]["scope"]["exact"], 4);
+        let loaded: FleetPlan = serde_json::from_value(wire)?;
+        loaded.configure("local", path, &mut exact)?;
+        assert_eq!(
+            exact.fixed_pipeline.unwrap().scope,
+            PipelineScope::Exact(plan.models[0].prompt_rows)
+        );
         plan.models[0].workers = None;
         assert!(plan.validate().is_err());
         assert!(whole.gguf_import.fixed_attention && whole.host_prefill.is_none());
@@ -786,6 +884,22 @@ mod tests {
             });
         }
         plan.validate()?;
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut calibrated: FleetPlan = serde_json::from_value(serde_json::to_value(&plan)?)?;
+        calibrated.models[0].ane_tile_rows = Some(nz(4));
+        calibrated.models[0].ane_prefill_widths = vec![nz(4), nz(3), nz(2)];
+        let restored: FleetPlan = serde_json::from_value(serde_json::to_value(&calibrated)?)?;
+        restored.validate()?;
+        assert_eq!(restored.models[0].ane_prefill_widths, [nz(4), nz(3), nz(2)]);
+        for widths in [
+            vec![4, 2],
+            vec![4, 3, 3, 2],
+            vec![5, 3, 2],
+            vec![4, 3, 2, 1],
+        ] {
+            calibrated.models[0].ane_prefill_widths = widths.into_iter().map(nz).collect();
+            assert!(calibrated.validate().is_err());
+        }
         for (row, bytes) in [(4, 1), (3, 2)] {
             let mut invalid: FleetPlan = serde_json::from_value(serde_json::to_value(&plan)?)?;
             if let Route::DecodeGuard { prefixes, .. } = &mut invalid.models[0].route {
@@ -807,7 +921,10 @@ mod tests {
             2
         );
         assert!(guarded.host_prefill.is_none());
-        assert!(guarded.fixed_pipeline.unwrap().prefill_only);
+        assert_eq!(
+            guarded.fixed_pipeline.unwrap().scope,
+            PipelineScope::Prefill
+        );
         assert!(Arc::ptr_eq(
             &guarded.prefill_load.unwrap().load,
             &primary.load

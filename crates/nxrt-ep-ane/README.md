@@ -29,11 +29,13 @@ variable pointing to trusted native code.
 ## Admission and execution
 
 - One or more computed outputs, statically shaped FP16 tensors of rank 1–4 with
-  positive dimensions, standard ONNX opsets 13–29.
+  positive dimensions, standard ONNX opsets 13–29. Conv, MaxPool,
+  AveragePool, Concat, Add and Relu also accept the same signatures
+  starting at opset 7.
 - MatMul with rank at least two, Add, Sub, Mul, Div, Pow, binary Max,
   Relu, Softmax, Sigmoid, unit-alpha Swish (opset 24+), Abs, Log, Sqrt,
   Transpose, Concat, NCHW Conv with
-  inline immutable weights, unpadded 2D MaxPool and AveragePool, and
+  inline immutable weights, 2D MaxPool, unpadded AveragePool, and
   single-output LayerNormalization (opset 17+, last axis, vector scale and
   optional vector bias). The compiler makes the final hardware feasibility
   check. Compilation errors propagate to the caller.
@@ -51,11 +53,25 @@ variable pointing to trusted native code.
 ## In-process FP32 graphs with FP16 compute
 
 Call `AneExecutionProvider::compile_fp32_with_fp16_compute` explicitly on a
-loaded opset 18 graph with inline weights. This opt-in path compiles one ANE
+loaded graph with inline weights. This opt-in path compiles one ANE
 program and keeps FP32 input and output ports. A symbolic leading batch
 specializes to one. The default FP16 plugin admission contract stays separate.
 The in-process compiler needs full immutable weight payloads for Conv and
 constant projections. It does not obtain them through plugin shape metadata.
+
+The general FP32 specialization targets opset 18. The convolutional
+subset also accepts opsets 7–17. It supports spatial inference
+BatchNormalization with four immutable channel vectors, padded MaxPool,
+GlobalAveragePool, axis-one Flatten and unit-coefficient Gemm with
+transposed immutable weights and optional channel bias. Single-output
+Dropout with only an activation input is an identity at opsets 7–11.
+Training and non-spatial normalization are excluded.
+
+The ignored `strict_graph` test accepts `NXRT_ANE_PROTO_ITEMS` to configure
+the loader's protobuf item limit for files with large repeated float
+fields. For example, the ONNX Model Zoo ResNet-18 v1 opset 8 file needs
+a higher bound than the loader default. Use `16000000` for that file.
+Production callers can set `OnnxLoadLimits::proto_items` at load time.
 
 The EP matches regular Gather windows, real and complex spectral projections,
 one-sided DFT with identity framing, spatial reductions and grouped classifier
@@ -125,10 +141,24 @@ into the selected view, clears its unused tail and publishes only valid rows.
 Direct normalization and residual addition can eliminate both explicit
 activation copies for matching regions.
 The cache retains the original byte owners for the provider lifetime and
-serializes access to the same bank. Use a separate provider per loaded model.
+serializes access to each binding. Within a worker, banks with the
+same input and ordered output widths share activation storage.
+Each port and allocation size has a distinct slot. The provider locks
+that group from input preparation through synchronous execution and
+output publication. A `ProgramPool` shares compiled procedures across
+workers. Banks participating in paired decode retain independent
+storage per bank shared by both workers for the rendezvous.
+`Counters::surface_bytes()` reports cumulative full-tile bytes allocated
+and reused across banks, excluding allocator rounding and smaller views.
+Use a separate provider per loaded model.
 Internal FP16 rounding
 can change the greedy token. Small batches and unsupported regions continue
 through the host provider. An admitted device failure propagates to the caller.
+`Counters::program_denials()` counts shared program compilation failures
+with the observed Apple Neural Engine resource signature (NSError domain
+`com.apple.appleneuralengine`, code 54, load stage 4, underlying status 5).
+These fields are private to macOS and can change. Missing or unfamiliar values
+remain unclassified. The EP never retries a partially executed forward.
 
 The optional packed target compares estimated single-row weight read time on
 the host and device, including dispatch and F32 boundary transfers. It compiles
@@ -162,17 +192,24 @@ to 32 rows when possible. A 192-row cap therefore offers 192, 160, 128
 and 64 rows. A 336-token prompt launches 192 and 160 rows, with 16
 padding rows. The default 128-row cap keeps 128, 96, 64 and 32 rows.
 
-Each launch uses the smallest procedure covering its valid rows. The
-cost model prices the same padded tail, including a one-row tail when
-decode is enabled. Narrower procedures reuse the largest procedure's
-IOSurface storage under the same lock. Extra procedures increase first
-compilation work on a cache miss.
+For the minimum launch count, the provider selects the combination of
+compiled widths with the least total padding across the entire prompt.
+It prefers wider procedures first on ties. With a 320-row cap, 672 tokens
+use 288, 288 and 96 rows. Taking a full tile first would need 320, 288
+and 96 rows and waste 32 rows per projection. The cost model and tile
+search use the same combinations as execution. Decode-enabled banks
+also offer a one-row tail. The probe reports excess rows across all
+projection launches as `ane_padding_rows`. Narrower procedures reuse
+the largest procedure's IOSurface storage under the same lock. Extra
+procedures increase compilation work on a cache miss.
 
 ### Standalone projection prefill
 
 Enable `Profile::linear_prefill` (probe flag `--ane-linear`) to include
-bias-free Float32 `BlockQuantizedMatMul` nodes with an immutable packed
-bank. The EP uses the same geometry and resident-weight budget for offers
+Float32 `BlockQuantizedMatMul` nodes with an immutable packed bank and
+optional Float32 vector bias. The EP applies bias while publishing valid
+rows from the output IOSurface, avoiding a separate pass over the output.
+Fused activation epilogues remain on the host. The EP uses the same geometry and resident-weight budget for offers
 and concrete dispatch. Both feature dimensions must fit the 8192-channel
 limit used by the lowering, with full blocks along K. A single row stays
 on the host or configured packed target. A small multi-row input can
@@ -183,9 +220,13 @@ already required on the host, including any plain input or output copy.
 In prefill-only sessions, the provider asks cooperating host fusions to
 leave a packed projection visible if it can save time at a full tile and
 the replacement is unsupported. The CPU short convolution pass checks
-both projection banks before replacing a chain. This allows ANE to run
-the projections while the host retains causal convolution and its state.
-Mixed decode sessions keep the original host fusion. Admission still
+both projection banks before replacing a chain. If either needs independent
+placement, the host fuses just the private three-way split, gates, layout
+changes and causal convolution into `GatedCausalConvWithState`. It reads
+token-major projected rows directly, produces token-major gated rows and
+keeps channel-major history. This leaves both projections available to ANE
+without materializing the two transposes. Mixed decode sessions keep the
+original full host fusion. Admission still
 checks concrete rows and resident bytes after graph optimization.
 Recalibrate saved plans after a graph change because region IDs can change.
 Unfunded projections may execute separately on the host.
@@ -233,6 +274,15 @@ credits the equivalent host transpose. Host fallback packs the same rows
 in its planned workspace. At sequence length one the layouts coincide
 and the projection reads the original storage directly.
 
+A private reshape back to `[B,S,H,D]`, multiply by a Float32 gate
+`[B,S,H,1]` in either operand order and flatten can also fold into this
+write. Only the head dimension D broadcasts. The gate producer remains
+in the graph. Each head is scaled as it enters the surface, so this
+arithmetic write does not count as a staging copy. The host path still
+applies the gate for a single token even when no permutation is needed.
+Exposed intermediates and gates broadcast across heads keep the original
+operations.
+
 ### Shared-input linear projections
 
 The same `--ane-linear` option covers Float32
@@ -247,9 +297,25 @@ Each tile uses the synchronous executable request cache keyed by the bound
 IOSurface IDs. The program bank stays locked until all valid outputs have
 been published. Only outputs copied without arithmetic contribute to
 `ane_staged_bytes`. A group with a mixture of plain and biased outputs
-charges only the plain widths. The cost model still prices every output.
+counts only the plain widths.
 
-The placement profile prices one input and the sum of output widths.
+When a normalized projection feeds a private head split and transpose,
+the provider can publish the bank directly in `[B,H,S,D]` order. A
+matching standard `RotaryEmbedding` can run on this four-dimensional
+view with the same position and cache inputs. For explicit full-width
+split-half or interleaved rotation with a head dimension divisible by
+eight and shared per-token F32 cosine and sine tensors, publication
+applies the bias and rotation while reading the IOSurface. This avoids
+a separate read and rewrite of the projected heads. Indexed and partial
+rotation stay in the host graph. Banks qualify independently.
+An exposed intermediate, mismatched head count or bank wider than the
+activation keeps its original layout. Host fallback reuses the finished
+RMS activation workspace for one bank at a time. Single-token decode
+requires no permutation and still applies any folded rotation.
+
+Placement prices plain transfers beyond work already needed on the host.
+A bias addition or a head permutation can consume a surface directly.
+A plain head write still contributes to the physical staged byte count.
 The host can already reuse the activation across banks. To estimate
 `host_multi_gflops`, divide twice the product of rows, input width and
 summed output widths by the host projection time, counting every group
@@ -663,9 +729,16 @@ driver allocations and IOSurfaces. Actual dispatch checks each input shape.
 
 Independent workers share the primary model's program pool and reservation.
 The first binding of a different address verifies the original packed bytes
-before reuse. A per-bank lock protects both IOSurfaces and the ANE request.
-Different layers can run concurrently. Each worker owns its own KV and
-Drift bindings. Shutdown logs report per-worker compilations, calls and
+before reuse. Each unpaired worker binds its own IOSurface views once
+per bank. Each worker reuses the largest allocation so far for each
+input or output port across projection shapes. When a port grows, earlier
+bindings retain their original storage. The worker holds the surface
+lock from input preparation through publication. Different workers can
+prepare independent requests even when they use the same compiled
+procedure. A single bank used by multiple workers can therefore allocate
+more surface memory than a serialized binding.
+Each worker owns its own KV and Drift bindings. Shutdown logs report
+per-worker compilations, calls, surface allocation and reuse, and
 logical activation bytes staged. Unfused boundaries copy valid F32 rows.
 
 ### Local HTTP measurements
@@ -817,7 +890,7 @@ and Drift suffix. The next single row uses the original whole decoder,
 which appends to the same fixed KV allocations. No session transfer or
 KV reconstruction is needed. This is a row-count policy. Single-token
 prompts use whole Drift too. Only multi-row work earns ANE savings in
-the residency calculation. The exported pipeline has `prefill_only=true`
+the residency calculation. The exported pipeline has `"scope":"prefill"`
 and cannot use decode pairing. Calibrate with at least two prompt tokens.
 
 Cuts require distinct positive boundaries within each phase, positive decode steps and
@@ -980,6 +1053,37 @@ Calibration and paired guard replay use the same formula. A soft target
 never overrides a failed latency gate. The exported plan contains the
 chosen routes, so changing objectives requires a fresh calibration.
 
+For a sustained decode target, use tokens per second. The measurement
+starts when the first prediction is ready after handoff and ends at
+the last prediction. A request with `decode_steps=N` has N gaps.
+Queue time, prefill and handoff remain in the first-token and completion
+metrics. The worst gap is still measured independently.
+
+```python
+large.update(min_decode_tps=215, min_observed_decode_tps=200,
+             decode_rate_cost={"target_tps": 225, "weight_percent": 100})
+```
+
+These optional settings require positive integer rates and at least one
+decode step. Each schedule must meet `min_decode_tps` at its median
+decode duration and `min_observed_decode_tps` at its longest duration.
+The trace reports `decode_tps_at_median` and `observed_min_decode_tps`.
+For 48 steps at 225 tokens/s, the soft budget is 213.33 ms. At weight
+100 a 220 ms decode adds 6.67 ms to that round. This penalty enters
+measured placement scores and replay. It does not raise the estimated
+benefit of moving prefill alone. Throughput can change when live traffic
+differs from the calibration workload.
+
+For a relative floor, set `large["min_decode_retention_percent"] = 65`
+to require at least 65% of that model’s isolated decode rate in every
+overlapping arrival scenario. Use an integer from 1 to 100, positive
+decode steps, multiple models and an `arrival_mix` with `Isolated` and
+at least one other schedule. The probe compares median decode durations
+for the same placement and prompt. It repeats the comparison on replay.
+Each scenario must pass regardless of weight. Keep `min_decode_tps` as
+well if a slow isolated placement would be unacceptable. The trace
+records both durations in `decode_retention_check`.
+
 To account for when each request finishes, set `completion_cost` on the
 models whose responses matter. The clock starts at that request's own
 arrival and includes queueing, prefill, handoff and all decode steps.
@@ -1007,16 +1111,22 @@ to try up to three distinct placements in cost order if validation misses
 a latency limit or a weighted guard loses its measured advantage.
 Only placements that cleared calibration and the original
 pipeline margin qualify. A rejection logs `validation_rank` and
-`rejected_placement`. Execution errors and prediction mismatches during
-validation still stop the search. No plan is emitted if none passes.
+`rejected_placement`. A confirmed ANE program capacity denial also
+allows the next ranked candidate within this limit. Other execution errors
+and prediction mismatches during validation stop the search. No plan is
+emitted if none passes.
 
 `whole_reference` requires all models to be eligible for simultaneous
 whole Drift sessions within the search limits. It runs that candidate
 first, even if it later fails the latency filter. Other candidates
 whose greedy predictions differ are excluded with the model and first
-divergent step. Failures of the reference, errors executing any candidate
-and mismatches at final validation stop the probe. Without this option,
-the first candidate remains the reference and any mismatch stops search.
+divergent step. During calibration, a confirmed program capacity denial
+excludes the alternative with `rejected: ane_program_capacity` and the
+original failure in `reason`. Single-owner trials can use an already
+reserved `split_retries` slot. Failures of the reference, other execution
+errors and mismatches at final validation stop the probe. Without this
+option, the first candidate remains the reference and calibration stops on
+any mismatch or program denial.
 
 On M5 Ultra the 1.5B model led with 84 prompt tokens and 96 predictions.
 The 0.5B model had 379 prompt tokens and five predictions. Both candidates
@@ -1138,6 +1248,18 @@ For example, if twenty equal-cost layers fit, four probes give cuts
 5, 10, 15 and 20. If cuts 10 and 20 are already explicit, two additional
 probes give 5 and 15. Explicit cuts are evaluated separately.
 
+If whole Drift misses a hard limit for any weighted prompt, the probe
+uses measured results to refine the guard cuts. This needs known
+dependency depths and at least two cut probes. It starts at the deepest
+funded boundary outside the explicit list and bisects the remaining
+boundaries. A feasible placement favors a shallower cut on the next
+trial. A miss favors a deeper cut. The widest deferred interval is
+available when the preferred side is empty, since performance can vary
+non-monotonically. Each width and wait variant has a separate history.
+The trace reports the next suggestion after each measurement, within
+the same `guard_cut_probes` limit. The final ranking still uses measured
+workload cost across all feasible trials.
+
 These estimates only propose trials. Each prefix gets its own optimized
 graph, residency check and measured score under the same traffic mix.
 A candidate must still pass the token, latency and gain checks. No extra
@@ -1193,6 +1315,25 @@ small["guard_prompts"] = [
 ]
 ```
 
+Both `prompt` and each entry in `guard_prompts` accept a string or an
+object with `text` and optional positive integer millisecond limits. For
+example, after constructing the list above, constrain the short request
+separately from a longer one.
+
+```python
+small["prompt"] = {"text": small["prompt"], "max_first_token_ms": 55}
+small["guard_prompts"][0] = {
+    "text": small["guard_prompts"][0],
+    "max_completion_ms": 500,
+}
+```
+
+`max_first_token_ms` and `max_completion_ms` constrain medians.
+`max_observed_first_token_ms` and `max_observed_completion_ms` constrain
+the slowest sample. Each uses the tighter of the model and request
+limits during calibration and replay. A peer keeps its base limits.
+These checks select plans offline. They provide no runtime deadline.
+
 By default the base prompt selects the placement and funds the regions.
 If a guard wins, its already resident sessions compare whole and guarded
 execution for each additional length. Peers keep their original prompts.
@@ -1219,9 +1360,52 @@ small["guard_prompt_weights"] = [1, 7, 1, 1]
 
 This assigns 70% of requests to the first extra prompt. Every candidate
 replays each input under the same arrival mix, so calibration time grows
-with the number of prompts. Discovery estimates region costs at the
-longest length. Each length has its own whole Drift token reference and
-latency measurements. A guard must dispatch ANE and clear the same gain
+with the number of prompts. The longest prompt determines which banks
+can be bound. For each bank, the probe estimates prefill savings at
+every length on the same optimized graph and takes the weighted mean.
+A projection left on the host at a given length contributes zero there.
+The shared residency budget counts the bank and its setup cost once.
+Decode savings retain their original per-step estimate. This pricing
+applies both to full prefill and to individual prefix cuts.
+
+Set `prune_calibration=True` in the search to stop an individual
+guard trial once a mandatory arrival has an irrecoverable latency or
+decode-rate violation. A single peak miss suffices. Median limits need
+more than half the configured rounds over budget. A majority of rounds
+on all schedules can also establish that a length cannot beat its whole
+reference by the requested margin. Remaining lengths still run, including
+those needed for combination search. Whole references and independent
+replay always complete their measurement rounds.
+
+To search widths for a weighted guard, set `ane_tile_search_max` on
+the guarded model to a multiple of 32 such as 480. Omit
+`ane_tile_candidates` and `split_probes`. The EP proposes widths
+at launch or padding changes across the prompt lengths, including exact
+single-launch widths. Each width competes for the same fleet budget
+using the configured request frequencies. The probe measures up to
+`ane_tile_probes` additional widths (default one, minimum one) with
+strictly higher estimated fleet savings. Each can propose its own cuts.
+For one whole reference, one guard, one extra width and two cuts per
+width, set `max_candidates` to at least seven. The baseline remains
+eligible even if every proposed width fails on the device.
+
+For two to four distinct lengths, a searched guard whose tile equals
+the longest prompt can compile each length as its own procedure in
+the same weight bank. With 433, 379, 307 and 84 rows, each prompt
+takes one launch per funded projection without padding. Linear outputs
+that cannot bind every width densely keep the ordinary tile schedule.
+The exported `ane_prefill_widths` list preserves the calibrated bank,
+including lengths later routed to Drift. Only approved guard lengths
+can select the alternate route. Plans without this field retain the
+ordinary schedule.
+
+On reopening a guard, the longest approved prompt determines the
+available banks. Lengths assigned to whole Drift still count toward
+request volume and contribute zero ANE savings. If a cut loses funding,
+the probe can try the next ranked plan within the validation limit.
+
+Each length has its own whole Drift token reference and latency
+measurements. A guard must dispatch ANE and clear the same gain
 and latency checks for that length. Otherwise its score uses the whole
 Drift cost there. If neither route meets the limits, the candidate fails.
 The probe ranks placements by the weighted mean of those costs plus any
@@ -1254,6 +1438,41 @@ prompt stay on Drift while longer requests use the alternate during
 peer decode. Check first-token latency separately when setting limits.
 Faster completion of the pair can come at the cost of slower prefill.
 
+To measure the cost of staging under peer contention, add
+`guard_banks` to a weighted search with prefix cuts. For example,
+allow two extra measurements beyond a whole reference, one full guard
+and three cuts with no tile or other variants.
+
+```python
+search.update(guard_cut_probes=3, guard_banks={"probes": 2, "require_unstaged": True},
+              max_candidates=7)
+```
+
+For each cut, `staged_bytes_by_region` reports the optimized node IDs
+and cumulative copied bytes during calibration, including warmup.
+When only some selected regions copied data, the probe can keep those
+regions on Host and remeasure the remaining banks under the same limits.
+It tries the deepest failed cuts first, followed by the shallowest
+feasible cuts. A shorter period of device contention can outweigh
+additional Host work.
+
+If the whole route fails a required length and a direct prefix misses a
+peer’s decode gap, rate or retention limit during overlap, the probe can
+return the funded projection with the smallest estimated prefill saving
+to Host. This can delay the suffix until the peer has finished decoding.
+The probe times the smaller bank set and can repeat after another
+measured miss, drawing from the same `guard_banks.probes` budget. A peak violation or an
+unreachable median can guide a retry even if calibration ends early.
+Isolated misses, first-token and completion limits alone do not trigger
+this refinement. Every candidate still needs to pass the prediction,
+cost and latency checks. Set `require_unstaged` to reject a guard length
+that copied data during calibration. Independent replay checks this
+constraint again, including on shared prefixes. This constraint can
+leave no feasible plan if the primary misses a hard limit.
+This is an offline search option. Normal serving collects no per-region
+copy statistics. A zero counter covers the measured ANE staging paths
+and says nothing about unrelated copies elsewhere in the application.
+
 To test multiple prefix depths on the same worker, reserve one extra
 search candidate beyond the individual cuts.
 
@@ -1272,6 +1491,20 @@ measurement order. That pass retains a route if it fills a missing case or
 saves more weighted time than its setup. One combination competes for replay
 alongside the single-depth candidates. Each participating depth must retain
 a length after replay with all its peers resident.
+
+A shallow cut measured alone can fund additional regions that the
+deeper graph cannot afford. With `combine_guard_cuts` enabled and at
+least one spare slot after reserving the combined candidate, the probe
+can remeasure one shallow cut with just the corresponding banks of a
+deeper owner. For example, increase `max_candidates` from seven to
+eight in the example above to allow this measurement even if all four
+cuts run. The probe matches offers in dependency order and requires
+matching sizes. It uses standalone timings to prioritize a possible
+improvement over the best measured placement or compatible combination.
+Only fresh measurements with the restricted bank list enter the
+combination score. The probe
+logs that list as `prefix_banks` and still checks the actual programs
+on replay. The original single-depth candidates remain available.
 
 The `decode_guard.prefixes` array records each alternate cut, its exact
 lengths and its funded regions. Regenerate older multi-depth plans with
@@ -2341,12 +2574,20 @@ as a single partition. Each worker has half the Host allowance. Both
 workers independently prepare the same source and verify program identity
 at handoff. Only fixed, unpadded, batch-one attention is supported.
 
-Each stream keeps its own in-place KV on each worker. Drift allocates a
-shared FP32 residual for each stream and chunk shape. The Host writes
+Each stream keeps its own in-place KV on each worker. Additional invariant
+replacement state must declare a layer and an initializer. Each stage
+borrows the stream's history and writes the next history into separate
+buffers shared across successive invocations of that stage. A successful
+step swaps buffer ownership with that stream. Restarting at position zero
+restores the declared initial values. A suffix with no position-dependent
+operations consumes only its live inputs.
+
+Drift allocates a shared FP32 residual for each stream and chunk shape.
+The Host writes
 directly to this allocation and receives ownership back after consumption.
-Each invocation checks for zero Session upload/download bytes on the KV
-and residual bindings. The reported residual bytes count logical payload,
-including prefill. Check `staged_bytes` for ANE input copies. Logits
+Each invocation checks for zero Session upload/download bytes on the KV,
+history output and residual bindings. The reported residual bytes count
+logical payload, including prefill. Check `staged_bytes` for ANE input copies. Logits
 and token selection stay local to the suffix.
 
 The probe alternates serial and overlapped execution order after warmup.
@@ -2390,16 +2631,77 @@ target/release/nxrt serve --models-config single.json --apple-plan placement.jso
   --host-ram-limit 16GiB --addr 127.0.0.1:8080
 ```
 
+Set `ane_linear` to true to include eligible linear projections in prefill
+costing. Set `ane_tile_rows` to choose a positive procedure width. The
+defaults retain SwiGLU only and use the provider's default tile. The
+standalone `ane_timings` arrays cover multi-row and single-row work in
+that order, including warmup. Each reports dispatch count followed by
+input preparation, synchronous evaluation and output publication in ns.
+`staged_bytes` includes both input and output copies.
+
+For an optional prefill width trial, set `"ane_tile_search_max": 480` in
+the paired pipeline configuration. Use a positive multiple of 32.
+The probe keeps the configured `ane_tile_rows` baseline and can add one
+alternative per prefill scope and cut. The EP considers observed prompt
+lengths and aligned widths where the number of calls or padded work can
+fall. It scores only banks eligible at the longest prompt. A proposal
+must improve aggregate estimated savings without reducing estimated
+savings for any prompt in that scope. The exact-length route therefore
+prices only the requests it will run. Single-token decode stays on Drift.
+
+These estimates shortlist trials. Each distinct width gets its own
+optimized prefix graph and region IDs. The probe measures the two-worker
+plans against whole Drift and checks greedy tokens before exporting the
+winner. Inspect each `candidate_plan` for its `ane_tile_rows` and scope.
+Each split must beat whole Drift by `min_gain_percent`. With tile search
+enabled, keep trials within that margin of the fastest pair wall time,
+then within the same margin of the lowest `mean_prefill_ms` among those
+trials. This is the median of the two requests' average time to the first
+greedy token per round, excluding warmup. Prefer the configured width
+when both metrics are close, breaking remaining ties by pair wall time.
+Without tile search the fastest qualifying pair still wins. A cost
+estimate cannot guarantee a latency bound for an individual request.
+
 The offline `selected` result compares separate stage threads. For HTTP,
-each worker owns both stages and its own KV. The probe replays every
-matching cut through two Native workers with the same funded prefix
-regions and shared program pool. It checks both token sequences and
-requires every forward on both workers to use the cut. A replay failure
-stops export. The `deployment` result compares these pair medians against
+each worker owns both stages and its own KV. The probe replays matching
+cuts through two Native workers with a shared program pool. For multi-row
+prompts it also prices each prefill-only cut on its own optimized graph,
+even if the mixed decode path failed the token comparison. Each candidate
+needs funded regions. Prefill-only workers keep all single-row forwards
+on whole Drift and skip decode pairing. If the two prompts have distinct
+multi-row lengths, the probe also tests splitting only the longer one.
+A pipeline scope of `"all"` splits both phases, `"prefill"` splits every
+multi-row call and `{"exact":460}` splits only 460-row calls. The exact
+length must match the calibrated prompt length. Other sizes use the
+whole decoder. Regenerate pipeline plans that used `prefill_only`.
+Each replica round includes `scope` and per-request `timings` in prompt
+order. Prefill includes reset and first-token selection. Decode covers
+the remaining steps.
+Both token sequences and the whole and split forward counts for each
+worker must match the candidate's contract. A replay failure stops export.
+The `deployment` result compares these pair medians against
 the faster of one and two whole Drift workers using the same gain margin.
 Timing excludes HTTP and queueing. Only the final line after successful
 completion is the selected plan. A conflicting explicit `--parallel`
 is rejected. Older plans without `workers` retain server defaults.
+
+A Qwen2.5 1.5B GGUF HTTP replay on M5 Ultra used two workers, eight CPU
+threads, 512 context positions and simultaneous 460- and 11-token prompts.
+Each request generated six greedy tokens with prompt caching disabled.
+The calibrated cut used 13 blocks, linear prefill and a 460-row tile.
+Launch the three configurations in table order and then reverse order.
+These medians cover the last eight of twelve pairs per launch. First text
+is measured by the streaming client from the start of each request.
+
+| Route | Pair wall ms | Long first text ms | Short first text ms |
+|---|---:|---:|---:|
+| Whole Drift | 305.15 | 271.50 | 31.24 |
+| Both prefills split | 258.95 | 231.24 | 206.67 |
+| Only 460 rows split | 250.30 | 223.08 | 11.35 |
+
+All 72 pairs matched the whole decoder's texts. The exact plan recorded
+12 split forwards per launch across the two workers. These numbers apply
+to this workload. Recalibrate for other prompt lengths and generation budgets.
 
 On M5 Ultra, Qwen2.5 Instruct Q4_0 with 84/78 prompt tokens and 25
 generated tokens per request chose two whole Drift workers for both

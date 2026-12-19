@@ -313,7 +313,13 @@ shard followed by complete download, load and buffered/SSE generation. The IQ4
 ngram test validates selected-row fusion under a limit that rejects a genuinely
 observable full decoded table; this is not a process RSS ceiling.
 
-Qwen4 vision, MTP, task-level padding/packing and GPU acceptance remain open.
+The standalone GGUF vision frontend accepts static Qwen4 image projectors
+using the Qwen3-VL merger and two temporal patch kernels. Gemma4V supports
+clipped linear projections, head-wise value normalization, post-branch
+normalization and an unweighted RMS projection after complete pooling windows.
+For combined vision/audio containers this builds only the vision component.
+The declared square image size is used. Adaptive resizing, image-to-text
+acceptance, MTP, task-level padding/packing and GPU acceptance remain open.
 Full-checkpoint Native CPU acceptance is recorded separately below. Other GGUF architectures, arbitrary companion formats and multimedia remain work. The
 earlier 86-test receipt is scoped historical evidence; later code requires its
 own tests. No architecture aliases or unsupported-declaration fallback imply

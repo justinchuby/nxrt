@@ -14,6 +14,27 @@ use std::{
     time::Instant,
 };
 
+/// Which forward sizes may use a partition. Unmatched calls keep the
+/// original graph and its current state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineScope {
+    #[default]
+    All,
+    Prefill,
+    Exact(NonZeroUsize),
+}
+
+impl PipelineScope {
+    pub fn accepts(self, rows: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Prefill => rows > 1,
+            Self::Exact(n) => rows == n.get(),
+        }
+    }
+}
+
 /// Opt into a fixed residual cut. With calibration, individual invocations may
 /// run on the unpartitioned decoder using the same append-only KV.
 #[derive(Clone, Debug)]
@@ -21,8 +42,7 @@ pub struct FixedPipeline {
     pub cut: NonZeroUsize,
     pub placement: Arc<dyn HostPlacement>,
     pub calibrate: bool,
-    /// Keep single-row steps on the original decoder with the same fixed KV.
-    pub prefill_only: bool,
+    pub scope: PipelineScope,
     group: Option<Arc<Group>>,
     routes: PrefillRoutes<FixedPipeline>,
 }
@@ -37,11 +57,11 @@ impl FixedPipeline {
         placement: Arc<dyn HostPlacement>,
     ) -> Result<()> {
         ensure!(
-            self.prefill_only && !self.calibrate,
+            self.scope == PipelineScope::Prefill && !self.calibrate,
             "cannot add prefill route at cut {cut}. Use a fixed prefill-only pipeline without online calibration"
         );
         let mut route = Self::new(cut, placement, false);
-        route.prefill_only = true;
+        route.scope = PipelineScope::Prefill;
         self.routes.insert(rows, route)?;
         Ok(())
     }
@@ -51,7 +71,7 @@ impl FixedPipeline {
             cut,
             placement,
             calibrate,
-            prefill_only: false,
+            scope: PipelineScope::All,
             group: None,
             routes: PrefillRoutes::default(),
         }
@@ -80,7 +100,7 @@ pub(crate) struct OnlinePipeline {
     buffers: [Option<FixedResidual>; 2],
     group: Arc<Group>,
     calibrate: bool,
-    prefill_only: bool,
+    scope: PipelineScope,
     counts: [u64; 3],
 }
 
@@ -121,7 +141,7 @@ impl PreparedModel {
         placement.commit(prefix.session.graph(), &scope)?;
         let routes = policy.routes.try_map(|branch| {
             ensure!(
-                policy.prefill_only && !policy.calibrate,
+                policy.scope == PipelineScope::Prefill && !policy.calibrate,
                 "prefill policy changed after configuration. Restore the calibrated prefill routes"
             );
             self.online_pipeline(branch, device.clone(), resources.clone(), scope.clone())
@@ -134,7 +154,7 @@ impl PreparedModel {
         tracing::info!(
             cut,
             calibrate = policy.calibrate,
-            prefill_only = policy.prefill_only,
+            scope = ?policy.scope,
             "loaded fixed layer pipeline"
         );
         Ok(Box::new(OnlinePipeline {
@@ -145,7 +165,7 @@ impl PreparedModel {
             buffers: [None, None],
             group: policy.group.clone().unwrap_or_default(),
             calibrate: policy.calibrate,
-            prefill_only: policy.prefill_only,
+            scope: policy.scope,
             counts: [0; 3],
         }))
     }
@@ -178,20 +198,21 @@ impl OnlinePipeline {
             cut: NonZeroUsize::new(self.prefix.cut).unwrap(),
             placement: self.placement.worker_policy(),
             calibrate: self.calibrate,
-            prefill_only: self.prefill_only,
+            scope: self.scope,
             group: Some(self.group.clone()),
             routes: self.routes.map(|branch| branch.sibling()),
         }
     }
 
+    pub(crate) fn accepts_state_counts(&self, bound: usize, total: usize) -> bool {
+        let aliases = self.prefix.names.len() + self.suffix.names.len();
+        let separate = self.prefix.replacements.len() + self.suffix.replacements.len();
+        bound == aliases && total == aliases + separate
+    }
+
     pub(crate) fn begin(&mut self, rows: usize, last_logits: bool, eligible: bool) -> Invocation {
-        self.group.begin(
-            rows,
-            last_logits,
-            eligible,
-            self.calibrate,
-            self.prefill_only,
-        )
+        self.group
+            .begin(rows, last_logits, eligible, self.calibrate, self.scope)
     }
     pub(crate) fn observe(&mut self, call: Invocation) {
         self.counts[if call.eligible {
@@ -222,12 +243,17 @@ impl OnlinePipeline {
         }
         let residual = slot.as_mut().context("missing activation storage")?;
         let mut result: nxrt_session::DeviceBindingOutputs = outputs.iter().map(|_| None).collect();
+        // Route every borrowed output exactly once. The caller adopts all
+        // scratch buffers on success, including non-aliased prefix state.
+        let all_scratch_in_suffix = self.prefix.replacements.is_empty();
+        let mut bound_outputs = 0;
         for stage in [&mut self.prefix, &mut self.suffix] {
             let feeds: Vec<_> = inputs
                 .iter()
                 .copied()
                 .filter(|(name, _)| {
-                    *name == "position_ids"
+                    (*name == "position_ids" && stage.uses_positions)
+                        || stage.replacements.iter().any(|(input, _)| input == name)
                         || if stage.tail {
                             stage.indices.as_deref() == Some(*name)
                         } else {
@@ -248,11 +274,25 @@ impl OnlinePipeline {
                 aliases.len() == stage.names.len(),
                 "missing exclusive pipeline state"
             );
-            if stage.tail {
-                aliases.extend(scratch.iter_mut().map(|(_, name, dtype, shape, buf)| {
-                    ExternalTensorBinding::output(name, *dtype, shape, buf)
-                }));
-            }
+            aliases.extend(
+                scratch
+                    .iter_mut()
+                    .filter(|(_, name, ..)| {
+                        if all_scratch_in_suffix {
+                            stage.tail
+                        } else {
+                            stage
+                                .session
+                                .outputs()
+                                .iter()
+                                .any(|port| port.name == *name)
+                        }
+                    })
+                    .map(|(_, name, dtype, shape, buf)| {
+                        ExternalTensorBinding::output(name, *dtype, shape, buf)
+                    }),
+            );
+            bound_outputs += aliases.len() - stage.names.len();
             // Only a peer still computing the prefix can join this dispatch.
             let _credit = if !stage.tail && rows == 1 {
                 self.placement.active_decoders().map(|active| {
@@ -279,6 +319,11 @@ impl OnlinePipeline {
                 }
             }
         }
+        ensure!(
+            bound_outputs == scratch.len(),
+            "pipeline bound {bound_outputs} of {} shared outputs. Verify the stage output contracts or use whole-graph execution",
+            scratch.len()
+        );
         Ok(result)
     }
 }
@@ -303,7 +348,7 @@ impl Group {
         last_logits: bool,
         eligible: bool,
         calibrate: bool,
-        prefill_only: bool,
+        scope: PipelineScope,
     ) -> Invocation {
         let busy = self.active.fetch_add(1, Ordering::Relaxed) > 0;
         let output = Output::Pipeline { busy, last_logits };
@@ -311,7 +356,7 @@ impl Group {
             group: self.clone(),
             ticket: None,
             start: Instant::now(),
-            split: eligible && (!prefill_only || rows > 1),
+            split: eligible && scope.accepts(rows),
             eligible,
         };
         if call.split && calibrate {
@@ -337,26 +382,48 @@ impl Invocation {
 #[test]
 fn fixed_pipeline_interruption_releases_the_measurement_and_busy_marker() {
     let group = Arc::new(Group::default());
-    let first = group.begin(1, true, true, true, false);
-    let second = group.begin(1, true, true, true, false);
-    let duplicate = group.begin(1, true, true, true, false);
+    let first = group.begin(1, true, true, true, PipelineScope::All);
+    let second = group.begin(1, true, true, true, PipelineScope::All);
+    let duplicate = group.begin(1, true, true, true, PipelineScope::All);
     assert!(first.ticket.is_some() && second.ticket.is_some() && duplicate.ticket.is_none());
     drop(second);
-    group.begin(1, true, true, true, false).record();
-    assert!(group.begin(1, true, true, true, false).split);
+    group
+        .begin(1, true, true, true, PipelineScope::All)
+        .record();
+    assert!(group.begin(1, true, true, true, PipelineScope::All).split);
     drop(duplicate);
     drop(first);
     assert_eq!(group.active.load(Ordering::Relaxed), 0);
-    assert!(!group.begin(1, true, true, true, false).split);
-    assert!(!group.begin(1, true, false, false, false).split);
+    assert!(!group.begin(1, true, true, true, PipelineScope::All).split);
+    assert!(!group.begin(1, true, false, false, PipelineScope::All).split);
 }
 
 #[test]
 fn prefill_pipeline_preserves_whole_decode_without_calibration_trials() {
     let group = Arc::new(Group::default());
-    let decode = group.begin(1, true, true, true, true);
+    let decode = group.begin(1, true, true, true, PipelineScope::Prefill);
     assert!(decode.eligible && !decode.split && decode.ticket.is_none());
-    assert!(group.begin(2, true, true, false, true).split);
-    assert!(!group.begin(2, false, false, false, true).split);
-    assert!(group.begin(1, true, true, false, false).split);
+    assert!(
+        group
+            .begin(2, true, true, false, PipelineScope::Prefill)
+            .split
+    );
+    assert!(
+        !group
+            .begin(2, false, false, false, PipelineScope::Prefill)
+            .split
+    );
+    assert!(group.begin(1, true, true, false, PipelineScope::All).split);
+}
+
+#[test]
+fn fixed_pipeline_exact_rows_bypass_trials_for_unmeasured_sizes() {
+    let group = Arc::new(Group::default());
+    let scope = PipelineScope::Exact(NonZeroUsize::new(128).unwrap());
+    for rows in [1, 127, 129] {
+        let call = group.begin(rows, true, true, true, scope);
+        assert!(call.eligible && !call.split && call.ticket.is_none());
+    }
+    assert!(group.begin(128, true, true, false, scope).split);
+    assert!(!group.begin(128, true, false, false, scope).split);
 }

@@ -26,6 +26,7 @@ pub struct ApplePlacement {
     direct_input: bool,
     decode_pair_us: Option<std::num::NonZeroU16>,
     tile_rows: NonZeroUsize,
+    exact_prefill: Option<nxrt_ep_ane::prefill::ExactPrefill>,
     pub weight_bytes: NonZeroU64,
     pub prompt_rows: NonZeroUsize,
     pub decode_steps: usize,
@@ -34,13 +35,39 @@ pub struct ApplePlacement {
     pub drift_projection: Option<PathBuf>,
     prefix_owner: Option<Arc<fleet::Regions>>,
     assigned: Option<Arc<fleet::Regions>>,
+    replicas: NonZeroUsize,
     siblings: Option<Arc<Model>>,
 }
 
 struct Model {
-    pool: Arc<nxrt_ep_ane::prefill::ProgramPool>,
+    pools: Box<[Arc<nxrt_ep_ane::prefill::ProgramPool>]>,
+    next: std::sync::atomic::AtomicUsize,
     // Destroy programs before releasing the single model-level reservation.
     funding: OnceLock<(Vec<(u32, usize)>, nxrt_engine::ProcessorExternalAdmission)>,
+}
+
+impl Model {
+    fn new(policy: &ApplePlacement) -> Self {
+        let pools = (0..policy.replicas.get())
+            .map(|_| {
+                policy.decode_pair_us.map_or_else(Arc::default, |us| {
+                    Arc::new(nxrt_ep_ane::prefill::ProgramPool::with_decode_pairing(us))
+                })
+            })
+            .collect();
+        Self {
+            pools,
+            next: Default::default(),
+            funding: OnceLock::new(),
+        }
+    }
+
+    // Assign once per attached executor. There is no lock or device choice
+    // in the token loop, and later siblings reuse already funded programs.
+    fn attach_pool(&self) -> &Arc<nxrt_ep_ane::prefill::ProgramPool> {
+        let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        &self.pools[i % self.pools.len()]
+    }
 }
 
 impl std::fmt::Debug for Model {
@@ -55,6 +82,7 @@ impl ApplePlacement {
     fn profile(&self) -> nxrt_ep_ane::prefill::Profile {
         nxrt_ep_ane::prefill::Profile {
             tile_rows: self.tile_rows,
+            exact_prefill: self.exact_prefill,
             linear_prefill: self.linear_prefill,
             ..provider::profile(self.decode)
         }
@@ -72,9 +100,11 @@ impl ApplePlacement {
             direct_input: true,
             decode_pair_us: None,
             tile_rows: provider::profile(decode).tile_rows,
+            exact_prefill: None,
             drift_projection: None,
             prefix_owner: None,
             assigned: None,
+            replicas: NonZeroUsize::MIN,
             siblings: None,
         }
     }
@@ -93,20 +123,16 @@ impl HostPlacement for ApplePlacement {
     ) -> Result<(Arc<dyn ExecutionProvider>, Box<dyn HostPlacementRun>)> {
         let admission = Arc::new(Admission::default());
         let mut worker_policy = self.clone();
-        let model = worker_policy.siblings.get_or_insert_with(|| {
-            Arc::new(Model {
-                pool: self.decode_pair_us.map_or_else(Arc::default, |us| {
-                    Arc::new(nxrt_ep_ane::prefill::ProgramPool::with_decode_pairing(us))
-                }),
-                funding: OnceLock::new(),
-            })
-        });
+        let model = worker_policy
+            .siblings
+            .get_or_insert_with(|| Arc::new(Model::new(self)));
+        let pool = model.attach_pool();
         let ep = provider::provider(cpu, self.profile(), self.drift_projection.as_deref())?
             .with_direct_normalization(self.direct_input)
             .with_admission(admission.clone())
             .with_program_pool(match (&self.prefix_owner, &self.assigned) {
-                (Some(owner), Some(local)) => Arc::new(model.pool.prefix_view(&owner.0, &local.0)?),
-                _ => model.pool.clone(),
+                (Some(owner), Some(local)) => Arc::new(pool.prefix_view(&owner.0, &local.0)?),
+                _ => pool.clone(),
             });
         let ep = if self.blockwise {
             ep.with_blockwise_weights()
@@ -131,7 +157,7 @@ impl HostPlacement for ApplePlacement {
 }
 impl HostPlacementRun for PlacementRun {
     fn active_decoders(&self) -> Option<&std::sync::atomic::AtomicUsize> {
-        self.worker_policy.siblings.as_ref()?.pool.active_decoders()
+        self.worker_policy.siblings.as_ref()?.pools[0].active_decoders()
     }
     fn paired_dispatches(&self) -> usize {
         self.counters.paired_dispatches()
@@ -173,8 +199,15 @@ impl HostPlacementRun for PlacementRun {
             }
             let bytes = indices
                 .iter()
-                .map(|&i| regions[i].weight_bytes.get() as u64)
-                .sum();
+                .try_fold(0u64, |sum, &i| {
+                    sum.checked_add(regions[i].weight_bytes.get() as u64)
+                })
+                .and_then(|sum| sum.checked_mul(policy.replicas.get() as u64))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "ANE replica weight size overflow. Reduce the assigned regions or replicas"
+                    )
+                })?;
             (indices, bytes)
         } else {
             let offers = regions
@@ -250,6 +283,7 @@ impl HostPlacementRun for PlacementRun {
 impl Drop for PlacementRun {
     fn drop(&mut self) {
         let (compiled, calls, rows) = self.counters.snapshot();
+        let (surface_bytes, reused_surface_bytes) = self.counters.surface_bytes();
         for decision in self.counters.projection_decisions() {
             tracing::info!(
                 node = decision.node.0,
@@ -263,6 +297,9 @@ impl Drop for PlacementRun {
             compiled,
             calls,
             rows,
+            surface_bytes,
+            reused_surface_bytes,
+            padding_rows = self.counters.padding_rows(),
             paired_dispatches = self.counters.paired_dispatches(),
             staged_bytes = self.counters.staged_bytes(),
             host_projection_calls = self.counters.host_projections(),
@@ -270,4 +307,16 @@ impl Drop for PlacementRun {
             "Apple decoder execution"
         );
     }
+}
+
+#[test]
+fn sibling_executors_cycle_only_through_funded_program_sets() {
+    let mut policy = ApplePlacement::new(false);
+    let shared = Model::new(&policy);
+    assert!(Arc::ptr_eq(shared.attach_pool(), shared.attach_pool()));
+    policy.replicas = NonZeroUsize::new(2).unwrap();
+    let independent = Model::new(&policy);
+    let first = independent.attach_pool();
+    assert!(!Arc::ptr_eq(first, independent.attach_pool()));
+    assert!(Arc::ptr_eq(first, independent.attach_pool()));
 }
