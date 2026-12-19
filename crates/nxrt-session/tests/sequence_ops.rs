@@ -11,17 +11,13 @@
 //!   and the round-trip through the sequence never mutates data;
 //! * actionable error paths (out-of-bounds index, empty-sequence concat).
 
+#[path = "support/opset.rs"]
+mod opset;
+
 use nxrt_ir::{
     Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
 };
 use nxrt_session::InferenceSession;
-
-fn build_at_source_opset(graph: Graph) -> Result<InferenceSession, nxrt_session::SessionError> {
-    InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .option("opset_conversion", "off")
-        .build()
-}
 
 fn f32_bytes(data: &[f32]) -> Vec<u8> {
     data.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -410,7 +406,7 @@ fn split_bfloat16_runs_at_opset_24_with_exact_bits() {
         g.add_output(at);
     }
 
-    let mut session = build_at_source_opset(g).expect("opset 24 BF16 must build");
+    let mut session = opset::at_source(g).expect("opset 24 BF16 must build");
     let output = session.run(&[]).expect("opset 24 BF16 must run");
     assert_eq!(output[0].shape, [1, 2]);
     assert_eq!(output[0].as_bytes(), u16_bytes(&bits[..2]));
@@ -434,7 +430,7 @@ fn split_bfloat16_is_rejected_before_opset_24() {
     let len = op(&mut g, "SequenceLength", &[seq], DataType::Int64, &[], &[]);
     g.add_output(len);
 
-    let Err(error) = build_at_source_opset(g) else {
+    let Err(error) = opset::at_source(g) else {
         panic!("opset 23 BF16 must be rejected");
     };
     let message = error.to_string();
@@ -460,7 +456,7 @@ fn split_is_rejected_before_its_opset_11_introduction() {
     let len = op(&mut g, "SequenceLength", &[seq], DataType::Int64, &[], &[]);
     g.add_output(len);
 
-    let Err(error) = build_at_source_opset(g) else {
+    let Err(error) = opset::at_source(g) else {
         panic!("opset 10 SplitToSequence must be rejected");
     };
     let message = error.to_string();
@@ -486,7 +482,7 @@ fn split_rejects_known_newer_dtype_even_when_type_metadata_is_unknown() {
     let len = op(&mut g, "SequenceLength", &[seq], DataType::Int64, &[], &[]);
     g.add_output(len);
 
-    let Err(error) = build_at_source_opset(g) else {
+    let Err(error) = opset::at_source(g) else {
         panic!("SplitToSequence-24 must reject Float8E4M3FN");
     };
     let message = error.to_string();
@@ -518,7 +514,7 @@ fn split_rejects_bfloat16_from_unannotated_identity_direct_graph() {
     let len = op(&mut g, "SequenceLength", &[seq], DataType::Int64, &[], &[]);
     g.add_output(len);
 
-    let Err(error) = build_at_source_opset(g) else {
+    let Err(error) = opset::at_source(g) else {
         panic!("opset 23 BF16 behind an unannotated Identity must be rejected");
     };
     let message = error.to_string();

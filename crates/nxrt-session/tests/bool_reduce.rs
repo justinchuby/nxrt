@@ -1,5 +1,8 @@
 //! Native CPU execution at the ONNX ReduceMax/ReduceMin BOOL version boundary.
 
+#[path = "support/opset.rs"]
+mod opset;
+
 use nxrt_ir::{DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
 use nxrt_session::{InferenceSession, Tensor};
 
@@ -29,8 +32,7 @@ fn extrema_graph(op: &str, opset: u64, width: usize, dtype: DataType) -> Graph {
 #[test]
 fn bool_extrema_decline_opset_19() {
     for op in ["ReduceMax", "ReduceMin"] {
-        let Err(error) = InferenceSession::from_graph(extrema_graph(op, 19, 3, DataType::Bool))
-        else {
+        let Err(error) = opset::at_source(extrema_graph(op, 19, 3, DataType::Bool)) else {
             panic!("{op} accepted BOOL at opset 19");
         };
         let message = error.to_string();
@@ -43,18 +45,22 @@ fn bool_extrema_decline_opset_19() {
 }
 
 #[test]
-fn bool_extrema_run_at_opset_20() {
-    // Same axes/keepdims as the upstream BOOL and empty-set fixtures.
-    for (op, mixed, empty) in [("ReduceMax", [1, 1], [0, 0]), ("ReduceMin", [1, 0], [1, 1])] {
-        for (width, data, expected) in [(3, &[1, 1, 1, 0, 1, 0][..], mixed), (0, &[][..], empty)] {
-            let mut session =
-                InferenceSession::from_graph(extrema_graph(op, 20, width, DataType::Bool))
-                    .unwrap_or_else(|error| panic!("{op} BOOL width {width}: {error}"));
-            let input = Tensor::from_raw(DataType::Bool, vec![2, width], data).unwrap();
-            let output = session.run(&[("data", &input)]).unwrap();
-            assert_eq!(output[0].dtype, DataType::Bool);
-            assert_eq!(output[0].shape, [2, 1]);
-            assert_eq!(output[0].as_bytes(), &expected, "{op} BOOL width {width}");
+fn bool_extrema_run_across_opset_20() {
+    for opset in [19, 20] {
+        // Same axes/keepdims as the upstream BOOL and empty-set fixtures.
+        for (op, mixed, empty) in [("ReduceMax", [1, 1], [0, 0]), ("ReduceMin", [1, 0], [1, 1])] {
+            for (width, data, expected) in
+                [(3, &[1, 1, 1, 0, 1, 0][..], mixed), (0, &[][..], empty)]
+            {
+                let mut session =
+                    InferenceSession::from_graph(extrema_graph(op, opset, width, DataType::Bool))
+                        .unwrap_or_else(|error| panic!("{op} BOOL width {width}: {error}"));
+                let input = Tensor::from_raw(DataType::Bool, vec![2, width], data).unwrap();
+                let output = session.run(&[("data", &input)]).unwrap();
+                assert_eq!(output[0].dtype, DataType::Bool);
+                assert_eq!(output[0].shape, [2, 1]);
+                assert_eq!(output[0].as_bytes(), &expected, "{op} BOOL width {width}");
+            }
         }
     }
 }

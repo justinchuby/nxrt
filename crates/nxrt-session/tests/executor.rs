@@ -5,6 +5,9 @@
 //! reference computed here in the test. Nothing below names a model or bakes in
 //! a fixed shape path — the executor is exercised as a generic Graph runner.
 
+#[path = "support/opset.rs"]
+mod opset;
+
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex,
@@ -1710,7 +1713,7 @@ fn standard_gelu_graph(opset: u64) -> Graph {
 }
 
 #[test]
-fn session_topk_bfloat16_requires_opset_24() {
+fn session_topk_bfloat16_auto_upgrades_before_opset_24() {
     let graph = |opset| {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), opset);
@@ -1729,7 +1732,7 @@ fn session_topk_bfloat16_requires_opset_24() {
         graph
     };
 
-    let reason = match InferenceSession::from_graph(graph(23)) {
+    let reason = match opset::at_source(graph(23)) {
         Err(error) => error.to_string(),
         Ok(_) => panic!("a native session must reject BF16 TopK at opset 23"),
     };
@@ -1737,6 +1740,7 @@ fn session_topk_bfloat16_requires_opset_24() {
         reason.contains("TopK") && reason.contains("BFloat16") && reason.contains("opset 24"),
         "{reason}"
     );
+    InferenceSession::from_graph(graph(23)).expect("auto upgrades BF16 TopK-23");
     InferenceSession::from_graph(graph(24)).expect("a native session must admit BF16 TopK-24");
 }
 

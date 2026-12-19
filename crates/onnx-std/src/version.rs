@@ -293,6 +293,17 @@ impl VersionConverter {
         converter
     }
 
+    /// Build the automatic execution converter. A compatible revision may
+    /// widen the set of operand types. The execution provider still has to
+    /// support the resulting node. Keep target restrictions and all semantic
+    /// adapters active, including checks on relationships between inputs.
+    /// Use [`Self::new`] for explicit conversion and export.
+    pub fn for_runtime() -> Self {
+        let mut converter = Self::new();
+        adapters::allow_type_widening(&mut converter);
+        converter
+    }
+
     /// Create a converter without operator-specific adapters.
     ///
     /// Known standard revision facts and schema-proven compatible bumps remain
