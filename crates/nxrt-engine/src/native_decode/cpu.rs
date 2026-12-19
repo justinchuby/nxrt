@@ -2023,6 +2023,26 @@ impl NativeDecodeSession {
             supplied_inputs,
             last_logits,
             true,
+            false,
+        )
+    }
+
+    pub(super) fn prepare_eager_workflow_step_inputs(
+        &mut self,
+        token_ids: &[TokenId],
+        past_len: usize,
+        total_len: usize,
+        supplied_inputs: &[(String, Tensor)],
+    ) -> anyhow::Result<Vec<(String, Tensor)>> {
+        self.prepare_cpu_step_inputs_with_cache(
+            token_ids,
+            total_len - past_len,
+            past_len,
+            total_len,
+            supplied_inputs,
+            true,
+            true,
+            true,
         )
     }
 
@@ -2036,6 +2056,7 @@ impl NativeDecodeSession {
         supplied_inputs: &[(String, Tensor)],
         last_logits: bool,
         use_step_cache: bool,
+        borrow_embeddings: bool,
     ) -> anyhow::Result<Vec<(String, Tensor)>> {
         self.ensure_request_binding_scope()?;
         let allocator = tensor::host_tensors_for_session(&self.session)?;
@@ -2162,6 +2183,12 @@ impl NativeDecodeSession {
                             binding.name
                         )
                     })?
+                }
+                NativeStepInputSource::InputsEmbeds if borrow_embeddings => {
+                    supplied.remove(binding.name.as_str()).with_context(|| {
+                        format!("bind the current Host producer output to embedding input '{}'", binding.name)
+                    })?;
+                    continue;
                 }
                 NativeStepInputSource::InputsEmbeds => supplied
                     .remove(binding.name.as_str())
@@ -2909,6 +2936,7 @@ impl NativeDecodeSession {
             supplied_inputs,
             last_logits,
             use_step_cache,
+            false,
         )?;
         owned.reserve(self.kv_inputs.len());
         for name in &self.kv_inputs {
@@ -3609,6 +3637,7 @@ impl NativeDecodeSession {
             !matches!(selection, NativeCpuSelection::Logits)
                 || matches!(purpose, NativeCpuForwardPurpose::NextToken),
             use_step_cache,
+            false,
         )?;
         let unbound_kv_inputs: Vec<String> = {
             let state = self.cpu_kv.as_ref().unwrap();

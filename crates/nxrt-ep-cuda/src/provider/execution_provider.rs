@@ -12,7 +12,14 @@ fn specialize_cuda_gguf_op(
     op: &Node,
     spec: nxrt_ir::gguf_functions::VerifiedGgufOp,
     packed_arithmetic: Option<&nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy>,
-) -> Node {
+) -> Option<Node> {
+    if matches!(
+        spec,
+        nxrt_ir::gguf_functions::VerifiedGgufOp::PackedMulMat(_)
+    ) && !matches!((op.inputs(), op.outputs()), ([Some(_), Some(_)], [Some(_)]))
+    {
+        return None;
+    }
     if let nxrt_ir::gguf_functions::VerifiedGgufOp::PackedMulMat(cfg) = spec
         && cfg.activation_dtype == DataType::Float32
         && cfg.output_dtype == DataType::Float32
@@ -36,7 +43,7 @@ fn specialize_cuda_gguf_op(
         if let Some(policy) = packed_arithmetic {
             policy.stamp_attributes(&mut lowered.attributes, cfg.format.name());
         }
-        return lowered;
+        return Some(lowered);
     }
     let mut lowered = nxrt_ep_ops::gguf::specialize_op(op, spec);
     if let Some(policy) = packed_arithmetic
@@ -50,10 +57,44 @@ fn specialize_cuda_gguf_op(
         let format = metadata.format().name().to_owned();
         policy.stamp_attributes(&mut lowered.attributes, &format);
     }
-    lowered
+    Some(lowered)
 }
 
 impl CudaExecutionProvider {
+    /// Classify a canonical function whose packed projection CUDA can preserve.
+    /// The actual claim still validates the call site's shapes, types and device.
+    #[doc(hidden)]
+    pub fn classify_packed_projection_function(
+        function: &nxrt_ir::onnx::FunctionProto,
+        opset: u64,
+    ) -> u8 {
+        use nxrt_ir::gguf_functions::{self, VerifiedGgufOp};
+        if opset != gguf_functions::VERSION as u64 {
+            return 0;
+        }
+        let mut call = Node::new(
+            nxrt_ir::NodeId(0),
+            &function.name,
+            vec![Some(nxrt_ir::ValueId(0)), Some(nxrt_ir::ValueId(1))],
+            vec![nxrt_ir::ValueId(2)],
+        );
+        call.set_domain(&function.domain);
+        call.overload.clone_from(&function.overload);
+        let Some(spec @ VerifiedGgufOp::PackedMulMat(_)) =
+            gguf_functions::parse_for_function(&call, function)
+        else {
+            return 0;
+        };
+        if specialize_cuda_gguf_op(&call, spec, None).is_some_and(|projection| {
+            projection.op_type == "BlockQuantizedMatMul"
+                && crate::kernels::block_quantized_matmul::unsupported_reason(&projection).is_none()
+        }) {
+            gguf_functions::PACKED_MUL_MAT_TAG
+        } else {
+            0
+        }
+    }
+
     /// The valid shared packed-arithmetic policy, if one was selected.
     fn packed_arithmetic_policy(
         &self,
@@ -66,7 +107,7 @@ impl CudaExecutionProvider {
 
     fn specialized_gguf_node(&self, op: &Node) -> Option<(Node, u64)> {
         let spec = nxrt_ir::gguf_functions::parse_verified(op)?;
-        let specialized = specialize_cuda_gguf_op(op, spec, self.packed_arithmetic_policy());
+        let specialized = specialize_cuda_gguf_op(op, spec, self.packed_arithmetic_policy())?;
         let opset = specialized_opset(&specialized);
         Some((specialized, opset))
     }
@@ -386,11 +427,17 @@ impl ExecutionProvider for CudaExecutionProvider {
         _has_local_calls: bool,
     ) -> bool {
         if let Some(spec) = nxrt_ir::gguf_functions::parse_for_function(node, function) {
-            let specialized = specialize_cuda_gguf_op(node, spec, self.packed_arithmetic_policy());
-            let spec_opset = specialized_opset(&specialized);
-            return self
-                .supports_op(&specialized, spec_opset, &[], dtypes, &[])
-                .is_supported();
+            return specialize_cuda_gguf_op(node, spec, self.packed_arithmetic_policy())
+                .is_some_and(|specialized| {
+                    self.supports_op(
+                        &specialized,
+                        specialized_opset(&specialized),
+                        &[],
+                        dtypes,
+                        &[],
+                    )
+                    .is_supported()
+                });
         }
         self.supports_op(node, opset, &[], dtypes, &[])
             .is_supported()
@@ -2342,5 +2389,37 @@ impl Drop for CudaExecutionProvider {
         self.allocation_domain.release_queue.close_after_drain();
         self.allocation_domain.release_queue.poll();
         self.report_release_state("provider teardown");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ir::{NodeId, ValueId, dequantize_packed::Format, gguf_functions};
+
+    #[test]
+    fn packed_projection_specialization_keeps_the_canonical_call_signature() {
+        let declaration = gguf_functions::packed_mul_mat(Format::Q4K, 11008, 2048).unwrap();
+        let model = nxrt_loader::build_model_function(&declaration, None, Arc::from([])).unwrap();
+        let body = nxrt_loader::encode_model_function(&model).unwrap();
+        assert_eq!(
+            CudaExecutionProvider::classify_packed_projection_function(&body, 1),
+            gguf_functions::PACKED_MUL_MAT_TAG,
+        );
+        let mut call = Node::new(
+            NodeId(0),
+            &body.name,
+            vec![Some(ValueId(0)), Some(ValueId(1))],
+            vec![ValueId(2)],
+        );
+        call.set_domain(&body.domain);
+        call.overload.clone_from(&body.overload);
+        let specialize = |call: &Node| {
+            let spec = gguf_functions::parse_for_function(call, &body).unwrap();
+            specialize_cuda_gguf_op(call, spec, None)
+        };
+        assert_eq!(specialize(&call).unwrap().op_type, "BlockQuantizedMatMul");
+        call.set_inputs(vec![Some(ValueId(0)), Some(ValueId(1)), Some(ValueId(3))]);
+        assert!(specialize(&call).is_none());
     }
 }

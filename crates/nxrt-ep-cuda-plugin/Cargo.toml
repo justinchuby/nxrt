@@ -15,7 +15,7 @@ crate-type = ["cdylib", "lib"]
 # The `cuda` feature gates anything that requires a CUDA toolkit on the build
 # host. Without it the crate compiles (for workspace-check CI) but the cdylib
 # is a no-op stub returning zero factories.
-cuda = ["nxrt-ep-cuda", "nxrt-cuda-memory/cuda", "dep:nxrt-memory-api"]
+cuda = ["nxrt-ep-cuda", "nxrt-cuda-memory/cuda", "dep:nxrt-memory-api", "dep:prost"]
 gpu-tests = ["cuda", "nxrt-ep-cuda/gpu-tests"]
 
 [dependencies]
@@ -25,6 +25,7 @@ nxrt-ir = { workspace = true }
 nxrt-ep-cuda = { workspace = true, optional = true }
 nxrt-cuda-memory = { workspace = true, optional = true }
 nxrt-memory-api = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
 
 [dev-dependencies]
 nxrt-ort-sys = { workspace = true }

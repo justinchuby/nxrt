@@ -1155,6 +1155,47 @@ mod wheel_search_tests {
         assert_eq!(configure(c"cuda.wheel_search_paths", &roots), 2);
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn configured_extension_retains_only_supported_canonical_packed_projections() {
+        use nxrt_ir::dequantize_packed::Format;
+        use nxrt_ir::gguf_functions::{self, PACKED_MUL_MAT_TAG};
+        use prost::Message;
+
+        let mut table = nxrt_ep_api::abi::extensions::NxrtEpExtensionsV1::default();
+        assert_eq!(
+            unsafe { nxrt_ep_query_extensions_v1(&mut table, std::ptr::null_mut(), 0) },
+            0
+        );
+        let retain = nxrt_ep_api::abi::extensions::validate_extensions_table(
+            std::path::Path::new("ep-cuda-plugin"),
+            &table,
+        )
+        .unwrap()
+        .retain_model_function
+        .expect("CUDA must advertise its packed projection candidacy");
+        let classify = |function: &nxrt_ir::onnx::FunctionProto, opset| {
+            let bytes = function.encode_to_vec();
+            unsafe { retain(bytes.as_ptr(), bytes.len(), opset) }
+        };
+        let mut q4 = gguf_functions::packed_mul_mat(Format::Q4K, 11008, 2048).unwrap();
+        let q6 = gguf_functions::packed_mul_mat(Format::Q6K, 2048, 11008).unwrap();
+        assert_eq!(classify(&q4, 1), PACKED_MUL_MAT_TAG);
+        assert_eq!(classify(&q6, 1), PACKED_MUL_MAT_TAG);
+        assert_eq!(classify(&q4, 2), 0);
+        let half = gguf_functions::packed_mul_mat_typed(
+            Format::Q4K,
+            11008,
+            2048,
+            nxrt_ir::DataType::Float16,
+            nxrt_ir::DataType::Float16,
+        )
+        .unwrap();
+        assert_eq!(classify(&half, 1), 0);
+        q4.node[0].op_type = "Identity".into();
+        assert_eq!(classify(&q4, 1), 0);
+    }
+
     #[test]
     fn extensions_table_validates_and_multi_key_configure_validates_inputs() {
         let mut table = nxrt_ep_api::abi::extensions::NxrtEpExtensionsV1::default();
@@ -1624,6 +1665,28 @@ mod cuda_ext_hooks {
     use std::sync::atomic::Ordering;
 
     use super::{FACTORY_EPS, RegisteredFactory, panic_to_fail_status};
+
+    pub(super) unsafe extern "C" fn retain_model_function(
+        function: *const u8,
+        len: usize,
+        opset: u64,
+    ) -> u8 {
+        use prost::Message;
+
+        if function.is_null() || len == 0 || len > 16 * 1024 {
+            return 0;
+        }
+        std::panic::catch_unwind(|| {
+            // SAFETY: the Native callback contract provides `len` readable bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(function, len) };
+            nxrt_ir::onnx::FunctionProto::decode(bytes).map_or(0, |function| {
+                nxrt_ep_cuda::CudaExecutionProvider::classify_packed_projection_function(
+                    &function, opset,
+                )
+            })
+        })
+        .unwrap_or(0)
+    }
 
     fn lookup_factory(factory: *mut ort::OrtEpFactory) -> Result<RegisteredFactory, String> {
         if factory.is_null() {
@@ -3034,7 +3097,8 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
     use nxrt_ep_api::abi::extensions::{
         CAP_CUDA_LEGACY_STREAM_FENCE_V1, CAP_DEVICE_ALIAS_V1, CAP_DEVICE_ARGMAX_V1,
         CAP_DEVICE_BACKING_V1, CAP_DEVICE_COMPUTE_CAPTURE_V1, CAP_DEVICE_GRAPH_V1,
-        CAP_DEVICE_RUNTIME_V1, CAP_OFFLOAD_TELEMETRY_V1, CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
+        CAP_DEVICE_RUNTIME_V1, CAP_OFFLOAD_TELEMETRY_V1, CAP_RETAIN_MODEL_FUNCTION_V1,
+        CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
     };
 
     #[cfg(feature = "cuda")]
@@ -3051,7 +3115,8 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
             | CAP_DEVICE_RUNTIME_V1
             | CAP_DEVICE_ALIAS_V1
             | CAP_DEVICE_BACKING_V1
-            | CAP_DEVICE_COMPUTE_CAPTURE_V1,
+            | CAP_DEVICE_COMPUTE_CAPTURE_V1
+            | CAP_RETAIN_MODEL_FUNCTION_V1,
         configure: Some(nxrt_ep_configure_v1),
         create_governed_factory: Some(nxrt_ep_create_governed_factory_v1),
         cuda_legacy_stream_fence: Some(nxrt_ep_cuda_legacy_stream_fence_v1),
@@ -3065,6 +3130,7 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
         query_device_alias: Some(query_device_alias),
         query_device_backing_api: Some(cuda_ext_hooks::query_device_backing_api),
         query_device_compute_capture_api: Some(cuda_ext_hooks::query_device_compute_capture_api),
+        retain_model_function: Some(cuda_ext_hooks::retain_model_function),
         ..NxrtEpExtensionsV1::default()
     };
     #[cfg(not(feature = "cuda"))]

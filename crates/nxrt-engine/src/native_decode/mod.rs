@@ -2977,7 +2977,10 @@ impl NativeDecodeSession {
 
     #[cfg(feature = "native-cuda")]
     pub(crate) fn cuda_hard_kv_len(&self) -> Option<usize> {
-        self.cuda.as_ref().map(DecodeCudaState::hard_max_len)
+        self.cuda
+            .as_ref()
+            .map(DecodeCudaState::hard_max_len)
+            .or_else(|| self.resident_windowed_cuda_limit())
     }
 
     /// Number of captured device-graph segments installed by the most recent
@@ -3154,7 +3157,9 @@ impl NativeDecodeSession {
         // A strict plugin's Session can present Host tensor ingress even
         // when an enrolled Device pool owns its resident KV.
         let tier = self.funded_kv_tier().unwrap_or_else(|| {
-            if self.session.device_id().is_host_accessible() {
+            if self.resident_windowed_cuda_limit().is_none()
+                && self.session.device_id().is_host_accessible()
+            {
                 nxrt_memory_api::Tier::Host
             } else {
                 nxrt_memory_api::Tier::Device
@@ -3969,6 +3974,7 @@ impl NativeDecodeSession {
             callback,
             pipeline_request,
             true,
+            None,
         )
     }
 
@@ -3984,6 +3990,7 @@ impl NativeDecodeSession {
         staged_output_observer: Option<&mut crate::pipeline::ToolCallStagedOutputObserver>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
         pipeline_request: Option<crate::pipeline::PipelineGenerateRequest>,
+        resident: Option<&mut resident::ResidentCandidate>,
     ) -> anyhow::Result<GenerateResult> {
         self.generate_from_zero_with_callback_and_staged_observer(
             prompt_tokens,
@@ -3996,6 +4003,7 @@ impl NativeDecodeSession {
             callback,
             pipeline_request,
             false,
+            resident,
         )
     }
 
@@ -4012,6 +4020,7 @@ impl NativeDecodeSession {
         callback: Option<&mut GenerateTokenCallback<'_>>,
         pipeline_request: Option<crate::pipeline::PipelineGenerateRequest>,
         reset_owner: bool,
+        resident: Option<&mut resident::ResidentCandidate>,
     ) -> anyhow::Result<GenerateResult> {
         if prompt_tokens.is_empty()
             && !(pipeline_request.is_some()
@@ -4021,7 +4030,14 @@ impl NativeDecodeSession {
         {
             bail!("native generation requires at least one prompt token");
         }
-        if reset_owner {
+        if resident.is_some() {
+            anyhow::ensure!(
+                self.resident_windowed_cuda_limit().is_some()
+                    && self.current_len == 0
+                    && pipeline_request.is_some(),
+                "bound resident image generation requires the empty disposable CUDA owner and its admitted workflow inputs"
+            );
+        } else if reset_owner {
             self.reset()?;
         } else {
             self.rewind(0)?;
@@ -4049,7 +4065,7 @@ impl NativeDecodeSession {
         let mut backend = NativeLoopAdapter {
             session: self,
             state: &mut continuation,
-            resident: None,
+            resident,
         };
         let mut state = DecodeLoopState::new(
             0,
@@ -4200,6 +4216,7 @@ impl NativeDecodeSession {
                     control,
                     staged_output_observer,
                     callback,
+                    None,
                     None,
                 );
             }

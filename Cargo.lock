@@ -2910,6 +2910,7 @@ dependencies = [
  "nxrt-ort-sys",
  "nxrt-ort-testkit",
  "onnx-std",
+ "prost",
 ]
 
 [[package]]

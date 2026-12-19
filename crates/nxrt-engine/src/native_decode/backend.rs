@@ -593,6 +593,13 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
             ));
         }
         // These new conversion owners remain private across every shape/forward error.
+        if let Some(candidate) = &mut self.resident {
+            return self.session.resident_workflow_logits(
+                candidate,
+                &self.state.pending_tokens,
+                &tensors.0,
+            );
+        }
         self.session
             .decode_next_logits_with_step_inputs(
                 &self.state.pending_tokens,

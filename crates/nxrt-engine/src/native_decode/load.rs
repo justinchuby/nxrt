@@ -124,6 +124,7 @@ fn load_resident_cuda_provider(
     memory: Option<nxrt_ep_api::abi::GovernedDeviceMemory>,
     cpu: Arc<dyn nxrt_ep_api::ExecutionProvider>,
     funded_kv: bool,
+    windowed: bool,
 ) -> anyhow::Result<Arc<nxrt_session::PluginExecutionProvider>> {
     let policy = policy.unwrap_or_else(cuda_offload_policy_from_env);
     anyhow::ensure!(
@@ -131,10 +132,12 @@ fn load_resident_cuda_provider(
         "Native CUDA plugin decode currently needs device-resident weights; disable weight offload or select a backend that supports it"
     );
     anyhow::ensure!(
-        funded_kv || !(policy.managed_no_spill && policy.dynamic_kv_weight_lending),
+        funded_kv || windowed || !(policy.managed_no_spill && policy.dynamic_kv_weight_lending),
         "Native CUDA plugin cannot participate in the Engine's shared KV/weight lending authority yet; set ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING=0 for a model that fits in resident device memory, or use a backend with managed lending"
     );
     let policy = nxrt_ep_api::offload::DeviceOffloadPolicy {
+        // The configured factory has resident weights and accounts its own
+        // mapped pages through the governed lease bridge, not a weight donor.
         dynamic_kv_weight_lending: false,
         ..policy
     };
@@ -480,6 +483,7 @@ impl NativeDecodeSession {
         policy: DecoderLoadPolicy,
     ) -> anyhow::Result<Self> {
         let strict_eager_cuda = policy != DecoderLoadPolicy::Configured;
+        let windowed = policy == DecoderLoadPolicy::StrictEagerCuda;
         #[cfg(feature = "native-cuda")]
         let funded_kv = policy == DecoderLoadPolicy::FundedEagerCuda;
         anyhow::ensure!(
@@ -665,6 +669,7 @@ impl NativeDecodeSession {
                     Some(governed),
                     cpu.clone(),
                     funded_kv,
+                    windowed,
                 )?)
             }
             _ => None,
@@ -790,6 +795,7 @@ impl NativeDecodeSession {
                     .context("trusted Device decoder is missing authored decoder I/O metadata")?,
                 explicit_extents,
                 options.metadata_max_len,
+                windowed,
             )?;
             #[cfg(feature = "native-cuda")]
             if funded_kv {
@@ -1058,6 +1064,7 @@ impl NativeDecodeSession {
                 memory,
                 cpu.clone(),
                 false,
+                false,
             )?;
             builder = builder.execution_provider(provider.clone());
             Some(provider)
@@ -1130,6 +1137,7 @@ impl NativeDecodeSession {
                 io.context("Native CUDA plugin decoder requires authored decoder I/O metadata")?,
                 explicit_extents,
                 options.metadata_max_len,
+                false,
             )?;
         }
         Ok(native)

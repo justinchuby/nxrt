@@ -13,6 +13,26 @@ use nxrt_session::{
 
 use super::*;
 
+#[cfg(all(test, feature = "native-cuda"))]
+#[derive(Debug)]
+pub(crate) struct WindowedCudaForward {
+    pub past: usize,
+    pub present: usize,
+    pub owners: usize,
+    pub position_shape: Vec<usize>,
+    pub positions: Vec<i64>,
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+thread_local! {
+    static WINDOWED_CUDA_FORWARDS: RefCell<Vec<WindowedCudaForward>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+pub(crate) fn take_windowed_cuda_forwards() -> Vec<WindowedCudaForward> {
+    WINDOWED_CUDA_FORWARDS.with(|forwards| std::mem::take(&mut *forwards.borrow_mut()))
+}
+
 pub(super) struct ResidentPlan {
     invocation: PreparedDeviceInvocation,
     inputs: Vec<(String, Option<usize>)>,
@@ -31,6 +51,7 @@ struct EagerGeometry {
     successors: Vec<usize>,
     fixed_extents: HashMap<SymbolId, usize>,
     funded_kv: Option<nxrt_ep_api::resources::ResourceFunding>,
+    windowed_cuda_limit: Option<usize>,
 }
 
 fn bind_port_extent(
@@ -109,16 +130,40 @@ impl NativeDecodeSession {
         io: &nxrt_metadata::DecoderAbi,
         explicit_extents: bool,
         context_max: Option<usize>,
+        windowed: bool,
     ) -> anyhow::Result<()> {
-        let token = self.step_input_name(NativeStepInputSource::TokenIds);
+        let sequence = self.step_input_name(if windowed {
+            NativeStepInputSource::InputsEmbeds
+        } else {
+            NativeStepInputSource::TokenIds
+        });
+        let sequence_port = self
+            .session
+            .inputs()
+            .iter()
+            .find(|port| Some(port.name.as_str()) == sequence);
         let eager = provider.spec().cuda_factory().is_some()
             && explicit_extents
-            && self.session.inputs().iter().any(|port| {
-                Some(port.name.as_str()) == token
-                    && matches!(port.shape.as_slice(), [_, Dim::Symbolic(_)])
+            && sequence_port.is_some_and(|port| {
+                if windowed {
+                    // This route binds a symbolic batch to one using the actual
+                    // [1, S, H] producer tensor and checks it against the KV seed.
+                    matches!(
+                        port.shape.as_slice(),
+                        [Dim::Static(1) | Dim::Symbolic(_), Dim::Symbolic(_), Dim::Static(width)]
+                            if *width > 0
+                    )
+                } else {
+                    matches!(port.shape.as_slice(), [_, Dim::Symbolic(_)])
+                }
             });
+        ensure!(
+            !windowed || eager,
+            "windowed CUDA requires a strict configured Device plan with [batch, rows, hidden] embeddings; batch must be one or symbolic, rows symbolic, and hidden a positive fixed extent (port {sequence:?}, declared shape {:?}, explicit extents {explicit_extents})",
+            sequence_port.map(|port| port.shape.as_slice()),
+        );
         if eager {
-            return self.configure_eager_resident_plan(provider, io, context_max);
+            return self.configure_eager_resident_plan(provider, io, context_max, windowed);
         }
         ensure!(
             !self.kv_inputs.is_empty()
@@ -234,17 +279,19 @@ impl NativeDecodeSession {
         provider: &PluginExecutionProvider,
         io: &nxrt_metadata::DecoderAbi,
         context_max: Option<usize>,
+        windowed: bool,
     ) -> anyhow::Result<()> {
         ensure!(
             self.cuda.is_none()
                 && self.compact_gqa.is_empty()
                 && self.prefix_window.is_none()
                 && !self.kv_inputs.is_empty()
-                && self.step_inputs.iter().all(|binding| !matches!(
-                    binding.source,
-                    NativeStepInputSource::InputsEmbeds | NativeStepInputSource::Routed
-                )),
-            "eager Device text requires generated token inputs and separate append state; use a model with that decoder contract"
+                && self.step_inputs.iter().all(|binding| match binding.source {
+                    NativeStepInputSource::InputsEmbeds => windowed,
+                    NativeStepInputSource::Routed => false,
+                    _ => true,
+                }),
+            "eager Device decoding requires typed sequence inputs and separate append state; use a model with that decoder contract"
         );
         let (inputs, outputs) = provider.resident_invocation_ports(&self.session)?;
         let logits_slot = outputs
@@ -372,6 +419,27 @@ impl NativeDecodeSession {
                 &vec![PluginOutputDisposition::Resident; outputs.len()],
             )
             .context("prepare caller-owned outputs for the complete eager Device decoder")?;
+        let windowed_cuda_limit = if windowed {
+            anyhow::ensure!(
+                provider
+                    .spec()
+                    .cuda_factory()
+                    .is_some_and(|factory| factory.commits_on_demand()),
+                "windowed CUDA requires a governed configured Device allocator that commits on demand"
+            );
+            let bytes = self.kv_reservation(1)?.0.try_into()?;
+            let limit = super::cuda_policy::resolve_cuda_kv_capacity(
+                None,
+                super::cuda_policy::cuda_kv_max_len_from_env()?,
+                growth.maximum,
+                bytes,
+                None,
+            )?;
+            growth.maximum = Some(limit.max_len);
+            Some(limit.max_len)
+        } else {
+            None
+        };
         self.resident_plan = Some(ResidentPlan {
             invocation,
             inputs: bindings,
@@ -379,7 +447,7 @@ impl NativeDecodeSession {
             resident_count: successors.len(),
             logits_shape: Vec::new(),
             growth: Some(growth),
-            serves_stateless: true,
+            serves_stateless: !windowed,
             eager: Some(EagerGeometry {
                 inputs,
                 logits,
@@ -387,6 +455,7 @@ impl NativeDecodeSession {
                 successors,
                 fixed_extents,
                 funded_kv: None,
+                windowed_cuda_limit,
             }),
         });
         Ok(())
@@ -426,8 +495,18 @@ impl NativeDecodeSession {
         self.funded_kv_tier().is_some() && !self.has_non_kv_recurrent_state()
     }
 
+    pub(crate) fn resident_windowed_cuda_limit(&self) -> Option<usize> {
+        self.resident_plan
+            .as_ref()?
+            .eager
+            .as_ref()?
+            .windowed_cuda_limit
+    }
+
     pub(crate) fn kv_commits_on_demand(&self) -> bool {
-        self.funded_kv_tier().is_some() || self.commits_on_demand()
+        self.resident_windowed_cuda_limit().is_some()
+            || self.funded_kv_tier().is_some()
+            || self.commits_on_demand()
     }
 
     pub(crate) fn supports_resident_stateless(&self) -> bool {
@@ -472,7 +551,7 @@ impl NativeDecodeSession {
         for rows in chunks {
             if eager {
                 logits = self
-                    .resident_eager_logits(candidate, &pending[offset..offset + rows], true)?
+                    .resident_eager_logits(candidate, &pending[offset..offset + rows], true, &[])?
                     .pop();
                 offset += rows;
                 self.report_text_prefill_chunk(offset, pending.len())?;
@@ -544,7 +623,22 @@ impl NativeDecodeSession {
             self.supports_funded_prompt_lookup(),
             "resident verification requires a funded append-only target without recurrent side state"
         );
-        self.resident_eager_logits(candidate, pending, false)
+        self.resident_eager_logits(candidate, pending, false, &[])
+    }
+
+    pub(super) fn resident_workflow_logits(
+        &mut self,
+        candidate: &mut ResidentCandidate,
+        pending: &[TokenId],
+        supplied: &[(String, Tensor)],
+    ) -> anyhow::Result<LogitsRow> {
+        ensure!(
+            self.resident_windowed_cuda_limit().is_some(),
+            "routed eager Device inputs require the dedicated windowed CUDA image plan"
+        );
+        self.resident_eager_logits(candidate, pending, true, supplied)?
+            .pop()
+            .context("windowed CUDA decoder produced no logits")
     }
 
     fn resident_eager_logits(
@@ -552,9 +646,10 @@ impl NativeDecodeSession {
         candidate: &mut ResidentCandidate,
         pending: &[TokenId],
         last_logits: bool,
+        supplied: &[(String, Tensor)],
     ) -> anyhow::Result<LogitsBatch> {
         let past = self.current_len;
-        let rows = pending.len();
+        let rows = self.invocation_sequence_rows(pending, supplied)?;
         ensure!(
             rows > 0 && candidate.current.is_some() == (past != 0),
             "eager Device KV owners and requested token suffix disagree with cursor {past}"
@@ -570,7 +665,12 @@ impl NativeDecodeSession {
             .context("eager Device decoder has no resolved append geometry")?;
         growth.check_limit(next)?;
         let extents = growth.invocation(past, next);
-        let mut tensors = self.prepare_cpu_step_inputs(pending, past, next, &[], last_logits)?;
+        let windowed = self.resident_windowed_cuda_limit().is_some();
+        let mut tensors = if windowed {
+            self.prepare_eager_workflow_step_inputs(pending, past, next, supplied)?
+        } else {
+            self.prepare_cpu_step_inputs(pending, past, next, &[], last_logits)?
+        };
         if candidate.current.is_none() {
             for name in &self.kv_inputs {
                 tensors.push((name.clone(), self.make_empty_past(name)?));
@@ -581,8 +681,39 @@ impl NativeDecodeSession {
             plan,
             plan.eager.as_ref().expect("checked eager geometry"),
             &tensors,
+            supplied.iter().find(|(name, _)| {
+                Some(name.as_str()) == self.step_input_name(NativeStepInputSource::InputsEmbeds)
+            }),
             extents,
         );
+        #[cfg(all(test, feature = "native-cuda"))]
+        if windowed
+            && result.is_ok()
+            && let Some(name) = self.step_input_name(NativeStepInputSource::PositionIds)
+            && let Some((_, tensor)) = tensors.iter().find(|(port, _)| port == name)
+        {
+            let bytes = tensor.try_as_host_bytes()?;
+            let positions = match tensor.dtype {
+                DataType::Int64 => bytes
+                    .chunks_exact(8)
+                    .map(|p| i64::from_le_bytes(p.try_into().unwrap()))
+                    .collect(),
+                DataType::Int32 => bytes
+                    .chunks_exact(4)
+                    .map(|p| i64::from(i32::from_le_bytes(p.try_into().unwrap())))
+                    .collect(),
+                dtype => anyhow::bail!("unexpected windowed CUDA test position dtype {dtype:?}"),
+            };
+            WINDOWED_CUDA_FORWARDS.with(|forwards| {
+                forwards.borrow_mut().push(WindowedCudaForward {
+                    past,
+                    present: next,
+                    owners: candidate.current.as_ref().map_or(0, |owners| owners.len()),
+                    position_shape: tensor.shape.clone(),
+                    positions,
+                })
+            });
+        }
         self.reclaim_cpu_step_inputs(tensors);
         let (shape, bytes) = result?;
         let tensor =
@@ -625,6 +756,11 @@ pub(crate) struct ResidentVerifyBase {
 }
 
 impl ResidentState {
+    #[cfg(all(test, feature = "native-cuda"))]
+    pub(crate) fn has_committed_owners(&self) -> bool {
+        self.0.borrow().is_some()
+    }
+
     pub(crate) fn begin(&self) -> ResidentCandidate {
         ResidentCandidate {
             committed: self.0.clone(),
@@ -696,6 +832,7 @@ impl ResidentCandidate {
         plan: &ResidentPlan,
         geometry: &EagerGeometry,
         tensors: &[(String, Tensor)],
+        embeddings: Option<&(String, Tensor)>,
         mut extents: HashMap<SymbolId, usize>,
     ) -> anyhow::Result<(Vec<usize>, Vec<u8>)> {
         for (&symbol, &extent) in &geometry.fixed_extents {
@@ -711,6 +848,7 @@ impl ResidentCandidate {
                 }
                 let tensor = tensors
                     .iter()
+                    .chain(embeddings)
                     .find(|(candidate, _)| candidate == name)
                     .map(|(_, tensor)| tensor)
                     .with_context(|| {

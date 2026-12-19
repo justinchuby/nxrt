@@ -319,6 +319,8 @@ pub(crate) enum NativeTurnPreparation {
     ResolvePromptPrefix,
     AppendPrefill,
     ResetPhysicalState,
+    #[cfg(feature = "native-cuda")]
+    DisposableWindowedCuda,
 }
 
 #[cfg(feature = "native-backend")]
@@ -414,9 +416,18 @@ impl NativeDecoderTurnParticipant {
             let owner = engine.native_active_session;
             let transient = matches!(target, NativeSessionTarget::CachedRequest(_))
                 && native.supports_resident_stateless();
+            #[cfg(feature = "native-cuda")]
+            let disposable = matches!(preparation, NativeTurnPreparation::DisposableWindowedCuda)
+                && matches!(target, NativeSessionTarget::CachedRequest(_))
+                && native.resident_windowed_cuda_limit().is_some()
+                && owner.is_none()
+                && length == 0;
+            #[cfg(not(feature = "native-cuda"))]
+            let disposable = false;
             anyhow::ensure!(
                 engine.native_proposer.is_none()
                     && (transient
+                        || disposable
                         || matches!(target, NativeSessionTarget::Conversation(_))
                             && matches!(preparation, NativeTurnPreparation::ResolvePromptPrefix)
                             && (owner == Some(session_id) || (owner.is_none() && length == 0))),
@@ -425,6 +436,7 @@ impl NativeDecoderTurnParticipant {
             let tokens = engine.native_sessions[&session_id].tokens.as_slice();
             anyhow::ensure!(
                 transient
+                    || disposable
                     || (length < prompt.len() && tokens.get(..length) == prompt.get(..length)),
                 "trusted Device decoder cannot rewind or replace resident state at position {length}; append to the committed prefix"
             );

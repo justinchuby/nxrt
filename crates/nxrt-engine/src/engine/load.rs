@@ -2374,7 +2374,7 @@ impl Engine {
             .context("Failed to load native decoder session")?;
             if windowed_cuda {
                 anyhow::ensure!(
-                    target.commits_on_demand(),
+                    target.kv_commits_on_demand(),
                     "disposable windowed CUDA image generation requires the governed on-demand Device allocator; enable managed CUDA memory or select the Native CPU worker"
                 );
             }

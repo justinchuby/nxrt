@@ -781,6 +781,12 @@ impl Engine {
                 (Some(pipeline.request), pipeline.cache, pipeline.windowed)
             });
         let invocation_owner = cache.invocation_owner();
+        let resident_windowed = windowed.is_some()
+            && invocation_owner.is_some()
+            && self
+                .native_session
+                .as_ref()
+                .is_some_and(|native| native.resident_windowed_cuda_limit().is_some());
         if windowed.is_none() {
             self.workflow.discard_committed_output_publications();
         }
@@ -925,7 +931,19 @@ impl Engine {
         options.max_new_tokens = scheduled.max_tokens;
         let mut staged_output =
             CommitOnlyTokenStager::new(native_output_stage_limit(options.max_new_tokens));
-        let admitted_turn = if pipeline_request.is_some() {
+        #[cfg(feature = "native-cuda")]
+        let disposable_preparation = resident_windowed
+            .then_some(super::turn_lifecycle::NativeTurnPreparation::DisposableWindowedCuda);
+        #[cfg(not(feature = "native-cuda"))]
+        let disposable_preparation: Option<super::turn_lifecycle::NativeTurnPreparation> = None;
+        let admitted_turn = if let Some(preparation) = disposable_preparation {
+            NativeDecoderTurnParticipant::admit_preparing(
+                self,
+                NativeSessionTarget::CachedRequest(scheduler_session_id),
+                &prompt_tokens,
+                preparation,
+            )
+        } else if pipeline_request.is_some() {
             // Media rows are physical positions, not tokenizer IDs. Preserve the
             // actual old physical boundary rather than attempting token-prefix undo.
             NativeDecoderTurnParticipant::admit_reset(
@@ -940,7 +958,7 @@ impl Engine {
                 &prompt_tokens,
             )
         };
-        let turn = match admitted_turn {
+        let mut turn = match admitted_turn {
             Ok(turn) => turn,
             Err(error) => {
                 self.scheduler.complete(scheduler_session_id);
@@ -951,7 +969,7 @@ impl Engine {
         if let Some((_, planned)) = windowed {
             // Both the scheduler slot and the original owner's undo are held.
             // The projector uses its own session and cannot mutate the decoder.
-            let project = (|| {
+            let project = || {
                 if planned.has_image()
                     && let Some(control) = control
                 {
@@ -976,7 +994,12 @@ impl Engine {
                 })?;
                 request.inputs.insert("image.features".into(), features);
                 Ok::<_, anyhow::Error>(())
-            })();
+            };
+            let project = if resident_windowed {
+                native_state_boundary("windowed CUDA image projection", project)
+            } else {
+                project()
+            };
             if let Err(error) = project {
                 self.scheduler.complete(scheduler_session_id);
                 return match turn.abort_before_execution() {
@@ -989,23 +1012,27 @@ impl Engine {
             self.workflow.discard_committed_output_publications();
         }
 
-        let begin_generation = (|| {
-            self.prepare_native_semantic_owner(
-                NativeSessionTarget::CachedRequest(scheduler_session_id),
-                identity,
-            )?;
-            self.native_active_session = None;
-            let native = self
-                .native_session
-                .as_mut()
-                .context("native decoder session is unavailable")?;
-            // Workspace input validation reads the active conditioning frame.
-            // Establish it only after admission captured the prior turn state.
-            native
-                .prepare_request_conditioning()
-                .and_then(|()| native.reset())
-                .and_then(|()| native.bind_logical_state(turn.identity))
-        })();
+        let begin_generation = if resident_windowed {
+            Ok(())
+        } else {
+            (|| {
+                self.prepare_native_semantic_owner(
+                    NativeSessionTarget::CachedRequest(scheduler_session_id),
+                    identity,
+                )?;
+                self.native_active_session = None;
+                let native = self
+                    .native_session
+                    .as_mut()
+                    .context("native decoder session is unavailable")?;
+                // Workspace input validation reads the active conditioning frame.
+                // Establish it only after admission captured the prior turn state.
+                native
+                    .prepare_request_conditioning()
+                    .and_then(|()| native.reset())
+                    .and_then(|()| native.bind_logical_state(turn.identity))
+            })()
+        };
         if let Err(error) = begin_generation {
             self.scheduler.complete(scheduler_session_id);
             return match turn.abort(self, crate::pipeline::TurnAbortReason::ExecutionFailure) {
@@ -1048,7 +1075,7 @@ impl Engine {
             callback();
         }
 
-        let result = {
+        let execute = || {
             let mut stage_token = |token| {
                 if let Some(control) = control {
                     control.check(crate::pipeline::GenerationBoundary::BeforeWorkflowNode)?;
@@ -1219,13 +1246,24 @@ impl Engine {
                             request.request.options = options.clone();
                             request
                         }),
+                        match &mut turn.baseline {
+                            NativeTurnBaseline::Resident { candidate, .. } if resident_windowed => {
+                                Some(candidate)
+                            }
+                            _ => None,
+                        },
                     )
                     .map(|result| NativeBufferedExecution::Direct(Box::new(result)))
             }
         };
+        let result = if resident_windowed {
+            native_state_boundary("windowed CUDA decoder turn", execute)
+        } else {
+            execute()
+        };
         // Backend compatibility advice belongs at model-load boundaries.
         // Runtime quota/publication errors retain their actionable cause.
-        let result = result.and_then(|mut result| {
+        let mut prepare_commit = |mut result: NativeBufferedExecution| {
             result.budget_cap = budget_cap;
             staged_output.prepare_channels(&result)?;
             if let Some(control) = control {
@@ -1241,7 +1279,16 @@ impl Engine {
                 )?
             };
             result.prepare_history(history)
-        });
+        };
+        let result = if resident_windowed {
+            result.and_then(|result| {
+                native_state_boundary("windowed CUDA commit preparation", || {
+                    prepare_commit(result)
+                })
+            })
+        } else {
+            result.and_then(prepare_commit)
+        };
         super::turn_lifecycle::resolve_turn(
             "native cold",
             self,
@@ -1250,6 +1297,9 @@ impl Engine {
             result,
             |engine, turn, prepared| {
                 let committed = turn.commit()?;
+                if resident_windowed {
+                    engine.native_active_session = invocation_owner;
+                }
                 if invocation_owner.is_none() {
                     engine
                         .native_sessions
