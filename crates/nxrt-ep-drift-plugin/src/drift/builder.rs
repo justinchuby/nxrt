@@ -152,6 +152,10 @@ pub(crate) struct Builder {
 }
 
 impl Builder {
+    pub(crate) fn supports_shader(&self) -> bool {
+        self.device.table().shader.is_some()
+    }
+
     pub(crate) fn supports_x_workgroup(&self, threads: u32) -> Result<bool> {
         let info = self.device.info()?;
         Ok(threads <= info.max_threads_per_group && threads <= info.max_group_size[0])

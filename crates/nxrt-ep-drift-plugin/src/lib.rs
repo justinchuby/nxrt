@@ -1702,10 +1702,7 @@ impl ExecutionProvider for DriftProvider {
             };
         }
         if axis_math::matches_scan(node) {
-            if !self.backend.builder_api.supports_multi_output()
-                || dtypes != [DataType::Float32]
-                    && !self.backend.builder_api.supports_multi_output()
-            {
+            if !self.backend.builder_api.supports_shader() {
                 return KernelMatch::unsupported(
                     "ML Drift LogCumSumExp requires the multi-output shader and packed float conversion primitives",
                 );
@@ -1735,7 +1732,7 @@ impl ExecutionProvider for DriftProvider {
         }
         if stable_unary::operation(node, opset).is_some() {
             if matches!(dtypes, [DataType::Float16 | DataType::BFloat16])
-                && !self.backend.builder_api.supports_multi_output()
+                && !self.backend.builder_api.supports_shader()
             {
                 return KernelMatch::unsupported(
                     "ML Drift Expm1/Log1p packed inputs require the float16 word conversion primitive",

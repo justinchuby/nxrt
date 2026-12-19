@@ -48,7 +48,7 @@ impl Api {
         self.tensor_ops && self.table().shader.is_some()
     }
 
-    pub(crate) fn supports_multi_output(&self) -> bool {
+    pub(crate) fn supports_shader(&self) -> bool {
         self.table().shader.is_some()
     }
 
