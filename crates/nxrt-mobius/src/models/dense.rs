@@ -1917,13 +1917,19 @@ impl Rotary {
                 &[Input::Value(&scaled), Input::Ints(&[-1])],
                 &[],
             )?;
-            let mut frequencies = op.constant(&self.frequencies)?;
-            if let Some(factors) = &self.factors {
-                let factors = nn::read_parameter(op, factors, DataType::Float32)?;
-                frequencies = op.div(&frequencies, &factors)?;
-            }
+            let frequencies = |op: &mut OpBuilder<'_>| {
+                let base = op.constant(&self.frequencies)?;
+                match &self.factors {
+                    Some(factors) => {
+                        let factors = nn::read_parameter(op, factors, DataType::Float32)?;
+                        op.div(&base, &factors)
+                    }
+                    None => Ok(base),
+                }
+            };
             let angles = if let Some(sections) = self.sections {
-                let mut start = 0i64;
+                let factored = self.factors.as_ref().map(|_| frequencies(op)).transpose()?;
+                let mut start = 0;
                 let mut bands = Vec::new();
                 for (axis, pairs) in sections.into_iter().enumerate() {
                     if pairs == 0 {
@@ -1934,22 +1940,35 @@ impl Rotary {
                         &[(&column).into(), Input::I64(axis as i64)],
                         &[("axis", Attribute::Int(0))],
                     )?;
-                    let end = start + pairs as i64;
-                    let frequency = op.onnx(
-                        "Slice",
-                        &[
-                            (&frequencies).into(),
-                            Input::Ints(&[start]),
-                            Input::Ints(&[end]),
-                        ],
-                        &[],
-                    )?;
+                    let end = start + pairs;
+                    let frequency = if let Some(factored) = &factored {
+                        op.onnx(
+                            "Slice",
+                            &[
+                                factored.into(),
+                                Input::Ints(&[start as i64]),
+                                Input::Ints(&[end as i64]),
+                            ],
+                            &[],
+                        )?
+                    } else {
+                        // The bands are known at graph construction, so their geometry
+                        // need not be recovered from Device Slice operands at runtime.
+                        let data = &self.frequencies.data
+                            [start * size_of::<f32>()..end * size_of::<f32>()];
+                        op.constant(&TensorData::from_raw(
+                            DataType::Float32,
+                            vec![pairs],
+                            data.to_vec(),
+                        ))?
+                    };
                     bands.push(op.mul(&position, &frequency)?);
                     start = end;
                 }
                 let inputs = bands.iter().map(Input::Value).collect::<Vec<_>>();
                 op.onnx("Concat", &inputs, &[("axis", Attribute::Int(-1))])?
             } else {
+                let frequencies = frequencies(op)?;
                 op.mul(&column, &frequencies)?
             };
             let mut cos = op.unary("Cos", &angles)?;
