@@ -21,7 +21,7 @@ fn invalid(reason: impl std::fmt::Display) -> EpError {
 pub(crate) struct Spec {
     groups: usize,
     per_channel: bool,
-    stash_double: Option<bool>,
+    stash_type: Option<DataType>,
     epsilon: f32,
 }
 
@@ -55,13 +55,15 @@ impl Spec {
             .and_then(|groups| usize::try_from(groups).ok())
             .filter(|&groups| groups != 0)
             .ok_or_else(|| invalid("set num_groups to a positive integer"))?;
-        let stash_double = match declared_stash_type(node, opset).map_err(invalid)? {
+        let stash_type = match declared_stash_type(node, opset).map_err(invalid)? {
             None => None,
-            Some(1) => Some(false),
-            Some(11) => Some(true),
+            Some(1) => Some(DataType::Float32),
+            Some(10) => Some(DataType::Float16),
+            Some(11) => Some(DataType::Float64),
+            Some(16) => Some(DataType::BFloat16),
             Some(stash) => {
                 return Err(invalid(format!(
-                    "stash_type={stash} is not implemented; use FLOAT (1), DOUBLE (11), or a provider preserving the requested precision"
+                    "stash_type={stash} is invalid; use FLOAT (1), FLOAT16 (10), DOUBLE (11), or BFLOAT16 (16)"
                 )));
             }
         };
@@ -74,7 +76,7 @@ impl Spec {
         Ok(Self {
             groups,
             per_channel,
-            stash_double,
+            stash_type,
             epsilon,
         })
     }
@@ -89,13 +91,14 @@ impl Spec {
 
     fn validate_dtype(dtypes: &[DataType]) -> Result<DataType> {
         match dtypes {
-            [x @ (DataType::Float32 | DataType::Float64), scale, bias]
-                if scale == x && bias == x =>
-            {
-                Ok(*x)
-            }
+            [
+                x
+                @ (DataType::Float32 | DataType::Float16 | DataType::Float64 | DataType::BFloat16),
+                scale,
+                bias,
+            ] if scale == x && bias == x => Ok(*x),
             _ => Err(invalid(format!(
-                "bind X, scale and bias with matching Float32 or Float64 dtype, got {dtypes:?}"
+                "bind X, scale and bias with matching Float32, Float16, Float64 or BFloat16 dtype, got {dtypes:?}"
             ))),
         }
     }
@@ -260,8 +263,8 @@ impl Kernel for GroupNorm {
         let mut groups = self.spec.groups as u64;
         let mut per_channel = i32::from(self.spec.per_channel);
         let mut epsilon = self.spec.epsilon;
-        let mut storage_double = i32::from(dtype == DataType::Float64);
-        let mut stash_double = i32::from(self.spec.stash_double.unwrap_or(storage_double != 0));
+        let mut storage = dtype.to_onnx();
+        let mut stash = self.spec.stash_type.unwrap_or(dtype).to_onnx();
         let mut args = [
             ptr_arg(&mut src),
             ptr_arg(&mut weights),
@@ -273,8 +276,8 @@ impl Kernel for GroupNorm {
             ptr_arg(&mut groups),
             ptr_arg(&mut per_channel),
             ptr_arg(&mut epsilon),
-            ptr_arg(&mut storage_double),
-            ptr_arg(&mut stash_double),
+            ptr_arg(&mut storage),
+            ptr_arg(&mut stash),
         ];
         // SAFETY: checked geometry bounds the launch; validated buffers match the ABI,
         // are disjoint from Y and stay live through the synchronous dispatch.

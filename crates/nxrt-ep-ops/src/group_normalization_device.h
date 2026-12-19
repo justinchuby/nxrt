@@ -11,7 +11,49 @@ __device__ Acc group_load(T value) { return static_cast<Acc>(value); }
 template <typename T>
 __device__ T group_store(double value) { return static_cast<T>(value); }
 
-#if !defined(NXRT_GROUP_HIP)
+#if defined(NXRT_GROUP_HIP)
+struct GroupHalf { unsigned short bits; };
+struct GroupBfloat { unsigned short bits; };
+
+// Integer rounding avoids a Float32 intermediate and a dependence on vendor half headers.
+template <int BIAS, int FRACTION>
+__device__ unsigned short group_pack_f64(double value) {
+  const auto bits = __builtin_bit_cast(unsigned long long, value);
+  const unsigned short sign = static_cast<unsigned short>((bits >> 48) & 0x8000u);
+  const unsigned short infinity = static_cast<unsigned short>((2 * BIAS + 1) << FRACTION);
+  const auto fraction = bits & ((1ull << 52) - 1);
+  const int exponent = static_cast<int>((bits >> 52) & 2047u) - 1023;
+  if (exponent == 1024) {
+    const unsigned short payload = fraction == 0 ? 0
+        : static_cast<unsigned short>((fraction >> (52 - FRACTION)) | (1u << (FRACTION - 1)));
+    return sign | infinity | payload;
+  }
+  if (exponent > BIAS) return sign | infinity;
+  if (exponent < -BIAS - FRACTION) return sign;
+  const int min_normal = 1 - BIAS;
+  const int shift = 52 - FRACTION + (exponent < min_normal ? min_normal - exponent : 0);
+  const auto significand = (1ull << 52) | fraction;
+  const auto truncated = significand >> shift;
+  const auto halfway = 1ull << (shift - 1);
+  const auto remainder = significand & ((1ull << shift) - 1);
+  const auto rounded = truncated + (remainder > halfway || (remainder == halfway && (truncated & 1u)));
+  const auto exponent_base = exponent >= min_normal ? (exponent + BIAS - 1) << FRACTION : 0;
+  return sign | static_cast<unsigned short>(exponent_base + rounded);
+}
+
+template <typename Acc>
+__device__ Acc group_load(GroupHalf value) {
+  return static_cast<Acc>(__builtin_bit_cast(_Float16, value.bits));
+}
+template <typename Acc>
+__device__ Acc group_load(GroupBfloat value) {
+  return static_cast<Acc>(__builtin_bit_cast(float, static_cast<unsigned int>(value.bits) << 16));
+}
+template <> __device__ GroupHalf group_store<GroupHalf>(double value) { return {group_pack_f64<15, 10>(value)}; }
+template <> __device__ GroupBfloat group_store<GroupBfloat>(double value) { return {group_pack_f64<127, 7>(value)}; }
+#else
+using GroupHalf = __half;
+using GroupBfloat = __nv_bfloat16;
 template <typename Acc>
 __device__ Acc group_load(__half value) { return static_cast<Acc>(__half2float(value)); }
 template <typename Acc>
@@ -52,10 +94,8 @@ __device__ T group_affine(Acc value, T scale, T bias) {
 
 template <int STASH, typename Acc>
 __device__ Acc round_group_value(Acc value) {
-#if !defined(NXRT_GROUP_HIP)
-  if (STASH == 10) return static_cast<Acc>(__half2float(__double2half(value)));
-  if (STASH == 16) return static_cast<Acc>(__bfloat162float(__double2bfloat16(value)));
-#endif
+  if (STASH == 10) return group_load<Acc>(group_store<GroupHalf>(static_cast<double>(value)));
+  if (STASH == 16) return group_load<Acc>(group_store<GroupBfloat>(static_cast<double>(value)));
   return value;
 }
 
@@ -80,9 +120,7 @@ __device__ void normalize_group(
     const T* x, const T* scale, const T* bias, T* y,
     unsigned long long group_size, unsigned long long spatial,
     unsigned long long channels_per_group, unsigned long long num_groups,
-    int per_channel, float epsilon) {
-  __shared__ Acc sums[256];
-  __shared__ Acc squares[256];
+    int per_channel, float epsilon, Acc* sums, Acc* squares) {
   const unsigned long long flat_group = blockIdx.x;
   const unsigned long long base = flat_group * group_size;
   Acc sum = 0;
@@ -131,24 +169,43 @@ __device__ void normalize_group(
 }
 
 #if defined(NXRT_GROUP_HIP)
+template <typename T, bool TYPED_FLOAT_AFFINE>
+__device__ void dispatch_group_normalization(
+    const void* input, const void* scale, const void* bias, void* output,
+    unsigned long long group_size, unsigned long long spatial,
+    unsigned long long channels_per_group, unsigned long long num_groups,
+    int per_channel, float epsilon, int stash, float* scratch32, double* scratch64) {
+#define LAUNCH_GROUP(ACC, STASH, AFFINE, DIVIDE, SCRATCH) \
+  normalize_group<T, ACC, STASH, AFFINE, DIVIDE>( \
+      static_cast<const T*>(input), static_cast<const T*>(scale), \
+      static_cast<const T*>(bias), static_cast<T*>(output), \
+      group_size, spatial, channels_per_group, num_groups, per_channel, epsilon, SCRATCH, SCRATCH + 256)
+  switch (stash) {
+    case 1: LAUNCH_GROUP(float, 0, TYPED_FLOAT_AFFINE, TYPED_FLOAT_AFFINE, scratch32); break;
+    case 10: LAUNCH_GROUP(float, 10, true, true, scratch32); break;
+    case 11: LAUNCH_GROUP(double, 0, true, false, scratch64); break;
+    case 16: LAUNCH_GROUP(float, 16, true, true, scratch32); break;
+  }
+#undef LAUNCH_GROUP
+}
+
 extern "C" __global__ void group_normalization(
     const void* input, const void* scale, const void* bias, void* output,
     unsigned long long group_size, unsigned long long spatial,
     unsigned long long channels_per_group, unsigned long long num_groups,
-    int per_channel, float epsilon, int storage_double, int stash_double) {
-#define LAUNCH_GROUP(TYPE, ACC, AFFINE, DIVIDE) \
-  normalize_group<TYPE, ACC, 0, AFFINE, DIVIDE>( \
-      static_cast<const TYPE*>(input), static_cast<const TYPE*>(scale), \
-      static_cast<const TYPE*>(bias), static_cast<TYPE*>(output), \
-      group_size, spatial, channels_per_group, num_groups, per_channel, epsilon)
-  if (storage_double) {
-    if (stash_double) { LAUNCH_GROUP(double, double, true, false); }
-    else { LAUNCH_GROUP(double, float, true, true); }
-  } else {
-    if (stash_double) { LAUNCH_GROUP(float, double, true, false); }
-    else { LAUNCH_GROUP(float, float, false, false); }
+    int per_channel, float epsilon, int storage, int stash) {
+  __shared__ float scratch32[512];
+  __shared__ double scratch64[512];
+#define DISPATCH_GROUP(TYPE, AFFINE) \
+  dispatch_group_normalization<TYPE, AFFINE>(input, scale, bias, output, group_size, spatial, \
+      channels_per_group, num_groups, per_channel, epsilon, stash, scratch32, scratch64)
+  switch (storage) {
+    case 1: DISPATCH_GROUP(float, false); break;
+    case 10: DISPATCH_GROUP(GroupHalf, true); break;
+    case 11: DISPATCH_GROUP(double, true); break;
+    case 16: DISPATCH_GROUP(GroupBfloat, true); break;
   }
-#undef LAUNCH_GROUP
+#undef DISPATCH_GROUP
 }
 #else
 #define DEFINE_NORMALIZE_GROUP(TYPE, ACC, STASH, TYPED_AFFINE, DIVIDE, SUFFIX) \
@@ -157,8 +214,10 @@ extern "C" __global__ void normalize_group_##SUFFIX( \
     unsigned long long group_size, unsigned long long spatial, \
     unsigned long long channels_per_group, unsigned long long num_groups, \
     int per_channel, float epsilon) { \
+  __shared__ ACC sums[256]; \
+  __shared__ ACC squares[256]; \
   normalize_group<TYPE, ACC, STASH, TYPED_AFFINE, DIVIDE>( \
-      x, scale, bias, y, group_size, spatial, channels_per_group, num_groups, per_channel, epsilon); \
+      x, scale, bias, y, group_size, spatial, channels_per_group, num_groups, per_channel, epsilon, sums, squares); \
 }
 
 DEFINE_NORMALIZE_GROUP(float, float, 0, false, false, f32)

@@ -1834,6 +1834,109 @@ fn strict_rocm_group_norm_uses_declared_stash_before_float64_affine()
 
 #[test]
 #[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn strict_rocm_group_norm_preserves_float16_and_bfloat16_stashes()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (opset, dtype, stash, values) in [
+        (18, DataType::Float16, None, [0.0, 300.0, -300.0, 0.0]),
+        (18, DataType::BFloat16, None, [16.0, 17.0, -17.0, -16.0]),
+        (
+            29,
+            DataType::Float64,
+            Some(10),
+            [
+                1.000_488_281_25f64.next_up(),
+                1.0,
+                -1.0,
+                -1.000_488_281_25f64.next_up(),
+            ],
+        ),
+        (
+            29,
+            DataType::Float64,
+            Some(16),
+            [
+                1.003_906_25f64.next_up(),
+                1.0,
+                -1.0,
+                -1.003_906_25f64.next_up(),
+            ],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", opset);
+        let x = graph.create_named_value("x", dtype, static_shape([1, 2, 2]));
+        let scale = graph.create_named_value("scale", dtype, static_shape([2]));
+        let bias = graph.create_named_value("bias", dtype, static_shape([2]));
+        let y = graph.create_named_value("y", dtype, static_shape([1, 2, 2]));
+        graph.set_inputs(vec![x, scale, bias]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(
+            NodeId(0),
+            "GroupNormalization",
+            vec![Some(x), Some(scale), Some(bias)],
+            vec![y],
+        );
+        node.attributes
+            .insert("num_groups".into(), Attribute::Int(2));
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(0.75));
+        if let Some(stash) = stash {
+            node.attributes
+                .insert("stash_type".into(), Attribute::Int(stash));
+        }
+        graph.insert_node(node);
+        let mut cpu = InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .option("opset_conversion", "off")
+            .device(DevicePreference::Cpu)
+            .build()?;
+        let mut rocm = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("optimization", "none")
+            .option("opset_conversion", "strict")
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .build()?;
+        assert_eq!(rocm.graph().opset_import(""), Some(29));
+        assert!(rocm.execution_provider_fallback_report().is_none());
+        assert_eq!(rocm.graph().nodes().len(), 1);
+        assert_eq!(
+            rocm.graph().nodes().values().next().unwrap().op_type,
+            PLUGIN_FUSED_OP
+        );
+        let tensor = |shape, values: &[f64]| {
+            let bytes: Vec<_> = match dtype {
+                DataType::Float16 => values
+                    .iter()
+                    .flat_map(|&x| half::f16::from_f64(x).to_le_bytes())
+                    .collect(),
+                DataType::BFloat16 => values
+                    .iter()
+                    .flat_map(|&x| half::bf16::from_f64(x).to_le_bytes())
+                    .collect(),
+                _ => values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            };
+            Tensor::from_raw(dtype, shape, &bytes)
+        };
+        let x = tensor(vec![1, 2, 2], &values)?;
+        let scale = tensor(vec![2], &[1.0, 2.0])?;
+        let bias = tensor(vec![2], &[0.25, 0.5])?;
+        let feeds = [("x", &x), ("scale", &scale), ("bias", &bias)];
+        let expected = cpu.run(&feeds)?;
+        let output = rocm.run(&feeds)?;
+        assert_eq!(
+            output[0].as_bytes(),
+            expected[0].as_bytes(),
+            "{dtype:?} stash={stash:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn strict_rocm_rms_norm_rounds_float_squares_before_reduction()
 -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ir::{Attribute, TensorData, WeightRef};
