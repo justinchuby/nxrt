@@ -573,6 +573,16 @@ fn ep_get_capability_inner(
     } else {
         Vec::new()
     };
+    let shape_metadata = if owns_initializers {
+        match unsafe { reader.device_rewrite_metadata(graph) } {
+            Ok(metadata) => std::borrow::Cow::Owned(metadata),
+            Err(error) => {
+                return fail_status(&format!("GetCapability: Device shape metadata: {error}"));
+            }
+        }
+    } else {
+        std::borrow::Cow::Borrowed(reader.initializer_metadata())
+    };
 
     // Is this a non-CPU (GPU) EP? Two capability-time gates below are specific to
     // the GPU plugin and must not disturb the CPU plugin, whose paths already
@@ -736,7 +746,7 @@ fn ep_get_capability_inner(
                         let strategy = crate::compute::ShapeInference::for_graph_node(
                             ir_node,
                             ir_graph,
-                            Some(reader.initializer_metadata()),
+                            Some(&shape_metadata),
                             &input_shapes,
                             ir_node.outputs().len(),
                         );
@@ -794,7 +804,7 @@ fn ep_get_capability_inner(
                 let si = crate::compute::ShapeInference::for_graph_node(
                     node,
                     ir_graph,
-                    Some(reader.initializer_metadata()),
+                    Some(&shape_metadata),
                     &input_shapes,
                     num_outputs,
                 );
@@ -1069,6 +1079,12 @@ pub(crate) fn node_passes_dtype_filter(
     ir_graph: &nxrt_ir::Graph,
     entries: &[KernelRegistryEntry],
 ) -> bool {
+    // The Native bridge tags only model functions whose complete body was
+    // verified. The provider separately admits the specialized kernel's
+    // operands; these functions do not have an external ORT leaf descriptor.
+    if let Some(dtype) = nxrt_ir::gguf_functions::verified_output_dtype(node) {
+        return matches!(node.outputs(), [Some(output)] if ir_graph.values().get(*output).is_some_and(|value| value.dtype() == dtype));
+    }
     if entries.is_empty() {
         return true;
     }
@@ -1346,6 +1362,19 @@ fn ep_compile_inner(
             Vec::new()
         };
         let owns_initializers = !owned_initializers.is_empty();
+        let shape_metadata = if owns_initializers {
+            match unsafe { reader.device_rewrite_metadata(graph_ptr) } {
+                Ok(metadata) => std::borrow::Cow::Owned(metadata),
+                Err(reason) => {
+                    cleanup_partial_infos(out_infos, i);
+                    return fail_status(&format!(
+                        "Compile: subgraph {i} Device shape metadata: {reason}"
+                    ));
+                }
+            }
+        } else {
+            std::borrow::Cow::Borrowed(reader.initializer_metadata())
+        };
         // Keep ORT schema admission identical to the ordinary compilation path.
         let partition_allowed = source.nodes().values().all(|node| {
             !excludes_schema_revision(exported.operator_exclusions, node)
@@ -1753,7 +1782,7 @@ fn ep_compile_inner(
                         crate::compute::ShapeInference::for_graph_node(
                             node,
                             ir_graph,
-                            Some(reader.initializer_metadata()),
+                            Some(&shape_metadata),
                             &shapes_opt,
                             num_outputs,
                         )
@@ -3942,6 +3971,49 @@ mod tests {
         let (g, nid) = graph_with_node("UnknownOp", "", &[DataType::Float32], &[DataType::Float32]);
         let node = g.nodes().get(nid).unwrap();
         assert!(!super::node_passes_dtype_filter(node, &g, &entries,));
+    }
+
+    #[test]
+    fn dtype_filter_uses_verified_model_function_output_not_an_ort_descriptor() {
+        use nxrt_ir::{dequantize_packed::Format, gguf_functions};
+        let body = gguf_functions::PackedGetRows {
+            format: Format::parse("gguf:q8_0").unwrap(),
+            shape: vec![16, 64],
+            batch_dims: 0,
+            output_dtype: DataType::Float32,
+        }
+        .function()
+        .unwrap();
+        let proof = gguf_functions::verify_tag(&body).and_then(std::num::NonZeroU8::new);
+        assert!(proof.is_some());
+        let entries = [KernelRegistryEntry {
+            op_type: "Relu",
+            domain: "",
+            since_version: 6,
+            end_version: i32::MAX,
+            supported_dtypes: &[DataType::Float32],
+            input_dtype_constraints: &[],
+            output_dtype_constraints: &[],
+        }];
+        for output in [DataType::Float32, DataType::Float16] {
+            let (mut graph, id) = graph_with_node(
+                gguf_functions::PACKED_GET_ROWS,
+                gguf_functions::DOMAIN,
+                &[DataType::Uint8, DataType::Int64],
+                &[output],
+            );
+            let mut node = graph.node(id).clone();
+            node.overload.clone_from(&body.overload);
+            graph.replace_node(id, node);
+            assert!(!node_passes_dtype_filter(graph.node(id), &graph, &entries));
+            graph
+                .node_mut(id)
+                .set_verified_function_specialization(proof);
+            assert_eq!(
+                node_passes_dtype_filter(graph.node(id), &graph, &entries),
+                output == DataType::Float32
+            );
+        }
     }
 
     /// Empty registry entries → filter is bypassed (legacy compile-only mode).

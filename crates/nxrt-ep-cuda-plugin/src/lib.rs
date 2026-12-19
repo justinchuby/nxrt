@@ -689,6 +689,15 @@ unsafe fn create_factories(
                         }) {
                             append.input_dtype_constraints = &[(2, &[nxrt_ir::DataType::Int64])];
                         }
+                        for attention in native_entries
+                            .iter_mut()
+                            .filter(|entry| entry.domain.is_empty() && entry.op_type == "Attention")
+                        {
+                            attention.input_dtype_constraints = &[(
+                                3,
+                                nxrt_ep_cuda::kernels::standard_attention::ATTENTION_MASK_DTYPES,
+                            )];
+                        }
                         exported.native_registry_entries = Some(native_entries);
                     }
                 }

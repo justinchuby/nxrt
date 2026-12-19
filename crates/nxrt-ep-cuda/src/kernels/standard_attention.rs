@@ -92,6 +92,13 @@ use crate::runtime::{CudaRuntime, cuptr};
 const BLOCK: u32 = 256;
 /// Threads per block for `attention_row` (one block services one score row).
 const ROW_THREADS: u32 = 128;
+/// Numeric and Boolean masks the standard CUDA Attention kernel accepts.
+pub const ATTENTION_MASK_DTYPES: &[DataType] = &[
+    DataType::Bool,
+    DataType::Float32,
+    DataType::Float16,
+    DataType::BFloat16,
+];
 
 /// Threads-per-block for `attention_row`, with an env override for tuning.
 ///
@@ -1837,14 +1844,7 @@ pub(crate) fn unsupported_reason(
     }
 
     let mask_dtype = dtype_at(3);
-    if !matches!(
-        mask_dtype,
-        DataType::Undefined
-            | DataType::Bool
-            | DataType::Float32
-            | DataType::Float16
-            | DataType::BFloat16
-    ) {
+    if mask_dtype != DataType::Undefined && !ATTENTION_MASK_DTYPES.contains(&mask_dtype) {
         return Some(Cow::Owned(format!(
             "Attention: attn_mask dtype {mask_dtype:?} not supported (expected bool, f32, f16, or bf16 when provided)"
         )));
