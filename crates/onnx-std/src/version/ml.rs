@@ -10,6 +10,8 @@ use super::{
     AdaptResult, ConvertError, OpAdapter, OpsetDomain, VersionConverter, adapters::initializer,
 };
 
+mod legacy_probit;
+
 pub(super) fn revisions(op: &str) -> Option<&'static [u32]> {
     Some(match op {
         "ArrayFeatureExtractor"
@@ -1223,11 +1225,8 @@ fn validate_wide_classifier_label_order(
     transform: ClassifierTransform,
 ) -> Result<(), String> {
     let active = bounds.values().filter(|bound| bound.units != 0);
-    let spacing = active
-        .clone()
-        .map(|bound| bound.exponent)
-        .min()
-        .map_or(f64::INFINITY, |exponent| 2f64.powi(exponent));
+    let grid = active.clone().map(|bound| bound.exponent).min();
+    let spacing = grid.map_or(f64::INFINITY, |exponent| 2f64.powi(exponent));
     // At least this much separation survives the transform before rounding.
     // Softmax compares each term to the maximum term of one, with a shared
     // denominator. Logistic needs an absolute separation across its range.
@@ -1238,10 +1237,14 @@ fn validate_wide_classifier_label_order(
                 .fold(0.0, f64::max);
             spacing * (-magnitude).exp() * 0.25
         }
-        ClassifierTransform::Softmax | ClassifierTransform::SoftmaxZero => {
-            -(-spacing).exp_m1()
+        ClassifierTransform::Softmax | ClassifierTransform::SoftmaxZero => -(-spacing).exp_m1(),
+        ClassifierTransform::Probit => {
+            return if grid.is_some_and(legacy_probit::has_separate_scores) {
+                Ok(())
+            } else {
+                Err("Float64 classifier PROBIT needs a provably separated probability grid; retain ML opset 3 when legacy scores can tie near the center".into())
+            };
         }
-        ClassifierTransform::Probit => return Err("Float64 classifier PROBIT can collapse distinct legacy scores near the center; retain ML opset 3 when the winning label cannot be proved".into()),
     };
     // Leave headroom for Float32 primitive errors, including the final divide
     // or the legacy negative-logistic subtraction.
@@ -1539,49 +1542,11 @@ impl ProbitOnnx<'_> {
 
     fn append_legacy(&mut self, output: ValueId) {
         let score = self.logits;
-        let constant =
-            |graph: &mut Graph, value| initializer(graph, f32_tensor(vec![1], vec![value]));
-        let zero = constant(self.graph, 0.0f32);
-        let one = constant(self.graph, 1.0f32);
-        let minus_one = constant(self.graph, -1.0f32);
-        let half = constant(self.graph, 0.5f32);
-        let two = constant(self.graph, 2.0f32);
-        let sqrt_two = constant(self.graph, std::f32::consts::SQRT_2);
-        let inverse_a = constant(self.graph, 1.0 / 0.147f32);
-        let center = constant(self.graph, 2.0 / (std::f32::consts::PI * 0.147f32));
-        macro_rules! float {
-            ($op:literal, $($input:expr),+) => {
-                self.emit($op, vec![$(Some($input)),+], DataType::Float32)
-            };
-        }
-
-        // The range proof keeps the legacy rounded z strictly inside (-1, 1).
-        // Preserve the original Float32 factorization and cancellation.
-        let doubled = float!("Mul", score, two);
-        let z = float!("Sub", doubled, one);
-        let negative = self.emit("Less", vec![Some(z), Some(zero)], DataType::Bool);
-        let sign = float!("Where", negative, minus_one, one);
-        let gap = float!("Sub", one, z);
-        let complement = float!("Add", one, z);
-        let product = float!("Mul", gap, complement);
-        let log = float!("Log", product);
-        let half_log = float!("Mul", half, log);
-        let v = float!("Add", center, half_log);
-        let vv = float!("Mul", v, v);
-        let scaled_log = float!("Mul", inverse_a, log);
-        let radicand = float!("Sub", vv, scaled_log);
-        let root = float!("Sqrt", radicand);
-        let candidate = float!("Sub", root, v);
-        // The legacy subtraction is exactly zero when the input to Log rounded
-        // to one. Keep device Log/Sqrt approximations from perturbing that zero.
-        let at_unit = self.emit("Equal", vec![Some(product), Some(one)], DataType::Bool);
-        let square = float!("Where", at_unit, zero, candidate);
-        let magnitude = float!("Sqrt", square);
-        let inverse_erf = float!("Mul", sign, magnitude);
+        let result = legacy_probit::score(self, &score).unwrap_or_else(|never| match never {});
         self.nodes.push(Node::new(
             NodeId(0),
-            "Mul",
-            vec![Some(inverse_erf), Some(sqrt_two)],
+            "Where",
+            vec![Some(result.condition), Some(result.yes), Some(result.no)],
             vec![output],
         ));
     }
@@ -1592,7 +1557,7 @@ impl ml_probit::Builder for ProbitOnnx<'_> {
     type Error = Infallible;
 
     fn constant(&mut self, value: f32) -> Result<ValueId, Infallible> {
-        Ok(initializer(self.graph, f32_tensor(vec![], vec![value])))
+        Ok(initializer(self.graph, f32_tensor(vec![1], vec![value])))
     }
 
     fn unary(&mut self, op: Unary, input: &ValueId) -> Result<ValueId, Infallible> {

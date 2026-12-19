@@ -1080,7 +1080,7 @@ fn ml_fp64_legacy_classifier_runs_exact_label_selection_on_rocm()
             .map(f64::to_le_bytes)
             .concat(),
     )?;
-    for kind in ["NONE", "LOGISTIC", "SOFTMAX", "SOFTMAX_ZERO"] {
+    for kind in ["NONE", "LOGISTIC", "SOFTMAX", "SOFTMAX_ZERO", "PROBIT"] {
         let mut graph = graph.clone();
         graph
             .node_mut(tree)
@@ -1109,16 +1109,19 @@ fn ml_fp64_legacy_classifier_runs_exact_label_selection_on_rocm()
         if kind == "NONE" {
             assert_eq!(scores, logits.concat());
         } else {
-            let expected = logits.map(|row| {
-                if kind == "LOGISTIC" {
-                    row.map(|value| 1.0 / (1.0 + (-value).exp()))
-                } else {
+            let expected = match kind {
+                "PROBIT" => {
+                    let q = -0.674_574_2;
+                    [[q, 0.0, q], [0.0, q, 0.0], [q, 0.0, q]]
+                }
+                "LOGISTIC" => logits.map(|row| row.map(|value| 1.0 / (1.0 + (-value).exp()))),
+                _ => logits.map(|row| {
                     let max = row.into_iter().fold(f32::NEG_INFINITY, f32::max);
                     let terms = row.map(|value| (value - max).exp());
                     let sum: f32 = terms.into_iter().sum();
                     terms.map(|value| value / sum)
-                }
-            });
+                }),
+            };
             for (got, want) in scores.into_iter().zip(expected.into_iter().flatten()) {
                 assert!((got - want).abs() <= 1e-6, "{kind}: {got} != {want}");
             }

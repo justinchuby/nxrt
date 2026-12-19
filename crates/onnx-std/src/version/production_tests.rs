@@ -976,12 +976,20 @@ fn float64_legacy_multiclass_conversion_requires_exact_sums_and_preserved_label_
             "LOGISTIC",
             Some("can round distinct class scores to a tie"),
         ),
+        ([0, 1, 2, 0, 1, 2], scores, Some([0.125; 3]), "PROBIT", None),
         (
             [0, 1, 2, 0, 1, 2],
-            scores,
+            [0.5, f64::from(0.5f32.next_up()), 0.125, 0.5, 0.25, 0.5],
             None,
             "PROBIT",
-            Some("PROBIT can collapse distinct legacy scores"),
+            Some("PROBIT needs a provably separated probability grid"),
+        ),
+        (
+            [0, 1, 2, 0, 1, 2],
+            [0.0, 0.5, 0.25, 0.5, 0.25, 0.5],
+            None,
+            "PROBIT",
+            Some("not provably inside (0, 1)"),
         ),
     ] {
         let mut graph = graph(29);
@@ -1075,6 +1083,18 @@ fn float64_legacy_multiclass_conversion_requires_exact_sums_and_preserved_label_
                     assert_eq!(
                         find(&graph, "Softmax").inputs(),
                         find(&graph, "Where").outputs()
+                    );
+                }
+                "PROBIT" => {
+                    let writer = graph
+                        .nodes()
+                        .values()
+                        .find(|node| node.outputs() == [Some(score)])
+                        .unwrap();
+                    assert_eq!(writer.op_type, "Where");
+                    assert_eq!(
+                        find(&graph, "Log").inputs()[0],
+                        find(&graph, "Equal").inputs()[0]
                     );
                 }
                 _ => {}

@@ -184,7 +184,8 @@ pub fn check_scores(scores: LegacyScores, output: &Tensor, expected: &[f32]) {
     }
 }
 
-pub const CLASSIFIER_TRANSFORMS: [&str; 4] = ["NONE", "LOGISTIC", "SOFTMAX", "SOFTMAX_ZERO"];
+pub const CLASSIFIER_TRANSFORMS: [&str; 5] =
+    ["NONE", "LOGISTIC", "SOFTMAX", "SOFTMAX_ZERO", "PROBIT"];
 
 pub fn legacy_float64_classifier(transform: &str) -> (Graph, Tensor) {
     let mut graph = Graph::new();
@@ -227,13 +228,15 @@ pub fn legacy_float64_classifier(transform: &str) -> (Graph, Tensor) {
                 .into(),
         ),
     );
+    let (weights, base) = if transform == "PROBIT" {
+        ([0.25, 0.5, 0.25, 0.75, 0.25, 0.75], [0.0, 0.25, 0.0])
+    } else {
+        ([0.25, 0.5, 0.25, 0.5, 0.25, 0.5], [0.125, 0.25, 0.125])
+    };
     for (name, data) in [
         ("nodes_values_as_tensor", &[threshold, 0.0, 0.0][..]),
-        (
-            "class_weights_as_tensor",
-            &[0.25, 0.5, 0.25, 0.5, 0.25, 0.5][..],
-        ),
-        ("base_values_as_tensor", &[0.125, 0.25, 0.125][..]),
+        ("class_weights_as_tensor", &weights[..]),
+        ("base_values_as_tensor", &base[..]),
     ] {
         tree.attributes.insert(
             name.into(),
@@ -272,16 +275,19 @@ pub fn check_classifier(transform: &str, outputs: &[Tensor]) {
         assert_eq!(scores, rows.concat());
         return;
     }
-    let expected = rows.map(|row| {
-        if transform == "LOGISTIC" {
-            row.map(|x| 1.0 / (1.0 + (-x).exp()))
-        } else {
+    let expected = match transform {
+        "PROBIT" => {
+            let q = 0.674_574_2;
+            [[-q, q, -q], [q, 0.0, q], [-q, q, -q]]
+        }
+        "LOGISTIC" => rows.map(|row| row.map(|x| 1.0 / (1.0 + (-x).exp()))),
+        _ => rows.map(|row| {
             let max = row.into_iter().fold(f32::NEG_INFINITY, f32::max);
             let terms = row.map(|x| (x - max).exp());
             let sum: f32 = terms.into_iter().sum();
             terms.map(|term| term / sum)
-        }
-    });
+        }),
+    };
     for (got, want) in scores.into_iter().zip(expected.into_iter().flatten()) {
         assert!((got - want).abs() <= 1e-6, "{transform}: {got} != {want}");
     }

@@ -1090,11 +1090,15 @@ vote per target. Float64 legacy classifiers convert when every class score is
 backed by a guaranteed vote or an explicit base value, and partial scores
 are provably exact in both Float32 and Float64. This covers the binary
 one-probability layout without a base value or a transform, and multiclass
-`NONE`, `LOGISTIC`, `SOFTMAX`, and `SOFTMAX_ZERO`. The multiclass transforms
+`NONE`, `LOGISTIC`, `SOFTMAX`, `SOFTMAX_ZERO`, and bounded `PROBIT`. The multiclass transforms
 also require a score grid whose spacing cannot turn a strict winner into
 a rounded tie. The conversion retains Float64 feature comparisons and
-selects labels from the exact untransformed scores. Ambiguous layouts,
-including Float64 classifier `PROBIT`, remain at the source opset.
+selects labels from the exact untransformed scores. Float64 classifier
+`PROBIT` requires interior probabilities on a dyadic grid with at most
+256 steps across `[0, 1]`; conversion checks that the intervals for adjacent
+transformed values cannot overlap with Float32 rounding and an eight-ULP
+allowance on `Log` and `Sqrt`. Ambiguous layouts or finer grids remain at the
+source opset.
 Strict Metal fixtures and the QNN mock cover exact label selection for
 this multiclass conversion, including ties and Int64 labels.
 Generated numeric constants are inline initializers in model graphs; within a

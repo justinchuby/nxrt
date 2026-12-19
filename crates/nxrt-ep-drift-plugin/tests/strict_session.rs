@@ -21790,7 +21790,7 @@ fn strict_ml_tree_legacy_float64_classifier_keeps_thresholds_and_exact_votes() -
         [0.625, 0.5, 0.625],
         [0.375, 0.75, 0.375],
     ];
-    for kind in ["NONE", "SOFTMAX", "LOGISTIC", "SOFTMAX_ZERO"] {
+    for kind in ["NONE", "SOFTMAX", "LOGISTIC", "SOFTMAX_ZERO", "PROBIT"] {
         let mut graph = graph.clone();
         graph
             .node_mut(tree)
@@ -21802,20 +21802,25 @@ fn strict_ml_tree_legacy_float64_classifier_keeps_thresholds_and_exact_votes() -
             [classes[1], classes[0], classes[1]],
             "{kind}"
         );
+        assert_eq!(result[1].shape, [3, 3]);
         let scores = result[1].to_vec_f32();
         if kind == "NONE" {
             assert_eq!(scores, rows.concat());
         } else {
-            let expected = rows.map(|row| {
-                if kind == "LOGISTIC" {
-                    row.map(|x| 1.0 / (1.0 + (-x).exp()))
-                } else {
+            let expected = match kind {
+                "PROBIT" => {
+                    let a = 0.318_651_32;
+                    let b = 0.674_574_3;
+                    [[-a, b, -a], [a, 0.0, a], [-a, b, -a]]
+                }
+                "LOGISTIC" => rows.map(|row| row.map(|x| 1.0 / (1.0 + (-x).exp()))),
+                _ => rows.map(|row| {
                     let max = row.into_iter().fold(f32::NEG_INFINITY, f32::max);
                     let terms = row.map(|x| (x - max).exp());
                     let sum: f32 = terms.into_iter().sum();
                     terms.map(|term| term / sum)
-                }
-            });
+                }),
+            };
             for (got, want) in scores.into_iter().zip(expected.into_iter().flatten()) {
                 assert!((got - want).abs() <= 1e-6, "{kind}: {got} != {want}");
             }
