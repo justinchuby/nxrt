@@ -202,6 +202,29 @@ fn record_shader_ports(
     Ok(PORTS.take())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn inference_batch_norm_emits_one_shader_for_each_channel_axis() -> anyhow::Result<()> {
+    use nxrt_ir::{DataType, Graph, Node, NodeId, static_shape};
+    for shape in [&[2, 5][..], &[2, 5, 7], &[2, 5, 3, 7]] {
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 18);
+        let mut ports = Vec::new();
+        for name in ["x", "scale", "bias", "mean", "variance"] {
+            let dims = if name == "x" { shape } else { &[5] };
+            let value =
+                g.create_named_value(name, DataType::Float32, static_shape(dims.iter().copied()));
+            g.add_input(value);
+            ports.push(Some(value));
+        }
+        let y = g.create_named_value("y", DataType::Float32, static_shape(shape.iter().copied()));
+        g.add_output(y);
+        g.insert_node(Node::new(NodeId(0), "BatchNormalization", ports, vec![y]));
+        assert_single_shader(&g)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn keeps_device_alive_and_releases_every_handle_once() {
     RELEASED.with(|count| count.set(0));

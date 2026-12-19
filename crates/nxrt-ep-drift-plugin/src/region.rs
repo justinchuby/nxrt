@@ -1544,6 +1544,45 @@ impl Normalization {
         (self.kind == NormKind::Batch).then_some((self.channel_shape, self.epsilon))
     }
 
+    pub(crate) const BATCH_PORTS: [&'static std::ffi::CStr; 5] =
+        [c"src", c"gain", c"bias", c"mean", c"variance"];
+
+    /// The logical channel is axis one. Right-aligned BHWC storage puts
+    /// that axis in the vector lanes for NC, x for NCW and y for NCHW.
+    pub(crate) fn batch_shader(&self) -> Option<String> {
+        if self.kind != NormKind::Batch {
+            return None;
+        }
+        let read = |name: &str| match self.output.len() {
+            2 => format!("args.{name}.Read(0,0,s,0)"),
+            rank => {
+                let channel = if rank == 3 { "x" } else { "y" };
+                format!("ucl::Init<float4>(args.{name}.Read(0,0,{channel}/4,0)[{channel}%4])")
+            }
+        };
+        let [gain, bias, mean, variance] = ["gain", "bias", "mean", "variance"].map(read);
+        let epsilon = self.epsilon.to_bits();
+        Some(format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int linear = ucl::GetGlobalId<0>();
+  int b = linear % args.output.Batch();
+  int x = linear / args.output.Batch();
+  int y = ucl::GetGlobalId<1>();
+  int s = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || y >= args.output.Height() || s >= args.output.Slices()) return;
+  float4 eps = ucl::Init<float4>(ucl::Reinterpret<uint, float>(0x{epsilon:08x}u));
+  float4 centered = args.src.Read(x,y,s,b) - {mean};
+  float4 normalized = centered / sqrt({variance} + eps);
+  // The backend derives a variable name from the write operand when
+  // linking a following elementwise operation.
+  float4 result = normalized * {gain} + {bias};
+  args.output.Write(result, x,y,s,b);
+}}
+"#
+        ))
+    }
+
     pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
         let simplified = node.op_type == "SimplifiedLayerNormalization";
         let kind = match node.op_type.as_str() {
@@ -1679,6 +1718,22 @@ impl Normalization {
         shapes: &[Vec<usize>],
     ) -> Result<Box<dyn Kernel>> {
         let out = self.inputs[0];
+        if backend.builder_api.supports_shader()
+            && let Some(source) = self.batch_shader()
+        {
+            let mut builder = builder::Builder::new(&backend.builder_api)?;
+            let ports = Self::BATCH_PORTS
+                .into_iter()
+                .zip(&self.inputs)
+                .map(|(name, &shape)| Ok((name, builder.float_input(shape)?)))
+                .collect::<Result<Vec<_>>>()?;
+            let result = builder.named_shader(ports, out, &source)?;
+            return Ok(Box::new(super::DriftKernel {
+                handle: builder.finish(&[result])?,
+                output_shapes: vec![Some(self.output)],
+                input_shapes: shapes.to_vec(),
+            }));
+        }
         let affine_shape = self.grouped_affine.unwrap_or(out);
         let mut program = RegionProgram::new(self.inputs);
         let epsilon = program.constant(self.epsilon);

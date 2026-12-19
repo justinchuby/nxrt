@@ -20228,6 +20228,78 @@ fn check_fused_binary_broadcast(
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_batch_norm_reads_runtime_parameters_across_channel_axes() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    for shape in [&[2, 5][..], &[2, 5, 7], &[2, 5, 3, 7]] {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 18);
+        let mut ports = Vec::new();
+        for name in ["x", "scale", "bias", "mean", "variance"] {
+            let dims = if name == "x" { shape } else { &[5] };
+            let value = graph.create_named_value(
+                name,
+                DataType::Float32,
+                static_shape(dims.iter().copied()),
+            );
+            graph.add_input(value);
+            ports.push(Some(value));
+        }
+        let y =
+            graph.create_named_value("y", DataType::Float32, static_shape(shape.iter().copied()));
+        graph.add_output(y);
+        // A residual consumer lets the backend link Add to the shader write.
+        let residual = ports[0];
+        let norm = graph.create_named_value(
+            "norm",
+            DataType::Float32,
+            static_shape(shape.iter().copied()),
+        );
+        let mut node = Node::new(NodeId(0), "BatchNormalization", ports, vec![norm]);
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(0.25));
+        graph.insert_node(node);
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Add",
+            vec![Some(norm), residual],
+            vec![y],
+        ));
+        let mut session = build(graph)?;
+        let spatial: usize = shape[2..].iter().product();
+        let values: Vec<_> = (0..10 * spatial).map(|i| (i % 19) as f32 - 9.).collect();
+        let x = Tensor::from_f32(shape, &values)?;
+        let scale = Tensor::from_f32(&[5], &[1., -2., 3., 0., 0.5])?;
+        let bias = Tensor::from_f32(&[5], &[3., 1., -1., 5., 0.])?;
+        let var = Tensor::from_f32(&[5], &[0., 0.75, 3.75, 2., 8.75])?;
+        for means in [[1., 2., 3., 4., 5.], [-2., 1., 0., -1., 7.]] {
+            let mean = Tensor::from_f32(&[5], &means)?;
+            let result = session.run(&[
+                ("x", &x),
+                ("scale", &scale),
+                ("bias", &bias),
+                ("mean", &mean),
+                ("variance", &var),
+            ])?;
+            let actual = result[0].to_vec_f32();
+            assert_eq!(actual.len(), values.len());
+            for (i, &v) in actual.iter().enumerate() {
+                let c = i / spatial % 5;
+                let expected = (values[i] - means[c]) / [0.5, 1., 2., 1.5, 3.][c]
+                    * [1., -2., 3., 0., 0.5][c]
+                    + [3., 1., -1., 5., 0.][c]
+                    + values[i];
+                assert!(
+                    (v - expected).abs() < 1e-5,
+                    "shape {shape:?} index {i} expected {expected}, got {v}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_spatial_and_spectral_graphs() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
     check_window_pool(&build)?;

@@ -10620,8 +10620,7 @@ fn emit(
             .input_values()
             .map(|id| logical_shape(graph, id))
             .collect::<Result<Vec<_>>>()?;
-        let (channels, epsilon) = crate::region::Normalization::new(node, version, &shapes)
-            .and_then(|spec| spec.batch_parameters())
+        let spec = crate::region::Normalization::new(node, version, &shapes)
             .filter(|_| logical_shape(graph, output).is_ok_and(|out| out == first))
             .ok_or_else(|| {
                 unsupported(
@@ -10629,6 +10628,31 @@ fn emit(
                     "expected inference BatchNormalization with per-channel statistics",
                 )
             })?;
+        if builder.supports_shader()
+            && inputs
+                .iter()
+                .zip(&shapes)
+                .all(|(value, shape)| Some(value.shape()) == crate::bhwc(shape))
+            && let Some(shader) = spec.batch_shader()
+        {
+            let names = crate::region::Normalization::BATCH_PORTS;
+            let ports: [_; 5] = std::array::from_fn(|i| (names[i], &inputs[i]));
+            // SAFETY: input and output shapes coincide, and all four parameters
+            // are packed vectors with exactly one scalar per logical channel.
+            return unsafe {
+                builder.shader(
+                    &shader,
+                    &ports,
+                    &[(c"output", tensor(graph, output)?)],
+                    None,
+                    None,
+                )
+            }
+            .map(|mut values| values.pop().expect("batch normalization output"));
+        }
+        let (channels, epsilon) = spec
+            .batch_parameters()
+            .ok_or_else(|| unsupported(node, "expected inference BatchNormalization"))?;
         let mean = builder.reshape(mean, channels)?;
         let var = builder.reshape(var, channels)?;
         let scale = builder.reshape(scale, channels)?;
