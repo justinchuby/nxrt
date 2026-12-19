@@ -1,14 +1,28 @@
+use nxrt_ir::linear_regressor::Transform;
+
 use super::{Builder, LIMIT, Result, SvmModel, Value, error};
+use crate::region::builder::word_grid;
 use crate::region::word_cast_shader::{
     ADD_BINARY64, F64_WORDS_IS_POSITIVE, F64_WORDS_TO_F32_BITS, MULTIPLY_BINARY64,
 };
+use crate::score_shader::wide;
+
+pub(super) fn uses_packed_scores(transform: Transform, one_class: bool) -> bool {
+    !one_class && !matches!(transform, Transform::None)
+}
 
 pub(super) fn validate(
     rows: Option<usize>,
     features: usize,
     columns: usize,
     supports: usize,
+    packed_scores: bool,
 ) -> Result<()> {
+    if packed_scores && rows.is_some_and(|rows| rows.saturating_mul(columns) > LIMIT / 2) {
+        return Err(error(format_args!(
+            "FP64 transformed scores exceed packed indexing capacity for {columns} columns; reduce batch size"
+        )));
+    }
     if supports == 0 {
         return validate_width(features, columns);
     }
@@ -39,6 +53,7 @@ pub(super) fn emit(
     weights: &[f32],
     intercepts: Option<&[f32]>,
     svm: Option<&SvmModel>,
+    transform: Transform,
 ) -> Result<Value> {
     let (input, features, sum_identity) = if let Some(svm) = svm
         && svm.supports != 0
@@ -65,7 +80,64 @@ pub(super) fn emit(
         .collect();
     let parameters = builder.word_constant([1, 1, columns * (features + 1), 2], &parameters)?;
     let body = ordered_dot(features);
-    let finish = if svm.is_some_and(|svm| svm.one_class) {
+    let one_class = svm.is_some_and(|svm| svm.one_class);
+    if uses_packed_scores(transform, one_class) {
+        let elements = rows * columns;
+        let [gx, gy, gz] = word_grid(elements as usize * 2);
+        let output_words = elements * 2;
+        let code = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= {gx} || y >= {gy}) return;
+  int slice = (ucl::GetGlobalId<2>() * {gy} + y) * {gx} + x;
+  if (slice >= args.output.Slices()) return;
+  int4 result = ucl::Init<int4>(0);
+  for (int j = 0; j < 4; j += 2) {{
+    int i = slice * 4 + j;
+    if (i >= {output_words}) break;
+    int row = (i / 2) / {columns};
+    int column = (i / 2) % {columns};
+    int base = column * (FEATURE_COUNT + 1);
+    int4 a_words = ucl::Init<int4>(0);
+    {sum_identity}
+    {body}
+    {BIAS}
+    {ADD_BINARY64}
+    result[j] = words.x;
+    result[j + 1] = words.y;
+  }}
+  args.output.Write(result, 0, 0, slice);
+}}
+"#,
+        )
+        .replace("FEATURE_COUNT", &features.to_string());
+        let raw = builder.named_word_shader(
+            [(c"input", input), (c"parameters", parameters)],
+            [1, 1, 1, output_words],
+            Some([gx, gy, gz]),
+            &code,
+        )?;
+        let transformed = match transform {
+            Transform::None => raw,
+            Transform::Logistic => {
+                wide::elementwise(builder, raw, elements, &wide::logistic_in_place("words"))?
+            }
+            Transform::Probit => {
+                wide::elementwise(builder, raw, elements, &wide::probit_in_place("words"))?
+            }
+            Transform::Softmax | Transform::SoftmaxZero => wide::softmax(
+                builder,
+                raw,
+                elements,
+                columns,
+                matches!(transform, Transform::SoftmaxZero),
+            )?,
+        };
+        return wide::narrow(builder, transformed, elements);
+    }
+    let finish = if one_class {
         &[
             F64_WORDS_IS_POSITIVE,
             "result[lane] = positive ? 1.0f : -1.0f;\n",

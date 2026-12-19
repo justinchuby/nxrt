@@ -15134,18 +15134,6 @@ fn strict_ml_float64_regression() -> anyhow::Result<()> {
         node.set_domain("ai.onnx.ml");
         node.attributes
             .extend(attrs.into_iter().map(|(key, attr)| (key.into(), attr)));
-        if shape == [3, 3] {
-            let mut nonlinear = graph.clone();
-            let mut transformed = node.clone();
-            transformed
-                .attributes
-                .insert("post_transform".into(), Attribute::String("SOFTMAX".into()));
-            nonlinear.insert_node(transformed);
-            assert!(
-                build(nonlinear).is_err(),
-                "strict Metal must not narrow Float64 scores before softmax"
-            );
-        }
         if shape == [2, 2] {
             let mut nonlinear = graph.clone();
             let mut rbf = node.clone();
@@ -21000,6 +20988,110 @@ fn strict_ml_linear_score_transforms() -> anyhow::Result<()> {
     let build = strict_test_builder_with_ml_conversion(true)?;
     check_linear_regressor(&build)?;
     check_linear_classifier(build)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_float64_regression_transforms_before_cast() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let cutoff = nxrt_ep_ops::score_transform::SOFTMAX_ZERO_EPSILON;
+    let large = (1_i64 << 53) as f64;
+    for (op, transform, samples, coefficients, bias) in [
+        (
+            "LinearRegressor",
+            "SOFTMAX",
+            vec![large, -large, f64::INFINITY],
+            vec![1.0, 1.0],
+            vec![0.0, 2.0],
+        ),
+        (
+            "LinearRegressor",
+            "SOFTMAX_ZERO",
+            vec![cutoff.next_up(), cutoff, 0.0],
+            vec![1.0, 0.0],
+            vec![0.0, 0.0],
+        ),
+        (
+            "SVMRegressor",
+            "LOGISTIC",
+            vec![-100.0, -0.5, 0.0, 0.5, 100.0],
+            vec![1.0],
+            vec![0.0],
+        ),
+        (
+            "LinearRegressor",
+            "PROBIT",
+            vec![
+                0.5f64.next_down(),
+                0.5,
+                0.5f64.next_up(),
+                1e-300,
+                1.0f64.next_down(),
+                0.0,
+                1.0,
+                2.0,
+            ],
+            vec![1.0],
+            vec![0.0],
+        ),
+    ] {
+        let rows = samples.len();
+        let width = coefficients.len();
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = graph.create_named_value("x", DataType::Float64, static_shape([rows, 1]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([rows, width]));
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes.extend([
+            ("post_transform".into(), Attribute::String(transform.into())),
+            ("coefficients".into(), Attribute::Floats(coefficients)),
+        ]);
+        if op == "SVMRegressor" {
+            node.attributes.extend([
+                ("n_supports".into(), Attribute::Int(1)),
+                ("support_vectors".into(), Attribute::Floats(vec![1.0])),
+                ("rho".into(), Attribute::Floats(bias)),
+            ]);
+        } else {
+            node.attributes.extend([
+                ("targets".into(), Attribute::Int(width as i64)),
+                ("intercepts".into(), Attribute::Floats(bias)),
+            ]);
+        }
+        graph.insert_node(node);
+        let x = Tensor::from_raw(
+            DataType::Float64,
+            vec![rows, 1],
+            &samples
+                .into_iter()
+                .flat_map(f64::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )?;
+        let reference = InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .build()?
+            .run(&[("x", &x)])?;
+        let outputs = build(graph)?.run(&[("x", &x)])?;
+        assert_eq!(outputs[0].shape, [rows, width]);
+        assert_eq!(outputs[0].dtype, DataType::Float32);
+        let actual = outputs[0].to_vec_f32();
+        for (got, want) in actual.into_iter().zip(reference[0].to_vec_f32()) {
+            assert!(
+                if want.is_nan() {
+                    got.is_nan()
+                } else if !want.is_finite() || want == 0.0 || want == 1.0 {
+                    got.to_bits() == want.to_bits()
+                } else {
+                    got.to_bits().abs_diff(want.to_bits()) <= 2
+                },
+                "{op}/{transform}: Metal {got:?}, CPU {want:?}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]

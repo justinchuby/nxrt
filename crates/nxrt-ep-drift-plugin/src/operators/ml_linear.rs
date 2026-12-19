@@ -205,9 +205,7 @@ impl<'a> ModelAttributes<'a> {
             let linear = self.svm.as_ref().is_none_or(|model| {
                 model.supports == 0 || matches!(model.kind, svm::KernelKind::Linear)
             });
-            let needs_transform = !matches!(self.transform, regressor::Transform::None)
-                && !self.svm.as_ref().is_some_and(|model| model.one_class);
-            if linear && !needs_transform {
+            if linear {
                 F64Features::WideProjection
             } else {
                 F64Features::UnsupportedRegression
@@ -236,7 +234,7 @@ fn storage(dtype: DataType, f64_features: F64Features) -> Result<i32> {
             F64Features::RoundBeforeProjection => Ok(3),
             F64Features::WideProjection => Ok(F64_PROJECTION),
             F64Features::UnsupportedRegression => Err(error(
-                "FP64 regression with a nonlinear support-vector kernel or a score transform requires a provider that preserves FP64 through those operations",
+                "FP64 regression with a nonlinear support-vector kernel requires a provider that preserves FP64 through that calculation",
             )),
         },
         _ => Err(error(format_args!(
@@ -273,12 +271,16 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
                 features,
                 targets,
                 attrs.svm.as_ref().map_or(0, |model| model.supports),
+                f64_projection::uses_packed_scores(
+                    attrs.transform,
+                    attrs.svm.as_ref().is_some_and(|model| model.one_class),
+                ),
             )?;
         }
         validate_linear_transform(
             attrs.labels.is_some() && attrs.svm_classifier.is_none(),
             targets,
-            attrs.transform as i32,
+            attrs.transform,
         )?;
     }
     if let Some(rows) = rows {
@@ -301,9 +303,9 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
 fn validate_linear_transform(
     linear_classifier: bool,
     targets: usize,
-    transform: i32,
+    transform: regressor::Transform,
 ) -> Result<()> {
-    if linear_classifier && targets == 1 && transform == regressor::Transform::Probit as i32 {
+    if linear_classifier && targets == 1 && matches!(transform, regressor::Transform::Probit) {
         return Err(error(
             "one-margin PROBIT is undefined; supply two explicit score rows or select a compatible score transform",
         ));
@@ -373,7 +375,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
             rho: model.rho,
             one_class: model.one_class,
         }),
-        transform: attrs.transform as i32,
+        transform: attrs.transform,
         backend,
         cache: Mutex::new(None),
     }))
@@ -407,7 +409,7 @@ struct LinearModel {
     labels: Option<Vec<i64>>,
     svm: Option<SvmModel>,
     svm_classifier: Option<SvmClassifierModel>,
-    transform: i32,
+    transform: regressor::Transform,
     backend: Arc<Backend>,
     cache: Mutex<Option<(Geometry, DeviceGraph)>>,
 }
@@ -455,6 +457,10 @@ impl Kernel for LinearModel {
                 features,
                 targets,
                 self.svm.as_ref().map_or(0, |model| model.supports),
+                f64_projection::uses_packed_scores(
+                    self.transform,
+                    self.svm.as_ref().is_some_and(|model| model.one_class),
+                ),
             )?;
         }
         validate_linear_transform(
@@ -635,6 +641,7 @@ impl LinearModel {
                 &self.coefficients,
                 self.intercepts.as_deref(),
                 self.svm.as_ref(),
+                self.transform,
             )?;
             return builder.finish(&[scores]);
         }
@@ -771,18 +778,18 @@ impl LinearModel {
     }
 }
 
-fn transform(builder: &mut Builder<'_>, data: Value, kind: i32) -> Result<Value> {
+fn transform(builder: &mut Builder<'_>, data: Value, kind: regressor::Transform) -> Result<Value> {
     match kind {
-        1 => builder.unary(data, Unary::Sigmoid),
-        2 => builder.softmax(data),
-        3 => super::score_shader::softmax_zero(builder, data),
-        4 => {
+        regressor::Transform::Logistic => builder.unary(data, Unary::Sigmoid),
+        regressor::Transform::Softmax => builder.softmax(data),
+        regressor::Transform::SoftmaxZero => super::score_shader::softmax_zero(builder, data),
+        regressor::Transform::Probit => {
             let header = super::score_shader::probit_header();
             let cleanup = super::score_shader::PROBIT_CLEANUP;
             let code = format!("{header}\nNXRT_PROBIT(value[lane], result[lane]);\n{cleanup}");
             row_shader(builder, data, None, &code)
         }
-        _ => Ok(data),
+        regressor::Transform::None => Ok(data),
     }
 }
 
@@ -968,10 +975,15 @@ fn select_labels(
     )
 }
 
-fn binary_scores(builder: &mut Builder<'_>, data: Value, kind: i32, svm: bool) -> Result<Value> {
+fn binary_scores(
+    builder: &mut Builder<'_>,
+    data: Value,
+    kind: regressor::Transform,
+    svm: bool,
+) -> Result<Value> {
     let pair = match kind {
-        1 => BINARY_LOGISTIC,
-        0 if svm => "result.x = -raw;\nresult.y = raw;\n",
+        regressor::Transform::Logistic => BINARY_LOGISTIC,
+        regressor::Transform::None if svm => "result.x = -raw;\nresult.y = raw;\n",
         _ => BINARY_COMPLEMENT,
     };
     builder.named_shader(

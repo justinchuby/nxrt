@@ -51,7 +51,10 @@ fn multiply(output: &str, lhs: &str, rhs: &str) -> String {
 
 fn divide(output: &str, numerator: &str, denominator: &str) -> String {
     format!(
-        "{{ int4 words = {numerator}; int4 divisor = {denominator}; {DIVIDE_BINARY64}\n{output} = words; }}"
+        "{{ int4 nxrt_div_num = {numerator}; int4 nxrt_div_den = {denominator};\n\
+         int4 nxrt_div_result;\n\
+         {{ int4 words = nxrt_div_num; int4 divisor = nxrt_div_den; {DIVIDE_BINARY64}\n\
+         nxrt_div_result = words; }}\n{output} = nxrt_div_result; }}"
     )
 }
 
@@ -136,13 +139,83 @@ pub(crate) fn logistic_in_place(slot: &str) -> String {
   {exponential}
   int4 divisor;
   {add_one}
-  int4 words = value.y < 0 ? exp_value : {one};
-  {DIVIDE_BINARY64}
-  {slot} = words;
+  int4 numerator = value.y < 0 ? exp_value : {one};
+  {normalize}
 }}
 "#,
         exponential = exp_negative_magnitude(),
         add_one = add("divisor", "exp_value", &one),
+        normalize = divide(slot, "numerator", "divisor"),
+    )
+}
+
+pub(crate) fn elementwise(
+    builder: &mut Builder<'_>,
+    scores: Value,
+    elements: i32,
+    expression: &str,
+) -> Result<Value> {
+    let output_words = elements * 2;
+    let [gx, gy, gz] = word_grid(output_words as usize);
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  {PREDICATES}
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= {gx} || y >= {gy}) return;
+  int slice = (ucl::GetGlobalId<2>() * {gy} + y) * {gx} + x;
+  if (slice >= args.output.Slices()) return;
+  int4 packed = args.scores.Read(0, 0, slice);
+  for (int j = 0; j < 4; j += 2) {{
+    if (slice * 4 + j >= {output_words}) break;
+    int4 words = ucl::Init<int4>(packed[j], packed[j + 1], 0, 0);
+    {expression}
+    packed[j] = words.x;
+    packed[j + 1] = words.y;
+  }}
+  args.output.Write(packed, 0, 0, slice);
+  {PREDICATE_CLEANUP}
+}}
+"#,
+    );
+    builder.named_word_shader(
+        [(c"scores", scores)],
+        [1, 1, 1, output_words],
+        Some([gx, gy, gz]),
+        &source,
+    )
+}
+
+pub(crate) fn narrow(builder: &mut Builder<'_>, scores: Value, elements: i32) -> Result<Value> {
+    let [gx, gy, gz] = word_grid(elements as usize);
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= {gx} || y >= {gy}) return;
+  int slice = (ucl::GetGlobalId<2>() * {gy} + y) * {gx} + x;
+  if (slice >= args.output.Slices()) return;
+  float4 packed = ucl::Init<float4>(0.0f);
+  for (int j = 0; j < 4; ++j) {{
+    int i = slice * 4 + j;
+    if (i >= {elements}) break;
+    int4 wide = args.scores.Read(0, 0, i / 2);
+    int lane = 2 * (i % 2);
+    int4 words = ucl::Init<int4>(wide[lane], wide[lane + 1], 0, 0);
+    {F64_WORDS_TO_F32_BITS}
+    packed[j] = ucl::Reinterpret<uint, float>(narrowed);
+  }}
+  args.output.Write(packed, 0, 0, slice);
+}}
+"#,
+    );
+    builder.named_shader_grid(
+        [(c"scores", scores)],
+        [1, 1, 1, elements],
+        Some([gx, gy, gz]),
+        &source,
     )
 }
 
