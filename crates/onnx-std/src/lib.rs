@@ -56,6 +56,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod canonical;
 pub mod check;
 mod codec;
 mod error;
