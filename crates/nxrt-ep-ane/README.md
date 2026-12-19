@@ -81,7 +81,7 @@ The in-process compiler needs full immutable weight payloads for Conv and
 constant projections. It does not obtain them through plugin shape metadata.
 
 The FP32 compiler accepts supported signatures through opset 29.
-Clip requires two finite, ordered, immutable scalar bounds and maps
+Clip accepts finite immutable scalar bounds, checks their order and maps
 the interval [0, 6] to ReLU6. The one-sided DFT region reads the
 axis input at opset 20 and later. The convolutional subset also
 accepts selected opset 7–17 signatures. It supports spatial inference
@@ -111,18 +111,58 @@ exact integer spatial expansion. Supported modes include bilinear half-pixel,
 align-corners and asymmetric sampling, and nearest integer expansion with
 compatible rounding. Dynamic or antialiased sampling is excluded.
 
+For grouped normalization expressed through InstanceNormalization, the
+compiler keeps the spatial width separate instead of flattening every
+element in the group into one MIL dimension. A channel split followed by
+a key transpose can move the intact channel block before splitting it.
+The FP32 specialization also accepts singleton INT64 feeds if all uses
+lead to explicit FP32 casts through supported shape operations. Conversion
+happens once per feed at the surface boundary. Integer computation and
+integer outputs are excluded.
+
 The ignored `strict_graph` test upgrades the loaded graph in memory with
 the runtime version converter, then runs constant folding, shape inference,
 another fold, standard fusion and dead-node elimination before ANE compilation.
 For symbolic images supply `NXRT_ANE_INPUT_SHAPE=1,3,224,224` with the desired
-dimensions. Set `NXRT_ANE_USE_DEFAULTS=1` only to explicitly bind all optional
-initializer inputs to their defaults for this single-feed probe. It reports the resulting opset
+dimensions. Separate multiple input shapes with semicolons in graph order,
+for example `NXRT_ANE_INPUT_SHAPE='1,4,64,64;1;1,77,768'`. Put matching
+raw records in `input`, `input1`, `input2`, etc. under `NXRT_ANE_IO`,
+using each port's declared dtype. External tensor data retains its mapped
+backing. Set `NXRT_ANE_USE_DEFAULTS=1` only to explicitly bind all optional
+initializer inputs to their defaults for this probe. It reports the resulting opset
 and fails if conversion is unproven. The source file is unchanged.
 It accepts `NXRT_ANE_PROTO_ITEMS` to configure
 the loader's protobuf item limit for files with large repeated float
 fields. For example, the ONNX Model Zoo ResNet-18 v1 opset 8 file needs
 a higher bound than the loader default. Use `16000000` for that file.
 Production callers can set `OnnxLoadLimits::proto_items` at load time.
+
+### Diffusion component probes
+
+On Apple M5 Ultra the [Stable Diffusion 1.5 ONNX export](https://huggingface.co/onnx-community/stable-diffusion-v1-5-ONNX/tree/90ff1f14e325544b14919d1ee5abc99f19d4e647)
+runs its U-Net and VAE decoder as separate whole ANE programs. Keep the
+U-Net's external `weights.pb` beside its `model.onnx`. For a batch-one
+512 × 512 probe, prepare raw FP32 records for each component in its own
+directory. The U-Net expects the latent, timestep and text embeddings in
+that order. The decoder takes a scaled latent. Run each command with an
+unused output path in the corresponding input directory.
+
+```sh
+NXRT_ANE_MODEL=unet/model.onnx NXRT_ANE_IO=unet-io \
+NXRT_ANE_INPUT_SHAPE='1,4,64,64;1;1,77,768' \
+cargo test -p nxrt-ep-ane --test graph -- --ignored strict_graph --nocapture
+
+NXRT_ANE_MODEL=vae_decoder/model.onnx NXRT_ANE_IO=decoder-io \
+NXRT_ANE_INPUT_SHAPE=1,4,64,64 \
+cargo test -p nxrt-ep-ane --test graph -- --ignored strict_graph --nocapture
+```
+
+These commands time individual components. A caller can reuse the compiled
+denoiser across timesteps. The end-to-end numerical check used a CPU text
+encoder and host Euler updates. It did not test an all-ANE pipeline or
+automatic plugin placement.
+
+### Waveform models
 
 The EP matches regular Gather windows, real and complex spectral projections,
 one-sided DFT with identity framing, spatial reductions and grouped classifier

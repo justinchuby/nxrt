@@ -12,3 +12,6 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - Runtime orchestration layer; depends downward on `ir`, `loader`, `shape-inference`, `optimizer`, `onnx-std` (standard opset conversion), `cost-model`, `memory*`, `ep-api`, and registered built-in EPs. Must never depend on `onnx-genai-*`.
+
+## Graph preparation
+- Follow the [EP graph preparation plan](../../docs/architecture/EP_GRAPH_PREPARATION.md). Keep provider-specific normalization, opset targets and fusion choices out of session policy. Preserve source identities for competing providers.

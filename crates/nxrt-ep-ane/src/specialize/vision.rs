@@ -219,3 +219,40 @@ pub(super) fn resize(
         _ => Err(unsupported().into()),
     }
 }
+
+pub(super) fn instance_norm(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+    if n.inputs().len() != 3 || n.attributes.keys().any(|k| k != "epsilon") {
+        return Err("InstanceNormalization expects data, scale, bias and optional epsilon".into());
+    }
+    let eps = n
+        .attr("epsilon")
+        .map_or(Some(1e-5), |a| a.as_float())
+        .filter(|&v| f16::from_f32(v) > f16::ZERO && f16::from_f32(v).is_finite())
+        .ok_or("expected a positive finite InstanceNormalization epsilon")?;
+    let [_, channels, spatial @ ..] = x.shape() else {
+        return Err("expected batch and channels".into());
+    };
+    if spatial.is_empty() {
+        return Err("expected spatial axes".into());
+    }
+    let normalized = b.layer_norm(
+        x,
+        if spatial.len() == 1 { &[-1] } else { &[-2, -1] },
+        None,
+        None,
+        eps,
+    )?;
+    let mut affine = vec![1; x.shape().len()];
+    affine[1] = *channels;
+    let parameter = |i| -> Result<Tensor> {
+        let v = input(n, i)?;
+        if dims(g, v)? != [*channels] {
+            return Err("InstanceNormalization needs one affine value per channel".into());
+        }
+        embed(b, &affine, floats(g, v)?.iter().copied())
+    };
+    Ok(b.addition(
+        &b.multiplication(&normalized, &parameter(1)?)?,
+        &parameter(2)?,
+    )?)
+}

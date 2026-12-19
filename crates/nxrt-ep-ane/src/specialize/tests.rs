@@ -778,3 +778,197 @@ fn one_sided_clip_rank_expansion_and_tile_validate_constants() {
         assert!(build(&g).is_err());
     }
 }
+
+#[test]
+fn singleton_promotion_proves_every_consumer_before_cast() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Int64, static_shape([1]));
+    g.add_input(x);
+    let repeats = weight(&mut g, DataType::Int64, &[1], &[2i64]);
+    let expanded = g.create_value(DataType::Int64, static_shape([2]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Expand",
+        vec![Some(x), Some(repeats)],
+        vec![expanded],
+    ));
+    let axis = weight(&mut g, DataType::Int64, &[1], &[1i64]);
+    let column = g.create_value(DataType::Int64, static_shape([2, 1]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Unsqueeze",
+        vec![Some(expanded), Some(axis)],
+        vec![column],
+    ));
+    let cast = op(
+        &mut g,
+        "Cast",
+        &[column],
+        &[2, 1],
+        &[("to", Attribute::Int(1))],
+    );
+    let y = op(&mut g, "Cos", &[cast], &[2, 1], &[]);
+    g.add_output(y);
+    let plan = build(&g).unwrap();
+    assert_eq!(plan.inputs.len(), 1);
+    let mut escaped = g.clone();
+    escaped.add_output(column);
+    assert!(build(&escaped).is_err());
+    let bad = op(&mut g, "Add", &[x, cast], &[2, 1], &[]);
+    g.add_output(bad);
+    assert!(build(&g).is_err());
+}
+
+#[test]
+fn grouped_view_preserves_spatial_dimension_and_checks_affine() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 8, 128, 128]));
+    g.add_input(x);
+    let shape = weight(&mut g, DataType::Int64, &[3], &[1i64, 4, -1]);
+    let view = op(&mut g, "Reshape", &[x, shape], &[1, 4, 32768], &[]);
+    let scale = weight(&mut g, DataType::Float32, &[4], &[1f32; 4]);
+    let bias = weight(&mut g, DataType::Float32, &[4], &[0f32; 4]);
+    let norm = op(
+        &mut g,
+        "InstanceNormalization",
+        &[view, scale, bias],
+        &[1, 4, 32768],
+        &[],
+    );
+    let restore = weight(&mut g, DataType::Int64, &[4], &[1i64, 8, 128, 128]);
+    let y = op(&mut g, "Reshape", &[norm, restore], &[1, 8, 128, 128], &[]);
+    g.add_output(y);
+    assert!(matches!(
+        Region::detect(&g, producer(&g, y, "Reshape").unwrap()).unwrap(),
+        Some(Region::GroupView { groups: 4, .. })
+    ));
+    build(&g).unwrap();
+    g.add_input(bias);
+    assert!(build(&g).is_err());
+}
+
+#[test]
+fn explicit_float_stash_matches_default_and_rejects_other_types() {
+    for (stash, valid) in [(1, true), (10, false)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([1, 8, 16]));
+        g.add_input(x);
+        let scale = weight(&mut g, DataType::Float32, &[16], &[1f32; 16]);
+        let y = op(
+            &mut g,
+            "LayerNormalization",
+            &[x, scale],
+            &[1, 8, 16],
+            &[
+                ("axis", Attribute::Int(-1)),
+                ("stash_type", Attribute::Int(stash)),
+            ],
+        );
+        g.add_output(y);
+        assert_eq!(build(&g).is_ok(), valid);
+    }
+}
+
+fn projected_keys(rows: usize, heads: usize, width: usize) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let c = heads * width;
+    let x = g.create_value(DataType::Float32, static_shape([1, rows, c]));
+    g.add_input(x);
+    let mut w = vec![0f32; c * c];
+    for i in 0..c {
+        w[i * c + c - 1 - i] = 1.;
+    }
+    let weight_id = weight(&mut g, DataType::Float32, &[c, c], &w);
+    let k = op(&mut g, "MatMul", &[x, weight_id], &[1, rows, c], &[]);
+    let shape = weight(
+        &mut g,
+        DataType::Int64,
+        &[4],
+        &[1, rows as i64, heads as i64, width as i64],
+    );
+    let split = op(
+        &mut g,
+        "Reshape",
+        &[k, shape],
+        &[1, rows, heads, width],
+        &[],
+    );
+    let t = op(
+        &mut g,
+        "Transpose",
+        &[split],
+        &[1, heads, width, rows],
+        &[("perm", Attribute::Ints(vec![0, 2, 3, 1]))],
+    );
+    let scale = weight(&mut g, DataType::Float32, &[], &[0.5f32]);
+    let y = op(&mut g, "Mul", &[t, scale], &[1, heads, width, rows], &[]);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn transpose_channels_keeps_shared_views_and_checks_permutation() {
+    let mut g = projected_keys(32, 3, 8);
+    let scale = producer(&g, g.outputs()[0], "Mul").unwrap();
+    let t = input(scale, 0).unwrap();
+    let tr = producer(&g, t, "Transpose").unwrap();
+    let view = input(tr, 0).unwrap();
+    assert!(matches!(
+        Region::detect(&g, tr).unwrap(),
+        Some(Region::TransposeChannels(_))
+    ));
+    g.add_output(view);
+    build(&g).unwrap();
+    g.node_mut(g.value(t).producer().unwrap())
+        .attributes_mut()
+        .insert("perm".into(), Attribute::Ints(vec![0, 2, 1, 3]));
+    assert!(build(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn projected_key_layout_matches_scalar_oracle_without_exposing_intermediates() {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DeviceId, compute_contiguous_strides};
+    for (rows, heads, width) in [(128, 4, 16), (4096, 8, 40)] {
+        let c = heads * width;
+        let g = projected_keys(rows, heads, width);
+        let kernel = crate::AneExecutionProvider
+            .compile_fp32_with_fp16_compute(&g)
+            .unwrap();
+        let data = (0..rows * c)
+            .map(|i| ((i * 53 + i / 17) % 239) as f32 / 128. - 1.)
+            .collect::<Vec<_>>();
+        let mut out = vec![0f32; data.len()];
+        let src = [1, rows, c];
+        let dst = [1, heads, width, rows];
+        let xs = compute_contiguous_strides(&src).unwrap();
+        let ys = compute_contiguous_strides(&dst).unwrap();
+        let x = TensorView::new(
+            DevicePtr(data.as_ptr().cast()),
+            DataType::Float32,
+            &src,
+            &xs,
+            DeviceId::cpu(),
+        );
+        let y = TensorMut::new(
+            DevicePtrMut(out.as_mut_ptr().cast()),
+            DataType::Float32,
+            &dst,
+            &ys,
+            DeviceId::cpu(),
+        );
+        kernel.execute(&[x], &mut [y]).unwrap();
+        for (i, v) in out.into_iter().enumerate() {
+            let expected = data[(i % rows) * c + c - 1 - i / rows] * 0.5;
+            assert!(
+                (v - expected).abs() < 1e-3,
+                "element {i} got {v}, expected {expected}"
+            );
+        }
+    }
+}
