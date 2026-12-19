@@ -17,6 +17,7 @@ use nxrt_ep_plugin::nxrt_ort_sys as ort;
 
 // The shared outbound adapter caches the host API for the life of the image.
 static BOUND_HOST: Mutex<Option<usize>> = Mutex::new(None);
+const MASKED_FLASH_GRAPH: &[u8] = b"amdgpu.masked_flash_graph";
 
 unsafe fn query_api(api_base: *const ort::OrtApiBase, version: u32) -> *const ort::OrtApi {
     if api_base.is_null() {
@@ -43,6 +44,7 @@ unsafe fn create_factory(
     api_base: *const ort::OrtApiBase,
     out: *mut *mut ort::OrtEpFactory,
     ordinal: u32,
+    masked_flash_graph: bool,
 ) -> *mut ort::OrtStatus {
     let api = unsafe { query_api(api_base, ort::ORT_API_VERSION) };
     if api.is_null() {
@@ -70,6 +72,14 @@ unsafe fn create_factory(
     let provider = match AmdGpuExecutionProvider::load(Path::new("/opt/rocm/lib"), ordinal) {
         Ok(provider) => provider,
         Err(error) => return unsafe { status(api_base, &error.to_string()) },
+    };
+    let provider = if masked_flash_graph {
+        // SAFETY: Only the explicitly selected Native configured Device
+        // factory may request this profile; its host owns the bindings and
+        // quarantines them on unconfirmed completion.
+        unsafe { provider.with_masked_flash_graph() }
+    } else {
+        provider
     };
     let stream = provider.native_stream_handle();
     let support = DeviceSupport::gpu("Rocm", provider.memory_vendor_id());
@@ -126,7 +136,7 @@ pub unsafe extern "C" fn CreateEpFactories(
             );
         }
         *out = ptr::null_mut();
-        let result = create_factory(api_base, out, 0);
+        let result = create_factory(api_base, out, 0, false);
         if result.is_null() && !(*out).is_null() {
             *count = 1;
         }
@@ -170,34 +180,50 @@ unsafe extern "C" fn create_configured(
                 "AMD GPU plugin does not implement governed device allocations; select the standard device factory",
             );
         }
-        let ordinal = match count {
-            0 => 0,
-            1 if !keys.is_null()
-                && !values.is_null()
-                && !(*keys).is_null()
-                && !(*values).is_null()
-                && CStr::from_ptr(*keys).to_bytes() == AMDGPU_ORDINAL_OPTION.as_bytes() =>
-            {
-                let Some(ordinal) = CStr::from_ptr(*values)
-                    .to_str()
-                    .ok()
-                    .and_then(|text| text.parse::<u32>().ok())
-                else {
-                    return status(
-                        api_base,
-                        "amdgpu.device_ordinal must be a nonnegative visible HIP GPU ordinal",
-                    );
-                };
-                ordinal
-            }
-            _ => {
+        let mut ordinal = None;
+        let mut masked_flash_graph = false;
+        if count > 2 || (count != 0 && (keys.is_null() || values.is_null())) {
+            return status(
+                api_base,
+                "AMD GPU configured factory accepts amdgpu.device_ordinal and amdgpu.masked_flash_graph=1",
+            );
+        }
+        for i in 0..count {
+            let (key, value) = (*keys.add(i), *values.add(i));
+            if key.is_null() || value.is_null() {
                 return status(
                     api_base,
-                    "AMD GPU configured factory accepts only the amdgpu.device_ordinal option",
+                    "AMD GPU configured factory needs a nonnull option name and value",
                 );
             }
-        };
-        create_factory(api_base, out, ordinal)
+            match CStr::from_ptr(key).to_bytes() {
+                key if key == AMDGPU_ORDINAL_OPTION.as_bytes() && ordinal.is_none() => {
+                    let Some(n) = CStr::from_ptr(value)
+                        .to_str()
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                    else {
+                        return status(
+                            api_base,
+                            "amdgpu.device_ordinal must be a nonnegative visible HIP GPU ordinal",
+                        );
+                    };
+                    ordinal = Some(n);
+                }
+                MASKED_FLASH_GRAPH
+                    if !masked_flash_graph && CStr::from_ptr(value).to_bytes() == b"1" =>
+                {
+                    masked_flash_graph = true;
+                }
+                _ => {
+                    return status(
+                        api_base,
+                        "AMD GPU configured factory accepts amdgpu.device_ordinal and amdgpu.masked_flash_graph=1 once each",
+                    );
+                }
+            }
+        }
+        create_factory(api_base, out, ordinal.unwrap_or(0), masked_flash_graph)
     });
     result.unwrap_or_else(|_| unsafe {
         status(

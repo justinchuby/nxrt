@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 use nxrt_ep_api::abi::{
     PLUGIN_FUSED_OP, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
     PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition, PluginPartitionArtifact,
-    StrictDevicePluginSpec, amdgpu_plugin::discover_amdgpu_plugin_library,
+    PluginSessionOptions, StrictDevicePluginSpec, amdgpu_plugin::discover_amdgpu_plugin_library,
 };
 use nxrt_ir::{
     Attribute, DataType, DeviceType, Dim, Graph, Node, NodeId, SymbolId, TensorData, ValueId,
@@ -154,6 +154,162 @@ fn half_cache_graph(key: usize, value: usize) -> (Graph, [SymbolId; 3], ValueId)
     g.set_outputs(vec![y, nk_half, nv_half]);
     g.validate().unwrap();
     (g, symbols, kh)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
+-> Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: Use the trusted local plugin in Native strict Device mode,
+    // which owns each invocation's buffers until completion or quarantine.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            discover_amdgpu_plugin_library()?,
+            None,
+            "amdgpu_ep",
+            DeviceType::Rocm,
+            PluginSessionOptions::new([(
+                "nxrt.pre_factory.amdgpu.masked_flash_graph".into(),
+                "1".into(),
+            )])?,
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Symbolic,
+        )?
+    };
+    let provider = Arc::new(PluginExecutionProvider::new(
+        spec,
+        Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
+    )?);
+    for s in [1, 17] {
+        let (mut graph, [seq, past, present], _) = half_cache_graph(64, 64);
+        let attn = graph
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Attention")
+            .unwrap();
+        let id = attn.id();
+        let q = graph.inputs()[0];
+        let add = graph.value(attn.inputs()[0].unwrap()).producer().unwrap();
+        let raw_mask = graph.create_named_value(
+            "mask",
+            DataType::Int64,
+            vec![1.into(), Dim::Symbolic(present)],
+        );
+        let bool_mask = graph.create_value(DataType::Bool, vec![1.into(), Dim::Symbolic(present)]);
+        cast_port(&mut graph, raw_mask, bool_mask);
+        let mask = graph.create_value(
+            DataType::Bool,
+            vec![1.into(), 1.into(), 1.into(), Dim::Symbolic(present)],
+        );
+        let axes = graph.create_named_value("mask_axes", DataType::Int64, vec![2.into()]);
+        graph.set_initializer(
+            axes,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![2],
+                [1i64.to_le_bytes(), 2i64.to_le_bytes()].concat(),
+            ))),
+        );
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Unsqueeze",
+            vec![Some(bool_mask), Some(axes)],
+            vec![mask],
+        ));
+        graph.replace_input(id, 0, Some(q));
+        graph.replace_input(id, 3, Some(mask));
+        graph.remove_nodes(&[add]);
+        let mut inputs = graph.inputs().to_vec();
+        inputs.push(raw_mask);
+        let boundary = [inputs.as_slice(), &[axes]].concat();
+        let mut graph =
+            graph.isolate_region(&graph.topological_order()?, &boundary, graph.outputs())?;
+        graph.set_inputs(inputs);
+        let build = |g| {
+            InferenceSession::builder()
+                .model_graph(g, Default::default())
+                .option("optimization", "none")
+                .option("opset_conversion", "none")
+        };
+        let mut all_live = graph.clone();
+        all_live
+            .remove_initializer(axes)
+            .expect("immutable mask axes");
+        all_live.insert_input(all_live.inputs().len(), axes);
+        assert!(
+            build(all_live)
+                .execution_provider(provider.clone())
+                .build()
+                .is_err(),
+            "the strict Device rewrite requires immutable axes for the zero-copy mask view"
+        );
+        let gpu = build(graph.clone())
+            .execution_provider(provider.clone())
+            .build()?;
+        assert!(gpu.execution_provider_fallback_report().is_none());
+        assert_eq!(gpu.graph().num_nodes(), 1);
+        let invoke =
+            provider.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Host; 3])?;
+        let mut cpu = build(graph).device(DevicePreference::Cpu).build()?;
+        let mut pk = Tensor::zeros(DataType::Float16, vec![1, 1, 0, 64])?;
+        let mut pv = pk.clone();
+        for p in [0, s, 2 * s] {
+            let q = data([1, s, 128], 7);
+            let input = |salt| {
+                let mut values = data([1, s, 64], salt).to_vec_f32();
+                for value in &mut values {
+                    *value /= 1.31;
+                }
+                Tensor::from_f32(&[1, s, 64], &values)
+            };
+            let k = input(2 + p)?;
+            let v = input(9 + p)?;
+            let all_false = p == 2 * s;
+            let bits: Vec<i64> = (0..p + s)
+                .map(|i| if all_false || i % 3 == 1 { 0 } else { -3 })
+                .collect();
+            let mask = Tensor::from_i64(&[1, p + s], &bits)?;
+            let binding = [
+                ("q", &q),
+                ("k", &k),
+                ("v", &v),
+                ("half_past_k", &pk),
+                ("half_past_v", &pv),
+                ("mask", &mask),
+            ];
+            let expected = cpu.run(&binding)?;
+            let actual = invoke.run(
+                binding
+                    .iter()
+                    .map(|(_, x)| PluginDeviceInput::Host(x.as_bytes()))
+                    .collect(),
+                Some(&HashMap::from([(seq, s), (past, p), (present, p + s)])),
+            )?;
+            let [
+                PluginDeviceOutput::Host(y),
+                PluginDeviceOutput::Host(key),
+                PluginDeviceOutput::Host(value),
+            ] = actual.as_slice()
+            else {
+                panic!("expected Y, present K, and present V readbacks")
+            };
+            assert_eq!(y.len(), expected[0].as_bytes().len());
+            for (a, b) in as_f32(y).zip(expected[0].to_vec_f32()) {
+                assert!(
+                    (a - b).abs() <= 2e-6,
+                    "masked Flash diverges at S={s}, P={p}: {a} versus {b}"
+                );
+                if all_false {
+                    assert_eq!(a.to_bits(), 0);
+                }
+            }
+            assert_eq!(key, expected[1].as_bytes());
+            assert_eq!(value, expected[2].as_bytes());
+            pk = Tensor::from_raw(DataType::Float16, vec![1, 1, p + s, 64], key)?;
+            pv = Tensor::from_raw(DataType::Float16, vec![1, 1, p + s, 64], value)?;
+        }
+    }
+    Ok(())
 }
 
 #[test]
