@@ -74,6 +74,7 @@ fn ml_one_hot_converts_and_runs_without_host_fallback_on_adreno() {
     use nxrt_session::{InferenceSession, Tensor};
 
     let edge = -(i64::MIN as f32);
+    let wide_edge = -(i64::MIN as f64);
     for (dtype, categories, bytes) in [
         (
             DataType::Int32,
@@ -95,6 +96,18 @@ fn ml_one_hot_converts_and_runs_without_host_fallback_on_adreno() {
             [-1.75, f32::NAN, -edge, edge]
                 .map(f32::to_le_bytes)
                 .concat(),
+        ),
+        (
+            DataType::Float64,
+            vec![-1, i64::MIN, -1, i64::MAX],
+            [
+                (-1.0f64).next_down(),
+                (-1.0f64).next_up(),
+                -wide_edge,
+                wide_edge,
+            ]
+            .map(f64::to_le_bytes)
+            .concat(),
         ),
     ] {
         let mut graph = Graph::new();

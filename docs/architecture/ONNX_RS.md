@@ -1158,16 +1158,15 @@ Drift supports numeric `OneHotEncoder` on Float32, Int32, and little-endian
 Float64 and Int64. CUDA and ROCm support the same numeric dtypes. For
 `zeros=0`, the device backends report unknown categories via a scalar status
 readback, without copying features back to Host. QNN Adreno lowers nonempty
-static Int32, Int64, or Float32 `OneHotEncoder` in user-provided precision
-mode, subject to backend validation of the comparison and reduction operations.
+static Int32, Int64, Float32, or Float64 `OneHotEncoder` in user-provided
+precision mode, subject to backend validation of comparisons and reductions.
 For `zeros=0`, QNN reduces unknown-row flags on device and reads a scalar
 status even if the one-hot result is internal to the partition. Int64
-categories are compared without narrowing. Float32 comparisons encode
-truncation-to-Int64 ranges without casting the input, so nonfinite and
-out-of-range values are unknown. All three
-paths preserve the last duplicate's column and leave unreachable categories
-in the output as zero columns. Both operators retain their opset-1 contracts under
-ML import 5.
+categories are compared without narrowing. Floating-point comparisons use
+truncation-to-Int64 ranges in the input precision, so nonfinite and
+out-of-range values are unknown. All paths preserve the last duplicate's column
+and leave unreachable categories as zero columns. Both operators retain their
+opset-1 contracts under ML import 5.
 Native CPU executes `LinearRegressor` and `LinearClassifier` under ML import 5.
 They accept rank-one or rank-two Float32, Float64, Int32 and Int64 features and
 return Float32 scores. Float64 regression computes in Float64 before output

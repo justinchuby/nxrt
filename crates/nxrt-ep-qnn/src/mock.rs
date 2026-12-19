@@ -3186,6 +3186,103 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_one_hot_float64_preserves_wide_boundaries_and_strict_unknown_status() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let edge = -(i64::MIN as f64);
+        let precision_edge = (1_i64 << 53) as f64;
+        let categories = vec![i64::MIN, i64::MAX, (1 << 53) + 1, 1 << 53, -1, 0, -1];
+        let width = categories.len();
+        let valid = [
+            -edge,
+            precision_edge,
+            (-1.0f64).next_up(),
+            (-1.0f64).next_down(),
+            -0.0,
+            f64::from_bits(1),
+        ];
+        let invalid = [
+            edge,
+            precision_edge,
+            (-edge).next_down(),
+            (-1.0f64).next_down(),
+            f64::NAN,
+            f64::INFINITY,
+        ];
+        let tensor = |values: [f64; 6]| {
+            Tensor::from_raw(
+                DataType::Float64,
+                vec![2, 3],
+                &values.map(f64::to_le_bytes).concat(),
+            )
+            .unwrap()
+        };
+        let expected = |columns: [Option<usize>; 6]| {
+            let mut rows = vec![0.0; 6 * width];
+            for (row, column) in columns.into_iter().enumerate() {
+                if let Some(column) = column {
+                    rows[row * width + column] = 1.0;
+                }
+            }
+            rows
+        };
+        for zeros in [0, 1] {
+            let mut graph = Graph::new();
+            graph.set_opset_import("ai.onnx.ml", 1);
+            let x = add_val(&mut graph, "x", DataType::Float64, &[2, 3]);
+            let y = add_val(&mut graph, "y", DataType::Float32, &[2, 3, width]);
+            graph.set_inputs(vec![x]);
+            graph.set_outputs(vec![y]);
+            let mut node = Node::new(NodeId(0), "OneHotEncoder", vec![Some(x)], vec![y]);
+            node.set_domain("ai.onnx.ml");
+            node.attributes.extend([
+                ("cats_int64s".into(), Attribute::Ints(categories.clone())),
+                ("zeros".into(), Attribute::Int(zeros)),
+            ]);
+            graph.insert_node(node);
+            let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+            let mut qnn = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(qnn.graph().opset_import("ai.onnx.ml"), Some(5));
+            assert!(qnn.execution_provider_fallback_report().is_none());
+            assert_eq!(
+                crate::compiled_qnn_backend(qnn.graph().nodes().values().next().unwrap()),
+                Some(QnnBackendKind::Gpu)
+            );
+            let unknown = qnn.run(&[("x", &tensor(invalid))]);
+            if zeros == 0 {
+                let error = unknown.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("zeros=0 received an unknown category"),
+                    "{error}"
+                );
+            } else {
+                assert_eq!(
+                    unknown.unwrap()[0].to_vec_f32(),
+                    expected([None, Some(3), None, Some(6), None, None])
+                );
+            }
+            let known = qnn.run(&[("x", &tensor(valid))]).unwrap();
+            assert_eq!(known[0].shape, [2, 3, width]);
+            assert_eq!(
+                known[0].to_vec_f32(),
+                expected([Some(0), Some(3), Some(5), Some(6), Some(5), Some(5)])
+            );
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 2);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
     fn ml_feature_vectorizer_assembles_declared_blocks_in_float32_on_adreno() {
         use nxrt_session::{InferenceSession, Tensor};
 

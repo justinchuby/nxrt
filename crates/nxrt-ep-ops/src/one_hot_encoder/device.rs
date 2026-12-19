@@ -89,22 +89,37 @@ impl<'a> NumericSpec<'a> {
     }
 }
 
-/// Inclusive Float32 bounds for values that truncate toward zero to `key`.
-/// A key can be unreachable when adjacent Float32 values are more than one apart.
-pub fn float32_truncation_bounds(key: i64) -> Option<(f32, f32)> {
+/// Inclusive Float64 bounds for values that truncate toward zero to `key`.
+/// Keys between representable values can be unreachable.
+pub fn float64_truncation_bounds(key: i64) -> Option<(f64, f64)> {
     let key = i128::from(key);
     let lower = if key > 0 { key } else { key - 1 };
     let upper = if key < 0 { key } else { key + 1 };
-    let mut lo = lower as f32;
-    let mut hi = upper as f32;
+    let mut lo = lower as f64;
+    let mut hi = upper as f64;
     // Compare the rounded endpoints back in the integer domain. Casting both
-    // sides to Float32 would lose unreachable keys and the exclusive +2^63 bound.
+    // sides to float would lose unreachable keys and the exclusive +2^63 bound.
     let rounded_lo = lo as i128;
     let rounded_hi = hi as i128;
     if rounded_lo < lower || (rounded_lo == lower && key <= 0) {
         lo = lo.next_up();
     }
     if rounded_hi > upper || (rounded_hi == upper && key >= 0) {
+        hi = hi.next_down();
+    }
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// Inclusive Float32 bounds for values that truncate toward zero to `key`.
+pub fn float32_truncation_bounds(key: i64) -> Option<(f32, f32)> {
+    let (lo64, hi64) = float64_truncation_bounds(key)?;
+    let mut lo = lo64 as f32;
+    let mut hi = hi64 as f32;
+    // Float32 is a subset of Float64, so round the exact interval inward.
+    if f64::from(lo) < lo64 {
+        lo = lo.next_up();
+    }
+    if f64::from(hi) > hi64 {
         hi = hi.next_down();
     }
     (lo <= hi).then_some((lo, hi))
@@ -190,6 +205,49 @@ mod tests {
                 assert_eq!(
                     bounds.is_some_and(|(lo, hi)| (lo..=hi).contains(&value)),
                     super::super::truncated_key(f64::from(value)) == Some(key),
+                    "{value:?}, key {key}, bounds {bounds:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn float64_truncation_intervals_match_host_keys_at_representable_boundaries() {
+        let edge = -(i64::MIN as f64);
+        for key in [
+            i64::MIN,
+            i64::MIN + 1,
+            -(1 << 53) - 1,
+            -(1 << 53),
+            -1,
+            0,
+            1,
+            (1 << 53) - 1,
+            1 << 53,
+            (1 << 53) + 1,
+            edge.next_down() as i64,
+            i64::MAX,
+        ] {
+            let bounds = float64_truncation_bounds(key);
+            let centers = [
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                0.0,
+                -0.0,
+                edge,
+                -edge,
+                (i128::from(key) - 1) as f64,
+                key as f64,
+                (i128::from(key) + 1) as f64,
+            ];
+            for value in centers
+                .into_iter()
+                .flat_map(|x| [x.next_down(), x, x.next_up()])
+            {
+                assert_eq!(
+                    bounds.is_some_and(|(lo, hi)| (lo..=hi).contains(&value)),
+                    super::super::truncated_key(value) == Some(key),
                     "{value:?}, key {key}, bounds {bounds:?}"
                 );
             }

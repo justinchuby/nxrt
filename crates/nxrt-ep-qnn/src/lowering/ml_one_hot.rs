@@ -1,17 +1,21 @@
 //! Lower exact numeric one-hot membership to broadcast QNN comparisons.
 
-use nxrt_ep_ops::one_hot_encoder::device::{NumericSpec, float32_truncation_bounds};
+use nxrt_ep_ops::one_hot_encoder::device::{
+    NumericSpec, float32_truncation_bounds, float64_truncation_bounds,
+};
 use nxrt_ir::{DataType, Graph, Node};
 
 use super::{
     LoweredTensor, LoweredUnit, RuntimeCheck,
+    ml_linear::wide_table,
     ml_scores::{ScoreOps, reduce_axis},
     require_static_dims,
 };
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
 use crate::ffi::{
-    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64,
+    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_FLOAT_64, QNN_DATATYPE_INT_32,
+    QNN_DATATYPE_INT_64,
 };
 use crate::runtime::QnnRuntime;
 use crate::shared_context::QuantEncoding;
@@ -35,9 +39,10 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         DataType::Int32 => QNN_DATATYPE_INT_32,
         DataType::Int64 => QNN_DATATYPE_INT_64,
         DataType::Float32 => QNN_DATATYPE_FLOAT_32,
+        DataType::Float64 => QNN_DATATYPE_FLOAT_64,
         _ => {
             return Err(unsupported(format!(
-                "exact QNN OneHotEncoder comparisons support Int32, Int64, and Float32 inputs, got {dtype:?}; choose a provider supporting that dtype"
+                "exact QNN OneHotEncoder comparisons support Int32, Int64, Float32, and Float64 inputs, got {dtype:?}; choose a provider supporting that dtype"
             )));
         }
     };
@@ -127,13 +132,25 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         let mut lo = vec![1.0; width as usize];
         let mut hi = vec![-1.0; width as usize];
         for (key, index) in spec.winning_columns() {
-            if let Some((low, high)) = float32_truncation_bounds(key) {
-                lo[index] = f64::from(low);
-                hi[index] = f64::from(high);
+            let bounds = if dtype == DataType::Float64 {
+                float64_truncation_bounds(key)
+            } else {
+                float32_truncation_bounds(key).map(|(low, high)| (low.into(), high.into()))
+            };
+            if let Some((low, high)) = bounds {
+                lo[index] = low;
+                hi[index] = high;
             }
         }
-        let lo = lower.constant("lower".into(), width, lo);
-        let hi = lower.constant("upper".into(), width, hi);
+        let bound_table = |name: &str, values| {
+            if dtype == DataType::Float64 {
+                wide_table(&lower, name, width, values)
+            } else {
+                lower.constant(name.into(), width, values)
+            }
+        };
+        let lo = bound_table("lower", lo);
+        let hi = bound_table("upper", hi);
         let above = lower.internal_op(
             "ElementWiseGreaterEqual",
             vec![x.clone(), lo],
