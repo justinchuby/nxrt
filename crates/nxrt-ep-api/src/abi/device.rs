@@ -526,6 +526,24 @@ enum DeviceBufferOwner {
 /// plan using the same configured CUDA factory and registered allocator.
 pub struct PluginDeviceTensor(HostOrtValue);
 
+/// Caller-owned Device output storage. Its tensor can be borrowed only after
+/// a successful invocation. An error after submission invalidates the slot.
+pub struct PluginDeviceOutputBuffer {
+    value: Option<PluginDeviceTensor>,
+    pub(super) completed: bool,
+}
+
+impl PluginDeviceOutputBuffer {
+    /// Borrow the last completed output without moving or copying its backing.
+    pub fn completed(&self) -> Option<&PluginDeviceTensor> {
+        if self.completed {
+            self.value.as_ref()
+        } else {
+            None
+        }
+    }
+}
+
 impl PluginDeviceTensor {
     /// Borrow the underlying configured-factory owner, if this tensor was
     /// bound from a CUDA runtime allocation. Use it to grow backing without
@@ -2310,9 +2328,9 @@ pub(super) fn upload_resident_input(
             contract.inputs.len()
         ))
     })?;
-    if bytes.is_empty() || bytes.len() != spec.len {
+    if bytes.len() != spec.len {
         return Err(kernel_error(format!(
-            "cannot upload input {slot} ({:?} {:?}): expected {} nonempty native-endian bytes, got {}; supply the complete input",
+            "cannot upload input {slot} ({:?} {:?}): expected {} native-endian bytes, got {}; supply the complete input",
             spec.dtype,
             spec.shape,
             spec.len,
@@ -2337,13 +2355,14 @@ pub(super) fn upload_resident_input(
             ));
         }
     }
-    let SubmissionInput::Staged(Some(source)) = stage_input(spec, bytes)? else {
-        unreachable!("nonempty input is staged")
-    };
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
     let mut device = allocator
         .allocate(spec, boundary.info, &mut HashSet::new())?
         .bind(runtime, spec)?;
+    if bytes.is_empty() {
+        return Ok(resident_output(device));
+    }
+    let source = stage_bytes(spec, bytes)?;
     let transfer = Transfer::create(runtime)?;
     let action = "resident Host upload";
     transfer.check_pair(
@@ -2361,6 +2380,220 @@ pub(super) fn upload_resident_input(
         ));
     }
     Ok(resident_output(device))
+}
+
+pub(super) fn allocate_device_output(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    slot: usize,
+) -> Result<PluginDeviceOutputBuffer> {
+    let spec = contract.outputs.get(slot).ok_or_else(|| {
+        kernel_error(format!(
+            "output {slot} is outside the {}-port Device boundary; select a compiled output slot",
+            contract.output_count()
+        ))
+    })?;
+    let runtime = &shared.runtime;
+    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
+    let _transaction = lock_idle(&boundary.transaction)?;
+    if shared
+        .capture_live
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(kernel_error(
+            "a live capture pins this plan; retire it before allocating eager outputs",
+        ));
+    }
+    let allocator = DeviceAllocator::create(runtime, boundary.info)?;
+    let value = allocator
+        .allocate(spec, boundary.info, &mut HashSet::new())?
+        .bind(runtime, spec)?;
+    Ok(PluginDeviceOutputBuffer {
+        value: Some(resident_output(value)),
+        completed: false,
+    })
+}
+
+fn validate_eager_binding<'a>(
+    boundary: &DeviceBoundary,
+    spec: &TensorSpec,
+    value: &'a PluginDeviceTensor,
+    role: &str,
+    slot: usize,
+    live: &mut HashSet<*mut c_void>,
+) -> Result<&'a Rc<DeviceBuffer>> {
+    let HostOrtValueStorage::Resident(buffer) = &value.0.storage else {
+        unreachable!("Device tensor owns resident storage");
+    };
+    if matches!(buffer.owner, DeviceBufferOwner::ConfiguredCuda { .. }) {
+        return Err(kernel_error(format!(
+            "{role} {slot} may have partial backing; use a fully backed tensor from the registered Device allocator"
+        )));
+    }
+    let expected =
+        HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
+    if !boundary.accepts_resident(buffer)
+        || buffer.len != spec.len
+        || value.0.tensor.dtype != expected.dtype
+        || value.0.tensor.dims != expected.dims
+    {
+        return Err(kernel_error(format!(
+            "{role} {slot} must be a {:?} {:?} tensor from this plan's exact device allocation scope and memory descriptor",
+            spec.dtype, spec.shape
+        )));
+    }
+    if !live.insert(buffer.token) {
+        return Err(kernel_error(format!(
+            "{role} {slot} aliases another binding; use distinct allocations for eager Device I/O"
+        )));
+    }
+    Ok(buffer)
+}
+
+pub(super) fn execute_borrowed_device(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    inputs: &[&PluginDeviceTensor],
+    outputs: &mut [&mut PluginDeviceOutputBuffer],
+) -> Result<()> {
+    execute_borrowed_device_with_compute(
+        shared,
+        contract,
+        inputs,
+        outputs,
+        |state, context| unsafe { (shared.compute)(shared.info, state.raw, context) },
+    )
+}
+
+fn execute_borrowed_device_with_compute(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    inputs: &[&PluginDeviceTensor],
+    outputs: &mut [&mut PluginDeviceOutputBuffer],
+    compute: impl FnOnce(&State, *mut ort::OrtKernelContext) -> ort::OrtStatusPtr,
+) -> Result<()> {
+    if inputs.len() != contract.input_count() || outputs.len() != contract.output_count() {
+        return Err(kernel_error(format!(
+            "eager Device execution requires all {} input and {} output ports; got {} and {}",
+            contract.input_count(),
+            contract.output_count(),
+            inputs.len(),
+            outputs.len()
+        )));
+    }
+    let runtime = &shared.runtime;
+    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
+    let mut transaction = lock_idle(&boundary.transaction)?;
+    if shared
+        .capture_live
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(kernel_error(
+            "a live capture pins this plan; retire it before eager Device execution",
+        ));
+    }
+    let mut live = HashSet::new();
+    let device_inputs = contract
+        .inputs
+        .iter()
+        .zip(inputs)
+        .enumerate()
+        .map(|(slot, (spec, input))| {
+            let owner = validate_eager_binding(boundary, spec, input, "input", slot, &mut live)?;
+            // This retained owner, not the caller's borrow, survives quarantine.
+            spec.value(HostOrtValueStorage::Resident(Rc::clone(owner)))
+                .map(Some)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (slot, (spec, output)) in contract.outputs.iter().zip(outputs.iter()).enumerate() {
+        let value = output.value.as_ref().ok_or_else(|| kernel_error(format!(
+            "output {slot} lost its backing after an unfenced invocation; allocate a new output on a healthy Device boundary"
+        )))?;
+        let owner = validate_eager_binding(boundary, spec, value, "output", slot, &mut live)?;
+        if Rc::strong_count(owner) != 1 || Rc::weak_count(owner) != 0 {
+            return Err(kernel_error(format!(
+                "output {slot} is not exclusively owned; release other references before binding it for writes"
+            )));
+        }
+    }
+    let stream = InvocationStream::create(runtime, boundary)?.ok_or_else(|| {
+        kernel_error("eager Device I/O needs an invocation stream with a completion fence")
+    })?;
+    let allocator = DeviceAllocator::create(runtime, boundary.info)?;
+    let state = State::create(shared)?;
+    let writable = outputs
+        .iter_mut()
+        .map(|output| {
+            let PluginDeviceTensor(mut value) =
+                output.value.take().expect("validated eager output");
+            let HostOrtValueStorage::Resident(owner) = value.storage else {
+                unreachable!("validated eager allocation");
+            };
+            value.storage = HostOrtValueStorage::Device(
+                Rc::try_unwrap(owner)
+                    .unwrap_or_else(|_| unreachable!("validated exclusive output")),
+            );
+            value
+        })
+        .collect();
+    let mut context = HostKernelContext::device(device_inputs, writable);
+    context.device_scratch = Some(std::cell::RefCell::new(DeviceScratch {
+        allocator,
+        info: boundary.info,
+        live,
+        buffers: Vec::new(),
+        recording_slot: None,
+    }));
+    context.stream = Some(stream);
+    let computed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let status = compute(&state, ptr::from_mut(&mut context).cast());
+        check_compute_status(&runtime.path, shared.index, status)?;
+        context.acquired_device_outputs().map(|_| ())
+    }));
+    let fenced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        context
+            .stream
+            .as_ref()
+            .expect("required invocation stream")
+            .flush(shared.index)
+    }));
+    // Keep unwind payloads alive until the fence or quarantine owns every
+    // borrowed buffer: dropping a custom panic payload can itself unwind.
+    if !matches!(&fenced, Ok(Ok(()))) {
+        let fence = match &fenced {
+            Ok(Err(fence)) => fence.to_string(),
+            Err(_) => "eager Device invocation fence panicked".into(),
+            Ok(Ok(())) => unreachable!("checked fence outcome"),
+        };
+        let error = match &computed {
+            Ok(Ok(())) => kernel_error(fence),
+            Ok(Err(error)) => kernel_error(format!(
+                "{error}; fencing eager Device invocation failed: {fence}"
+            )),
+            Err(_) => kernel_error(format!(
+                "eager Device invocation panicked; fencing failed: {fence}"
+            )),
+        };
+        return Err(quarantine_submission(
+            &mut transaction,
+            (state, context),
+            error,
+        ));
+    }
+    let computed = computed.unwrap_or_else(|_| {
+        Err(kernel_error(
+            "eager Device invocation panicked before completion",
+        ))
+    });
+    for (output, value) in outputs.iter_mut().zip(context.take_device_outputs()) {
+        output.value = Some(resident_output(value));
+        output.completed = computed.is_ok();
+    }
+    computed?;
+    shared
+        .calls
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
 }
 
 pub(super) fn execute_prepared_device(
@@ -2863,7 +3096,7 @@ mod tests {
                 if !status.is_null() {
                     return status;
                 }
-                if info.addr() == 4 {
+                if info.addr() == 5 {
                     return status_error("fake Compute failed with unproven completion");
                 }
                 if count == 2 && info.addr() != 2 {
@@ -3320,6 +3553,120 @@ mod tests {
                 .run(vec![PluginDeviceInput::Resident(&prepared)], None)
                 .is_err()
         );
+        {
+            let runtime = Arc::new(runtime(factory, ep, boundary()));
+            let make_plan = |mode| {
+                super::super::PluginCompiledKernel {
+                    shared: shared(runtime.clone(), mode),
+                }
+                .prepare_device_invocation(&resident_only)
+                .unwrap()
+            };
+            let eager = make_plan(1);
+            let fail = make_plan(2);
+            let input = eager.upload_input(0, &42_u32.to_ne_bytes(), None).unwrap();
+            let mut first = eager.allocate_output_buffer(0, None).unwrap();
+            let mut second = eager.allocate_output_buffer(1, None).unwrap();
+            let address = |output: &PluginDeviceTensor| {
+                let HostOrtValueStorage::Resident(buffer) = &output.0.storage else {
+                    unreachable!()
+                };
+                buffer.token
+            };
+            let before = FLUSHES.load(std::sync::atomic::Ordering::Relaxed);
+            let copies = SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed);
+            let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
+            eager
+                .run_into(&[&input], &mut [&mut first, &mut second], None)
+                .unwrap();
+            let first_ptr = address(first.completed().unwrap());
+            assert_eq!(unsafe { *first_ptr.cast::<u32>() }, 43);
+            let wrong_scope = eager
+                .run_into(&[&prepared], &mut [&mut first, &mut second], None)
+                .expect_err("a different allocation scope cannot use this plan");
+            assert!(
+                wrong_scope
+                    .to_string()
+                    .contains("exact device allocation scope")
+            );
+            assert!(first.completed().is_none() && second.completed().is_none());
+            let mut foreign_output = other
+                .prepare_device_invocation(&resident_only[..1])
+                .unwrap()
+                .allocate_output_buffer(0, None)
+                .unwrap();
+            let wrong_output = eager
+                .run_into(&[&input], &mut [&mut foreign_output, &mut second], None)
+                .expect_err("a different allocation scope cannot provide a writable output");
+            assert!(wrong_output.to_string().contains("output 0"));
+            let no_second_output = fail
+                .run_into(&[&input], &mut [&mut first, &mut second], None)
+                .expect_err("the invocation must acquire both outputs");
+            assert!(
+                no_second_output
+                    .to_string()
+                    .contains("did not acquire output 1")
+            );
+            assert!(first.completed().is_none() && second.completed().is_none());
+            let unwind_shared = shared(runtime.clone(), 1);
+            let contract = unwind_shared
+                .device_contract
+                .as_ref()
+                .unwrap()
+                .static_partition()
+                .unwrap();
+            let unwound = execute_borrowed_device_with_compute(
+                &unwind_shared,
+                contract,
+                &[&input],
+                &mut [&mut first, &mut second],
+                |state, context| {
+                    let status =
+                        unsafe { (unwind_shared.compute)(unwind_shared.info, state.raw, context) };
+                    assert!(status.is_null());
+                    panic!("host unwinds after submission");
+                },
+            )
+            .expect_err("unwind must fence outstanding work without publishing a result");
+            assert!(unwound.to_string().contains("panicked before completion"));
+            assert!(first.completed().is_none() && second.completed().is_none());
+            eager
+                .run_into(&[&input], &mut [&mut first, &mut second], None)
+                .unwrap();
+            assert_eq!(address(first.completed().unwrap()), first_ptr);
+            assert_eq!(
+                SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
+                copies
+            );
+            assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), uploads);
+            assert_eq!(
+                FLUSHES.load(std::sync::atomic::Ordering::Relaxed),
+                before + 4
+            );
+
+            let HostOrtValueStorage::Resident(input_owner) = &input.0.storage else {
+                unreachable!()
+            };
+            let retained = Rc::downgrade(input_owner);
+            let frees = SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed);
+            FAIL_FLUSH.store(true, std::sync::atomic::Ordering::Relaxed);
+            let fault = eager
+                .run_into(&[&input], &mut [&mut first, &mut second], None)
+                .expect_err("a failed fence invalidates the borrowed outputs");
+            FAIL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
+            assert!(fault.to_string().contains("quarantined"), "{fault}");
+            assert!(first.value.is_none() && second.value.is_none());
+            drop(input);
+            assert_eq!(
+                retained.strong_count(),
+                1,
+                "quarantine retains the borrowed input"
+            );
+            assert_eq!(
+                SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed),
+                frees
+            );
+        }
         let failed_runtime = Arc::new(runtime(factory, ep, boundary()));
         let failed = super::super::PluginCompiledKernel {
             shared: shared(failed_runtime.clone(), 1),
@@ -3358,7 +3705,7 @@ mod tests {
                 DeviceTransaction::Quarantined,
             ),
             (3, "requested shape differs", DeviceTransaction::Idle),
-            (4, "unproven completion", DeviceTransaction::Quarantined),
+            (5, "unproven completion", DeviceTransaction::Quarantined),
         ] {
             let runtime = Arc::new(runtime(factory, ep, boundary()));
             let kernel = super::super::PluginCompiledKernel {

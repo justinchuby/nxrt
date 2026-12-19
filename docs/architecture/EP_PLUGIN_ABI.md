@@ -35,6 +35,8 @@ Native Device invocations can consume a typed allocation from their own configur
 
 `StrictDevicePluginSpec::from_cuda_factory` attaches a Session (or an Engine trusted Device model) to an already configured CUDA factory. Compilation uses the pinned image and retains the registered device even if the file at its former path is replaced. The Session can prepare exactly the aliases admitted by the compiled partition; the Engine's named-turn path still requires rollback-safe replacement state.
 
+For eager caller-owned I/O, prepare a strict resident plan without aliases, allocate its output buffers with `allocate_output_buffer`, and call `run_into` with completed resident inputs. Each distinct binding must match the resolved port and the exact device allocation scope. `completed()` exposes the output only after Compute acquires it and the invocation fence succeeds; a fenced failure permits reusing the backing, while an unfenced failure withholds it and retains all owners. This path does not stage through Host memory. Partial CUDA backing remains confined to the explicit unsafe binding API.
+
 The Native host marks `CreateEp` as compile-only with the reserved `nxrt.internal.compile_only` session option. The exported EP still uses its kernel descriptors to check claims and types, but does not publish an ORT kernel registry to a host that only executes compiled partitions. External ORT continues to receive its normal registry.
 
 The strict Device boundary includes only actual graph values. An omitted ONNX input or output slot remains absent inside the compiled partition; it does not add an invocation port or waive schema and kernel admission.

@@ -597,6 +597,56 @@ pub struct PreparedDeviceInvocation {
 }
 
 impl PreparedDeviceInvocation {
+    /// Allocate backing on the compiled plan's registered Device allocator
+    /// without publishing an uninitialized tensor.
+    pub fn allocate_output_buffer(
+        &self,
+        slot: usize,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PluginDeviceOutputBuffer> {
+        self.require_eager_bindings()?;
+        let shared = &self.kernel.shared;
+        let partition = shared
+            .device_contract
+            .as_ref()
+            .expect("prepared Device invocation")
+            .invocation_partition(extents)?;
+        super::device::allocate_device_output(shared, &partition, slot)
+    }
+
+    /// Eager execution into distinct caller-owned Device output buffers. Ports
+    /// follow compiled order. No Host staging or implicit copies are performed.
+    /// On any error, a previous output is not published as this call's result.
+    /// An error with a successful fence allows reuse of the output allocation;
+    /// an unproven fence invalidates the slot and quarantines all live owners.
+    pub fn run_into(
+        &self,
+        inputs: &[&super::PluginDeviceTensor],
+        outputs: &mut [&mut super::PluginDeviceOutputBuffer],
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<()> {
+        for output in outputs.iter_mut() {
+            output.completed = false;
+        }
+        self.require_eager_bindings()?;
+        let shared = &self.kernel.shared;
+        let partition = shared
+            .device_contract
+            .as_ref()
+            .expect("prepared Device invocation")
+            .invocation_partition(extents)?;
+        super::device::execute_borrowed_device(shared, &partition, inputs, outputs)
+    }
+
+    fn require_eager_bindings(&self) -> Result<()> {
+        if !self.host_slots.is_empty() || self.aliases.is_some() {
+            return Err(super::device::kernel_error(
+                "eager caller-owned Device I/O requires resident outputs and no aliases; prepare a separate resident invocation",
+            ));
+        }
+        Ok(())
+    }
+
     /// Warm once and record a fixed CUDA invocation on this exact compiled
     /// plan. The result owns every binding and never allocates Device scratch
     /// during recording or replay. In-place inputs are consumed even on error;
@@ -644,9 +694,10 @@ impl PreparedDeviceInvocation {
         partition.bind_cuda_input(&shared.runtime, index, allocation)
     }
 
-    /// Upload one nonempty input once and retain it on this invocation's
+    /// Upload one input once and retain it on this invocation's
     /// Device allocator. Rebind the returned tensor with
     /// [`super::PluginDeviceInput::Resident`] to avoid uploading it on each run.
+    /// An empty input admitted by the symbolic contract requires no upload.
     pub fn upload_input(
         &self,
         slot: usize,

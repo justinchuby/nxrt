@@ -508,6 +508,166 @@ fn configured_cuda_factory_shares_resident_tensors_between_plans()
 }
 
 #[test]
+#[ignore = "requires an NVIDIA GPU and a CUDA-enabled cdylib; set ONNX_GENAI_CUDA_EP_LIB"]
+fn configured_cuda_factory_prefills_multiple_rows_into_caller_owned_device_buffers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::HashMap;
+
+    use nxrt_ep_api::abi::{
+        PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition,
+        cuda_plugin::CudaPluginFactoryHandle,
+    };
+
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let factory = CudaPluginFactoryHandle::open(0, None, None)?;
+    let spec =
+        StrictDevicePluginSpec::from_cuda_factory(factory.clone(), PluginDeviceGeometry::Symbolic)?;
+    let provider = Arc::new(PluginExecutionProvider::new(spec, cpu.clone())?);
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let seq = graph.intern_symbol("sequence");
+    let past = graph.intern_symbol("past");
+    let total = graph.intern_symbol("total");
+    let width = 32;
+    let mut port = |name, length| {
+        graph.create_named_value(
+            name,
+            DataType::Float32,
+            vec![
+                nxrt_ir::Dim::Static(1),
+                nxrt_ir::Dim::Static(1),
+                nxrt_ir::Dim::Symbolic(length),
+                nxrt_ir::Dim::Static(width),
+            ],
+        )
+    };
+    let (q, k, v, pk, pv, y, next_k, next_v) = (
+        port("q", seq),
+        port("k", seq),
+        port("v", seq),
+        port("past_k", past),
+        port("past_v", past),
+        port("y", seq),
+        port("next_k", total),
+        port("next_v", total),
+    );
+    graph.set_inputs(vec![q, k, v, pk, pv]);
+    graph.set_outputs(vec![y, next_k, next_v]);
+    let mut attention = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v), None, Some(pk), Some(pv)],
+        vec![y, next_k, next_v],
+    );
+    attention
+        .attributes
+        .insert("is_causal".into(), nxrt_ir::Attribute::Int(1));
+    graph.insert_node(attention);
+    let session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(provider.clone())
+        .option("optimization", "none")
+        .option("opset_conversion", "none")
+        .build()?;
+    assert_eq!(
+        session
+            .graph()
+            .nodes()
+            .values()
+            .map(|node| node.op_type.as_str())
+            .collect::<Vec<_>>(),
+        ["NativePluginFused"],
+    );
+    let plan =
+        provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Resident; 3])?;
+    let bytes = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect::<Vec<_>>()
+    };
+    let repeated_rows = |rows: &[f32]| {
+        rows.iter()
+            .flat_map(|&value| std::iter::repeat_n(value, width))
+            .collect::<Vec<_>>()
+    };
+    let initial = HashMap::from([(seq, 3), (past, 0), (total, 3)]);
+    let input_k = plan.upload_input(3, &[], Some(&initial))?;
+    let input_v = plan.upload_input(4, &[], Some(&initial))?;
+    let run = |history: usize, current: &[f32], past_k, past_v| -> nxrt_ep_api::Result<_> {
+        let rows = current.len();
+        let extent = HashMap::from([(seq, rows), (past, history), (total, history + rows)]);
+        let q = plan.upload_input(0, &bytes(&vec![0.; width * rows]), Some(&extent))?;
+        let k = plan.upload_input(1, &bytes(&vec![0.; width * rows]), Some(&extent))?;
+        let v = plan.upload_input(2, &bytes(&repeated_rows(current)), Some(&extent))?;
+        let mut y = plan.allocate_output_buffer(0, Some(&extent))?;
+        let mut k_out = plan.allocate_output_buffer(1, Some(&extent))?;
+        let mut v_out = plan.allocate_output_buffer(2, Some(&extent))?;
+        assert!(y.completed().is_none() && v_out.completed().is_none());
+        plan.run_into(
+            &[&q, &k, &v, past_k, past_v],
+            &mut [&mut y, &mut k_out, &mut v_out],
+            Some(&extent),
+        )?;
+        Ok((y, k_out, v_out))
+    };
+    let (first, prefill_k, prefill_v) = run(0, &[2., 6., 10.], &input_k, &input_v)?;
+    let (second, _, updated_v) = run(
+        3,
+        &[14., 18.],
+        prefill_k.completed().expect("prefill keys"),
+        prefill_v.completed().expect("prefill values"),
+    )?;
+    let read = |slot: &nxrt_ep_api::abi::PluginDeviceOutputBuffer,
+                expected: &[f32]|
+     -> Result<(), Box<dyn std::error::Error>> {
+        let mut readback = Graph::new();
+        readback.set_opset_import("", 13);
+        let shape = static_shape([1, 1, expected.len(), width]);
+        let input = readback.create_named_value("input", DataType::Float32, shape.clone());
+        let output = readback.create_named_value("output", DataType::Float32, shape);
+        readback.set_inputs(vec![input]);
+        readback.set_outputs(vec![output]);
+        readback.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(input)],
+            vec![output],
+        ));
+        let (_, kernel) = factory.compile_device_graph(&readback, None, cpu.clone())?;
+        let read = kernel.prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+        let output = read.run(
+            vec![PluginDeviceInput::Resident(
+                slot.completed().expect("fenced output"),
+            )],
+            None,
+        )?;
+        let [PluginDeviceOutput::Host(actual)] = output.as_slice() else {
+            panic!("expected explicit final Host readback");
+        };
+        assert_eq!(actual.len(), expected.len() * width * size_of::<f32>());
+        for (index, (got, expected)) in actual
+            .chunks_exact(4)
+            .zip(repeated_rows(expected))
+            .enumerate()
+        {
+            let got = f32::from_ne_bytes(got.try_into().unwrap());
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "element {index}: {got} != {expected}"
+            );
+        }
+        Ok(())
+    };
+    read(&first, &[2., 4., 6.])?;
+    read(&second, &[8., 10.])?;
+    read(&updated_v, &[2., 6., 10., 14., 18.])?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires CUDA VMM on an NVIDIA GPU and the CUDA-enabled cdylib; set ONNX_GENAI_CUDA_EP_LIB"]
 fn configured_cuda_factory_grows_governed_backing_without_moving_data()
 -> Result<(), Box<dyn std::error::Error>> {

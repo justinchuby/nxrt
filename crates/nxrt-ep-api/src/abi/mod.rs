@@ -75,7 +75,7 @@ mod weights;
 
 pub use device::{
     CapturedDeviceInvocation, PluginDeviceAlias, PluginDeviceInput, PluginDeviceOutput,
-    PluginDeviceTensor, PluginOutputDisposition,
+    PluginDeviceOutputBuffer, PluginDeviceTensor, PluginOutputDisposition,
 };
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 pub use partition_artifact::{
