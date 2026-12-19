@@ -6,16 +6,18 @@ use nxrt_ir::graph_rewrite::{PassContext, Result as PassResult};
 pub(super) const OP: &str = "BlockQuantizedSwiGLUResidual";
 pub(super) const LINEAR: &str = "BlockQuantizedMatMulResidual";
 
-/// The residual or input scale may be followed by an output RMS scale.
+/// Projection arguments precede any rotation caches, residual or input
+/// scale, and optional output RMS scale.
 pub(super) fn projection_inputs(n: &Node) -> Option<usize> {
     if n.domain() != nxrt_ir::RUNTIME_DOMAIN {
         return None;
     }
+    let caches = rotary::cache_inputs(n);
     let count = match n.op_type.as_str() {
         OP | norm::OP | norm::SWIGLU => 4,
         LINEAR | norm::LINEAR => 2,
         norm::MULTI => {
-            let count = n.inputs().len().checked_sub(1)?;
+            let count = n.inputs().len().checked_sub(1 + caches)?;
             if !multi::supports_arity(count, n.outputs().len()) {
                 return None;
             }
@@ -24,10 +26,25 @@ pub(super) fn projection_inputs(n: &Node) -> Option<usize> {
         _ => return None,
     };
     let post = n.attr(norm::POST).is_some();
+    if let Some(gate) = n.attr(heads::GATE) {
+        return (n.op_type == LINEAR
+            && gate.as_int() == Some(1)
+            && n.attr(heads::HEADS).is_some()
+            && n.attr(context::OPSET).is_none()
+            && n.inputs().len() == 4 + usize::from(post))
+        .then_some(2);
+    }
+    if n.attr(context::OPSET).is_some() {
+        return (n.op_type == LINEAR
+            && !post
+            && n.attr(heads::HEADS).is_some()
+            && n.inputs().len() == 6)
+            .then_some(2);
+    }
     if post && !matches!(n.op_type.as_str(), OP | LINEAR | norm::OP) {
         return None;
     }
-    (n.inputs().len() == count + 1 + usize::from(post)).then_some(count)
+    (n.inputs().len() == count + 1 + caches + usize::from(post)).then_some(count)
 }
 
 pub(super) struct Fuse {
@@ -111,7 +128,7 @@ impl OptimizationPass for Fuse {
                 }
             }
             if self.direct_normalization && linear {
-                heads::fold(g, id, self.profile);
+                heads::fold(g, id, self.profile, post.is_none());
             }
             if g.node(id).op_type == norm::MULTI {
                 output_heads::fold(g, id);
@@ -196,10 +213,12 @@ pub(super) fn plain(n: &Node) -> Node {
     .into();
     node.attributes.remove(norm::POST);
     node.attributes.remove(heads::HEADS);
+    node.attributes.remove(heads::GATE);
+    node.attributes.remove(context::OPSET);
     node.attributes.remove(output_heads::ATTR);
-    node.set_inputs(
-        n.inputs()[..n.inputs().len() - 1 - usize::from(n.attr(norm::POST).is_some())].to_vec(),
-    );
+    node.attributes.remove(rotary::ATTR);
+    let count = projection_inputs(n).expect("validated projection boundary");
+    node.set_inputs(n.inputs()[..count].to_vec());
     node
 }
 
@@ -270,9 +289,15 @@ pub(super) struct Host {
 }
 impl Host {
     fn args<'a, T>(&self, inputs: &'a [T]) -> &'a [T] {
+        if matches!(
+            self.transform,
+            Some(HostInput::Attention(_) | HostInput::Heads(_))
+        ) {
+            return &inputs[..inputs.len().min(2)];
+        }
         &inputs[..inputs
             .len()
-            .saturating_sub(1 + usize::from(self.post.is_some()))]
+            .saturating_sub(1 + self.layouts.cache_inputs() + usize::from(self.post.is_some()))]
     }
     fn include(&self, req: ep::WorkspaceRequirement) -> ep::WorkspaceRequirement {
         self.post.as_ref().map_or(req, |p| p.include(req))
@@ -422,6 +447,7 @@ impl Kernel for Host {
                     &self.layouts,
                 );
             }
+            Some(HostInput::Attention(_) | HostInput::Heads(_)) => inputs.get(2),
             _ => inputs.last(),
         };
         let (Some(residual), [out]) = (residual, outputs) else {

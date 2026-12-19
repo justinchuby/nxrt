@@ -84,7 +84,9 @@ mod slot_batch;
 #[cfg(test)]
 mod state_binding_tests;
 mod state_bindings;
-pub(crate) use state_bindings::fixed_multi_slot_partition;
+pub(crate) use state_bindings::{
+    FixedKvAccess, FixedStageSeed, fixed_kv_access, fixed_multi_slot_partition, fixed_stage_seeds,
+};
 mod tiered_prefix;
 mod verify_traces;
 use hidden::NativeConditioningOutputs;
@@ -3582,15 +3584,17 @@ impl NativeDecodeSession {
         let suppress_auto_ladder_for_verify = self.prefill_chunk_size.is_none()
             && matches!(purpose, cpu::NativeCpuForwardPurpose::Generation)
             && token_ids.len() <= 12;
-        let chunks = if chunkable_step_inputs && !suppress_auto_ladder_for_verify {
+        let chunks = if step_inputs.is_empty()
+            && matches!(purpose, cpu::NativeCpuForwardPurpose::NextToken)
+        {
+            self.next_token_chunks(token_ids, past_len)
+        } else if chunkable_step_inputs && !suppress_auto_ladder_for_verify {
             prefill_chunk_plan_with_interactive_cap(
                 self.prefill_chunk_size,
                 self.interactive_prefill_chunk_cap,
                 self.has_plugin_fused,
                 self.has_sparse_indexed_attention,
-                self.supports_padded_prefill_buckets()
-                    && step_inputs.is_empty()
-                    && matches!(purpose, cpu::NativeCpuForwardPurpose::NextToken),
+                false,
                 matches!(purpose, cpu::NativeCpuForwardPurpose::HistoricalReplay(_)),
                 self.fixed_attention_context,
                 past_len,

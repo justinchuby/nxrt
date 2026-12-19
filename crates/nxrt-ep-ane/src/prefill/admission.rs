@@ -1,6 +1,7 @@
 //! Per-session handoff from a global resident-weight planner. Selection is
 //! frozen before the first specialization so an executor never caches a
 //! transient placement while other models are still being admitted.
+use super::tiles::best_width;
 use super::*;
 use nxrt_ir::NodeId;
 use std::{num::NonZeroUsize, sync::OnceLock};
@@ -25,52 +26,138 @@ impl Profile {
     }
 }
 
-/// Within an interval of equal launch counts, minimize executed rows,
-/// breaking ties toward smaller surfaces. Widths are in aligned groups.
-fn best_width(groups: usize, first: usize, last: usize, full_tiles: usize) -> usize {
-    if first == last || full_tiles == 0 {
-        return first;
-    }
-    // The last dispatch can use any narrower procedure. Within each
-    // descending slot, aligned procedure widths are nondecreasing with
-    // the tile width (including the optional midpoint). For a given slot
-    // only the first tile that covers the tail can minimize total work.
-    let mut best = ((full_tiles + 1) * first, first);
-    for slot in 1..procedure_widths(last * TILE_GROUP, false).count() {
-        let covered = |width: usize| {
-            let tail = procedure_widths(width * TILE_GROUP, false)
-                .nth(slot)
-                .unwrap_or(0);
-            full_tiles * width + tail / TILE_GROUP
-        };
-        let (mut lo, mut hi) = (first, last);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if covered(mid) < groups {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let total = covered(lo);
-        if total >= groups {
-            best = best.min((total, lo));
-            if total == groups {
-                break;
-            }
-        }
-    }
-    best.1
-}
-
 impl Profile {
-    /// Return aligned prefill widths that trade fewer launches against less
-    /// padding. The caller re-estimates graph offers at each width before
-    /// choosing which placement to measure under its residency budget.
+    /// Widths at which at least one prefill can improve its launch count
+    /// or padding. A shared residency planner can score each width across
+    /// all owners before deciding which alternatives warrant device trials.
+    pub fn workload_tile_candidates(
+        self,
+        lengths: &[NonZeroUsize],
+        max_rows: NonZeroUsize,
+    ) -> Result<Vec<NonZeroUsize>> {
+        self.validate()?;
+        Self::validate_prefill_tile_limit(max_rows)?;
+        let Some(&anchor) = lengths.iter().max() else {
+            return Ok(vec![]);
+        };
+        if self.min_rows.get() == 1
+            || lengths
+                .iter()
+                .any(|n| n.get() < 2 || n.get() > i32::MAX as usize)
+        {
+            return Err(error(
+                "tile search requires a prefill-only profile and multi-token prompts within the signed 32-bit row limit",
+            ));
+        }
+        let mut caps = std::collections::BTreeSet::new();
+        let limit = max_rows
+            .get()
+            .min(anchor.get().next_multiple_of(TILE_GROUP));
+        for rows in lengths {
+            tiles::workload_caps(rows.get(), limit, &mut caps);
+        }
+        Ok(caps
+            .into_iter()
+            .filter_map(NonZeroUsize::new)
+            .filter(|&width| width != self.tile_rows)
+            .collect())
+    }
+
+    /// Propose one additional prefill bank for a distribution of prompt lengths.
+    /// Keep the baseline estimated savings for each prompt before maximizing
+    /// total savings. Repeated lengths carry their observed frequency.
+    /// Only projections funded at the longest prompt can contribute.
+    /// Recompile and measure the proposed width before deploying it, since
+    /// changing the cap can change the optimized graph.
+    pub fn workload_prefill_tile(
+        self,
+        graph: &Graph,
+        lengths: &[NonZeroUsize],
+        max_rows: NonZeroUsize,
+    ) -> Result<Option<NonZeroUsize>> {
+        let caps = self.workload_tile_candidates(lengths, max_rows)?;
+        let Some(&anchor) = lengths.iter().max() else {
+            return Ok(None);
+        };
+        let mut regions: Vec<_> = graph
+            .nodes()
+            .iter()
+            .filter_map(|(_, n)| {
+                if !self.candidate(graph, n) {
+                    return None;
+                }
+                Some((n, Region::from_graph(graph, n, anchor.get())?))
+            })
+            .collect();
+        if regions.is_empty() {
+            return Ok(None);
+        }
+        let mut score = |tile_rows, saved: &mut [f64]| {
+            let profile = Self { tile_rows, ..self };
+            saved.fill(0.);
+            for (node, region) in &mut regions {
+                region.rows = anchor.get();
+                if !profile.select(node, region) {
+                    continue;
+                }
+                for (rows, value) in lengths.iter().zip(saved.iter_mut()) {
+                    region.rows = rows.get();
+                    *value += profile.savings_us(node, region);
+                }
+            }
+        };
+        let mut baseline = vec![0.; lengths.len()];
+        score(self.tile_rows, &mut baseline);
+        let mut trial = vec![0.; lengths.len()];
+        let mut best = baseline.iter().sum::<f64>();
+        let mut choice = None;
+        for width in caps {
+            score(width, &mut trial);
+            let saved = trial.iter().sum::<f64>();
+            if saved > best && trial.iter().zip(&baseline).all(|(a, b)| a >= b) {
+                best = saved;
+                choice = Some(width);
+            }
+        }
+        Ok(choice)
+    }
+
+    /// Pick a single width before compiling the graph when there is no
+    /// budget for another trial. Only replace the baseline if launches and
+    /// executed rows are both no worse and at least one strictly improves.
+    /// Actual admission and measured latency still depend on the graph.
+    pub fn preferred_prefill_tile(
+        self,
+        rows: NonZeroUsize,
+        max_rows: NonZeroUsize,
+    ) -> Result<NonZeroUsize> {
+        let candidates = self.prefill_tile_candidates(rows, max_rows, NonZeroUsize::MIN)?;
+        let rows = rows.get();
+        let baseline = self.tile_rows.get();
+        let launches = rows.div_ceil(baseline);
+        let executed = executed_rows(rows, baseline, false);
+        // The frontier has one minimum-padding width per launch count.
+        // Visit the fewest launches first.
+        Ok(candidates
+            .into_iter()
+            .rev()
+            .find(|tile| {
+                rows.div_ceil(tile.get()) <= launches
+                    && executed_rows(rows, tile.get(), false) <= executed
+            })
+            .unwrap_or(self.tile_rows))
+    }
+
+    /// Use the exact prompt length for a single launch and aligned widths
+    /// for multiple launches. The caller re-estimates graph offers before
+    /// choosing which placements to measure under its residency budget.
+    /// Keep distinct launch counts until at least `probes` alternatives
+    /// dominate every remaining schedule in both dispatches and padding.
     pub fn prefill_tile_candidates(
         self,
         rows: NonZeroUsize,
         max_rows: NonZeroUsize,
+        probes: NonZeroUsize,
     ) -> Result<Vec<NonZeroUsize>> {
         self.validate()?;
         Self::validate_prefill_tile_limit(max_rows)?;
@@ -89,19 +176,36 @@ impl Profile {
         let padded = executed_rows(rows, baseline, false);
         let groups = rows.div_ceil(TILE_GROUP);
         let mut last = (max_rows.get() / TILE_GROUP).min(groups);
-        // Visit distinct launch counts in increasing order. Once a width
-        // reaches minimum padding, extra launches cannot help any bank.
-        let mut best_rows = usize::MAX;
-        while last > 0 && best_rows > groups * TILE_GROUP {
+        // Visit distinct launch counts in increasing order. Track the
+        // smallest padding totals seen so far, with the worst at the root.
+        // Never allocate from the user limit alone.
+        let mut best = std::collections::BinaryHeap::new();
+        let floor = groups * TILE_GROUP;
+        while last > 0 {
             let full_tiles = (groups - 1) / last;
+            if full_tiles > 0 && full_tiles + 1 >= launches && padded <= floor {
+                break;
+            }
             let first = (groups - 1) / (full_tiles + 1) + 1;
-            let tile = best_width(groups, first, last, full_tiles) * TILE_GROUP;
+            // A single launch needs no tail procedure. Its full width can
+            // match the prompt exactly. Admission checks dense output layouts.
+            let tile = if full_tiles == 0 {
+                rows
+            } else {
+                best_width(groups, first, last) * TILE_GROUP
+            };
             let executed = executed_rows(rows, tile, false);
-            if executed < best_rows {
-                if full_tiles + 1 < launches || executed < padded {
-                    widths.push(NonZeroUsize::new(tile).unwrap());
+            if (full_tiles + 1 < launches || executed < padded)
+                && (best.len() < probes.get() || best.peek().is_some_and(|&worst| executed < worst))
+            {
+                widths.push(NonZeroUsize::new(tile).unwrap());
+                best.push(executed);
+                if best.len() > probes.get() {
+                    best.pop();
                 }
-                best_rows = executed;
+                if best.len() == probes.get() && best.peek().is_some_and(|&worst| worst <= floor) {
+                    break;
+                }
             }
             last = first - 1;
         }
@@ -112,7 +216,11 @@ impl Profile {
 
 impl Region {
     pub(super) fn from_graph(g: &Graph, node: &Node, rows: usize) -> Option<Self> {
-        let depth = usize::try_from(node.attr("K")?.as_int()?).ok()?;
+        let depth = if node.op_type == nxrt_ir::packed_matmul::HALF_OP {
+            Self::half_shape(node)?[1]
+        } else {
+            usize::try_from(node.attr("K")?.as_int()?).ok()?
+        };
         let mut shapes = vec![vec![rows, depth]];
         // Preserve optional bias positions in interleaved multi-projections.
         for slot in &node.inputs()[1..] {
@@ -156,7 +264,7 @@ impl Profile {
             return None;
         }
         Some(Arc::new(move |graph, source, replacement| {
-            packed::candidate(graph, source)
+            packed::prefill_candidate(graph, source)
                 && self.can_accelerate_group(graph, source)
                 && !self.candidate(graph, replacement)
         }))
@@ -266,15 +374,136 @@ mod tests {
     fn tile_proposals_trade_dispatches_against_padded_rows() -> Result<()> {
         let nz = |n| NonZeroUsize::new(n).unwrap();
         let mut p = super::super::tests::profile();
-        assert!(p.prefill_tile_candidates(nz(449), nz(256))?.is_empty());
+        assert!(
+            p.prefill_tile_candidates(nz(449), nz(256), nz(1))?
+                .is_empty()
+        );
         p.min_rows = nz(2);
         // 160 runs 480 rows in three launches, 256 runs 512 in two.
         assert_eq!(
-            p.prefill_tile_candidates(nz(449), nz(256))?,
+            p.prefill_tile_candidates(nz(449), nz(256), nz(1))?,
             [nz(160), nz(256)]
         );
-        assert!(p.prefill_tile_candidates(nz(84), nz(256))?.is_empty());
-        assert!(p.prefill_tile_candidates(nz(84), nz(255)).is_err());
+        // Even if the baseline already fits, its tail may be padded.
+        assert_eq!(p.prefill_tile_candidates(nz(84), nz(256), nz(1))?, [nz(84)]);
+        assert!(
+            p.prefill_tile_candidates(nz(96), nz(256), nz(1))?
+                .is_empty()
+        );
+        assert!(p.prefill_tile_candidates(nz(84), nz(255), nz(1)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn single_trial_tile_never_trades_launches_for_padding() -> Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut p = super::super::tests::profile();
+        p.tile_rows = nz(128);
+        assert_eq!(p.preferred_prefill_tile(nz(150), nz(256))?, nz(128));
+        p.min_rows = nz(2);
+        assert_eq!(p.preferred_prefill_tile(nz(150), nz(256))?, nz(150));
+        // Two launches at 256 would process 512 rows. Three at 160
+        // cover the same 480 rows as four launches at the baseline.
+        assert_eq!(p.preferred_prefill_tile(nz(449), nz(256))?, nz(160));
+        p.tile_rows = nz(256);
+        assert_eq!(p.preferred_prefill_tile(nz(449), nz(160))?, nz(256));
+        assert_eq!(p.preferred_prefill_tile(nz(480), nz(288))?, nz(288));
+        assert!(p.preferred_prefill_tile(nz(150), nz(255)).is_err());
+        for baseline in [96, 128, 224, 320] {
+            p.tile_rows = nz(baseline);
+            for rows in (2usize..=1024).step_by(13) {
+                let cost = |tile| (rows.div_ceil(tile), executed_rows(rows, tile, false));
+                let (calls, work) = cost(baseline);
+                for cap in [96, 192, 288, 480] {
+                    let expected = (TILE_GROUP..=cap)
+                        .step_by(TILE_GROUP)
+                        .map(|tile| tile.min(rows))
+                        .filter(|&tile| {
+                            let (n, padded) = cost(tile);
+                            n <= calls && padded <= work && (n, padded) != (calls, work)
+                        })
+                        .min_by_key(|&tile| cost(tile))
+                        .unwrap_or(baseline);
+                    assert_eq!(
+                        p.preferred_prefill_tile(nz(rows), nz(cap))?.get(),
+                        expected,
+                        "baseline={baseline} rows={rows} cap={cap}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tile_shortlist_keeps_exact_and_aligned_launch_options() -> Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut p = super::super::tests::profile();
+        p.min_rows = nz(2);
+        let widths = |k| p.prefill_tile_candidates(nz(460), nz(480), nz(k));
+        assert_eq!(widths(1)?, [nz(460)]);
+        assert_eq!(widths(2)?, [nz(288), nz(460)]);
+        assert_eq!(widths(usize::MAX)?, [nz(160), nz(288), nz(460)]);
+        Ok(())
+    }
+
+    #[test]
+    fn shortlist_preserves_the_cheapest_distinct_dispatch_counts() -> Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut p = super::super::tests::profile();
+        p.min_rows = nz(2);
+        for rows in (33usize..=2048).step_by(31) {
+            for cap in [160, 256, 480, 1024] {
+                for limit in 1..=3 {
+                    let widths = p.prefill_tile_candidates(nz(rows), nz(cap), nz(limit))?;
+                    for launch_cost in [1, 20, 100] {
+                        let cost = |tile| {
+                            rows.div_ceil(tile) * launch_cost + executed_rows(rows, tile, false)
+                        };
+                        let baseline = cost(p.tile_rows.get());
+                        let mut all = std::collections::BTreeMap::new();
+                        for tile in (TILE_GROUP..=cap)
+                            .step_by(TILE_GROUP)
+                            .map(|tile| tile.min(rows))
+                        {
+                            let best = all.entry(rows.div_ceil(tile)).or_insert(baseline);
+                            *best = (*best).min(cost(tile));
+                        }
+                        let mut expected: Vec<_> =
+                            all.into_values().filter(|&c| c < baseline).collect();
+                        let mut actual: Vec<_> = widths
+                            .iter()
+                            .map(|w| cost(w.get()))
+                            .filter(|&c| c < baseline)
+                            .collect();
+                        for costs in [&mut actual, &mut expected] {
+                            costs.sort_unstable();
+                            costs.truncate(limit);
+                        }
+                        assert_eq!(actual, expected, "rows={rows}, cap={cap}, limit={limit}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn balanced_tail_avoids_a_redundant_tile_probe() -> Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut p = super::super::tests::profile();
+        p.min_rows = nz(2);
+        p.tile_rows = nz(224);
+        // The existing 192 + 64 schedule now matches two 128-row launches.
+        assert!(
+            p.prefill_tile_candidates(nz(247), nz(224), nz(1))?
+                .is_empty()
+        );
+        // The wider cap can still eliminate a launch.
+        assert_eq!(
+            p.prefill_tile_candidates(nz(247), nz(256), nz(1))?,
+            [nz(247)]
+        );
         Ok(())
     }
 
@@ -285,7 +514,10 @@ mod tests {
         p.min_rows = nz(2);
         p.tile_rows = nz(256);
         for rows in [449, 480] {
-            assert_eq!(p.prefill_tile_candidates(nz(rows), nz(288))?, [nz(288)]);
+            assert_eq!(
+                p.prefill_tile_candidates(nz(rows), nz(288), nz(1))?,
+                [nz(288)]
+            );
             assert_eq!(executed_rows(rows, 256, false), 512);
             assert_eq!(executed_rows(rows, 288, false), 480);
         }
@@ -299,7 +531,7 @@ mod tests {
         p.min_rows = nz(2);
         for rows in [33usize, 145, 379, 449, 480, 987, 4097] {
             for cap in [64, 256, 288, 1024] {
-                let widths = p.prefill_tile_candidates(nz(rows), nz(cap))?;
+                let widths = p.prefill_tile_candidates(nz(rows), nz(cap), nz(1))?;
                 for bytes in [1_000_000., 100_000_000.] {
                     let cost = |tile| {
                         p.dispatch_us * rows.div_ceil(tile) as f64
@@ -313,7 +545,7 @@ mod tests {
                         .fold(baseline, f64::min);
                     let exhaustive = (TILE_GROUP..=cap)
                         .step_by(TILE_GROUP)
-                        .map(cost)
+                        .map(|tile| cost(tile.min(rows)))
                         .fold(baseline, f64::min);
                     assert_eq!(best, exhaustive, "rows={rows}, cap={cap}, bytes={bytes}");
                 }
@@ -336,7 +568,7 @@ mod tests {
                 }
                 expected = expected.min((executed_rows(rows, last * TILE_GROUP, false), last));
                 assert_eq!(
-                    best_width(groups, first, last, full_tiles),
+                    best_width(groups, first, last),
                     expected.1,
                     "groups={groups}, interval={first}..={last}"
                 );
@@ -344,8 +576,138 @@ mod tests {
         }
     }
 
+    fn half_graph() -> (Graph, NodeId) {
+        let mut g = Graph::new();
+        g.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+        let x = g.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([128, 1024]));
+        let w = g.create_named_value("w", DataType::Float16, nxrt_ir::static_shape([512, 1024]));
+        let y = g.create_named_value("y", DataType::Float32, nxrt_ir::static_shape([128, 512]));
+        let mut op = Node::new(NodeId(0), HALF_OP, vec![Some(x), Some(w)], vec![y])
+            .with_domain(nxrt_ir::RUNTIME_DOMAIN);
+        op.attributes
+            .insert("shape".into(), Attribute::Ints(vec![512, 1024]));
+        op.attributes.insert(
+            "weight_dtype".into(),
+            Attribute::Int(DataType::Float16 as i64),
+        );
+        let id = g.insert_node(op);
+        (g, id)
+    }
+
+    fn bind_half(g: &mut Graph, id: NodeId) {
+        let w = g.node(id).inputs()[1].unwrap();
+        let mut bytes = vec![0; 512 * 1024 * 2];
+        for (i, row) in bytes.chunks_exact_mut(2048).enumerate() {
+            let offset = 2 * (1023 - i);
+            row[offset..offset + 2].copy_from_slice(&f16::ONE.to_le_bytes());
+        }
+        g.set_initializer(
+            w,
+            nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData {
+                name: None,
+                dtype: DataType::Float16,
+                dims: vec![512, 1024],
+                data: bytes.into(),
+                strings: Default::default(),
+            })),
+        );
+    }
+
     #[test]
-    fn linear_offers_require_an_immutable_supported_bank_and_profitable_prefill() -> Result<()> {
+    fn half_prefill_requires_native_storage_and_prices_the_original_bank() -> Result<()> {
+        let (mut g, id) = half_graph();
+        let mut p = Profile {
+            linear_prefill: true,
+            ..super::super::tests::profile()
+        };
+        let rows = NonZeroUsize::new(128).unwrap();
+        assert!(p.estimate_regions(&g, rows)?.is_empty());
+        bind_half(&mut g, id);
+        let estimates = p.estimate_regions(&g, rows)?;
+        assert_eq!(estimates.len(), 1);
+        assert_eq!(estimates[0].weight_bytes.get(), 1024 * 512 * 2);
+        assert_eq!(estimates[0].decode_saved_us, 0.);
+        assert!(p.estimate_regions(&g, NonZeroUsize::MIN)?.is_empty());
+        p.max_program_bytes = 1024 * 512 * 2 - 1;
+        assert!(p.estimate_regions(&g, rows)?.is_empty());
+        let shapes = [vec![2, 64, 1024], vec![512, 1024]];
+        assert_eq!(Region::parse(g.node(id), &shapes).unwrap().rows, 128);
+        assert!(Region::parse(g.node(id), &[vec![128, 1024], vec![1024, 512]]).is_none());
+        for (key, value) in [
+            ("weight_dtype", DataType::BFloat16 as i64),
+            ("output_dtype", DataType::Float16 as i64),
+            ("transpose", 1),
+        ] {
+            let mut node = g.node(id).clone();
+            node.attributes.insert(key.into(), Attribute::Int(value));
+            assert!(Region::parse(&node, &shapes).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Apple Neural Engine"]
+    fn half_prefill_uses_transposed_initializer_with_blockwise_enabled() -> Result<()> {
+        let (mut g, id) = half_graph();
+        bind_half(&mut g, id);
+        let node = g.node(id);
+        let provider = MixedPrecisionProvider::new(
+            Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+            Profile {
+                linear_prefill: true,
+                ..super::super::tests::profile()
+            },
+        )?
+        .with_blockwise_weights();
+        let mut kernel = provider.get_graph_kernel(
+            ep::GraphKernelRequest {
+                graph: &g,
+                node,
+                inputs: node.inputs(),
+                scope: ep::GraphKernelScope::Unscoped,
+                execution_resources: None,
+                initializer_resolver: None,
+            },
+            &[vec![128, 1024], vec![512, 1024]],
+            1,
+        )?;
+        kernel.set_constant_inputs(&[false, true]);
+        let data: Vec<_> = (0..128 * 1024).map(|i| (i % 251) as f32).collect();
+        let mut out = vec![f32::NAN; 128 * 512];
+        let x = TensorView::new(
+            ep::DevicePtr(data.as_ptr().cast()),
+            DataType::Float32,
+            &[128, 1024],
+            &[1024, 1],
+            DeviceId::cpu(),
+        );
+        let nxrt_ir::WeightRef::Inline(w) = g.initializer(node.inputs()[1].unwrap()).unwrap()
+        else {
+            unreachable!()
+        };
+        let bank = TensorView::new(
+            ep::DevicePtr(w.data.as_ptr().cast()),
+            DataType::Float16,
+            &[512, 1024],
+            &[1024, 1],
+            DeviceId::cpu(),
+        );
+        let y = TensorMut::new(
+            ep::DevicePtrMut(out.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[128, 512],
+            &[512, 1],
+            DeviceId::cpu(),
+        );
+        kernel.execute(&[x, bank], &mut [y])?;
+        assert_eq!(provider.counters().snapshot().1, 1);
+        for (i, &v) in out.iter().enumerate() {
+            assert_eq!(v, data[i / 512 * 1024 + 1023 - i % 512]);
+        }
+        Ok(())
+    }
+
+    fn linear_graph() -> (Graph, NodeId) {
         let mut g = Graph::new();
         g.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
         let x = g.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([128, 1024]));
@@ -363,13 +725,11 @@ mod tests {
         op.attributes
             .insert("format".into(), Attribute::String(b"gguf:q4_0".to_vec()));
         let id = g.insert_node(op);
-        let base = super::super::tests::profile();
-        let mut p = Profile {
-            linear_prefill: true,
-            ..base
-        };
-        let rows = NonZeroUsize::new(128).unwrap();
-        assert!(p.estimate_regions(&g, rows)?.is_empty());
+        (g, id)
+    }
+
+    fn bind_linear(g: &mut Graph, id: NodeId) {
+        let w = g.node(id).inputs()[1].unwrap();
         g.set_initializer(
             w,
             nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData {
@@ -380,6 +740,112 @@ mod tests {
                 strings: Default::default(),
             })),
         );
+    }
+
+    #[test]
+    fn workload_prices_both_prompts_and_preserves_the_baseline_on_ties() -> Result<()> {
+        let (mut graph, id) = linear_graph();
+        bind_linear(&mut graph, id);
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut p = Profile {
+            linear_prefill: true,
+            min_rows: nz(2),
+            dispatch_us: 8.,
+            ..super::super::tests::profile()
+        };
+        let cap = nz(480);
+        let long = nz(460);
+        let short = nz(63);
+        let widths = p.workload_tile_candidates(&[short, long], cap)?;
+        assert!(widths.contains(&short) && widths.contains(&long) && widths.contains(&nz(160)));
+        assert!(!widths.contains(&p.tile_rows));
+        assert_eq!(
+            widths,
+            p.workload_tile_candidates(&[long, short, long], cap)?
+        );
+        assert_eq!(p.workload_prefill_tile(&graph, &[long], cap)?, Some(long));
+        // Three launches at width 160 trade 20 extra rows on the long
+        // prompt for 64 fewer rows on the short one.
+        for lengths in [[long, short], [short, long]] {
+            assert_eq!(
+                p.workload_prefill_tile(&graph, &lengths, cap)?,
+                Some(nz(160))
+            );
+        }
+        p.tile_rows = nz(160);
+        assert_eq!(p.workload_prefill_tile(&graph, &[long, short], cap)?, None);
+        // Repeating the long prompt makes the aggregated saving positive,
+        // but widening to 460 would double the peer's executed rows.
+        assert_eq!(
+            p.workload_prefill_tile(&graph, &[long, short, long], cap)?,
+            None
+        );
+        assert!(
+            p.workload_prefill_tile(&graph, &[long, nz(1)], cap)
+                .is_err()
+        );
+        assert!(p.workload_prefill_tile(&graph, &[long], nz(129)).is_err());
+        p.max_program_bytes = 1;
+        assert_eq!(p.workload_prefill_tile(&graph, &[long], cap)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn biased_linear_prefill_preserves_bias_and_declines_other_arithmetic() -> Result<()> {
+        let (mut g, id) = linear_graph();
+        bind_linear(&mut g, id);
+        let bias = g.create_named_value("bias", DataType::Float32, nxrt_ir::static_shape([1024]));
+        let mut ports = g.node(id).inputs().to_vec();
+        ports.push(Some(bias));
+        g.set_node_inputs(id, ports);
+        let mut op = g.node(id).clone();
+        op.attributes.insert(
+            "activation_arithmetic".into(),
+            Attribute::String(b"float32".to_vec()),
+        );
+        op.attributes
+            .insert("block_layout_version".into(), Attribute::Int(1));
+        let p = Profile {
+            linear_prefill: true,
+            ..super::super::tests::profile()
+        };
+        assert!(p.candidate(&g, &op));
+        assert!(!packed::candidate(&g, &op));
+        let region = Region::from_graph(&g, &op, 128).unwrap();
+        assert!(p.select(&op, &region));
+        assert_eq!(region.staged_width(&op), region.k);
+        assert!(!p.select(&op, &Region::from_graph(&g, &op, 1).unwrap()));
+        assert!(
+            Region::parse(&op, &[vec![128, 1024], vec![1024, 32, 18], vec![1, 1024]]).is_none()
+        );
+        op.attributes
+            .insert("epilogue".into(), Attribute::String(b"gelu_tanh".to_vec()));
+        assert!(Region::from_graph(&g, &op, 128).is_none());
+        op.attributes.remove("epilogue");
+        op.attributes
+            .insert("block_layout_version".into(), Attribute::Int(2));
+        assert!(Region::from_graph(&g, &op, 128).is_none());
+        op.attributes.insert(
+            "activation_arithmetic".into(),
+            Attribute::String(b"q8_0".to_vec()),
+        );
+        assert!(Region::from_graph(&g, &op, 128).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn linear_offers_require_an_immutable_supported_bank_and_profitable_prefill() -> Result<()> {
+        let (mut g, id) = linear_graph();
+        let x = g.node(id).inputs()[0].unwrap();
+        let y = g.node(id).outputs()[0].unwrap();
+        let base = super::super::tests::profile();
+        let mut p = Profile {
+            linear_prefill: true,
+            ..base
+        };
+        let rows = NonZeroUsize::new(128).unwrap();
+        assert!(p.estimate_regions(&g, rows)?.is_empty());
+        bind_linear(&mut g, id);
         assert!(p.prefill_boundary().is_none());
         let mut prefill = Profile {
             min_rows: NonZeroUsize::new(2).unwrap(),

@@ -1,7 +1,7 @@
 //! Compare serial and overlapping two-request schedules on one checkpoint.
 use super::apple;
 use anyhow::{Context, Result, ensure};
-use nxrt_engine::engine::FixedResidual;
+use nxrt_engine::engine::{FixedResidual, PipelineScope};
 use nxrt_engine::{
     DeviceCompatibilityDomain, DeviceMemoryAuthority, Engine, EngineConfig, EngineDecodeBackend,
     HostMemoryAuthority, MemoryAuthorityProvider, NativeDecodeDevice, NativePluginHostResources,
@@ -31,6 +31,11 @@ struct Config {
     /// Include two independent mapped decoders under the same total Host cap.
     #[serde(default)]
     compare_replicas: bool,
+    #[serde(default)]
+    ane_linear: bool,
+    ane_tile_rows: Option<NonZeroUsize>,
+    #[cfg(feature = "ane")]
+    ane_tile_search_max: Option<NonZeroUsize>,
     #[cfg(feature = "ane")]
     id: Option<String>,
     #[cfg(feature = "ane")]
@@ -39,6 +44,15 @@ struct Config {
 }
 
 impl Config {
+    fn profile(&self, decode: bool) -> nxrt_ep_ane::prefill::Profile {
+        let mut p = apple::profile(decode);
+        p.linear_prefill = self.ane_linear;
+        if let Some(rows) = self.ane_tile_rows {
+            p.tile_rows = rows;
+        }
+        p
+    }
+
     fn prepare(&self) -> Result<Arc<nxrt_engine::PreparedModel>> {
         let mut config = EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
@@ -141,9 +155,9 @@ fn suffix(
 }
 
 struct Candidate {
-    choice: Choice,
+    choice: Option<Choice>,
     #[cfg(feature = "ane")]
-    plan: Option<nxrt_apple_placement::fleet::FleetPlan>,
+    plans: Vec<nxrt_apple_placement::fleet::FleetPlan>,
 }
 
 fn prefix(
@@ -153,7 +167,7 @@ fn prefix(
     tx: mpsc::SyncSender<Chunk>,
     rx: mpsc::Receiver<Reply>,
     ready: mpsc::Receiver<Slots>,
-) -> Result<Option<Candidate>> {
+) -> Result<Candidate> {
     let model = config.prepare()?;
     let tokenizer = model.tokenizer()?;
     let prompts = config
@@ -174,7 +188,8 @@ fn prefix(
     );
     let mut counters = None;
     let mut stage = model.open_fixed_prefix(cut, |cpu| {
-        let ep = apple::provider(cpu, apple::profile(true), None)?;
+        let ep = apple::provider(cpu, config.profile(true), None)?;
+        ep.counters().enable_timing();
         counters = Some(ep.counters());
         Ok(Arc::new(ep))
     })?;
@@ -269,7 +284,7 @@ fn prefix(
     let counters = counters.context("missing stage counters")?;
     println!(
         "{}",
-        json!({"ane":counters.snapshot(),"staged_bytes":counters.staged_bytes()})
+        json!({"ane":counters.snapshot(),"ane_timings":counters.timings(),"staged_bytes":counters.staged_bytes()})
     );
     let serial = median(&mut costs[0]);
     let parallel = median(&mut costs[1]);
@@ -290,32 +305,88 @@ fn prefix(
         "{}",
         json!({"cut":cut,"matches_whole":matches,"serial_ms":serial*1000.,"overlap_ms":parallel*1000.})
     );
-    if !matches {
-        return Ok(None);
+    // The worker layout can use the prefix only during prefill. A mismatch
+    // after a split decode must not veto this independently verified route.
+    #[cfg(feature = "ane")]
+    let mut plans = Vec::new();
+    #[cfg(feature = "ane")]
+    if let Some(id) = config.id.as_deref() {
+        let cut = NonZeroUsize::new(cut).context("empty prefix")?;
+        let mut offer = |graph: &nxrt_ir::Graph,
+                         scope: PipelineScope,
+                         profile: nxrt_ep_ane::prefill::Profile|
+         -> Result<()> {
+            let offers = profile.estimate_regions(graph, baseline.rows)?;
+            if !offers.is_empty() {
+                let prefix = Prefix {
+                    cut,
+                    offers,
+                    scope,
+                    tile_rows: profile.tile_rows,
+                };
+                plans.push(assignment(config, baseline, id, Some(prefix), true)?);
+            }
+            Ok(())
+        };
+        if matches {
+            offer(
+                stage.compiled_graph(),
+                PipelineScope::All,
+                config.profile(true),
+            )?;
+        }
+        if baseline.rows.get() > 1 {
+            // Node IDs and bank sizes belong to the graph compiled for
+            // that phase and width. Release each stage before opening another.
+            drop(stage);
+            let open = |profile| {
+                model.open_fixed_prefix(cut.get(), |cpu| {
+                    Ok(Arc::new(apple::provider(cpu, profile, None)?))
+                })
+            };
+            let base = config.profile(false);
+            let prefill = open(base)?;
+            let graph = prefill.compiled_graph();
+            let mut alternatives = std::collections::BTreeMap::<_, Vec<_>>::new();
+            let mut scopes = vec![PipelineScope::Prefill];
+            if prompts
+                .iter()
+                .any(|p| p.len() > 1 && p.len() < baseline.rows.get())
+            {
+                scopes.push(PipelineScope::Exact(baseline.rows));
+            }
+            for scope in scopes {
+                offer(graph, scope, base)?;
+                if let Some(max) = config.ane_tile_search_max {
+                    let lengths = prompts
+                        .iter()
+                        .filter(|p| scope.accepts(p.len()))
+                        .filter_map(|p| NonZeroUsize::new(p.len()))
+                        .collect::<Vec<_>>();
+                    if let Some(tile) = base.workload_prefill_tile(graph, &lengths, max)? {
+                        alternatives.entry(tile).or_default().push(scope);
+                    }
+                }
+            }
+            drop(prefill);
+            for (tile_rows, scopes) in alternatives {
+                let profile = nxrt_ep_ane::prefill::Profile { tile_rows, ..base };
+                let stage = open(profile)?;
+                for scope in scopes {
+                    offer(stage.compiled_graph(), scope, profile)?;
+                }
+            }
+        }
     }
-    Ok(Some(Candidate {
+    Ok(Candidate {
         #[cfg(feature = "ane")]
-        plan: config
-            .id
-            .as_deref()
-            .map(|id| {
-                let offers =
-                    apple::profile(true).estimate_regions(stage.compiled_graph(), baseline.rows)?;
-                assignment(
-                    config,
-                    baseline,
-                    id,
-                    Some((NonZeroUsize::new(cut).context("empty prefix")?, offers)),
-                    true,
-                )
-            })
-            .transpose()?,
-        choice: Choice {
+        plans,
+        choice: matches.then_some(Choice {
             cut,
             overlap: parallel < serial,
             seconds: serial.min(parallel),
-        },
-    }))
+        }),
+    })
 }
 
 fn median(samples: &mut [f64]) -> f64 {
@@ -343,7 +414,19 @@ fn settings(config: &Config) -> EngineConfig {
     settings
 }
 
-fn generate(engine: &mut Engine, prompt: &[u32], steps: usize, out: &mut Vec<u32>) -> Result<f64> {
+#[derive(serde::Serialize)]
+struct Timing {
+    prefill_ms: f64,
+    decode_ms: f64,
+}
+
+fn generate(
+    engine: &mut Engine,
+    prompt: &[u32],
+    steps: usize,
+    out: &mut Vec<u32>,
+) -> Result<Timing> {
+    let begin = Instant::now();
     let native = engine
         .native_decode_session_mut()
         .context("missing whole-model decoder")?;
@@ -371,7 +454,10 @@ fn generate(engine: &mut Engine, prompt: &[u32], steps: usize, out: &mut Vec<u32
             decode = Instant::now();
         }
     }
-    Ok(decode.elapsed().as_secs_f64())
+    Ok(Timing {
+        prefill_ms: decode.duration_since(begin).as_secs_f64() * 1000.,
+        decode_ms: decode.elapsed().as_secs_f64() * 1000.,
+    })
 }
 
 struct Reference {
@@ -405,7 +491,8 @@ fn whole(config: &Config) -> Result<Reference> {
         let mut predicted = [vec![], vec![]];
         let mut elapsed = 0.;
         for (prompt, out) in prompts.iter().zip(&mut predicted) {
-            elapsed += generate(&mut engine, prompt, config.decode_steps.get(), out)?;
+            elapsed +=
+                generate(&mut engine, prompt, config.decode_steps.get(), out)?.decode_ms / 1000.;
         }
         let wall = start.elapsed().as_secs_f64();
         println!(
@@ -482,12 +569,30 @@ impl MemoryAuthorityProvider for PairBudget {
     }
 }
 
-fn verify_forwards(engine: &mut Engine, cut: usize, expected: u64) -> Result<()> {
+fn expected_forwards(
+    rounds: u64,
+    total: u64,
+    scope: PipelineScope,
+    chunks: &[usize],
+) -> Result<[u64; 3]> {
+    let decode = total - rounds;
+    let mut counts = [0u64; 3];
+    counts[usize::from(scope.accepts(1))] = decode;
+    for &rows in chunks {
+        let slot = &mut counts[usize::from(scope.accepts(rows))];
+        *slot = slot
+            .checked_add(rounds)
+            .context("too many chunked forwards, reduce runs or prompt length")?;
+    }
+    Ok(counts)
+}
+
+fn verify_forwards(engine: &mut Engine, cut: usize, expected: [u64; 3]) -> Result<()> {
     let counts = engine
         .native_decode_session_mut()
         .context("missing worker")?
         .fixed_pipeline_counts();
-    let required = (cut != 0).then_some([0, expected, 0]);
+    let required = (cut != 0).then_some(expected);
     ensure!(
         counts == required,
         "cut {cut} expected whole/split/ineligible counts {required:?}, got {counts:?}. Check fixed attention and the plugin Host bindings before deploying"
@@ -504,12 +609,20 @@ fn pairs(engine: &mut Engine) -> Result<usize> {
         .fixed_pipeline_pairs())
 }
 
+#[derive(Clone, Copy)]
+struct Trial {
+    choice: Choice,
+    mean_prefill_ms: f64,
+    pairs: usize,
+    split_workers: usize,
+}
+
 fn replicas(
     config: &Config,
     reference: &Reference,
     target: EngineConfig,
     cut: usize,
-) -> Result<(Choice, usize)> {
+) -> Result<Trial> {
     let budget: Arc<dyn MemoryAuthorityProvider> = Arc::new(PairBudget {
         manager: ProcessMemoryManager::with_limits(ProcessMemoryLimits {
             host_bytes: config.host_bytes,
@@ -519,12 +632,25 @@ fn replicas(
         device: OnceLock::new(),
     });
     let steps = config.decode_steps.get();
-    let expected = config
+    let pipeline_scope = target.fixed_pipeline.as_ref().map(|p| p.scope);
+    let total = config
         .runs
         .get()
         .checked_add(1)
         .and_then(|r| r.checked_mul(steps.checked_add(1)?))
         .context("too many forwards")? as u64;
+    let expected = |engine: &mut Engine, prompt: &[u32]| {
+        let chunks = engine
+            .native_decode_session_mut()
+            .context("missing Native worker during chunk planning")?
+            .next_token_chunks(prompt, 0);
+        expected_forwards(
+            config.runs.get() as u64 + 1,
+            total,
+            pipeline_scope.unwrap_or_default(),
+            chunks.as_deref().unwrap_or(&[prompt.len()]),
+        )
+    };
     let source = Engine::prepare_model_source(
         &config.path,
         &target,
@@ -545,36 +671,39 @@ fn replicas(
     std::thread::scope(|scope| {
         let (start, requests) = mpsc::sync_channel(0);
         let (results, replies) = mpsc::sync_channel(0);
-        let worker = scope.spawn(move || -> Result<usize> {
+        let worker = scope.spawn(move || -> Result<(usize, bool)> {
             let mut remote = factory.build_worker()?;
             let prompt = remote.tokenize(&config.prompts[1])?;
             let mut warm = 0;
             for round in 0..=config.runs.get() {
                 // Let the caller report the original failure on early shutdown.
                 if requests.recv().is_err() {
-                    return Ok(0);
+                    return Ok((0, false));
                 }
                 let mut out = Vec::new();
-                generate(&mut remote, &prompt, steps, &mut out)?;
+                let timing = generate(&mut remote, &prompt, steps, &mut out)?;
                 if round == 0 {
                     warm = pairs(&mut remote)?;
                 }
-                if results.send(out).is_err() {
-                    return Ok(0);
+                if results.send((out, timing)).is_err() {
+                    return Ok((0, false));
                 }
             }
-            verify_forwards(&mut remote, cut, expected)?;
-            Ok(pairs(&mut remote)? - warm)
+            let counts = expected(&mut remote, &prompt)?;
+            verify_forwards(&mut remote, cut, counts)?;
+            Ok((pairs(&mut remote)? - warm, counts[1] > 0))
         });
         let mut warm = 0;
-        let measured = (|| -> Result<Choice> {
+        let measured = (|| -> Result<(Choice, f64, bool)> {
+            let mut prefill = Vec::new();
             let mut samples = Vec::new();
             for round in 0..=config.runs.get() {
                 let begin = Instant::now();
                 start.send(())?;
                 let mut out = Vec::new();
-                generate(&mut local, &prompt, steps, &mut out)?;
-                let predicted = [out, replies.recv()?];
+                let first = generate(&mut local, &prompt, steps, &mut out)?;
+                let (other, second) = replies.recv()?;
+                let predicted = [out, other];
                 let wall = begin.elapsed().as_secs_f64();
                 ensure!(
                     predicted == reference.tokens,
@@ -582,28 +711,44 @@ fn replicas(
                 );
                 println!(
                     "{}",
-                    json!({"round":round,"cut":cut,"replicas":true,"overlap":true,"wall_ms":wall*1000.,"predicted":predicted})
+                    json!({"round":round,"cut":cut,"replicas":true,"scope":pipeline_scope,"timings":[first,second],"overlap":true,"wall_ms":wall*1000.,"predicted":predicted})
                 );
                 if round > 0 {
+                    prefill.push((first.prefill_ms + second.prefill_ms) / 2.);
                     samples.push(wall);
                 } else {
                     warm = pairs(&mut local)?;
                 }
             }
-            verify_forwards(&mut local, cut, expected)?;
-            Ok(Choice {
-                cut,
-                overlap: true,
-                seconds: median(&mut samples),
-            })
+            let counts = expected(&mut local, &prompt)?;
+            verify_forwards(&mut local, cut, counts)?;
+            Ok((
+                Choice {
+                    cut,
+                    overlap: true,
+                    seconds: median(&mut samples),
+                },
+                median(&mut prefill),
+                counts[1] > 0,
+            ))
         })();
         drop(start);
         drop(replies);
-        let remote_pairs = worker
+        let (remote_pairs, remote_split) = worker
             .join()
             .map_err(|_| anyhow::anyhow!("replica panicked"))?
             .context("remote replica failed")?;
-        Ok((measured?, remote_pairs + (pairs(&mut local)? - warm)))
+        let (choice, mean_prefill_ms, local_split) = measured?;
+        Ok(Trial {
+            choice,
+            mean_prefill_ms,
+            split_workers: if cut == 0 {
+                0
+            } else {
+                usize::from(local_split) + usize::from(remote_split)
+            },
+            pairs: remote_pairs + (pairs(&mut local)? - warm),
+        })
     })
 }
 
@@ -612,6 +757,12 @@ pub fn run(path: &Path) -> Result<()> {
     ensure!(
         !config.cuts.is_empty() && config.cuts.len() <= 16,
         "supply 1 to 16 candidate cuts"
+    );
+    ensure!(
+        config
+            .ane_tile_rows
+            .is_none_or(|n| i32::try_from(n.get()).is_ok()),
+        "ane_tile_rows must fit a positive signed 32-bit width. Choose a smaller tile"
     );
     let margin = config.min_gain_percent.unwrap_or(3.);
     ensure!(
@@ -630,6 +781,14 @@ pub fn run(path: &Path) -> Result<()> {
         config.decode_pair_us.is_none() || config.id.is_some(),
         "decode_pair_us is a worker trial. Supply a catalog id and compare_replicas=true"
     );
+    #[cfg(feature = "ane")]
+    if let Some(max) = config.ane_tile_search_max {
+        ensure!(
+            config.id.is_some(),
+            "ane_tile_search_max needs replica trials. Set id and compare_replicas=true"
+        );
+        nxrt_ep_ane::prefill::Profile::validate_prefill_tile_limit(max)?;
+    }
     if let Some(cores) = config.cpu_cores {
         nxrt_engine::interop::set_cpu_decode_thread_budget(Some(cores.get()))
             .map_err(anyhow::Error::msg)?;
@@ -637,18 +796,18 @@ pub fn run(path: &Path) -> Result<()> {
     let reference = whole(&config)?;
     let serial = reference.serial;
     let direct = if config.compare_replicas {
-        let (parallel, _) = replicas(&config, &reference, settings(&config), 0)?;
+        let parallel = replicas(&config, &reference, settings(&config), 0)?;
         println!(
             "{}",
-            json!({"serial_whole_seconds":serial.seconds,"replica_seconds":parallel.seconds})
+            json!({"serial_whole_seconds":serial.seconds,"replica_seconds":parallel.choice.seconds,"mean_prefill_ms":parallel.mean_prefill_ms,"split_workers":parallel.split_workers,"paired_dispatches":parallel.pairs})
         );
-        choose(serial, parallel, 0.)
+        choose(serial, parallel.choice, 0.)
     } else {
         serial
     };
     let mut winner = direct;
     #[cfg(feature = "ane")]
-    let mut deployment = (direct, None);
+    let mut trials = Vec::new();
     for &candidate in &config.cuts {
         let cut = candidate.get();
         let (tx, rx) = mpsc::sync_channel(1);
@@ -662,35 +821,76 @@ pub fn run(path: &Path) -> Result<()> {
                 .map_err(|_| anyhow::anyhow!("suffix panicked"))??;
             result
         })?;
-        let Some(result) = result else { continue };
         #[cfg(feature = "ane")]
-        if let Some(mut plan) = result.plan {
+        for mut plan in result.plans {
+            let pairable = matches!(
+                plan.models[0].route,
+                nxrt_apple_placement::fleet::Route::Pipeline {
+                    scope: PipelineScope::All,
+                    ..
+                }
+            );
             let replay = |plan: &nxrt_apple_placement::fleet::FleetPlan| -> Result<_> {
                 let mut target = settings(&config);
                 plan.configure(&plan.models[0].id, &config.path, &mut target)?;
-                let (measured, pairs) = replicas(&config, &reference, target, cut)?;
+                let measured = replicas(&config, &reference, target, cut)?;
                 println!(
                     "{}",
-                    json!({"replica_cut":cut,"seconds":measured.seconds,"paired_dispatches":pairs,"candidate_plan":plan})
+                    json!({"replica_cut":cut,"seconds":measured.choice.seconds,"mean_prefill_ms":measured.mean_prefill_ms,"split_workers":measured.split_workers,"paired_dispatches":measured.pairs,"candidate_plan":plan})
                 );
-                Ok((measured, pairs))
+                Ok(measured)
             };
-            let (mut measured, _) = replay(&plan)?;
-            if let Some(wait) = config.decode_pair_us {
+            let mut measured = replay(&plan)?;
+            if measured.split_workers == 0 {
+                // No executed chunk matched this scope. Never deploy a plan
+                // whose only measured path was the whole-model fallback.
+                continue;
+            }
+            if let Some(wait) = config.decode_pair_us.filter(|_| pairable) {
                 plan.models[0].decode_pair_us = Some(wait);
-                let (paired, count) = replay(&plan)?;
-                if count > 0 && choose(measured, paired, margin).seconds < measured.seconds {
+                let paired = replay(&plan)?;
+                if paired.pairs > 0
+                    && choose(measured.choice, paired.choice, margin).seconds
+                        < measured.choice.seconds
+                {
                     measured = paired;
                 } else {
                     plan.models[0].decode_pair_us = None;
                 }
             }
-            if measured.seconds < deployment.0.seconds {
-                deployment = (measured, Some(plan));
+            // A paired dispatch must share its program. Compare an unpaired
+            // replica trial against the best shared run at the same Host cap.
+            let copies = nxrt_ep_ane::engine_count()?
+                .min(plan.models[0].workers.unwrap_or(NonZeroUsize::MIN));
+            let shared_bytes = plan.ane_weight_bytes;
+            if copies.get() > 1
+                && copies.get() <= measured.split_workers
+                && let Some(bytes) = shared_bytes.checked_mul(copies.get() as u64)
+                && bytes <= config.host_bytes
+            {
+                let paired = plan.models[0].decode_pair_us.take();
+                plan.models[0].ane_replicas = Some(copies);
+                plan.ane_weight_bytes = bytes;
+                let trial = replay(&plan).map_err(|e| {
+                    eprintln!("ANE replica trial rejected for cut {cut}, retaining shared programs: {e:#}");
+                }).ok();
+                if let Some(faster) = trial.filter(|t| {
+                    choose(measured.choice, t.choice, margin).seconds < measured.choice.seconds
+                }) {
+                    measured = faster;
+                } else {
+                    plan.models[0].decode_pair_us = paired;
+                    plan.models[0].ane_replicas = None;
+                    plan.ane_weight_bytes = shared_bytes;
+                }
             }
+            trials.push((measured, plan));
         }
-        if result.choice.seconds < winner.seconds {
-            winner = result.choice;
+        if let Some(choice) = result
+            .choice
+            .filter(|choice| choice.seconds < winner.seconds)
+        {
+            winner = choice;
         }
     }
     let selected = choose(direct, winner, margin);
@@ -700,11 +900,24 @@ pub fn run(path: &Path) -> Result<()> {
     );
     #[cfg(feature = "ane")]
     if let Some(id) = &config.id {
-        let chosen = choose(direct, deployment.0, margin);
-        let plan = if chosen.cut == 0 {
-            assignment(&config, &reference, id, None, chosen.overlap)?
+        let (chosen, plan) = if let Some(index) = deployment_index(
+            direct,
+            margin,
+            config.ane_tile_search_max.is_some(),
+            trials.iter().map(|(t, plan)| {
+                (
+                    *t,
+                    plan.models[0].ane_tile_rows == Some(config.profile(false).tile_rows),
+                )
+            }),
+        ) {
+            let (trial, plan) = trials.swap_remove(index);
+            (trial.choice, plan)
         } else {
-            deployment.1.context("missing measured pipeline plan")?
+            (
+                direct,
+                assignment(&config, &reference, id, None, direct.overlap)?,
+            )
         };
         plan.validate()?;
         println!("{}", json!({"deployment":chosen}));
@@ -714,18 +927,28 @@ pub fn run(path: &Path) -> Result<()> {
 }
 
 #[cfg(feature = "ane")]
+struct Prefix {
+    tile_rows: NonZeroUsize,
+    cut: NonZeroUsize,
+    offers: Vec<nxrt_ep_ane::prefill::RegionEstimate>,
+    scope: PipelineScope,
+}
+
+#[cfg(feature = "ane")]
 fn assignment(
     config: &Config,
     reference: &Reference,
     id: &str,
-    prefix: Option<(NonZeroUsize, Vec<nxrt_ep_ane::prefill::RegionEstimate>)>,
+    prefix: Option<Prefix>,
     concurrent: bool,
 ) -> Result<nxrt_apple_placement::fleet::FleetPlan> {
     use nxrt_apple_placement::fleet::{Assignment, FleetPlan, Regions, Route};
-    let profile = apple::profile(true);
     let mut bytes = 0u64;
-    let split = prefix.is_some();
-    let route = if let Some((cut, offers)) = prefix {
+    let tile = prefix.as_ref().map(|p| p.tile_rows);
+    let route = if let Some(Prefix {
+        cut, offers, scope, ..
+    }) = prefix
+    {
         let mut regions = Vec::new();
         for offer in offers {
             bytes = bytes
@@ -734,7 +957,7 @@ fn assignment(
             regions.push((offer.node.0, offer.weight_bytes));
         }
         Route::Pipeline {
-            prefill_only: false,
+            scope,
             cut,
             regions: Regions(regions),
         }
@@ -755,9 +978,11 @@ fn assignment(
             context: config.context,
             prompt_rows: reference.rows,
             ane_blockwise: false,
-            ane_linear: split && profile.linear_prefill,
-            ane_direct_input: split,
-            ane_tile_rows: split.then_some(profile.tile_rows),
+            ane_linear: tile.is_some() && config.ane_linear,
+            ane_direct_input: tile.is_some(),
+            ane_tile_rows: tile,
+            ane_prefill_widths: vec![],
+            ane_replicas: None,
             decode_pair_us: None,
             workers: NonZeroUsize::new(if concurrent { 2 } else { 1 }),
             route,
@@ -765,13 +990,173 @@ fn assignment(
     })
 }
 
-// Apply the margin once against unsplit execution, never between adjacent cuts.
+// Apply the whole-model gate first. Compare against the fastest eligible
+// trial in each dimension so a chain of small differences cannot drift
+// outside the wall-time window.
+#[cfg(feature = "ane")]
+fn deployment_index(
+    direct: Choice,
+    margin: f64,
+    search: bool,
+    trials: impl Iterator<Item = (Trial, bool)> + Clone,
+) -> Option<usize> {
+    let eligible = trials
+        .enumerate()
+        .filter(|(_, (t, _))| choose(direct, t.choice, margin).cut != 0);
+    let wall = |(_, (t, _)): &(usize, (Trial, bool))| t.choice.seconds;
+    let fastest = eligible
+        .clone()
+        .min_by(|a, b| wall(a).total_cmp(&wall(b)))?;
+    if !search {
+        return Some(fastest.0);
+    }
+    let ratio = 1. - margin / 100.;
+    let close = eligible.filter(|t| wall(t) * ratio <= wall(&fastest));
+    let prefill = close
+        .clone()
+        .map(|(_, (t, _))| t.mean_prefill_ms)
+        .fold(f64::INFINITY, f64::min);
+    close
+        .filter(|(_, (t, _))| t.mean_prefill_ms * ratio <= prefill)
+        .min_by(|(_, (a, configured_a)), (_, (b, configured_b))| {
+            configured_b
+                .cmp(configured_a)
+                .then_with(|| a.choice.seconds.total_cmp(&b.choice.seconds))
+        })
+        .map(|(index, _)| index)
+}
+
+#[cfg(feature = "ane")]
+#[test]
+fn tile_search_breaks_wall_time_ties_by_prefill_then_configured_width() {
+    let choice = |cut, seconds| Choice {
+        cut,
+        seconds,
+        overlap: true,
+    };
+    let trial = |seconds, mean_prefill_ms, configured| {
+        (
+            Trial {
+                choice: choice(1, seconds),
+                mean_prefill_ms,
+                pairs: 0,
+                split_workers: 2,
+            },
+            configured,
+        )
+    };
+    let trials = [
+        trial(249.08, 127.59, true),
+        trial(249.8, 115.38, true),
+        trial(248.28, 114.86, false),
+        trial(260., 90., false),
+    ];
+    let pick = |seconds, margin, search| {
+        deployment_index(choice(0, seconds), margin, search, trials.iter().copied())
+    };
+    assert_eq!(pick(302.9, 3., true), Some(1));
+    assert_eq!(pick(302.9, 0., true), Some(2));
+    assert_eq!(pick(302.9, 3., false), Some(2));
+    assert_eq!(pick(256., 3., true), Some(2));
+    assert_eq!(pick(255., 3., true), None);
+}
+
 fn choose(direct: Choice, candidate: Choice, margin: f64) -> Choice {
     if candidate.seconds < direct.seconds * (1. - margin / 100.) {
         candidate
     } else {
         direct
     }
+}
+
+#[test]
+fn verify_each_workers_phase_counts_including_warmup() {
+    assert_eq!(
+        expected_forwards(6, 36, PipelineScope::All, &[20]).unwrap(),
+        [0, 36, 0]
+    );
+    assert_eq!(
+        expected_forwards(6, 36, PipelineScope::Prefill, &[20]).unwrap(),
+        [30, 6, 0]
+    );
+    let exact = PipelineScope::Exact(NonZeroUsize::new(20).unwrap());
+    assert_eq!(expected_forwards(6, 36, exact, &[20]).unwrap(), [30, 6, 0]);
+    assert_eq!(expected_forwards(6, 36, exact, &[3]).unwrap(), [36, 0, 0]);
+    assert_eq!(
+        expected_forwards(6, 36, PipelineScope::Prefill, &[64, 32, 1]).unwrap(),
+        [36, 12, 0]
+    );
+    assert_eq!(
+        expected_forwards(6, 36, exact, &[20, 1]).unwrap(),
+        [36, 6, 0]
+    );
+    // The peer of a long request can have a single-token prompt.
+    assert_eq!(
+        expected_forwards(6, 36, PipelineScope::Prefill, &[1]).unwrap(),
+        [36, 0, 0]
+    );
+}
+
+#[cfg(feature = "ane")]
+#[test]
+fn export_preserves_the_priced_phase_and_its_banks() -> Result<()> {
+    use nxrt_apple_placement::fleet::Route;
+    let config: Config = serde_json::from_value(json!({
+        "path":std::env::current_exe()?, "library":"unused",
+        "host_bytes":1048576, "context":512, "prompts":["first","second"],
+        "decode_steps":5, "runs":3, "cuts":[2], "ane_linear":true,"ane_tile_rows":192
+    }))?;
+    let reference = Reference {
+        serial: Choice {
+            cut: 0,
+            overlap: false,
+            seconds: 1.,
+        },
+        tokens: Default::default(),
+        identity: Some([1; 32]),
+        rows: NonZeroUsize::new(192).unwrap(),
+    };
+    for (scope, node) in [
+        (PipelineScope::All, 4),
+        (PipelineScope::Prefill, 7),
+        (PipelineScope::Exact(reference.rows), 7),
+    ] {
+        let profile = config.profile(scope.accepts(1));
+        assert_eq!(profile.min_rows.get(), if scope.accepts(1) { 1 } else { 2 });
+        let tile_rows = NonZeroUsize::new(160).unwrap();
+        let prefix = Prefix {
+            tile_rows,
+            cut: NonZeroUsize::new(2).unwrap(),
+            offers: vec![nxrt_ep_ane::prefill::RegionEstimate {
+                node: nxrt_ir::NodeId(node),
+                weight_bytes: NonZeroUsize::new(4096).unwrap(),
+                prefill_saved_us: 8.,
+                decode_saved_us: 0.,
+            }],
+            scope,
+        };
+        let plan = assignment(&config, &reference, "test", Some(prefix), true)?;
+        plan.validate()?;
+        let m = &plan.models[0];
+        assert!(m.ane_linear);
+        assert_eq!(m.ane_tile_rows, Some(tile_rows));
+        assert!(m.decode_pair_us.is_none());
+        let Route::Pipeline {
+            scope: actual,
+            regions,
+            ..
+        } = &m.route
+        else {
+            panic!("missing pipeline")
+        };
+        assert_eq!(*actual, scope);
+        assert_eq!(regions.0[0].0, node);
+    }
+    let direct = assignment(&config, &reference, "test", None, true)?;
+    direct.validate()?;
+    assert!(!direct.models[0].ane_linear);
+    assert_eq!(direct.models[0].ane_tile_rows, None);
+    Ok(())
 }
 
 #[test]

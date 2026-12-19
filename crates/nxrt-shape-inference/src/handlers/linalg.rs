@@ -156,16 +156,68 @@ fn validate_projection_residual(
     shape: &[DimExpr],
     slot: usize,
 ) -> Result<(), ShapeInferError> {
-    if ctx.node.inputs().len() != projection_arity(ctx, slot + 1)?
+    let linear = ctx.node.op_type == "BlockQuantizedMatMulResidual";
+    let base = if linear && let Some(gate) = ctx.node.attr("input_head_gate") {
+        let heads = packed_positive_i64_attr(ctx, "input_heads")?;
+        if gate.as_int() != Some(1)
+            || ctx.node.attr("input_attention_opset").is_some()
+            || shape.len() != 3
+            || ctx.node.inputs().get(3).copied().flatten().is_none()
+            || ctx.input_dtype(3).is_some_and(|t| t != DataType::Float32)
+            || ctx
+                .input_shape(0)
+                .and_then(|s| s.last())
+                .and_then(|d| d.as_const())
+                .is_some_and(|k| k % heads != 0)
+            || ctx.input_shape(3).is_some_and(|s| {
+                s.len() != 4
+                || s[2].as_const().is_some_and(|n| n != heads)
+                || s[3].as_const().is_some_and(|d| d != 1)
+                || s[..2].iter().zip(shape).any(
+                    |(a, b)| matches!((a.as_const(), b.as_const()), (Some(x), Some(y)) if x != y),
+                )
+            })
+        {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: "expected a Float32 head gate [batch, sequence, input_heads, 1] with input_heads dividing the activation width".into(),
+            });
+        }
+        4
+    } else if linear && let Some(opset) = ctx.node.attr("input_attention_opset") {
+        if !matches!(opset.as_int(), Some(23..))
+            || shape.len() != 3
+            || ctx.node.inputs().len() != 6
+            || ctx.node.inputs()[3..].iter().any(Option::is_none)
+            || ctx
+                .node
+                .attr("input_heads")
+                .and_then(Attribute::as_int)
+                .is_none_or(|h| h <= 0)
+            || [3, 4].into_iter().any(|i| {
+                ctx.input_dtype(i).is_some_and(|d| d != DataType::Float32)
+                    || ctx.input_shape(i).is_some_and(|s| s.len() != 4)
+            })
+            || ctx.input_dtype(5).is_some_and(|d| d != DataType::Bool)
+        {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: "expected a rank-three activation with input_heads, rank-four Float32 key and value and a boolean attention mask".into(),
+            });
+        }
+        6
+    } else {
+        slot + 1
+    };
+    if ctx.node.inputs().len() != projection_arity(ctx, base)?
         || ctx.node.inputs()[slot].is_none()
         || dtype != DataType::Float32
         || ctx.input_dtype(slot).is_some_and(|d| d != dtype)
         || ctx.input_shape(slot).is_some_and(|skip| {
             skip.len() != shape.len()
-                || skip
-                    .iter()
-                    .zip(shape)
-                    .any(|(a, b)| matches!((a.as_const(),b.as_const()),(Some(x),Some(y)) if x!=y))
+                || skip.iter().zip(shape).any(
+                    |(a, b)| matches!((a.as_const(), b.as_const()), (Some(x), Some(y)) if x != y),
+                )
         })
     {
         return Err(ShapeInferError::Invalid {
@@ -476,6 +528,33 @@ fn packed_quantized_shortconv(ctx: &mut InferenceContext) -> Result<(), ShapeInf
             detail: format!("when has_out_proj=0, N_out ({n_out}) must equal H ({h})"),
         });
     }
+    let expected_banks = if has_out_proj { 2 } else { 1 };
+    validate_fused_packed_metadata(ctx, expected_banks)?;
+    require_u8_weight_slot(ctx, 1)?;
+    if has_out_proj {
+        require_u8_weight_slot(ctx, 4)?;
+    }
+
+    shortconv_outputs(ctx, k, h, n_out, conv_kernel)
+}
+
+fn gated_causal_conv(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let h = packed_positive_i64_attr(ctx, "H")?;
+    let kernel = packed_positive_i64_attr(ctx, "conv_kernel")?;
+    let k = h.checked_mul(3).ok_or_else(|| ShapeInferError::Invalid {
+        op: ctx.node.op_type.clone(),
+        detail: "three gate widths overflow i64".into(),
+    })?;
+    shortconv_outputs(ctx, k, h, h, kernel)
+}
+
+fn shortconv_outputs(
+    ctx: &mut InferenceContext,
+    k: i64,
+    h: i64,
+    n_out: i64,
+    conv_kernel: i64,
+) -> Result<(), ShapeInferError> {
     let raw_dil = match ctx.node.attr("dilation") {
         None => 1,
         Some(Attribute::Int(v)) => *v,
@@ -498,13 +577,6 @@ fn packed_quantized_shortconv(ctx: &mut InferenceContext) -> Result<(), ShapeInf
             op: ctx.node.op_type.clone(),
             detail,
         })?;
-    let expected_banks = if has_out_proj { 2 } else { 1 };
-    validate_fused_packed_metadata(ctx, expected_banks)?;
-    require_u8_weight_slot(ctx, 1)?;
-    if has_out_proj {
-        require_u8_weight_slot(ctx, 4)?;
-    }
-
     let (Some(x_shape), Some(dtype)) = (
         ctx.input_shape(0).map(<[DimExpr]>::to_vec),
         ctx.input_dtype(0),
@@ -516,7 +588,7 @@ fn packed_quantized_shortconv(ctx: &mut InferenceContext) -> Result<(), ShapeInf
             op: ctx.node.op_type.clone(),
             index: 0,
             rank: x_shape.len(),
-            detail: "BlockQuantizedShortConv activation must have rank 3 [B, S, K]".into(),
+            detail: "short convolution activation must have rank 3 [B, S, K]".into(),
         });
     }
     if let Some(actual_k) = x_shape[2].as_const()
@@ -2008,6 +2080,12 @@ pub fn register(reg: &mut InferenceRegistry) {
         "BlockQuantizedShortConv",
         1,
         packed_quantized_shortconv,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        "GatedCausalConvWithState",
+        1,
+        gated_causal_conv,
     );
     reg.register(
         "pkg.nxrt._private",

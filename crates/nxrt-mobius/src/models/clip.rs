@@ -61,6 +61,8 @@ pub struct LayerWeights {
     pub q_norm: Option<NormWeights>,
     pub k_norm: Option<NormWeights>,
     pub attention_output: LinearWeights,
+    pub attention_post_norm: Option<NormWeights>,
+    pub ffn_post_norm: Option<NormWeights>,
     pub ls1: Option<String>,
     pub norm2: NormWeights,
     pub ffn: FfnWeights,
@@ -136,7 +138,8 @@ pub enum VisionProjector {
     /// Covers Gemma 3, Gemma 3nV, Gemma 4V, Gemma 4UV.
     AvgPool2dLinear {
         kernel_size: usize,
-        norm: NormWeights,
+        /// None uses sqrt(width) scaling followed by unit RMS normalization.
+        norm: Option<NormWeights>,
         projection: LinearWeights,
         transpose_projection: bool,
     },
@@ -182,6 +185,9 @@ pub enum VisionProjector {
 
 #[derive(Clone, Debug)]
 pub struct ClipDefinition {
+    /// Projection weight to scalar input min/max and output min/max keys.
+    pub bounds: BTreeMap<String, [String; 4]>,
+    pub normalize_values: bool,
     pub image_size: usize,
     pub patch_size: usize,
     pub hidden: usize,
@@ -285,6 +291,16 @@ fn validate_linear(
         "affine weight must be a rank-two [output,input] matrix",
     )?;
     used.insert(w.weight.clone());
+    if let Some(bounds) = d.bounds.get(&w.weight) {
+        for key in bounds {
+            require(
+                key,
+                shape(d, key)? == [1],
+                "linear clipping requires one scalar per bound",
+            )?;
+            used.insert(key.clone());
+        }
+    }
     if let Some(bias) = &w.bias {
         require(
             bias,
@@ -472,6 +488,12 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
     for layer in &d.layers {
         validate_norm(&d, &layer.norm1, d.hidden, &mut used)?;
         validate_norm(&d, &layer.norm2, d.hidden, &mut used)?;
+        for norm in [&layer.attention_post_norm, &layer.ffn_post_norm]
+            .into_iter()
+            .flatten()
+        {
+            validate_norm(&d, norm, d.hidden, &mut used)?;
+        }
         match &layer.attention {
             AttentionWeights::Separate { query, key, value } => {
                 for w in [query, key, value] {
@@ -597,36 +619,38 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
             let k = (*kernel_size).max(1);
             require(
                 "avg_pool_kernel",
-                grid.is_multiple_of(k),
-                "patch grid must be divisible by AvgPool2d kernel_size",
+                grid >= k && (norm.is_none() || grid.is_multiple_of(k)),
+                "AvgPool2d needs a complete window and weighted projectors require divisible grids",
             )?;
-            validate_norm(&d, norm, trunk_out_width, &mut used)?;
-            let dims = shape(&d, &projection.weight)?;
-            require(
-                &projection.weight,
-                dims.len() == 2,
-                "AvgPool2d projection weight must be rank-2",
-            )?;
-            used.insert(projection.weight.clone());
+            if let Some(norm) = norm {
+                validate_norm(&d, norm, trunk_out_width, &mut used)?;
+            }
             let (proj, inp) = if *transpose_projection {
+                let dims = shape(&d, &projection.weight)?;
+                require(
+                    &projection.weight,
+                    dims.len() == 2,
+                    "AvgPool2d projection weight must be rank-2",
+                )?;
+                used.insert(projection.weight.clone());
+                if let Some(bias) = &projection.bias {
+                    require(
+                        bias,
+                        shape(&d, bias)? == [dims[1]],
+                        "AvgPool2d projection bias must match resolved output width",
+                    )?;
+                    used.insert(bias.clone());
+                }
                 (dims[1], dims[0])
             } else {
-                (dims[0], dims[1])
+                validate_linear(&d, projection, &mut used)?
             };
-            if let Some(bias) = &projection.bias {
-                require(
-                    bias,
-                    shape(&d, bias)? == [proj],
-                    "AvgPool2d projection bias must match resolved output width",
-                )?;
-                used.insert(bias.clone());
-            }
             require(
                 &projection.weight,
                 inp == trunk_out_width,
                 "AvgPool2d projector input width mismatch",
             )?;
-            (patches / (k * k), proj)
+            ((grid / k) * (grid / k), proj)
         }
         VisionProjector::SingleLinear {
             spatial_merge,
@@ -874,10 +898,40 @@ fn parameter(d: &ClipDefinition, key: &str) -> Result<Parameter> {
         .ok_or_else(|| bad(key, "validated parameter binding is absent"))
 }
 fn affine_module(d: &ClipDefinition, w: &LinearWeights) -> Result<Linear> {
-    Linear::new(
+    let linear = Linear::new(
         parameter(d, &w.weight)?,
         w.bias.as_ref().map(|n| parameter(d, n)).transpose()?,
         DataType::Float32,
+    )?;
+    Ok(match d.bounds.get(&w.weight) {
+        Some([input_min, input_max, output_min, output_max]) => linear.with_bounds([
+            parameter(d, input_min)?,
+            parameter(d, input_max)?,
+            parameter(d, output_min)?,
+            parameter(d, output_max)?,
+        ]),
+        None => linear,
+    })
+}
+
+fn unit_rms(op: &mut OpBuilder<'_>, x: Value, width: usize, epsilon: f32) -> Result<Value> {
+    op.check_inline_budget(
+        width
+            .checked_mul(4)
+            .ok_or_else(|| bad("RMSNormalization", "scale size overflow"))?,
+    )?;
+    let scale = TensorData::from_raw(
+        DataType::Float32,
+        vec![width],
+        1f32.to_le_bytes().repeat(width),
+    );
+    op.onnx(
+        "RMSNormalization",
+        &[(&x).into(), Input::Tensor(&scale)],
+        &[
+            ("axis", Attribute::Int(-1)),
+            ("epsilon", Attribute::Float(epsilon)),
+        ],
     )
 }
 
@@ -1303,6 +1357,7 @@ enum AttnProj {
 
 #[derive(Clone)]
 struct ClipAttention {
+    value_epsilon: Option<f32>,
     proj: AttnProj,
     q_norm: Option<(NormLayer, bool)>,
     k_norm: Option<(NormLayer, bool)>,
@@ -1383,7 +1438,10 @@ impl ClipAttention {
             q = apply_vision_rope(op, &q, cos, sin, self.width, neox)?;
             k = apply_vision_rope(op, &k, cos, sin, self.width, neox)?;
         }
-        let v = op.reshape_to(&v, &[0, -1, self.heads, self.width])?;
+        let mut v = op.reshape_to(&v, &[0, -1, self.heads, self.width])?;
+        if let Some(eps) = self.value_epsilon {
+            v = unit_rms(op, v, self.width as usize, eps)?;
+        }
         let v = op.transpose(&v, &[0, 2, 1, 3])?;
         let context = if symbolic_grid {
             op.onnx(
@@ -1458,6 +1516,8 @@ impl BlockFfn {
 
 #[derive(Clone)]
 struct ClipBlock {
+    attention_post_norm: Option<NormLayer>,
+    ffn_post_norm: Option<NormLayer>,
     norm1: NormLayer,
     attention: ClipAttention,
     ls1: Option<Parameter>,
@@ -1479,6 +1539,9 @@ impl ClipBlock {
         let mut attended =
             self.attention
                 .forward(op, normalized, rope, visibility, symbolic_grid)?;
+        if let Some(norm) = &self.attention_post_norm {
+            attended = norm.forward(op, attended)?;
+        }
         if let Some(ls1) = &self.ls1 {
             let s = nn::read_parameter(op, ls1, DataType::Float32)?;
             attended = op.mul(&attended, &s)?;
@@ -1486,6 +1549,9 @@ impl ClipBlock {
         let residual = op.add(&input, &attended)?;
         let normalized = self.norm2.forward(op, residual.clone())?;
         let mut projected = self.ffn.forward(op, normalized)?;
+        if let Some(norm) = &self.ffn_post_norm {
+            projected = norm.forward(op, projected)?;
+        }
         if let Some(ls2) = &self.ls2 {
             let s = nn::read_parameter(op, ls2, DataType::Float32)?;
             projected = op.mul(&projected, &s)?;
@@ -1718,55 +1784,39 @@ impl ClipEncoder {
             PosModule::Separable2D { param } => {
                 let tbl = nn::read_parameter(op, param, DataType::Float32)?;
                 let pshape = param.binding().logical_shape.as_slice();
+                // Both axes are contiguous banks. Index each distinct coordinate
+                // once, then broadcast instead of gathering two full tables.
                 let side = if pshape.len() == 3 {
-                    pshape[1] as i64
+                    pshape[1]
                 } else {
-                    (pshape[0] / 2) as i64
+                    pshape[0] / 2
                 };
-                let tbl3 = op.reshape_to(&tbl, &[2, side, self.hidden])?;
-                let tbl_x = op.onnx(
-                    "Gather",
-                    &[Input::Value(&tbl3), Input::I64(0)],
-                    &[("axis", Attribute::Int(0))],
-                )?;
-                let tbl_y = op.onnx(
-                    "Gather",
-                    &[Input::Value(&tbl3), Input::I64(1)],
-                    &[("axis", Attribute::Int(0))],
-                )?;
-                let needed = n_patches
-                    .checked_mul(16)
-                    .ok_or_else(|| bad("positions", "separable 2D position table overflow"))?;
-                op.check_inline_budget(needed)?;
-                let mut px = Vec::with_capacity(n_patches);
-                let mut py = Vec::with_capacity(n_patches);
-                for r in 0..self.grid.height {
-                    for c in 0..self.grid.width {
-                        px.push(c as i64);
-                        py.push(r as i64);
-                    }
-                }
-                let idx_x = op.constant(&TensorData::from_raw(
-                    DataType::Int64,
-                    vec![n_patches],
-                    px.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                ))?;
-                let idx_y = op.constant(&TensorData::from_raw(
-                    DataType::Int64,
-                    vec![n_patches],
-                    py.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                ))?;
-                let ex = op.onnx(
-                    "Gather",
-                    &[Input::Value(&tbl_x), Input::Value(&idx_x)],
-                    &[("axis", Attribute::Int(0))],
-                )?;
-                let ey = op.onnx(
-                    "Gather",
-                    &[Input::Value(&tbl_y), Input::Value(&idx_y)],
-                    &[("axis", Attribute::Int(0))],
-                )?;
-                let pos = op.add(&ex, &ey)?;
+                let rows = side
+                    .checked_mul(2)
+                    .and_then(|v| i64::try_from(v).ok())
+                    .ok_or_else(|| bad("positions", "separable table row count exceeds i64"))?;
+                let table = op.reshape_to(&tbl, &[rows, self.hidden])?;
+                let mut axis = |base: i64, len: usize| {
+                    let ids = op.onnx(
+                        "Range",
+                        &[
+                            Input::I64(base),
+                            Input::I64(base + len as i64),
+                            Input::I64(1),
+                        ],
+                        &[],
+                    )?;
+                    op.onnx(
+                        "Gather",
+                        &[(&table).into(), (&ids).into()],
+                        &[("axis", Attribute::Int(0))],
+                    )
+                };
+                let x = axis(0, self.grid.width)?;
+                let y = axis(rows / 2, self.grid.height)?;
+                let y = op.reshape_to(&y, &[self.grid.height as i64, 1, self.hidden])?;
+                let pos = op.add(&x, &y)?;
+                let pos = op.reshape_to(&pos, &[n_patches as i64, self.hidden])?;
                 op.add(&combined, &pos)?
             }
         };
@@ -2001,7 +2051,8 @@ enum ProjectorModule {
         kernel_size: usize,
         grid: usize,
         in_channels: usize,
-        norm: NormLayer,
+        norm: Option<NormLayer>,
+        epsilon: f32,
         projection: AvgPoolProj,
     },
     SingleLinear {
@@ -2087,6 +2138,7 @@ impl ProjectorModule {
                 grid,
                 in_channels,
                 norm,
+                epsilon,
                 projection,
             } => {
                 let g = *grid as i64;
@@ -2108,7 +2160,14 @@ impl ProjectorModule {
                 };
                 let nhwc = op.transpose(&pooled, &[0, 2, 3, 1])?;
                 let flat = op.reshape_to(&nhwc, &[0, (g / k) * (g / k), c])?;
-                let normed = norm.forward(op, flat)?;
+                let normed = match norm {
+                    Some(norm) => norm.forward(op, flat)?,
+                    None => {
+                        let scaled =
+                            op.onnx("Mul", &[(&flat).into(), Input::F32((c as f32).sqrt())], &[])?;
+                        unit_rms(op, scaled, *in_channels, *epsilon)?
+                    }
+                };
                 match projection {
                     AvgPoolProj::Standard(linear) => linear.forward(op, normed),
                     AvgPoolProj::Transposed { weight, bias } => {
@@ -2431,7 +2490,18 @@ impl ClipModel {
             };
             blocks.push(ClipBlock {
                 norm1: NormLayer::new(d, &layer.norm1, d.epsilon)?,
+                attention_post_norm: layer
+                    .attention_post_norm
+                    .as_ref()
+                    .map(|w| NormLayer::new(d, w, d.epsilon))
+                    .transpose()?,
+                ffn_post_norm: layer
+                    .ffn_post_norm
+                    .as_ref()
+                    .map(|w| NormLayer::new(d, w, d.epsilon))
+                    .transpose()?,
                 attention: ClipAttention {
+                    value_epsilon: d.normalize_values.then_some(d.epsilon),
                     proj,
                     q_norm,
                     k_norm,
@@ -2499,7 +2569,11 @@ impl ClipModel {
                     kernel_size: (*kernel_size).max(1),
                     grid,
                     in_channels,
-                    norm: NormLayer::new(d, norm, d.projector_epsilon)?,
+                    norm: norm
+                        .as_ref()
+                        .map(|w| NormLayer::new(d, w, d.projector_epsilon))
+                        .transpose()?,
+                    epsilon: d.projector_epsilon,
                     projection: proj_mod,
                 }
             }

@@ -24,6 +24,28 @@ file, device options, program sharing checks and binding to engine policies.
    on the primary path, subject to the caller's admission policy. All routes
    use the caller's KV and append journal.
 
+## Concurrent ANE programs
+
+The ANE EP queries the engine count from AppleNeuralEngine. macOS assigns
+physical engines. A program loaded once serializes synchronous evaluations
+through the binding even when workers use separate IOSurfaces. Different
+layers and independent models can already execute concurrently.
+
+With `compare_replicas` and a catalog `id`, `--pipeline-plan` also tests
+independently loaded programs when multiple workers actually execute the
+split and multiple engines are present. It checks each worker's forward
+counts against the Native chunk plan and compares greedy tokens with whole
+Drift. The independent trial must beat the shared candidate by the configured
+margin. The winner still competes with whole Drift.
+
+A pipeline assignment with `"workers": 2, "ane_replicas": 2` reserves two
+sets of compiled weights and counts both sets against any region limit.
+Original mappings and per-worker input/output handling are unchanged. The
+adapter assigns a pool at worker attachment. Omit `ane_replicas` to share
+one set, which is required for `decode_pair_us`. Recalibrate before moving
+a replicated plan to a host with fewer engines. A single serial request
+does not automatically split across engines.
+
 ## Joint calibration across decoder architectures
 
 Set `dynamic_attention: true` on a serving-probe model whose decoder
@@ -87,21 +109,59 @@ plan["drift_search"].update(split_probes=1, max_candidates=2)
 
 With `include_split`, `require_drift_decode` and `whole_reference` enabled,
 `split_probes` picks up to that many models for separate full prefill
-trials. Each trial leaves all peers on whole Drift. The search ranks
-eligible models by median warm Drift prefill time per schedule, averaged
+trials. Each trial leaves all peers on whole Drift. In each warm round
+the search prices a model's prefill time plus the portion of its
+`first_token_cost` and `completion_cost` that removing prefill could save.
+For each target, multiply the smaller of the latency excess and the
+prefill duration by `weight_percent / 100`. Decode gaps do not include
+prefill. Without these costs the price equals prefill time.
+
+The search takes the median price per schedule and averages those medians
 with `arrival_mix` weights or equal weights. Ties follow `eligible` order.
-Inspect `ranked_prefill_ms` for model indices and scores. A large prefill
-time indicates work that might move. Only measured joint latency and
-prediction checks decide which plan to export.
+Inspect `ranked_prefill_cost_ms` for the shortlist order and
+`ranked_prefill_ms` for the raw duration ranking. The price estimates
+which work is worth testing. Measured joint latency, setup charges,
+admission limits and prediction checks still decide which plan to export.
 
 The planner reserves room for the largest possible set of selected
 models' tile, staging and weight variants before loading any checkpoint.
 Explicit layer cuts and guards keep their own candidate slots. Use the
-default exhaustive mode for weighted guard prompts or to test multiple
-full splits together. A shortlist can miss a faster combination.
+default exhaustive mode for weighted guard prompts or to cover every
+combination. A shortlist can miss a faster combination.
+
+### Bounded joint prefill search
+
+To test shared use after measuring independent handoffs, add a positive
+`joint_split_probes` budget. With three eligible fixed-attention models
+and no variants or retries, the following reserves one whole reference,
+three independent splits, two pairs and one triple.
+
+```python
+plan["drift_search"].update(
+    split_probes=3, joint_split_probes=3, max_candidates=7,
+)
+```
+
+Each round extends the lowest-cost successful placement of the previous
+size. The next model choices follow independent **fleet** scores including
+setup charges and latency costs. Only the best measured variant per model
+participates. Look for `joint_split_anchor` and `additional_split`. The
+probe carries the chosen tile and input options into the new trial, then
+replans residency under the shared byte and region limits. It measures
+the combined workload and checks the whole reference again. An independent
+score never authorizes a combined route.
+
+For a shortlist of n eligible models reserve up to the smaller of
+`joint_split_probes` and n(n−1)/2 extra candidates. The budget counts
+attempts, including rejected combinations. Failed trials, retries with a
+different fleet limit, guarded routes and pipeline cuts cannot seed a
+combination. Joint trials do not spawn variants or retries. Calibration
+pruning stays off for full splits in this mode so slower owners remain
+available for combinations. Omit the field for independent trials only.
 
 Set `drift_search.split_retries` to a positive count to retry a shortlisted
-split when its own predictions differ from whole Drift. Reserve that many
+split when its own predictions differ from whole Drift or ANE denies a
+program load due to resource pressure. Reserve that many
 extra candidates per split variant, including proposed tiles. For example,
 one whole reference and one split with two retries need `max_candidates=4`,
 or 7 with an additional tile. Each retry targets half the funded region
@@ -137,14 +197,36 @@ Each cut gets fresh admission. The prefix uses Host and ANE for prefill,
 while Drift runs the suffix and all decode steps. The normal prediction
 checks, latency limits and pipeline gain threshold apply before export.
 
-To probe one additional tile width per shortlisted split variant, set
-`plan["models"][0]["ane_tile_search_max"] = 256` and increase
-`max_candidates` by one per such variant. Use a positive multiple of 32
-within signed 32-bit range, fixed attention, positive decode steps and
-`split_probes`. Omit `ane_tile_candidates` for that model.
+To search tile widths for a shortlisted split, set
+`plan["models"][0]["ane_tile_search_max"] = 256`. Use a positive multiple
+of 32 within signed 32-bit range, fixed attention, positive decode steps
+and `split_probes`. Omit `ane_tile_candidates` for that model.
 
-The ANE provider finds aligned widths that trade fewer launches against
-less padding, preferring smaller widths on ties. For example, a 480-token
+By default the search measures at most one extra width per split variant.
+Set `ane_tile_probes` above one to measure more widths when
+dispatch count and padding alone are poor predictors of device throughput.
+Reserve that many extra candidates per variant in `max_candidates`, including
+the associated retries and prefix trials. For example, a whole reference,
+one eligible split and three extra widths need five slots without retries
+or prefix trials.
+
+For a budget that only fits the whole reference and one split, set
+`ane_tile_probes` to zero alongside `ane_tile_search_max`. The provider
+uses the token count measured by the whole reference to pick one width
+before opening the split. It only replaces the baseline when neither
+launch count nor padded work increases and at least one decreases.
+It prefers fewer launches and keeps the same width for all variants
+of the split. For example, 150 tokens at a baseline of 128 rows can use
+one 150-row launch instead of two launches totaling 160 rows. Inspect
+`tile_choice_model` for the decision. Admission and replay still apply,
+but the baseline width is not separately measured in this mode.
+
+When the prompt fits under the cap, the provider considers its exact
+length for a single launch. This width is fixed for the calibrated plan.
+A new width can incur cold compilation cost. Admission still requires
+each selected projection to fit a dense output surface at that width.
+For multiple launches the provider searches multiples of 32 and prefers
+smaller widths on ties. For example, a 480-token
 prompt takes two launches at both 256 and 288 rows. The former executes
 256 + 256 rows and the latter executes 288 + 192. The configured baseline
 remains eligible even above the cap.
@@ -153,10 +235,19 @@ For each candidate width the probe re-estimates the optimized graph and
 reruns shared residency planning with the same traffic, setup costs and
 capacity limits. A cheaper dispatch schedule can admit regions even if
 the baseline funded none. Inspect `tile_probe_model` for the predicted
-fleet savings and region counts. Only the largest strict improvement
-gets a new session, fresh admission, workload measurement and prediction
-checks. The original optimized graph can differ from the rebuilt graph,
-so estimates alone cannot determine end-to-end latency.
+fleet savings and region counts. Only strict improvements reach the
+shortlist, ranked by predicted fleet savings with narrower tiles first
+on ties. Each shortlisted width gets a new session, fresh admission,
+workload measurement and prediction checks.
+
+For example, 460 tokens with a 128-row baseline, a 480-row cap and
+three probes can try 460, 288 and 160 rows. The first executes 460 rows
+in one launch. The others execute 480 rows in two and three launches
+respectively. The provider keeps one
+minimum-padding width per launch count and skips a width when enough
+alternatives already cover the prompt with fewer launches and no more
+padding. Calibration selects by measured workload cost. The exported
+plan retains only the chosen width.
 
 For deployments constrained by resident program count, set a positive
 `ane_max_regions` alongside `ane_weight_bytes` in the `--serve-plan` input.
@@ -166,7 +257,19 @@ compares savings per byte, per region and relative to the larger share
 of the two budgets. Inspect `assigned_regions` and `region_limit` in the
 search log. Replay checks both limits and charges shared banks once across
 phases, workers and guard prefixes. One region may require multiple programs,
-so calibrate the cap on the target device and workload.
+so calibrate the cap on the target device and workload. If ANE reports
+a program load failure due to resource exhaustion, lower
+`ane_max_regions` and repeat calibration. A joint trial can exhaust
+program slots even when both single-owner trials fit.
+
+With `whole_reference`, a confirmed ANE program capacity denial during
+calibration rejects the affected alternative. Inspect `ane_program_capacity`
+and the underlying error in the probe log. Joint trials release their sessions
+and consume their trial slot. They never inherit either model's single-owner
+retry budget. On reopening, `max_validation_candidates` bounds how many
+already qualified alternatives the probe can try after a denial.
+The probe exports only a successfully reopened deployment. Unknown failures
+and failures of the reference still abort the search.
 
 ## Startup warmup
 

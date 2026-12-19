@@ -87,11 +87,11 @@ pub struct SdpaConfig {
 pub trait AttnBias: Sync {
     fn at(&self, b: usize, head: usize, i: usize, j: usize) -> f32;
 
-    /// Upper bound on the visible key prefix across all rows and heads.
+    /// Upper bound on the visible key prefix across the query range and all heads.
     /// Every later position must receive negative infinity from this bias.
     /// Callers may pass a shortened row to `add_row` when this is smaller
     /// than the physical cache capacity.
-    fn key_prefix(&self, capacity: usize) -> usize {
+    fn key_prefix(&self, capacity: usize, _queries: std::ops::Range<usize>) -> usize {
         capacity
     }
 
@@ -336,6 +336,37 @@ pub fn sdpa_f32(
     y: &mut [f32],
     qk: Option<QkCapture>,
 ) {
+    sdpa_f32_into(t, cfg, bias, mask, DenseOutput::Initialized(y), qk);
+}
+
+/// Preserve the destination's initialization state until the backend is
+/// known. Only a complete overwrite may bypass initialization.
+pub(super) enum DenseOutput<'a> {
+    Initialized(&'a mut [f32]),
+    Fresh(&'a mut [std::mem::MaybeUninit<f32>]),
+}
+
+impl<'a> DenseOutput<'a> {
+    pub(super) fn initialized(self) -> &'a mut [f32] {
+        match self {
+            Self::Initialized(y) => y,
+            Self::Fresh(y) => {
+                y.fill(std::mem::MaybeUninit::new(0.));
+                // SAFETY: every element was initialized immediately above.
+                unsafe { y.assume_init_mut() }
+            }
+        }
+    }
+}
+
+pub(super) fn sdpa_f32_into(
+    t: &SdpaTensors,
+    cfg: &SdpaConfig,
+    bias: &dyn AttnBias,
+    mask: &dyn KeyMask,
+    y: DenseOutput<'_>,
+    qk: Option<QkCapture>,
+) {
     // Accelerate (cblas_sgemm) fast path for macOS/iOS: replaces the NEON
     // scalar dot/axpy loops with AMX-backed GEMMs for QK^T and probs·V,
     // parallelized across (batch, head) tiles via Rayon.
@@ -354,13 +385,7 @@ pub fn sdpa_f32(
     // is independent of core count, frequency, or AMX generation.
     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
     {
-        let non_empty = t.batch > 0
-            && t.num_heads > 0
-            && t.q_seq > 0
-            && t.kv_seq > 0
-            && t.head_size > 0
-            && t.v_head_size > 0;
-        if qk.is_none() && non_empty {
+        if qk.is_none() && fits_accelerate(t) {
             // Decode with small per-head work: inline NEON beats Accelerate.
             // Threshold: kv_seq × max(head_size, v_head_size) ≤ 8192.
             // At head_size=64, this covers kv_seq ≤ 128; at head_size=128,
@@ -370,13 +395,14 @@ pub fn sdpa_f32(
             if t.q_seq == 1 && per_head_elements <= 8192 {
                 #[cfg(all(test, target_arch = "aarch64"))]
                 SDPA_NEON_DECODE_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                sdpa_f32_simd(t, cfg, bias, mask, y);
+                sdpa_f32_simd(t, cfg, bias, mask, y.initialized());
                 return;
             }
             sdpa_f32_accelerate(t, cfg, bias, mask, y);
             return;
         }
     }
+    let y = y.initialized();
     // SIMD path: same semantics as the scalar reference, but `dot_f32` and
     // `axpy_f32` use 4×-unrolled NEON on aarch64 and AVX2+FMA on x86. A
     // `QkCapture` still goes to the scalar reference so captured logits stay
@@ -869,12 +895,15 @@ pub fn combine_decode_partials(
 #[inline]
 fn softmax_in_place(scores: &mut [f32], exp: SoftmaxExp) {
     // Fixed-capacity and causal masks often leave a long -inf suffix.
-    // Locate it after all bias and mask operations so holes, finite fills
-    // and NaNs still take part in the original reduction, in order.
-    let end = scores
-        .iter()
-        .rposition(|&x| x != f32::NEG_INFINITY)
-        .map_or(0, |i| i + 1);
+    // Skip only fully masked chunks after all bias and mask operations.
+    // Holes, finite fills and NaNs still participate in the reduction.
+    let mut end = scores.len();
+    while end >= 8 && scores[end - 8..end] == [f32::NEG_INFINITY; 8] {
+        end -= 8;
+    }
+    while end > 0 && scores[end - 1] == f32::NEG_INFINITY {
+        end -= 1;
+    }
     let (active, masked) = scores.split_at_mut(end);
     masked.fill(0.0);
     let max = active.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -1591,13 +1620,65 @@ fn finite_attention_products(t: &SdpaTensors, scale: f32) -> bool {
         && peak(t.v).is_finite()
 }
 
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
+fn fits_accelerate(t: &SdpaTensors) -> bool {
+    t.batch > 0
+        && t.num_heads > 0
+        && [t.q_seq, t.kv_seq, t.head_size, t.v_head_size]
+            .into_iter()
+            .all(|dim| dim > 0 && i32::try_from(dim).is_ok())
+}
+
+/// A packed BSHD destination interleaves heads at each token. Each worker
+/// writes one column group of the full hidden width through SGEMM's ldc.
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
+pub(super) fn try_sdpa_bshd(
+    t: &SdpaTensors,
+    cfg: &SdpaConfig,
+    bias: &dyn AttnBias,
+    out: &mut [std::mem::MaybeUninit<f32>],
+) -> bool {
+    if !fits_accelerate(t) || i32::try_from(t.num_heads.saturating_mul(t.v_head_size)).is_err() {
+        return false;
+    }
+    accelerate_products(
+        t,
+        cfg,
+        bias,
+        &NoMask,
+        DenseOutput::Fresh(out),
+        ProductLayout::Bshd,
+    );
+    true
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[derive(Clone, Copy)]
+enum ProductLayout {
+    Bhsd,
+    #[cfg(not(miri))]
+    Bshd,
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn sdpa_f32_accelerate(
     t: &SdpaTensors,
     cfg: &SdpaConfig,
     bias: &dyn AttnBias,
     mask: &dyn KeyMask,
-    y: &mut [f32],
+    y: DenseOutput<'_>,
+) {
+    accelerate_products(t, cfg, bias, mask, y, ProductLayout::Bhsd);
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn accelerate_products(
+    t: &SdpaTensors,
+    cfg: &SdpaConfig,
+    bias: &dyn AttnBias,
+    mask: &dyn KeyMask,
+    y: DenseOutput<'_>,
+    layout: ProductLayout,
 ) {
     use rayon::prelude::*;
 
@@ -1643,7 +1724,17 @@ fn sdpa_f32_accelerate(
     debug_assert_eq!(q.len(), batch * num_heads * q_seq * head_size);
     debug_assert_eq!(k.len(), batch * num_kv_heads * kv_seq * head_size);
     debug_assert_eq!(v.len(), batch * num_kv_heads * kv_seq * v_head_size);
-    debug_assert_eq!(y.len(), batch * num_heads * q_seq * v_head_size);
+    let y_len = match &y {
+        DenseOutput::Initialized(v) => v.len(),
+        DenseOutput::Fresh(v) => v.len(),
+    };
+    assert_eq!(
+        Some(y_len),
+        batch
+            .checked_mul(num_heads)
+            .and_then(|n| n.checked_mul(q_seq))
+            .and_then(|n| n.checked_mul(v_head_size))
+    );
     debug_assert!(num_kv_heads > 0 && num_heads.is_multiple_of(num_kv_heads));
 
     let heads_per_kv = num_heads / num_kv_heads;
@@ -1656,21 +1747,52 @@ fn sdpa_f32_accelerate(
     // Keep the original K/V head strides. Only shrink the two matrix
     // products and their intermediate score buffer.
     let capacity = kv_seq;
-    // Only prefill can amortize the extra input scan across query rows.
-    let kv_seq = if q_seq > 1 && !cfg.causal && mask.is_identity() && cfg.softcap.is_none() {
-        let prefix = bias.key_prefix(capacity);
-        if prefix > 0 && prefix < capacity && finite_attention_products(t, alpha) {
-            prefix
+    // Scan the mask once for all heads. Early queries in a causal prompt
+    // can omit keys from both products. On Apple Silicon an extra GEMM
+    // pair only paid off above roughly 8K skipped scores per head.
+    const BLOCK: usize = 64;
+    const PAIR_COST: usize = 8192;
+    let mut prefixes = Vec::new();
+    let mut rows = q_seq;
+    let mut kv_seq = capacity;
+    if q_seq > 1 && !cfg.causal && mask.is_identity() && cfg.softcap.is_none() {
+        let width = |range| bias.key_prefix(capacity, range).clamp(1, capacity);
+        // Even removing every key in each full block cannot pay for the
+        // extra pairs when the cache is narrow.
+        if q_seq <= BLOCK || capacity <= PAIR_COST / BLOCK {
+            kv_seq = width(0..q_seq);
         } else {
-            capacity
+            prefixes.reserve(q_seq.div_ceil(BLOCK));
+            for start in (0..q_seq).step_by(BLOCK) {
+                prefixes.push(width(start..(start + BLOCK).min(q_seq)));
+            }
+            kv_seq = *prefixes.iter().max().unwrap();
+            let saved: usize = prefixes
+                .iter()
+                .enumerate()
+                .map(|(i, &w)| (q_seq - i * BLOCK).min(BLOCK) * (kv_seq - w))
+                .sum();
+            if saved > (prefixes.len() - 1) * PAIR_COST {
+                rows = BLOCK;
+            }
         }
-    } else {
-        capacity
-    };
+        if (rows < q_seq || kv_seq < capacity) && !finite_attention_products(t, alpha) {
+            rows = q_seq;
+            kv_seq = capacity;
+        }
+    }
 
     let tile_v = q_seq * v_head_size;
     let total_heads = batch * num_heads;
-    let head_body = |bh: usize, y_tile: &mut [f32]| {
+    let output_stride = match layout {
+        ProductLayout::Bhsd => v_head_size,
+        #[cfg(not(miri))]
+        ProductLayout::Bshd => num_heads * v_head_size,
+    };
+    let score_count = rows
+        .checked_mul(kv_seq)
+        .expect("attention score size overflow");
+    let head_body = |bh: usize, y_tile: *mut f32| {
         let b = bh / num_heads;
         let n = bh % num_heads;
         let kv_n = n / heads_per_kv;
@@ -1682,100 +1804,135 @@ fn sdpa_f32_accelerate(
         let k_tile = &k[k_off..k_off + kv_seq * head_size];
         let v_tile = &v[v_off..v_off + kv_seq * v_head_size];
 
-        let mut run_head = |logits: &mut [f32]| {
-            // logits[q_seq, kv_seq] = alpha · Q[q_seq, head_size] · K[kv_seq, head_size]ᵀ
-            unsafe {
-                cblas_sgemm(
-                    CBLAS_ROW_MAJOR,
-                    CBLAS_NO_TRANS,
-                    CBLAS_TRANS,
-                    q_seq as i32,
-                    kv_seq as i32,
-                    head_size as i32,
-                    alpha,
-                    q_tile.as_ptr(),
-                    head_size as i32,
-                    k_tile.as_ptr(),
-                    head_size as i32,
-                    0.0,
-                    logits.as_mut_ptr(),
-                    kv_seq as i32,
-                );
-            }
+        let run_head = |logits: &mut Vec<f32>| {
+            logits.clear();
+            logits.reserve(score_count);
+            for start in (0..q_seq).step_by(rows) {
+                let count = rows.min(q_seq - start);
+                let kv_seq = if rows == q_seq {
+                    kv_seq
+                } else {
+                    prefixes[start / rows]
+                };
+                let q_block = &q_tile[start * head_size..(start + count) * head_size];
+                logits.clear();
+                // SAFETY: Q and K span the dense input tiles above. With beta
+                // zero SGEMM initializes all count × kv_seq reserved scores
+                // without reading their prior contents. Dimensions fit BLAS i32.
+                unsafe {
+                    cblas_sgemm(
+                        CBLAS_ROW_MAJOR,
+                        CBLAS_NO_TRANS,
+                        CBLAS_TRANS,
+                        count as i32,
+                        kv_seq as i32,
+                        head_size as i32,
+                        alpha,
+                        q_block.as_ptr(),
+                        head_size as i32,
+                        k_tile.as_ptr(),
+                        head_size as i32,
+                        0.0,
+                        logits.as_mut_ptr(),
+                        kv_seq as i32,
+                    );
+                    logits.set_len(count * kv_seq);
+                }
 
-            // Per-row epilogue: softcap → bias → mask → causal → softmax.
-            for i in 0..q_seq {
-                let row = &mut logits[i * kv_seq..i * kv_seq + kv_seq];
-                if let Some(softcap) = cfg.softcap {
-                    for score in &mut *row {
-                        *score = softcap * (*score / softcap).tanh();
+                // Per-row epilogue: softcap → bias → mask → causal → softmax.
+                for (local, row) in logits.chunks_exact_mut(kv_seq).enumerate() {
+                    let i = start + local;
+                    if let Some(softcap) = cfg.softcap {
+                        for score in &mut *row {
+                            *score = softcap * (*score / softcap).tanh();
+                        }
                     }
-                }
-                if !bias.is_identity() {
-                    bias.add_row(b, n, i, row);
-                }
-                if !mask.is_identity() {
-                    for (j, score) in row.iter_mut().enumerate() {
-                        *score += mask.at(b, i, j);
+                    if !bias.is_identity() {
+                        bias.add_row(b, n, i, row);
                     }
-                }
-                if cfg.causal {
-                    let end = cfg.past_seq.saturating_add(i).saturating_add(1).min(kv_seq);
-                    row[end..].fill(cfg.causal_fill);
+                    if !mask.is_identity() {
+                        for (j, score) in row.iter_mut().enumerate() {
+                            *score += mask.at(b, i, j);
+                        }
+                    }
+                    if cfg.causal {
+                        let end = cfg.past_seq.saturating_add(i).saturating_add(1).min(kv_seq);
+                        row[end..].fill(cfg.causal_fill);
+                    }
+
+                    softmax_in_place(row, SoftmaxExp::F32);
                 }
 
-                softmax_in_place(row, SoftmaxExp::F32);
-            }
-
-            // context[q_seq, v_head_size] = probs[q_seq, kv_seq] · V[kv_seq, v_head_size]
-            unsafe {
-                cblas_sgemm(
-                    CBLAS_ROW_MAJOR,
-                    CBLAS_NO_TRANS,
-                    CBLAS_NO_TRANS,
-                    q_seq as i32,
-                    v_head_size as i32,
-                    kv_seq as i32,
-                    1.0,
-                    logits.as_ptr(),
-                    kv_seq as i32,
-                    v_tile.as_ptr(),
-                    v_head_size as i32,
-                    0.0,
-                    y_tile.as_mut_ptr(),
-                    v_head_size as i32,
-                );
+                // SAFETY: each worker exclusively owns v_head_size adjacent
+                // columns per row. These count rows lie within its q_seq rows.
+                // beta=0 fully initializes those columns without reading Y.
+                unsafe {
+                    cblas_sgemm(
+                        CBLAS_ROW_MAJOR,
+                        CBLAS_NO_TRANS,
+                        CBLAS_NO_TRANS,
+                        count as i32,
+                        v_head_size as i32,
+                        kv_seq as i32,
+                        1.0,
+                        logits.as_ptr(),
+                        kv_seq as i32,
+                        v_tile.as_ptr(),
+                        v_head_size as i32,
+                        0.0,
+                        y_tile.add(start * output_stride),
+                        output_stride as i32,
+                    );
+                }
             }
         };
 
         if q_seq == 1 {
-            with_row_scores(|scores| {
-                if scores.len() < kv_seq {
-                    scores.resize(kv_seq, 0.0);
-                }
-                run_head(&mut scores[..kv_seq]);
-            });
+            with_row_scores(run_head);
         } else {
-            let mut logits = vec![0.0f32; q_seq * kv_seq];
-            run_head(&mut logits);
+            run_head(&mut Vec::new());
         }
     };
 
-    // Under an active decode scope, dispatch across the hot persistent SPMD
-    // workers instead of waking Rayon and contending for the same cores.
-    if crate::kernels::matmul_nbits::decode_pool_active() {
-        crate::kernels::matmul_nbits::decode_parallel_output_row_blocks(
-            y,
-            tile_v,
-            total_heads,
-            head_body,
-        );
+    #[cfg(not(miri))]
+    if let ProductLayout::Bshd = layout {
+        let base = match y {
+            DenseOutput::Fresh(out) => out.as_mut_ptr().cast::<f32>(),
+            DenseOutput::Initialized(out) => out.as_mut_ptr(),
+        };
+        let dst = crate::strided::SyncMutPtr(base);
+        crate::kernels::matmul_nbits::decode_parallel_index_tasks(total_heads, |bh| {
+            let batch_start = (bh / num_heads) * q_seq * output_stride;
+            let column = (bh % num_heads) * v_head_size;
+            // SAFETY: exact output length was checked above. Different batches
+            // have separate slabs and each head owns distinct columns in every
+            // row. The synchronous scope joins before the output is released.
+            head_body(bh, unsafe { dst.as_ptr().add(batch_start + column) });
+        });
         return;
     }
 
-    y.par_chunks_mut(tile_v)
-        .enumerate()
-        .for_each(|(bh, y_tile)| head_body(bh, y_tile));
+    // The persistent decode pool accepts initialized slices. Keep its
+    // existing scheduling and let Rayon write fresh prefill tiles directly.
+    if crate::kernels::matmul_nbits::decode_pool_active() {
+        crate::kernels::matmul_nbits::decode_parallel_output_row_blocks(
+            y.initialized(),
+            tile_v,
+            total_heads,
+            |bh, tile| head_body(bh, tile.as_mut_ptr()),
+        );
+        return;
+    }
+    match y {
+        DenseOutput::Initialized(out) => out
+            .par_chunks_mut(tile_v)
+            .enumerate()
+            .for_each(|(bh, tile)| head_body(bh, tile.as_mut_ptr())),
+        DenseOutput::Fresh(out) => out
+            .par_chunks_mut(tile_v)
+            .enumerate()
+            .for_each(|(bh, tile)| head_body(bh, tile.as_mut_ptr().cast())),
+    }
 }
 
 #[cfg(test)]
@@ -1821,7 +1978,7 @@ mod tests {
                     0.
                 }
             }
-            fn key_prefix(&self, _: usize) -> usize {
+            fn key_prefix(&self, _: usize, _: std::ops::Range<usize>) -> usize {
                 3
             }
             fn add_row(&self, b: usize, h: usize, i: usize, row: &mut [f32]) {
@@ -1856,21 +2013,204 @@ mod tests {
         let mut actual = [0.; 32];
         let mut expected = [0.; 32];
         sdpa_f32_scalar(&t, &cfg, &Prefix(7), &NoMask, &mut expected, None);
-        sdpa_f32_accelerate(&t, &cfg, &Prefix(3), &NoMask, &mut actual);
+        sdpa_f32_accelerate(
+            &t,
+            &cfg,
+            &Prefix(3),
+            &NoMask,
+            DenseOutput::Initialized(&mut actual),
+        );
         for (a, e) in actual.iter().zip(expected) {
             assert!((a - e).abs() < 1e-5, "{a} vs {e}");
         }
+        // Poison the fresh destination and guard both ends. The trimmed
+        // score matrix and output have different row widths.
+        let mut fresh = [std::mem::MaybeUninit::new(f32::NAN); 34];
+        sdpa_f32_into(
+            &t,
+            &cfg,
+            &Prefix(3),
+            &NoMask,
+            DenseOutput::Fresh(&mut fresh[1..33]),
+            None,
+        );
+        // SAFETY: all slots started initialized, including the guards.
+        let written = unsafe { fresh.assume_init_ref() };
+        assert!(written[0].is_nan() && written[33].is_nan());
+        assert_eq!(&written[1..33], &actual);
+
         // A single query must retain the original decode path.
         t.q_seq = 1;
         t.q = &q[..24];
-        sdpa_f32_accelerate(&t, &cfg, &Prefix(7), &NoMask, &mut actual[..16]);
+        sdpa_f32_accelerate(
+            &t,
+            &cfg,
+            &Prefix(7),
+            &NoMask,
+            DenseOutput::Initialized(&mut actual[..16]),
+        );
         t.q_seq = 2;
         t.q = &q;
         let mut nonfinite = v;
         nonfinite[12] = f32::NAN;
         t.v = &nonfinite;
-        sdpa_f32_accelerate(&t, &cfg, &Prefix(7), &NoMask, &mut actual);
+        sdpa_f32_accelerate(
+            &t,
+            &cfg,
+            &Prefix(7),
+            &NoMask,
+            DenseOutput::Initialized(&mut actual),
+        );
         assert!(actual[2].is_nan());
+    }
+
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
+    #[test]
+    fn accelerate_preserves_global_query_offsets_across_masked_blocks() {
+        struct Staircase(Option<usize>);
+        impl AttnBias for Staircase {
+            fn at(&self, _: usize, _: usize, i: usize, j: usize) -> f32 {
+                if j <= i && !j.is_multiple_of(5) {
+                    0.
+                } else {
+                    f32::NEG_INFINITY
+                }
+            }
+            fn key_prefix(&self, _: usize, queries: std::ops::Range<usize>) -> usize {
+                queries.end
+            }
+            fn add_row(&self, b: usize, h: usize, i: usize, row: &mut [f32]) {
+                assert_eq!(row.len(), self.0.unwrap_or(((i / 64 + 1) * 64).min(387)));
+                for (j, x) in row.iter_mut().enumerate() {
+                    *x += self.at(b, h, i, j);
+                }
+            }
+        }
+        let q = std::array::from_fn::<_, { 4 * 387 * 2 }, _>(|i| (i % 31) as f32 / 31.);
+        let k = std::array::from_fn::<_, { 2 * 401 * 2 }, _>(|i| (i % 17) as f32 / 17.);
+        let v = std::array::from_fn::<_, { 2 * 401 * 3 }, _>(|i| (i % 23) as f32 / 23.);
+        let mut t = SdpaTensors {
+            q: &q,
+            k: &k,
+            v: &v,
+            batch: 1,
+            num_heads: 4,
+            num_kv_heads: 2,
+            q_seq: 387,
+            kv_seq: 401,
+            head_size: 2,
+            v_head_size: 3,
+        };
+        let cfg = SdpaConfig {
+            scale: ScaleMode::PostDot(0.5),
+            softcap: None,
+            causal: false,
+            past_seq: 0,
+            causal_fill: f32::NEG_INFINITY,
+        };
+        let mut expected = [0.; 4 * 387 * 3];
+        sdpa_f32_scalar(&t, &cfg, &Staircase(None), &NoMask, &mut expected, None);
+        let mut out = [std::mem::MaybeUninit::new(f32::NAN); 4 * 387 * 3];
+        sdpa_f32_into(
+            &t,
+            &cfg,
+            &Staircase(None),
+            &NoMask,
+            DenseOutput::Fresh(&mut out),
+            None,
+        );
+        // SAFETY: the entire destination starts initialized with NaNs.
+        for (&a, e) in unsafe { out.assume_init_ref() }.iter().zip(expected) {
+            assert!((a - e).abs() < 1e-5, "{a} vs {e}");
+        }
+
+        // Interleaved head columns must advance by the entire hidden width,
+        // including across the final partial query block.
+        out.fill(std::mem::MaybeUninit::new(f32::NAN));
+        assert!(try_sdpa_bshd(&t, &cfg, &Staircase(None), &mut out));
+        // SAFETY: the entire destination starts initialized with NaNs.
+        let packed = unsafe { out.assume_init_ref() };
+        for (i, token) in packed.chunks_exact(4 * 3).enumerate() {
+            for (head, slot) in token.chunks_exact(3).enumerate() {
+                let start = (head * 387 + i) * 3;
+                for (&a, &e) in slot.iter().zip(&expected[start..start + 3]) {
+                    assert!((a - e).abs() < 1e-5, "{a} vs {e}");
+                }
+            }
+        }
+
+        // Masked NaNs in the cache must still reach the context.
+        let mut nonfinite = v;
+        nonfinite[400 * 3] = f32::NAN;
+        t.v = &nonfinite;
+        sdpa_f32(
+            &t,
+            &cfg,
+            &Staircase(Some(401)),
+            &NoMask,
+            &mut expected,
+            None,
+        );
+        assert!(expected[0].is_nan());
+
+        // The small prompt saves too few scores to amortize extra GEMMs.
+        t.v = &v;
+        t.q_seq = 150;
+        t.q = &q[..4 * 150 * 2];
+        sdpa_f32(
+            &t,
+            &cfg,
+            &Staircase(Some(150)),
+            &NoMask,
+            &mut expected[..4 * 150 * 3],
+            None,
+        );
+    }
+
+    #[test]
+    fn dense_attention_overwrites_fresh_tiles_at_zero_scale_and_with_capture() {
+        let t = SdpaTensors {
+            q: &[1.; 12],
+            k: &[2.; 6],
+            v: &[2., 3., 4., 5., 6., 7.],
+            batch: 1,
+            num_heads: 2,
+            num_kv_heads: 1,
+            q_seq: 3,
+            kv_seq: 3,
+            head_size: 2,
+            v_head_size: 2,
+        };
+        let cfg = SdpaConfig {
+            scale: ScaleMode::PostDot(0.),
+            softcap: None,
+            causal: false,
+            past_seq: 0,
+            causal_fill: f32::NEG_INFINITY,
+        };
+        for capture in [false, true] {
+            let mut scores = [f32::NAN; 18];
+            let qk = capture.then_some(QkCapture {
+                scores: &mut scores,
+                stage: QkCaptureStage::PostSoftmax,
+            });
+            let mut fresh = [std::mem::MaybeUninit::uninit(); 12];
+            sdpa_f32_into(
+                &t,
+                &cfg,
+                &NoBias,
+                &NoMask,
+                DenseOutput::Fresh(&mut fresh),
+                qk,
+            );
+            // SAFETY: every head writes all three two-channel output rows.
+            for row in unsafe { fresh.assume_init_ref() }.chunks_exact(2) {
+                assert!((row[0] - 4.).abs() < 1e-6 && (row[1] - 5.).abs() < 1e-6);
+            }
+            if capture {
+                assert!(scores.iter().all(|&p| (p - 1. / 3.).abs() < 1e-6));
+            }
+        }
     }
 
     #[test]
@@ -1884,8 +2224,11 @@ mod tests {
                 &[OFF, f32::NAN],
                 &[0.5, f32::NAN, -1.0],
                 &[f32::INFINITY, OFF, 1.0],
+                &[0., OFF, 1., 2., 3., 4., 5., 6., 8.],
+                &[1., 2., OFF, 0., f32::NAN, 0., 8., 2., 3.],
+                &[f32::NAN; 16],
             ] {
-                for tail in [0, 1, 3, 16, 513] {
+                for tail in [0, 1, 3, 7, 8, 9, 16, 513] {
                     let mut row = prefix.to_vec();
                     row.resize(row.len() + tail, OFF);
                     let max = row.iter().copied().fold(OFF, f32::max);
@@ -2998,7 +3341,13 @@ mod tests {
 
         // Get Accelerate path result (force it by calling directly)
         let mut accel_out = vec![f32::NAN; out_len];
-        sdpa_f32_accelerate(&tensors, &cfg, &NoBias, &NoMask, &mut accel_out);
+        sdpa_f32_accelerate(
+            &tensors,
+            &cfg,
+            &NoBias,
+            &NoMask,
+            DenseOutput::Initialized(&mut accel_out),
+        );
 
         // Get scalar reference
         let mut scalar_out = vec![f32::NAN; out_len];

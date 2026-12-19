@@ -20,6 +20,12 @@ fn error(message: impl std::fmt::Display) -> EpError {
 }
 
 fn probe() -> Result<()> {
+    engine_count().map(drop)
+}
+
+/// Physical engines reported by AppleNeuralEngine. Dispatch placement is
+/// managed by macOS, so these are concurrency slots, not device ordinals.
+pub fn engine_count() -> Result<std::num::NonZeroUsize> {
     let device = ane::DeviceInfo::current().map_err(|e| {
         error(format!(
             "cannot query AppleNeuralEngine.framework ({e}); check macOS private API access"
@@ -28,7 +34,7 @@ fn probe() -> Result<()> {
     if !device.has_ane || device.engine_count == 0 {
         return Err(error("no Neural Engine detected; select a host EP"));
     }
-    Ok(())
+    Ok(std::num::NonZeroUsize::new(device.engine_count as usize).expect("validated engine count"))
 }
 
 const HOST_ONLY: &str = "ANE graph kernels require caller-provided host tensors; use the host allocator for partition I/O";

@@ -7,6 +7,7 @@ use nxrt_ir::{DataType, Graph, Node, TensorData, ValueId, WeightRef};
 use std::collections::{HashMap, HashSet};
 
 mod regions;
+mod vision;
 use regions::Region;
 #[cfg(test)]
 mod tests;
@@ -163,6 +164,31 @@ impl Compiler<'_> {
         let param = |i| ints(g, input(n, i)?);
         let op = n.op_type.as_str();
         match op {
+            "BatchNormalization" => vision::batch_norm(g, b, n, &x),
+            "Dropout"
+                if n.inputs().len() == 1
+                    && n.attributes.iter().all(|(k, a)| {
+                        k == "ratio" && a.as_float().is_some_and(|r| (0.0..1.).contains(&r))
+                    })
+                    && g.effective_opset(n).is_some_and(|v| v < 12) =>
+            {
+                Ok(x)
+            }
+            "GlobalAveragePool"
+                if n.inputs().len() == 1 && n.attributes.is_empty() && x.shape().len() == 4 =>
+            {
+                Ok(b.reduction_mean(&x, &[2, 3])?)
+            }
+            "Flatten"
+                if n.inputs().len() == 1
+                    && n.attributes.keys().all(|k| k == "axis")
+                    && n.attr("axis").is_none_or(|a| a.as_int() == Some(1)) =>
+            {
+                let width =
+                    nxrt_ir::checked_numel(&x.shape()[1..]).ok_or("Flatten width overflow")?;
+                reshape(b, &x, &[x.shape()[0], width])
+            }
+            "Gemm" => vision::gemm(g, b, n, &x),
             "Conv"
                 if n.input_values()
                     .skip(1)
@@ -251,12 +277,12 @@ fn build(g: &Graph) -> Result<lower::Plan> {
         };
         if n.input_values().next().is_none()
             || !n.domain().is_empty()
-            || g.effective_opset(n) != Some(18)
+            || !vision::supported_opset(g, n)
             || g.value(out).dtype() != DataType::Float32
             || n.inputs().iter().any(Option::is_none)
         {
             return Err(format!(
-                "{id:?} requires a standard opset 18 FP32 node with populated operands"
+                "{id:?} {} requires a supported standard FP32 signature with populated operands at opset {:?}", n.op_type, g.effective_opset(n)
             )
             .into());
         }

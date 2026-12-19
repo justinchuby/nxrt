@@ -1,8 +1,9 @@
-//! Explicit mixed-precision placement of packed linear and SwiGLU regions.
+//! Explicit mixed-precision placement of linear and SwiGLU regions.
 //! The supplied host EP retains ownership of the session and all unselected nodes.
 mod admission;
 mod calibration;
 pub use calibration::ProjectionDecision;
+mod context;
 mod heads;
 mod host_input;
 use host_input::HostInput;
@@ -12,12 +13,15 @@ mod output_heads;
 mod packed;
 mod pair;
 mod residual;
+mod rotary;
+mod tiles;
 use super::{error, probe};
 pub use admission::{Admission, RegionEstimate};
 use half::f16;
 use nxrt_ep_api::{
     self as ep, ExecutionProvider, Kernel, KernelMatch, Result, TensorMut, TensorView, tensor::host,
 };
+use nxrt_ir::packed_matmul::{HALF_OP, half_metadata, half_output_dtype};
 use nxrt_ir::{
     Attribute, DataType, DeviceId, DeviceType, Graph, Node, Shape, TensorLayout,
     dequantize_packed::Format, graph_rewrite::OptimizationPass,
@@ -31,6 +35,8 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+pub use tiles::ExactPrefill;
+use tiles::{executed_rows, procedure_widths};
 
 /// All rates describe sustained throughput, including quantization overhead.
 /// The crossover is evaluated with the concrete row count at specialization.
@@ -38,9 +44,11 @@ use std::{
 pub struct Profile {
     /// Nonzero prefill tile shared by all requests on this provider.
     pub tile_rows: std::num::NonZeroUsize,
+    /// Optional measured prefill widths, largest equal to tile_rows.
+    pub exact_prefill: Option<ExactPrefill>,
     /// Restrict mixed precision to large batches or include one-token decode.
     pub min_rows: std::num::NonZeroUsize,
-    /// Offer standalone and grouped packed projections for multi-row ANE execution.
+    /// Offer standalone FP16 and packed projections plus grouped packed banks for multi-row ANE execution.
     pub linear_prefill: bool,
     pub host_gflops: f64,
     /// Sustained throughput for banks sharing the same activation on the host.
@@ -56,6 +64,14 @@ pub struct Profile {
 }
 impl Profile {
     fn validate(self) -> Result<()> {
+        if self
+            .exact_prefill
+            .is_some_and(|shapes| shapes.tile_rows() != self.tile_rows || self.min_rows.get() == 1)
+        {
+            return Err(error(
+                "exact prefill requires a prefill-only profile with tile_rows equal to the largest prompt. Use the default schedule for decode",
+            ));
+        }
         if [
             self.host_gflops,
             self.host_multi_gflops,
@@ -86,7 +102,7 @@ impl Profile {
         if matches!(n.op_type.as_str(), norm::MULTI | norm::LINEAR) {
             return self.linear_prefill
                 && residual::projection_inputs(n).is_some_and(|slot| {
-                    n.inputs()[slot].is_some_and(|id| {
+                    n.inputs()[slot + rotary::cache_inputs(n)].is_some_and(|id| {
                         g.is_constant_initializer(id) && g.value(id).dtype() == DataType::Float32
                     }) && if n.op_type == norm::LINEAR {
                         packed::candidate(g, &residual::plain(n))
@@ -101,11 +117,37 @@ impl Profile {
                 && n.inputs()[2].is_some_and(|id| g.value(id).dtype() == DataType::Float32)
                 && packed::candidate(g, &residual::plain(n));
         }
+        if n.op_type == HALF_OP {
+            let [Some(x), Some(w)] = n.inputs() else {
+                return false;
+            };
+            return self.linear_prefill
+                && n.domain() == nxrt_ir::RUNTIME_DOMAIN
+                && n.overload.is_empty()
+                && g.effective_opset(n) == Some(1)
+                && g.is_constant_initializer(*w)
+                && g.value(*w).dtype() == DataType::Float16
+                && g.value(*x).dtype() == DataType::Float32
+                && matches!(n.outputs(),[Some(y)] if g.value(*y).dtype()==DataType::Float32)
+                && Region::half_shape(n).is_some();
+        }
         candidate(g, n)
-            || (self.linear_prefill && (packed::candidate(g, n) || multi::candidate(g, n)))
+            || (self.linear_prefill && (packed::prefill_candidate(g, n) || multi::candidate(g, n)))
     }
     fn decode(self, s: &Region) -> bool {
         self.min_rows.get() == 1 && matches!(s.op, Operation::SwiGlu { .. })
+    }
+    fn shapes(self, region: &Region) -> Option<ExactPrefill> {
+        self.exact_prefill.filter(|s| {
+            s.tile_rows() == self.tile_rows
+                && (matches!(region.op, Operation::SwiGlu { .. })
+                    || s.widths().all(|rows| {
+                        region
+                            .output_widths()
+                            .iter()
+                            .all(|&width| output_layout(rows.get(), width).is_some())
+                    }))
+        })
     }
     fn select(self, node: &Node, s: &Region) -> bool {
         self.savings_us(node, s) > 0.
@@ -135,7 +177,7 @@ impl Profile {
         let ops = 2. * s.rows as f64 * s.parameters() as f64;
         let (cpu_rate, ane_rate) = if s.rows == 1 {
             (self.host_gemv_gflops, self.ane_gemv_gflops)
-        } else if matches!(s.op, Operation::Multi(_)) {
+        } else if s.output_widths().len() > 1 {
             (self.host_multi_gflops, self.ane_gflops)
         } else {
             (self.host_gflops, self.ane_gflops)
@@ -145,7 +187,10 @@ impl Profile {
             4. * s.rows as f64 * s.staged_width(node) as f64 / (self.staging_gb_s * 1000.);
         let tile = if s.rows == 1 { 1 } else { self.tile_rows.get() };
         let launches = s.rows.div_ceil(tile) as f64;
-        let padded = executed_rows(s.rows, tile, self.decode(s));
+        let padded = self.shapes(s).map_or_else(
+            || executed_rows(s.rows, tile, self.decode(s)),
+            |shapes| s.rows + shapes.schedule(s.rows).1,
+        );
         let padded_ops = 2. * padded as f64 * s.parameters() as f64;
         let ane = self.dispatch_us * launches + staging + padded_ops / (ane_rate * 1000.);
         if s.rows >= self.min_rows.get() && s.parameters() <= self.max_program_bytes / 2 {
@@ -174,12 +219,38 @@ impl DispatchTiming {
     }
 }
 
+// Only the observed native load failure identifies resource pressure.
+// Unknown statuses, missing metadata and compiler failures stay fatal.
+fn program_capacity_error(error: &ane::Error) -> bool {
+    use objc2_foundation::{NSNumber, NSString};
+    let ane::Error::Compilation { source, .. } = error else {
+        return false;
+    };
+    let ane::Error::Ane(ane::AneError::NSError(ns)) = source.as_ref() else {
+        return false;
+    };
+    let info = ns.userInfo();
+    let number = |key| {
+        info.objectForKey(&NSString::from_str(key))
+            .and_then(|value| value.downcast::<NSNumber>().ok())
+    };
+    ns.code() == 54
+        && ns.domain().to_string() == "com.apple.appleneuralengine"
+        && number("_ANEErrorLoadStage") == Some(NSNumber::numberWithInteger(4))
+        && number("_ANEErrorUnderlyingStatus") == Some(NSNumber::numberWithInteger(5))
+}
+
 #[derive(Default)]
 pub struct Counters {
+    program_denials: AtomicUsize,
     timing: std::sync::OnceLock<[DispatchTiming; 2]>,
     compiled: AtomicUsize,
+    surface_bytes: AtomicUsize,
+    reused_surface_bytes: AtomicUsize,
     paired: AtomicUsize,
     staged_bytes: AtomicUsize,
+    region_staging: std::sync::OnceLock<HashMap<nxrt_ir::NodeId, Arc<AtomicUsize>>>,
+    padding_rows: AtomicUsize,
     packed_calls: AtomicUsize,
     host_projections: AtomicUsize,
     decisions: Mutex<HashMap<nxrt_ir::NodeId, ProjectionDecision>>,
@@ -187,23 +258,68 @@ pub struct Counters {
     rows: AtomicUsize,
 }
 impl Counters {
+    /// Full-tile port bytes requested from the allocator and satisfied by
+    /// another bank, respectively. Excludes allocator rounding and tail views.
+    pub fn surface_bytes(&self) -> (usize, usize) {
+        (
+            self.surface_bytes.load(Ordering::Relaxed),
+            self.reused_surface_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Failed program loads attributed to ANE resource exhaustion. The
+    /// original forward error still propagates to the session owner.
+    pub fn program_denials(&self) -> usize {
+        self.program_denials.load(Ordering::Relaxed)
+    }
+
     /// Opt into wall-clock measurements. Excludes graph compilation and waiting for the bank lock.
     pub fn enable_timing(&self) {
         self.timing.get_or_init(Default::default);
     }
     /// Multi-row then single-row inputs. Each reports dispatch count, input
-    /// staging ns, synchronous evaluation ns, output publication ns.
+    /// preparation ns (including host work writing into the input surface),
+    /// synchronous evaluation ns, output publication ns.
     pub fn timings(&self) -> Option<[[u64; 4]; 2]> {
         self.timing
             .get()
             .map(|t| t.each_ref().map(DispatchTiming::snapshot))
     }
 
+    /// Extra input rows evaluated by successful projection launches.
+    pub fn padding_rows(&self) -> usize {
+        self.padding_rows.load(Ordering::Relaxed)
+    }
+
     /// Logical F32 bytes copied between tensors and IOSurfaces. Excludes padding
-    /// and surface reads consumed directly by residual or bias addition.
+    /// and surface reads consumed directly by residual, bias or rotation.
     pub fn staged_bytes(&self) -> usize {
         self.staged_bytes.load(Ordering::Relaxed)
     }
+    /// Opt into per-region copy accounting before the first specialization.
+    /// Bind counters once so dispatch never locks or looks up a node.
+    pub fn track_staging(&self, nodes: impl IntoIterator<Item = nxrt_ir::NodeId>) -> Result<()> {
+        self.region_staging
+            .set(nodes.into_iter().map(|id| (id, Arc::default())).collect())
+            .map_err(|_| {
+                error("ANE staging counters already configured. Use fresh counters per placement")
+            })
+    }
+
+    fn staging_counter(&self, node: nxrt_ir::NodeId) -> Option<Arc<AtomicUsize>> {
+        self.region_staging.get()?.get(&node).cloned()
+    }
+
+    /// Cumulative copied bytes. Untracked regions have no measurement.
+    pub fn region_staged_bytes(&self, node: nxrt_ir::NodeId) -> Option<usize> {
+        Some(
+            self.region_staging
+                .get()?
+                .get(&node)?
+                .load(Ordering::Relaxed),
+        )
+    }
+
     /// Successful dispatches serving two independent single-row callers.
     pub fn paired_dispatches(&self) -> usize {
         self.paired.load(Ordering::Relaxed)
@@ -239,7 +355,7 @@ pub struct MixedPrecisionProvider {
     blockwise: bool,
     admission: Option<Arc<Admission>>,
     pool: Option<Arc<ProgramPool>>,
-    programs: Mutex<HashMap<BankKey, LocalProgram>>,
+    programs: Mutex<LocalCache>,
     counters: Arc<Counters>,
 }
 impl MixedPrecisionProvider {
@@ -270,8 +386,8 @@ impl MixedPrecisionProvider {
         self.direct_normalization = enabled;
         self
     }
-    /// Share compiled weights and serialized IOSurface bindings across
-    /// independently owned executors of the same immutable graph.
+    /// Share compiled weights across executors of one immutable graph.
+    /// Only paired decode needs common writable bindings.
     pub fn with_program_pool(mut self, pool: Arc<ProgramPool>) -> Self {
         self.pool = Some(pool);
         self
@@ -310,6 +426,7 @@ impl MixedPrecisionProvider {
 enum Operation {
     Multi(multi::Group),
     Linear(Format),
+    Half,
     SwiGlu { hidden: usize, formats: [Format; 3] },
 }
 impl Operation {
@@ -320,8 +437,15 @@ impl Operation {
             1 + bank
         }
     }
-    fn formats(&self) -> &[Format] {
+    fn bank_count(&self) -> usize {
         match self {
+            Self::Half => 1,
+            _ => self.packed_formats().len(),
+        }
+    }
+    fn packed_formats(&self) -> &[Format] {
+        match self {
+            Self::Half => &[],
             Self::Multi(group) => &group.formats,
             Self::Linear(f) => std::slice::from_ref(f),
             Self::SwiGlu { formats, .. } => formats,
@@ -376,18 +500,48 @@ impl Region {
 
     fn parameters(&self) -> usize {
         match self.op {
-            Operation::Multi(_) | Operation::Linear(_) => self.k * self.n,
+            Operation::Multi(_) | Operation::Linear(_) | Operation::Half => self.k * self.n,
             Operation::SwiGlu { hidden, .. } => hidden * (2 * self.k + self.n),
         }
     }
     fn max_width(&self) -> usize {
         let width = self.k.max(self.n);
         match self.op {
-            Operation::Multi(_) | Operation::Linear(_) => width,
+            Operation::Multi(_) | Operation::Linear(_) | Operation::Half => width,
             Operation::SwiGlu { hidden, .. } => width.max(hidden),
         }
     }
+    fn half_shape(node: &Node) -> Option<[usize; 2]> {
+        let ([n, k], dtype) = half_metadata(node).ok()?;
+        (dtype == DataType::Float16
+            && half_output_dtype(node).ok()? == DataType::Float32
+            && n.max(k) <= MAX_CHANNELS
+            && k.is_multiple_of(ane::DataType::Float32.aligned_row_stride(1))
+            && node
+                .attributes
+                .keys()
+                .all(|a| matches!(a.as_str(), "shape" | "weight_dtype" | "output_dtype")))
+        .then_some([n, k])
+    }
+
     fn parse(node: &Node, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.domain() == nxrt_ir::RUNTIME_DOMAIN && node.op_type == HALF_OP {
+            let [x, w] = shapes else {
+                return None;
+            };
+            let [n, k] = Self::half_shape(node)?;
+            let rows = packed::activation_rows(x, k)?;
+            if w.as_slice() != [n, k] || rows == 0 || rows > i32::MAX as usize {
+                return None;
+            }
+            rows.checked_mul(k.max(n))?.checked_mul(4)?;
+            return Some(Self {
+                rows,
+                k,
+                n,
+                op: Operation::Half,
+            });
+        }
         if node.domain() == nxrt_ir::RUNTIME_DOMAIN && node.op_type == multi::OP {
             return multi::Group::parse(node, shapes);
         }
@@ -402,7 +556,11 @@ impl Region {
                 rows,
                 k,
                 n,
-                op: Operation::Linear(format),
+                op: if shapes.len() == 3 {
+                    Operation::Multi(multi::Group::biased(format, n))
+                } else {
+                    Operation::Linear(format)
+                },
             });
         }
         if let Some(count) = residual::projection_inputs(node) {
@@ -489,17 +647,21 @@ impl Region {
             },
         })
     }
-    fn compile(
-        &self,
-        weights: &[nxrt_ir::TensorBytes],
-        tile: usize,
-        decode: bool,
-        blockwise: bool,
-        pair: bool,
-    ) -> Result<Vec<Program>> {
+    fn compile(&self, shared: &SharedProgram, counters: &Counters) -> Result<Vec<Arc<Procedure>>> {
+        let weights = &shared.banks;
+        let tile = shared.tile;
+        let decode = shared.decode;
+        let blockwise = shared.blockwise;
+        let pair = shared.pairing.is_some();
+        // Paired calls wait with partial inputs and bypass the group lock.
+        if pair && shared.surfaces.is_some() {
+            return Err(error(
+                "paired ANE requests require private surfaces; use a worker pool",
+            ));
+        }
         let g = ane::Graph::new();
-        let formats = self.op.formats();
-        if weights.len() != formats.len() {
+        let formats = self.op.packed_formats();
+        if weights.len() != self.op.bank_count() {
             return Err(error(
                 "ANE projection weight count mismatch; rebuild the session",
             ));
@@ -543,6 +705,24 @@ impl Region {
                     .map(|(i, &n)| constant(i, 0..n, 0..self.k, [n, self.k]))
                     .collect::<Result<_>>()?,
             ),
+            Operation::Half => {
+                // The retained initializer already has the native [N,K] layout.
+                // Avoid allocating a second decoded bank during compilation.
+                let bytes = &weights[0];
+                if bytes.len() != self.n * self.k * 2 {
+                    return Err(error(format!(
+                        "expected {} bytes for FP16 projection [{},{}], got {}. Check initializer storage",
+                        self.n * self.k * 2,
+                        self.n,
+                        self.k,
+                        bytes.len()
+                    )));
+                }
+                Constants::Linear(vec![
+                    g.constant_with_bytes(bytes, [self.n, self.k], ane::DataType::Float16)
+                        .map_err(error)?,
+                ])
+            }
             Operation::Linear(_) => {
                 Constants::Linear(vec![constant(0, 0..self.n, 0..self.k, [self.n, self.k])?])
             }
@@ -559,7 +739,12 @@ impl Region {
                 Constants::SwiGlu { banks, half, one }
             }
         };
-        let widths = procedure_widths(tile, decode).chain(pair.then_some(2));
+        let exact = shared.exact_prefill;
+        let widths = exact
+            .into_iter()
+            .flat_map(|s| s.widths().map(|w| w.get()))
+            .chain(procedure_widths(tile, decode).take_while(|_| exact.is_none()))
+            .chain(pair.then_some(2));
         let mut feeds = vec![];
         let mut outputs = vec![];
         for rows in widths.clone() {
@@ -569,7 +754,7 @@ impl Region {
             // The binding's linear operator only accepts literal constants.
             // A constexpr weight requires an explicit transposed RHS matmul.
             let project = |x: &ane::Tensor, w: &ane::Tensor, index: usize| {
-                if blockwise && formats[index] == Format::Q4_0 {
+                if blockwise && formats.get(index) == Some(&Format::Q4_0) {
                     g.matrix_multiplication(x, w, false, true)
                 } else {
                     g.linear(x, w, None)
@@ -625,8 +810,14 @@ impl Region {
             .map(|out| (out.as_slice(), [].as_slice()))
             .collect();
         let programs = g.compile_shared(&targets, None).map_err(|e| {
+            let action = if program_capacity_error(&e) {
+                counters.program_denials.fetch_add(1, Ordering::Relaxed);
+                "insufficient ANE program resources. Reduce resident regions or release competing programs and retry"
+            } else {
+                "check compiler support or disable mixed precision"
+            };
             error(format!(
-                "compile shared {:?} tile={tile} K={} N={}: {e}; check compiler support or disable mixed precision",
+                "compile shared {:?} tile={tile} K={} N={}: {e}; {action}",
                 self.op, self.k, self.n
             ))
         })?;
@@ -637,35 +828,93 @@ impl Region {
                 programs.len()
             )));
         }
-        let mut compiled: Vec<Program> = Vec::with_capacity(programs.len());
-        for (((executable, x), ys), width) in
-            programs.into_iter().zip(feeds).zip(outputs).zip(widths)
-        {
-            let input_spec = executable.input(x).map_err(error)?;
-            let surface = |spec: &ane::TensorSpec, full: Option<&ane::TensorData>| {
-                if let Some(storage) = full {
-                    // SAFETY: view_as checks size and alignment and retains the allocation.
-                    // A bank lock serializes all procedures and all surface accesses.
-                    // Every port owns separate storage on the largest procedure.
-                    unsafe { storage.view_as(spec).map_err(error) }
-                } else {
-                    spec.allocate().map_err(error)
-                }
-            };
-            let input = surface(input_spec, compiled.first().map(|p| &p.input))?;
-            let outputs: Box<[_]> = ys
+        programs
+            .into_iter()
+            .zip(feeds)
+            .zip(outputs)
+            .zip(widths)
+            .map(|(((executable, x), ys), width)| {
+                let input = executable.input(x).map_err(error)?.clone();
+                let outputs = ys
+                    .into_iter()
+                    .map(|y| executable.output(y).cloned().map_err(error))
+                    .collect::<Result<_>>()?;
+                Ok(Arc::new(Procedure {
+                    width,
+                    executable,
+                    input,
+                    outputs,
+                }))
+            })
+            .collect()
+    }
+}
+
+// The shared cache owns the compiled weights and port specifications.
+// Bind mutable views once per worker, outside the steady-state dispatch loop.
+struct Procedure {
+    width: usize,
+    executable: ane::Executable,
+    input: ane::TensorSpec,
+    outputs: Box<[ane::TensorSpec]>,
+}
+
+type CompiledBank = Mutex<Option<Vec<Arc<Procedure>>>>;
+
+impl SharedProgram {
+    fn bind_procedures(&self, region: &Region, counters: &Counters) -> Result<Vec<Program>> {
+        let mut bank = self
+            .compiled
+            .lock()
+            .map_err(|_| error("ANE compilation lock poisoned; reload the model"))?;
+        let procedures = match bank.as_ref() {
+            Some(procedures) => procedures,
+            None => {
+                let procedures = region.compile(self, counters)?;
+                counters.compiled.fetch_add(1, Ordering::Relaxed);
+                bank.insert(procedures)
+            }
+        };
+        let mut slots = self.lock_surfaces()?;
+        let mut compiled: Vec<Program> = Vec::with_capacity(procedures.len());
+        for procedure in procedures {
+            let mut surface =
+                |port: usize, spec: &ane::TensorSpec, full: Option<&ane::TensorData>| {
+                    let size = spec.allocation_size();
+                    let slot = slots.as_mut().map(|ports| &mut ports[port]);
+                    if let Some(storage) = full.or_else(|| {
+                        slot.as_deref()?
+                            .as_ref()
+                            .filter(|s| s.allocation_size() >= size)
+                    }) {
+                        // SAFETY: view_as validates size and alignment and retains storage.
+                        // The bank lock covers private views, the surface lock covers
+                        // cross-bank views. Each port is initialized before reading.
+                        let view = unsafe { storage.view_as(spec).map_err(error)? };
+                        if full.is_none() {
+                            counters
+                                .reused_surface_bytes
+                                .fetch_add(size, Ordering::Relaxed);
+                        }
+                        Ok(view)
+                    } else {
+                        let storage = spec.allocate().map_err(error)?;
+                        counters.surface_bytes.fetch_add(size, Ordering::Relaxed);
+                        if let Some(slot) = slot {
+                            *slot = Some(storage.clone());
+                        }
+                        Ok(storage)
+                    }
+                };
+            let input = surface(0, &procedure.input, compiled.first().map(|p| &p.input))?;
+            let outputs: Box<[_]> = procedure
+                .outputs
                 .iter()
                 .enumerate()
-                .map(|(i, &y)| {
-                    surface(
-                        executable.output(y).map_err(error)?,
-                        compiled.first().map(|p| &p.outputs[i]),
-                    )
-                })
+                .map(|(i, spec)| surface(i + 1, spec, compiled.first().map(|p| &p.outputs[i])))
                 .collect::<Result<_>>()?;
             compiled.push(Program {
-                width,
-                executable,
+                procedure: procedure.clone(),
                 input,
                 outputs,
             });
@@ -827,42 +1076,8 @@ fn retained(req: &ep::GraphKernelRequest<'_>, slot: usize) -> Result<nxrt_ir::Te
 }
 const TILE_GROUP: usize = 32;
 
-// Keep the largest procedure first: its IOSurfaces back all narrower views.
-// Rounding the quarter stride up can leave a spare procedure. Use it to
-// bisect the highest full interval, where a tail would otherwise run a
-// large tile. Retain all coarse widths and the four-procedure prefill cap.
-fn procedure_widths(tile: usize, decode: bool) -> impl Iterator<Item = usize> + Clone {
-    const LIMIT: usize = 4;
-    let stride = tile.div_ceil(LIMIT).next_multiple_of(TILE_GROUP);
-    let split = tile.div_ceil(stride) < LIMIT && stride > TILE_GROUP;
-    let upper = tile / stride * stride;
-    (0..tile)
-        .step_by(stride)
-        .rev()
-        .flat_map(move |base| {
-            let end = (base + stride).min(tile);
-            let extra =
-                (split && end == upper).then(|| base + (stride / 2).next_multiple_of(TILE_GROUP));
-            std::iter::once(end).chain(extra)
-        })
-        .chain((decode && tile > 1).then_some(1))
-}
-
-fn executed_rows(rows: usize, tile: usize, decode: bool) -> usize {
-    let tail = rows % tile;
-    if tail == 0 {
-        return rows;
-    }
-    let width = procedure_widths(tile, decode)
-        .filter(|&n| n >= tail)
-        .min()
-        .unwrap_or(tile);
-    (rows - tail).saturating_add(width)
-}
-
 struct Program {
-    width: usize,
-    executable: ane::Executable,
+    procedure: Arc<Procedure>,
     input: ane::TensorData,
     outputs: Box<[ane::TensorData]>,
 }
@@ -875,7 +1090,8 @@ impl Program {
         for (port, output) in ports.iter_mut().zip(&self.outputs) {
             *port = output;
         }
-        self.executable
+        self.procedure
+            .executable
             .run(&[&self.input], Some(&ports[..self.outputs.len()]), None)?;
         Ok(())
     }
@@ -979,7 +1195,7 @@ impl ProgramPool {
         &self,
         node: nxrt_ir::NodeId,
         key: &BankKey,
-        candidate: SharedProgram,
+        mut candidate: SharedProgram,
     ) -> Result<Arc<SharedProgram>> {
         let node = match &self.aliases {
             Some(map) => *map.get(&node).ok_or_else(|| {
@@ -998,13 +1214,21 @@ impl ProgramPool {
             if prior.dimensions != key.dimensions
                 || prior.op != key.op
                 || program.tile != candidate.tile
+                || program.exact_prefill != candidate.exact_prefill
                 || program.blockwise != candidate.blockwise
                 || program.decode != candidate.decode
+                || program.pairing.is_some() != candidate.pairing.is_some()
                 || (prior.banks != key.banks && program.banks != candidate.banks)
             {
                 return Err(error(format!(
                     "ANE sibling node {node:?} changed weights, geometry or phase policy; use a separate program pool"
                 )));
+            }
+            // Unpaired workers can run different layers concurrently. Keep
+            // their writable views local even when the executable is shared.
+            if candidate.pairing.is_none() {
+                candidate.compiled = program.compiled.clone();
+                return Ok(Arc::new(candidate));
             }
             return Ok(program.clone());
         }
@@ -1013,19 +1237,49 @@ impl ProgramPool {
         Ok(program)
     }
 }
+type SharedSurfaces = Arc<Mutex<Surfaces>>;
+
+#[derive(Default)]
+struct LocalCache {
+    banks: HashMap<BankKey, LocalProgram>,
+    surfaces: SharedSurfaces,
+}
+
+// Port zero is the input. Each output needs independent storage until
+// publication. Keep the largest allocation seen per port for this worker.
+// Previously bound views retain their original surface when a port grows.
+type Surfaces = [Option<ane::TensorData>; 1 + multi::MAX_BANKS];
+
 struct SharedProgram {
+    compiled: Arc<CompiledBank>,
+    surfaces: Option<SharedSurfaces>,
     banks: Arc<[nxrt_ir::TensorBytes]>,
     // ANE requests mutate the same input and output surfaces. Serialize each
     // bank independently, including surface access on either side of the run.
     programs: pair::Bank<Option<Vec<Program>>>,
     pairing: Option<Pairing>,
     tile: usize,
+    exact_prefill: Option<ExactPrefill>,
     decode: bool,
     blockwise: bool,
 }
+impl SharedProgram {
+    // Always acquire after the bank. Keep the lease through publication,
+    // including CPU consumers that read a result directly.
+    fn lock_surfaces(&self) -> Result<Option<std::sync::MutexGuard<'_, Surfaces>>> {
+        self.surfaces
+            .as_ref()
+            .map(|s| {
+                s.lock()
+                    .map_err(|_| error("ANE surface cache poisoned; recreate the provider"))
+            })
+            .transpose()
+    }
+}
+
 fn decode_program(bank: &Option<Vec<Program>>, width: usize) -> Result<&Program> {
     bank.as_ref()
-        .and_then(|programs| programs.iter().rev().find(|p| p.width == width))
+        .and_then(|programs| programs.iter().rev().find(|p| p.procedure.width == width))
         .ok_or_else(|| {
             error(format!(
                 "missing {width}-row ANE procedure. Reload without pairing"
@@ -1036,9 +1290,11 @@ enum Boundary {
     Plain,
     Residual,
     Heads(heads::Heads),
+    Attention(context::Attention),
     Normalized(norm::Norm),
 }
 struct Projection {
+    region_staging: Option<Arc<AtomicUsize>>,
     layouts: output_heads::Layouts,
     boundary: Boundary,
     post: Option<norm::Post>,
@@ -1073,6 +1329,14 @@ impl Kernel for Projection {
     ) -> Result<ep::WorkspacePreparation> {
         let req = match &self.boundary {
             Boundary::Normalized(norm) => norm.requirement()?,
+            Boundary::Attention(_) if self.region.rows > self.shared.tile => {
+                let tmp = norm::activation(self.region.rows, self.region.k)?;
+                ep::WorkspaceRequirement {
+                    capacity: ep::CapacityRange::exact(tmp.size() as u64),
+                    alignment: tmp.align(),
+                    ..ep::WorkspaceRequirement::NONE
+                }
+            }
             _ => ep::WorkspaceRequirement::NONE,
         };
         Ok(ep::WorkspacePreparation::Ready(
@@ -1086,11 +1350,19 @@ impl Kernel for Projection {
         ctx: ep::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
         let (inputs, post) = norm::split(self.post.as_ref(), inputs)?;
+        let (inputs, extra) =
+            context::split(inputs, matches!(self.boundary, Boundary::Attention(_)))?;
+        let (inputs, gate) = heads::split_gate(
+            inputs,
+            matches!(self.boundary, Boundary::Heads(h) if h.gated),
+        )?;
         let (inputs, skip, normalization) = match (&self.boundary, inputs, &*outputs) {
             (Boundary::Plain, _, _) => (inputs, None, None),
-            (Boundary::Residual | Boundary::Heads(_), [args @ .., skip], [out]) => {
-                (args, Some(residual::skip(skip, out)?), None)
-            }
+            (
+                Boundary::Residual | Boundary::Heads(_) | Boundary::Attention(_),
+                [args @ .., skip],
+                [out],
+            ) => (args, Some(residual::skip(skip, out)?), None),
             (Boundary::Normalized(norm), [args @ .., scale], _)
                 if norm.kind != norm::Kind::Residual =>
             {
@@ -1107,6 +1379,7 @@ impl Kernel for Projection {
                 ));
             }
         };
+        let (inputs, cache) = self.layouts.bind(inputs)?;
         let [x, weights @ ..] = inputs else {
             return Err(error("ANE projection requires an activation"));
         };
@@ -1146,7 +1419,8 @@ impl Kernel for Projection {
         for (y, n) in outputs.iter().zip(widths) {
             if y.shape.split_last() != Some((n, prefix))
                 || y.dtype != DataType::Float32
-                || (!y.is_contiguous() && (r.rows > self.shared.tile || widths.len() > 1))
+                || (!y.is_contiguous()
+                    && (r.rows > self.shared.tile || matches!(r.op, Operation::Multi(_))))
             {
                 return Err(error(format!(
                     "expected dense F32 projection output [{},{n}], got {:?} {:?}",
@@ -1165,14 +1439,7 @@ impl Kernel for Projection {
             .map(|p| p.wait);
         let mut guard = shared.programs.lock(pairing.is_some())?;
         if guard.value.is_none() {
-            guard.value = Some(r.compile(
-                &shared.banks,
-                shared.tile,
-                shared.decode,
-                shared.blockwise,
-                shared.pairing.is_some(),
-            )?);
-            self.counters.compiled.fetch_add(1, Ordering::Relaxed);
+            guard.value = Some(shared.bind_procedures(r, &self.counters)?);
         }
         if let (Some(wait), Some((norm, scale)), Some(skip)) = (pairing, normalization, skip) {
             let y = &mut outputs[0];
@@ -1239,6 +1506,20 @@ impl Kernel for Projection {
             self.counters.rows.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let staged_attention = if let Boundary::Attention(a) = &self.boundary
+            && r.rows > shared.tile
+        {
+            let [dst] = ep::WorkspaceLayout::new([norm::activation(r.rows, r.k)?])?
+                .bind(ctx.workspace())?;
+            a.run(x, extra, dst.ptr())?;
+            // SAFETY: the prepared workspace is disjoint from the projection
+            // operands and attention initialized all rows. This boundary has
+            // no output normalization or other consumer of the workspace.
+            Some(unsafe { std::slice::from_raw_parts(dst.ptr().0.cast::<f32>(), r.rows * r.k) })
+        } else {
+            None
+        };
+        let _surfaces = shared.lock_surfaces()?;
         let programs = guard
             .value
             .as_ref()
@@ -1251,21 +1532,44 @@ impl Kernel for Projection {
             .get()
             .map(|t| &t[usize::from(r.rows == 1)]);
         let mut start = 0;
-        while start < r.rows {
-            let remaining = r.rows - start;
-            let count = remaining.min(shared.tile);
-            let p = programs
-                .iter()
-                .rev()
-                .find(|p| p.width >= count)
-                .ok_or_else(|| error("missing ANE tile"))?;
+        let (counts, _) = shared.exact_prefill.map_or_else(
+            || tiles::schedule(r.rows, shared.tile, shared.decode),
+            |shapes| shapes.schedule(r.rows),
+        );
+        for p in programs
+            .iter()
+            .zip(counts)
+            .flat_map(|(p, n)| std::iter::repeat_n(p, n))
+        {
+            let count = (r.rows - start).min(p.procedure.width);
             let values = count * r.k;
             let input_begin = timing.map(|_| std::time::Instant::now());
             {
-                let src = host::contiguous_f32_slice(x)?;
+                let src = match staged_attention {
+                    Some(src) => src,
+                    None => host::contiguous_f32_slice(x)?,
+                };
                 let mut dst = p.input.as_f32_slice_mut().map_err(error)?;
-                if let Boundary::Heads(layout) = self.boundary {
-                    layout.write(src, start, &mut dst[..values])?;
+                if let Boundary::Attention(a) = &self.boundary
+                    && staged_attention.is_none()
+                {
+                    a.run(
+                        x,
+                        extra,
+                        ep::DevicePtrMut(dst[..values].as_mut_ptr().cast()),
+                    )?;
+                } else if let Boundary::Heads(layout) = self.boundary {
+                    if let Some(gate) = gate {
+                        layout.write_gated(
+                            src,
+                            gate,
+                            start,
+                            &mut dst[..values],
+                            std::convert::identity,
+                        )?;
+                    } else {
+                        layout.write(src, start, &mut dst[..values])?;
+                    }
                 } else if let Some((norm, scale)) = normalization {
                     let src = &src[start * r.k..start * r.k + values];
                     let dest = dst
@@ -1292,17 +1596,17 @@ impl Kernel for Projection {
             {
                 let result = surface.as_f32_slice().map_err(error)?;
                 let valid = &result[..count * n];
-                if let Some(Some(layout)) = self.layouts.get(i) {
+                if let Some(Some(layout)) = self.layouts.banks.get(i) {
                     let bias = multi::bias(inputs, i)
                         .map(host::contiguous_f32_slice)
                         .transpose()?;
-                    layout.publish(y, start, valid, bias)?;
-                    if bias.is_none() {
+                    layout.publish(y, start, valid, bias, cache)?;
+                    if bias.is_none() && layout.mode.is_none() {
                         staged_output += valid.len();
                     }
                     continue;
                 }
-                if widths.len() > 1
+                if matches!(r.op, Operation::Multi(_))
                     && let Some(bias) = multi::bias(inputs, i)
                 {
                     multi::publish(y, start * n, valid, bias)?;
@@ -1343,14 +1647,32 @@ impl Kernel for Projection {
                 t.output_ns.fetch_add(output_ns, Ordering::Relaxed);
                 t.calls.fetch_add(1, Ordering::Relaxed);
             }
-            let staged_input = if normalization.is_none() { values } else { 0 };
+            let direct = gate.is_some()
+                || normalization.is_some()
+                || (matches!(self.boundary, Boundary::Attention(_)) && staged_attention.is_none());
+            let staged_input = if direct { 0 } else { values };
             if staged_input + staged_output > 0 {
+                let bytes = (staged_input + staged_output) * 4;
                 self.counters
                     .staged_bytes
-                    .fetch_add((staged_input + staged_output) * 4, Ordering::Relaxed);
+                    .fetch_add(bytes, Ordering::Relaxed);
+                if let Some(region) = &self.region_staging {
+                    region.fetch_add(bytes, Ordering::Relaxed);
+                }
+            }
+            if p.procedure.width > count {
+                self.counters
+                    .padding_rows
+                    .fetch_add(p.procedure.width - count, Ordering::Relaxed);
             }
             self.counters.calls.fetch_add(1, Ordering::Relaxed);
             start += count;
+        }
+        if start != r.rows {
+            return Err(error(format!(
+                "ANE procedures covered {start} of {} projection rows. Rebuild the program bank for this tile cap",
+                r.rows
+            )));
         }
         self.counters.rows.fetch_add(r.rows, Ordering::Relaxed);
         Ok(())
@@ -1416,11 +1738,21 @@ impl ExecutionProvider for MixedPrecisionProvider {
         l: &[TensorLayout],
     ) -> KernelMatch {
         if let Some(count) = residual::projection_inputs(n) {
-            if d.get(count..n.inputs().len())
-                .is_none_or(|suffix| !suffix.iter().all(|t| *t == DataType::Float32))
-            {
+            if d.get(count..n.inputs().len()).is_none_or(|suffix| {
+                if n.attr(context::OPSET).is_some() {
+                    suffix
+                        != [
+                            DataType::Float32,
+                            DataType::Float32,
+                            DataType::Float32,
+                            DataType::Bool,
+                        ]
+                } else {
+                    !suffix.iter().all(|t| *t == DataType::Float32)
+                }
+            }) {
                 return KernelMatch::unsupported(
-                    "expected a Float32 residual or scale after the projection inputs",
+                    "expected F32 projection auxiliaries and a final Bool mask for masked attention",
                 );
             }
             return self.host.supports_op(
@@ -1508,6 +1840,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
         if self.profile.candidate(req.graph, req.node) && req.inputs == req.node.inputs() {
             let residual = residual::projection_inputs(req.node);
             let heads = heads::Heads::compile(req.node, shapes)?;
+            let attention = || context::Attention::compile(self.host.as_ref(), req.node, shapes);
             let host = || -> Result<Box<dyn Kernel>> {
                 if let Some(count) = residual {
                     let projection = self.host.get_kernel(
@@ -1517,7 +1850,9 @@ impl ExecutionProvider for MixedPrecisionProvider {
                             .ok_or_else(|| error("missing residual projection weight shapes"))?,
                         v,
                     )?;
-                    let transform = if let Some(layout) = heads {
+                    let transform = if req.node.attr(context::OPSET).is_some() {
+                        Some(HostInput::Attention(attention()?))
+                    } else if let Some(layout) = heads {
                         Some(HostInput::Heads(layout))
                     } else {
                         norm::Norm::compile(self.host.as_ref(), req.node, shapes, None)?
@@ -1529,6 +1864,9 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         transform,
                         post: norm::Post::compile(self.host.as_ref(), req.node, shapes)?,
                     }))
+                } else if req.node.op_type == HALF_OP {
+                    self.host
+                        .get_graph_kernel(ep::GraphKernelRequest { ..req }, shapes, v)
                 } else {
                     self.host.get_kernel(req.node, shapes, v)
                 }
@@ -1536,7 +1874,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
             if let Some(region) = Region::parse(req.node, shapes)
                 && self.profile.select(req.node, &region)
             {
-                let banks: Arc<[_]> = (0..region.op.formats().len())
+                let banks: Arc<[_]> = (0..region.op.bank_count())
                     .map(|i| retained(&req, region.op.weight_slot(i)))
                     .collect::<Result<_>>()?;
                 let key = BankKey::new(&region, &banks);
@@ -1549,20 +1887,25 @@ impl ExecutionProvider for MixedPrecisionProvider {
                     .programs
                     .lock()
                     .map_err(|_| error("ANE cache poisoned; recreate the provider"))?;
-                let shared = if let Some(local) = cache.get(&key) {
+                let shared = if let Some(local) = cache.banks.get(&key) {
                     local.program.clone()
                 } else {
+                    let pairing = self
+                        .pool
+                        .as_ref()
+                        .and_then(|pool| pool.pairing.clone())
+                        .filter(|_| {
+                            self.profile.decode(&region) && self.profile.tile_rows.get() > 2
+                        });
                     let candidate = SharedProgram {
                         banks: banks.clone(),
+                        // Paired decode writes rows from two workers into the same bank.
+                        surfaces: pairing.is_none().then(|| cache.surfaces.clone()),
+                        compiled: Arc::default(),
                         programs: Default::default(),
-                        pairing: self
-                            .pool
-                            .as_ref()
-                            .and_then(|pool| pool.pairing.clone())
-                            .filter(|_| {
-                                self.profile.decode(&region) && self.profile.tile_rows.get() > 2
-                            }),
+                        pairing,
                         tile: self.profile.tile_rows.get(),
+                        exact_prefill: self.profile.shapes(&region),
                         decode: self.profile.decode(&region),
                         blockwise: self.blockwise,
                     };
@@ -1570,7 +1913,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         Some(pool) => pool.bind(req.node.id(), &key, candidate)?,
                         None => Arc::new(candidate),
                     };
-                    cache.insert(
+                    cache.banks.insert(
                         key,
                         LocalProgram {
                             _owners: banks,
@@ -1580,6 +1923,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
                     program
                 };
                 return Ok(Box::new(Projection {
+                    region_staging: self.counters.staging_counter(req.node.id()),
                     layouts: output_heads::compile(req.node, shapes)?,
                     post: norm::Post::compile(self.host.as_ref(), req.node, shapes)?,
                     boundary: match norm::Norm::compile(
@@ -1589,6 +1933,9 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         Some(shared.tile),
                     )? {
                         Some(norm) => Boundary::Normalized(norm),
+                        None if req.node.attr(context::OPSET).is_some() => {
+                            Boundary::Attention(attention()?)
+                        }
                         None if residual.is_some() => {
                             heads.map_or(Boundary::Residual, Boundary::Heads)
                         }
@@ -1676,6 +2023,69 @@ fn candidate(g: &Graph, n: &Node) -> bool {
 mod tests {
     use super::*;
     use nxrt_ir::{NodeId, ValueId};
+
+    #[test]
+    fn staging_counters_are_opt_in_and_shared_across_specializations() -> Result<()> {
+        let counters = Counters::default();
+        let a = NodeId(7);
+        let b = NodeId(3);
+        assert!(counters.staging_counter(a).is_none());
+        counters.track_staging([a, b])?;
+        let first = counters.staging_counter(a).unwrap();
+        let next = counters.staging_counter(a).unwrap();
+        first.fetch_add(128, Ordering::Relaxed);
+        next.fetch_add(32, Ordering::Relaxed);
+        assert!(counters.track_staging([a]).is_err());
+        assert_eq!(counters.region_staged_bytes(a), Some(160));
+        assert_eq!(counters.region_staged_bytes(b), Some(0));
+        assert_eq!(counters.region_staged_bytes(NodeId(0)), None);
+        Ok(())
+    }
+
+    #[test]
+    fn only_native_program_resource_denials_are_recoverable() {
+        use objc2_foundation::{NSDictionary, NSError, NSNumber, NSString};
+        let native = |domain: &str, code, stage, status| {
+            let stage = NSNumber::numberWithInteger(stage);
+            let status = NSNumber::numberWithInteger(status);
+            let info = NSDictionary::from_slices(
+                &[
+                    &*NSString::from_str("_ANEErrorLoadStage"),
+                    &*NSString::from_str("_ANEErrorUnderlyingStatus"),
+                ],
+                &[stage.as_ref(), status.as_ref()],
+            );
+            // SAFETY: keys are NSStrings and both NSNumber values are Objective-C objects.
+            let ns = unsafe {
+                NSError::errorWithDomain_code_userInfo(
+                    &NSString::from_str(domain),
+                    code,
+                    Some(&info),
+                )
+            };
+            ane::Error::Ane(ane::AneError::NSError(ns))
+        };
+        let compile = |cause| ane::Error::Compilation {
+            operations: "linear".into(),
+            source: Box::new(cause),
+        };
+        let domain = "com.apple.appleneuralengine";
+        assert!(program_capacity_error(&compile(native(domain, 54, 4, 5))));
+        assert!(!program_capacity_error(&native(domain, 54, 4, 5)));
+        for cause in [
+            native("other", 54, 4, 5),
+            native(domain, 55, 4, 5),
+            native(domain, 54, 3, 5),
+            native(domain, 54, 4, 6),
+            ane::Error::Ane(ane::AneError::NSError(NSError::new(
+                54,
+                &NSString::from_str(domain),
+            ))),
+            ane::Error::Metadata("no ANE resources"),
+        ] {
+            assert!(!program_capacity_error(&compile(cause)));
+        }
+    }
 
     fn fixture() -> (Node, Vec<Vec<usize>>) {
         let mut op = Node::new(
@@ -1813,9 +2223,12 @@ mod tests {
                 nxrt_ir::NodeId(node),
                 &key,
                 SharedProgram {
+                    exact_prefill: None,
                     banks: banks.into(),
+                    surfaces: pool.pairing.is_none().then(Arc::default),
+                    compiled: Arc::default(),
                     programs: Default::default(),
-                    pairing: None,
+                    pairing: pool.pairing.clone(),
                     tile,
                     blockwise,
                     decode: true,
@@ -1826,13 +2239,20 @@ mod tests {
         let first = bind(1, 128, false).unwrap();
         let bytes = std::num::NonZeroUsize::new(48).unwrap();
         let shorter = pool.prefix_view(&[(3, bytes)], &[(7, bytes)]).unwrap();
-        assert!(Arc::ptr_eq(
-            &first,
-            &bind_at(&shorter, 7, 1, 128, false).unwrap()
-        ));
+        let prefix = bind_at(&shorter, 7, 1, 128, false).unwrap();
+        assert!(Arc::ptr_eq(&first.compiled, &prefix.compiled));
         assert!(bind_at(&shorter, 7, 2, 128, false).is_err());
         assert!(bind_at(&shorter, 3, 1, 128, false).is_err());
-        assert!(Arc::ptr_eq(&first, &bind(1, 128, false).unwrap()));
+        let sibling = bind(1, 128, false).unwrap();
+        assert!(Arc::ptr_eq(&first.compiled, &sibling.compiled));
+        assert!(!Arc::ptr_eq(
+            first.surfaces.as_ref().unwrap(),
+            sibling.surfaces.as_ref().unwrap()
+        ));
+        let paired = ProgramPool::with_decode_pairing(std::num::NonZeroU16::MIN);
+        let a = bind_at(&paired, 3, 1, 128, false).unwrap();
+        let b = bind_at(&paired, 3, 1, 128, false).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
         assert!(bind(2, 128, false).is_err());
         assert!(bind(1, 64, false).is_err());
         assert!(bind(1, 128, true).is_err());
@@ -1864,6 +2284,91 @@ mod tests {
 
     #[test]
     #[ignore = "requires Apple Neural Engine and IOSurface access"]
+    fn workers_share_compilation_and_reuse_only_their_own_ports() -> Result<()> {
+        const K: usize = 64;
+        const TILE: usize = 128;
+        let pool = ProgramPool::default();
+        let worker = |value: f32| -> Result<_> {
+            let counters = Counters::default();
+            let surfaces = Arc::default();
+            let mut bindings = vec![];
+            for layer in 1..=5 {
+                // Grow the output independently of the input, then reuse
+                // the larger surface for narrower banks as well.
+                let region = Region {
+                    rows: TILE,
+                    k: K,
+                    n: if layer % 2 == 0 { 2 * K } else { K },
+                    op: Operation::Linear(Format::Q8_0),
+                };
+                // Each row projects column zero with a different layer gain.
+                let mut row = [0u8; 68];
+                row[..2].copy_from_slice(&f16::ONE.to_le_bytes());
+                row[2] = layer as u8;
+                let banks = [nxrt_ir::TensorBytes::from(row.repeat(region.n))];
+                let key = BankKey::new(&region, &banks);
+                let program = pool.bind(
+                    nxrt_ir::NodeId(layer),
+                    &key,
+                    SharedProgram {
+                        exact_prefill: None,
+                        banks: banks.into(),
+                        surfaces: Some(Arc::clone(&surfaces)),
+                        compiled: Arc::default(),
+                        programs: Default::default(),
+                        pairing: None,
+                        tile: TILE,
+                        blockwise: false,
+                        decode: false,
+                    },
+                )?;
+                let bound = program.bind_procedures(&region, &counters)?;
+                bindings.push(bound);
+            }
+            let mut addresses = vec![];
+            // Exercise even the first binding after its slot was replaced.
+            let ports = surfaces.lock().unwrap();
+            for (i, bound) in bindings.iter().enumerate() {
+                let layer = i + 1;
+                let full = &bound[0];
+                full.input.as_f32_slice_mut().map_err(error)?.fill(value);
+                full.run().map_err(error)?;
+                let output = &full.outputs[0];
+                assert!(
+                    output
+                        .as_f32_slice()
+                        .map_err(error)?
+                        .iter()
+                        .all(|&v| v == value * layer as f32)
+                );
+                addresses.push((
+                    full.input.base_address().as_ptr() as usize,
+                    output.base_address().as_ptr() as usize,
+                ));
+            }
+            assert_eq!(addresses[0].0, addresses[1].0);
+            assert_ne!(addresses[0].1, addresses[1].1);
+            assert!(addresses[1..].iter().all(|a| a == &addresses[1]));
+            let bytes = TILE * K * 4;
+            // One input and two output allocations. Four input reuses and
+            // three output reuses of widths K, 2K and K.
+            assert_eq!(counters.surface_bytes(), (4 * bytes, 8 * bytes));
+            drop(ports);
+            Ok((counters.snapshot().0, addresses[1], surfaces))
+        };
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(|| worker(-2.));
+            let (a, left, _owner) = worker(1.)?;
+            let (b, right, _peer) = peer.join().unwrap()?;
+            assert_eq!(a + b, 5);
+            assert_ne!(left.0, right.0);
+            assert_ne!(left.1, right.1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires Apple Neural Engine and IOSurface access"]
     fn shared_swiglu_handles_partial_tiles_and_decode() -> Result<()> {
         for blockwise in [false, true] {
             run_shared_swiglu(blockwise, false)?;
@@ -1885,7 +2390,10 @@ mod tests {
         }
         let bank = nxrt_ir::TensorBytes::from(bytes);
         let shared = Arc::new(SharedProgram {
+            exact_prefill: None,
             banks: vec![bank.clone(); 3].into(),
+            surfaces: None,
+            compiled: Arc::default(),
             programs: Default::default(),
             pairing: pair.then(|| Pairing {
                 active: Arc::default(),
@@ -1909,6 +2417,7 @@ mod tests {
                 },
             };
             let mut projection = Projection {
+                region_staging: None,
                 layouts: Default::default(),
                 boundary: Boundary::Plain,
                 post: None,
@@ -1981,7 +2490,8 @@ mod tests {
             let both = decode_program(&guard.value, 2)?;
             solo.input.as_f32_slice_mut().map_err(error)?.fill(1.);
             both.input.as_f32_slice_mut().map_err(error)?[K..].fill(-2.);
-            both.executable
+            both.procedure
+                .executable
                 .run(&[&both.input], Some(&[&both.outputs[0]]), None)
                 .map_err(error)?;
             for (view, offset, x) in [(solo, 0, 1f32), (both, K, -2f32)] {
@@ -2029,14 +2539,33 @@ mod tests {
         };
         let op = Node::new(NodeId(0), "BlockQuantizedMatMul", vec![], vec![]);
         assert!(p.select(&op, &region));
+        let nz = |n| std::num::NonZeroUsize::new(n).unwrap();
+        p.exact_prefill = ExactPrefill::new(&[nz(128), nz(83)]);
+        assert!(p.validate().is_err());
+        p.min_rows = nz(2);
+        p.validate().unwrap();
+        // A 260-column output is dense at 128 rows but not at 83.
+        assert!(p.shapes(&region).is_none());
+        let baseline = p.savings_us(&op, &region);
+        p.exact_prefill = ExactPrefill::new(&[nz(128), nz(84)]);
+        assert!(p.shapes(&region).is_some());
+        assert!(p.savings_us(&op, &region) > baseline);
         p.tile_rows = std::num::NonZeroUsize::new(127).unwrap();
+        assert!(p.validate().is_err());
         assert!(!p.select(&op, &region));
     }
 
     #[test]
     #[ignore = "requires Apple Neural Engine and IOSurface access"]
     fn shared_linear_publishes_only_valid_rows() -> Result<()> {
+        let exact = ExactPrefill::new(
+            &[433, 379, 307, 84].map(|n| std::num::NonZeroUsize::new(n).unwrap()),
+        );
+        check_linear_bank::<64, 32>(Format::Q8_0, 433, exact, false)?;
+        check_linear_bank::<64, 32>(Format::Q8_0, 128, None, true)?;
         check_linear_rows::<64, 32>(Format::Q4_0, 128)?;
+        check_linear_rows::<64, 32>(Format::Q8_0, 224)?;
+        check_linear_rows::<64, 32>(Format::Q8_0, 320)?;
         check_linear_rows::<64, 17>(Format::Q4_0, 256)?;
         check_linear_rows::<8192, 260>(Format::Q8_0, 192)
     }
@@ -2044,6 +2573,15 @@ mod tests {
     fn check_linear_rows<const K: usize, const N: usize>(
         format: Format,
         tile: usize,
+    ) -> Result<()> {
+        check_linear_bank::<K, N>(format, tile, None, false)
+    }
+
+    fn check_linear_bank<const K: usize, const N: usize>(
+        format: Format,
+        tile: usize,
+        exact_prefill: Option<ExactPrefill>,
+        biased: bool,
     ) -> Result<()> {
         // Select N consecutive values from the second half of each input row.
         let (block, size) = format.block();
@@ -2060,23 +2598,46 @@ mod tests {
                 selected[2 + col % 32] = 1;
             }
         }
-        let bank = nxrt_ir::TensorBytes::from(bytes);
+        // Reverse the weight rows so stale output from another bank is observable.
+        let reverse: Vec<_> = bytes
+            .chunks_exact(stride)
+            .rev()
+            .flatten()
+            .copied()
+            .collect();
+        let banks = [
+            nxrt_ir::TensorBytes::from(bytes),
+            nxrt_ir::TensorBytes::from(reverse),
+        ];
         for blockwise in [false, true] {
             if blockwise && format != Format::Q4_0 {
                 continue;
             }
-            let shared = Arc::new(SharedProgram {
-                banks: Arc::new([bank.clone()]),
-                programs: Default::default(),
-                pairing: None,
-                tile,
-                blockwise,
-                decode: false,
+            let surfaces = Arc::default();
+            let programs = banks.each_ref().map(|bank| {
+                Arc::new(SharedProgram {
+                    exact_prefill,
+                    banks: Arc::new([bank.clone()]),
+                    surfaces: Some(Arc::clone(&surfaces)),
+                    compiled: Arc::default(),
+                    programs: Default::default(),
+                    pairing: None,
+                    tile,
+                    blockwise,
+                    decode: false,
+                })
             });
             let counters = Arc::<Counters>::default();
-            let lengths = [tile + 1, 32, 65, 144];
-            for rows in lengths {
+            let lengths = if exact_prefill.is_some() {
+                [433, 379, 307, 84, 84, 307, 379, 433]
+            } else {
+                [tile + 1, 32, 65, 144, 247, 471, 671, 672]
+            };
+            for (index, rows) in lengths.into_iter().enumerate() {
+                let bank = &banks[index % 2];
+                let shared = &programs[index % 2];
                 let mut kernel = Projection {
+                    region_staging: None,
                     layouts: Default::default(),
                     boundary: Boundary::Plain,
                     post: None,
@@ -2084,7 +2645,11 @@ mod tests {
                         rows,
                         k: K,
                         n: N,
-                        op: Operation::Linear(format),
+                        op: if biased {
+                            Operation::Multi(multi::Group::biased(format, N))
+                        } else {
+                            Operation::Linear(format)
+                        },
                     },
                     shared: shared.clone(),
                     immutable: false,
@@ -2125,26 +2690,59 @@ mod tests {
                 kernel.set_constant_inputs(&[false, false]);
                 assert!(kernel.execute(&[x, w], &mut [y()]).is_err());
                 kernel.set_constant_inputs(&[false, true]);
-                kernel.execute(&[x, w], &mut [y()])?;
+                let bias: Vec<_> = (0..N).map(|i| (i + index) as f32 / 97.).collect();
+                if biased {
+                    let shape = [N];
+                    let view = TensorView::new(
+                        ep::DevicePtr(bias.as_ptr().cast()),
+                        DataType::Float32,
+                        &shape,
+                        &[1],
+                        DeviceId::cpu(),
+                    );
+                    assert!(!kernel.can_run_in_place(0));
+                    kernel.execute(&[x, w, view], &mut [y()])?;
+                } else {
+                    kernel.execute(&[x, w], &mut [y()])?;
+                }
                 assert!(out[0].is_nan() && out[rows * N + 1].is_nan());
                 for (x, y) in data.chunks_exact(K).zip(out[1..].chunks_exact(N)) {
-                    assert_eq!(&x[K / 2..K / 2 + N], y);
+                    let expected = &x[K / 2..K / 2 + N];
+                    for (i, &value) in y.iter().enumerate() {
+                        let col = if index % 2 == 0 { i } else { N - 1 - i };
+                        assert_eq!(value, expected[col] + if biased { bias[i] } else { 0. });
+                    }
                 }
             }
             let rows = lengths.iter().sum();
             let launches = lengths.iter().map(|n| n.div_ceil(tile)).sum();
-            assert_eq!(counters.snapshot(), (1, launches, rows));
-            assert_eq!(counters.staged_bytes(), rows * (K + N) * 4);
+            assert_eq!(counters.snapshot(), (2, launches, rows));
+            let padded: usize = lengths
+                .iter()
+                .map(|&n| executed_rows(n, tile, false) - n)
+                .sum();
+            assert_eq!(
+                counters.padding_rows(),
+                if exact_prefill.is_some() { 0 } else { padded }
+            );
+            assert_eq!(
+                counters.staged_bytes(),
+                rows * (K + if biased { 0 } else { N }) * 4
+            );
+            let (allocated, reused) = counters.surface_bytes();
+            assert!(allocated > 0);
+            assert_eq!(allocated, reused);
+            let other = programs[1].programs.lock(false)?;
+            let other = &other.value.as_ref().unwrap()[0];
+            assert_ne!(other.input.base_address(), other.outputs[0].base_address());
+            let shared = &programs[0];
             let guard = shared.programs.lock(false)?;
             let programs = guard.value.as_ref().unwrap();
             for procedure in programs {
-                assert_eq!(
-                    procedure.input.base_address(),
-                    programs[0].input.base_address()
-                );
+                assert_eq!(procedure.input.base_address(), other.input.base_address());
                 assert_eq!(
                     procedure.outputs[0].base_address(),
-                    programs[0].outputs[0].base_address()
+                    other.outputs[0].base_address()
                 );
             }
         }
@@ -2152,7 +2750,7 @@ mod tests {
     }
 
     #[test]
-    fn placement_prices_the_procedure_used_for_the_last_tile() {
+    fn placement_prices_the_whole_projection_schedule() {
         assert_eq!(
             procedure_widths(128, true).collect::<Vec<_>>(),
             [128, 96, 64, 32, 1]
@@ -2162,6 +2760,18 @@ mod tests {
             [192, 160, 128, 64]
         );
         assert_eq!(executed_rows(336, 192, false), 352);
+        let plan = |rows, tile, decode| {
+            procedure_widths(tile, decode)
+                .zip(tiles::schedule(rows, tile, decode).0)
+                .flat_map(|(w, n)| std::iter::repeat_n(w, n))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(plan(247, 224, false), [192, 64]);
+        assert_eq!(plan(672, 320, false), [288, 288, 96]);
+        assert_eq!(plan(1536, 416, false), [384; 4]);
+        assert_eq!(executed_rows(471, 224, false), 480);
+        assert_eq!(plan(225, 224, true), [224, 1]);
+        assert_eq!(plan(384, 224, false), [192, 192]);
         assert_eq!(
             procedure_widths(160, true).collect::<Vec<_>>(),
             [160, 128, 96, 64, 1]
@@ -2180,16 +2790,6 @@ mod tests {
                         && widths.windows(2).all(|w| w[0] > w[1])
                 );
                 assert!(widths[1..].iter().all(|&w| w == 1 || w.is_multiple_of(32)));
-                for rows in 1..=tile * 2 + 1 {
-                    let mut left = rows;
-                    let mut expected = 0;
-                    while left > 0 {
-                        let count = left.min(tile);
-                        expected += widths.iter().rev().find(|&&w| w >= count).unwrap();
-                        left -= count;
-                    }
-                    assert_eq!(executed_rows(rows, tile, decode), expected);
-                }
             }
         }
         assert_eq!(executed_rows(129, 128, true), 129);
@@ -2200,6 +2800,7 @@ mod tests {
     pub(super) fn profile() -> Profile {
         Profile {
             tile_rows: std::num::NonZeroUsize::new(128).unwrap(),
+            exact_prefill: None,
             min_rows: std::num::NonZeroUsize::MIN,
             host_gflops: 500.,
             host_multi_gflops: 1000.,

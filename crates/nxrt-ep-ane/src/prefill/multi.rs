@@ -51,6 +51,16 @@ pub(super) fn supports_arity(inputs: usize, outputs: usize) -> bool {
 }
 
 impl Group {
+    /// One biased matrix has the same [activation, weight, bias] port layout
+    /// as the first bank of a grouped projection.
+    pub(super) fn biased(format: Format, width: usize) -> Self {
+        Self {
+            formats: Box::new([format]),
+            widths: Box::new([width]),
+            biases: Box::new([true]),
+        }
+    }
+
     pub fn parse(node: &Node, shapes: &[Vec<usize>]) -> Option<Region> {
         if !node.attributes.keys().all(|a| {
             matches!(
@@ -138,7 +148,12 @@ impl Group {
     }
 
     pub fn validate(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<()> {
-        if !supports_arity(inputs.len(), outputs.len()) {
+        let valid = if self.widths.len() == 1 {
+            inputs.len() == 3 && outputs.len() == 1
+        } else {
+            supports_arity(inputs.len(), outputs.len())
+        };
+        if !valid {
             return Err(error(
                 "ANE multi-projection expects interleaved weights and optional biases",
             ));
@@ -436,7 +451,10 @@ mod tests {
             vec![raw.clone().into(), raw[32 * 36..].to_vec().into()].into();
         for blockwise in [false, true] {
             let shared = Arc::new(SharedProgram {
+                exact_prefill: None,
                 banks: banks.clone(),
+                surfaces: None,
+                compiled: Arc::default(),
                 programs: Default::default(),
                 pairing: None,
                 tile: 128,
@@ -444,10 +462,12 @@ mod tests {
                 decode: false,
             });
             let counters = Arc::<Counters>::default();
+            counters.track_staging([node.id()])?;
             for rows in [129, 64, 31] {
                 shapes[0] = vec![rows, 64];
                 let region = Region::parse(&node, &shapes).unwrap();
                 let mut kernel = Projection {
+                    region_staging: counters.staging_counter(node.id()),
                     region,
                     shared: shared.clone(),
                     counters: counters.clone(),
@@ -588,6 +608,10 @@ mod tests {
             // Only the plain input and both unbiased outputs are copies.
             // RMS and the narrow bias operate directly on the surfaces.
             assert_eq!(counters.staged_bytes(), 224 * (64 + 64 + 64) * 4);
+            assert_eq!(
+                counters.region_staged_bytes(node.id()),
+                Some(counters.staged_bytes())
+            );
             let guard = shared.programs.lock(false)?;
             let programs = guard.value.as_ref().unwrap();
             for p in programs {

@@ -1226,7 +1226,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        350,
+        351,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -1235,7 +1235,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        415,
+        417,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -2137,6 +2137,27 @@ fn block_quantized_matmul_uses_n_and_preserves_leading_dims() {
 }
 
 #[test]
+fn gated_causal_convolution_separates_token_and_state_axes() {
+    let op = "GatedCausalConvWithState";
+    let mut n = with_domain(node(op, 4, 2), "pkg.nxrt._private");
+    for (name, value) in [("H", 32), ("conv_kernel", 4), ("dilation", 2)] {
+        n.attributes.insert(name.into(), Attribute::Int(value));
+    }
+    let inputs = |width| {
+        vec![
+            f32in(vec![sym(0), sym(1), c(width)]),
+            f32in(vec![c(32), c(4)]),
+            NodeIo::default(),
+            f32in(vec![sym(0), c(32), c(6)]),
+        ]
+    };
+    let outputs = run(&n, inputs(96), 1);
+    assert_eq!(out_shape(&outputs), vec![sym(0), sym(1), c(32)]);
+    assert_eq!(out_shape(&outputs[1..]), vec![sym(0), c(32), c(6)]);
+    assert_invalid(try_run(&n, inputs(32), 1).unwrap_err(), op, "must equal");
+}
+
+#[test]
 fn normalized_projections_use_input_width_for_scale_and_output_width_for_shape() {
     for (op, banks) in [
         ("RmsNormalizedBlockQuantizedMatMul", 1),
@@ -2246,6 +2267,75 @@ fn packed_projection_post_normalization_checks_output_width() {
             "output scale",
         );
     }
+}
+
+#[test]
+fn gated_projection_checks_head_broadcast_before_output_normalization() {
+    let op = "BlockQuantizedMatMulResidual";
+    let mut n = quantized_matmul_node(op, "pkg.nxrt._private", 5, 64);
+    n.attributes.insert("input_heads".into(), Attribute::Int(4));
+    n.attributes
+        .insert("input_head_gate".into(), Attribute::Int(1));
+    n.attributes
+        .insert("post_rms_epsilon".into(), Attribute::Float(1e-5));
+    let inputs = |gate| {
+        vec![
+            f32in(vec![sym(0), c(8), c(32)]),
+            NodeIo::default(),
+            f32in(vec![sym(0), c(8), c(64)]),
+            gate,
+            f32in(vec![c(64)]),
+        ]
+    };
+    let shape = vec![sym(0), c(8), c(4), c(1)];
+    assert_eq!(
+        out_shape(&run(&n, inputs(f32in(shape.clone())), 1)),
+        vec![sym(0), c(8), c(64)]
+    );
+    for gate in [
+        tin(DataType::Float16, shape),
+        f32in(vec![sym(0), c(7), c(4), c(1)]),
+        f32in(vec![sym(0), c(8), c(1), c(1)]),
+        f32in(vec![sym(0), c(8), c(4), c(8)]),
+    ] {
+        assert_invalid(try_run(&n, inputs(gate), 1).unwrap_err(), op, "head gate");
+    }
+}
+
+#[test]
+fn masked_attention_projection_checks_cache_and_mask_inputs() {
+    let op = "BlockQuantizedMatMulResidual";
+    let mut n = quantized_matmul_node(op, "pkg.nxrt._private", 6, 64);
+    n.attributes.insert("input_heads".into(), Attribute::Int(4));
+    n.attributes
+        .insert("input_attention_opset".into(), Attribute::Int(24));
+    let inputs = vec![
+        f32in(vec![sym(0), c(8), c(32)]),
+        NodeIo::default(),
+        f32in(vec![sym(0), c(8), c(64)]),
+        f32in(vec![sym(0), c(2), c(512), c(8)]),
+        f32in(vec![sym(0), c(2), c(512), c(8)]),
+        tin(DataType::Bool, vec![c(8), c(512)]),
+    ];
+    assert_eq!(
+        out_shape(&run(&n, inputs.clone(), 1)),
+        vec![sym(0), c(8), c(64)]
+    );
+    for slot in [3, 4, 5] {
+        let mut invalid = inputs.clone();
+        invalid[slot] = f32in(vec![c(8), c(512)]);
+        assert_invalid(
+            try_run(&n, invalid, 1).unwrap_err(),
+            op,
+            "boolean attention mask",
+        );
+    }
+    n.attributes.remove("input_attention_opset");
+    assert_invalid(
+        try_run(&n, inputs, 1).unwrap_err(),
+        op,
+        "without broadcasting",
+    );
 }
 
 #[test]
@@ -5655,9 +5745,9 @@ fn rms_norm_passthrough() {
 }
 
 #[test]
-fn batch_norm_inference_passthrough_opsets_9_14_15() {
+fn batch_norm_inference_preserves_shape_across_opsets() {
     let n = node("BatchNormalization", 5, 1);
-    for opset in [9, 14, 15] {
+    for opset in [7, 8, 9, 14, 15] {
         let outs = run(
             &n,
             vec![
@@ -9163,6 +9253,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "Attention", 23),
     ("", "AveragePool", 1),
     ("", "AveragePool", 22),
+    ("", "BatchNormalization", 7),
     ("", "BatchNormalization", 9),
     ("", "BatchNormalization", 14),
     ("", "BatchNormalization", 15),
@@ -9499,6 +9590,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "DequantizePackedGather", 1),
     ("pkg.nxrt._private", "Elu", 1),
     ("pkg.nxrt._private", "Expm1", 1),
+    ("pkg.nxrt._private", "GatedCausalConvWithState", 1),
     ("pkg.nxrt._private", "Gelu", 1),
     ("pkg.nxrt._private", "GeluErf", 1),
     ("pkg.nxrt._private", "GeluQuick", 1),

@@ -22,7 +22,7 @@ use nxrt_scheduler::residency::{ResidencyBudget, ResidencyOffer, plan_residency}
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    num::{NonZeroU64, NonZeroUsize},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -64,6 +64,8 @@ struct DriftSearch {
     include_split: bool,
     /// Probe this many single-owner splits after measuring the whole fleet.
     split_probes: Option<NonZeroUsize>,
+    /// Additional measured trials combining qualified independent splits.
+    joint_split_probes: Option<NonZeroUsize>,
     /// Additional smaller admissions per shortlisted split on prediction mismatch.
     split_retries: Option<NonZeroUsize>,
     /// Omit Host-only routes when every eligible model needs a plugin decoder.
@@ -97,6 +99,9 @@ struct DriftSearch {
     #[cfg(feature = "ane")]
     #[serde(default)]
     combine_guard_cuts: bool,
+    /// Bound prefix trials that omit regions with measured staging.
+    #[cfg(feature = "ane")]
+    guard_banks: Option<weighted_prompts::BankSearch>,
     /// Compare a bounded wait for concurrent arrivals with the immediate guard.
     #[cfg(feature = "ane")]
     peer_wait_us: Option<std::num::NonZeroU16>,
@@ -126,6 +131,9 @@ struct Placement {
     #[cfg(feature = "ane")]
     #[serde(skip_serializing_if = "Option::is_none")]
     combination: Option<Combo>,
+    #[cfg(feature = "ane")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefix_banks: Option<nxrt_apple_placement::fleet::Regions>,
     #[cfg(feature = "ane")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     guarded_rows: Vec<NonZeroUsize>,
@@ -328,6 +336,10 @@ impl Config {
                     "model {i} split_cut_probes requires split_probes, Drift eligibility, fixed attention and positive decode_steps. Enable these or omit split_cut_probes"
                 );
             }
+            ensure!(
+                m.ane_tile_probes.is_none() || m.ane_tile_search_max.is_some(),
+                "model {i} ane_tile_probes requires ane_tile_search_max. Set an aligned tile cap or omit the probe count"
+            );
             if let Some(max) = m.ane_tile_search_max {
                 nxrt_ep_ane::prefill::Profile::validate_prefill_tile_limit(max)
                     .with_context(|| format!("model {i} ane_tile_search_max={max}"))?;
@@ -336,9 +348,9 @@ impl Config {
                         && self
                             .drift_search
                             .as_ref()
-                            .is_some_and(|s| s.split_probes.is_some())
+                            .is_some_and(|s| s.split_probes.is_some() || m.weighted_guard())
                         && m.ane_tile_candidates.is_empty(),
-                    "model {i} ane_tile_search_max={max} requires split_probes, fixed attention and positive decode_steps. Omit ane_tile_candidates"
+                    "model {i} ane_tile_search_max={max} requires split_probes or weighted decode_guard, fixed attention and positive decode_steps. Omit ane_tile_candidates"
                 );
             }
             let mut widths = std::collections::HashSet::new();
@@ -352,10 +364,23 @@ impl Config {
             ensure!(
                 (m.max_decode_gap_ms.is_none()
                     && m.max_observed_decode_gap_ms.is_none()
-                    && m.decode_gap_cost.is_none())
+                    && m.decode_gap_cost.is_none()
+                    && m.decode_rate_cost.is_none()
+                    && m.min_decode_retention_percent.is_none()
+                    && m.min_decode_tps.is_none()
+                    && m.min_observed_decode_tps.is_none())
                     || m.decode_steps > 0,
-                "model {i} needs positive decode_steps to measure decode gap limits or costs"
+                "model {i} needs positive decode_steps to measure decode gaps or sustained rates"
             );
+            if let Some(percent) = m.min_decode_retention_percent {
+                ensure!(
+                    percent.get() <= 100
+                        && self.models.len() > 1
+                        && self.arrival_mix().is_some_and(|mix| mix.len() > 1
+                            && mix.iter().any(|a| a.schedule == Schedule::Isolated)),
+                    "model {i} requested min_decode_retention_percent={percent}. Use 1..=100 with multiple models and an arrival_mix containing Isolated and at least one overlapping schedule"
+                );
+            }
         }
         let mut plans = vec![Placement::default()];
         let Some(search) = &self.drift_search else {
@@ -381,6 +406,16 @@ impl Config {
             !search.eligible.is_empty(),
             "drift_search needs eligible model indices"
         );
+        if search.split_probes.is_none() {
+            ensure!(
+                search.joint_split_probes.is_none(),
+                "joint_split_probes requires split_probes. Set a shortlist of at least two models or omit joint_split_probes"
+            );
+            ensure!(
+                search.split_retries.is_none(),
+                "split_retries requires split_probes. Set a shortlist size or omit split_retries"
+            );
+        }
         #[cfg(feature = "ane")]
         for (pos, &i) in search.adaptive_prefill.iter().enumerate() {
             ensure!(
@@ -532,34 +567,56 @@ impl Config {
             search.max_candidates
         );
         #[cfg(feature = "ane")]
-        if search.combine_guard_cuts {
+        if search.combine_guard_cuts || search.guard_banks.is_some() {
             ensure!(
                 search
                     .decode_guard
                     .and_then(|i| self.models.get(i))
                     .is_some_and(|m| m.guard_prompt_weights.is_some())
                     && plans.len() + reserved < search.max_candidates.get(),
-                "combine_guard_cuts requires weighted decode_guard and one spare candidate. Set guard_prompt_weights and increase max_candidates"
+                "combine_guard_cuts and guard_banks need a weighted decode_guard and spare candidates. Set guard_prompt_weights and increase max_candidates"
             );
         }
         #[cfg(feature = "ane")]
-        if let Some(probes) = search.guard_cut_probes {
-            let i = search.decode_guard.context(
-                "guard_cut_probes requires decode_guard. Choose the follower model to calibrate",
-            )?;
+        ensure!(
+            search.guard_cut_probes.is_none() || search.decode_guard.is_some(),
+            "guard_cut_probes requires decode_guard. Choose the follower model to calibrate"
+        );
+        #[cfg(feature = "ane")]
+        if let Some(i) = search.decode_guard {
             let variants = plans
                 .iter()
                 .filter(|p| p.decode_guard == Some(i) && p.cut(i).is_none())
                 .count();
+            let model = &self.models[i];
+            let tiles = if model.weighted_guard() && model.ane_tile_search_max.is_some() {
+                ensure!(
+                    model.tile_probes() > 0,
+                    "model {i} weighted guard needs positive ane_tile_probes. Omit the field to measure one alternative"
+                );
+                model.tile_probes()
+            } else {
+                0
+            };
+            let cuts = search.guard_cut_probes.map_or(0, NonZeroUsize::get);
             ensure!(
-                probes
-                    .get()
-                    .checked_mul(variants)
-                    .and_then(|n| n.checked_add(usize::from(search.combine_guard_cuts)))
-                    .and_then(|extra| (plans.len() + reserved).checked_add(extra))
-                    .is_some_and(|total| total <= search.max_candidates.get()),
-                "guard_cut_probes={probes} for {variants} guard variants plus {} explicit or reserved placements exceeds max_candidates={}. Reduce probes or raise the search limit",
-                plans.len() + reserved,
+                search.guard_banks.is_none() || cuts > 0 || !model.prefill_cuts.is_empty(),
+                "guard_banks needs measured prefixes. Set guard_cut_probes or prefill_cuts"
+            );
+            // Every additional full width can propose its own prefix cuts.
+            let total = tiles
+                .checked_add(1)
+                .and_then(|widths| widths.checked_mul(cuts.checked_add(1)?))
+                .and_then(|count| (count - 1).checked_mul(variants))
+                .and_then(|extra| extra.checked_add(usize::from(search.combine_guard_cuts)))
+                .and_then(|extra| {
+                    extra.checked_add(search.guard_banks.map_or(0, |s| s.probes.get()))
+                })
+                .and_then(|extra| (plans.len() + reserved).checked_add(extra));
+            ensure!(
+                total.is_some_and(|n| n <= search.max_candidates.get()),
+                "guard_cut_probes={cuts}, ane_tile_probes={tiles} for {variants} guard variants and guard_banks.probes={} exceed max_candidates={}. Reduce probes or raise the search limit",
+                search.guard_banks.map_or(0, |s| s.probes.get()),
                 search.max_candidates
             );
         }
@@ -676,6 +733,13 @@ impl Config {
 
 #[derive(Clone, Copy, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
+struct DecodeRateCost {
+    target_tps: NonZeroU32,
+    weight_percent: NonZeroU32,
+}
+
+#[derive(Clone, Copy, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 struct LatencyCost {
     target_ms: u32,
     weight_percent: std::num::NonZeroU32,
@@ -685,8 +749,34 @@ impl LatencyCost {
     fn sample(self, observed_ms: f64) -> LatencySample {
         LatencySample {
             observed_ms,
-            target_ms: self.target_ms,
+            target_ms: f64::from(self.target_ms),
             weight_percent: self.weight_percent,
+        }
+    }
+}
+
+/// Calibration cases can tighten the model-wide response limits.
+#[derive(Clone, Deserialize, serde::Serialize)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "a prompt string or an object with text and optional positive integer max_first_token_ms, max_observed_first_token_ms, max_completion_ms and max_observed_completion_ms"
+)]
+enum Prompt {
+    Text(String),
+    Timed {
+        text: String,
+        max_first_token_ms: Option<NonZeroU64>,
+        max_observed_first_token_ms: Option<NonZeroU64>,
+        max_completion_ms: Option<NonZeroU64>,
+        max_observed_completion_ms: Option<NonZeroU64>,
+    },
+}
+
+impl Prompt {
+    fn text(&self) -> &str {
+        match self {
+            Self::Text(text) | Self::Timed { text, .. } => text,
         }
     }
 }
@@ -699,11 +789,15 @@ struct Model {
     path: PathBuf,
     host_bytes: NonZeroU64,
     context: NonZeroUsize,
-    prompt: String,
+    prompt: Prompt,
     decode_steps: usize,
     expected_requests: NonZeroU64,
     first_token_cost: Option<LatencyCost>,
     decode_gap_cost: Option<LatencyCost>,
+    decode_rate_cost: Option<DecodeRateCost>,
+    min_decode_tps: Option<NonZeroU32>,
+    min_decode_retention_percent: Option<NonZeroU32>,
+    min_observed_decode_tps: Option<NonZeroU32>,
     completion_cost: Option<LatencyCost>,
     max_completion_ms: Option<NonZeroU64>,
     max_observed_completion_ms: Option<NonZeroU64>,
@@ -723,6 +817,7 @@ struct Model {
     #[serde(default)]
     ane_tile_candidates: Vec<NonZeroUsize>,
     ane_tile_search_max: Option<NonZeroUsize>,
+    ane_tile_probes: Option<usize>,
     ane_decode: bool,
     /// Preserve native decoder state when no fixed KV handoff is available.
     #[serde(default)]
@@ -735,7 +830,7 @@ struct Model {
     split_cut_probes: Option<NonZeroUsize>,
     #[cfg(feature = "ane")]
     #[serde(default)]
-    guard_prompts: Vec<String>,
+    guard_prompts: Vec<Prompt>,
     #[cfg(feature = "ane")]
     guard_prompt_weights: Option<Vec<std::num::NonZeroU32>>,
     drift_projection: Option<PathBuf>,
@@ -746,6 +841,30 @@ fn default_tile_rows() -> NonZeroUsize {
 }
 
 impl Model {
+    fn pipeline_scope(&self) -> nxrt_engine::engine::PipelineScope {
+        use nxrt_engine::engine::PipelineScope;
+        if self.ane_decode {
+            PipelineScope::All
+        } else {
+            PipelineScope::Prefill
+        }
+    }
+
+    fn weighted_guard(&self) -> bool {
+        #[cfg(feature = "ane")]
+        {
+            self.guard_prompt_weights.is_some()
+        }
+        #[cfg(not(feature = "ane"))]
+        {
+            false
+        }
+    }
+
+    fn tile_probes(&self) -> usize {
+        self.ane_tile_probes.unwrap_or(1)
+    }
+
     fn supports_split(&self) -> bool {
         !self.dynamic_attention && self.decode_steps > 0
     }
@@ -787,6 +906,8 @@ struct Ready {
     prefix: Option<Arc<std::sync::OnceLock<fleet_prefix::Prepared>>>,
     #[cfg(feature = "ane")]
     identity: Option<[u8; 32]>,
+    #[cfg(feature = "ane")]
+    exact_prefill: Option<nxrt_ep_ane::prefill::ExactPrefill>,
     tile_offers: Vec<(NonZeroUsize, Vec<RegionEstimate>)>,
     offers: Vec<RegionEstimate>,
     admission: Arc<Admission>,
@@ -871,7 +992,7 @@ struct Target<'a> {
     #[cfg(feature = "ane")]
     combination: Option<&'a Combo>,
     #[cfg(feature = "ane")]
-    anchor: Option<NonZeroUsize>,
+    approved: &'a [NonZeroUsize],
     drift: Option<&'a Path>,
     split: bool,
     tile_search: Option<NonZeroUsize>,
@@ -886,7 +1007,7 @@ fn serve(
         tile_search,
         cut,
         #[cfg(feature = "ane")]
-        anchor,
+        approved,
         #[cfg(feature = "ane")]
         combination,
     }: Target<'_>,
@@ -929,7 +1050,7 @@ fn serve(
     let mut prefix = None;
     let prompt = source
         .tokenizer()?
-        .encode(&model.prompt)
+        .encode(model.prompt.text())
         .map_err(|e| anyhow::anyhow!("tokenize serving prompt: {e}"))?;
     #[cfg(feature = "ane")]
     let extra = if model.guard_prompt_weights.is_some()
@@ -938,10 +1059,10 @@ fn serve(
         model
             .guard_prompts
             .iter()
-            .map(|text| {
+            .map(|prompt| {
                 source
                     .tokenizer()?
-                    .encode(text)
+                    .encode(prompt.text())
                     .map_err(|e| anyhow::anyhow!("tokenize additional guard prompt: {e}"))
             })
             .collect::<anyhow::Result<Vec<_>>>()?
@@ -958,26 +1079,30 @@ fn serve(
         .collect::<anyhow::Result<Vec<_>>>()?;
     #[cfg(feature = "ane")]
     guard_prompts::check_lengths(model, prompt.len(), &extra_rows)?;
-    let admission_rows =
-        NonZeroUsize::new(prompt.len()).context("provide a nonempty serving prompt")?;
+    let base = NonZeroUsize::new(prompt.len()).context("provide a nonempty serving prompt")?;
+    let demand = fleet_prefix::Demand::single(base);
     #[cfg(feature = "ane")]
-    let admission_rows = if model.guard_prompt_weights.is_some() {
-        ensure!(
-            prompt.len() > 1,
-            "weighted guard needs a multi-token base prompt. Supply at least two tokens"
-        );
-        anchor.unwrap_or_else(|| {
-            extra_rows
-                .iter()
-                .copied()
-                .fold(admission_rows, std::cmp::max)
-        })
+    let demand = if let Some(weights) = &model.guard_prompt_weights {
+        fleet_prefix::Demand::weighted(base, &extra_rows, weights, approved)?
     } else {
-        admission_rows
+        demand
     };
     #[cfg(feature = "ane")]
     let mut alternates = vec![];
     let mut guard_load = None;
+    let mut profile = model.profile(model.ane_decode && !split);
+    let lengths = if model.weighted_guard()
+        && model.ane_tile_search_max.is_some()
+        && matches!(replay, Replay::Guard(_) | Replay::Wait(..))
+    {
+        let mut lengths = extra_rows.clone();
+        lengths.push(base);
+        lengths
+    } else {
+        vec![]
+    };
+    let shapes = nxrt_ep_ane::prefill::ExactPrefill::new(&lengths);
+    profile.exact_prefill = shapes.filter(|s| s.tile_rows() == profile.tile_rows);
     if let Some(cut) = cut {
         let rows = prompt.len();
         if matches!(replay, Replay::Guard(_) | Replay::Wait(..)) {
@@ -1002,7 +1127,7 @@ fn serve(
             model.ane_decode || rows > 1,
             "prefill cut {cut} requires a multi-token prompt. Supply a longer calibration prompt"
         );
-        let policy = fleet_prefix::Prefix::new(model, admission_rows, admission.clone());
+        let policy = fleet_prefix::Prefix::new(model, profile, demand.clone(), admission.clone());
         #[cfg(feature = "ane")]
         let policy = if let Some(combo) = combination {
             let mut policy = policy;
@@ -1011,10 +1136,13 @@ fn serve(
                 let alt = Arc::new(Admission::default());
                 let mut other = fleet_prefix::Prefix::new(
                     model,
-                    *branch
-                        .rows
-                        .last()
-                        .context("empty prefill prefix. Recalibrate guard lengths")?,
+                    profile,
+                    fleet_prefix::Demand::single(
+                        *branch
+                            .rows
+                            .last()
+                            .context("empty prefill prefix. Recalibrate guard lengths")?,
+                    ),
                     alt.clone(),
                 );
                 other.pool = Some(Arc::new(pool.prefix_view(&combo.owner, &branch.regions.0)?));
@@ -1027,7 +1155,7 @@ fn serve(
         };
         prefix = Some(policy.ready.clone());
         let mut pipeline = nxrt_engine::engine::FixedPipeline::new(cut, Arc::new(policy), false);
-        pipeline.prefill_only = !model.ane_decode;
+        pipeline.scope = model.pipeline_scope();
         #[cfg(feature = "ane")]
         for (_, other, branch) in &alternates {
             pipeline.add_prefill_route(&branch.rows, branch.cut, other.clone())?;
@@ -1040,29 +1168,24 @@ fn serve(
         None
     };
     #[cfg(feature = "ane")]
-    let state_layers = engine
-        .as_ref()
-        .filter(|_| {
-            split
-                && (model.split_cut_probes.is_some()
-                    || matches!(replay, Replay::Guard(_) | Replay::Wait(..)))
-        })
-        .and_then(|engine| engine.metadata().decoder_io())
-        .and_then(|io| {
-            let [group] = io.state_groups.as_slice() else {
-                return None;
-            };
-            if group.aliasing != nxrt_metadata::StateAliasing::Permitted {
-                return None;
+    let state_layers = if split
+        && (model.split_cut_probes.is_some()
+            || matches!(replay, Replay::Guard(_) | Replay::Wait(..)))
+    {
+        match source.fixed_state_layers() {
+            Ok(layers) => Some(layers),
+            Err(error) => {
+                eprintln!(
+                    "{}: cannot infer pipeline state depths: {error:#}",
+                    model.path.display()
+                );
+                None
             }
-            group
-                .ports
-                .iter()
-                .map(|port| Some((port.input.clone(), port.layer?)))
-                .collect::<Option<std::collections::HashMap<_, _>>>()
-        });
+        }
+    } else {
+        None
+    };
     let mut host;
-    let profile = model.profile(model.ane_decode && !split);
     let (native, prompt, counters, mut decode) =
         if let Some(engine) = engine.as_mut().filter(|_| !split) {
             let native = engine
@@ -1128,25 +1251,44 @@ fn serve(
         (vec![], counters)
     } else {
         (
-            profile.estimate_regions(native.compiled_graph(), admission_rows)?,
+            demand
+                .estimates(|rows| Ok(profile.estimate_regions(native.compiled_graph(), rows)?))?,
             counters,
         )
     };
     let mut tile_offers = Vec::new();
-    if let Some(max) = tile_search {
-        for tile_rows in profile.prefill_tile_candidates(admission_rows, max)? {
+    if let Some(max) = tile_search
+        && let Some(probes) = NonZeroUsize::new(model.tile_probes())
+    {
+        let widths = if model.weighted_guard() {
+            profile.workload_tile_candidates(&lengths, max)?
+        } else {
+            profile.prefill_tile_candidates(demand.anchor, max, probes)?
+        };
+        for tile_rows in widths {
             let alternative = nxrt_ep_ane::prefill::Profile {
                 tile_rows,
+                exact_prefill: shapes.filter(|s| s.tile_rows() == tile_rows),
                 ..profile
             };
             tile_offers.push((
                 tile_rows,
-                alternative.estimate_regions(native.compiled_graph(), admission_rows)?,
+                demand.estimates(|rows| {
+                    Ok(alternative.estimate_regions(native.compiled_graph(), rows)?)
+                })?,
             ));
         }
     }
+    // Each worker owns fresh counters and terminates at the first failed
+    // forward. Never attribute a peer's resource failure to this worker.
+    #[cfg(not(feature = "ane"))]
+    let loads = [counters.clone()];
+    #[cfg(feature = "ane")]
+    let mut loads = vec![counters.clone()];
     if ready
         .send(Ok(Ready {
+            #[cfg(feature = "ane")]
+            exact_prefill: profile.exact_prefill,
             tile_offers,
             #[cfg(feature = "ane")]
             branches: alternates
@@ -1158,6 +1300,7 @@ fn serve(
                         .context("missing alternate prefix. Reopen the guard")?;
                     let indices = branch.regions.resolve(&prepared.offers)?;
                     alt.commit(indices.iter().map(|&i| &prepared.offers[i]))?;
+                    loads.push(prepared.counters.clone());
                     Ok((branch.cut, (alt, prepared.counters.clone())))
                 })
                 .collect::<anyhow::Result<_>>()?,
@@ -1219,6 +1362,7 @@ fn serve(
         let before = Instant::now();
         let primary_prefill =
             (case.force_whole && !extra.is_empty()) || replay.primary_prefill(alternate);
+        let mut first_token = before;
         let mut last_token = before;
         let mut worst_gap_ms = 0f64;
         for step in 0..=model.decode_steps {
@@ -1232,13 +1376,21 @@ fn serve(
             } else {
                 decode.as_deref_mut().unwrap_or(&mut *native)
             };
-            let logits = replay.forward(step, || {
-                let _overlap = guard_load
-                    .as_ref()
-                    .filter(|_| step == 0 && !primary_prefill)
-                    .map(|load| load.decode_forward());
-                active.decode_next_logits(input, past)
-            })?;
+            let logits = replay
+                .forward(step, || {
+                    let _overlap = guard_load
+                        .as_ref()
+                        .filter(|_| step == 0 && !primary_prefill)
+                        .map(|load| load.decode_forward());
+                    active.decode_next_logits(input, past)
+                })
+                .map_err(|err| {
+                    if loads.iter().any(|c| c.program_denials() > 0) {
+                        err.context(ProgramPressure)
+                    } else {
+                        err
+                    }
+                })?;
             past += input.len();
             let row = logits.iter().next_back().context("no logits returned")?;
             token = super::greedy_token(row)
@@ -1260,7 +1412,8 @@ fn serve(
                         "prefix handoff lost cursor"
                     );
                 }
-                last_token = Instant::now();
+                first_token = Instant::now();
+                last_token = first_token;
                 if results.send(Ok(Event::Prefilled)).is_err() {
                     return Ok(());
                 }
@@ -1270,7 +1423,7 @@ fn serve(
                 last_token = now;
             }
         }
-        let decode_ms = before.elapsed().as_secs_f64() * 1000. - prefill_ms - handoff_ms;
+        let decode_ms = (last_token - first_token).as_secs_f64() * 1000.;
         if let Some(cut) = cut {
             let whole = if primary_prefill {
                 predicted.len() as u64
@@ -1430,6 +1583,12 @@ enum Schedule {
         delay_us: std::num::NonZeroU16,
     },
 }
+impl Schedule {
+    fn overlaps(self) -> bool {
+        !matches!(self, Self::Serial | Self::Isolated)
+    }
+}
+
 fn validate_mix(mix: &[Arrival], leader: Option<usize>) -> anyhow::Result<()> {
     ensure!(
         leader.is_none() && !mix.is_empty(),
@@ -1466,6 +1625,12 @@ impl Worker {
         }
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "ANE program resources exhausted. Reduce ane_max_regions or retry after releasing other programs"
+)]
+struct ProgramPressure;
 
 #[derive(Debug, thiserror::Error)]
 #[error(
@@ -1532,7 +1697,7 @@ fn trial_case(
     } else {
         start
     };
-    let serial = matches!(schedule, Schedule::Serial | Schedule::Isolated);
+    let serial = !schedule.overlaps();
     for (i, worker) in workers.iter().enumerate() {
         if Some(i) == leader {
             continue;
@@ -1590,6 +1755,18 @@ fn trial_case(
 }
 
 impl Measure {
+    // Both intervals contain prefill. Gaps between decode tokens do not.
+    fn prefill_latencies(&self, model: &Model) -> [Option<LatencySample>; 2] {
+        [
+            model
+                .first_token_cost
+                .map(|c| c.sample(self.first_token_ms())),
+            model
+                .completion_cost
+                .map(|c| c.sample(self.completion_ms())),
+        ]
+    }
+
     fn first_token_ms(&self) -> f64 {
         self.queue_ms + self.prefill_ms + self.handoff_ms
     }
@@ -1621,7 +1798,7 @@ impl SetupBasis {
     }
 }
 
-#[derive(Default, Debug, PartialEq)]
+#[derive(Clone, Default, Debug, PartialEq)]
 struct SetupCharge {
     total_ms: f64,
     // A compatible prefix borrows both the primary and the funded bank.
@@ -1687,16 +1864,18 @@ impl RoundSamples {
             .iter()
             .zip(requests)
             .flat_map(|(model, request)| {
+                let [first, completion] = request.prefill_latencies(model);
                 [
-                    model
-                        .first_token_cost
-                        .map(|c| c.sample(request.first_token_ms())),
+                    first,
                     model
                         .decode_gap_cost
                         .map(|c| c.sample(request.worst_gap_ms)),
-                    model
-                        .completion_cost
-                        .map(|c| c.sample(request.completion_ms())),
+                    model.decode_rate_cost.map(|cost| LatencySample {
+                        observed_ms: request.decode_ms,
+                        target_ms: model.decode_budget_ms(cost.target_tps),
+                        weight_percent: cost.weight_percent,
+                    }),
+                    completion,
                 ]
                 .into_iter()
                 .flatten()
@@ -1715,14 +1894,20 @@ impl RoundSamples {
         Ok(())
     }
 
-    fn summarize(&mut self, config: &Config, schedule: Schedule, phase: &str) -> (f64, bool) {
+    fn summarize(
+        &mut self,
+        config: &Config,
+        schedule: Schedule,
+        phase: &str,
+        extra: Option<usize>,
+    ) -> (f64, Vec<(usize, Limit)>) {
         let cost = median(&mut self.costs);
-        let eligible = meets_limits(config, &mut self.latency, schedule, phase);
+        let misses = missed_limits(config, &mut self.latency, schedule, phase, extra);
         println!(
             "{}",
-            json!({"round_cost":phase,"schedule":schedule,"median_wall_ms":median(&mut self.wall),"median_cost_ms":cost,"eligible":eligible})
+            json!({"round_cost":phase,"schedule":schedule,"median_wall_ms":median(&mut self.wall),"median_cost_ms":cost,"eligible":misses.is_empty()})
         );
-        (cost, eligible)
+        (cost, misses)
     }
 }
 
@@ -1730,6 +1915,7 @@ impl RoundSamples {
 struct LatencySamples {
     first: Vec<f64>,
     gaps: Vec<f64>,
+    decode: Vec<f64>,
     completion: Vec<f64>,
 }
 
@@ -1739,8 +1925,8 @@ fn median(samples: &mut [f64]) -> f64 {
 }
 
 struct LatencyBounds {
-    median: Option<NonZeroU64>,
-    peak: Option<NonZeroU64>,
+    median: Option<f64>,
+    peak: Option<f64>,
 }
 
 struct LatencyCheck {
@@ -1750,78 +1936,245 @@ struct LatencyCheck {
 }
 
 impl LatencyBounds {
+    fn milliseconds(median: Option<NonZeroU64>, peak: Option<NonZeroU64>) -> Self {
+        Self {
+            median: median.map(|n| n.get() as f64),
+            peak: peak.map(|n| n.get() as f64),
+        }
+    }
+
+    fn tighten(&mut self, median: Option<NonZeroU64>, peak: Option<NonZeroU64>) {
+        let other = Self::milliseconds(median, peak);
+        if let Some(limit) = other.median {
+            self.median = Some(self.median.map_or(limit, |v| v.min(limit)));
+        }
+        if let Some(limit) = other.peak {
+            self.peak = Some(self.peak.map_or(limit, |v| v.min(limit)));
+        }
+    }
+
+    /// One peak violation or a strict majority of over-budget requests
+    /// cannot be repaired by later samples, including with two middle values.
+    #[cfg(feature = "ane")]
+    fn impossible(&self, samples: &[f64], runs: usize) -> bool {
+        self.peak
+            .is_some_and(|limit| samples.iter().any(|&v| v > limit))
+            || self.median.is_some_and(|limit| {
+                samples.len() > runs / 2
+                    && samples.iter().filter(|&&v| v > limit).count() > runs / 2
+            })
+    }
+
     fn check(&self, samples: &mut [f64]) -> LatencyCheck {
         let median = median(samples);
         // Computing the median sorts the same set of measured requests.
         let peak = samples[samples.len() - 1];
-        let pass = self.median.is_none_or(|limit| median <= limit.get() as f64)
-            && self.peak.is_none_or(|limit| peak <= limit.get() as f64);
+        let pass = self.median.is_none_or(|limit| median <= limit)
+            && self.peak.is_none_or(|limit| peak <= limit);
         LatencyCheck { median, peak, pass }
     }
 }
 
 impl Model {
-    fn latency_bounds(&self) -> [LatencyBounds; 3] {
+    // The first token comes from prefill. The remaining N predictions
+    // span exactly N gaps, independent of prompt length or queue time.
+    fn decode_budget_ms(&self, tps: NonZeroU32) -> f64 {
+        self.decode_steps as f64 * 1000. / f64::from(tps.get())
+    }
+
+    fn latency_bounds(&self, extra: Option<usize>) -> [LatencyBounds; 4] {
+        #[cfg(feature = "ane")]
+        let prompt = extra
+            .and_then(|i| self.guard_prompts.get(i))
+            .unwrap_or(&self.prompt);
+        #[cfg(not(feature = "ane"))]
+        let _ = extra;
+        #[cfg(not(feature = "ane"))]
+        let prompt = &self.prompt;
+        let mut first =
+            LatencyBounds::milliseconds(self.max_first_token_ms, self.max_observed_first_token_ms);
+        let mut completion =
+            LatencyBounds::milliseconds(self.max_completion_ms, self.max_observed_completion_ms);
+        if let Prompt::Timed {
+            max_first_token_ms,
+            max_observed_first_token_ms,
+            max_completion_ms,
+            max_observed_completion_ms,
+            ..
+        } = prompt
+        {
+            first.tighten(*max_first_token_ms, *max_observed_first_token_ms);
+            completion.tighten(*max_completion_ms, *max_observed_completion_ms);
+        }
         [
+            first,
+            LatencyBounds::milliseconds(self.max_decode_gap_ms, self.max_observed_decode_gap_ms),
             LatencyBounds {
-                median: self.max_first_token_ms,
-                peak: self.max_observed_first_token_ms,
+                median: self.min_decode_tps.map(|tps| self.decode_budget_ms(tps)),
+                peak: self
+                    .min_observed_decode_tps
+                    .map(|tps| self.decode_budget_ms(tps)),
             },
-            LatencyBounds {
-                median: self.max_decode_gap_ms,
-                peak: self.max_observed_decode_gap_ms,
-            },
-            LatencyBounds {
-                median: self.max_completion_ms,
-                peak: self.max_observed_completion_ms,
-            },
+            completion,
         ]
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Limit {
+    FirstToken,
+    DecodeGap,
+    DecodeRate,
+    Completion,
+}
+
+impl Limit {
+    // When several constraints fail on the same request, preserve the
+    // decode signal that can steer the next prefix trial.
+    fn missed(first: bool, gap: bool, rate: bool, completion: bool) -> Option<Self> {
+        if gap {
+            Some(Self::DecodeGap)
+        } else if rate {
+            Some(Self::DecodeRate)
+        } else if first {
+            Some(Self::FirstToken)
+        } else {
+            completion.then_some(Self::Completion)
+        }
+    }
+}
+
 impl LatencySamples {
+    #[cfg(feature = "ane")]
+    fn impossible(&self, model: &Model, extra: Option<usize>, runs: usize) -> Option<Limit> {
+        let [first, gap, decode, completion] = model.latency_bounds(extra);
+        Limit::missed(
+            first.impossible(&self.first, runs),
+            gap.impossible(&self.gaps, runs),
+            decode.impossible(&self.decode, runs),
+            completion.impossible(&self.completion, runs),
+        )
+    }
+
     fn record(&mut self, request: &Measure) {
         self.first.push(request.first_token_ms());
         self.gaps.push(request.worst_gap_ms);
+        self.decode.push(request.decode_ms);
         self.completion.push(request.completion_ms());
     }
 
-    fn meets(&mut self, model: &Model, index: usize, schedule: Schedule, phase: &str) -> bool {
-        let [first_limit, gap_limit, completion_limit] = model.latency_bounds();
+    fn missed_limit(
+        &mut self,
+        model: &Model,
+        index: usize,
+        schedule: Schedule,
+        phase: &str,
+        extra: Option<usize>,
+    ) -> Option<Limit> {
+        let [first_limit, gap_limit, decode_limit, completion_limit] = model.latency_bounds(extra);
         let first = first_limit.check(&mut self.first);
         let gap = gap_limit.check(&mut self.gaps);
         let completion = completion_limit.check(&mut self.completion);
-        let pass = first.pass && gap.pass && completion.pass;
+        let decode = decode_limit.check(&mut self.decode);
+        let miss = Limit::missed(!first.pass, !gap.pass, !decode.pass, !completion.pass);
+        let rate = |ms: f64| {
+            (model.decode_steps > 0 && ms > 0.).then(|| model.decode_steps as f64 * 1000. / ms)
+        };
         println!(
             "{}",
             json!({
                 "latency_check":phase,"model":index,"schedule":schedule,
                 "first_token_cost":model.first_token_cost,"decode_gap_cost":model.decode_gap_cost,
                 "median_first_token_ms":first.median,"median_worst_gap_ms":gap.median,
+                "decode_rate_cost":model.decode_rate_cost,
+                "median_decode_ms":decode.median,"decode_tps_at_median":rate(decode.median),
+                "observed_min_decode_tps":rate(decode.peak),
+                "min_decode_tps":model.min_decode_tps,"min_observed_decode_tps":model.min_observed_decode_tps,
                 "completion_cost":model.completion_cost,
-                "median_completion_ms":completion.median,"max_completion_ms":model.max_completion_ms,
-                "observed_completion_ms":completion.peak,"max_observed_completion_ms":model.max_observed_completion_ms,
-                "observed_first_token_ms":first.peak,"max_observed_first_token_ms":model.max_observed_first_token_ms,
+                "median_completion_ms":completion.median,"max_completion_ms":completion_limit.median,
+                "observed_completion_ms":completion.peak,"max_observed_completion_ms":completion_limit.peak,
+                "observed_first_token_ms":first.peak,"max_observed_first_token_ms":first_limit.peak,
                 "observed_decode_gap_ms":gap.peak,"max_observed_decode_gap_ms":model.max_observed_decode_gap_ms,
-                "max_first_token_ms":model.max_first_token_ms,"max_decode_gap_ms":model.max_decode_gap_ms,
-                "eligible":pass
+                "max_first_token_ms":first_limit.median,"max_decode_gap_ms":model.max_decode_gap_ms,
+                "eligible":miss.is_none()
             })
         );
-        pass
+        miss
     }
 }
 
-fn meets_limits(
+/// One placement and prompt at a time. Arrival weights affect cost only.
+struct DecodeRetention {
+    model: usize,
+    percent: NonZeroU32,
+    isolated: Option<f64>,
+    overlaps: Vec<(Schedule, f64)>,
+}
+
+impl DecodeRetention {
+    fn checks(config: &Config) -> Vec<Self> {
+        config
+            .models
+            .iter()
+            .enumerate()
+            .filter_map(|(model, m)| {
+                Some(Self {
+                    model,
+                    percent: m.min_decode_retention_percent?,
+                    isolated: None,
+                    overlaps: Vec::new(),
+                })
+            })
+            .collect()
+    }
+
+    fn observe(&mut self, schedule: Schedule, samples: &mut [LatencySamples]) {
+        let ms = median(&mut samples[self.model].decode);
+        if schedule == Schedule::Isolated {
+            self.isolated = Some(ms);
+        } else {
+            self.overlaps.push((schedule, ms));
+        }
+    }
+
+    fn passes(&self, phase: &str) -> bool {
+        let mut eligible = !self.overlaps.is_empty();
+        for &(schedule, ms) in &self.overlaps {
+            // Decode step counts match, so the rate ratio is the inverse duration ratio.
+            let pass = ms > 0.
+                && self.isolated.is_some_and(|base| {
+                    base > 0. && 100. * base >= ms * f64::from(self.percent.get())
+                });
+            println!(
+                "{}",
+                json!({"decode_retention_check":phase,"model":self.model,"schedule":schedule,
+                "isolated_decode_ms":self.isolated,"median_decode_ms":ms,"min_decode_retention_percent":self.percent,"eligible":pass})
+            );
+            eligible &= pass;
+        }
+        eligible
+    }
+}
+
+fn missed_limits(
     config: &Config,
     samples: &mut [LatencySamples],
     schedule: Schedule,
     phase: &str,
-) -> bool {
-    let mut pass = true;
-    for (i, (model, stats)) in config.models.iter().zip(samples).enumerate() {
-        pass &= stats.meets(model, i, schedule, phase);
-    }
-    pass
+    extra: Option<usize>,
+) -> Vec<(usize, Limit)> {
+    config
+        .models
+        .iter()
+        .zip(samples)
+        .enumerate()
+        .filter_map(|(i, (model, stats))| {
+            stats
+                .missed_limit(model, i, schedule, phase, extra)
+                .map(|limit| (i, limit))
+        })
+        .collect()
 }
 
 struct Score {
@@ -1866,14 +2219,18 @@ fn validate_ranked(
     limit: NonZeroUsize,
     mut validate: impl FnMut(&Placement, &Score) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let mut last = NoPlacement("no measured placement passed prediction and latency checks").into();
+    let mut last = NoPlacement("no measured placement passed all constraints. Check the calibration log for prediction, latency and staging rejections").into();
     for (index, (placement, score)) in ranked.take(limit.get()).enumerate() {
         match validate(&placement, &score) {
-            Err(error) if error.is::<NoPlacement>() => {
+            Err(error)
+                if error.is::<NoPlacement>()
+                    || error.is::<ProgramPressure>()
+                    || error.is::<UnfundedCut>() =>
+            {
                 println!(
                     "{}",
                     json!({"validation_rank": index+1, "rejected_placement":placement,
-                                      "reason":error.to_string()})
+                                      "reason":format!("{error:#}")})
                 );
                 last = error;
             }
@@ -1949,10 +2306,11 @@ impl DriftSearch {
     }
 
     fn ceiling(&self, drift: &Placement, scores: &[(Placement, Score)]) -> Option<f64> {
-        // Keep the reference and all trials that may generate retries intact.
+        // Keep reference, retry and joint search measurements intact.
         if !self.prune_calibration
             || !self.whole_reference
-            || (self.split_retries.is_some() && drift.cuts.is_empty())
+            || ((self.split_retries.is_some() || self.joint_split_probes.is_some())
+                && drift.cuts.is_empty())
             || drift.decode_guard.is_some()
             || drift.whole.len() == self.eligible.len()
         {
@@ -1984,6 +2342,11 @@ enum Calibration<'a, 'cfg> {
     Full,
     Probe(&'a mut split_probes::Samples<'cfg>),
     Bounded(f64),
+    /// All arrivals are mandatory. Per-length comparisons exclude setup.
+    #[cfg(feature = "ane")]
+    Guard {
+        ceiling: Option<f64>,
+    },
 }
 
 fn score_floor(
@@ -2016,6 +2379,28 @@ fn score_floor(
     .map(|s| s.total())
 }
 
+#[derive(Default)]
+struct Measurement {
+    score: Option<Score>,
+    charge: SetupCharge,
+    missed_decode: Vec<usize>,
+}
+
+impl Measurement {
+    fn record_misses(&mut self, schedule: Schedule, misses: &[(usize, Limit)]) {
+        if !schedule.overlaps() {
+            return;
+        }
+        for &(model, limit) in misses {
+            if matches!(limit, Limit::DecodeGap | Limit::DecodeRate)
+                && !self.missed_decode.contains(&model)
+            {
+                self.missed_decode.push(model);
+            }
+        }
+    }
+}
+
 fn measure(
     config: &Config,
     workers: &[Worker],
@@ -2024,7 +2409,7 @@ fn measure(
     case: PromptCase,
     basis: SetupBasis,
     mut calibration: Calibration<'_, '_>,
-) -> anyhow::Result<(Option<Score>, SetupCharge)> {
+) -> anyhow::Result<Measurement> {
     let (_, cold) = trial_case(workers, Schedule::Serial, "warmup", 0, reference, case)?;
     let charge = if case.extra.is_none()
         && config
@@ -2053,17 +2438,53 @@ fn measure(
             let (wall, requests) =
                 trial_case(workers, schedules[i], "calibration", round, reference, case)?;
             samples[i].record(config, wall, &requests)?;
+            #[cfg(feature = "ane")]
+            if matches!(calibration, Calibration::Guard { .. })
+                && (round + 1 < config.runs.get() || offset + 1 < schedules.len())
+                && config.arrival_mix().is_some()
+            {
+                let misses: Vec<_> = samples[i]
+                    .latency
+                    .iter()
+                    .zip(&config.models)
+                    .enumerate()
+                    .filter_map(|(index, (stats, model))| {
+                        stats
+                            .impossible(model, case.extra, config.runs.get())
+                            .map(|metric| (index, metric))
+                    })
+                    .collect();
+                if let Some(&(model, metric)) = misses.first() {
+                    println!(
+                        "{}",
+                        json!({"pruned_schedule":schedules[i],"observations":round+1,
+                        "model":model,"unreachable_limit":metric,"misses":misses})
+                    );
+                    let mut measured = Measurement {
+                        charge,
+                        ..Default::default()
+                    };
+                    measured.record_misses(schedules[i], &misses);
+                    return Ok(measured);
+                }
+            }
             if let Calibration::Probe(probes) = &mut calibration {
-                probes.record(i, &requests);
+                probes.record(i, &requests)?;
             }
         }
-        if let Calibration::Bounded(ceiling) = calibration
+        let bound = match calibration {
+            Calibration::Bounded(ceiling) => Some((ceiling, charge.total_ms)),
+            #[cfg(feature = "ane")]
+            Calibration::Guard { ceiling } => ceiling.map(|ms| (ms, 0.)),
+            _ => None,
+        };
+        if let Some((ceiling, setup)) = bound
             && let Some(floor) = score_floor(
                 &samples,
                 config.runs.get(),
                 &schedules,
                 config.arrival_mix(),
-                charge.total_ms,
+                setup,
             )
             && floor > ceiling
         {
@@ -2071,51 +2492,88 @@ fn measure(
                 "{}",
                 json!({"pruned_after_rounds":round+1, "score_floor_ms":floor, "ceiling_ms":ceiling})
             );
-            return Ok((None, charge));
+            return Ok(Measurement {
+                charge,
+                ..Default::default()
+            });
         }
     }
+    let mut retention = DecodeRetention::checks(config);
+    for (&schedule, sample) in schedules.iter().zip(&mut samples) {
+        for check in &mut retention {
+            check.observe(schedule, &mut sample.latency);
+        }
+    }
+    let mut measured = Measurement {
+        charge,
+        missed_decode: retention
+            .iter()
+            .filter(|check| !check.passes("calibration"))
+            .map(|check| check.model)
+            .collect(),
+        score: None,
+    };
+    let retention_failed = !measured.missed_decode.is_empty();
     let (medians, eligible): (Vec<_>, Vec<_>) = schedules
         .iter()
         .zip(&mut samples)
-        .map(|(&schedule, sample)| sample.summarize(config, schedule, "calibration"))
+        .map(|(&schedule, sample)| {
+            let (cost, misses) = sample.summarize(config, schedule, "calibration", case.extra);
+            measured.record_misses(schedule, &misses);
+            (cost, misses.is_empty())
+        })
         .unzip();
-    let score = rank_schedules(
+    if retention_failed {
+        return Ok(measured);
+    }
+    measured.score = rank_schedules(
         config.arrival_mix(),
         schedules.clone(),
         &medians,
         &eligible,
-        charge.total_ms,
+        measured.charge.total_ms,
     );
     println!(
         "{}",
         json!({"schedules":schedules,"median_ms":medians,"eligible":eligible,
-        "selected_schedule":score.as_ref().filter(|_| config.arrival_mix().is_none()).map(|s|s.schedules[0])})
+        "selected_schedule":measured.score.as_ref().filter(|_| config.arrival_mix().is_none()).map(|s|s.schedules[0])})
     );
-    Ok((score, charge))
+    Ok(measured)
 }
 
 fn validate_latency(
     config: &Config,
     workers: &[Worker],
-    schedule: Schedule,
+    schedules: &[Schedule],
     reference: &mut Vec<Vec<u32>>,
 ) -> anyhow::Result<()> {
     let constrained = config
         .models
         .iter()
-        .flat_map(Model::latency_bounds)
+        .flat_map(|m| m.latency_bounds(None))
         .any(|bounds| bounds.median.is_some() || bounds.peak.is_some());
-    let mut samples = vec![LatencySamples::default(); workers.len()];
-    let rounds = if constrained { config.runs.get() } else { 1 };
-    for round in 0..rounds {
-        let (_, requests) = trial(workers, schedule, "validation", round, reference)?;
-        for (stats, request) in samples.iter_mut().zip(&requests) {
-            stats.record(request);
+    let mut retention = DecodeRetention::checks(config);
+    let constrained = constrained || !retention.is_empty();
+    for &schedule in schedules {
+        let mut samples = vec![LatencySamples::default(); workers.len()];
+        let rounds = if constrained { config.runs.get() } else { 1 };
+        for round in 0..rounds {
+            let (_, requests) = trial(workers, schedule, "validation", round, reference)?;
+            for (stats, request) in samples.iter_mut().zip(&requests) {
+                stats.record(request);
+            }
+        }
+        ensure!(
+            missed_limits(config, &mut samples, schedule, "validation", None).is_empty(),
+            NoPlacement("reopened placement exceeded model latency limits")
+        );
+        for check in &mut retention {
+            check.observe(schedule, &mut samples);
         }
     }
     ensure!(
-        meets_limits(config, &mut samples, schedule, "validation"),
-        NoPlacement("reopened placement exceeded model latency limits")
+        retention.iter().all(|check| check.passes("validation")),
+        NoPlacement("reopened placement missed minimum decode retention")
     );
     Ok(())
 }
@@ -2129,7 +2587,7 @@ fn verify(config: &Config, ready: &[Ready], drift: &Placement) -> anyhow::Result
             admission.verify_bindings()?;
             println!(
                 "{}",
-                json!({"prefix_model":i,"cut":cut,"compiled_calls_rows":counters.snapshot(),"staged_bytes":counters.staged_bytes()})
+                json!({"prefix_model":i,"cut":cut,"compiled_calls_rows":counters.snapshot(),"padding_rows":counters.padding_rows(),"staged_bytes":counters.staged_bytes()})
             );
         }
         ensure!(
@@ -2139,7 +2597,7 @@ fn verify(config: &Config, ready: &[Ready], drift: &Placement) -> anyhow::Result
         let packed = entry.counters.packed_calls();
         println!(
             "{}",
-            json!({"model":i,"whole_drift":drift.whole.contains(&i),"pipeline_cut":drift.cut(i),"split":drift.decode_only.contains(&i),"compiled":compiled,"calls":calls,"rows":rows,"drift_calls":packed,"staged_bytes":entry.counters.staged_bytes()})
+            json!({"model":i,"whole_drift":drift.whole.contains(&i),"pipeline_cut":drift.cut(i),"split":drift.decode_only.contains(&i),"compiled":compiled,"calls":calls,"rows":rows,"drift_calls":packed,"padding_rows":entry.counters.padding_rows(),"staged_bytes":entry.counters.staged_bytes()})
         );
         ensure!(
             drift.whole.contains(&i)
@@ -2155,7 +2613,7 @@ fn verify(config: &Config, ready: &[Ready], drift: &Placement) -> anyhow::Result
 
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "{0}. Review latency_check and candidate rejections, then adjust the budgets or eligible placements"
+    "{0}. Review latency_check, decode_retention_check and candidate rejections, then adjust the budgets or eligible placements"
 )]
 struct NoPlacement(&'static str);
 
@@ -2220,6 +2678,51 @@ pub fn run_worker() -> anyhow::Result<std::process::ExitCode> {
     }
 }
 
+/// Return an optional budgeted retry. Unclassified failures abort calibration.
+fn rejected_candidate(
+    config: &Config,
+    drift: &Placement,
+    smaller: Option<NonZeroUsize>,
+    err: anyhow::Error,
+) -> anyhow::Result<Option<Placement>> {
+    if let Some(cut) = err.downcast_ref::<UnfundedCut>() {
+        println!(
+            "{}",
+            json!({"candidate":drift,"rejected":"unfunded_cut","model":cut.0})
+        );
+        return Ok(None);
+    }
+    if drift.whole.len() == config.models.len()
+        || !config
+            .drift_search
+            .as_ref()
+            .is_some_and(|search| search.whole_reference)
+    {
+        return Err(err);
+    }
+    let owner = if err.is::<ProgramPressure>() {
+        println!(
+            "{}",
+            json!({"candidate":drift,"rejected":"ane_program_capacity","reason":format!("{err:#}")})
+        );
+        // Only single-owner trials have reserved smaller admissions.
+        let [i] = drift.decode_only.as_slice() else {
+            return Ok(None);
+        };
+        *i
+    } else if let Some(mismatch) = err.downcast_ref::<PredictionMismatch>() {
+        println!(
+            "{}",
+            json!({"candidate":drift,"rejected":"prediction_mismatch",
+            "model":mismatch.model,"step":mismatch.step,"reason":err.to_string()})
+        );
+        mismatch.model
+    } else {
+        return Err(err);
+    };
+    Ok(split_probes::retry(config, drift, owner, smaller))
+}
+
 fn run_budget(config: Config) -> anyhow::Result<()> {
     if let Some(cores) = config.cpu_cores {
         nxrt_engine::interop::set_cpu_decode_thread_budget(Some(cores.get()))
@@ -2247,7 +2750,41 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
     let mut primary_setup_ms = 0.;
     #[cfg(feature = "ane")]
     let mut weighted = weighted_prompts::Mix::new(&config);
-    while let Some(drift) = pending.pop_front() {
+    #[cfg(feature = "ane")]
+    let mut refinements = prefix_cuts::Refinements::default();
+    #[cfg(feature = "ane")]
+    // Reserve the combination itself before spending any slack on a
+    // shared-bank measurement. Count failed and dynamic trials too.
+    let mut shared_budget = config
+        .drift_search
+        .as_ref()
+        .filter(|search| search.combine_guard_cuts)
+        .map(|search| search.max_candidates.get() - 1);
+    let mut joint = split_probes::joint_search(&config);
+    loop {
+        if pending.is_empty() {
+            pending.extend(split_probes::combine(&mut joint, &scores));
+        }
+        #[cfg(feature = "ane")]
+        if pending.is_empty()
+            && let Some(mix) = &mut weighted
+        {
+            pending.extend(mix.direct_probes());
+        }
+        #[cfg(feature = "ane")]
+        if pending.is_empty()
+            && shared_budget.take().is_some_and(|left| left > 0)
+            && let Some(probe) = weighted.as_ref().and_then(|mix| mix.shared_probe(&scores))
+        {
+            pending.push_back(probe);
+        }
+        let Some(drift) = pending.pop_front() else {
+            break;
+        };
+        #[cfg(feature = "ane")]
+        if let Some(left) = &mut shared_budget {
+            *left = left.saturating_sub(1);
+        }
         #[cfg(feature = "ane")]
         let mut approved = vec![];
         let config = config.for_candidate(&drift);
@@ -2260,11 +2797,18 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
             config.drift_search.is_none(),
             |workers, assigned, admission, _ready| {
                 smaller = admission.smaller;
-                if let Some(candidate) = split_probes::tile_candidate(&config, &drift, _ready)? {
-                    pending.push_back(candidate);
-                }
+                pending.extend(split_probes::tile_candidates(&config, &drift, _ready)?);
                 #[cfg(feature = "ane")]
-                pending.extend(prefix_cuts::proposals(&config, &drift, _ready, assigned)?);
+                pending.extend(prefix_cuts::proposals(
+                    &config,
+                    &drift,
+                    _ready,
+                    assigned,
+                    weighted
+                        .as_ref()
+                        .is_some_and(|mix| mix.needs_alternate())
+                        .then_some(&mut refinements),
+                )?);
                 if let Some(i) = drift.decode_guard {
                     if assigned[i].is_empty() {
                         rejection = "no_funded_guard_regions";
@@ -2286,7 +2830,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                     return Ok(result.0);
                 }
                 let mut probes = split_probes::Samples::new(&config, &drift);
-                let (score, charge) = measure(
+                let Measurement { score, charge, .. } = measure(
                     &config,
                     workers,
                     assigned,
@@ -2307,7 +2851,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                     },
                 )?;
                 if let Some(probes) = probes {
-                    pending.extend(probes.propose(&config, &drift)?);
+                    pending.extend(probes.propose(&drift, _ready)?);
                 }
                 if drift.whole.len() == config.models.len() {
                     primary_setup_ms = charge.total_ms;
@@ -2316,39 +2860,24 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                     let selected = score
                         .as_ref()
                         .ok_or(NoPlacement("no schedule met the model latency limits"))?;
-                    validate_latency(&config, workers, selected.schedules[0], &mut reference)?;
+                    validate_latency(&config, workers, &selected.schedules, &mut reference)?;
                 }
                 Ok(score)
             },
         );
-        if let Err(err) = &score
-            && let Some(cut) = err.downcast_ref::<UnfundedCut>()
-        {
-            println!(
-                "{}",
-                json!({"candidate":drift,"rejected":"unfunded_cut","model":cut.0})
-            );
-            continue;
+        #[cfg(feature = "ane")]
+        if let Some(next) = refinements.observe(&drift, matches!(score, Ok(Some(_)))) {
+            pending.push_back(next);
         }
-        if drift.whole.len() != config.models.len()
-            && config
-                .drift_search
-                .as_ref()
-                .is_some_and(|search| search.whole_reference)
-            && let Err(err) = &score
-            && let Some(mismatch) = err.downcast_ref::<PredictionMismatch>()
-        {
-            println!(
-                "{}",
-                json!({"candidate":drift,"rejected":"prediction_mismatch",
-                "model":mismatch.model,"step":mismatch.step,"reason":err.to_string()})
-            );
-            if let Some(candidate) = split_probes::retry(&config, &drift, mismatch.model, smaller) {
-                pending.push_back(candidate);
+        let score = match score {
+            Ok(score) => score,
+            Err(err) => {
+                if let Some(candidate) = rejected_candidate(&config, &drift, smaller, err)? {
+                    pending.push_back(candidate);
+                }
+                continue;
             }
-            continue;
-        }
-        let score = score?;
+        };
         if config.drift_search.is_none() {
             // with_workers already emitted the validated plan as the final line.
             return Ok(());
@@ -2448,9 +2977,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                     selected.schedules[0]
                 };
                 trial(workers, warmup, "validation_warmup", 0, &mut reference)?;
-                for &schedule in &selected.schedules {
-                    validate_latency(&config, workers, schedule, &mut reference)?;
-                }
+                validate_latency(&config, workers, &selected.schedules, &mut reference)?;
                 #[cfg(feature = "ane")]
                 if deployed
                     .decode_only
@@ -2532,16 +3059,16 @@ fn with_workers<T>(
                             .as_ref()
                             .filter(|_| drift.decode_guard == Some(i)),
                         #[cfg(feature = "ane")]
-                        anchor: drift
-                            .guarded_rows
-                            .last()
-                            .copied()
-                            .filter(|_| drift.decode_guard == Some(i)),
+                        approved: if drift.decode_guard == Some(i) {
+                            &drift.guarded_rows
+                        } else {
+                            &[]
+                        },
                         drift: library,
                         split: drift.decode_only.contains(&i),
-                        tile_search: model
-                            .ane_tile_search_max
-                            .filter(|_| !validated && split_probes::tile_owner(drift) == Some(i)),
+                        tile_search: model.ane_tile_search_max.filter(|_| {
+                            !validated && split_probes::tile_owner(config, drift) == Some(i)
+                        }),
                         cut: drift.cut(i),
                     },
                     replay,
@@ -2567,6 +3094,19 @@ fn with_workers<T>(
             .iter()
             .map(|w| w.ready.recv()?)
             .collect::<anyhow::Result<Vec<_>>>()?;
+        #[cfg(feature = "ane")]
+        let ready = {
+            let mut ready = ready;
+            if let (Some(i), Some(banks)) = (drift.decode_guard, &drift.prefix_banks) {
+                let offers = &mut ready[i].offers;
+                *offers = banks
+                    .resolve(offers)?
+                    .into_iter()
+                    .map(|j| offers[j].clone())
+                    .collect();
+            }
+            ready
+        };
         let (assigned, smaller) = assign(config, &ready)?;
         let mut validation = Validation {
             smaller,
@@ -2615,7 +3155,7 @@ fn with_workers<T>(
                     Route::Pipeline {
                         cut,
                         regions,
-                        prefill_only: !m.ane_decode,
+                        scope: m.pipeline_scope(),
                     }
                 } else if drift.decode_only.contains(&i) {
                     if config
@@ -2640,6 +3180,7 @@ fn with_workers<T>(
                 };
                 models.push(Assignment {
                     workers: drift.cut(i).map(|_| NonZeroUsize::MIN),
+                    ane_replicas: None,
                     decode_pair_us: None,
                     identity: ready[i]
                         .identity
@@ -2647,6 +3188,11 @@ fn with_workers<T>(
                     ane_linear: m.ane_linear && !drift.whole.contains(&i),
                     ane_direct_input: m.ane_direct_input && !drift.whole.contains(&i),
                     ane_tile_rows: (!drift.whole.contains(&i)).then_some(m.ane_tile_rows),
+                    ane_prefill_widths: ready[i]
+                        .exact_prefill
+                        .into_iter()
+                        .flat_map(|s| s.widths())
+                        .collect(),
                     ane_blockwise: m.ane_blockwise && !drift.whole.contains(&i),
                     id: m.id.clone().with_context(|| {
                         format!("supply an id for model {i} to export the validated placement")
@@ -2685,11 +3231,15 @@ mod tests {
             path: PathBuf::new(),
             host_bytes: NonZeroU64::MIN,
             context: NonZeroUsize::MIN,
-            prompt: "test".to_owned(),
+            prompt: Prompt::Text("test".into()),
             decode_steps: 4,
             expected_requests: NonZeroU64::new(expected_requests).unwrap(),
             first_token_cost: None,
             decode_gap_cost: None,
+            decode_rate_cost: None,
+            min_decode_tps: None,
+            min_decode_retention_percent: None,
+            min_observed_decode_tps: None,
             completion_cost: None,
             max_completion_ms: None,
             max_observed_completion_ms: None,
@@ -2705,6 +3255,7 @@ mod tests {
             ane_tile_rows: default_tile_rows(),
             ane_tile_candidates: vec![],
             ane_tile_search_max: None,
+            ane_tile_probes: None,
             ane_decode: true,
             pipeline_cuts: vec![],
             prefill_cuts: vec![],
@@ -2748,6 +3299,8 @@ mod tests {
             residuals: 0,
             #[cfg(feature = "ane")]
             offer_depths: None,
+            #[cfg(feature = "ane")]
+            exact_prefill: None,
             tile_offers: vec![],
             offers: vec![RegionEstimate {
                 node: nxrt_ir::NodeId(42),
@@ -2762,6 +3315,69 @@ mod tests {
             extra_rows: vec![],
         }
     }
+    #[cfg(feature = "ane")]
+    #[test]
+    fn weighted_prefill_funds_the_best_bank_across_models_and_keeps_replay_mass()
+    -> anyhow::Result<()> {
+        use fleet_prefix::Demand;
+        use std::num::NonZeroU32;
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let weights = [9, 1].map(|w| NonZeroU32::new(w).unwrap());
+        let offer = |node, prefill_saved_us| RegionEstimate {
+            node: nxrt_ir::NodeId(node),
+            weight_bytes: nz(100),
+            prefill_saved_us,
+            decode_saved_us: 1.,
+        };
+        let estimate = |rows| {
+            Ok(if rows == nz(80) {
+                vec![offer(2, 100.), offer(4, 30.)]
+            } else {
+                // Node 2 stays on the host, and node 3 cannot be bound at the anchor.
+                vec![offer(3, 200.), offer(4, 20.)]
+            })
+        };
+        let config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":100, "setup_us_per_region":5, "runs":1,
+            "models":[model(1),model(1)]
+        }))?;
+        let peer = [offer(8, 15.)];
+        let winner = |d: Demand| -> anyhow::Result<_> {
+            let offers = d.estimates(estimate)?;
+            let allocation = residency(&config, [offers.as_slice(), &peer].into_iter())?;
+            let [index] = allocation.plan.selected[..] else {
+                anyhow::bail!("expected one funded region")
+            };
+            let (owner, r) = allocation.regions[index];
+            Ok((owner, r.node.0, allocation.plan.savings_ns))
+        };
+        assert_eq!(winner(Demand::single(nz(80)))?, (0, 2, 99_000));
+        let mix =
+            |approved: &[NonZeroUsize]| Demand::weighted(nz(8), &[nz(80)], &weights, approved);
+        let offers = mix(&[])?.estimates(estimate)?;
+        assert_eq!(offers.len(), 2);
+        assert_eq!(
+            (offers[0].prefill_saved_us, offers[1].prefill_saved_us),
+            (10., 21.)
+        );
+        // Four decode calls and a single setup charge, independent of the mix.
+        assert_eq!(winner(mix(&[])?)?, (0, 4, 20_000));
+        assert_eq!(winner(mix(&[nz(80)])?)?, (1, 8, 14_000));
+        assert_eq!(mix(&[nz(8)])?.anchor, nz(8));
+        assert!(
+            mix(&[])?
+                .estimates(|rows| {
+                    let mut offers = estimate(rows)?;
+                    if rows == nz(8) {
+                        offers[1].weight_bytes = nz(101);
+                    }
+                    Ok(offers)
+                })
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[cfg(feature = "ane")]
     #[test]
     fn guard_cut_sampling_uses_funded_bytes_and_interior_boundaries() {
@@ -2796,6 +3412,7 @@ mod tests {
                 &guard,
                 std::slice::from_ref(ready),
                 &vec![banks.to_vec()],
+                None,
             )
             .unwrap()
             .into_iter()
@@ -2815,6 +3432,64 @@ mod tests {
         full.residuals = 12;
         full.tokens = 1;
         assert!(suggest_cuts(&full, &banks, nz(2)).is_empty());
+    }
+
+    #[cfg(feature = "ane")]
+    #[test]
+    fn guard_refinement_is_local_to_each_variant_and_respects_reserved_trials() -> anyhow::Result<()>
+    {
+        let n = |v| NonZeroUsize::new(v).unwrap();
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":500,"setup_us_per_region":0,"runs":1,"models":[model(1)],
+            "drift_search":{"library":"test.dylib","eligible":[0],"max_sessions":1,
+                "decode_guard":0,"guard_cut_probes":3,"max_candidates":10}
+        }))?;
+        config.models[0].prefill_cuts = vec![n(2)];
+        let mut full = ready();
+        full.residuals = 12;
+        full.offer_depths = Some([1, 2, 4, 6, 9, 11].map(n).to_vec());
+        let bank = full.offers[0].clone();
+        full.offers = (0..6)
+            .map(|id| RegionEstimate {
+                node: nxrt_ir::NodeId(id),
+                ..bank.clone()
+            })
+            .collect();
+        let grant = vec![(0..5).map(|i| (i, n(100))).collect()];
+        let mut pending = prefix_cuts::Refinements::default();
+        let mut propose = |width| {
+            let p = Placement {
+                decode_guard: Some(0),
+                decode_only: vec![0],
+                tile_rows: vec![(0, n(width))],
+                ..Default::default()
+            };
+            prefix_cuts::proposals(
+                &config,
+                &p,
+                std::slice::from_ref(&full),
+                &grant,
+                Some(&mut pending),
+            )
+        };
+        let [a]: [Placement; 1] = propose(128)?.try_into().unwrap();
+        let [b]: [Placement; 1] = propose(256)?.try_into().unwrap();
+        // Depth 11 exceeds the grant. The explicit cut at 2 is already scheduled.
+        assert_eq!(a.cut(0), Some(n(9)));
+        let left = pending.observe(&a, true).unwrap();
+        let right = pending.observe(&b, true).unwrap();
+        assert_eq!(left.cut(0), Some(n(4)));
+        assert_eq!(right.cut(0), Some(n(4)));
+        assert!(pending.observe(&a, true).is_none());
+        let shallow = pending.observe(&left, true).unwrap();
+        let deep = pending.observe(&right, false).unwrap();
+        assert_eq!(shallow.cut(0), Some(n(1)));
+        assert_eq!(deep.cut(0), Some(n(6)));
+        assert_eq!(shallow.tile_rows, a.tile_rows);
+        assert_eq!(deep.tile_rows, b.tile_rows);
+        assert!(pending.observe(&shallow, false).is_none());
+        assert!(pending.observe(&deep, true).is_none());
+        Ok(())
     }
 
     #[cfg(feature = "ane")]
@@ -3110,7 +3785,47 @@ mod tests {
     }
 
     #[test]
-    fn reopen_in_cost_order_only_after_latency_rejection() {
+    fn capacity_rejection_needs_a_reference_and_respects_retry_slots() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":1024, "setup_us_per_region":0, "runs":1,
+            "models":[model(1), model(1)],
+            "drift_search":{"library":"test.dylib","eligible":[0,1],"max_sessions":2,
+                "whole_reference":true,"include_split":true,"require_drift_decode":true,
+                "split_probes":2,"split_retries":1,"joint_split_probes":1,"max_candidates":6}
+        }))?;
+        let whole = config.placements()?.remove(0);
+        let single = Placement {
+            whole: vec![0],
+            decode_only: vec![1],
+            ..Default::default()
+        };
+        let joint = Placement {
+            decode_only: vec![1, 0],
+            ..Default::default()
+        };
+        let pressure = || {
+            anyhow::anyhow!("native cause")
+                .context(ProgramPressure)
+                .context("forward")
+        };
+        let smaller = NonZeroUsize::new(3);
+        assert!(rejected_candidate(&config, &whole, smaller, pressure()).is_err());
+        assert!(rejected_candidate(&config, &joint, smaller, pressure())?.is_none());
+        let retry = rejected_candidate(&config, &single, smaller, pressure())?.unwrap();
+        assert_eq!(config.for_candidate(&retry).ane_max_regions, smaller);
+        assert!(
+            rejected_candidate(&config, &retry, NonZeroUsize::MIN.into(), pressure())?.is_none()
+        );
+        let other = anyhow::anyhow!("no ANE resources");
+        assert!(rejected_candidate(&config, &single, smaller, other).is_err());
+        config.drift_search.as_mut().unwrap().whole_reference = false;
+        let err = rejected_candidate(&config, &single, smaller, pressure()).unwrap_err();
+        assert!(format!("{err:#}").contains("native cause"));
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_in_cost_order_after_latency_or_capacity_rejection() {
         let ranked = || {
             ranked_placements(
                 vec![
@@ -3137,6 +3852,24 @@ mod tests {
         );
         validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), validate).unwrap();
         assert_eq!(attempts, [NonZeroUsize::new(1), NonZeroUsize::new(1), None]);
+        validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |p, _| {
+            if p.cuts.is_empty() {
+                Ok(())
+            } else {
+                Err(ProgramPressure.into())
+            }
+        })
+        .unwrap();
+        // Losing traffic on replay can leave no prefix with enough
+        // expected savings to recover setup. Try the next measured plan.
+        validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |p, _| {
+            if p.cuts.is_empty() {
+                Ok(())
+            } else {
+                Err(UnfundedCut(0).into())
+            }
+        })
+        .unwrap();
         let mut count = 0;
         let error = validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |_, _| {
             count += 1;
@@ -3242,7 +3975,7 @@ mod tests {
         assert!(retry(&split, 1, 5).is_none());
         assert!(retry(&split, 0, 0).is_none());
         let first = retry(&split, 0, 5).unwrap();
-        assert!(split_probes::tile_candidate(&config, &first, &[])?.is_none());
+        assert!(split_probes::tile_candidates(&config, &first, &[])?.is_empty());
         assert_eq!(config.for_candidate(&first).ane_max_regions, Some(nz(5)));
         assert_eq!(config.ane_max_regions, Some(nz(12)));
         assert!(retry(&retry(&first, 0, 3).unwrap(), 0, 1).is_none());
@@ -3262,8 +3995,48 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "ane")]
     #[test]
-    fn tile_search_scores_the_whole_budget_and_only_measures_one_winner() -> anyhow::Result<()> {
+    fn guard_width_follows_request_mass_and_preserves_the_peer_route() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes": 100, "ane_max_regions": 1, "setup_us_per_region": 0,
+            "runs": 1, "models": [model(1), model(1)]
+        }))?;
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let guard = Placement {
+            whole: vec![1],
+            decode_only: vec![0],
+            decode_guard: Some(0),
+            ..Default::default()
+        };
+        for (weights, expected) in [([9, 1], 96), ([1, 9], 433)] {
+            let weights = weights.map(|n| std::num::NonZeroU32::new(n).unwrap());
+            config.models[0].guard_prompt_weights = Some(weights.to_vec());
+            let demand = fleet_prefix::Demand::weighted(nz(96), &[nz(433)], &weights, &[])?;
+            let mut inputs = [ready(), ready()];
+            inputs[1].offers.clear();
+            let bank = inputs[0].offers[0].clone();
+            for width in [nz(96), nz(433)] {
+                let offers = demand.estimates(|rows| {
+                    Ok(vec![RegionEstimate {
+                        prefill_saved_us: if rows == width { 20. } else { 4. },
+                        ..bank.clone()
+                    }])
+                })?;
+                inputs[0].tile_offers.push((width, offers));
+            }
+            let mut winner = guard.clone();
+            winner.tile_rows.push((0, nz(expected)));
+            assert_eq!(
+                split_probes::tile_candidates(&config, &guard, &inputs)?,
+                [winner]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tile_search_ranks_strict_fleet_gains_within_the_probe_limit() -> anyhow::Result<()> {
         let mut config: Config = serde_json::from_value(json!({
             "ane_weight_bytes": 300, "ane_max_regions": 1, "setup_us_per_region": 0,
             "runs": 3, "models": [model(1), model(2)]
@@ -3283,10 +4056,16 @@ mod tests {
             offer.prefill_saved_us = gain;
             inputs[0].tile_offers.push((nz(width), vec![offer.clone()]));
         }
-        assert!(split_probes::tile_candidate(&config, &split, &inputs)?.is_none());
+        assert!(split_probes::tile_candidates(&config, &split, &inputs)?.is_empty());
         config.ane_max_regions = Some(nz(2));
-        let winner = split_probes::tile_candidate(&config, &split, &inputs)?.unwrap();
-        assert_eq!(winner.tile_rows, [(0, nz(192))]);
+        let winners = split_probes::tile_candidates(&config, &split, &inputs)?;
+        assert_eq!(winners.len(), 1);
+        assert_eq!(winners[0].tile_rows, [(0, nz(192))]);
+        config.models[0].ane_tile_probes = Some(2);
+        let winners = split_probes::tile_candidates(&config, &split, &inputs)?;
+        assert_eq!(winners.len(), 2);
+        assert_eq!(winners[0].tile_rows, [(0, nz(192))]);
+        assert_eq!(winners[1].tile_rows, [(0, nz(224))]);
         // Scoring never commits the baseline admission.
         let (assigned, _) = assign(&config, &inputs)?;
         assert!(assigned[0].is_empty());
@@ -3295,7 +4074,57 @@ mod tests {
     }
 
     #[test]
-    fn split_tile_probe_reserves_one_extra_slot_and_replans_residency() -> anyhow::Result<()> {
+    fn zero_extra_probes_choose_a_width_before_measuring_the_split() -> anyhow::Result<()> {
+        let mut owner = model(1);
+        owner.ane_tile_search_max = NonZeroUsize::new(256);
+        owner.ane_tile_probes = Some(0);
+        owner.ane_direct_input = true;
+        let config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 1,
+            "models": [model(1), owner],
+            "drift_search": {
+                "library":"test.dylib", "eligible":[0,1], "max_sessions":2,
+                "include_split":true, "require_drift_decode":true, "whole_reference":true,
+                "split_probes":1, "max_candidates":3, "compare_staged":true
+            }
+        }))?;
+        let whole = config.placements()?.remove(0);
+        let propose = |tokens| -> anyhow::Result<_> {
+            let mut inputs = [ready(), ready()];
+            inputs[1].tokens = tokens;
+            let mut probes = split_probes::Samples::new(&config, &whole).unwrap();
+            let request = |prefill_ms| Measure {
+                guard_alternate: None,
+                queue_ms: 0.,
+                prefill_ms,
+                handoff_ms: 0.,
+                decode_ms: 0.,
+                worst_gap_ms: 0.,
+                predicted: vec![],
+            };
+            for i in 0..config.schedules().len() {
+                probes.record(i, &[request(1.), request(2.)])?;
+            }
+            probes.propose(&whole, &inputs)
+        };
+        for (tokens, expected) in [(150, 150), (84, 84), (96, 128)] {
+            let plans = propose(tokens)?;
+            assert_eq!(plans.len(), 2);
+            assert_eq!(plans[1].staged, [1]);
+            for plan in plans {
+                assert_eq!(plan.decode_only, [1]);
+                assert!(split_probes::tile_owner(&config, &plan).is_none());
+                let applied = config.for_candidate(&plan);
+                assert_eq!(applied.models[1].ane_tile_rows.get(), expected);
+                assert_eq!(applied.models[0].ane_tile_rows, default_tile_rows());
+            }
+        }
+        assert!(propose(0).unwrap_err().to_string().contains("model 1"));
+        Ok(())
+    }
+
+    #[test]
+    fn split_tile_search_reserves_each_probe_and_replans_residency() -> anyhow::Result<()> {
         let nz = |n| NonZeroUsize::new(n).unwrap();
         let mut config: Config = serde_json::from_value(json!({
             "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 3,
@@ -3306,6 +4135,14 @@ mod tests {
                 "split_probes":1, "max_candidates":2
             }
         }))?;
+        config.models[0].ane_tile_probes = Some(2);
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("ane_tile_probes")
+        );
         config.models[0].ane_tile_search_max = Some(nz(255));
         assert!(
             config
@@ -3323,6 +4160,11 @@ mod tests {
                 .contains("split_probes")
         );
         config.drift_search.as_mut().unwrap().max_candidates = nz(3);
+        assert!(config.placements().is_err());
+        config.drift_search.as_mut().unwrap().max_candidates = nz(4);
+        config.placements()?;
+        config.models[0].ane_tile_probes = None;
+        config.drift_search.as_mut().unwrap().max_candidates = nz(3);
         config.placements()?;
         let mut split = Placement {
             decode_only: vec![0],
@@ -3333,7 +4175,9 @@ mod tests {
         let mut better = inputs[0].offers[0].clone();
         better.prefill_saved_us = 20.;
         inputs[0].tile_offers.push((nz(192), vec![better]));
-        let probe = |c: &Config, p: &Placement| split_probes::tile_candidate(c, p, &inputs);
+        let probe = |c: &Config, p: &Placement| {
+            split_probes::tile_candidates(c, p, &inputs).map(|mut plans| plans.pop())
+        };
         let alternative = probe(&config, &split)?.unwrap();
         assert_eq!(alternative.tile_rows, [(0, nz(192))]);
         assert!(probe(&config, &alternative)?.is_none());
@@ -3388,7 +4232,7 @@ mod tests {
         inputs[1].residuals = 8;
         let assigned = vec![vec![], vec![(42, nz(100))]];
         let propose = |c: &Config, p: &Placement, r: &[Ready]| {
-            prefix_cuts::proposals(c, p, r, &assigned).unwrap()
+            prefix_cuts::proposals(c, p, r, &assigned, None).unwrap()
         };
         assert!(propose(&config, &whole, &inputs).is_empty());
         assert!(propose(&config, &split, &inputs).is_empty());
@@ -3422,6 +4266,147 @@ mod tests {
                 .to_string()
                 .contains("split_cut_probes")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn joint_probes_reserve_slots_and_carry_only_compatible_winners() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 3,
+            "models": [model(1),model(1),model(1)],
+            "drift_search": {
+                "library":"test.dylib", "eligible":[0,1,2], "max_sessions":3,
+                "include_split":true, "require_drift_decode":true, "whole_reference":true,
+                "prune_calibration":true,"joint_split_probes":3,"max_candidates":6
+            }
+        }))?;
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("joint_split_probes")
+        );
+        config.drift_search.as_mut().unwrap().split_probes = NonZeroUsize::new(1);
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("two eligible")
+        );
+        config.drift_search.as_mut().unwrap().split_probes = NonZeroUsize::new(3);
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("max_candidates")
+        );
+        config.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(7).unwrap();
+        let base = config.placements()?.remove(0);
+        let single = |i| Placement {
+            whole: base.whole.iter().copied().filter(|&j| j != i).collect(),
+            decode_only: vec![i],
+            ..Default::default()
+        };
+        let mut first = single(0);
+        first.tile_rows.push((0, NonZeroUsize::new(96).unwrap()));
+        let mut next = single(2);
+        next.literal.push(2);
+        next.staged.push(2);
+        next.swiglu_only.push(2);
+        let mut guard = single(1);
+        guard.decode_guard = Some(1);
+        let score = |ms, setup| scored_cut(0, ms, setup).1;
+        let mut scores = vec![
+            (base.clone(), score(100., 0.)),
+            (single(0), score(10., 20.)),
+            (first, score(12., 2.)),
+            (single(1), score(50., 0.)),
+            (next, score(15., 0.)),
+            (guard, score(1., 0.)),
+        ];
+        assert_eq!(
+            config
+                .drift_search
+                .as_ref()
+                .unwrap()
+                .ceiling(&single(1), &scores),
+            None
+        );
+        let mut search = split_probes::joint_search(&config);
+        let pairs = split_probes::combine(&mut search, &scores);
+        assert_eq!(pairs.len(), 2);
+        let best = &pairs[0];
+        assert_eq!(best.whole, [1]);
+        assert_eq!(best.decode_only, [0, 2]);
+        assert!(split_probes::tile_owner(&config, best).is_none());
+        let applied = config.for_candidate(best);
+        assert_eq!(applied.models[0].ane_tile_rows.get(), 96);
+        assert_eq!(best.literal, [2]);
+        assert_eq!(best.staged, [2]);
+        assert_eq!(best.swiglu_only, [2]);
+        // Only the second pair qualified for further measurement.
+        scores.push((pairs[1].clone(), score(9., 0.)));
+        let triple = split_probes::combine(&mut search, &scores);
+        assert_eq!(triple[0].decode_only, [0, 1, 2]);
+        assert!(triple[0].whole.is_empty());
+        assert_eq!(triple[0].staged, [2]);
+        assert!(split_probes::combine(&mut search, &scores).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn split_probes_price_only_the_latency_that_prefill_can_remove() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 3,
+            "models": [model(1), model(1)],
+            "drift_search": {
+                "library":"test.dylib", "eligible":[0,1], "max_sessions":2,
+                "include_split":true, "require_drift_decode":true, "whole_reference":true,
+                "split_probes":1, "max_candidates":2,
+                "arrival_mix":[{"schedule":"Concurrent","weight":1}]
+            }
+        }))?;
+        let base = config.placements()?.remove(0);
+        let cost = LatencyCost {
+            target_ms: 20,
+            weight_percent: std::num::NonZeroU32::new(1000).unwrap(),
+        };
+        config.models[1].first_token_cost = Some(cost);
+        config.models[0].decode_gap_cost = Some(cost);
+        config.models[0].decode_rate_cost = Some(DecodeRateCost {
+            target_tps: NonZeroU32::new(500).unwrap(),
+            weight_percent: cost.weight_percent,
+        });
+        let winner = |config: &Config, queues: [f64; 3]| -> anyhow::Result<_> {
+            let mut probes = split_probes::Samples::new(config, &base).unwrap();
+            let request = |prefill_ms, queue_ms| Measure {
+                guard_alternate: None,
+                queue_ms,
+                prefill_ms,
+                handoff_ms: 0.,
+                decode_ms: 100.,
+                worst_gap_ms: 100.,
+                predicted: vec![],
+            };
+            for (prefill, queue) in [1., 10., 11.].into_iter().zip(queues) {
+                probes.record(0, &[request(15., 0.), request(prefill, queue)])?;
+            }
+            let plans = probes.propose(&base, &[])?;
+            assert_eq!(plans.len(), 1);
+            Ok(plans[0].decode_only[0])
+        };
+        // Price paired rounds before the median. The 1 ms prefill can
+        // remove only 1 ms of a long queue's excess. Prices are 11,10,121.
+        assert_eq!(winner(&config, [100., 0., 100.])?, 0);
+        // Moving the queue to the longer prefill changes the winning owner.
+        // A decode gap penalty must never buy a prefill probe.
+        assert_eq!(winner(&config, [0., 100., 100.])?, 1);
+        config.models[1].first_token_cost = None;
+        config.models[1].completion_cost = Some(cost);
+        assert_eq!(winner(&config, [0.; 3])?, 1);
         Ok(())
     }
 
@@ -3468,13 +4453,13 @@ mod tests {
             probes.record(
                 0,
                 &[request(time), request(20.), request(300.), request(400.)],
-            );
+            )?;
             probes.record(
                 1,
                 &[request(50.), request(1.), request(300.), request(400.)],
-            );
+            )?;
         }
-        let plans = probes.propose(&config, &base)?;
+        let plans = probes.propose(&base, &[])?;
         assert_eq!(plans.len(), 2);
         for plan in &plans {
             assert_eq!(plan.decode_only, [1]);
@@ -3484,9 +4469,9 @@ mod tests {
         assert_eq!(plans[1].tile_rows, [(1, NonZeroUsize::new(64).unwrap())]);
         let mut tied = split_probes::Samples::new(&config, &base).unwrap();
         for s in 0..2 {
-            tied.record(s, &[request(1.), request(1.), request(1.), request(1.)]);
+            tied.record(s, &[request(1.), request(1.), request(1.), request(1.)])?;
         }
-        assert_eq!(tied.propose(&config, &base)?[0].decode_only, [0]);
+        assert_eq!(tied.propose(&base, &[])?[0].decode_only, [0]);
         config.drift_search.as_mut().unwrap().include_split = false;
         assert!(config.placements().is_err());
         Ok(())
@@ -3694,6 +4679,7 @@ mod tests {
                 prune_calibration: false,
                 include_split: false,
                 split_probes: None,
+                joint_split_probes: None,
                 split_retries: None,
                 require_drift_decode: false,
                 min_pipeline_gain_percent: None,
@@ -3707,6 +4693,8 @@ mod tests {
                 decode_guard: None,
                 #[cfg(feature = "ane")]
                 combine_guard_cuts: false,
+                #[cfg(feature = "ane")]
+                guard_banks: None,
                 #[cfg(feature = "ane")]
                 guard_cut_probes: None,
                 #[cfg(feature = "ane")]
@@ -3759,7 +4747,7 @@ mod tests {
             assert!(weighted.placements().is_err());
             weighted.models[0]
                 .guard_prompts
-                .push("second prompt".into());
+                .push(Prompt::Text("second prompt".into()));
             assert!(weighted.placements().is_err());
             weighted.models[0].guard_prompt_weights = weights(json!([1, 7]));
             assert_eq!(weighted.placements().unwrap(), plans);
@@ -3770,6 +4758,44 @@ mod tests {
             assert!(weighted.placements().is_err());
             weighted.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(12).unwrap();
             assert_eq!(weighted.placements().unwrap(), plans);
+            let mut bank_search = weighted.clone();
+            bank_search.drift_search.as_mut().unwrap().guard_banks =
+                Some(serde_json::from_value(json!({"probes":2})).unwrap());
+            assert!(
+                bank_search
+                    .placements()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("guard_banks")
+            );
+            bank_search.drift_search.as_mut().unwrap().max_candidates =
+                NonZeroUsize::new(14).unwrap();
+            assert_eq!(bank_search.placements().unwrap(), plans);
+            bank_search.drift_search.as_mut().unwrap().guard_cut_probes = None;
+            assert!(
+                bank_search
+                    .placements()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("measured prefixes")
+            );
+            weighted.models[0].ane_tile_search_max = NonZeroUsize::new(480);
+            // One additional width plus both cuts, alongside the combined trial.
+            weighted.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(14).unwrap();
+            assert!(weighted.placements().is_err());
+            weighted.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(15).unwrap();
+            assert_eq!(weighted.placements().unwrap(), plans);
+            assert_eq!(split_probes::tile_owner(&weighted, extra), Some(0));
+            let mut alternative = extra.clone();
+            alternative
+                .tile_rows
+                .push((0, NonZeroUsize::new(192).unwrap()));
+            assert_eq!(split_probes::tile_owner(&weighted, &alternative), None);
+            alternative.tile_rows.clear();
+            alternative.decode_guard = None;
+            assert_eq!(split_probes::tile_owner(&weighted, &alternative), None);
+            weighted.models[0].ane_tile_probes = Some(usize::MAX);
+            assert!(weighted.placements().is_err());
             assert!(serde_json::from_value::<Vec<std::num::NonZeroU32>>(json!([1, 0])).is_err());
             let mut auto = guarded.clone();
             auto.drift_search.as_mut().unwrap().guard_cut_probes = NonZeroUsize::new(2);
@@ -3917,19 +4943,9 @@ mod tests {
             config.models[0].id = Some("first".into());
             assert_eq!(config.placements().unwrap().len(), 9);
             let selected = Placement {
-                recovery: None,
-                combination: None,
-                guarded_rows: vec![],
-                cuts: vec![],
-                prefill_only: vec![],
                 whole: vec![0],
                 decode_only: vec![2],
-                decode_guard: None,
-                peer_wait_us: None,
-                literal: vec![],
-                swiglu_only: vec![],
-                staged: vec![],
-                tile_rows: vec![],
+                ..Default::default()
             };
             let adapted = selected.with_adaptive(&[0, 1, 2]);
             assert_eq!(adapted.decode_only, [2, 0]);
@@ -4084,6 +5100,115 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "ane")]
+    #[test]
+    fn guard_limits_can_only_prune_irrecoverable_medians_or_peaks() -> anyhow::Result<()> {
+        let mut m = model(1);
+        m.guard_prompts =
+            serde_json::from_value(json!([{"text":"other","max_first_token_ms":10}]))?;
+        let mut samples = LatencySamples {
+            first: vec![11., 12.],
+            ..Default::default()
+        };
+        assert_eq!(samples.impossible(&m, Some(0), 4), None);
+        assert_eq!(samples.impossible(&m, Some(0), 3), Some(Limit::FirstToken));
+        assert_eq!(samples.impossible(&m, None, 3), None);
+        samples.first.push(10.);
+        assert_eq!(samples.impossible(&m, Some(0), 4), None);
+        m.max_observed_decode_gap_ms = NonZeroU64::new(5);
+        samples.gaps.push(6.);
+        assert_eq!(samples.impossible(&m, None, 10), Some(Limit::DecodeGap));
+        m.max_observed_decode_gap_ms = None;
+        m.min_observed_decode_tps = NonZeroU32::new(100);
+        samples.decode.push(41.);
+        assert_eq!(samples.impossible(&m, None, 10), Some(Limit::DecodeRate));
+        m.min_observed_decode_tps = None;
+        m.max_completion_ms = NonZeroU64::new(50);
+        samples.completion = vec![60., 50., 60.];
+        assert_eq!(samples.impossible(&m, None, 3), Some(Limit::Completion));
+        check_rounds(Calibration::Guard { ceiling: Some(1.) }, 3)?;
+        check_rounds(Calibration::Guard { ceiling: None }, 5)
+    }
+
+    #[cfg(feature = "ane")]
+    #[test]
+    fn pruned_and_complete_trials_keep_concurrent_decode_misses_only() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":0, "runs":2, "setup_us_per_region":0,
+            "models":[model(1),model(1),model(1)],
+            "drift_search":{"library":"test.dylib","eligible":[0,1,2],"max_sessions":3,
+                "max_candidates":8,"whole_reference":true, "require_drift_decode":true,
+                "arrival_mix":[{"schedule":{"DuringDecode":1},"weight":1}]}
+        }))?;
+        config.models[0].max_observed_first_token_ms = NonZeroU64::new(1);
+        config.models[1].max_observed_decode_gap_ms = NonZeroU64::new(10);
+        config.models[1].max_observed_completion_ms = NonZeroU64::new(10);
+        config.models[2].min_observed_decode_tps = NonZeroU32::new(200);
+        let run = |config: &Config, calibration| -> anyhow::Result<Measurement> {
+            let mut workers = vec![];
+            let mut inboxes = vec![];
+            for _ in &config.models {
+                let (_, ready) = mpsc::channel();
+                let (start, receive) = mpsc::channel();
+                let (events, results) = mpsc::channel();
+                inboxes.push(receive);
+                workers.push(Worker {
+                    ready,
+                    start,
+                    results,
+                });
+                // Serial warmup followed by at most two timed rounds.
+                for _ in 0..3 {
+                    events.send(Ok(Event::Prefilled)).unwrap();
+                    events
+                        .send(Ok(Event::Finished(Measure {
+                            guard_alternate: None,
+                            queue_ms: 0.,
+                            prefill_ms: 2.,
+                            handoff_ms: 0.,
+                            decode_ms: 21.,
+                            worst_gap_ms: 11.,
+                            predicted: vec![42],
+                        })))
+                        .unwrap();
+                }
+            }
+            let expected = if matches!(calibration, Calibration::Guard { .. }) {
+                2
+            } else {
+                3
+            };
+            let result = measure(
+                config,
+                &workers,
+                &vec![vec![]; 3],
+                &mut vec![],
+                PromptCase::default(),
+                SetupBasis::Standalone,
+                calibration,
+            )?;
+            assert!(result.score.is_none());
+            for inbox in inboxes {
+                assert_eq!(inbox.try_iter().count(), expected);
+            }
+            Ok(result)
+        };
+        let prune = || Calibration::Guard { ceiling: None };
+        assert_eq!(run(&config, prune())?.missed_decode, [1, 2]);
+        assert_eq!(run(&config, Calibration::Full)?.missed_decode, [1, 2]);
+        config
+            .drift_search
+            .as_mut()
+            .unwrap()
+            .arrival_mix
+            .as_mut()
+            .unwrap()[0]
+            .schedule = Schedule::Isolated;
+        assert!(run(&config, prune())?.missed_decode.is_empty());
+        assert!(run(&config, Calibration::Full)?.missed_decode.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn measurement_replays_the_selected_prompt_and_route_for_every_round() -> anyhow::Result<()> {
         check_rounds(Calibration::Full, 5)?;
@@ -4134,7 +5259,11 @@ mod tests {
             }
         });
         let mut reference = vec![];
-        let (score, setup) = measure(
+        let Measurement {
+            score,
+            charge: setup,
+            ..
+        } = measure(
             &config,
             &[worker],
             &vec![vec![]],
@@ -4262,6 +5391,114 @@ mod tests {
     }
 
     #[test]
+    fn decode_retention_compares_each_arrival_to_its_own_isolated_median() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":0, "runs":3, "setup_us_per_region":0,
+            "models":[model(1),model(1)],
+            "drift_search":{"library":"test.dylib","eligible":[0,1],"max_sessions":2,
+                "max_candidates":8,"whole_reference":true, "require_drift_decode":true,
+                "arrival_mix":[{"schedule":"Concurrent","weight":99},
+                    {"schedule":{"DuringDecode":1},"weight":1},{"schedule":"Isolated","weight":1}]}
+        }))?;
+        config.models[1].min_decode_retention_percent = NonZeroU32::new(65);
+        config.placements()?;
+        let observe = |check: &mut DecodeRetention, schedule, ms| {
+            let mut samples = [
+                LatencySamples::default(),
+                LatencySamples {
+                    decode: vec![ms + 10., ms - 1., ms],
+                    ..Default::default()
+                },
+            ];
+            check.observe(schedule, &mut samples);
+        };
+        let mut trial = DecodeRetention::checks(&config).remove(0);
+        observe(&mut trial, Schedule::Concurrent, 100.);
+        assert!(!trial.passes("calibration"));
+        observe(&mut trial, Schedule::Isolated, 65.);
+        assert!(trial.passes("calibration"));
+        observe(&mut trial, Schedule::DuringDecode(1), 101.);
+        assert!(!trial.passes("guard_trial"));
+        let mut replay = DecodeRetention::checks(&config).remove(0);
+        observe(&mut replay, Schedule::Isolated, 64.);
+        observe(&mut replay, Schedule::Concurrent, 100.);
+        assert!(!replay.passes("validation"));
+
+        config.models[1].min_decode_retention_percent = NonZeroU32::new(101);
+        assert!(config.placements().is_err());
+        config.models[1].min_decode_retention_percent = NonZeroU32::new(100);
+        config.models[1].decode_steps = 0;
+        assert!(config.placements().is_err());
+        config.models[1].decode_steps = 4;
+        config
+            .drift_search
+            .as_mut()
+            .unwrap()
+            .arrival_mix
+            .as_mut()
+            .unwrap()
+            .pop();
+        assert!(config.placements().is_err());
+        config.drift_search = None;
+        assert!(config.placements().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sustained_decode_charges_only_post_prefill_time_and_checks_every_schedule()
+    -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":0, "runs":3, "setup_us_per_region":0,
+            "models":[model(1)]
+        }))?;
+        let m = &mut config.models[0];
+        m.decode_steps = 5;
+        m.min_decode_tps = NonZeroU32::new(200);
+        m.decode_rate_cost = Some(serde_json::from_value(
+            json!({"target_tps":400,"weight_percent":200}),
+        )?);
+        let mut samples = RoundSamples::default();
+        let request = |decode_ms| Measure {
+            guard_alternate: None,
+            queue_ms: 10.,
+            prefill_ms: 30.,
+            handoff_ms: 5.,
+            decode_ms,
+            worst_gap_ms: 9.,
+            predicted: vec![42; 6],
+        };
+        // Five gaps have a 12.5 ms soft budget. Paired costs are
+        // 117, 125 and 100. The median duration meets 200 tok/s exactly.
+        for (wall, duration) in [(82., 30.), (100., 25.), (100., 12.)] {
+            samples.record(&config, wall, &[request(duration)])?;
+        }
+        assert_eq!(
+            samples.summarize(&config, Schedule::Concurrent, "calibration", None),
+            (117., vec![])
+        );
+        config.models[0].min_observed_decode_tps = NonZeroU32::new(170);
+        assert_eq!(
+            samples.summarize(&config, Schedule::Concurrent, "guard_trial", None),
+            (117., vec![(0, Limit::DecodeRate)])
+        );
+        config.models[0].min_observed_decode_tps = None;
+        config.models[0].min_decode_tps = NonZeroU32::new(201);
+        assert!(
+            !samples
+                .summarize(&config, Schedule::Concurrent, "validation", None)
+                .1
+                .is_empty()
+        );
+        config.models[0].decode_steps = 0;
+        assert!(config.placements().is_err());
+        assert!(
+            serde_json::from_value::<DecodeRateCost>(json!({"target_tps":0,"weight_percent":1}))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn response_cost_prices_paired_observations_before_the_median() -> anyhow::Result<()> {
         let mut config = Config {
             cpu_cores: None,
@@ -4297,13 +5534,13 @@ mod tests {
             samples.record(&config, wall, &[request(prefill, 10.), request(30., gap)])?;
         }
         assert_eq!(
-            samples.summarize(&config, Schedule::Concurrent, "calibration"),
-            (94., true)
+            samples.summarize(&config, Schedule::Concurrent, "calibration", None),
+            (94., vec![])
         );
         config.models[0].max_observed_first_token_ms = NonZeroU64::new(29);
         assert_eq!(
-            samples.summarize(&config, Schedule::Concurrent, "guard_trial"),
-            (94., false)
+            samples.summarize(&config, Schedule::Concurrent, "guard_trial", None),
+            (94., vec![(0, Limit::FirstToken)])
         );
         config.models[1].decode_steps = 0;
         assert!(
@@ -4347,16 +5584,88 @@ mod tests {
                 &[request(prefill, decode), request(50., 20.)],
             )?;
         }
-        let mut check = |config: &Config| samples.summarize(config, Schedule::Concurrent, "test");
-        assert_eq!(check(&config), (95., true));
+        let mut check =
+            |config: &Config| samples.summarize(config, Schedule::Concurrent, "test", None);
+        assert_eq!(check(&config), (95., vec![]));
         config.models[0].max_completion_ms = NonZeroU64::new(29);
-        assert_eq!(check(&config), (95., false));
+        assert_eq!(check(&config), (95., vec![(0, Limit::Completion)]));
         config.models[0].max_completion_ms = None;
         config.models[0].max_observed_completion_ms = NonZeroU64::new(39);
-        assert_eq!(check(&config), (95., false));
+        assert_eq!(check(&config), (95., vec![(0, Limit::Completion)]));
         config.models[0].decode_steps = 0;
         config.placements()?;
         assert_eq!(request(9., 0.).completion_ms(), 14.);
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_limits_preserve_strings_and_reject_invalid_budgets() -> anyhow::Result<()> {
+        let mut doc = serde_json::to_value(model(1))?;
+        assert_eq!(doc["prompt"], "test");
+        for invalid in [
+            json!({"text":"x","max_first_token_ms":0}),
+            json!({"text":"x","max_first_tokens_ms":1}),
+            json!({"max_completion_ms":10}),
+        ] {
+            doc["prompt"] = invalid;
+            assert!(serde_json::from_value::<Model>(doc.clone()).is_err());
+        }
+        doc["prompt"] =
+            json!({"text":"base","max_first_token_ms":55,"max_observed_completion_ms":80});
+        let parsed: Model = serde_json::from_value(doc)?;
+        assert_eq!(parsed.prompt.text(), "base");
+        let [first, _, _, completion] = parsed.latency_bounds(None);
+        assert_eq!(first.median, Some(55.));
+        assert_eq!(completion.peak, Some(80.));
+        Ok(())
+    }
+
+    #[cfg(feature = "ane")]
+    #[test]
+    fn prompt_limits_follow_the_measured_request_in_calibration_and_replay() -> anyhow::Result<()> {
+        let mut m = model(1);
+        m.max_first_token_ms = NonZeroU64::new(100);
+        m.prompt = serde_json::from_value(json!({"text":"short","max_first_token_ms":55}))?;
+        m.guard_prompts = serde_json::from_value(json!([
+            {"text":"long","max_first_token_ms":150,"max_completion_ms":75},
+            "plain",
+            {"text":"peak","max_observed_first_token_ms":69},
+            {"text":"completion","max_observed_completion_ms":84},
+            {"text":"median","max_completion_ms":74}
+        ]))?;
+        let mut samples = LatencySamples::default();
+        for prefill_ms in [55., 54., 65.] {
+            samples.record(&Measure {
+                guard_alternate: None,
+                queue_ms: 2.,
+                prefill_ms,
+                handoff_ms: 3.,
+                decode_ms: 15.,
+                worst_gap_ms: 4.,
+                predicted: vec![],
+            });
+        }
+        assert_eq!(m.latency_bounds(Some(0))[0].median, Some(100.));
+        for phase in ["calibration", "guard_trial", "guard_whole"] {
+            let mut meets = |extra| {
+                samples
+                    .missed_limit(&m, 0, Schedule::Concurrent, phase, extra)
+                    .is_none()
+            };
+            assert!(!meets(None));
+            assert!(meets(Some(0)));
+            assert!(meets(Some(1)));
+            assert!(!meets(Some(2)));
+            assert!(!meets(Some(3)));
+            assert!(!meets(Some(4)));
+        }
+        // Peers always replay their base request during a guard comparison.
+        m.guard_prompts.clear();
+        assert!(
+            samples
+                .missed_limit(&m, 1, Schedule::Concurrent, "guard_trial", Some(0))
+                .is_some()
+        );
         Ok(())
     }
 
@@ -4376,7 +5685,11 @@ mod tests {
                 predicted: vec![1],
             });
         }
-        let mut meets = |m: &Model| samples.meets(m, 0, Schedule::Concurrent, "test");
+        let mut meets = |m: &Model| {
+            samples
+                .missed_limit(m, 0, Schedule::Concurrent, "test", None)
+                .is_none()
+        };
         m.max_first_token_ms = NonZeroU64::new(17);
         assert!(meets(&m));
         m.max_observed_first_token_ms = NonZeroU64::new(29);
@@ -4405,7 +5718,9 @@ mod tests {
         model.max_first_token_ms = NonZeroU64::new(17);
         model.max_decode_gap_ms = NonZeroU64::new(8);
         let meets = |samples: &mut LatencySamples, m: &Model| {
-            samples.meets(m, 0, Schedule::Concurrent, "test")
+            samples
+                .missed_limit(m, 0, Schedule::Concurrent, "test", None)
+                .is_none()
         };
         assert!(meets(&mut samples, &model));
         model.max_observed_decode_gap_ms = NonZeroU64::new(19);
