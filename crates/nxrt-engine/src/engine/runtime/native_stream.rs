@@ -2178,8 +2178,14 @@ mod tests {
                 assert!(format!("{error:#}").contains("including the pending token"));
                 assert_eq!(engine.native_sessions[&id].tokens.as_slice(), history);
                 assert_eq!(engine.session_position(id)?.get(), before);
-                let mut capped = text_request(extension, 1, SpeculativeMode::None);
-                capped.options.max_context = Some(history.len());
+                let mut over_limit = history.clone();
+                let limit = engine
+                    .context_limit
+                    .context("missing configured Qwen limit")?
+                    .get();
+                over_limit.resize(limit + 1, 220);
+                let mut capped = request(over_limit, 1, false);
+                capped.options.speculative_mode = Some(SpeculativeMode::None);
                 let refused = engine
                     .generate_committed_batches_with_tool_policy_sink(
                         Some(id),
