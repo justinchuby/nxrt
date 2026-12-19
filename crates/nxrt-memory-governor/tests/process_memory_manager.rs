@@ -12,8 +12,8 @@ use nxrt_memory_api::{
 use nxrt_memory_governor::{
     AllocationChargeMode, AllocationPublication, AllocationRequest, AllocationStepError,
     AllocationTransactionError, CapacityRange, HolderId, LeaseLedger, LedgerGovernor,
-    MappedAllowance, MappedPoolCheckout, MappedPoolOutcome, MappedPoolRelease, MappedReclaimReport,
-    MemoryGovernor, MemoryLease, ProcessMemoryLimits, ProcessMemoryManager,
+    MappedAllowance, MappedGrowthBounds, MappedPoolCheckout, MappedPoolOutcome, MappedPoolRelease,
+    MappedReclaimReport, MemoryGovernor, MemoryLease, ProcessMemoryLimits, ProcessMemoryManager,
     ReclaimableMappedHolder, RegisteredMappedPool, RegisteredMemoryAuthority,
     RegisteredMemoryContext, RegisteredMemoryHolder, RegisteredMemoryMechanism,
 };
@@ -290,7 +290,9 @@ fn mapped_pool_checks_grant_scope_and_generation_before_calling_provider() {
     let sibling = binding
         .register_mapped_pool(&fixture.holder, MemoryRole::KvCache, 8)
         .unwrap();
-    let grant = pool.prepare(8).unwrap();
+    let grant = pool
+        .prepare_with_bounds(MappedGrowthBounds::equal(8))
+        .unwrap();
     let mut calls = 0;
     for wrong_pool in [&foreign, &sibling] {
         assert!(
@@ -409,9 +411,19 @@ fn mapped_pool_cache_hit_at_full_capacity_does_not_spend_again() {
         8,
         "return to pool must not refund physical ownership"
     );
+    assert!(
+        matches!(
+            pool.prepare_with_bounds(MappedGrowthBounds::equal(8)),
+            Err(AllocationTransactionError::Memory(
+                MemoryError::TierExhausted { .. }
+            ))
+        ),
+        "an unfunded known purchase must fail before provider work"
+    );
     let replacement = unsafe {
         pool.checkout(
-            pool.prepare(8).unwrap(),
+            pool.prepare_with_bounds(MappedGrowthBounds::new(8, 0).unwrap())
+                .unwrap(),
             MappedPoolCheckout::Cached(cached),
             || {
                 assert_eq!(fixture.governor.used(Tier::Device), 8);

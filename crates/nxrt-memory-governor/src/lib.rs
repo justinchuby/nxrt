@@ -546,6 +546,23 @@ impl LeaseLedger {
         physical_ceiling: u64,
     ) -> Result<(), MemoryError> {
         let _gate = self.claim_gate(tier);
+        let (used, reserved) =
+            self.checked_mapped_conversion(tier, bytes, role, physical_ceiling)?;
+        let index = tier.index();
+        self.mapped_growth_reserved[index].store(reserved, Ordering::Release);
+        self.used[index].store(used, Ordering::Release);
+        Ok(())
+    }
+
+    // Both checked preparation and the later spend use this rule under
+    // claim_gate. The spend must still recheck: limits can change in between.
+    fn checked_mapped_conversion(
+        &self,
+        tier: Tier,
+        bytes: u64,
+        role: MemoryRole,
+        physical_ceiling: u64,
+    ) -> Result<(u64, u64), MemoryError> {
         let index = tier.index();
         let reserved = self.mapped_growth_reserved[index].load(Ordering::Acquire);
         if bytes > reserved {
@@ -574,9 +591,7 @@ impl LeaseLedger {
                 role,
             });
         }
-        self.mapped_growth_reserved[index].store(reserved - bytes, Ordering::Release);
-        self.used[index].store(next, Ordering::Release);
-        Ok(())
+        Ok((next, reserved - bytes))
     }
 
     fn refund_mapped_growth(
@@ -629,6 +644,7 @@ pub struct MappedPhysicalCapacityToken {
     role: MemoryRole,
     owner_id: usize,
     remaining: u64,
+    reserved_bytes: u64,
     physical_ceiling: u64,
 }
 
@@ -660,16 +676,28 @@ impl MappedPhysicalCapacityToken {
     }
 
     fn refund(&mut self, bytes: u64) -> Result<(), MemoryError> {
-        self.ledger
-            .refund_mapped_growth(self.tier, bytes, self.role)?;
-        self.remaining = self
-            .remaining
-            .checked_add(bytes)
+        let remaining = self.remaining.checked_add(bytes).filter(|&next| next <= self.reserved_bytes)
             .ok_or(MemoryError::InvalidRequest {
                 tier: self.tier.name(),
                 requested: bytes,
-                reason: "mapped-growth capacity token refund overflows remaining bytes",
+                reason: "mapped growth may refund only physical bytes it converted, not pre-existing pool credit",
             })?;
+        self.ledger
+            .refund_mapped_growth(self.tier, bytes, self.role)?;
+        self.remaining = remaining;
+        Ok(())
+    }
+
+    fn check_purchase_budget(&self) -> Result<(), MemoryError> {
+        if self.remaining != 0 {
+            let _gate = self.ledger.claim_gate(self.tier);
+            self.ledger.checked_mapped_conversion(
+                self.tier,
+                self.remaining,
+                self.role,
+                self.physical_ceiling,
+            )?;
+        }
         Ok(())
     }
 
@@ -688,6 +716,39 @@ impl MappedPhysicalCapacityToken {
 impl Drop for MappedPhysicalCapacityToken {
     fn drop(&mut self) {
         self.release_remaining();
+    }
+}
+
+/// Independent upper bounds for one mapping transaction. Buying backing is
+/// only authorized for the requested mapping; this cannot prefill a pool.
+/// A smaller purchase bound is not a cache credit. The mechanism still
+/// needs proof that every reused handle already belongs to its standing lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MappedGrowthBounds {
+    mapped_bytes: u64,
+    new_physical_bytes: u64,
+}
+
+impl MappedGrowthBounds {
+    pub fn new(mapped_bytes: u64, new_physical_bytes: u64) -> Result<Self, MemoryError> {
+        if new_physical_bytes > mapped_bytes {
+            return Err(MemoryError::InvalidRequest {
+                tier: Tier::Device.name(),
+                requested: new_physical_bytes,
+                reason: "new physical backing cannot exceed the mapped-growth upper bound",
+            });
+        }
+        Ok(Self {
+            mapped_bytes,
+            new_physical_bytes,
+        })
+    }
+
+    pub const fn equal(bytes: u64) -> Self {
+        Self {
+            mapped_bytes: bytes,
+            new_physical_bytes: bytes,
+        }
     }
 }
 
@@ -941,8 +1002,7 @@ impl MappedAllowance {
                 reason: "mapped growth commit exceeds its live reservation",
             });
         }
-        state.growth_reserved -= bytes;
-        state.mapped = state
+        let next = state
             .mapped
             .checked_add(bytes)
             .ok_or(MemoryError::InvalidRequest {
@@ -950,6 +1010,8 @@ impl MappedAllowance {
                 requested: bytes,
                 reason: "mapped growth commit overflows mapped attribution",
             })?;
+        state.growth_reserved -= bytes;
+        state.mapped = next;
         Ok(())
     }
 
@@ -1168,6 +1230,32 @@ impl MappedGrowthAuthority {
         requester: &MappedAllowance,
         bytes: u64,
     ) -> Result<MappedGrowthGrant, MemoryError> {
+        self.prepare_mapped_growth_inner(requester, MappedGrowthBounds::equal(bytes))
+    }
+
+    /// Prepare a checked plan with a known upper bound on new purchases.
+    /// Reclaim is finished before checking the physical reservation. The
+    /// standing lease must still convert the token before provider work, since
+    /// authority limits can change after preparation.
+    ///
+    /// The legacy equal-byte method reserves provisional physical capacity
+    /// without requiring it to be free yet.
+    pub fn prepare_mapped_growth_with_bounds(
+        &self,
+        requester: &MappedAllowance,
+        bounds: MappedGrowthBounds,
+    ) -> Result<MappedGrowthGrant, MemoryError> {
+        let grant = self.prepare_mapped_growth_inner(requester, bounds)?;
+        grant.physical_capacity.check_purchase_budget()?;
+        Ok(grant)
+    }
+
+    fn prepare_mapped_growth_inner(
+        &self,
+        requester: &MappedAllowance,
+        bounds: MappedGrowthBounds,
+    ) -> Result<MappedGrowthGrant, MemoryError> {
+        let bytes = bounds.mapped_bytes;
         self.inner.counters.attempts.fetch_add(1, Ordering::Relaxed);
         if requester.authority() != self.inner.ledger.authority_id {
             self.inner.counters.failures.fetch_add(1, Ordering::Relaxed);
@@ -1179,29 +1267,30 @@ impl MappedGrowthAuthority {
         }
         let operation = self.acquire_operation();
 
-        let physical_reserved =
-            match self
-                .inner
-                .ledger
-                .reserve_mapped_growth(Tier::Device, bytes, requester.role())
-            {
-                Ok(reserved) => reserved,
-                Err(error) => {
-                    self.inner.counters.failures.fetch_add(1, Ordering::Relaxed);
-                    return Err(error);
-                }
-            };
+        let physical_reserved = match self.inner.ledger.reserve_mapped_growth(
+            Tier::Device,
+            bounds.new_physical_bytes,
+            requester.role(),
+        ) {
+            Ok(reserved) => reserved,
+            Err(error) => {
+                self.inner.counters.failures.fetch_add(1, Ordering::Relaxed);
+                return Err(error);
+            }
+        };
 
         let mut grant = MappedGrowthGrant {
             authority: Arc::clone(&self.inner),
             requester: requester.clone(),
             requested_bytes: bytes,
+            reserved_mapped_bytes: 0,
             physical_capacity: MappedPhysicalCapacityToken {
                 ledger: Arc::clone(&self.inner.ledger),
                 tier: Tier::Device,
                 role: requester.role(),
                 owner_id: Arc::as_ptr(&requester.inner) as usize,
                 remaining: physical_reserved,
+                reserved_bytes: physical_reserved,
                 physical_ceiling: u64::MAX,
             },
             unassigned_bytes: 0,
@@ -1216,6 +1305,7 @@ impl MappedGrowthAuthority {
             grant.rollback();
             return Err(error);
         }
+        grant.reserved_mapped_bytes = own_unused;
         let mut remaining = bytes.saturating_sub(own_unused);
         if remaining == 0 {
             return Ok(grant);
@@ -1245,6 +1335,7 @@ impl MappedGrowthAuthority {
                 return Err(error);
             }
             grant.unassigned_bytes = unassigned;
+            grant.reserved_mapped_bytes += unassigned;
             remaining -= unassigned;
         }
         if remaining == 0 {
@@ -1295,6 +1386,9 @@ impl MappedGrowthAuthority {
             }
 
             let new_limit = victim.limit();
+            grant.reserved_mapped_bytes += transfer;
+            grant.transferred_bytes += transfer;
+            grant.victims.push((victim, transfer));
             let reclaim_target = holder.mapped_bytes().saturating_sub(new_limit);
             let report = if reclaim_target == 0 {
                 MappedReclaimReport::default()
@@ -1302,18 +1396,12 @@ impl MappedGrowthAuthority {
                 match holder.reclaim_mapped(reclaim_target) {
                     Ok(report) => report,
                     Err(error) => {
-                        requester.release_growth(transfer);
-                        let _ = requester.subtract_limit_transferred(transfer);
-                        let _ = victim.add_limit_transferred(transfer);
                         grant.rollback();
                         return Err(error);
                     }
                 }
             };
             if report.reclaimed_bytes < reclaim_target {
-                requester.release_growth(transfer);
-                let _ = requester.subtract_limit_transferred(transfer);
-                let _ = victim.add_limit_transferred(transfer);
                 grant.rollback();
                 return Err(MemoryError::CapacityUnavailable {
                     tier: Tier::Device.name(),
@@ -1326,8 +1414,6 @@ impl MappedGrowthAuthority {
                     source: None,
                 });
             }
-            grant.transferred_bytes = grant.transferred_bytes.saturating_add(transfer);
-            grant.victims.push((victim, transfer));
             remaining -= transfer;
         }
 
@@ -1477,6 +1563,7 @@ pub struct MappedGrowthGrant {
     authority: Arc<MappedGrowthAuthorityInner>,
     requester: MappedAllowance,
     requested_bytes: u64,
+    reserved_mapped_bytes: u64,
     physical_capacity: MappedPhysicalCapacityToken,
     unassigned_bytes: u64,
     transferred_bytes: u64,
@@ -1591,6 +1678,7 @@ impl MappedGrowthGrant {
         }
         let mut excess = self.requested_bytes - actual;
         self.requester.release_growth(excess);
+        self.reserved_mapped_bytes -= excess;
         while excess > 0 {
             let Some((victim, transferred)) = self.victims.last_mut() else {
                 break;
@@ -1622,7 +1710,7 @@ impl MappedGrowthGrant {
         if !self.active {
             return;
         }
-        self.requester.release_growth(self.requested_bytes);
+        self.requester.release_growth(self.reserved_mapped_bytes);
         if self.transferred_bytes > 0 {
             let _ = self
                 .requester
@@ -2071,6 +2159,21 @@ pub trait MemoryGovernor {
         })
     }
 
+    /// Optional checked mapped-growth plan with distinct physical purchases.
+    /// A governor that cannot provide this grant must refuse rather than
+    /// substitute an ordinary reservation or two unrelated authorities.
+    fn prepare_mapped_growth_with_bounds(
+        &self,
+        _requester: &MappedAllowance,
+        bounds: MappedGrowthBounds,
+    ) -> Result<MappedGrowthGrant, MemoryError> {
+        Err(MemoryError::InvalidRequest {
+            tier: Tier::Device.name(),
+            requested: bounds.mapped_bytes,
+            reason: "this governor does not support separate mapped and physical growth bounds",
+        })
+    }
+
     fn mapped_growth_metrics(&self) -> Option<MappedGrowthMetrics> {
         None
     }
@@ -2255,6 +2358,15 @@ impl MemoryGovernor for LedgerGovernor {
         bytes: u64,
     ) -> Result<MappedGrowthGrant, MemoryError> {
         self.mapped_growth.prepare_mapped_growth(requester, bytes)
+    }
+
+    fn prepare_mapped_growth_with_bounds(
+        &self,
+        requester: &MappedAllowance,
+        bounds: MappedGrowthBounds,
+    ) -> Result<MappedGrowthGrant, MemoryError> {
+        self.mapped_growth
+            .prepare_mapped_growth_with_bounds(requester, bounds)
     }
 
     fn mapped_growth_metrics(&self) -> Option<MappedGrowthMetrics> {
@@ -2751,6 +2863,174 @@ mod tests {
         drop(grant);
         assert_eq!(governor.available(Tier::Device), 60);
         requester.try_map(1).expect("rollback restores page-in");
+    }
+
+    #[test]
+    fn split_mapped_growth_funds_mixed_cached_and_new_backing_at_the_ceiling() {
+        let governor = LedgerGovernor::new(LeaseLedger::new(16, 0, 0));
+        let role = MemoryRole::KvCache;
+        let holder = HolderId::new(2);
+        let requester = mapped_allowance(&governor, 16, role, 2);
+        let mut pool = governor.reserve(Tier::Device, 0, role, holder).unwrap();
+        let mut first = governor.prepare_mapped_growth(&requester, 8).unwrap();
+        pool.grow_from_mapped_capacity(first.physical_capacity(), 8)
+            .unwrap();
+        first.commit().unwrap();
+        assert_eq!(requester.unmap(8), 8, "return the first handle to the pool");
+        assert_eq!((requester.mapped_bytes(), pool.bytes()), (0, 8));
+
+        let mut growth = governor
+            .prepare_mapped_growth_with_bounds(&requester, MappedGrowthBounds::new(16, 8).unwrap())
+            .unwrap();
+        assert_eq!(growth.requested_bytes(), 16);
+        assert_eq!(growth.physical_capacity().remaining_bytes(), 8);
+        pool.grow_from_mapped_capacity(growth.physical_capacity(), 8)
+            .unwrap();
+        assert!(
+            pool.grow_from_mapped_capacity(growth.physical_capacity(), 8)
+                .is_err()
+        );
+        growth.commit_bytes(16).unwrap();
+        assert_eq!((requester.mapped_bytes(), pool.bytes()), (16, 16));
+        assert_eq!(governor.used(Tier::Device), 16);
+    }
+
+    #[test]
+    fn split_mapped_growth_refuses_invalid_or_unfunded_plans_before_spend() {
+        assert!(MappedGrowthBounds::new(4, 8).is_err());
+        let governor = LedgerGovernor::new(LeaseLedger::new(16, 0, 0));
+        let other = LedgerGovernor::new(LeaseLedger::new(16, 0, 0));
+        let external = mapped_allowance(&other, 16, MemoryRole::KvCache, 3);
+        let requester = mapped_allowance(&governor, 16, MemoryRole::KvCache, 2);
+        let occupied = governor
+            .reserve(Tier::Device, 16, MemoryRole::Weights, HolderId::new(1))
+            .unwrap();
+        let bounds = MappedGrowthBounds::new(16, 8).unwrap();
+        assert!(matches!(
+            governor.prepare_mapped_growth_with_bounds(&external, bounds),
+            Err(MemoryError::InvalidRequest { .. })
+        ));
+        assert!(matches!(
+            governor.prepare_mapped_growth_with_bounds(&requester, bounds),
+            Err(MemoryError::TierExhausted {
+                requested: 8,
+                used: 16,
+                ..
+            })
+        ));
+        assert_eq!(
+            (requester.reserved_growth_bytes(), requester.mapped_bytes()),
+            (0, 0)
+        );
+        assert_eq!(governor.used(Tier::Device), 16);
+
+        // Legacy preparation can still wait for future physical reclaim.
+        let provisional = governor.prepare_mapped_growth(&requester, 16).unwrap();
+        drop(provisional);
+        drop(occupied);
+        let checked = governor
+            .prepare_mapped_growth_with_bounds(&requester, bounds)
+            .unwrap();
+        drop(checked);
+        assert_eq!(governor.available(Tier::Device), 16);
+    }
+
+    #[test]
+    fn split_mapped_growth_does_not_refund_cached_credit_twice_or_refund_retained_handles() {
+        let governor = LedgerGovernor::new(LeaseLedger::new(16, 0, 0));
+        let role = MemoryRole::KvCache;
+        let holder = HolderId::new(2);
+        let requester = mapped_allowance(&governor, 16, role, 2);
+        let mut pool = governor.reserve(Tier::Device, 0, role, holder).unwrap();
+        let mut first = governor.prepare_mapped_growth(&requester, 8).unwrap();
+        pool.grow_from_mapped_capacity(first.physical_capacity(), 8)
+            .unwrap();
+        first.commit().unwrap();
+        requester.unmap(8);
+
+        let bounds = MappedGrowthBounds::new(16, 8).unwrap();
+        let mut failed = governor
+            .prepare_mapped_growth_with_bounds(&requester, bounds)
+            .unwrap();
+        pool.grow_from_mapped_capacity(failed.physical_capacity(), 8)
+            .unwrap();
+        assert!(
+            pool.shrink_to_mapped_capacity(failed.physical_capacity(), 9)
+                .is_err()
+        );
+        assert_eq!(pool.bytes(), 16);
+        assert_eq!(
+            pool.shrink_to_mapped_capacity(failed.physical_capacity(), 8)
+                .unwrap(),
+            8
+        );
+        assert!(
+            pool.shrink_to_mapped_capacity(failed.physical_capacity(), 8)
+                .is_err()
+        );
+        drop(failed);
+        assert_eq!(
+            (
+                pool.bytes(),
+                requester.mapped_bytes(),
+                requester.reserved_growth_bytes()
+            ),
+            (8, 0, 0)
+        );
+
+        let mut partial = governor
+            .prepare_mapped_growth_with_bounds(&requester, bounds)
+            .unwrap();
+        pool.grow_from_mapped_capacity(partial.physical_capacity(), 8)
+            .unwrap();
+        partial.settle_retained_bytes(4).unwrap();
+        assert_eq!(
+            (
+                pool.bytes(),
+                requester.mapped_bytes(),
+                requester.reserved_growth_bytes()
+            ),
+            (16, 4, 0)
+        );
+        assert_eq!(
+            governor.used(Tier::Device),
+            16,
+            "unmapped-but-owned backing stays charged"
+        );
+    }
+
+    #[test]
+    fn failed_split_admission_cannot_release_an_earlier_unknown_mapping_reservation() {
+        let governor = LedgerGovernor::new(LeaseLedger::new(16, 0, 0));
+        let role = MemoryRole::KvCache;
+        let holder = HolderId::new(2);
+        let requester = mapped_allowance(&governor, 12, role, 2);
+        let _other = mapped_allowance(&governor, 4, MemoryRole::Weights, 1);
+        let mut pool = governor.reserve(Tier::Device, 0, role, holder).unwrap();
+        let bounds = MappedGrowthBounds::new(8, 4).unwrap();
+        let mut unknown = governor
+            .prepare_mapped_growth_with_bounds(&requester, bounds)
+            .unwrap();
+        pool.grow_from_mapped_capacity(unknown.physical_capacity(), 4)
+            .unwrap();
+        unknown.retain_unknown();
+        assert!(
+            governor
+                .prepare_mapped_growth_with_bounds(&requester, bounds)
+                .is_err()
+        );
+        assert_eq!(
+            (requester.reserved_growth_bytes(), requester.mapped_bytes()),
+            (8, 0)
+        );
+        assert_eq!(pool.bytes(), 4);
+        assert_eq!(
+            governor.available(Tier::Device),
+            12,
+            "only unused physical reservation returned"
+        );
+        // The fixture now supplies a terminal context witness.
+        requester.confirm_context_terminated();
     }
 
     #[test]

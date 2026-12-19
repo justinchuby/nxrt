@@ -7,7 +7,7 @@ use super::{
     MemoryContextOperation, ProcessAuthorityId, ProcessMemoryManager, RegisteredMemoryAuthority,
     RegisteredMemoryHolder, ScopedMemoryBinding, validate_process_delegation,
 };
-use crate::{MappedAllowance, MappedGrowthGrant, MemoryLease};
+use crate::{MappedAllowance, MappedGrowthBounds, MappedGrowthGrant, MemoryLease};
 use nxrt_memory_api::{BindingResource, MechanismLifecycle, MemoryRole, Tier};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -264,6 +264,31 @@ impl RegisteredMappedPool {
         &self,
         mapped_upper_bound: u64,
     ) -> Result<MappedPoolGrantId, AllocationTransactionError> {
+        self.prepare_inner(MappedGrowthBounds::equal(mapped_upper_bound), false)
+    }
+
+    /// Checked funding for one registered checkout. A known cache hit needs
+    /// no new purchase; `checkout` must still validate its exact cache owner.
+    /// This does not change the ordinary or cold Native V1 admission path.
+    pub fn prepare_with_bounds(
+        &self,
+        bounds: MappedGrowthBounds,
+    ) -> Result<MappedPoolGrantId, AllocationTransactionError> {
+        if bounds.new_physical_bytes != 0 && bounds.new_physical_bytes != self.handle_bytes {
+            return Err(fail(
+                "prepare grant",
+                "a single pool checkout may purchase zero or one physical handle",
+            ));
+        }
+        self.prepare_inner(bounds, true)
+    }
+
+    fn prepare_inner(
+        &self,
+        bounds: MappedGrowthBounds,
+        checked: bool,
+    ) -> Result<MappedPoolGrantId, AllocationTransactionError> {
+        let mapped_upper_bound = bounds.mapped_bytes;
         if mapped_upper_bound == 0 {
             return Err(fail(
                 "prepare grant",
@@ -307,10 +332,17 @@ impl RegisteredMappedPool {
             .as_ref()
             .ok_or(AllocationTransactionError::MissingGovernor(authority))?;
         device_delegation(&self.binding.authority, mapped_upper_bound)?;
-        let mut grant = governor.prepare_mapped_growth(&self.allowance, mapped_upper_bound)?;
+        let mut grant = if checked {
+            governor.prepare_mapped_growth_with_bounds(&self.allowance, bounds)?
+        } else {
+            governor.prepare_mapped_growth(&self.allowance, mapped_upper_bound)?
+        };
         // The atomic physical conversion must obey process delegation even
         // when someone changes the underlying authority limit after prepare.
         grant.physical_capacity().physical_ceiling = self.physical_ceiling;
+        if checked {
+            grant.physical_capacity().check_purchase_budget()?;
+        }
         let _context = self.enter()?;
         *self.pending.lock().unwrap_or_else(|p| p.into_inner()) = Some(Prepared {
             id,
