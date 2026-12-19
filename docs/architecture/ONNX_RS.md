@@ -982,6 +982,8 @@ For bounded static channel counts and known affine shapes, the converter
 shares a constant Gather index table between Scale and Bias; symbolic shapes
 keep the shape-driven expansion. Drift Metal executes low-precision stashes
 with Float16, BFloat16, or Float32 input and applies affine in the input dtype.
+ROCm also lowers Gather for fixed-width 16-, 32-, or 64-bit data, so bounded
+static group expansions can run on device with the following normalization.
 Scan opset 8 is rejected
 because its batch/time ABI differs from opset 9; retain the source or rewrite
 the body explicitly. Legacy Cast string `to` names are translated to the

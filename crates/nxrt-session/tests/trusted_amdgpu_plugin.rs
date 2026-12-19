@@ -1777,28 +1777,35 @@ fn strict_rocm_group_norm_uses_declared_stash_before_float64_affine()
         Tensor::from_raw(DataType::Float64, shape, &bytes)
     };
     let x = make_double(
-        vec![1, 2, 2],
+        vec![1, 4, 1],
         &[16_777_216.0, 16_777_217.0, 16_777_216.0, 16_777_217.0],
     )?;
-    let scale = make_double(vec![2], &[2.0, 3.0])?;
-    let bias = make_double(vec![2], &[-0.25, 16_777_217.0])?;
-    let feeds = [("x", &x), ("scale", &scale), ("bias", &bias)];
     for (opset, expected) in [
         (18, [-1.25, 0.75, 16_777_215.5, 16_777_218.5]),
         (29, [-0.25, -0.25, 16_777_217.0, 16_777_217.0]),
     ] {
         let mut graph = Graph::new();
         graph.set_opset_import("", opset);
-        let x = graph.create_named_value("x", DataType::Float64, static_shape([1, 2, 2]));
-        let scale = graph.create_named_value("scale", DataType::Float64, static_shape([2]));
-        let bias = graph.create_named_value("bias", DataType::Float64, static_shape([2]));
-        let y = graph.create_named_value("y", DataType::Float64, static_shape([1, 2, 2]));
-        graph.set_inputs(vec![x, scale, bias]);
+        let (scale, bias): (&[f64], &[f64]) = if opset == 18 {
+            (&[2.0, 3.0], &[-0.25, 16_777_217.0])
+        } else {
+            (
+                &[2.0, 2.0, 3.0, 3.0],
+                &[-0.25, -0.25, 16_777_217.0, 16_777_217.0],
+            )
+        };
+        let input = graph.create_named_value("x", DataType::Float64, static_shape([1, 4, 1]));
+        let scale_id =
+            graph.create_named_value("scale", DataType::Float64, static_shape([scale.len()]));
+        let bias_id =
+            graph.create_named_value("bias", DataType::Float64, static_shape([bias.len()]));
+        let y = graph.create_named_value("y", DataType::Float64, static_shape([1, 4, 1]));
+        graph.set_inputs(vec![input, scale_id, bias_id]);
         graph.set_outputs(vec![y]);
         let mut node = Node::new(
             NodeId(0),
             "GroupNormalization",
-            vec![Some(x), Some(scale), Some(bias)],
+            vec![Some(input), Some(scale_id), Some(bias_id)],
             vec![y],
         );
         node.attributes
@@ -1817,16 +1824,104 @@ fn strict_rocm_group_norm_uses_declared_stash_before_float64_affine()
             .build()?;
         assert_eq!(rocm.graph().opset_import(""), Some(29));
         assert!(rocm.execution_provider_fallback_report().is_none());
-        assert_eq!(rocm.graph().nodes().len(), 1);
-        assert_eq!(
-            rocm.graph().nodes().values().next().unwrap().op_type,
-            PLUGIN_FUSED_OP
+        assert!(
+            rocm.graph()
+                .nodes()
+                .values()
+                .all(|node| node.op_type == PLUGIN_FUSED_OP)
         );
-        let output = rocm.run(&feeds)?;
+        let scale = make_double(vec![scale.len()], scale)?;
+        let bias = make_double(vec![bias.len()], bias)?;
+        let output = rocm.run(&[("x", &x), ("scale", &scale), ("bias", &bias)])?;
         assert_eq!(
             output[0].as_bytes(),
             expected.map(f64::to_le_bytes).concat(),
             "opset {opset}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn strict_rocm_gather_preserves_bits_and_rejects_bad_indices()
+-> Result<(), Box<dyn std::error::Error>> {
+    let data = Tensor::from_raw(
+        DataType::Uint16,
+        vec![2, 3, 2],
+        &[u16::MAX, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            .map(u16::to_le_bytes)
+            .concat(),
+    )?;
+    for (dtype, invalid) in [
+        (DataType::Int32, i64::from(i32::MIN)),
+        (DataType::Int64, i64::MIN),
+    ] {
+        let make_indices = |values: [i64; 4]| {
+            let bytes = if dtype == DataType::Int32 {
+                values.map(|x| (x as i32).to_le_bytes()).concat()
+            } else {
+                values.map(i64::to_le_bytes).concat()
+            };
+            Tensor::from_raw(dtype, vec![2, 2], &bytes)
+        };
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let x = graph.create_named_value("x", DataType::Uint16, static_shape([2, 3, 2]));
+        let indices = graph.create_named_value("indices", dtype, static_shape([2, 2]));
+        let y = graph.create_named_value("y", DataType::Uint16, static_shape([2, 2, 2, 2]));
+        graph.set_inputs(vec![x, indices]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "Gather", vec![Some(x), Some(indices)], vec![y]);
+        node.attributes.insert("axis".into(), Attribute::Int(-2));
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .option("optimization", "none")
+            .option("opset_conversion", "strict")
+            .build()?;
+        assert!(session.execution_provider_fallback_report().is_none());
+        assert_eq!(
+            session.graph().nodes().values().next().unwrap().op_type,
+            PLUGIN_FUSED_OP
+        );
+        let indices = make_indices([-1, 0, 0, 1])?;
+        let output = session.run(&[("x", &data), ("indices", &indices)])?;
+        assert_eq!(output[0].shape, [2, 2, 2, 2]);
+        assert_eq!(
+            output[0].as_bytes(),
+            [
+                4,
+                5,
+                u16::MAX,
+                1,
+                u16::MAX,
+                1,
+                2,
+                3,
+                10,
+                11,
+                6,
+                7,
+                6,
+                7,
+                8,
+                9
+            ]
+            .map(u16::to_le_bytes)
+            .concat()
+        );
+        let indices = make_indices([0, 0, 0, invalid])?;
+        let error = session
+            .run(&[("x", &data), ("indices", &indices)])
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("out of range for axis dim 3"),
+            "{error}"
         );
     }
     Ok(())

@@ -7,6 +7,7 @@ use nxrt_ep_api::{
     Cost, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, GraphKernelRequest,
     GraphKernelScope, Kernel, KernelMatch, NodeRunState, Result, WorkspacePlanning,
 };
+use nxrt_ep_ops::gather::device as gather_spec;
 use nxrt_ep_ops::ml_features::device as ml_features;
 use nxrt_ep_ops::ml_linear::device as linear_spec;
 use nxrt_ep_ops::one_hot_encoder::device as one_hot_spec;
@@ -15,6 +16,7 @@ use nxrt_ir::{
 };
 
 use crate::attention::{self, Attention};
+use crate::gather;
 use crate::group_normalization;
 use crate::hip::{CopyKind, HipDevice, HipKernel};
 use crate::hiprtc::HipRtc;
@@ -50,6 +52,7 @@ pub struct AmdGpuExecutionProvider {
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
     group_normalization_module: OnceLock<Result<Arc<HipKernel>>>,
+    gather_module: OnceLock<Result<Arc<HipKernel>>>,
     label_lookup_module: OnceLock<Result<Arc<HipKernel>>>,
     one_hot_module: OnceLock<Result<Arc<HipKernel>>>,
     feature_extractor_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -87,6 +90,7 @@ impl AmdGpuExecutionProvider {
             attention_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
             group_normalization_module: OnceLock::new(),
+            gather_module: OnceLock::new(),
             label_lookup_module: OnceLock::new(),
             one_hot_module: OnceLock::new(),
             feature_extractor_module: OnceLock::new(),
@@ -367,6 +371,19 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
+        if gather_spec::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU Gather compiler is unavailable: {error}"
+                ));
+            }
+            return match gather_spec::Spec::parse(node, opset)
+                .and_then(|spec| spec.admit(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(2),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if group_normalization::matches(node) {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
@@ -530,6 +547,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             rms_norm::Spec::parse(node, opset)?;
         } else if group_normalization::matches(node) {
             group_normalization::Spec::parse(node, opset)?;
+        } else if gather_spec::matches(node) {
+            gather_spec::Spec::parse(node, opset)?;
         } else if label_encoder::matches(node) {
             label_encoder::parse(node, opset)?;
         } else if one_hot_spec::matches(node) {
@@ -560,6 +579,14 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if gather_spec::matches(node) {
+            return Ok(Box::new(gather::Gather::new(
+                gather_spec::Spec::parse(node, opset)?,
+                self.hip_kernel(&self.gather_module, &gather::SOURCE, c"gather_dense")?,
+                self.hip.clone(),
+                self.device,
+            )?));
+        }
         if linear_spec::matches(node) {
             return Ok(Box::new(ml_linear::Linear::new(
                 linear_spec::LinearProgram::parse(node, opset)?,
