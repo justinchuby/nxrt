@@ -1072,18 +1072,18 @@ fn build_conv3d_fp32_program(
     let output_shape = [batch, oc, od * oh, ow];
 
     // Tiled Apple Silicon `simdgroup_float8x8` implicit-GEMM 3D convolution
-    // for strictly interior (no horizontal padding) shapes so Inf/NaN weights
-    // on skipped border taps never multiply by 0.0f.
+    // with masked loads for partial tiles and horizontal padding.
     if supports_subgroup
         && batch == 1
         && groups == 1
         && sw == 1
         && dw == 1
         && (1..=8).contains(&kw)
-        && pl == 0
-        && (ow - 1) + (kw - 1) < iw
+        && (0..=i32::MAX - 48).contains(&pl)
+        && ow <= i32::MAX - 48
+        && iw <= i32::MAX - 3
         && oc >= 8
-        && ow >= 8
+        && ow >= 4
         && let Some(x_tiles) = ow.checked_add(31).map(|v| v / 32)
         && let Some(y_groups) = od.checked_mul(oh).and_then(|v| v.checked_mul(x_tiles))
         && let Some(z_groups) = oc.checked_add(31).map(|v| v / 32)
@@ -1094,6 +1094,40 @@ fn build_conv3d_fp32_program(
             "args.bias.Read(0, out_oc, 0, 0).x"
         } else {
             "0.0f"
+        };
+        // Zero-filled taps are neutral for finite weights. If a skipped tap
+        // held NaN/Inf, recompute only the affected boundary result without it.
+        // Test exponent bits so fast-math cannot elide the nonfinite check.
+        let repair = if pl == 0 && ow - 1 + kw - 1 < iw {
+            String::new()
+        } else {
+            format!(
+                r#"
+    for(int j=0;j<8;++j) {{
+      int ox=ox0+p0+j;
+      if(ox>={ow} || (ox>={pl} && ox-{pl}+{kw} <= {iw})) continue;
+      if((as_type<uint>(Ws[ch_local][p0+j]) & 0x7f800000u)!=0x7f800000u) continue;
+      float sum=0.0f;
+      for(int fz=0;fz<{kd};++fz) {{
+        int iz=od_idx*{sd}+fz*{dd}-{pd};
+        if(iz<0 || iz>={id}) continue;
+        for(int fy=0;fy<{kh};++fy) {{
+          int iy=oy*{sh}+fy*{dh}-{pt};
+          if(iy<0 || iy>={ih}) continue;
+          for(int channel=0;channel<{ic};++channel) {{
+            for(int fx=0;fx<{kw};++fx) {{
+              int ix=ox-{pl}+fx;
+              if(ix<0 || ix>={iw}) continue;
+              sum+=args.src.Read(iz*{ih}+iy,channel,ix/4)[ix%4]
+                  *args.weights.Read(fz*{kh}+fy,channel,fx/4,out_oc)[fx%4];
+            }}
+          }}
+        }}
+      }}
+      Ws[ch_local][p0+j]=sum;
+    }}
+"#
+            )
         };
         let code = format!(
             r#"
@@ -1190,6 +1224,7 @@ MAIN_FUNCTION($0) {{
     float b_val = {bias_epilogue};
     int s0 = (ox0 >> 2) + sub * 2;
     int p0 = sub * 8;
+{repair}
     if (s0 < args.output.Slices()) {{
       float4 v0 = float4(Ws[ch_local][p0], Ws[ch_local][p0 + 1], Ws[ch_local][p0 + 2], Ws[ch_local][p0 + 3]) + b_val;
       args.output.Write(v0, y, out_oc, s0);
@@ -1480,9 +1515,13 @@ pub(super) fn pool(
     builder: &mut Builder<'_>,
     input: Value,
     output: [i32; 4],
-    [kh, kw, sh, sw, pt, pl, power, _]: [i32; 8],
+    geometry: [i32; 8],
     opcode: u32,
 ) -> Result<Value> {
+    builder.named_shader([(c"src", input)], output, &pool_source(geometry, opcode))
+}
+
+pub(crate) fn pool_source([kh, kw, sh, sw, pt, pl, power, _]: [i32; 8], opcode: u32) -> String {
     let max_pool = opcode == 43;
     let (accumulation, finish) = match (opcode, power) {
         (43, _) => ("sum = max(sum, value);".to_owned(), String::new()),
@@ -1509,7 +1548,7 @@ pub(super) fn pool(
     } else {
         "0.0f"
     };
-    let code = format!(
+    format!(
         r#"{START}
   int top = y * {sh} - {pt};
   for (int lane = 0; lane < 4; ++lane) {{
@@ -1531,8 +1570,7 @@ pub(super) fn pool(
   args.output.Write(result, y, c, slice, b);
 }}
 "#
-    );
-    builder.named_shader([(c"src", input)], output, &code)
+    )
 }
 
 const START: &str = r#"

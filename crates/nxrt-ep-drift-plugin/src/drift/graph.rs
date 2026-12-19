@@ -444,6 +444,9 @@ fn graph_float_matmul_fits_primitive(graph: &Graph, node: &Node) -> bool {
     let (Some(a), Some(b)) = (a.tensor_shape(), b.tensor_shape()) else {
         return false;
     };
+    if a.len() == 4 && b.len() == 2 && a[3].as_static().is_some_and(|k| k > 0) && a[3] == b[0] {
+        return true;
+    }
     let wire_batch = |shape: &[nxrt_ir::Dim]| match shape {
         [_, _] => Some(nxrt_ir::Dim::Static(1)),
         [batch, _, _] | [nxrt_ir::Dim::Static(1), batch, _, _] => Some(*batch),
@@ -673,6 +676,8 @@ fn admits_source_node<'g>(
         || crate::scatter::is_tensor_scatter(effective, version)
         || nxrt_ir::packed_matmul::is_transposed_gemm(graph, effective)
         || is_graph_conv_or_transpose(graph, effective)
+        || graph_dft(graph, effective).is_some()
+        || admits_float_operator(graph, effective, version)
         || is_graph_layer_norm(effective, version)
         || is_graph_resize(graph, effective)
         || (effective.op_type == "ConstantOfShape"
@@ -6965,6 +6970,7 @@ MAIN_FUNCTION($0) {{
             .and_then(|id| projection_views.get(&id));
         let mut inputs = Vec::with_capacity(node.inputs().len());
         let operands = if (is_static_view(node) && !runtime_gather)
+            || graph_dft(graph, node).is_some()
             || graph_reduction(graph, node).is_some()
             || is_graph_resize(graph, node)
         {
@@ -10527,6 +10533,38 @@ fn emit(
             "packed float Transpose must preserve logical element order",
         ));
     }
+    let first = logical_shape(
+        graph,
+        node.input_values()
+            .next()
+            .ok_or_else(|| unsupported(node, "no operands"))?,
+    )?;
+    if let Some(spec) = graph_dft(graph, node)
+        && let [x] = inputs
+        && dtype == DataType::Float32
+        && node
+            .input_values()
+            .next()
+            .is_some_and(|id| graph.value(id).dtype() == dtype)
+    {
+        let scalar = |i: usize| {
+            node.inputs()
+                .get(i)
+                .copied()
+                .flatten()
+                .map(|_| constant_i64_tensor(graph, node, i, 0).map(|v| v[0]))
+                .transpose()
+        };
+        let value = spec.emit_graph(
+            builder,
+            x,
+            &first,
+            scalar(1)?,
+            scalar(2)?,
+            &logical_shape(graph, output)?,
+        )?;
+        return builder.reshape(&value, tensor(graph, output)?.shape());
+    }
     if node
         .input_values()
         .chain([output])
@@ -10534,12 +10572,6 @@ fn emit(
     {
         return Err(unsupported(node, "this operator requires FP32 tensors"));
     }
-    let first = logical_shape(
-        graph,
-        node.input_values()
-            .next()
-            .ok_or_else(|| unsupported(node, "no operands"))?,
-    )?;
     if node.op_type == "Clip" {
         let shapes = node
             .input_values()
@@ -10575,6 +10607,91 @@ fn emit(
         };
         return emit_graph_resize(graph, builder, node, x, output);
     }
+    if crate::dropout::Dropout::legacy_identity(node, version)
+        && let [x] = inputs
+        && first == logical_shape(graph, output)?
+    {
+        return Ok(x.clone());
+    }
+    if node.op_type == "BatchNormalization"
+        && let [x, scale, bias, mean, var] = inputs
+    {
+        let shapes = node
+            .input_values()
+            .map(|id| logical_shape(graph, id))
+            .collect::<Result<Vec<_>>>()?;
+        let (channels, epsilon) = crate::region::Normalization::new(node, version, &shapes)
+            .and_then(|spec| spec.batch_parameters())
+            .filter(|_| logical_shape(graph, output).is_ok_and(|out| out == first))
+            .ok_or_else(|| {
+                unsupported(
+                    node,
+                    "expected inference BatchNormalization with per-channel statistics",
+                )
+            })?;
+        let mean = builder.reshape(mean, channels)?;
+        let var = builder.reshape(var, channels)?;
+        let scale = builder.reshape(scale, channels)?;
+        let bias = builder.reshape(bias, channels)?;
+        let eps = builder.constant(Tensor::new([1; 4], Scalar::F32)?, &epsilon.to_le_bytes())?;
+        let stable = builder.binary(Binary::Add, &var, &eps)?;
+        let std = builder.unary(Unary::Sqrt, &stable)?;
+        let centered = builder.binary(Binary::Sub, x, &mean)?;
+        let norm = builder.binary(Binary::Div, &centered, &std)?;
+        let scaled = builder.binary(Binary::Mul, &norm, &scale)?;
+        return builder.binary(Binary::Add, &scaled, &bias);
+    }
+    if graph_linear(node, version)
+        && let [a, b, bias] = inputs
+    {
+        let shapes = node
+            .input_values()
+            .map(|id| logical_shape(graph, id))
+            .collect::<Result<Vec<_>>>()?;
+        if shapes[0].len() != 2
+            || shapes[1].len() != 2
+            || crate::region::Gemm::new(node, version, &shapes).is_none()
+        {
+            return Err(unsupported(
+                node,
+                "expected rank-two Gemm with broadcast bias",
+            ));
+        }
+        let rhs = if node.attr("transB").and_then(|v| v.as_int()) == Some(1) {
+            builder.transpose(b, [0, 1, 3, 2])?
+        } else {
+            b.clone()
+        };
+        let product = builder.matmul(a, &rhs)?;
+        if product.shape() != tensor(graph, output)?.shape() {
+            return Err(unsupported(node, "invalid Gemm output geometry"));
+        }
+        return broadcast_binary(builder, node, Binary::Add, &product, bias);
+    }
+    if is_window_pool(node, version) {
+        let ([input], [Some(data)]) = (inputs, node.inputs()) else {
+            return Err(unsupported(node, "expected one pool input"));
+        };
+        if dtype != DataType::Float32 || graph.value(*data).dtype() != dtype {
+            return Err(unsupported(node, "window pooling needs FP32"));
+        }
+        let target = tensor(graph, output)?;
+        let source = crate::region::WindowPool::new(node, version, &[logical_shape(graph, *data)?])
+            .and_then(|spec| spec.graph_source(input.shape(), target.shape()))
+            .ok_or_else(|| unsupported(node, "invalid window geometry"))?;
+        // SAFETY: the shared pool shader bounds every read and write using the
+        // verified NCHW descriptors and the same geometry as the standalone kernel.
+        let result = unsafe {
+            builder.shader(
+                &source,
+                &[(c"src", input)],
+                &[(c"output", target)],
+                None,
+                None,
+            )
+        }?;
+        return Ok(result[0].clone());
+    }
     if is_graph_conv_or_transpose(graph, node) {
         return emit_graph_conv_or_transpose(graph, builder, node, inputs, output, subgroup);
     }
@@ -10603,7 +10720,15 @@ fn emit(
         {
             let a_sh = a.shape();
             let b_sh = b.shape();
-            if a_sh[0] == 1
+            if a_sh[0] != 1 && b_sh[0] == 1 && b_sh[1] == 1 {
+                let rows = a_sh[0]
+                    .checked_mul(a_sh[1])
+                    .and_then(|n| n.checked_mul(a_sh[2]))
+                    .ok_or_else(|| unsupported(node, "matmul row count overflow"))?;
+                let lhs = builder.reshape(a, [1, 1, rows, a_sh[3]])?;
+                let product = builder.matmul(&lhs, b)?;
+                builder.reshape(&product, tensor(graph, output)?.shape())
+            } else if a_sh[0] == 1
                 && a_sh[1] == 1
                 && b_sh[0] == 1
                 && b_sh[1] == 1
@@ -10695,11 +10820,12 @@ MAIN_FUNCTION($0) {{
                 builder.matmul(a, b)
             }
         }
-        (op @ ("Add" | "Mul" | "Sub" | "Div" | "Min" | "Max"), [a, b])
+        (op @ ("Add" | "Mul" | "Sub" | "Div" | "Min" | "Max" | "Pow"), [a, b])
             if attributes.is_empty()
                 && version >= if matches!(op, "Min" | "Max") { 8 } else { 7 } =>
         {
             let op = match node.op_type.as_str() {
+                "Pow" => Binary::Pow,
                 "Add" => Binary::Add,
                 "Mul" => Binary::Mul,
                 "Sub" => Binary::Sub,
@@ -10902,6 +11028,8 @@ MAIN_FUNCTION($0) {{
             }?;
             Ok(result[0].clone())
         }
+        ("Log", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Log, x),
+        ("Exp", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Exp, x),
         ("Abs", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Abs, x),
         ("Sign", [x]) if attributes.is_empty() && version >= 9 => builder.unary(Unary::Sign, x),
         ("Neg", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Neg, x),
@@ -11015,6 +11143,7 @@ pub(crate) fn prepare_partition(
             Vec::new()
         };
         return Ok(Box::new(SymbolicGraph {
+            constants: Vec::new(),
             mapped_slots: if api.table().import_host_buffer.is_some() {
                 mapped_weight_slots(graph)
             } else {
@@ -11031,8 +11160,100 @@ pub(crate) fn prepare_partition(
     prepare_concrete(api, graph, chunk_limit, row_compiler.as_ref())
 }
 
-/// Whole-graph admission for ungrouped FP32 1D `Conv`/`ConvTranspose` (rank 3)
-/// and ungrouped FP32 2D/3D `Conv` (rank 4/5, including `Cast(BF16|FP16->F32) -> Conv`).
+fn admits_float_operator(graph: &Graph, node: &Node, version: u64) -> bool {
+    let eligible = match node.op_type.as_str() {
+        "Gemm" => {
+            graph_linear(node, version)
+                && node
+                    .input_values()
+                    .take(2)
+                    .all(|id| graph.value(id).tensor_shape().is_some_and(|s| s.len() == 2))
+        }
+        "BatchNormalization" => {
+            version >= 7
+                && node.inputs().len() == 5
+                && node.inputs().iter().all(Option::is_some)
+                && node
+                    .attr("training_mode")
+                    .is_none_or(|v| v.as_int() == Some(0))
+                && node
+                    .attr("spatial")
+                    .is_none_or(|v| version < 9 && v.as_int() == Some(1))
+                && node
+                    .input_values()
+                    .next()
+                    .and_then(|id| graph.value(id).tensor_shape())
+                    .is_some_and(|s| (2..=4).contains(&s.len()))
+        }
+        "MaxPool" | "AveragePool" | "LpPool" => is_window_pool(node, version),
+        "Dropout" => crate::dropout::Dropout::legacy_identity(node, version),
+        "Pow" => {
+            version >= 7
+                && node.attributes.is_empty()
+                && matches!(node.inputs(), [Some(_), Some(_)])
+        }
+        "Log" | "Exp" => {
+            version >= 6 && node.attributes.is_empty() && matches!(node.inputs(), [Some(_)])
+        }
+        _ => false,
+    };
+    eligible
+        && matches!(node.outputs(), [Some(_)])
+        && node
+            .input_values()
+            .chain(node.outputs().iter().flatten().copied())
+            .all(|id| graph.value(id).dtype() == DataType::Float32)
+}
+
+// Standard rank-two classifier projection with an optional broadcast bias.
+fn graph_linear(node: &Node, version: u64) -> bool {
+    node.is_default_domain()
+        && node.op_type == "Gemm"
+        && version >= 7
+        && matches!(node.inputs(), [Some(_), Some(_), Some(_)])
+        && matches!(node.outputs(), [Some(_)])
+        && node
+            .attributes
+            .iter()
+            .all(|(name, attr)| match name.as_str() {
+                "transA" => attr.as_int() == Some(0),
+                "transB" => matches!(attr.as_int(), Some(0 | 1)),
+                "alpha" | "beta" => attr.as_float() == Some(1.0),
+                _ => false,
+            })
+}
+
+fn graph_dft(graph: &Graph, node: &Node) -> Option<crate::dft::Dft> {
+    if node.op_type != "DFT" {
+        return None;
+    }
+    let input = node.inputs().first().copied().flatten()?;
+    if graph.value(input).dtype() != DataType::Float32 {
+        return None;
+    }
+    let spec = crate::dft::Dft::parse(
+        node,
+        graph.effective_opset(node)?,
+        graph.value(input).tensor_shape()?.len(),
+    )?;
+    node.inputs()
+        .iter()
+        .enumerate()
+        .skip(1)
+        .all(|(i, id)| id.is_none() || constant_i64_tensor(graph, node, i, 0).is_ok())
+        .then_some(spec)
+}
+
+fn is_window_pool(node: &Node, version: u64) -> bool {
+    node.is_default_domain()
+        && matches!(node.op_type.as_str(), "MaxPool" | "AveragePool" | "LpPool")
+        && (node.op_type != "LpPool" || version >= 18)
+        && matches!(node.inputs(), [Some(_)])
+        && matches!(node.outputs(), [Some(_)])
+        && nxrt_ir::pooling::Window2d::parse(node).is_ok()
+}
+
+/// Whole-graph admission for FP32 convolution and transposed convolution.
 fn is_graph_conv_or_transpose(graph: &Graph, node: &Node) -> bool {
     if !node.is_default_domain()
         || !matches!(node.op_type.as_str(), "Conv" | "ConvTranspose")
@@ -12544,6 +12765,7 @@ fn discover_host_alias_pairs(graph: &Graph) -> Vec<(usize, usize, ValueId)> {
 }
 
 pub(crate) struct SymbolicGraph {
+    constants: Vec<bool>,
     mapped_slots: Vec<usize>,
     host_alias_pairs: Vec<(usize, usize, ValueId)>,
     api: Api,
@@ -12796,6 +13018,10 @@ impl SymbolicGraph {
 }
 
 impl Kernel for SymbolicGraph {
+    fn set_constant_inputs(&mut self, constants: &[bool]) {
+        self.constants = constants.to_vec();
+    }
+
     fn uses_workspace(&self) -> bool {
         false
     }
@@ -13014,13 +13240,17 @@ impl Kernel for SymbolicGraph {
             Specialization {
                 inputs: inputs.iter().map(|input| input.shape.to_vec()).collect(),
                 decode_past,
-                kernel: prepare_graph_kernel(
-                    device,
-                    &graph,
-                    self.chunk_limit,
-                    &aliased_outputs,
-                    self.row_compiler.as_ref(),
-                )?,
+                kernel: {
+                    let mut kernel = prepare_graph_kernel(
+                        device,
+                        &graph,
+                        self.chunk_limit,
+                        &aliased_outputs,
+                        self.row_compiler.as_ref(),
+                    )?;
+                    kernel.set_constant_inputs(&self.constants);
+                    kernel
+                },
                 aliased_outputs,
             }
         };
@@ -13039,6 +13269,8 @@ impl Kernel for SymbolicGraph {
             // live request state, imported weights and compatible staging.
             dest.recurrent = std::mem::take(&mut prior.recurrent);
             dest.mappings = std::mem::take(&mut prior.mappings);
+            // Recycled storage may come from a different input or subrange.
+            dest.resident.fill(false);
             reuse_staging(&mut prior.inputs, &mut dest.inputs, &dest.executable.inputs);
             reuse_staging(
                 &mut prior.outputs,
@@ -13391,7 +13623,7 @@ fn prepare_graph_kernel(
             }
         }
     }
-    let inputs = (0..executable.inputs.len()).map(|_| None).collect();
+    let inputs: Vec<_> = (0..executable.inputs.len()).map(|_| None).collect();
     let outputs = (0..executable.outputs.len()).map(|_| None).collect();
     let mut is_mapped_slot = vec![false; input_shapes.len()];
     for &slot in &mapped_slots {
@@ -13406,6 +13638,7 @@ fn prepare_graph_kernel(
         }
     }
     Ok(GraphKernel {
+        constants: vec![false; input_shapes.len()],
         input_shapes,
         input_bytes,
         padded_inputs,
@@ -13422,6 +13655,7 @@ fn prepare_graph_kernel(
         execution: Mutex::new(GraphExecution {
             device,
             executable,
+            resident: vec![false; inputs.len()],
             inputs,
             outputs,
             row_bindings,
@@ -13461,6 +13695,7 @@ enum StateKind {
 }
 
 struct GraphKernel {
+    constants: Vec<bool>,
     input_shapes: Vec<(DataType, Vec<usize>)>,
     input_bytes: Vec<usize>,
     padded_inputs: Vec<bool>,
@@ -13478,6 +13713,7 @@ struct GraphKernel {
 }
 
 struct GraphExecution {
+    resident: Vec<bool>,
     device: Device,
     executable: Executable,
     inputs: Vec<Option<Buffer<'static>>>,
@@ -13523,6 +13759,16 @@ fn imported_range(backing: &[u8], data: *const u8, bytes: usize) -> Result<std::
 }
 
 impl Kernel for GraphKernel {
+    fn set_constant_inputs(&mut self, constants: &[bool]) {
+        // Only the host's immutable-input contract authorizes reuse. Initializer
+        // metadata alone includes overridable graph inputs.
+        for (slot, flag) in self.constants.iter_mut().enumerate() {
+            *flag = constants.get(slot) == Some(&true)
+                && self.input_shapes[slot].0 == DataType::Float32
+                && !self.is_compact_bank[slot];
+        }
+    }
+
     fn uses_workspace(&self) -> bool {
         false
     }
@@ -13603,6 +13849,7 @@ impl Kernel for GraphKernel {
         let GraphExecution {
             device,
             executable,
+            resident: constant_resident,
             inputs: bound_inputs,
             outputs: bound_outputs,
             row_bindings,
@@ -13734,6 +13981,7 @@ impl Kernel for GraphKernel {
             .enumerate()
             .map(|(slot, (input, imported))| {
                 if !can_borrow_host
+                    || self.constants[slot]
                     || imported.is_some()
                     || input.byte_size() == 0
                     || self.padded_inputs[slot]
@@ -13766,6 +14014,10 @@ impl Kernel for GraphKernel {
                 // This port already has live backing. Retaining a copy from a
                 // staged call can keep an entire KV input allocation resident.
                 *staging = None;
+                constant_resident[port] = false;
+                continue;
+            }
+            if constant_resident[port] && staging.is_some() {
                 continue;
             }
             let size = range.len();
@@ -13794,6 +14046,7 @@ impl Kernel for GraphKernel {
             let (data, padding) = buffer.host_bytes()?.split_at_mut(bytes.len());
             data.copy_from_slice(bytes);
             padding.fill(0);
+            constant_resident[port] = self.constants[*slot] && !compact_inputs.contains_key(&port);
         }
         let input_spans = self
             .bindings
@@ -14038,6 +14291,32 @@ fn paired_projection_reuses_only_a_private_column() {
     assert!(pairs(&prefill).is_empty());
     graph.add_output(column);
     assert!(pairs(&graph).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn inference_admission_rejects_legacy_masks_nonspatial_stats_and_training() {
+    use nxrt_ir::{Attribute, static_shape};
+    let mut g = Graph::new();
+    let mut value = || g.create_value(DataType::Float32, static_shape([2, 3, 4, 5]));
+    let [x, y, mask] = std::array::from_fn(|_| value());
+    let mut drop = Node::new(NodeId(0), "Dropout", vec![Some(x)], vec![y]);
+    assert!(admits_float_operator(&g, &drop, 7));
+    assert!(!admits_float_operator(&g, &drop, 6));
+    drop.attributes.insert("ratio".into(), Attribute::Float(1.));
+    assert!(!admits_float_operator(&g, &drop, 7));
+    let masked = Node::new(NodeId(0), "Dropout", vec![Some(x)], vec![y, mask]);
+    assert!(!admits_float_operator(&g, &masked, 7));
+    let mut norm = Node::new(NodeId(0), "BatchNormalization", vec![Some(x); 5], vec![y]);
+    norm.attributes.insert("spatial".into(), Attribute::Int(1));
+    assert!(admits_float_operator(&g, &norm, 8));
+    assert!(!admits_float_operator(&g, &norm, 9));
+    norm.attributes.insert("spatial".into(), Attribute::Int(0));
+    assert!(!admits_float_operator(&g, &norm, 8));
+    norm.attributes.clear();
+    norm.attributes
+        .insert("training_mode".into(), Attribute::Int(1));
+    assert!(!admits_float_operator(&g, &norm, 15));
 }
 
 #[cfg(test)]
