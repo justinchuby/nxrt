@@ -432,6 +432,60 @@ fn position_history_requires_exact_coordinate_cache_contract_before_nodes_then_v
 }
 
 #[test]
+fn multi_axis_rotary_embeds_known_frequency_bands() -> Result<()> {
+    use nxrt_ir::WeightRef;
+
+    let mut graph = GraphBuilder::new(Limits {
+        max_nodes: 100,
+        max_inline_bytes: 4096,
+    });
+    let positions = graph.input(
+        "positions",
+        DataType::Int64,
+        vec![3.into(), 1.into(), 2.into()],
+    )?;
+    let mut rotary = Rotary::new(8, 10000., 1., RotaryLayout::SplitHalves, None, 1.)?;
+    rotary.sections = Some([1, 0, 3]);
+    let (cos, sin) = rotary.phases(&mut graph.ops(), &positions)?;
+    graph.output("cos", &cos)?;
+    graph.output("sin", &sin)?;
+    let graph = graph.finish()?;
+
+    assert!(!graph.nodes().values().any(|node| node.op_type == "Slice"));
+    let concat = graph
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "Concat")
+        .unwrap();
+    assert_eq!(concat.inputs().len(), 2);
+    for (band, axis, indices) in [
+        (concat.inputs()[0].unwrap(), 0i64, 0..1),
+        (concat.inputs()[1].unwrap(), 2i64, 1..4),
+    ] {
+        let mul = graph.node(graph.value(band).producer().unwrap());
+        let [Some(position), Some(frequency)] = mul.inputs() else {
+            panic!("each rotary band needs its coordinate and frequencies");
+        };
+        let gather = graph.node(graph.value(*position).producer().unwrap());
+        let WeightRef::Inline(coordinate) = &graph.initializers()[&gather.inputs()[1].unwrap()]
+        else {
+            panic!("the coordinate lane must be fixed");
+        };
+        assert_eq!(coordinate.data.as_slice(), axis.to_le_bytes());
+        let WeightRef::Inline(frequency) = &graph.initializers()[frequency] else {
+            panic!("the frequency band must be a graph initializer");
+        };
+        assert_eq!(frequency.dims, [indices.len()]);
+        assert_eq!(
+            frequency.data.as_slice(),
+            &rotary.frequencies.data
+                [indices.start * size_of::<f32>()..indices.end * size_of::<f32>()],
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn rotary_phases_deduplicate_identical_configs_and_preserve_distinct_ones() -> Result<()> {
     let mut graph = GraphBuilder::new(Limits {
         max_nodes: 256,
