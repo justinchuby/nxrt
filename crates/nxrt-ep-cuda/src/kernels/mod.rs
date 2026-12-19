@@ -75,6 +75,7 @@ mod grid_sample_ort;
 pub mod group_normalization;
 pub mod group_query_attention;
 mod grouped_matmul;
+pub(crate) mod half_weight_matmul;
 pub mod label_encoder;
 mod ml_feature_extractor;
 mod ml_feature_vectorizer;
@@ -878,6 +879,13 @@ pub(crate) fn register_standalone_kernels(reg: &mut OpRegistry, runtime: Arc<Cud
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(elementwise::UnaryFactory {
             op: elementwise::UnaryOp::DecomposedSilu,
+            runtime: runtime.clone(),
+        }),
+    );
+    reg.register_native_only(
+        OpKey::new(half_weight_matmul::OP, crate::CUDA_DOMAIN, 1),
+        nxrt_ep_api::WorkspacePlanning::Metadata,
+        Box::new(half_weight_matmul::HalfWeightMatMulFactory {
             runtime: runtime.clone(),
         }),
     );
