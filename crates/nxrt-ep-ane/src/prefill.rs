@@ -256,6 +256,7 @@ pub struct Counters {
     staged_bytes: AtomicUsize,
     region_staging: std::sync::OnceLock<HashMap<nxrt_ir::NodeId, Arc<AtomicUsize>>>,
     padding_rows: AtomicUsize,
+    parallel_attention_pairs: AtomicUsize,
     attention_calls: AtomicUsize,
     packed_calls: AtomicUsize,
     host_projections: AtomicUsize,
@@ -264,6 +265,10 @@ pub struct Counters {
     rows: AtomicUsize,
 }
 impl Counters {
+    /// Pairs of independent head tiles dispatched together within one request.
+    pub fn parallel_attention_pairs(&self) -> usize {
+        self.parallel_attention_pairs.load(Ordering::Relaxed)
+    }
     /// Successful device attention regions, including direct projection handoffs.
     pub fn attention_calls(&self) -> usize {
         self.attention_calls.load(Ordering::Relaxed)
@@ -366,6 +371,7 @@ pub struct MixedPrecisionProvider {
     blockwise: bool,
     admission: Option<Arc<Admission>>,
     pool: Option<Arc<ProgramPool>>,
+    parallel_attention: bool,
     programs: Mutex<LocalCache>,
     counters: Arc<Counters>,
 }
@@ -378,8 +384,9 @@ impl MixedPrecisionProvider {
                 "prefill requires a host-accessible provider; select host staging",
             ));
         }
-        probe()?;
+        let parallel_attention = crate::engine_count()?.get() > 1;
         Ok(Self {
+            parallel_attention,
             host,
             profile,
             packed: None,
@@ -391,6 +398,11 @@ impl MixedPrecisionProvider {
             programs: Mutex::default(),
             counters: Arc::default(),
         })
+    }
+    /// Disable intra-request head parallelism for multi-request serving. macOS owns physical placement.
+    pub fn with_serial_attention(mut self) -> Self {
+        self.parallel_attention = false;
+        self
     }
     /// Disable to measure input staging with the same residual fusion.
     pub fn with_direct_normalization(mut self, enabled: bool) -> Self {
@@ -1325,7 +1337,8 @@ type SharedSurfaces = Arc<Mutex<Surfaces>>;
 
 #[derive(Default)]
 struct LocalCache {
-    attention: HashMap<attention::Key, std::sync::Weak<Mutex<attention::Bank>>>,
+    attention: HashMap<attention::Key, std::sync::Weak<Mutex<attention::Banks>>>,
+    attention_worker: Option<Arc<Mutex<attention::Worker>>>,
     banks: HashMap<BankKey, LocalProgram>,
     surfaces: SharedSurfaces,
 }
