@@ -4536,6 +4536,20 @@ mod tests {
             ),
             (
                 "RBF",
+                Tensor::from_raw(
+                    DataType::Float64,
+                    vec![3, 1],
+                    &[16_777_217.0f64, 16_777_218.0, 16_777_215.0]
+                        .map(f64::to_le_bytes)
+                        .concat(),
+                )
+                .unwrap(),
+                vec![16_777_216.0, 16_777_216.0],
+                vec![0.5, 0.0, 0.0],
+                -0.75,
+            ),
+            (
+                "RBF",
                 Tensor::from_f32(&[3, 1], &[0.0, 1.0, 2.0]).unwrap(),
                 vec![0.0, 1.0],
                 vec![0.5, 0.0, 0.0],
@@ -4601,6 +4615,9 @@ mod tests {
             );
             assert!(session.execution_provider_fallback_report().is_none());
             let actual = session.run(&[("x", &input)]).unwrap();
+            if kind == "RBF" && input.dtype == DataType::Float64 {
+                assert_eq!(actual[0].to_vec_i64(), [labels[0], labels[1], labels[1]]);
+            }
             assert_eq!(actual[0].as_bytes(), expected[0].as_bytes(), "{kind}");
             assert_eq!(actual[1].as_bytes(), expected[1].as_bytes(), "{kind}");
             assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);

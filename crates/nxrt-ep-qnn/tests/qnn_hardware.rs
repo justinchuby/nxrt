@@ -995,61 +995,69 @@ fn ml_svm_rbf_support_votes_use_centered_distances_on_adreno() {
     use nxrt_session::{InferenceSession, Tensor};
 
     let labels = [i64::MAX, i64::MIN + 1];
-    let mut graph = Graph::new();
-    graph.set_opset_import("ai.onnx.ml", 1);
-    let x = add_val(&mut graph, "x", DataType::Int32, &[2, 1]);
-    let y = add_val(&mut graph, "labels", DataType::Int64, &[2]);
-    let z = add_val(&mut graph, "scores", DataType::Float32, &[2, 2]);
-    graph.set_inputs(vec![x]);
-    graph.set_outputs(vec![y, z]);
-    let mut node = Node::new(NodeId(0), "SVMClassifier", vec![Some(x)], vec![y, z]);
-    node.set_domain("ai.onnx.ml");
-    node.attributes.extend([
-        ("classlabels_ints".into(), Attribute::Ints(labels.to_vec())),
-        ("vectors_per_class".into(), Attribute::Ints(vec![1, 1])),
+    for (dtype, bytes) in [
         (
-            "support_vectors".into(),
-            Attribute::Floats(vec![16_777_216.0; 2]),
+            DataType::Int32,
+            [16_777_217i32, 16_777_218].map(i32::to_le_bytes).concat(),
         ),
-        ("coefficients".into(), Attribute::Floats(vec![1.0, 0.0])),
-        ("rho".into(), Attribute::Floats(vec![-0.75])),
-        ("kernel_type".into(), Attribute::String("RBF".into())),
         (
-            "kernel_params".into(),
-            Attribute::Floats(vec![0.5, 0.0, 0.0]),
+            DataType::Float64,
+            [16_777_217.0f64, 16_777_218.0]
+                .map(f64::to_le_bytes)
+                .concat(),
         ),
-    ]);
-    graph.insert_node(node);
-    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
-    let backend = config.backend;
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
-        .build()
-        .unwrap();
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
-    assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(
-        compiled_qnn_backend(session.graph().nodes().values().next().unwrap()),
-        Some(backend)
-    );
-    let input = Tensor::from_raw(
-        DataType::Int32,
-        vec![2, 1],
-        &[16_777_217i32, 16_777_218].map(i32::to_le_bytes).concat(),
-    )
-    .unwrap();
-    let result = session.run(&[("x", &input)]).unwrap();
-    assert_eq!(result[0].as_bytes(), labels.map(i64::to_le_bytes).concat());
-    let far_margin = ((-2.0f64).exp() as f32) - 0.75;
-    for (got, expected) in
-        result[1]
-            .to_vec_f32()
-            .into_iter()
-            .zip([-0.25, 0.25, -far_margin, far_margin])
-    {
-        assert!((got - expected).abs() < 1e-6, "{got} != {expected}");
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = add_val(&mut graph, "x", dtype, &[2, 1]);
+        let y = add_val(&mut graph, "labels", DataType::Int64, &[2]);
+        let z = add_val(&mut graph, "scores", DataType::Float32, &[2, 2]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y, z]);
+        let mut node = Node::new(NodeId(0), "SVMClassifier", vec![Some(x)], vec![y, z]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes.extend([
+            ("classlabels_ints".into(), Attribute::Ints(labels.to_vec())),
+            ("vectors_per_class".into(), Attribute::Ints(vec![1, 1])),
+            (
+                "support_vectors".into(),
+                Attribute::Floats(vec![16_777_216.0; 2]),
+            ),
+            ("coefficients".into(), Attribute::Floats(vec![1.0, 0.0])),
+            ("rho".into(), Attribute::Floats(vec![-0.75])),
+            ("kernel_type".into(), Attribute::String("RBF".into())),
+            (
+                "kernel_params".into(),
+                Attribute::Floats(vec![0.5, 0.0, 0.0]),
+            ),
+        ]);
+        graph.insert_node(node);
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        assert_eq!(
+            compiled_qnn_backend(session.graph().nodes().values().next().unwrap()),
+            Some(backend)
+        );
+        let input = Tensor::from_raw(dtype, vec![2, 1], &bytes).unwrap();
+        let result = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(result[0].as_bytes(), labels.map(i64::to_le_bytes).concat());
+        let far_margin = ((-2.0f64).exp() as f32) - 0.75;
+        for (got, expected) in
+            result[1]
+                .to_vec_f32()
+                .into_iter()
+                .zip([-0.25, 0.25, -far_margin, far_margin])
+        {
+            assert!((got - expected).abs() < 1e-6, "{got} != {expected}");
+        }
     }
 }
 

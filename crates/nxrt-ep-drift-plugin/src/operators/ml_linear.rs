@@ -25,8 +25,6 @@ use super::{
 
 #[path = "ml_linear/f64_projection.rs"]
 mod f64_projection;
-#[path = "ml_linear/f64_rbf.rs"]
-mod f64_rbf;
 #[path = "ml_linear/svm_probability.rs"]
 mod svm_probability;
 
@@ -214,12 +212,6 @@ impl<'a> ModelAttributes<'a> {
             } else {
                 F64Features::UnsupportedRegression
             }
-        } else if self
-            .svm_classifier
-            .as_ref()
-            .is_some_and(|model| model.supports != 0 && matches!(model.kind, svm::KernelKind::Rbf))
-        {
-            F64Features::RbfDeltas
         } else {
             F64Features::RoundBeforeProjection
         }
@@ -229,12 +221,11 @@ impl<'a> ModelAttributes<'a> {
 #[derive(Clone, Copy)]
 enum F64Features {
     RoundBeforeProjection,
-    RbfDeltas,
     WideProjection,
     UnsupportedRegression,
 }
 
-const F64_PROJECTION: i32 = 5;
+const F64_PROJECTION: i32 = 4;
 
 fn storage(dtype: DataType, f64_features: F64Features) -> Result<i32> {
     match dtype {
@@ -243,7 +234,6 @@ fn storage(dtype: DataType, f64_features: F64Features) -> Result<i32> {
         DataType::Int64 if cfg!(target_endian = "little") => Ok(2),
         DataType::Float64 if cfg!(target_endian = "little") => match f64_features {
             F64Features::RoundBeforeProjection => Ok(3),
-            F64Features::RbfDeltas => Ok(4),
             F64Features::WideProjection => Ok(F64_PROJECTION),
             F64Features::UnsupportedRegression => Err(error(
                 "FP64 regression with a nonlinear support-vector kernel or a score transform requires a provider that preserves FP64 through those operations",
@@ -263,11 +253,6 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
         return Err(error("requires one numeric input"));
     };
     let code = storage(*dtype, attrs.f64_features())?;
-    if code == 4
-        && let Some(svm) = attrs.svm_classifier.as_ref()
-    {
-        validate_geometry(svm.supports, svm.features, 0, code)?;
-    }
     let (rows, features) = match shape.as_slice() {
         [features] => (Some(1), features),
         [rows, features] => (rows.as_static(), features),
@@ -497,9 +482,6 @@ impl Kernel for LinearModel {
             && svm.supports > 0
         {
             validate_geometry(rows, features, svm.supports.max(svm.rho.len()), code)?;
-            if code == 4 {
-                validate_geometry(svm.supports, features, 0, code)?;
-            }
         }
         if let Some(svm) = self.svm.as_ref() {
             validate_geometry(rows, features, svm.supports, code)?;
@@ -658,8 +640,6 @@ impl LinearModel {
         }
         let input = if features == 0 {
             builder.float_input([1; 4])?
-        } else if storage == 4 {
-            builder.word_input([1, 1, rows * features, 2])?
         } else {
             feature_input(&mut builder, rows, features, storage)?
         };
@@ -737,12 +717,7 @@ impl LinearModel {
         svm: &SvmClassifierModel,
         labels: &[i64],
     ) -> Result<(Value, Value)> {
-        let Geometry {
-            rows,
-            features,
-            storage,
-            ..
-        } = geometry;
+        let Geometry { rows, features, .. } = geometry;
         let classes = labels.len() as i32;
         if svm.supports == 0 {
             let biases = vec![svm.rho[0]; labels.len()];
@@ -766,22 +741,16 @@ impl LinearModel {
             return Ok((selected, transform(builder, raw, self.transform)?));
         }
         let supports = svm.supports as i32;
-        let kernel = if storage == 4 && features > 0 {
-            let distance =
-                f64_rbf::distances(builder, input, rows, features, supports, &svm.vectors)?;
-            rbf_response(builder, distance, svm.parameters[0])?
-        } else {
-            kernel_scores(
-                builder,
-                input,
-                rows,
-                features,
-                &svm.vectors,
-                supports,
-                svm.kind,
-                svm.parameters,
-            )?
-        };
+        let kernel = kernel_scores(
+            builder,
+            input,
+            rows,
+            features,
+            &svm.vectors,
+            supports,
+            svm.kind,
+            svm.parameters,
+        )?;
         let (selected, margins) = pairwise_votes(
             builder,
             kernel,

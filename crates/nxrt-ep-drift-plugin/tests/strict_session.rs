@@ -16057,22 +16057,34 @@ fn check_svm_classifier(
                 Attribute::Floats(vec![16_777_216.0, 16_777_216.0, 0.0, 0.0]),
             ),
             ("vectors_per_class", Attribute::Ints(vec![1, 1])),
-            ("rho", Attribute::Floats(vec![0.0])),
+            ("rho", Attribute::Floats(vec![-0.75])),
             ("kernel_type", Attribute::String("RBF".into())),
             ("kernel_params", Attribute::Floats(vec![0.5, 0.0, 0.0])),
         ],
     );
+    let reference = InferenceSession::builder()
+        .model_graph(graph.clone(), Default::default())
+        .option("opset_conversion", "off")
+        .build()?
+        .run(&[("x", &x)])?;
     let actual = build(graph)?.run(&[("x", &x)])?;
-    assert_eq!(actual[0].to_vec_i64(), [labels[0]; 2]);
-    let near = (-0.5f32).exp();
-    let far = (-2.0f32).exp();
+    assert_eq!(actual[0].to_vec_i64(), labels[..2]);
+    assert_eq!(actual[0].as_bytes(), reference[0].as_bytes());
+    let near = 0.25;
+    let far = (-2.0f32).exp() - 0.75;
     let scores = actual[1].to_vec_f32();
     anyhow::ensure!(
         scores
             .iter()
             .zip([-near, near, -far, far])
             .all(|(got, want)| (got - want).abs() <= 2e-6),
-        "strict FP64 RBF must subtract before narrowing: got {scores:?}"
+        "strict FP64-input RBF classification must cast features before subtracting: got {scores:?}"
+    );
+    assert!(
+        scores
+            .iter()
+            .zip(reference[1].to_vec_f32())
+            .all(|(got, want)| (got - want).abs() <= 2e-6)
     );
 
     let mid = 1.0 + 2.0f32.powi(-12);

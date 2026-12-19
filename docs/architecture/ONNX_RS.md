@@ -1208,9 +1208,9 @@ any score transform. Adreno also lowers bounded, uncalibrated `LINEAR`,
 `POLY`, `RBF`, and `SIGMOID` support-vector classifiers when QAIRT validates
 the Float64 operations. Nonlinear functions use the same wide evaluation
 followed by Float32 rounding as the CPU reference.
-Int64 features cast directly to Float32. Float64 features are rounded to
-Float32 for direct and dot-based classifiers; Float64 RBF features are not
-claimed by this path.
+Int64 and Float64 features cast directly to Float32, including for RBF
+distances. The input conversion matches the native CPU classifier and
+ONNX Runtime; Float64 regression uses a separate wide path.
 Float32 products are accumulated in support-vector order in Float64; pair
 votes compare the widened margin before it is narrowed to Float32. Calibrated
 binary and small multiclass support-vector models use the same bounded
@@ -1246,10 +1246,9 @@ class pairs; with calibration, it has one column per class. Drift accepts
 Int64 labels and calibrates up to 21 classes on-device within its 2 KiB
 per-row private array budget. It sums Float32 pairwise products in
 support-vector order using binary64 and votes before narrowing the margin.
-Drift rounds little-endian Float64 features
-before direct or `LINEAR`/`POLY`/`SIGMOID` SVM classification projections.
-For Float64 RBF classification, Drift subtracts the support vector in
-binary64 using integer words before rounding the difference to Float32.
+Drift rounds little-endian Float64 features to Float32 before all SVM
+classification kernels, including RBF. Thus labels do not change between
+CPU and Drift just because features lie between adjacent Float32 values.
 CUDA and ROCm also support numeric labels,
 direct classifiers, pairwise voting, and probability calibration; support
 responses, votes, and calibration must fit a 16 KiB shared row workspace.

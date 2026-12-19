@@ -2,7 +2,7 @@
 
 use nxrt_ir::{
     DataType, Graph, Node, linear_classifier, linear_classifier::Labels,
-    linear_regressor::Transform, svm_classifier, svm_regressor::KernelKind,
+    linear_regressor::Transform, svm_classifier,
 };
 
 use super::{
@@ -204,18 +204,10 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         DataType::Float32 => QNN_DATATYPE_FLOAT_32,
         DataType::Int32 => QNN_DATATYPE_INT_32,
         DataType::Int64 => QNN_DATATYPE_INT_64,
-        DataType::Float64 => {
-            if matches!(&attrs.basis, Basis::SupportVectors(model) if matches!(model.kind, KernelKind::Rbf))
-            {
-                return Err(unsupported(
-                    "Float64 RBF classifier inputs need a provider that defines the Float64 distance precision; use explicit Float32 features or a provider supporting that profile".into(),
-                ));
-            }
-            QNN_DATATYPE_FLOAT_64
-        }
+        DataType::Float64 => QNN_DATATYPE_FLOAT_64,
         dtype => {
             return Err(unsupported(format!(
-                "Adreno classification supports Float32, Int32, Int64, or supported Float64 features, got {dtype:?}; choose another provider for that input dtype"
+                "Adreno classification supports Float32, Int32, Int64, or Float64 features, got {dtype:?}; choose another provider for that input dtype"
             )));
         }
     };
