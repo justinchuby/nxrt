@@ -87,16 +87,6 @@ impl DeviceForest {
         Ok(Self { forest, geometry })
     }
 
-    pub fn parse_fp32(node: &Node) -> Result<Self> {
-        let program = Self::parse(node)?;
-        if program.geometry.precision != Precision::Float {
-            return Err(invalid(
-                "this provider requires Float32 tree weights and features",
-            ));
-        }
-        Ok(program)
-    }
-
     pub fn geometry(&self) -> Geometry {
         self.geometry
     }

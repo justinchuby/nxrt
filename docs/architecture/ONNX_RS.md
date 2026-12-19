@@ -1270,7 +1270,10 @@ order. The generic ANE plugin also admits its supported standard FP16 schemas at
 opset 29, including Sigmoid and unit-alpha Swish.
 CUDA, ROCm, and Drift share native FP32 `TreeEnsemble-5` traversal. CUDA and
 ROCm also traverse Float64 trees without narrowing features, thresholds,
-membership sets, or scores. Drift remains FP32-only.
+membership sets, or scores. Drift uses the same program for Float64 trees
+with `NONE`, comparing packed binary64 features and accumulating scores in
+binary64. The Metal fixture covers membership, missing values, signed-zero
+ties, and Float64-only threshold distinctions without Host fallback.
 ROCm has device-side Float64 `Div` and `Add` plus the final Float64-to-Float32
 `Cast` used by converted legacy regressors. The Float64 average-with-base
 regression is an opt-in trusted ROCm plugin hardware test.
@@ -1287,14 +1290,15 @@ validation. Adreno validates the FP64
 `Div`, `Add`, and final FP32 `Cast` in a converted legacy average regressor
 without narrowing the intermediates. Mock execution does not establish
 hardware parity.
-The tree execution profiles above accept `LOGISTIC` and `SOFTMAX` after
+Except for Drift's Float64 profile, the tree execution profiles above accept
+`LOGISTIC` and `SOFTMAX` after
 aggregation. `SOFTMAX` normalizes across targets independently for each sample.
-CPU, CUDA, ROCm, Drift, ANE, and QNN also support `PROBIT` using the portable
+CPU, CUDA, ROCm, Drift (FP32), ANE, and QNN also support `PROBIT` using the portable
 inverse-normal approximation. It returns negative/positive infinity at
 probabilities 0/1 and NaN outside `[0, 1]`. ANE and QNN lower the calculation to
 native arithmetic, comparisons, and selections; their Float16 form keeps small
 nonzero quantiles near probability 0.5.
-CPU, CUDA, ROCm, Drift, QNN, and ANE also accept
+CPU, CUDA, ROCm, Drift (FP32), QNN, and ANE also accept
 native `SOFTMAX_ZERO`. It excludes scores with magnitude at most `1e-7` from
 normalization, returns zero for masked scores in a valid row, and returns NaNs
 when the entire row is masked. QNN explicitly guards invalid rows before

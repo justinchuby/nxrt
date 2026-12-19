@@ -20268,6 +20268,112 @@ fn strict_test_builder_with_ml_conversion(
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_float64_preserves_wide_comparison_membership_and_root_order() -> anyhow::Result<()>
+{
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([5, 2]));
+    let y = graph.create_named_value("y", DataType::Float64, static_shape([5, 3]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("tree_roots", vec![0, 1, 2, 3]),
+        ("nodes_featureids", vec![0, 0, 1, 0]),
+        ("nodes_truenodeids", vec![0, 2, 3, 5]),
+        ("nodes_falsenodeids", vec![1, 2, 4, 5]),
+        ("nodes_trueleafs", vec![1; 4]),
+        ("nodes_falseleafs", vec![1; 4]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0, 0]),
+        ("leaf_targetids", vec![0, 0, 0, 1, 1, 1]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(3));
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Tensor(TensorData::from_raw(
+            DataType::Uint8,
+            vec![4],
+            vec![0, 0, 6, 0],
+        )),
+    );
+    let threshold = 1.0f64.next_up();
+    let tiny = f64::from_bits(1);
+    let yes = 16_777_217.0;
+    let no = 16_777_219.5;
+    let bias = -16_777_216.0;
+    for (name, data) in [
+        ("nodes_splits", &[threshold, 0.0, 0.0, 0.0][..]),
+        ("leaf_weights", &[yes, no, bias, -0.0, f64::NAN, 0.0][..]),
+        ("membership_values", &[0.0, tiny, f64::NAN][..]),
+    ] {
+        tree.attributes.insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![data.len()],
+                data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            )),
+        );
+    }
+    let tree = graph.insert_node(tree);
+    let input = Tensor::from_raw(
+        DataType::Float64,
+        vec![5, 2],
+        &[
+            threshold,
+            -0.0,
+            threshold.next_up(),
+            tiny,
+            threshold,
+            -tiny,
+            f64::NAN,
+            f64::NAN,
+            f64::INFINITY,
+            0.0,
+        ]
+        .map(f64::to_le_bytes)
+        .concat(),
+    )?;
+    for aggregate in [1, 2, 3] {
+        graph
+            .node_mut(tree)
+            .attributes_mut()
+            .insert("aggregate_function".into(), Attribute::Int(aggregate));
+        let output = build(graph.clone())?.run(&[("x", &input)])?;
+        assert_eq!(output[0].dtype, DataType::Float64);
+        assert_eq!(output[0].shape, [5, 3]);
+        let mut expected = Vec::new();
+        for (vote, member) in [
+            (yes, true),
+            (no, true),
+            (yes, false),
+            (yes, false),
+            (no, true),
+        ] {
+            expected.extend(match aggregate {
+                1 => [vote + bias, if member { 0.0 } else { f64::NAN }, 0.0],
+                2 => [bias, if member { -0.0 } else { 0.0 }, f64::MAX],
+                _ => [vote, if member { -0.0 } else { 0.0 }, -f64::MAX],
+            });
+        }
+        for (got, want) in output[0].as_bytes().chunks_exact(8).zip(expected) {
+            let got = f64::from_le_bytes(got.try_into()?);
+            assert!(
+                got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                "aggregate={aggregate}: {got:?} expected {want:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_prescales_only_exact_average_votes() -> anyhow::Result<()> {
     let build = strict_test_builder_with_ml_conversion(true)?;
     let mut graph = Graph::new();

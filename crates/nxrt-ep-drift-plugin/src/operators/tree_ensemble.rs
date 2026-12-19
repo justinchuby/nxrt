@@ -11,6 +11,9 @@ use super::{
     score_shader::{PROBIT_CLEANUP, probit_header},
 };
 
+#[path = "tree_ensemble/wide.rs"]
+mod wide;
+
 pub(super) fn matches(node: &Node) -> bool {
     node.domain() == "ai.onnx.ml" && node.op_type == "TreeEnsemble"
 }
@@ -25,7 +28,16 @@ fn parse(node: &Node, opset: u64) -> Result<DeviceForest> {
             "use the standard ML TreeEnsemble at opset 5 on a little-endian host",
         ));
     }
-    DeviceForest::parse_fp32(node)?.prescale_exact_average()
+    let forest = DeviceForest::parse(node)?;
+    if forest.geometry().dtype() == DataType::Float64
+        && forest.post_transform() != PostTransform::None
+    {
+        return Err(error(format!(
+            "Float64 score transform {:?} needs a provider with wide nonlinear arithmetic",
+            forest.post_transform()
+        )));
+    }
+    forest.prescale_exact_average()
 }
 
 fn extent(count: usize) -> Result<i32> {
@@ -35,10 +47,14 @@ fn extent(count: usize) -> Result<i32> {
         .ok_or_else(|| error("dense tree buffers exceed GPU indexing limits; reduce the batch or split the ensemble"))
 }
 
-fn word_count(rows: usize, columns: usize) -> Result<i32> {
-    extent(rows.checked_mul(columns).ok_or_else(|| {
-        error("tree buffer dimensions overflow; reduce the batch or split the ensemble")
-    })?)
+fn word_count(rows: usize, columns: usize, dtype: DataType) -> Result<i32> {
+    extent(
+        rows.checked_mul(columns)
+            .and_then(|elements| elements.checked_mul(dtype.byte_size() / 4))
+            .ok_or_else(|| {
+                error("tree buffer dimensions overflow; reduce the batch or split the ensemble")
+            })?,
+    )
 }
 
 pub(super) fn admit(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
@@ -48,9 +64,9 @@ pub(super) fn admit(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataTyp
         && let [batch, features] = shape.as_slice()
         && let Some(rows) = batch.as_static()
     {
-        word_count(rows, geometry.targets())?;
+        word_count(rows, geometry.targets(), geometry.dtype())?;
         if let Some(width) = features.as_static() {
-            word_count(rows, width)?;
+            word_count(rows, width, geometry.dtype())?;
         }
     }
     Ok(())
@@ -83,24 +99,60 @@ impl Traversal {
     fn compile(
         &self,
         input_words: i32,
-        lanes: i32,
+        output_words: i32,
         features: u64,
         targets: u64,
     ) -> Result<DeviceGraph> {
-        let grid = word_grid(lanes as usize);
-        let [gx, gy, _] = grid;
+        let grid = word_grid(output_words as usize);
         let rowwise = matches!(
             self.transform,
             PostTransform::Softmax | PostTransform::SoftmaxZero
         );
-        let (packed_type, packed_value) = if rowwise {
-            ("float4", "result")
+        let source = if self.geometry.dtype() == DataType::Float64 {
+            wide::shader(grid, output_words, features, targets)
         } else {
-            ("int4", "ucl::Reinterpret<float, int>(result)")
+            f32_shader(grid, output_words, features, targets, rowwise)
         };
-        let probit = probit_header();
-        let source = format!(
-            r#"
+        let mut builder = Builder::new(&self.backend.builder_api)?;
+        let data = builder.word_input([1, 1, 1, input_words.max(1)])?;
+        let program = builder.word_constant([1, 1, 1, self.table_words], &self.table)?;
+        let inputs = [(c"data", data), (c"program", program)];
+        let flat = [1, 1, 1, output_words];
+        let output = if rowwise {
+            let scores = builder.named_shader_grid(inputs, flat, Some(grid), &source)?;
+            let width = i32::try_from(targets)
+                .map_err(|_| error("target count exceeds GPU indexing limits"))?;
+            let rows = builder.reshape(scores, [1, 1, output_words / width, width])?;
+            if self.transform == PostTransform::SoftmaxZero {
+                super::score_shader::softmax_zero(&mut builder, rows)?
+            } else {
+                builder.softmax(rows)?
+            }
+        } else {
+            builder.named_word_shader(inputs, flat, Some(grid), &source)?
+        };
+        Ok(DeviceGraph {
+            handle: builder.finish(&[output])?,
+            backend: Arc::clone(&self.backend),
+        })
+    }
+}
+
+fn f32_shader(
+    [gx, gy, _]: [i32; 3],
+    lanes: i32,
+    features: u64,
+    targets: u64,
+    rowwise: bool,
+) -> String {
+    let (packed_type, packed_value) = if rowwise {
+        ("float4", "result")
+    } else {
+        ("int4", "ucl::Reinterpret<float, int>(result)")
+    };
+    let probit = probit_header();
+    format!(
+        r#"
 MAIN_FUNCTION($0) {{
   {probit}
   #define NXRT_TREE_WORD(i) ucl::Reinterpret<int, uint>(args.program.Read(0, 0, ucl::Convert<int>((i) / 4u))[(i) % 4u])
@@ -139,30 +191,7 @@ MAIN_FUNCTION($0) {{
   {PROBIT_CLEANUP}
 }}
 "#,
-        );
-        let mut builder = Builder::new(&self.backend.builder_api)?;
-        let data = builder.word_input([1, 1, 1, input_words.max(1)])?;
-        let program = builder.word_constant([1, 1, 1, self.table_words], &self.table)?;
-        let inputs = [(c"data", data), (c"program", program)];
-        let flat = [1, 1, 1, lanes];
-        let output = if rowwise {
-            let scores = builder.named_shader_grid(inputs, flat, Some(grid), &source)?;
-            let width = i32::try_from(targets)
-                .map_err(|_| error("target count exceeds GPU indexing limits"))?;
-            let rows = builder.reshape(scores, [1, 1, lanes / width, width])?;
-            if self.transform == PostTransform::SoftmaxZero {
-                super::score_shader::softmax_zero(&mut builder, rows)?
-            } else {
-                builder.softmax(rows)?
-            }
-        } else {
-            builder.named_word_shader(inputs, flat, Some(grid), &source)?
-        };
-        Ok(DeviceGraph {
-            handle: builder.finish(&[output])?,
-            backend: Arc::clone(&self.backend),
-        })
-    }
+    )
 }
 
 impl Kernel for Traversal {
@@ -181,14 +210,15 @@ impl Kernel for Traversal {
         if lanes == 0 {
             return Ok(());
         }
-        let input_words = extent(input.numel())?;
+        let input_words = word_count(input.numel(), 1, input.dtype)?;
+        let output_words = word_count(lanes as usize, 1, output.dtype)?;
         let key = [lanes, features];
         let mut cached = self
             .cached
             .lock()
             .map_err(|_| error("compiled graph lock is poisoned"))?;
         if cached.as_ref().is_none_or(|(shape, _)| *shape != key) {
-            let graph = self.compile(input_words, extent(lanes as usize)?, features, targets)?;
+            let graph = self.compile(input_words, output_words, features, targets)?;
             *cached = Some((key, graph));
         }
         let (_, graph) = cached

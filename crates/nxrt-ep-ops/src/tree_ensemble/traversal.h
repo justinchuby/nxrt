@@ -1,11 +1,18 @@
+#ifndef NXRT_TREE_INITIAL
+#define NXRT_TREE_INITIAL(mode) ((mode) == 2u ? NXRT_TREE_MAX : (mode) == 3u ? -NXRT_TREE_MAX : 0.0f)
+#define NXRT_TREE_LESS(a, b) ((a) < (b))
+#define NXRT_TREE_LEQ(a, b) ((a) <= (b))
+#define NXRT_TREE_EQUAL(a, b) ((a) == (b))
+#define NXRT_TREE_ADD(a, b) ((a) += (b))
+#define NXRT_TREE_NATIVE_ARITHMETIC
+#endif
   const uint roots = NXRT_TREE_WORD(0);
   const uint score_mode = NXRT_TREE_WORD(1);
   const uint aggregate = score_mode & 3u;
   const uint splits = NXRT_TREE_WORD(2);
   const uint leaves = NXRT_TREE_WORD(3);
   const uint members = NXRT_TREE_WORD(4);
-  NXRT_TREE_VALUE result = aggregate == 2u ? NXRT_TREE_MAX
-                         : aggregate == 3u ? -NXRT_TREE_MAX : 0.0f;
+  NXRT_TREE_VALUE result = NXRT_TREE_INITIAL(aggregate);
   for (uint t = 0u; t < roots; ++t) {
     uint id = NXRT_TREE_WORD(5u + t);
     uint leaf = 0u;
@@ -26,17 +33,18 @@
         take = NXRT_TREE_WORD(split + 2u) != 0u;
       } else {
         const NXRT_TREE_VALUE threshold = NXRT_TREE_REAL(operand, NXRT_TREE_WORD(split + 8u));
-        if (mode == 0u) take = x <= threshold;
-        else if (mode == 1u) take = x < threshold;
-        else if (mode == 2u) take = x >= threshold;
-        else if (mode == 3u) take = x > threshold;
-        else if (mode == 4u) take = x == threshold;
-        else if (mode == 5u) take = x != threshold;
+        if (mode == 0u) take = NXRT_TREE_LEQ(x, threshold);
+        else if (mode == 1u) take = NXRT_TREE_LESS(x, threshold);
+        else if (mode == 2u) take = NXRT_TREE_LEQ(threshold, x);
+        else if (mode == 3u) take = NXRT_TREE_LESS(threshold, x);
+        else if (mode == 4u) take = NXRT_TREE_EQUAL(x, threshold);
+        else if (mode == 5u) take = !NXRT_TREE_EQUAL(x, threshold);
         else {
           const uint count = NXRT_TREE_WORD(split + 7u);
           for (uint j = 0u; j < count; ++j) {
             const uint member = members + operand + NXRT_TREE_REAL_WORDS * j;
-            if (x == NXRT_TREE_REAL(NXRT_TREE_WORD(member), NXRT_TREE_WORD(member + 1u))) {
+            const NXRT_TREE_VALUE value = NXRT_TREE_REAL(NXRT_TREE_WORD(member), NXRT_TREE_WORD(member + 1u));
+            if (NXRT_TREE_EQUAL(x, value)) {
               take = true;
               break;
             }
@@ -55,11 +63,12 @@
 #ifdef NXRT_TREE_FP64
       if (aggregate == 0u) result = (NXRT_TREE_VALUE)((double)result + (double)weight / (double)roots);
 #endif
-      if (aggregate == 1u) result += weight;
-      else if (aggregate == 2u && weight < result) result = weight;
-      else if (aggregate == 3u && weight > result) result = weight;
+      if (aggregate == 1u) { NXRT_TREE_ADD(result, weight); }
+      else if (aggregate == 2u && NXRT_TREE_LESS(weight, result)) result = weight;
+      else if (aggregate == 3u && NXRT_TREE_LESS(result, weight)) result = weight;
     }
   }
+#ifndef NXRT_TREE_RAW_SCORE
   if ((score_mode & 16u) != 0u) {
     NXRT_PROBIT(result, result);
   } else if ((score_mode & 4u) != 0u) {
@@ -70,3 +79,12 @@
       result = e / (1.0f + e);
     }
   }
+#endif
+#ifdef NXRT_TREE_NATIVE_ARITHMETIC
+#undef NXRT_TREE_NATIVE_ARITHMETIC
+#undef NXRT_TREE_INITIAL
+#undef NXRT_TREE_LESS
+#undef NXRT_TREE_LEQ
+#undef NXRT_TREE_EQUAL
+#undef NXRT_TREE_ADD
+#endif

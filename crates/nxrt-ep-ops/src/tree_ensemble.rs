@@ -705,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn double_device_program_preserves_low_words_and_rejects_float32_only_admission() {
+    fn double_device_program_preserves_low_words() {
         let next = f64::from_bits(1.0f64.to_bits() + 1);
         let mut node = fixture();
         for (name, data) in [
@@ -722,7 +722,6 @@ mod tests {
                 )),
             );
         }
-        assert!(device::DeviceForest::parse_fp32(&node).is_err());
         let program = device::DeviceForest::parse(&node).unwrap();
         assert_eq!(program.geometry().dtype(), DataType::Float64);
         let words = program.encode_words().unwrap();
