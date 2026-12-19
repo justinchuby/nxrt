@@ -52,6 +52,41 @@ pub(crate) enum Mask<'a> {
     Visible(&'a Tensor),
 }
 
+// Keep each FP16 score matrix under a working-set target. Partition only
+// queries so softmax always sees the full key axis. Balance the tail and
+// bound graph expansion even for very large symbolic specializations.
+pub(crate) fn query_tile(batch: usize, heads: usize, rows: usize, keys: usize) -> Option<usize> {
+    const SCORE_BYTES: usize = 32 << 20;
+    let row_bytes = batch
+        .checked_mul(heads)?
+        .checked_mul(keys)?
+        .checked_mul(2)?;
+    let capacity = SCORE_BYTES.checked_div(row_bytes)?.max(1);
+    let blocks = rows.div_ceil(capacity).min(64);
+    (blocks > 1).then(|| rows.div_ceil(blocks))
+}
+
+pub(crate) fn tiled_attention(
+    b: &Builder,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    transpose_k: bool,
+    tile: usize,
+) -> std::result::Result<Tensor, ane::GraphError> {
+    let rows = q.shape()[2];
+    let sizes = (0..rows)
+        .step_by(tile)
+        .map(|i| tile.min(rows - i))
+        .collect::<Vec<_>>();
+    let mut parts = Vec::with_capacity(sizes.len());
+    for query in b.split(q, &sizes, 2)? {
+        let scores = b.matrix_multiplication(&query, k, false, transpose_k)?;
+        parts.push(b.matrix_multiplication(&b.soft_max(&scores, -1)?, v, false, false)?);
+    }
+    b.concat(&parts.iter().collect::<Vec<_>>(), 2, false)
+}
+
 pub(crate) fn attention(
     b: &Builder,
     q: &Tensor,
@@ -96,6 +131,12 @@ pub(crate) fn attention(
         let q_scale = 2f32.powi((0.5 * scale.log2()).round() as i32);
         let q = b.multiplication(&q, &b.constant(&[q_scale], [1])?)?;
         let k = b.multiplication(k, &b.constant(&[scale / q_scale], [1])?)?;
+        if matches!(mask, Mask::None)
+            && let Some(tile) = query_tile(batch, kh, rows, t)
+        {
+            let output = tiled_attention(b, &q, &k, v, true, tile)?;
+            return b.reshape(&output, [batch, h, s, vd]);
+        }
         let scores = b.matrix_multiplication(&q, &k, false, true)?;
         let scores = b.reshape(&scores, [batch, h, s, t])?;
         let scores = match mask {
@@ -135,6 +176,21 @@ pub(crate) fn attention(
 mod tests {
     use super::*;
     use nxrt_ir::{Attribute, NodeId};
+    #[test]
+    fn query_tiles_preserve_tail_and_value_width() {
+        let b = Builder::new();
+        let q = b.placeholder([1, 2, 17, 16], Float16).unwrap();
+        let v = b.placeholder([1, 2, 32, 64], Float16).unwrap();
+        for (transpose, shape) in [(true, [1, 2, 32, 16]), (false, [1, 2, 16, 32])] {
+            let k = b.placeholder(shape, Float16).unwrap();
+            let result = tiled_attention(&b, &q, &k, &v, transpose, 8).unwrap();
+            assert_eq!(result.shape(), &[1, 2, 17, 64]);
+        }
+        assert_eq!(query_tile(1, 8, 4096, 4096), Some(512));
+        assert_eq!(query_tile(1, 8, 4096, 77), None);
+        assert_eq!(query_tile(usize::MAX, 8, 4096, 4096), None);
+    }
+
     #[test]
     fn decline_invalid_attention_and_gelu_signatures() {
         let b = Builder::new();

@@ -157,9 +157,26 @@ NXRT_ANE_INPUT_SHAPE=1,4,64,64 \
 cargo test -p nxrt-ep-ane --test graph -- --ignored strict_graph --nocapture
 ```
 
-These commands time individual components. A caller can reuse the compiled
-denoiser across timesteps. The end-to-end numerical check used a CPU text
-encoder and host Euler updates. It did not test an all-ANE pipeline or
+These commands time individual components. For repeated FP32 calls with
+FP16 compute, keep one `AneProgramCache` per component. Call
+`cache.prepare(&graph, requested)?` with the same `Arc<Graph>` and nonzero
+lane count to reuse compiled handles and IOSurfaces within the process.
+A different graph allocation or lane request replaces that single entry
+after successful compilation. Each lane needs its own native model.
+
+For classifier-free guidance, pass two ordered `Invocation` values to
+`AneReplicas::execute`. Borrow the same dense latent and timestep views
+and supply separate context and output views. Matching inputs reuse the
+first lane's IOSurface within the wave. The host combines both predictions.
+One available engine runs them in order. macOS controls physical placement.
+For long graphs, measure `execute_staggered(&mut jobs, interval)` against
+simultaneous submission. A 250 µs interval improved overlap on the M5 Ultra
+with this U-Net. Short graphs can spend more time waiting than they save.
+Large unmasked attention splits query rows inside MIL, targeting 32 MiB
+of FP16 scores per tile and at most 64 tiles. Every row retains all keys.
+
+The end-to-end numerical check used a CPU text encoder and host Euler
+updates. It did not test an all-ANE pipeline or
 automatic plugin placement.
 
 ### Waveform models
