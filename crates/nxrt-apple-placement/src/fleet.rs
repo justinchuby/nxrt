@@ -62,6 +62,9 @@ pub struct Assignment {
     /// Extra resident FFN programs per replica, shared by sibling workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ane_prefill_pipelines: Option<NonZeroUsize>,
+    /// Sorted (prompt rows, relative frequency) pairs for a measured grant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ane_pipeline_mix: Vec<(NonZeroUsize, std::num::NonZeroU32)>,
     /// Maximum rendezvous per shared SwiGLU bank for one-row calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_pair_us: Option<std::num::NonZeroU16>,
@@ -214,6 +217,29 @@ impl FleetPlan {
                             }
                         ),
                     "model '{}' requires two pipeline workers, direct normalization and tiles wider than two for decode pairing. Re-run --pipeline-plan",
+                    m.id
+                );
+            }
+            if !m.ane_pipeline_mix.is_empty() {
+                let lengths = m.ane_pipeline_mix.iter().map(|&(n, _)| n);
+                ensure!(
+                    m.ane_prefill_pipelines.is_some()
+                        && m.ane_pipeline_mix.windows(2).all(|w| w[0].0 < w[1].0)
+                        && lengths.clone().all(|n| n.get() > 1 && n <= m.context)
+                        && lengths.clone().any(|n| n == m.prompt_rows)
+                        && match &m.route {
+                            Route::DecodeGuard {
+                                extra_rows, cut, ..
+                            } =>
+                                cut.is_none()
+                                    && lengths
+                                        .filter(|&n| n != m.prompt_rows)
+                                        .eq(extra_rows.iter().copied()),
+                            Route::Split { .. } | Route::Host { .. } | Route::Adaptive { .. } =>
+                                true,
+                            _ => false,
+                        },
+                    "model '{}' needs ane_pipeline_mix with sorted distinct prefill lengths including prompt_rows, a pipeline grant and matching full-model routes. Recalibrate the assignment",
                     m.id
                 );
             }
@@ -427,6 +453,7 @@ impl FleetPlan {
             p.replicas = m.ane_replicas.unwrap_or(NonZeroUsize::MIN);
             p.decode_pair_us = m.decode_pair_us;
             p.prefill_pipelines = m.ane_prefill_pipelines;
+            p.pipeline_mix = m.ane_pipeline_mix.clone().into();
             if let Some(rows) = m.ane_tile_rows {
                 p.tile_rows = rows;
             }
@@ -571,6 +598,7 @@ mod tests {
             workers: None,
             ane_replicas: None,
             ane_prefill_pipelines: None,
+            ane_pipeline_mix: vec![],
             decode_pair_us: None,
             ane_blockwise: false,
             ane_linear: false,
@@ -587,6 +615,65 @@ mod tests {
                 drift_projection: false,
             },
         }
+    }
+
+    #[test]
+    fn pipeline_mix_roundtrips_and_rejects_inconsistent_lengths() -> Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut m = assignment("mixed");
+        m.route = Route::Split {
+            regions: Regions(vec![(1, nz(10))]),
+        };
+        m.prompt_rows = nz(8);
+        m.ane_prefill_pipelines = Some(nz(1));
+        let mix = [
+            (nz(4), std::num::NonZeroU32::MIN),
+            (nz(8), std::num::NonZeroU32::MAX),
+        ];
+        m.ane_pipeline_mix = mix.to_vec();
+        let plan = FleetPlan {
+            cpu_cores: None,
+            load: Default::default(),
+            ane_weight_bytes: 20,
+            ane_max_regions: Some(nz(2)),
+            models: vec![m],
+        };
+        let mut plan: FleetPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+        plan.validate()?;
+        assert_eq!(plan.models[0].ane_pipeline_mix, mix);
+        for rows in [[1, 8], [8, 8], [8, 4], [4, 7], [8, 17]] {
+            plan.models[0].ane_pipeline_mix =
+                rows.map(|n| (nz(n), std::num::NonZeroU32::MIN)).to_vec();
+            assert!(
+                plan.validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("ane_pipeline_mix")
+            );
+        }
+        plan.models[0].ane_pipeline_mix = mix.to_vec();
+        plan.models[0].ane_prefill_pipelines = None;
+        assert!(plan.validate().is_err());
+        plan.models[0].ane_prefill_pipelines = Some(nz(1));
+        let mut peer = assignment("peer");
+        peer.route = Route::Drift;
+        plan.models.push(peer);
+        plan.models[0].route = Route::DecodeGuard {
+            cut: None,
+            prefixes: vec![],
+            extra_rows: vec![nz(4)],
+            peer_wait_us: None,
+            regions: Regions(vec![(1, nz(10))]),
+        };
+        plan.validate()?;
+        plan.models[0].ane_pipeline_mix[0].0 = nz(3);
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("ane_pipeline_mix")
+        );
+        Ok(())
     }
 
     #[test]

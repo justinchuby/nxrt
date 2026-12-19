@@ -984,6 +984,7 @@ fn assignment(
             ane_prefill_widths: vec![],
             ane_replicas: None,
             ane_prefill_pipelines: None,
+            ane_pipeline_mix: vec![],
             decode_pair_us: None,
             workers: NonZeroUsize::new(if concurrent { 2 } else { 1 }),
             route,

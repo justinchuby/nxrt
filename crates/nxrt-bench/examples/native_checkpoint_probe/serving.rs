@@ -174,6 +174,12 @@ impl Placement {
                     .all(|r| self.guarded_rows.binary_search(r).is_ok()),
             NoPlacement("replayed guard needs a nonempty subset of its calibrated lengths")
         );
+        ensure!(
+            self.pipelines.is_empty() || rows == self.guarded_rows,
+            NoPlacement(
+                "pipeline replay lost a calibrated length. Reprice the remaining prompt mix before exporting"
+            )
+        );
         let mut result = self.clone();
         if let Some(combo) = &mut result.combination {
             let mut assigned = 0;
@@ -412,8 +418,10 @@ impl Config {
         );
         ensure!(
             search.split_pipeline_probes.is_none()
-                || (search.split_probes.is_some() && self.ane_max_regions.is_some()),
-            "split_pipeline_probes requires split_probes and ane_max_regions. Supply a shortlist and shared program limit"
+                || (self.ane_max_regions.is_some()
+                    && (search.split_probes.is_some()
+                        || self.models.iter().any(Model::weighted_guard))),
+            "split_pipeline_probes requires ane_max_regions and either split_probes or a weighted decode_guard. Supply a shared program limit and a workload"
         );
         if search.split_probes.is_none() {
             ensure!(
@@ -613,9 +621,14 @@ impl Config {
                 "guard_banks needs measured prefixes. Set guard_cut_probes or prefill_cuts"
             );
             // Every additional full width can propose its own prefix cuts.
+            let pipelines = if model.weighted_guard() {
+                search.split_pipeline_probes.map_or(0, NonZeroUsize::get)
+            } else {
+                0
+            };
             let total = tiles
                 .checked_add(1)
-                .and_then(|widths| widths.checked_mul(cuts.checked_add(1)?))
+                .and_then(|widths| widths.checked_mul(cuts.checked_add(pipelines)?.checked_add(1)?))
                 .and_then(|count| (count - 1).checked_mul(variants))
                 .and_then(|extra| extra.checked_add(usize::from(search.combine_guard_cuts)))
                 .and_then(|extra| {
@@ -624,7 +637,7 @@ impl Config {
                 .and_then(|extra| (plans.len() + reserved).checked_add(extra));
             ensure!(
                 total.is_some_and(|n| n <= search.max_candidates.get()),
-                "guard_cut_probes={cuts}, ane_tile_probes={tiles} for {variants} guard variants and guard_banks.probes={} exceed max_candidates={}. Reduce probes or raise the search limit",
+                "guard_cut_probes={cuts}, split_pipeline_probes={pipelines}, ane_tile_probes={tiles} for {variants} guard variants and guard_banks.probes={} exceed max_candidates={}. Reduce probes or raise the search limit",
                 search.guard_banks.map_or(0, |s| s.probes.get()),
                 search.max_candidates
             );
@@ -1271,11 +1284,7 @@ fn serve(
     } else if drift.is_some() && !split {
         (vec![], counters)
     } else {
-        (
-            demand
-                .estimates(|rows| Ok(profile.estimate_regions(native.compiled_graph(), rows)?))?,
-            counters,
-        )
+        (demand.offers(profile, native.compiled_graph())?, counters)
     };
     let mut tile_offers = Vec::new();
     if let Some(max) = tile_search
@@ -1294,9 +1303,7 @@ fn serve(
             };
             tile_offers.push((
                 tile_rows,
-                demand.estimates(|rows| {
-                    Ok(alternative.estimate_regions(native.compiled_graph(), rows)?)
-                })?,
+                demand.offers(alternative, native.compiled_graph())?,
             ));
         }
     }
@@ -2865,6 +2872,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                 #[cfg(feature = "ane")]
                 if let Some(mix) = &mut weighted {
                     let result = mix.evaluate(&config, &drift, workers, assigned, _ready, None)?;
+                    pending.extend(mix.pipeline_trials(&config, &drift, assigned, _ready));
                     approved = result.1;
                     rejection = "no_feasible_prompt_mix";
                     return Ok(result.0);
@@ -3226,6 +3234,20 @@ fn with_workers<T>(
                     workers: drift.cut(i).map(|_| NonZeroUsize::MIN),
                     ane_replicas: None,
                     ane_prefill_pipelines: m.pipelines,
+                    ane_pipeline_mix: if let Some(weights) = &m.guard_prompt_weights
+                        && m.pipelines.is_some()
+                    {
+                        fleet_prefix::Demand::weighted(
+                            NonZeroUsize::new(ready[i].tokens)
+                                .context("missing base prompt for pipeline export")?,
+                            &ready[i].extra_rows,
+                            weights,
+                            &drift.guarded_rows,
+                        )?
+                        .pipeline_mix()
+                    } else {
+                        vec![]
+                    },
                     decode_pair_us: None,
                     identity: ready[i]
                         .identity
@@ -3402,6 +3424,21 @@ mod tests {
         assert_eq!(winner(Demand::single(nz(80)))?, (0, 2, 99_000));
         let mix =
             |approved: &[NonZeroUsize]| Demand::weighted(nz(8), &[nz(80)], &weights, approved);
+        assert_eq!(
+            mix(&[])?.pipeline_mix(),
+            [(nz(8), weights[0]), (nz(80), weights[1])]
+        );
+        assert_eq!(mix(&[nz(80)])?.pipeline_mix(), [(nz(80), weights[1])]);
+        let pipeline = Placement {
+            guarded_rows: vec![nz(8), nz(80)],
+            pipelines: vec![(0, nz(1))],
+            ..Default::default()
+        };
+        assert!(pipeline.replayed_guard(vec![nz(80)]).is_err());
+        assert_eq!(
+            pipeline.replayed_guard(pipeline.guarded_rows.clone())?,
+            pipeline
+        );
         let offers = mix(&[])?.estimates(estimate)?;
         assert_eq!(offers.len(), 2);
         assert_eq!(
@@ -4893,6 +4930,18 @@ mod tests {
             assert!(weighted.placements().is_err());
             weighted.models[0].guard_prompt_weights = weights(json!([1, 7]));
             assert_eq!(weighted.placements().unwrap(), plans);
+            let mut piped = weighted.clone();
+            piped.ane_max_regions = NonZeroUsize::new(8);
+            piped.drift_search.as_mut().unwrap().split_pipeline_probes = NonZeroUsize::new(2);
+            assert!(
+                piped
+                    .placements()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("max_candidates")
+            );
+            piped.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(11).unwrap();
+            assert_eq!(piped.placements().unwrap(), plans);
             weighted.drift_search.as_mut().unwrap().combine_guard_cuts = true;
             assert!(weighted.placements().is_err());
             weighted.drift_search.as_mut().unwrap().guard_cut_probes = NonZeroUsize::new(2);

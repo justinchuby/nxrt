@@ -12,8 +12,8 @@ pub struct RegionEstimate {
     pub weight_bytes: NonZeroUsize,
     pub prefill_saved_us: f64,
     pub decode_saved_us: f64,
-    /// Incremental benefit of one extra resident program at the planned
-    /// prompt length. Excludes the baseline projection savings.
+    /// Incremental benefit of one extra resident program over the planned
+    /// prompt mix. Excludes the baseline projection savings.
     pub pipeline_saved_us: f64,
 }
 
@@ -279,7 +279,29 @@ impl Profile {
     /// Estimate independent, immutable regions from the actual optimized graph.
     /// The request supplies the concrete row count for a single prefill.
     pub fn estimate_regions(self, g: &Graph, rows: NonZeroUsize) -> Result<Vec<RegionEstimate>> {
+        self.estimate_regions_with_pipeline_mix(g, rows, &[])
+    }
+
+    /// Keep baseline admission tied to the anchor graph. Price a shared
+    /// second program across requests routed to this provider, counting
+    /// host-only regions as zero and charging unpaired launches. Empty
+    /// demand means only the anchor length is known.
+    pub fn estimate_regions_with_pipeline_mix(
+        self,
+        g: &Graph,
+        rows: NonZeroUsize,
+        mix: &[(NonZeroUsize, std::num::NonZeroU32)],
+    ) -> Result<Vec<RegionEstimate>> {
         self.validate()?;
+        if let Some((bad, _)) = mix
+            .iter()
+            .find(|(n, _)| n.get() < 2 || n.get() > i32::MAX as usize)
+        {
+            return Err(error(format!(
+                "invalid pipeline prompt length {bad}. Supply multi-token lengths within the signed 32-bit row limit"
+            )));
+        }
+        let mass: f64 = mix.iter().map(|(_, w)| f64::from(w.get())).sum();
         let mut regions = Vec::new();
         for (id, node) in g.nodes().iter() {
             if !self.candidate(g, node) {
@@ -289,11 +311,21 @@ impl Profile {
                 continue;
             };
             let prefill_saved_us = self.savings_us(node, &region);
-            let pipeline_saved_us = if prefill_saved_us > 0. {
-                self.pipeline_saved_us(&region)
-            } else {
-                0.
-            };
+            let pipeline_saved_us =
+                if prefill_saved_us <= 0. || self.pipeline_hidden(&region).is_none() {
+                    0.
+                } else if mix.is_empty() {
+                    self.pipeline_saved_us(&region)
+                } else {
+                    let mut total = 0.;
+                    for &(length, weight) in mix {
+                        region.rows = length.get();
+                        if self.select(node, &region) {
+                            total += f64::from(weight.get()) * self.pipeline_delta_us(&region);
+                        }
+                    }
+                    (total / mass).max(0.)
+                };
             region.rows = 1;
             let decode_saved_us = self.savings_us(node, &region);
             if prefill_saved_us > 0. || decode_saved_us > 0. {
