@@ -195,6 +195,16 @@ target/release/examples/native_checkpoint_probe --ane-prefill-fp16 \
   "$MODEL" /tmp/mixed 8589934592 512 100 200 300
 ```
 
+The separate `with_packed_prefill` option offers multi-row linear banks
+to a peer after ANE admission. It compares compute and weight bandwidth
+bounds on each lane and charges the peer for dispatch and FP32 transfers.
+The Apple adapter uses an experimental 5000 GFLOP/s peer estimate for
+Q4_0, Q8_0 and Q4_K. Grouped projections retain the original packed
+initializer bytes and share one activation input. Immutable FP32 biases
+stay inside the body. Dynamic biases, fused activations, unsupported
+formats and single rows are excluded. Host RMS, rotary layouts and
+residual publication still wrap the selected projection.
+
 Use a fresh output prefix for each run. Omit `--drift-projection` and its
 path for ANE with host decode. Replace both accelerator options with
 `--host-reference` for the CPU baseline. The probe records all forward

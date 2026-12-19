@@ -264,6 +264,17 @@ The search measures each proposal under contention and retains the joint
 baseline and whole Drift reference. Grants apply only to the measured
 combination.
 
+To compare the remaining packed linear projections on Metal, enable
+`drift_search.compare_packed_prefill` with `split_probes` on fixed splits.
+Reserve twice as many independent split variants in `max_candidates`.
+One model with one width and no extra probes needs three candidates
+including whole Drift. The comparison uses the configured decoder
+library and keeps the same ANE budget. It excludes adaptive routes and
+does not spawn prefix cuts from the packed alternative. A variant that
+ran no packed projection is discarded. Inspect `drift_calls` in each
+measurement. The exported split records `packed_prefill: true` only if
+the alternative wins. Recalibrate for the intended prompt length.
+
 Set `drift_search.split_retries` to a positive count to retry a shortlisted
 split when its own predictions differ from whole Drift or ANE denies a
 program load due to resource pressure. Reserve that many

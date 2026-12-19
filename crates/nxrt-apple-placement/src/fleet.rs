@@ -100,6 +100,8 @@ pub enum Route {
     },
     Split {
         regions: Regions,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        packed_prefill: bool,
     },
     Host {
         regions: Regions,
@@ -291,7 +293,7 @@ impl FleetPlan {
             let (Route::Pipeline { regions, .. }
             | Route::Host { regions, .. }
             | Route::DecodeGuard { regions, .. }
-            | Route::Split { regions }
+            | Route::Split { regions, .. }
             | Route::Adaptive { regions, .. }) = &m.route
             else {
                 continue;
@@ -458,6 +460,14 @@ impl FleetPlan {
                 p.tile_rows = rows;
             }
             p.drift_projection = projection.then(|| library.clone());
+            p.drift_prefill = matches!(
+                m.route,
+                Route::Split {
+                    packed_prefill: true,
+                    ..
+                }
+            )
+            .then(|| library.clone());
             p.assigned = Some(Arc::new(Regions(regions.0.clone())));
             Arc::new(p)
         };
@@ -549,7 +559,7 @@ impl FleetPlan {
                 config.host_placement = Some(policy(regions, *decode, *drift_projection));
                 "host"
             }
-            Route::Split { regions }
+            Route::Split { regions, .. }
             | Route::Adaptive { regions, .. }
             | Route::DecodeGuard { regions, .. } => {
                 let adaptive = matches!(m.route, Route::Adaptive { .. });
@@ -618,10 +628,40 @@ mod tests {
     }
 
     #[test]
+    fn only_explicit_split_replays_packed_prefill() -> Result<()> {
+        let ordinary: Route = serde_json::from_str(r#"{"split":{"regions":[]}}"#)?;
+        assert!(matches!(
+            ordinary,
+            Route::Split {
+                packed_prefill: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_string(&ordinary)?,
+            r#"{"split":{"regions":[]}}"#
+        );
+        let peer = Route::Split {
+            regions: Regions(vec![]),
+            packed_prefill: true,
+        };
+        let loaded: Route = serde_json::from_str(&serde_json::to_string(&peer)?)?;
+        assert!(matches!(
+            loaded,
+            Route::Split {
+                packed_prefill: true,
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn pipeline_mix_roundtrips_and_rejects_inconsistent_lengths() -> Result<()> {
         let nz = |n| NonZeroUsize::new(n).unwrap();
         let mut m = assignment("mixed");
         m.route = Route::Split {
+            packed_prefill: false,
             regions: Regions(vec![(1, nz(10))]),
         };
         m.prompt_rows = nz(8);
@@ -804,6 +844,7 @@ mod tests {
         assert!(plan.validate().is_err());
         plan.models.pop();
         plan.models[0].route = Route::Split {
+            packed_prefill: false,
             regions: Regions(vec![(1, NonZeroUsize::MIN); 2]),
         };
         assert!(
@@ -958,6 +999,7 @@ mod tests {
         assert!(plan.validate().is_err());
         assert!(whole.gguf_import.fixed_attention && whole.host_prefill.is_none());
         plan.models[0].route = Route::Split {
+            packed_prefill: false,
             regions: Regions(vec![]),
         };
         let mut split = base.clone();
@@ -966,6 +1008,7 @@ mod tests {
         assert!(split.prefill_load.is_none());
         assert_eq!(split.host_prefill.unwrap().warmup_rows, None);
         plan.models[0].route = Route::Split {
+            packed_prefill: false,
             regions: Regions(vec![(7, NonZeroUsize::MIN)]),
         };
         let mut funded = base.clone();

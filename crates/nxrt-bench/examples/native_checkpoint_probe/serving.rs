@@ -86,6 +86,9 @@ struct DriftSearch {
     /// Also measure the baseline without linear prefill for opted-in models.
     #[serde(default)]
     compare_swiglu_only: bool,
+    /// Compare a packed peer for remaining multi-row projection banks.
+    #[serde(default)]
+    compare_packed_prefill: bool,
     /// Replay an external arrival pattern. Other clients start when this
     /// model publishes its first token. The server does not enforce this order.
     arrival_after_prefill: Option<usize>,
@@ -159,6 +162,8 @@ struct Placement {
     staged: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     swiglu_only: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    packed_prefill: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tile_rows: Vec<(usize, NonZeroUsize)>,
 }
@@ -424,6 +429,10 @@ impl Config {
             "split_pipeline_probes requires ane_max_regions and either split_probes or a weighted decode_guard. Supply a shared program limit and a workload"
         );
         if search.split_probes.is_none() {
+            ensure!(
+                !search.compare_packed_prefill,
+                "compare_packed_prefill requires split_probes. Set a full split shortlist or omit the comparison"
+            );
             ensure!(
                 search.joint_split_probes.is_none(),
                 "joint_split_probes requires split_probes. Set a shortlist of at least two models or omit joint_split_probes"
@@ -1022,6 +1031,7 @@ struct Target<'a> {
     approved: &'a [NonZeroUsize],
     drift: Option<&'a Path>,
     split: bool,
+    packed_prefill: bool,
     tile_search: Option<NonZeroUsize>,
     cut: Option<NonZeroUsize>,
 }
@@ -1031,6 +1041,7 @@ fn serve(
     Target {
         drift,
         split,
+        packed_prefill,
         tile_search,
         cut,
         #[cfg(feature = "ane")]
@@ -1227,11 +1238,19 @@ fn serve(
             };
             let mut counters = None;
             host = prepared.open_host_staged_decoder(&[], |fallback| {
-                let provider = apple::provider(
-                    fallback,
-                    profile,
-                    model.drift_projection.as_deref().filter(|_| !split),
-                )?
+                let provider = if packed_prefill {
+                    apple::packed_prefill(
+                        fallback,
+                        profile,
+                        drift.context("packed prefill requires the split decoder plugin")?,
+                    )?
+                } else {
+                    apple::provider(
+                        fallback,
+                        profile,
+                        model.drift_projection.as_deref().filter(|_| !split),
+                    )?
+                }
                 .with_direct_normalization(model.ane_direct_input)
                 .with_admission(admission.clone());
                 let provider = if let Some(extra) = model.pipelines {
@@ -2896,6 +2915,14 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                         Calibration::Full
                     },
                 )?;
+                if drift
+                    .packed_prefill
+                    .iter()
+                    .any(|&i| _ready[i].counters.packed_calls() == 0)
+                {
+                    rejection = "no_packed_prefill";
+                    return Ok(None);
+                }
                 if let Some(probes) = probes {
                     pending.extend(probes.propose(
                         &drift,
@@ -3116,6 +3143,7 @@ fn with_workers<T>(
                         },
                         drift: library,
                         split: drift.decode_only.contains(&i),
+                        packed_prefill: drift.packed_prefill.contains(&i),
                         tile_search: model.ane_tile_search_max.filter(|_| {
                             !validated && split_probes::tile_owner(config, drift) == Some(i)
                         }),
@@ -3219,7 +3247,10 @@ fn with_workers<T>(
                                 .context("adaptive route needs a positive measured prefill cost")?,
                         }
                     } else {
-                        Route::Split { regions }
+                        Route::Split {
+                            regions,
+                            packed_prefill: drift.packed_prefill.contains(&i),
+                        }
                     }
                 } else {
                     Route::Host {
@@ -4510,6 +4541,7 @@ mod tests {
         next.literal.push(2);
         next.staged.push(2);
         next.swiglu_only.push(2);
+        next.packed_prefill.push(2);
         let mut guard = single(1);
         guard.decode_guard = Some(1);
         let score = |ms, setup| scored_cut(0, ms, setup).1;
@@ -4541,6 +4573,7 @@ mod tests {
         assert_eq!(best.literal, [2]);
         assert_eq!(best.staged, [2]);
         assert_eq!(best.swiglu_only, [2]);
+        assert_eq!(best.packed_prefill, [2]);
         // Only the second pair qualified for further measurement.
         scores.push((pairs[1].clone(), score(9., 0.)));
         let triple = split_probes::combine(&mut search, &scores);
@@ -4601,6 +4634,52 @@ mod tests {
         config.models[1].first_token_cost = None;
         config.models[1].completion_cost = Some(cost);
         assert_eq!(winner(&config, [0.; 3])?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_prefill_requires_budget_and_preserves_plain_control() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":1024,"setup_us_per_region":0,"runs":1,"models":[model(1)],
+            "drift_search":{"library":"test.dylib","eligible":[0],"max_sessions":1,
+                "include_split":true,"require_drift_decode":true,"whole_reference":true,
+                "compare_packed_prefill":true,"max_candidates":2}
+        }))?;
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("compare_packed_prefill")
+        );
+        config.drift_search.as_mut().unwrap().split_probes = Some(NonZeroUsize::MIN);
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("max_candidates")
+        );
+        config.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(3).unwrap();
+        let whole = config.placements()?.remove(0);
+        let mut probes = split_probes::Samples::new(&config, &whole).unwrap();
+        probes.record(
+            0,
+            &[Measure {
+                guard_alternate: None,
+                queue_ms: 0.,
+                prefill_ms: 4.,
+                handoff_ms: 0.,
+                decode_ms: 1.,
+                worst_gap_ms: 1.,
+                predicted: vec![],
+            }],
+        )?;
+        let plans = probes.propose(&whole, &[], 0)?;
+        assert_eq!(plans.len(), 2);
+        assert!(plans[0].packed_prefill.is_empty());
+        assert_eq!(plans[1].packed_prefill, [0]);
+        assert_eq!(plans[0].decode_only, plans[1].decode_only);
         Ok(())
     }
 
@@ -4881,6 +4960,7 @@ mod tests {
                 amortize_setup: false,
                 compare_literal: false,
                 compare_swiglu_only: false,
+                compare_packed_prefill: false,
                 compare_staged: false,
                 arrival_after_prefill: None,
                 arrival_mix: None,

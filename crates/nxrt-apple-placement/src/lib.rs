@@ -35,6 +35,7 @@ pub struct ApplePlacement {
     /// Compare streamed host and device projections on real single-row calls.
     pub calibrate_projection: bool,
     pub drift_projection: Option<PathBuf>,
+    drift_prefill: Option<PathBuf>,
     prefix_owner: Option<Arc<fleet::Regions>>,
     assigned: Option<Arc<fleet::Regions>>,
     replicas: NonZeroUsize,
@@ -111,6 +112,7 @@ impl ApplePlacement {
             tile_rows: provider::profile(decode).tile_rows,
             exact_prefill: None,
             drift_projection: None,
+            drift_prefill: None,
             prefix_owner: None,
             assigned: None,
             replicas: NonZeroUsize::MIN,
@@ -136,13 +138,17 @@ impl HostPlacement for ApplePlacement {
             .siblings
             .get_or_insert_with(|| Arc::new(Model::new(self)));
         let pool = model.attach_pool();
-        let ep = provider::provider(cpu, self.profile(), self.drift_projection.as_deref())?
-            .with_direct_normalization(self.direct_input)
-            .with_admission(admission.clone())
-            .with_program_pool(match (&self.prefix_owner, &self.assigned) {
-                (Some(owner), Some(local)) => Arc::new(pool.prefix_view(&owner.0, &local.0)?),
-                _ => pool.clone(),
-            });
+        let ep = if let Some(library) = &self.drift_prefill {
+            provider::packed_prefill(cpu, self.profile(), library)?
+        } else {
+            provider::provider(cpu, self.profile(), self.drift_projection.as_deref())?
+        }
+        .with_direct_normalization(self.direct_input)
+        .with_admission(admission.clone())
+        .with_program_pool(match (&self.prefix_owner, &self.assigned) {
+            (Some(owner), Some(local)) => Arc::new(pool.prefix_view(&owner.0, &local.0)?),
+            _ => pool.clone(),
+        });
         let ep = if self.blockwise {
             ep.with_blockwise_weights()
         } else {

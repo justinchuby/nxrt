@@ -25,6 +25,22 @@ fn variants(
     split.decode_only.push(index);
     let mut plans = vec![split];
     config.expand_variants(search, &mut plans)?;
+    if search.compare_packed_prefill {
+        #[cfg(feature = "ane")]
+        ensure!(
+            !search.adaptive_prefill.contains(&index),
+            "compare_packed_prefill needs a fixed split. Remove model {index} from adaptive_prefill"
+        );
+        ensure!(
+            plans.len() <= search.max_candidates.get() / 2,
+            "compare_packed_prefill exceeds max_candidates. Raise the trial budget or reduce variants"
+        );
+        for i in 0..plans.len() {
+            let mut peer = plans[i].clone();
+            peer.packed_prefill.push(index);
+            plans.push(peer);
+        }
+    }
     Ok(plans)
 }
 
@@ -132,6 +148,7 @@ pub(super) fn combine(search: &mut JointSearch, scores: &[(Placement, Score)]) -
             next.staged.extend_from_slice(&extra.staged);
             next.literal.extend_from_slice(&extra.literal);
             next.swiglu_only.extend_from_slice(&extra.swiglu_only);
+            next.packed_prefill.extend_from_slice(&extra.packed_prefill);
             println!(
                 "{}",
                 json!({"joint_split_anchor":anchor,"additional_split":extra})
