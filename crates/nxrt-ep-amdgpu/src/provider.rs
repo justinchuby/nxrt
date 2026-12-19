@@ -30,6 +30,7 @@ use crate::ml_one_hot;
 use crate::ml_preprocess;
 use crate::pointwise;
 use crate::rms_norm::{self, RmsNorm};
+use crate::rotary_embedding::{self, RotaryEmbedding};
 use crate::rotary_phase::{self, RotaryPhase};
 use crate::tree_ensemble;
 use crate::{
@@ -59,6 +60,7 @@ pub struct AmdGpuExecutionProvider {
     feature_vectorizer_module: OnceLock<Result<Arc<HipKernel>>>,
     ml_linear_module: OnceLock<Result<Arc<HipKernel>>>,
     ml_preprocess_module: OnceLock<Result<Arc<HipKernel>>>,
+    rotary_embedding_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_phase_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_double_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -97,6 +99,7 @@ impl AmdGpuExecutionProvider {
             feature_vectorizer_module: OnceLock::new(),
             ml_linear_module: OnceLock::new(),
             ml_preprocess_module: OnceLock::new(),
+            rotary_embedding_module: OnceLock::new(),
             rotary_phase_module: OnceLock::new(),
             tree_module: OnceLock::new(),
             tree_double_module: OnceLock::new(),
@@ -410,6 +413,19 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
+        if rotary_embedding::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU RotaryEmbedding compiler is unavailable: {error}"
+                ));
+            }
+            return match rotary_embedding::Spec::parse(node, opset)
+                .and_then(|spec| spec.check_inputs(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if tree_ensemble::matches(node) {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
@@ -545,6 +561,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             attention::Spec::parse(node, opset)?;
         } else if rms_norm::matches(node) {
             rms_norm::Spec::parse(node, opset)?;
+        } else if rotary_embedding::matches(node) {
+            rotary_embedding::Spec::parse(node, opset)?;
         } else if group_normalization::matches(node) {
             group_normalization::Spec::parse(node, opset)?;
         } else if gather_spec::matches(node) {
@@ -667,6 +685,17 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     &self.rms_norm_module,
                     concat!(include_str!("rms_norm.hip"), "\0"),
                     c"rms_norm",
+                )?,
+                device: self.device,
+            }));
+        }
+        if rotary_embedding::matches(node) {
+            return Ok(Box::new(RotaryEmbedding {
+                spec: rotary_embedding::Spec::parse(node, opset)?,
+                kernel: self.hip_kernel(
+                    &self.rotary_embedding_module,
+                    concat!(include_str!("rotary_embedding.hip"), "\0"),
+                    c"rotary_embedding",
                 )?,
                 device: self.device,
             }));
