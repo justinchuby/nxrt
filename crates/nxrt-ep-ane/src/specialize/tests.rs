@@ -524,3 +524,162 @@ fn expand_and_scalar_gather_require_static_compatible_operands() {
     g.add_input(index);
     assert!(build(&g).is_err());
 }
+
+#[test]
+fn slice_clips_signed_bounds_and_checks_static_strides() {
+    for (axes, steps, valid) in [
+        ([-1i64, 1], [-2i64, 3], true),
+        ([-1, 2], [-2, 3], false),
+        ([-1, 1], [0, 3], false),
+        ([-1, 1], [-1, 3], false),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([1, 6, 16]));
+        g.add_input(x);
+        let [start, end, axes, step] = [[-1, -20], [i64::MIN, i64::MAX], axes, steps]
+            .map(|v| weight(&mut g, DataType::Int64, &[2], &v));
+        let y = op(
+            &mut g,
+            "Slice",
+            &[x, start, end, axes, step],
+            &[1, 2, 8],
+            &[],
+        );
+        g.add_output(y);
+        assert_eq!(build(&g).is_ok(), valid);
+        g.add_input(step);
+        assert!(build(&g).is_err());
+    }
+}
+
+#[test]
+fn split_preserves_live_section_order_and_checks_extents() {
+    for (sections, valid) in [([3i64, 5], true), ([5, 3], false), ([3, 4], false)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([1, 8, 16]));
+        g.add_input(x);
+        let sizes = weight(&mut g, DataType::Int64, &[2], &sections);
+        let outputs = [3, 5].map(|c| g.create_value(DataType::Float32, static_shape([1, c, 16])));
+        let mut split = Node::new(
+            NodeId(0),
+            "Split",
+            vec![Some(x), Some(sizes)],
+            outputs.to_vec(),
+        );
+        split.attributes.insert("axis".into(), Attribute::Int(-2));
+        g.insert_node(split);
+        g.add_output(outputs[1]);
+        assert_eq!(build(&g).is_ok(), valid);
+        g.add_output(outputs[0]);
+        assert_eq!(build(&g).is_ok(), valid);
+        g.add_input(sizes);
+        assert!(build(&g).is_err());
+    }
+}
+
+#[test]
+fn high_rank_shuffle_requires_a_valid_internal_permutation() {
+    for (perm, valid) in [(vec![0, 3, 1, 4, 2], true), (vec![0, 3, 1, 1, 2], false)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([1, 6, 4, 2]));
+        g.add_input(x);
+        let shape = weight(&mut g, DataType::Int64, &[5], &[1i64, 2, 3, 4, 2]);
+        let view = op(&mut g, "Reshape", &[x, shape], &[1, 2, 3, 4, 2], &[]);
+        let t = op(
+            &mut g,
+            "Transpose",
+            &[view],
+            &[1, 4, 2, 2, 3],
+            &[("perm", Attribute::Ints(perm))],
+        );
+        let flat = weight(&mut g, DataType::Int64, &[3], &[1i64, 4, 12]);
+        let y = op(&mut g, "Reshape", &[t, flat], &[1, 4, 12], &[]);
+        g.add_output(y);
+        assert_eq!(build(&g).is_ok(), valid);
+        g.add_output(t);
+        assert!(build(&g).is_err());
+    }
+}
+
+#[test]
+fn instance_norm_checks_channel_affine_and_epsilon() {
+    for (count, eps, valid) in [
+        (2, 1e-5, true),
+        (1, 1e-5, false),
+        (2, 0., false),
+        (2, f32::NAN, false),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([1, 2, 16]));
+        g.add_input(x);
+        let scale = weight(&mut g, DataType::Float32, &[count], &vec![1f32; count]);
+        let bias = weight(&mut g, DataType::Float32, &[2], &[0f32; 2]);
+        let y = op(
+            &mut g,
+            "InstanceNormalization",
+            &[x, scale, bias],
+            &[1, 2, 16],
+            &[("epsilon", Attribute::Float(eps))],
+        );
+        g.add_output(y);
+        assert_eq!(build(&g).is_ok(), valid);
+    }
+}
+
+#[test]
+fn constant_matrix_gather_resolves_negative_indices_and_checks_bounds() {
+    for (last, valid) in [(-4i64, true), (4, false), (-5, false)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([2, 2, 2]));
+        g.add_input(x);
+        let table = weight(&mut g, DataType::Float32, &[2, 4], &[1f32; 8]);
+        let ids = weight(&mut g, DataType::Int64, &[2, 2], &[0, 1, -1, last]);
+        let bias = op(
+            &mut g,
+            "Gather",
+            &[table, ids],
+            &[2, 2, 2],
+            &[("axis", Attribute::Int(-1))],
+        );
+        let y = op(&mut g, "Add", &[x, bias], &[2, 2, 2], &[]);
+        g.add_output(y);
+        assert_eq!(build(&g).is_ok(), valid);
+        g.add_input(table);
+        assert!(build(&g).is_err());
+    }
+}
+
+#[test]
+fn flattened_batch_norm_requires_immutable_statistics_through_identity() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 4, 8]));
+    g.add_input(x);
+    let flat = op(
+        &mut g,
+        "Flatten",
+        &[x],
+        &[4, 8],
+        &[("axis", Attribute::Int(-1))],
+    );
+    let zero = weight(&mut g, DataType::Float32, &[8], &[0f32; 8]);
+    let one = weight(&mut g, DataType::Float32, &[8], &[1f32; 8]);
+    let var = weight(&mut g, DataType::Float32, &[8], &[2f32; 8]);
+    let alias = op(&mut g, "Identity", &[var], &[8], &[]);
+    let y = op(
+        &mut g,
+        "BatchNormalization",
+        &[flat, one, zero, zero, alias],
+        &[4, 8],
+        &[],
+    );
+    g.add_output(y);
+    build(&g).unwrap();
+    g.add_input(var);
+    assert!(build(&g).is_err());
+}
