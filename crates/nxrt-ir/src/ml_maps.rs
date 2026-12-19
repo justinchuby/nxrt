@@ -7,6 +7,23 @@ pub const ZIP_MAP: &str = "ZipMap";
 pub const DICT_VECTORIZER: &str = "DictVectorizer";
 pub const CAST_MAP: &str = "CastMap";
 
+pub fn dict_vectorizer_types(key: DataType, value: DataType) -> bool {
+    matches!(
+        (key, value),
+        (
+            DataType::Int64,
+            DataType::Float32 | DataType::Float64 | DataType::String
+        ) | (
+            DataType::String,
+            DataType::Float32 | DataType::Float64 | DataType::Int64
+        )
+    )
+}
+
+pub fn cast_map_types(key: DataType, value: DataType) -> bool {
+    key == DataType::Int64 && matches!(value, DataType::Float32 | DataType::String)
+}
+
 #[derive(Clone, Copy)]
 pub enum MapCastTarget {
     Float32,

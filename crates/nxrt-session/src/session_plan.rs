@@ -118,7 +118,7 @@ impl SessionPlan {
     pub(crate) fn run_outputs_with_maps(
         &mut self,
         inputs: &[(&str, &Tensor)],
-        maps: &[(&str, &nxrt_tensor::map_sequence::FloatMap)],
+        maps: &[(&str, &nxrt_tensor::map_sequence::MapValue)],
     ) -> Result<Vec<SessionOutput>> {
         self.require_selected(|| SessionError::UnsupportedModel {
             reason:

@@ -1086,15 +1086,17 @@ sequence of Int64 or String maps to Float32, sharing the key table across
 rows. The last column wins for duplicate keys. Rust callers can borrow a
 row without copying its storage and feed it to a separately declared map
 input with `run_outputs_with_maps`. Standard ONNX sequence operators do not
-accept sequences of maps. `DictVectorizer` on these maps produces a `[1, vocabulary width]` Float32
-tensor in vocabulary order. Repeated vocabulary entries repeat values;
+accept sequences of maps. `DictVectorizer` produces a `[1, vocabulary width]`
+tensor in vocabulary order and retains the map's Float32, Float64, Int64, or
+String value type, with the key/value combinations allowed by its schema.
+Repeated vocabulary entries repeat values;
 vocabulary entries with no value are zero, and input keys absent from the
-vocabulary are errors. `CastMap` consumes Int64-keyed Float32 maps
+vocabulary are errors. `CastMap` consumes Int64-keyed Float32 or String maps
 and returns a Float32, Int64, or String tensor with a declared `[width]`
 or legacy `[1, width]` shape. Dense packing
 uses sorted keys; sparse packing uses nonnegative keys as indices up to
 `max_map - 1`. Invalid sparse keys and out-of-range Float32-to-Int64
-conversions are rejected. Map values of other types are not yet supported.
+conversions are rejected, as are invalid or out-of-range numeric strings.
 CPU, CUDA, and ROCm execute `Binarizer`, `Imputer`, `Normalizer`, and `Scaler` on
 Float32, Float64, Int32, and Int64 tensors. These operators keep their ML
 opset-1 schemas at import 5, so conversion needs no adapter. CPU, CUDA, ROCm,

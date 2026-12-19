@@ -81,18 +81,10 @@ fn dict_vectorizer(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
             "bind a map whose key type matches the vocabulary".into(),
         ));
     };
-    let dtype = value.as_tensor().map(|value| value.dtype).filter(|dtype| {
-        matches!(
-            (key, dtype),
-            (
-                DataType::Int64,
-                DataType::Float32 | DataType::Float64 | DataType::String
-            ) | (
-                DataType::String,
-                DataType::Float32 | DataType::Float64 | DataType::Int64
-            )
-        )
-    });
+    let dtype = value
+        .as_tensor()
+        .map(|value| value.dtype)
+        .filter(|&dtype| nxrt_ir::ml_maps::dict_vectorizer_types(*key, dtype));
     let Some(dtype) = dtype.filter(|_| *key == vocabulary.key_dtype()) else {
         return Err(invalid(
             "bind a map with a supported value type and keys matching the vocabulary".into(),
@@ -117,8 +109,8 @@ fn cast_map(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     if let Some(input) = ctx.input_value_type(0)
         && !matches!(
             input,
-            ValueType::Map(DataType::Int64, value)
-                if value.as_tensor().is_some_and(|tensor| matches!(tensor.dtype, DataType::Float32 | DataType::String))
+            ValueType::Map(key, value)
+                if value.as_tensor().is_some_and(|tensor| nxrt_ir::ml_maps::cast_map_types(*key, tensor.dtype))
         )
     {
         return Err(invalid(

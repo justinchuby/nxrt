@@ -3066,11 +3066,11 @@ impl InferenceSession {
         self.exec.run_outputs(inputs)
     }
 
-    /// Run with tensor inputs and explicitly declared Host maps with Float32 values.
+    /// Run with tensor inputs and explicitly declared, typed Host maps.
     pub fn run_outputs_with_maps(
         &mut self,
         inputs: &[(&str, &Tensor)],
-        maps: &[(&str, &map_sequence::FloatMap)],
+        maps: &[(&str, &map_sequence::MapValue)],
     ) -> Result<Vec<SessionOutput>> {
         self.exec.run_outputs_with_maps(inputs, maps)
     }

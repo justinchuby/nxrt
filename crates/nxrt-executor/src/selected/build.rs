@@ -1707,11 +1707,11 @@ impl Executor {
         for &input in graph.inputs() {
             let value = graph.value(input);
             if super::ml_maps::is_map(value) {
-                if super::ml_maps::float_map_key_dtype(value).is_none() {
+                if super::ml_maps::map_types(value).is_none() {
                     return Err(RuntimeError::SequenceOp {
                         op: "<graph input>".into(),
                         reason: format!(
-                            "map input value#{} must have Int64 or String keys and Float32 values",
+                            "map input value#{} needs a supported Int64 or String key type and a compatible scalar value type",
                             input.0
                         ),
                     });
@@ -1759,18 +1759,18 @@ impl Executor {
                 nxrt_ir::ml_maps::Labels::dict_vectorizer(node).map_err(fail)?;
                 if !first.is_some_and(|input| facts.maps.contains(&input)) {
                     return Err(fail(
-                        "declare a Float32 map as a graph input and bind it via run_outputs_with_maps".into(),
+                        "declare a supported map as a graph input and bind it via run_outputs_with_maps".into(),
                     ));
                 }
             }
             if cast {
                 nxrt_ir::ml_maps::CastMap::parse(node).map_err(fail)?;
-                let keys = first
+                let types = first
                     .filter(|input| facts.maps.contains(input))
-                    .and_then(|input| super::ml_maps::float_map_key_dtype(graph.value(input)));
-                if keys != Some(DataType::Int64) {
+                    .and_then(|input| super::ml_maps::map_types(graph.value(input)));
+                if !types.is_some_and(|(key, value)| nxrt_ir::ml_maps::cast_map_types(key, value)) {
                     return Err(fail(
-                        "bind a declared map(int64, float) via run_outputs_with_maps".into(),
+                        "bind a declared Int64-keyed Float32 or String map via run_outputs_with_maps".into(),
                     ));
                 }
             }

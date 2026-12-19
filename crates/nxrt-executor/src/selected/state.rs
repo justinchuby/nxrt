@@ -1971,7 +1971,7 @@ pub(super) enum RunBindingLifetime {
 pub(super) struct ExternalBindings<'input> {
     pub(super) device_bindings: &'input [DeviceIoBinding],
     pub(super) host_inputs: &'input [(&'input str, crate::HostTensorRef<'input>)],
-    pub(super) map_inputs: &'input [(ValueId, &'input nxrt_tensor::map_sequence::FloatMap)],
+    pub(super) map_inputs: &'input [(ValueId, &'input nxrt_tensor::map_sequence::MapValue)],
     pub(super) parent_sources: Option<&'input ExternalBindings<'input>>,
     pub(super) lifetime: RunBindingLifetime,
     pub(super) inputs: FastMap<ValueId, ExternalValue>,
@@ -2017,7 +2017,7 @@ impl<'input> ExternalBindings<'input> {
         }
     }
 
-    pub(super) fn map_input(&self, vid: ValueId) -> Option<&nxrt_tensor::map_sequence::FloatMap> {
+    pub(super) fn map_input(&self, vid: ValueId) -> Option<&nxrt_tensor::map_sequence::MapValue> {
         self.map_inputs
             .iter()
             .find_map(|&(id, map)| (id == vid).then_some(map))

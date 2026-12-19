@@ -1806,7 +1806,7 @@ impl Executor {
     pub fn run_outputs_with_maps(
         &mut self,
         inputs: &[(&str, &Tensor)],
-        maps: &[(&str, &nxrt_tensor::map_sequence::FloatMap)],
+        maps: &[(&str, &nxrt_tensor::map_sequence::MapValue)],
     ) -> Result<Vec<SessionOutput>> {
         let mut bound_maps = Vec::with_capacity(maps.len());
         for &(name, map) in maps {
@@ -1814,21 +1814,20 @@ impl Executor {
                 .input_index
                 .get(name)
                 .ok_or_else(|| RuntimeError::InputNotFound { name: name.into() })?;
-            let expected =
-                super::ml_maps::float_map_key_dtype(self.graph.value(vid)).ok_or_else(|| {
-                    RuntimeError::SequenceOp {
-                        op: "<graph input>".into(),
-                        reason: format!(
-                            "input '{name}' is not a Float32 map; bind tensor inputs separately"
-                        ),
-                    }
-                })?;
-            let actual = map.keys().dtype();
+            let expected = super::ml_maps::map_types(self.graph.value(vid)).ok_or_else(|| {
+                RuntimeError::SequenceOp {
+                    op: "<graph input>".into(),
+                    reason: format!(
+                        "input '{name}' is not a supported map; bind tensor inputs separately"
+                    ),
+                }
+            })?;
+            let actual = (map.keys().dtype(), map.value_dtype());
             if expected != actual {
                 return Err(RuntimeError::SequenceOp {
                     op: "<graph input>".into(),
                     reason: format!(
-                        "input '{name}' expects {expected:?} map keys, got {actual:?}; supply a Float32 map with the declared key type"
+                        "input '{name}' expects map key and value types {expected:?}, got {actual:?}; supply a map matching both declared types"
                     ),
                 });
             }

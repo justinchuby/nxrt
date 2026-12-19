@@ -101,14 +101,14 @@ fn softmax_graph() -> Graph {
     graph
 }
 
-fn float_map_type(keys: DataType) -> nxrt_ir::onnx::TypeProto {
+fn map_type(keys: DataType, values: DataType) -> nxrt_ir::onnx::TypeProto {
     use nxrt_ir::onnx::{TypeProto, type_proto};
     TypeProto {
         value: Some(type_proto::Value::MapType(Box::new(type_proto::Map {
             key_type: keys.to_onnx(),
             value_type: Some(Box::new(TypeProto {
                 value: Some(type_proto::Value::TensorType(type_proto::Tensor {
-                    elem_type: DataType::Float32.to_onnx(),
+                    elem_type: values.to_onnx(),
                     shape: None,
                 })),
                 ..Default::default()
@@ -246,7 +246,7 @@ fn zip_map_declines_unsupported_map_sequence_mutation_at_construction() {
 
 #[test]
 fn strict_ml_vectorizes_typed_map_inputs() {
-    use nxrt_session::map_sequence::{FloatMap, MapKeys, MapSequence};
+    use nxrt_session::map_sequence::{MapKeys, MapSequence, MapValue, MapValues, MapValuesRef};
 
     for (keys, vocabulary, vocabulary_attr) in [
         (
@@ -272,7 +272,7 @@ fn strict_ml_vectorizes_typed_map_inputs() {
         let y = graph.create_named_value("vector", DataType::Float32, static_shape([1, 4]));
         graph
             .value_mut(map)
-            .set_declared_type(Some(float_map_type(keys.dtype())));
+            .set_declared_type(Some(map_type(keys.dtype(), DataType::Float32)));
         graph.set_inputs(vec![map, echo]);
         graph.set_outputs(vec![map, y, echo]);
         let mut vectorize = Node::new(NodeId(0), "DictVectorizer", vec![Some(map)], vec![y]);
@@ -309,8 +309,14 @@ fn strict_ml_vectorizes_typed_map_inputs() {
             .run_outputs_with_maps(&tensors, &[("map", &input)])
             .unwrap();
         let map = last[0].as_map().unwrap();
+        let MapValuesRef::Float32(values) = map.values() else {
+            panic!("expected Float32 map values");
+        };
+        let MapValuesRef::Float32(input_values) = input.values() else {
+            panic!("expected ZipMap row values");
+        };
         assert_eq!(
-            map.values().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             [0x8000_0000, 0x7fc0_0031]
         );
         let vector = last[1].as_tensor().unwrap();
@@ -323,7 +329,7 @@ fn strict_ml_vectorizes_typed_map_inputs() {
                 .collect::<Vec<_>>(),
             [0x8000_0000, 0, 0x7fc0_0031, 0x8000_0000]
         );
-        assert!(std::ptr::eq(map.values(), input.values()));
+        assert!(std::ptr::eq(values, input_values));
         assert_eq!(
             last[2].as_tensor().unwrap().as_bytes(),
             23_i64.to_le_bytes()
@@ -333,19 +339,33 @@ fn strict_ml_vectorizes_typed_map_inputs() {
             MapKeys::Int64(_) => MapKeys::String(vec!["a".into()]),
             MapKeys::String(_) => MapKeys::Int64(vec![0]),
         };
-        let wrong = FloatMap::from_entries(wrong_keys, vec![1.0]).unwrap();
+        let wrong =
+            MapValue::from_entries(wrong_keys, MapValues::Float32(vec![1.0].into())).unwrap();
         let error = session
             .run_outputs_with_maps(&tensors, &[("map", &wrong)])
             .unwrap_err();
-        assert!(error.to_string().contains("key type"), "{error}");
+        assert!(error.to_string().contains("key and value types"), "{error}");
+        if vocabulary_attr == "int64_vocabulary" {
+            let wrong_dtype = MapValue::from_entries(
+                MapKeys::Int64(vec![-2]),
+                MapValues::Float64(vec![1.0].into()),
+            )
+            .unwrap();
+            let error = session
+                .run_outputs_with_maps(&tensors, &[("map", &wrong_dtype)])
+                .unwrap_err();
+            assert!(error.to_string().contains("Float64"), "{error}");
+        }
+        let first_map = maps.at(0).unwrap();
+        drop(maps);
         let first = session
-            .run_outputs_with_maps(&tensors, &[("map", &maps.at(0).unwrap())])
+            .run_outputs_with_maps(&tensors, &[("map", &first_map)])
             .unwrap();
         assert_eq!(
             first[1].as_tensor().unwrap().to_vec_f32(),
             [2.0, 0.0, 3.0, 2.0]
         );
-        assert_eq!(map.values()[1].to_bits(), nan.to_bits());
+        assert_eq!(values[1].to_bits(), nan.to_bits());
         if let Some(graph) = missing_key {
             let mut session = InferenceSession::builder()
                 .model_graph(graph, Default::default())
@@ -353,7 +373,7 @@ fn strict_ml_vectorizes_typed_map_inputs() {
                 .build()
                 .unwrap();
             let error = session
-                .run_outputs_with_maps(&tensors, &[("map", &maps.at(0).unwrap())])
+                .run_outputs_with_maps(&tensors, &[("map", &first_map)])
                 .unwrap_err();
             assert!(
                 error.to_string().contains("absent from the vocabulary"),
@@ -364,17 +384,92 @@ fn strict_ml_vectorizes_typed_map_inputs() {
 }
 
 #[test]
-fn strict_ml_cast_map_packs_typed_float_maps() {
-    use nxrt_session::map_sequence::{FloatMap, MapKeys};
+fn strict_ml_vectorizer_preserves_the_remaining_map_value_types() {
+    use nxrt_session::map_sequence::{MapKeys, MapValue, MapValues};
 
-    let make_session = |target, dtype, sparse| {
+    let wide_nan = f64::from_bits(0x7ff8_0000_0000_0007);
+    let wide = 16_777_217.0f64;
+    let double = || MapValues::Float64(vec![wide_nan, wide].into());
+    let expected_double = || {
+        Tensor::from_raw(
+            DataType::Float64,
+            vec![1, 3],
+            &[wide, 0.0, wide_nan].map(f64::to_le_bytes).concat(),
+        )
+        .unwrap()
+    };
+    let int_keys = || MapKeys::Int64(vec![2, 1]);
+    let string_keys = || MapKeys::String(vec!["z".into(), "a".into()]);
+    let ints = || ("int64_vocabulary", Attribute::Ints(vec![1, 3, 2]));
+    let strings = || {
+        (
+            "string_vocabulary",
+            Attribute::Strings(vec![b"a".to_vec(), b"x".to_vec(), b"z".to_vec()]),
+        )
+    };
+    for (keys, values, (attr, vocab), expected) in [
+        (int_keys(), double(), ints(), expected_double()),
+        (string_keys(), double(), strings(), expected_double()),
+        (
+            string_keys(),
+            MapValues::Int64(vec![i64::MAX, i64::MIN + 1].into()),
+            strings(),
+            Tensor::from_i64(&[1, 3], &[i64::MIN + 1, 0, i64::MAX]).unwrap(),
+        ),
+        (
+            int_keys(),
+            MapValues::String(vec!["end".into(), "\u{96ea}".into()].into()),
+            ints(),
+            Tensor::from_strings(vec![1, 3], vec!["\u{96ea}".into(), "".into(), "end".into()])
+                .unwrap(),
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = graph.create_named_value("map", DataType::Undefined, vec![]);
+        let y = graph.create_named_value("vector", expected.dtype, static_shape([1, 3]));
+        graph
+            .value_mut(x)
+            .set_declared_type(Some(map_type(keys.dtype(), values.dtype())));
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "DictVectorizer", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes.insert(attr.into(), vocab);
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let map = MapValue::from_entries(keys, values).unwrap();
+        let outputs = session
+            .run_outputs_with_maps(&[], &[("map", &map)])
+            .unwrap();
+        let result = outputs[0].as_tensor().unwrap();
+        assert_eq!(result.shape, expected.shape);
+        assert_eq!(result.dtype, expected.dtype);
+        if let Some(strings) = expected.as_strings() {
+            assert_eq!(result.as_strings(), Some(strings));
+        } else {
+            assert_eq!(result.as_bytes(), expected.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn strict_ml_cast_map_packs_typed_maps() {
+    use nxrt_session::map_sequence::{MapKeys, MapValue, MapValues};
+
+    let make_session = |target, input_dtype, dtype, sparse| {
         let mut graph = Graph::new();
         graph.ir_version = Some(10);
         graph.set_opset_import("ai.onnx.ml", 1);
         let map = graph.create_named_value("map", DataType::Undefined, vec![]);
         graph
             .value_mut(map)
-            .set_declared_type(Some(float_map_type(DataType::Int64)));
+            .set_declared_type(Some(map_type(DataType::Int64, input_dtype)));
         let width = if sparse {
             Dim::Static(4)
         } else {
@@ -410,9 +505,11 @@ fn strict_ml_cast_map_packs_typed_float_maps() {
         assert!(session.execution_provider_fallback_report().is_none());
         session
     };
-    let map = |keys, values| FloatMap::from_entries(MapKeys::Int64(keys), values).unwrap();
+    let map = |keys, values: Vec<f32>| {
+        MapValue::from_entries(MapKeys::Int64(keys), MapValues::Float32(values.into())).unwrap()
+    };
     let nan = f32::from_bits(0x7fc0_0007);
-    let mut dense = make_session(None, DataType::Float32, false);
+    let mut dense = make_session(None, DataType::Float32, DataType::Float32, false);
     let cast = dense
         .run_outputs_with_maps(
             &[],
@@ -430,7 +527,12 @@ fn strict_ml_cast_map_packs_typed_float_maps() {
         .unwrap();
     assert_eq!(cast[0].as_tensor().unwrap().shape, [1, 0]);
 
-    let mut sparse = make_session(Some(b"TO_INT64".to_vec()), DataType::Int64, true);
+    let mut sparse = make_session(
+        Some(b"TO_INT64".to_vec()),
+        DataType::Float32,
+        DataType::Int64,
+        true,
+    );
     let cast = sparse
         .run_outputs_with_maps(&[], &[("map", &map(vec![3, 0], vec![-2.75, 7.99]))])
         .unwrap();
@@ -454,7 +556,12 @@ fn strict_ml_cast_map_packs_typed_float_maps() {
         "{error}"
     );
 
-    let mut strings = make_session(Some(b"TO_STRING".to_vec()), DataType::String, true);
+    let mut strings = make_session(
+        Some(b"TO_STRING".to_vec()),
+        DataType::Float32,
+        DataType::String,
+        true,
+    );
     let cast = strings
         .run_outputs_with_maps(&[], &[("map", &map(vec![1, 3], vec![-0.0, 1.25]))])
         .unwrap();
@@ -463,6 +570,84 @@ fn strict_ml_cast_map_packs_typed_float_maps() {
     assert_eq!(
         out.as_strings().unwrap(),
         &["0.f", "-0.000000", "0.f", "1.250000"]
+    );
+
+    let text_map = |keys, values: Vec<&str>| {
+        MapValue::from_entries(
+            MapKeys::Int64(keys),
+            MapValues::String(
+                values
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        )
+        .unwrap()
+    };
+    let mut text_float = make_session(None, DataType::String, DataType::Float32, false);
+    let cast = text_float
+        .run_outputs_with_maps(
+            &[],
+            &[("map", &text_map(vec![9, -1], vec!["-0", " 1.25 "]))],
+        )
+        .unwrap();
+    assert_eq!(
+        cast[0].as_tensor().unwrap().as_bytes(),
+        [1.25f32, -0.0].map(f32::to_le_bytes).concat()
+    );
+    for bad in ["12junk", "1e100"] {
+        let error = text_float
+            .run_outputs_with_maps(&[], &[("map", &text_map(vec![1], vec![bad]))])
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("valid Float32 literal"),
+            "{error}"
+        );
+    }
+
+    let mut text_int = make_session(
+        Some(b"TO_INT64".to_vec()),
+        DataType::String,
+        DataType::Int64,
+        true,
+    );
+    let cast = text_int
+        .run_outputs_with_maps(
+            &[],
+            &[("map", &text_map(vec![2], vec!["9223372036854775807"]))],
+        )
+        .unwrap();
+    assert_eq!(
+        cast[0].as_tensor().unwrap().as_bytes(),
+        [0i64, 0, i64::MAX, 0].map(i64::to_le_bytes).concat()
+    );
+    let error = text_int
+        .run_outputs_with_maps(
+            &[],
+            &[("map", &text_map(vec![1], vec!["9223372036854775808"]))],
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("valid decimal Int64 literal"),
+        "{error}"
+    );
+
+    let mut text = make_session(
+        Some(b"TO_STRING".to_vec()),
+        DataType::String,
+        DataType::String,
+        false,
+    );
+    let cast = text
+        .run_outputs_with_maps(
+            &[],
+            &[("map", &text_map(vec![9, -1], vec![" keep ", "\u{96ea}"]))],
+        )
+        .unwrap();
+    assert_eq!(
+        cast[0].as_tensor().unwrap().as_strings().unwrap(),
+        &["\u{96ea}", " keep "]
     );
 }
 

@@ -78,7 +78,7 @@ pub enum SessionOutput {
     Tensor(Tensor),
     Sequence(sequence::SequenceValue),
     MapSequence(nxrt_tensor::map_sequence::MapSequence),
-    Map(nxrt_tensor::map_sequence::FloatMap),
+    Map(nxrt_tensor::map_sequence::MapValue),
 }
 
 impl SessionOutput {
@@ -124,14 +124,14 @@ impl SessionOutput {
         }
     }
 
-    pub fn as_map(&self) -> Option<&nxrt_tensor::map_sequence::FloatMap> {
+    pub fn as_map(&self) -> Option<&nxrt_tensor::map_sequence::MapValue> {
         match self {
             Self::Map(map) => Some(map),
             _ => None,
         }
     }
 
-    pub fn into_map(self) -> Option<nxrt_tensor::map_sequence::FloatMap> {
+    pub fn into_map(self) -> Option<nxrt_tensor::map_sequence::MapValue> {
         match self {
             Self::Map(map) => Some(map),
             _ => None,

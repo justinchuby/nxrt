@@ -1,7 +1,9 @@
 use super::*;
+use nxrt_ep_api::{HostKernelData, HostKernelOutput};
+use nxrt_ep_ops::ml_maps::{CastMapInput, cast_map, project_vocabulary};
 use nxrt_ir::ml_maps::{CastMap, Labels};
 use nxrt_ir::onnx::type_proto::Value as OnnxType;
-use nxrt_tensor::map_sequence::{MapKeys, MapSequence};
+use nxrt_tensor::map_sequence::{MapKeys, MapSequence, MapValuesRef};
 
 pub(super) fn is_map(value: &nxrt_ir::Value) -> bool {
     matches!(
@@ -13,23 +15,23 @@ pub(super) fn is_map(value: &nxrt_ir::Value) -> bool {
     )
 }
 
-pub(super) fn float_map_key_dtype(value: &nxrt_ir::Value) -> Option<DataType> {
+pub(super) fn map_types(value: &nxrt_ir::Value) -> Option<(DataType, DataType)> {
     let Some(OnnxType::MapType(map)) = value.declared_type.as_ref()?.value.as_ref() else {
         return None;
     };
     let Some(OnnxType::TensorType(element)) = map.value_type.as_ref()?.value.as_ref() else {
         return None;
     };
-    if element.elem_type != DataType::Float32.to_onnx()
-        || element
-            .shape
-            .as_ref()
-            .is_some_and(|shape| !shape.dim.is_empty())
+    if element
+        .shape
+        .as_ref()
+        .is_some_and(|shape| !shape.dim.is_empty())
     {
         return None;
     }
-    DataType::from_onnx(map.key_type)
-        .filter(|dtype| matches!(dtype, DataType::Int64 | DataType::String))
+    let key = DataType::from_onnx(map.key_type)?;
+    let value = DataType::from_onnx(element.elem_type)?;
+    nxrt_ir::ml_maps::dict_vectorizer_types(key, value).then_some((key, value))
 }
 
 impl Executor {
@@ -57,7 +59,12 @@ impl Executor {
         let MapKeys::Int64(keys) = map.keys() else {
             return Err(fail("CastMap requires Int64 map keys".into()));
         };
-        let mut values = nxrt_ep_ops::ml_maps::cast_float_map(spec, keys, map.values())?;
+        let input = match map.values() {
+            MapValuesRef::Float32(values) => CastMapInput::Float32(values),
+            MapValuesRef::String(values) => CastMapInput::String(values),
+            _ => return Err(fail("CastMap requires Float32 or String map values".into())),
+        };
+        let mut values = cast_map(spec, keys, input)?;
         // Honor the schema's documented vector shape when the model declares
         // it, otherwise retain the legacy runtime's one-row tensor convention.
         if self.value_shapes[output]
@@ -164,37 +171,21 @@ impl Executor {
             ))
         })?;
         let count = vocabulary.count();
-        let bytes = count.checked_mul(4).ok_or_else(|| {
-            fail("vocabulary output exceeds addressable size; reduce vocabulary width".into())
-        })?;
-        let mut output_bytes = Vec::new();
-        output_bytes.try_reserve_exact(bytes).map_err(|error| {
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(count).map_err(|error| {
             fail(format!(
-                "cannot allocate {bytes} vocabulary output bytes: {error}; reduce vocabulary width"
+                "cannot stage {count} vocabulary columns: {error}; reduce vocabulary width"
             ))
         })?;
-        let values = map.values();
-        let mut seen = vec![false; values.len()];
-        let mut append = |index: std::result::Result<usize, usize>| {
-            let value = match index {
-                Ok(index) => {
-                    seen[index] = true;
-                    values[index]
-                }
-                Err(_) => 0.0,
-            };
-            output_bytes.extend(value.to_le_bytes());
-        };
         match (map.keys(), vocabulary) {
             (MapKeys::Int64(keys), Labels::Ints(vocabulary)) => {
-                for key in vocabulary {
-                    append(keys.binary_search(key));
-                }
+                slots.extend(vocabulary.iter().map(|key| keys.binary_search(key).ok()));
             }
             (MapKeys::String(keys), Labels::Strings(vocabulary)) => {
-                for key in vocabulary {
-                    append(keys.binary_search_by(|candidate| candidate.as_bytes().cmp(key)));
-                }
+                slots.extend(vocabulary.iter().map(|key| {
+                    keys.binary_search_by(|candidate| candidate.as_bytes().cmp(key))
+                        .ok()
+                }));
             }
             _ => {
                 return Err(fail(
@@ -202,18 +193,43 @@ impl Executor {
                 ));
             }
         }
-        if let Some(index) = seen.iter().position(|&found| !found) {
-            return Err(fail(format!(
-                "input map entry {index} in sorted key order is absent from the vocabulary; include every input map key in the vocabulary"
-            )));
-        }
-        self.store_raw_tensor_output(
+        let data = match map.values() {
+            MapValuesRef::Float32(values) => {
+                vectorize_raw(values, &slots, DataType::Float32, f32::to_le_bytes)?
+            }
+            MapValuesRef::Float64(values) => {
+                vectorize_raw(values, &slots, DataType::Float64, f64::to_le_bytes)?
+            }
+            MapValuesRef::Int64(values) => {
+                vectorize_raw(values, &slots, DataType::Int64, i64::to_le_bytes)?
+            }
+            MapValuesRef::String(values) => {
+                HostKernelData::Strings(project_vocabulary(values, &slots)?)
+            }
+        };
+        self.store_managed_host_output(
+            "DictVectorizer",
             *output,
-            DataType::Float32,
-            vec![1, count],
-            &output_bytes,
+            HostKernelOutput {
+                shape: vec![1, count],
+                data,
+            },
             resolved,
             external,
         )
     }
+}
+
+fn vectorize_raw<T: Clone + Default, const N: usize>(
+    values: &[T],
+    slots: &[Option<usize>],
+    dtype: DataType,
+    encode: impl Fn(T) -> [u8; N],
+) -> Result<HostKernelData> {
+    let bytes = project_vocabulary(values, slots)?
+        .into_iter()
+        .map(encode)
+        .collect::<Vec<_>>()
+        .into_flattened();
+    Ok(HostKernelData::Raw { dtype, bytes })
 }
