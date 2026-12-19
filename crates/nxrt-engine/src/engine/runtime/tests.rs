@@ -348,6 +348,235 @@ fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[test]
+#[ignore = "requires NVIDIA CUDA device 0, the pinned Qwen GGUF, and a trusted CUDA cdylib"]
+fn funded_cuda_gguf_prefill_and_continuation() -> anyhow::Result<()> {
+    use nxrt_memory_api::{MemoryRole, Tier};
+
+    struct EnrolledAuthority {
+        manager: nxrt_memory_governor::ProcessMemoryManager,
+        device: crate::DeviceMemoryAuthority,
+        host: std::sync::OnceLock<crate::HostMemoryAuthority>,
+    }
+
+    impl crate::MemoryAuthorityProvider for EnrolledAuthority {
+        fn process_memory_manager(&self) -> nxrt_memory_governor::ProcessMemoryManager {
+            self.manager.clone()
+        }
+
+        fn host_authority(
+            &self,
+            host: u64,
+            disk: u64,
+        ) -> anyhow::Result<crate::HostMemoryAuthority> {
+            Ok(self
+                .host
+                .get_or_init(|| crate::HostMemoryAuthority::new(host, disk))
+                .clone())
+        }
+
+        fn validate_limit(
+            &self,
+            domain: &crate::DeviceCompatibilityDomain,
+            limit: nxrt_scheduler::ResourceLimit,
+        ) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                domain == self.device.domain()
+                    && matches!(limit, nxrt_scheduler::ResourceLimit::Bytes(bytes) if bytes == self.device.limit_bytes()),
+                "unexpected fixture Device authority or limit"
+            );
+            Ok(())
+        }
+
+        fn authority(
+            &self,
+            domain: &crate::DeviceCompatibilityDomain,
+            limit: u64,
+        ) -> anyhow::Result<crate::DeviceMemoryAuthority> {
+            self.validate_limit(domain, nxrt_scheduler::ResourceLimit::Bytes(limit))?;
+            Ok(self.device.clone())
+        }
+    }
+
+    let path = std::env::var_os("ONNX_GENAI_QWEN_CUDA_SMOKE_MODEL")
+        .context("provide the pinned Qwen GGUF path")?;
+    let funded = true; // Funded arm; the exact comparison compiles this harness with false.
+    let mut config = EngineConfig {
+        decode_backend: crate::EngineDecodeBackend::Native,
+        native_device: Some(crate::NativeDecodeDevice::Cuda { index: Some(0) }),
+        native_cuda_funded_kv: funded,
+        auto_enable_mtp: false,
+        context_limit: std::num::NonZeroUsize::new(192),
+        ..Default::default()
+    };
+    // Leave room for the plugin's unfused transient allocations. The test
+    // applies pressure precisely at the committed-to-candidate transition.
+    let quota = 8 << 30;
+    config.limits.vram_limit = nxrt_scheduler::ResourceLimit::Bytes(quota);
+    let manager = nxrt_memory_governor::ProcessMemoryManager::with_limits(
+        nxrt_memory_governor::ProcessMemoryLimits {
+            device_bytes: quota,
+            ..nxrt_memory_governor::ProcessMemoryLimits::UNLIMITED
+        },
+    )?;
+    let authority =
+        crate::DeviceMemoryAuthority::new(crate::DeviceCompatibilityDomain::Cuda(0), quota);
+    let registered = manager.register_authority(
+        nxrt_memory_api::DeviceKey::device(0),
+        "GGUF acceptance Device",
+        std::sync::Arc::new(()),
+        std::sync::Arc::new(authority.clone()),
+    )?;
+    manager.delegate_authority_capacity(&registered, Tier::Device, quota)?;
+    let provider = std::sync::Arc::new(EnrolledAuthority {
+        manager: manager.clone(),
+        device: authority.clone(),
+        host: Default::default(),
+    });
+    let mut engine = Engine::from_dir_with_memory_authority_provider(
+        std::path::Path::new(&path),
+        config,
+        provider,
+    )?;
+    if funded {
+        assert_eq!(
+            engine
+                .governor()
+                .plan()
+                .kv_pool_bytes_handle()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "funded successors must not have a second full-context Device KV reservation"
+        );
+    }
+    let cap = authority.limit_bytes();
+    let pool_owners = || -> anyhow::Result<Vec<_>> {
+        Ok(manager
+            .snapshot()?
+            .external_capacities
+            .into_iter()
+            .filter(|owner| owner.tier == Tier::Device && owner.role == MemoryRole::KvCache)
+            .collect())
+    };
+    let request = |tokens: Vec<_>, max| {
+        let mut request = GenerateRequest::new(tokens);
+        request.options.max_new_tokens = max;
+        request.options.temperature = 0.0;
+        request.options.stop_on_eos = false;
+        request
+    };
+    let base_prompt = vec![9707, 11, 1268, 527, 499, 30, 198, 1045, 374, 279, 6607, 13];
+    let continuation = request(vec![9707, 11, 1268, 527, 499, 30, 198, 1045], 2);
+    let limit_charge = authority.used_bytes();
+    for (label, chunk) in [("cold", None), ("chunked", Some(4))] {
+        let native = engine
+            .native_session
+            .as_mut()
+            .context("missing Native CUDA decoder")?;
+        if funded {
+            assert!(native.has_resident_plan(), "no strict Device plan");
+        }
+        native.set_prefill_chunk_size(chunk);
+        let id = engine.create_session()?;
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = progress.clone();
+        let control = crate::pipeline::GenerationControl::new().with_prompt_progress(move |p| {
+            if p.processed > 0 && p.processed < p.total {
+                sink.lock().unwrap().push(p.processed);
+            }
+            Ok(())
+        });
+        let first = engine.generate_in_session_with_control_callbacks(
+            id,
+            request(base_prompt.clone(), 8),
+            control,
+            None,
+            None,
+        )?;
+        assert_eq!(first.token_ids, [715, 40, 2776, 264, 220, 16, 15, 1042]);
+        assert_eq!(first.retained_cache_tokens, 19);
+        println!(
+            "GGUF_FIRST {label} {:?} retained={}",
+            first.token_ids, first.retained_cache_tokens
+        );
+        if funded {
+            let expected = if chunk.is_some() {
+                &[4, 8][..]
+            } else {
+                &[][..]
+            };
+            assert_eq!(progress.lock().unwrap().as_slice(), expected);
+            let prior = pool_owners()?;
+            assert_eq!(prior.len(), 1);
+            assert_eq!(prior[0].authority, registered.identity());
+            let bytes = prior[0].bytes;
+            assert!(bytes >= 2 << 20);
+            assert_eq!(
+                prior[0].process_reserved_bytes, 0,
+                "the existing delegation must cover the pool"
+            );
+            let used = authority.used_bytes();
+            assert!(
+                used >= limit_charge + bytes,
+                "the exact Device ledger must hold the successor"
+            );
+            if chunk.is_some() {
+                let cursor = engine.native_session.as_ref().unwrap().current_len();
+                let tokens = engine.session_token_count(id)?;
+                // Admit the request's logical token budget, but not one
+                // physical granule of the additional candidate KV batch.
+                authority.try_set_limit_bytes(used + (1 << 20))?;
+                let refused = engine
+                    .generate_in_session(id, continuation.clone())
+                    .expect_err("no bytes remain for a second funded KV candidate");
+                authority.try_set_limit_bytes(cap)?;
+                assert!(
+                    format!("{refused:#}").contains("host-funded CUDA KV successors"),
+                    "{refused:#}"
+                );
+                assert_eq!(
+                    engine.native_session.as_ref().unwrap().current_len(),
+                    cursor
+                );
+                assert_eq!(engine.session_token_count(id)?, tokens);
+                let unchanged = pool_owners()?;
+                assert_eq!(unchanged.len(), 1);
+                assert_eq!((unchanged[0].id, unchanged[0].bytes), (prior[0].id, bytes));
+                println!(
+                    "GGUF_BUDGET_REFUSAL retained_owner={} retained_bytes={bytes}",
+                    prior[0].id
+                );
+            }
+            println!(
+                "GGUF_DEVICE_OWNER {label} progress={:?} charged={bytes}",
+                progress.lock().unwrap()
+            );
+        }
+        let next = engine.generate_in_session(id, continuation.clone())?;
+        assert_eq!(
+            (next.token_ids.as_slice(), next.retained_cache_tokens),
+            (&[374, 279][..], 29)
+        );
+        println!(
+            "GGUF_CONTINUATION {label} {:?} retained={}",
+            next.token_ids, next.retained_cache_tokens
+        );
+        if funded {
+            assert_eq!(pool_owners()?.len(), 1);
+        }
+        engine.close_session(id)?;
+        if funded {
+            assert!(pool_owners()?.is_empty());
+        }
+    }
+    println!(
+        "GGUF_CLOSE funded={funded} mapped_owners={}",
+        pool_owners()?.len()
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
 #[ignore = "requires NVIDIA CUDA device 0 and a trusted CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn resident_eager_prefill_chunks_abort_without_publishing_kv() -> anyhow::Result<()> {
     use crate::pipeline::GenerationControl;

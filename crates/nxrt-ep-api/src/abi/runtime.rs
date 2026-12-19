@@ -687,6 +687,24 @@ impl PreparedDeviceInvocation {
         super::device::bind_funded_output(shared, &partition, slot, pool, first_granule, receipts)
     }
 
+    /// Stage a candidate's funded ports as one checked mapped batch. Other
+    /// ports use ordinary eager backing; none are readable until `run_into`.
+    pub fn allocate_funded_outputs(
+        &self,
+        funding: &crate::resources::ResourceFunding,
+        funded_slots: &[usize],
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<Vec<super::PluginDeviceOutputBuffer>> {
+        self.require_eager_bindings()?;
+        let shared = &self.kernel.shared;
+        let partition = shared
+            .device_contract
+            .as_ref()
+            .expect("prepared Device invocation")
+            .invocation_partition(extents)?;
+        super::device::allocate_funded_outputs(shared, &partition, funding, funded_slots)
+    }
+
     /// Warm once and record a fixed CUDA invocation on this exact compiled
     /// plan. The result owns every binding and never allocates Device scratch
     /// during recording or replay. In-place inputs are consumed even on error;

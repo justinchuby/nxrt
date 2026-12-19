@@ -10,6 +10,7 @@ use std::{ptr, slice, sync::Mutex};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     First,
+    Pair,
     Mixed,
     Partial,
     Unknown,
@@ -91,7 +92,7 @@ unsafe extern "C" fn snapshot(
     let planned: &[(u32, u64)] = match state.step {
         Step::First => &[(PURCHASE, 0)],
         Step::Mixed => &[(CACHE_HIT, 2), (PURCHASE, 0)],
-        Step::Partial | Step::Unknown => &[(PURCHASE, 0), (PURCHASE, 0)],
+        Step::Pair | Step::Partial | Step::Unknown => &[(PURCHASE, 0), (PURCHASE, 0)],
         Step::Inspect => &[(EXISTING, 3)],
     };
     if count != planned.len() || request.iter().any(|item| item.generation != 1) {
@@ -165,6 +166,7 @@ unsafe extern "C" fn run(
     state.used_at_run = fake.ledger.used(Tier::Device);
     let outcomes: &[(u32, u64)] = match state.step {
         Step::First => &[(MAPPED, 1)],
+        Step::Pair => &[(MAPPED, 1), (MAPPED, 2)],
         Step::Mixed => &[(MAPPED, 3), (MAPPED, 4)],
         Step::Partial => &[(DISPOSED, 0), (RETAINED_UNMAPPED, 1)],
         Step::Unknown => &[(RETAINED_MAPPED, 1), (UNKNOWN, 0)],
@@ -603,6 +605,48 @@ fn native_dense_execution_contains_a_panicking_panic_destructor() {
 }
 
 #[test]
+fn native_dense_abandoned_batch_retires_unbound_and_bound_owners() {
+    let mut consumer = nxrt_ort_sys::OrtEpFactory::default();
+    let consumer = &raw mut consumer;
+    for bind_first in [false, true] {
+        let (fake, pool, transport) = setup(Step::Pair);
+        fake.lock().dense_consumer = consumer.addr();
+        let allocation = transport.checkout_batch(&[granule(0), granule(8)]).unwrap();
+        assert!(allocation.published);
+        let mut batch = UnboundDenseBatch {
+            transport: &transport,
+            owners: allocation.owners.into_iter().map(Option::unwrap).collect(),
+        };
+        assert_eq!(
+            (fake.ledger.used(Tier::Device), pool.mapped_bytes()),
+            (16, 16)
+        );
+        if bind_first {
+            let mut first = UnboundDenseBatch {
+                transport: &transport,
+                owners: vec![batch.owners.remove(0)],
+            };
+            let (bound, _) = transport
+                .acquire_dense(consumer, granule(0), 4, 4, &mut first.owners)
+                .unwrap();
+            // Later binding refusal cannot free the earlier, still-pinned port.
+            drop(batch);
+            assert_eq!(
+                (fake.ledger.used(Tier::Device), pool.mapped_bytes()),
+                (8, 8)
+            );
+            drop(bound);
+        } else {
+            drop(batch);
+        }
+        assert_eq!(
+            (fake.ledger.used(Tier::Device), pool.mapped_bytes()),
+            (0, 0)
+        );
+    }
+}
+
+#[test]
 fn native_dense_worker_keeps_retry_ownership_during_public_drain() {
     use std::{sync::Barrier, thread};
     let mut consumer = nxrt_ort_sys::OrtEpFactory::default();
@@ -854,7 +898,7 @@ fn native_batch_reclaim_is_unlocked_and_recursive_batch_cannot_spend() {
 )]
 fn native_batch_preserves_known_and_unknown_ownership_separately() {
     let (fake, pool, transport) = setup(Step::Unknown);
-    let mut result = transport.checkout_batch(&[granule(0), granule(8)]).unwrap();
+    let result = transport.checkout_batch(&[granule(0), granule(8)]).unwrap();
     assert!(!result.published);
     assert_eq!(
         result.outcomes,
@@ -868,7 +912,10 @@ fn native_batch_preserves_known_and_unknown_ownership_separately() {
         (fake.ledger.used(Tier::Device), pool.mapped_bytes()),
         (16, 8)
     );
-    assert!(result.owners[0].as_mut().unwrap().try_dispose().unwrap());
+    drop(UnboundDenseBatch {
+        transport: &transport,
+        owners: result.owners.into_iter().flatten().collect(),
+    });
     assert_eq!(
         (fake.ledger.used(Tier::Device), pool.mapped_bytes()),
         (8, 0)

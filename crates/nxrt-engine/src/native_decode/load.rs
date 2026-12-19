@@ -89,6 +89,8 @@ use crate::native_model_source::NativeModelSource;
 enum DecoderLoadPolicy {
     Configured,
     StrictEagerCuda,
+    #[cfg(feature = "native-cuda")]
+    FundedEagerCuda,
 }
 
 #[derive(Clone)]
@@ -121,6 +123,7 @@ fn load_resident_cuda_provider(
     policy: Option<nxrt_ep_api::offload::DeviceOffloadPolicy>,
     memory: Option<nxrt_ep_api::abi::GovernedDeviceMemory>,
     cpu: Arc<dyn nxrt_ep_api::ExecutionProvider>,
+    funded_kv: bool,
 ) -> anyhow::Result<Arc<nxrt_session::PluginExecutionProvider>> {
     let policy = policy.unwrap_or_else(cuda_offload_policy_from_env);
     anyhow::ensure!(
@@ -128,7 +131,7 @@ fn load_resident_cuda_provider(
         "Native CUDA plugin decode currently needs device-resident weights; disable weight offload or select a backend that supports it"
     );
     anyhow::ensure!(
-        !(policy.managed_no_spill && policy.dynamic_kv_weight_lending),
+        funded_kv || !(policy.managed_no_spill && policy.dynamic_kv_weight_lending),
         "Native CUDA plugin cannot participate in the Engine's shared KV/weight lending authority yet; set ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING=0 for a model that fits in resident device memory, or use a backend with managed lending"
     );
     let policy = nxrt_ep_api::offload::DeviceOffloadPolicy {
@@ -454,6 +457,21 @@ impl NativeDecodeSession {
         )
     }
 
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn load_funded_eager_cuda(
+        source: NativeModelSource,
+        device: NativeDecodeDevice,
+        options: NativeDecodeLoadOptions<'_>,
+    ) -> anyhow::Result<Self> {
+        Self::load_placed_with_policy(
+            source,
+            device,
+            options,
+            None,
+            DecoderLoadPolicy::FundedEagerCuda,
+        )
+    }
+
     fn load_placed_with_policy(
         source: NativeModelSource,
         device: NativeDecodeDevice,
@@ -461,7 +479,9 @@ impl NativeDecodeSession {
         placement: Option<&dyn HostPlacement>,
         policy: DecoderLoadPolicy,
     ) -> anyhow::Result<Self> {
-        let strict_eager_cuda = policy == DecoderLoadPolicy::StrictEagerCuda;
+        let strict_eager_cuda = policy != DecoderLoadPolicy::Configured;
+        #[cfg(feature = "native-cuda")]
+        let funded_kv = policy == DecoderLoadPolicy::FundedEagerCuda;
         anyhow::ensure!(
             !strict_eager_cuda
                 || (matches!(&device, NativeDecodeDevice::Cuda { .. }) && placement.is_none()),
@@ -637,13 +657,14 @@ impl NativeDecodeSession {
                 let ordinal = index.unwrap_or(0);
                 let governed = nxrt_ep_api::abi::GovernedDeviceMemory::new(
                     ordinal,
-                    options.cuda_memory_governor,
+                    options.cuda_memory_governor.clone(),
                 )?;
                 Some(load_resident_cuda_provider(
                     ordinal,
                     options.cuda_offload_policy,
                     Some(governed),
                     cpu.clone(),
+                    funded_kv,
                 )?)
             }
             _ => None,
@@ -770,6 +791,34 @@ impl NativeDecodeSession {
                 explicit_extents,
                 options.metadata_max_len,
             )?;
+            #[cfg(feature = "native-cuda")]
+            if funded_kv {
+                let manager = &options.process_memory_manager;
+                let governor = options.cuda_memory_governor;
+                let tier = nxrt_memory_api::Tier::Device;
+                let device = provider
+                    .spec()
+                    .cuda_factory()
+                    .context("funded KV requires a configured CUDA compute factory")?
+                    .device_id();
+                let device = nxrt_memory_api::DeviceKey::device(device.index);
+                let authority = manager.registered_authority(device, governor.authority_id(tier))
+                    .context("funded CUDA KV needs the exact Engine Device authority registered by its process owner before model load")?;
+                anyhow::ensure!(
+                    authority.has_process_delegation(tier),
+                    "funded CUDA KV needs the owner to delegate process quota to the registered Engine Device authority before model load"
+                );
+                let funding = nxrt_ep_api::resources::ResourceDomain::new(manager)
+                    .register_funding(authority, "Native CUDA candidate KV")?;
+                let factory = provider
+                    .spec()
+                    .cuda_factory()
+                    .expect("checked configured CUDA factory");
+                drop(funding.open_cuda_mapped_pool(factory, 2).context(
+                    "verify that the configured CUDA plugin supports enrolled dense output backing",
+                )?);
+                native.attach_funded_eager_kv(funding)?;
+            }
         }
         Ok(native)
     }
@@ -1003,8 +1052,13 @@ impl NativeDecodeSession {
             let memory = cuda_governor
                 .map(|governor| nxrt_ep_api::abi::GovernedDeviceMemory::new(ordinal, governor))
                 .transpose()?;
-            let provider =
-                load_resident_cuda_provider(ordinal, cuda_offload_policy, memory, cpu.clone())?;
+            let provider = load_resident_cuda_provider(
+                ordinal,
+                cuda_offload_policy,
+                memory,
+                cpu.clone(),
+                false,
+            )?;
             builder = builder.execution_provider(provider.clone());
             Some(provider)
         } else {

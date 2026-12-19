@@ -82,21 +82,25 @@ impl Drop for DenseOwner {
         // Unpin before disposal. If a provider does not prove disposal, its
         // registered pool retains the original physical charge.
         unsafe { (self.unpin)(self.binding.context, self.token) };
-        self.binding
-            .released_dense
+        self.binding.retire_dense_receipts(&mut self.receipts);
+    }
+}
+
+impl Binding {
+    pub(super) fn retire_dense_receipts(self: &Arc<Self>, receipts: &mut Vec<u64>) {
+        if receipts.is_empty() {
+            return;
+        }
+        self.released_dense
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .append(&mut self.receipts);
-        let binding = Box::new(Arc::clone(&self.binding));
+            .append(receipts);
+        let binding = Box::new(Arc::clone(self));
         let raw = Box::into_raw(binding).cast();
-        let retire = self
-            .binding
-            .dense
-            .retire
-            .expect("validated dense retirement slot");
+        let retire = self.dense.retire.expect("validated dense retirement slot");
         // SAFETY: provider owns `raw` on success; the callback uses only the
         // Send binding, not the thread-local tensor or its compiled plan.
-        if unsafe { retire(self.binding.context, raw, retire_dense) } != 0 {
+        if unsafe { retire(self.context, raw, retire_dense) } != 0 {
             schedule_retry(unsafe { *Box::from_raw(raw.cast::<Arc<Binding>>()) });
         }
     }

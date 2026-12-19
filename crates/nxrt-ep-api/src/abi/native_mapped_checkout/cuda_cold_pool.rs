@@ -66,12 +66,20 @@ impl DeviceAllocator for Factory {
 /// Retires only the context and mechanism established by this bootstrap, not
 /// the surrounding authority/holder. A mapped-pool owner retains it until
 /// disposal, so this cleanup runs after the pool's binding and lease drop.
-#[derive(Debug)]
 struct Registration {
     manager: ProcessMemoryManager,
     context: RegisteredMemoryContext,
     mechanism: Option<RegisteredMemoryMechanism>,
     _factory: Arc<Factory>,
+    _funding: Option<crate::resources::ResourceFunding>,
+}
+
+impl fmt::Debug for Registration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Native CUDA pool registration")
+            .field("factory", &self._factory)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for Registration {
@@ -97,6 +105,11 @@ impl Drop for Registration {
 pub struct CudaHostFundedColdPool {
     checkout: NativeMappedCheckout,
     request: NativeMappedRequestV1,
+}
+
+struct ComputeEnrollment<'a> {
+    factory: &'a CudaPluginFactoryHandle,
+    funding: Option<crate::resources::ResourceFunding>,
 }
 
 impl CudaHostFundedColdPool {
@@ -144,6 +157,17 @@ impl CudaHostFundedColdPool {
         holder: &RegisteredMemoryHolder,
         granules: usize,
     ) -> Result<Self> {
+        Self::open_funded(factory, manager, authority, holder, granules, None)
+    }
+
+    pub(crate) fn open_funded(
+        factory: &CudaPluginFactoryHandle,
+        manager: &ProcessMemoryManager,
+        authority: &RegisteredMemoryAuthority,
+        holder: &RegisteredMemoryHolder,
+        granules: usize,
+        funding: Option<crate::resources::ResourceFunding>,
+    ) -> Result<Self> {
         if granules < 2 {
             return Err(failure(
                 "open dense backing",
@@ -169,7 +193,7 @@ impl CudaHostFundedColdPool {
                 holder,
                 true,
                 granules,
-                Some(factory),
+                Some(ComputeEnrollment { factory, funding }),
             )
         }
     }
@@ -181,7 +205,7 @@ impl CudaHostFundedColdPool {
         holder: &RegisteredMemoryHolder,
         enable_lending: bool,
         granules: usize,
-        compute: Option<&CudaPluginFactoryHandle>,
+        compute: Option<ComputeEnrollment<'_>>,
     ) -> Result<Self> {
         if !(1..=nxrt_memory_governor::MAX_MAPPED_BATCH_GRANULES).contains(&granules) {
             return Err(failure(
@@ -199,8 +223,8 @@ impl CudaHostFundedColdPool {
             .validate_mapped_pool_authority(authority, holder)
             .map_err(host_error)?;
         let device = authority.device();
-        let image = if let Some(compute) = compute {
-            Arc::clone(&compute.factory_parts().1.image)
+        let image = if let Some(compute) = &compute {
+            Arc::clone(&compute.factory.factory_parts().1.image)
         } else {
             NativeCodeImage::new(unsafe { libloading::Library::new(path) }.map_err(|error| {
                 failure(
@@ -235,8 +259,8 @@ impl CudaHostFundedColdPool {
             })?;
         let mut bootstrap = CudaColdPoolBootstrapV1::query();
         bootstrap.granules = granules;
-        let compute_factory = compute.map_or(std::ptr::null_mut(), |factory| {
-            factory.factory_parts().0.factory
+        let compute_factory = compute.as_ref().map_or(std::ptr::null_mut(), |compute| {
+            compute.factory.factory_parts().0.factory
         });
         bootstrap.compute_factory = compute_factory;
         let status = unsafe { create(device.index, authority_stamp, &mut bootstrap) };
@@ -278,6 +302,7 @@ impl CudaHostFundedColdPool {
             context,
             mechanism: None,
             _factory: factory.clone(),
+            _funding: compute.as_ref().and_then(|compute| compute.funding.clone()),
         };
         let mechanism = manager
             .register_allocator(

@@ -2466,6 +2466,96 @@ pub(super) fn bind_funded_output(
     )
 }
 
+pub(super) fn allocate_funded_outputs(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    funding: &crate::resources::ResourceFunding,
+    slots: &[usize],
+) -> Result<Vec<PluginDeviceOutputBuffer>> {
+    use super::native_mapped_checkout::{
+        MAX_MAPPED_BATCH_GRANULES, NativeBatchGranuleV1, UnboundDenseBatch,
+    };
+
+    let runtime = &shared.runtime;
+    let factory = runtime.cuda_factory_owner.as_ref().ok_or_else(|| {
+        kernel_error(
+            "mapped outputs require the configured Device factory; use the funded compiled plan",
+        )
+    })?;
+    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
+    // Admission may reclaim. Never hold the Device transaction through it.
+    drop(lock_idle(&boundary.transaction)?);
+    let mut mapped = vec![None; contract.output_count()];
+    if slots.is_empty()
+        || slots.iter().any(|&slot| {
+            mapped
+                .get_mut(slot)
+                .is_none_or(|value| value.replace(0).is_some())
+        })
+    {
+        return Err(kernel_error(
+            "supply distinct compiled output slots for funded backing",
+        ));
+    }
+    let pool = funding.open_cuda_mapped_pool(factory, MAX_MAPPED_BATCH_GRANULES)?;
+    let reservation = pool.request();
+    let granule_bytes = usize::try_from(reservation.bytes)
+        .map_err(|_| kernel_error("mapped granule size exceeds the host address space"))?;
+    let mut total = 0usize;
+    for (slot, count) in mapped.iter_mut().enumerate() {
+        if count.is_some() {
+            let bytes = contract.outputs[slot].len;
+            if bytes == 0 {
+                return Err(kernel_error(format!(
+                    "funded output {slot} is empty; provide a nonempty dense port"
+                )));
+            }
+            let granules = bytes.div_ceil(granule_bytes);
+            total = total.checked_add(granules).filter(|&value| value <= MAX_MAPPED_BATCH_GRANULES)
+                .ok_or_else(|| kernel_error(format!("funded output {slot} exceeds the {MAX_MAPPED_BATCH_GRANULES}-granule candidate reservation; shorten the context")))?;
+            *count = Some(granules);
+        }
+    }
+    let request = (0..total)
+        .map(|index| NativeBatchGranuleV1 {
+            allocation: reservation.allocation,
+            generation: reservation.allocation_generation,
+            offset: index as u64 * reservation.bytes,
+        })
+        .collect::<Vec<_>>();
+    let checkout = pool.checkout_batch(&request)?;
+    let mut unbound = UnboundDenseBatch {
+        transport: pool.transport(),
+        owners: checkout.owners.into_iter().flatten().rev().collect(),
+    };
+    if !checkout.published || unbound.owners.len() != total {
+        return Err(kernel_error(format!(
+            "funded Device candidate did not publish all {total} mapped granules: {:?}; retain the committed state and retry after checking Device capacity",
+            checkout.outcomes
+        )));
+    }
+    let mut offset = 0;
+    mapped
+        .into_iter()
+        .enumerate()
+        .map(|(slot, count)| {
+            if let Some(count) = count {
+                let start = unbound.owners.len() - count;
+                let mut selected = UnboundDenseBatch {
+                    transport: pool.transport(),
+                    owners: unbound.owners.split_off(start),
+                };
+                selected.owners.reverse();
+                let first = request[offset];
+                offset += count;
+                bind_funded_output(shared, contract, slot, &pool, first, &mut selected.owners)
+            } else {
+                allocate_device_output(shared, contract, slot)
+            }
+        })
+        .collect()
+}
+
 fn bind_dense_storage(
     runtime: &Arc<PluginRuntime>,
     spec: &TensorSpec,

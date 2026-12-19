@@ -182,6 +182,20 @@ impl NativeBatchOwner {
     }
 }
 
+/// Candidate receipts that have not yet moved into a tensor. Once a checkout
+/// issues them, any later refusal must settle or keep their exact backing.
+pub(in crate::abi) struct UnboundDenseBatch<'a> {
+    pub transport: &'a NativeMappedCheckout,
+    pub owners: Vec<NativeBatchOwner>,
+}
+
+impl Drop for UnboundDenseBatch<'_> {
+    fn drop(&mut self) {
+        let mut receipts = self.owners.iter().map(|owner| owner.receipt).collect();
+        self.transport.0.retire_dense_receipts(&mut receipts);
+    }
+}
+
 impl NativeMappedCheckout {
     pub fn checkout_batch(&self, request: &[NativeBatchGranuleV1]) -> Result<NativeBatchResult> {
         let binding = &*self.0;

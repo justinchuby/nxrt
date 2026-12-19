@@ -30,6 +30,7 @@ struct EagerGeometry {
     output_count: usize,
     successors: Vec<usize>,
     fixed_extents: HashMap<SymbolId, usize>,
+    funded_kv: Option<nxrt_ep_api::resources::ResourceFunding>,
 }
 
 fn bind_port_extent(
@@ -385,6 +386,7 @@ impl NativeDecodeSession {
                 output_count: outputs.len(),
                 successors,
                 fixed_extents,
+                funded_kv: None,
             }),
         });
         Ok(())
@@ -392,6 +394,30 @@ impl NativeDecodeSession {
 
     pub(crate) fn has_resident_plan(&self) -> bool {
         self.resident_plan.is_some()
+    }
+
+    #[cfg(feature = "native-cuda")]
+    pub(super) fn attach_funded_eager_kv(
+        &mut self,
+        funding: nxrt_ep_api::resources::ResourceFunding,
+    ) -> anyhow::Result<()> {
+        let geometry = self
+            .resident_plan
+            .as_mut()
+            .and_then(|plan| plan.eager.as_mut())
+            .context(
+                "funded CUDA KV requires a complete eager append-state plan with separate outputs",
+            )?;
+        geometry.funded_kv = Some(funding);
+        Ok(())
+    }
+
+    pub(crate) fn kv_commits_on_demand(&self) -> bool {
+        self.resident_plan
+            .as_ref()
+            .and_then(|plan| plan.eager.as_ref())
+            .is_some_and(|geometry| geometry.funded_kv.is_some())
+            || self.commits_on_demand()
     }
 
     pub(crate) fn supports_resident_stateless(&self) -> bool {
@@ -615,6 +641,10 @@ impl ResidentCandidate {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         let extents = Some(&extents);
+        let funded_outputs = geometry.funded_kv.as_ref().map(|funding| {
+            plan.invocation.allocate_funded_outputs(funding, &geometry.successors, extents)
+                .context("stage host-funded CUDA KV successors; the committed owner remains unchanged")
+        }).transpose()?;
         let uploaded = host_inputs
             .into_iter()
             .enumerate()
@@ -639,9 +669,12 @@ impl ResidentCandidate {
                     .with_context(|| format!("eager Device input '{name}' has no retained state"))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let mut outputs = (0..geometry.output_count)
-            .map(|slot| plan.invocation.allocate_output_buffer(slot, extents))
-            .collect::<nxrt_ep_api::Result<Vec<_>>>()?;
+        let mut outputs = match funded_outputs {
+            Some(outputs) => outputs,
+            None => (0..geometry.output_count)
+                .map(|slot| plan.invocation.allocate_output_buffer(slot, extents))
+                .collect::<nxrt_ep_api::Result<Vec<_>>>()?,
+        };
         plan.invocation
             .run_into(
                 &inputs,

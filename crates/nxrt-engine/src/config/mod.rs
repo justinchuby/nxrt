@@ -849,6 +849,10 @@ pub struct EngineConfig {
     /// Native decoder device override. `None` follows the execution provider in
     /// [`nxrt_ort::SessionOptions`], including `ONNX_GENAI_EP`.
     pub native_device: Option<crate::native_decode_device::NativeDecodeDevice>,
+    /// Opt in to separately owned, host-funded append KV on the strict CUDA
+    /// plugin. Requires managed lending and a resident text decoder.
+    #[cfg(feature = "native-cuda")]
+    pub native_cuda_funded_kv: bool,
     /// Varying ONNX port axes for device-owned KV on standard text generation.
     /// When set, package load requires a strict native plugin with a shared
     /// tensor allocator. Decoder port roles come from the package workflow.
@@ -1147,6 +1151,8 @@ impl Default for EngineConfig {
             #[cfg(feature = "native-backend")]
             fixed_pipeline: None,
             native_device: None,
+            #[cfg(feature = "native-cuda")]
+            native_cuda_funded_kv: false,
             #[cfg(feature = "native-backend")]
             native_shared_kv_axes: None,
             #[cfg(feature = "native-backend")]

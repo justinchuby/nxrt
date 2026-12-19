@@ -176,6 +176,23 @@ pub struct ResourceFunding {
     source: Arc<FundingInner>,
 }
 impl ResourceFunding {
+    /// Open a bounded Native mapped pool on this exact registered Device
+    /// source. Its receipt owner retains this holder until settlement.
+    pub fn open_cuda_mapped_pool(
+        &self,
+        factory: &crate::abi::cuda_plugin::CudaPluginFactoryHandle,
+        granules: usize,
+    ) -> Result<crate::abi::native_mapped_checkout::CudaHostFundedColdPool> {
+        crate::abi::native_mapped_checkout::CudaHostFundedColdPool::open_funded(
+            factory,
+            &self.source.manager,
+            &self.source.authority,
+            &self.source.holder,
+            granules,
+            Some(self.clone()),
+        )
+    }
+
     /// Compare physical books and process policy independently of model-domain
     /// and holder labels. This does not issue memory or prove allocation completion.
     pub fn shares_physical_authority(&self, other: &Self) -> bool {

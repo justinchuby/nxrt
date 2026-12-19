@@ -9,6 +9,7 @@ use nxrt_memory_governor::{
 };
 use std::{ffi::c_void, mem::size_of, sync::Arc};
 mod batch;
+pub(super) use batch::UnboundDenseBatch;
 #[cfg(test)]
 pub(super) use batch::tests::DenseFixture;
 pub use batch::{

@@ -759,6 +759,25 @@ impl ProcessMemoryManager {
         })
     }
 
+    /// Look up the live view of already registered physical books without
+    /// creating an authority or delegating process capacity.
+    pub fn registered_authority(
+        &self,
+        device: DeviceKey,
+        authority: crate::MemoryAuthorityId,
+    ) -> Option<RegisteredMemoryAuthority> {
+        let state = self.inner.lock_state();
+        let canonical = state.governed_authorities.get(&authority)?;
+        let record = state
+            .authority_views
+            .values()
+            .find(|record| record.id == canonical.id && record.registered.device() == device)?;
+        Some(RegisteredMemoryAuthority {
+            manager: self.inner.id,
+            record: Arc::clone(record),
+        })
+    }
+
     /// Register or recover the canonical manager authority for `governor`.
     ///
     /// Re-registering the same [`crate::MemoryAuthorityId`] returns the existing
