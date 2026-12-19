@@ -1094,6 +1094,59 @@ fn ml_float64_svm_rbf_uses_wide_distances_before_the_one_class_threshold() {
 
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_float64_probit_preserves_center_and_tails_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let probabilities = [1.0e-20f64, 0.5f64.next_down(), 0.5, 1.0f64.next_down()];
+    let shape = [probabilities.len(), 1];
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = add_val(&mut graph, "x", DataType::Float64, &shape);
+    let y = add_val(&mut graph, "y", DataType::Float32, &shape);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "LinearRegressor", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes.extend([
+        ("coefficients".into(), Attribute::Floats(vec![1.0])),
+        ("post_transform".into(), Attribute::String("PROBIT".into())),
+    ]);
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        compiled_qnn_backend(session.graph().nodes().values().next().unwrap()),
+        Some(backend)
+    );
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        shape.to_vec(),
+        &probabilities.map(f64::to_le_bytes).concat(),
+    )
+    .unwrap();
+    let outputs = session.run(&[("x", &x)]).unwrap();
+    let actual = outputs[0].to_vec_f32();
+    assert!(actual[1] < 0.0 && actual[3].is_finite());
+    for (got, probability) in actual.into_iter().zip(probabilities) {
+        let expected = nxrt_ep_ops::score_transform::probit(probability) as f32;
+        assert!(
+            (got - expected).abs() <= 2e-6 * expected.abs(),
+            "{got} != {expected}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
 fn ml_linear_regressor_converts_and_runs_without_host_fallback_on_adreno() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::{InferenceSession, Tensor};

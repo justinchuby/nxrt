@@ -147,14 +147,15 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         x = lower.internal_op("Reshape", vec![x], dtype, width, Vec::new());
     }
     if data_type == QNN_DATATYPE_FLOAT_64 {
-        if !matches!(transform, Transform::None | Transform::Logistic) && !one_class {
-            return Err(unsupported(
-                "Float64 regression on Adreno supports NONE, LOGISTIC, or a one-class threshold; choose another provider for this Float64 score transform".into(),
-            ));
-        }
         let supports = support.as_ref().map_or(0, |model| model.supports);
+        let reduction =
+            if !one_class && matches!(transform, Transform::Softmax | Transform::SoftmaxZero) {
+                targets as usize
+            } else {
+                0
+            };
         const MAX_ORDERED_TERMS: usize = 512;
-        if features.saturating_add(supports) > MAX_ORDERED_TERMS
+        if features.saturating_add(supports).saturating_add(reduction) > MAX_ORDERED_TERMS
             || !fits_buffer(&[batch, targets.max(supports as u32)], 8)
         {
             return Err(unsupported(format!(
@@ -214,6 +215,15 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         } else if matches!(transform, Transform::Logistic) {
             let values = wide_logistic_to_f32(&mut lower, score, false);
             lower.emit("Reshape", vec![values], y, Vec::new());
+        } else if matches!(transform, Transform::Softmax | Transform::SoftmaxZero) {
+            wide_softmax_to_f32(
+                &mut lower,
+                score,
+                y,
+                matches!(transform, Transform::SoftmaxZero),
+            );
+        } else if matches!(transform, Transform::Probit) {
+            lower.wide_probit(score, y)?;
         } else {
             lower.emit("Cast", vec![score], y, Vec::new());
         }
@@ -538,6 +548,138 @@ pub(super) fn wide_logistic_to_f32(
         columns,
         Vec::new(),
     )
+}
+
+fn wide_softmax_to_f32(
+    lower: &mut ScoreOps<'_>,
+    score: LoweredTensor,
+    output: LoweredTensor,
+    mask_zero: bool,
+) {
+    let columns = score.dims()[1];
+    let wide = QNN_DATATYPE_FLOAT_64;
+    let narrow = QNN_DATATYPE_FLOAT_32;
+    let inf = wide_table(lower, "wide_softmax_inf", 1, [f64::INFINITY]);
+    let zero = wide_table(lower, "wide_softmax_zero", 1, [0.0]);
+    let logits = if mask_zero {
+        let epsilon = wide_table(
+            lower,
+            "wide_softmax_cutoff",
+            1,
+            [nxrt_ep_ops::score_transform::SOFTMAX_ZERO_EPSILON],
+        );
+        let abs = lower.internal_op(
+            "ElementWiseAbs",
+            vec![score.clone()],
+            wide,
+            columns,
+            Vec::new(),
+        );
+        let masked = lower.internal_op(
+            "ElementWiseLessEqual",
+            vec![abs, epsilon],
+            QNN_DATATYPE_BOOL_8,
+            columns,
+            Vec::new(),
+        );
+        let neg_inf = wide_table(lower, "wide_softmax_masked", 1, [f64::NEG_INFINITY]);
+        lower.internal_op(
+            "ElementWiseSelect",
+            vec![masked, neg_inf, score.clone()],
+            wide,
+            columns,
+            Vec::new(),
+        )
+    } else {
+        score.clone()
+    };
+
+    // A row containing NaN, +Inf, or no finite active score yields all NaNs.
+    // Mark NaNs explicitly so the result does not depend on QAIRT's ReduceMax NaN policy.
+    let nan_mask = lower.internal_op(
+        "ElementWiseNotEqual",
+        vec![score.clone(), score],
+        QNN_DATATYPE_BOOL_8,
+        columns,
+        Vec::new(),
+    );
+    let for_maximum = lower.internal_op(
+        "ElementWiseSelect",
+        vec![nan_mask, inf.clone(), logits.clone()],
+        wide,
+        columns,
+        Vec::new(),
+    );
+    let max = lower.internal_op(
+        "ReduceMax",
+        vec![for_maximum],
+        wide,
+        1,
+        super::ml_scores::reduce_axis(1),
+    );
+    let max_abs = lower.internal_op("ElementWiseAbs", vec![max.clone()], wide, 1, Vec::new());
+    let valid = lower.compare("ElementWiseLess", max_abs, inf);
+    let max = lower.internal_op(
+        "ElementWiseSelect",
+        vec![valid.clone(), max, zero.clone()],
+        wide,
+        1,
+        Vec::new(),
+    );
+    let logits = lower.internal_op(
+        "ElementWiseSelect",
+        vec![valid.clone(), logits, zero],
+        wide,
+        columns,
+        Vec::new(),
+    );
+    let shifted = lower.internal_op(
+        "ElementWiseSubtract",
+        vec![logits, max],
+        wide,
+        columns,
+        Vec::new(),
+    );
+    let terms = lower.internal_op("ElementWiseExp", vec![shifted], wide, columns, Vec::new());
+    let mut denominator = None;
+    for column in 0..columns {
+        let index = LoweredTensor::StaticConstant {
+            name: lower.name(&format!("wide_softmax_column_{column}")),
+            data_type: QNN_DATATYPE_INT_32,
+            dims: vec![1],
+            quant: QuantEncoding::None,
+            bytes: (column as i32).to_le_bytes().to_vec(),
+        };
+        let term = lower.internal_op(
+            "Gather",
+            vec![terms.clone(), index],
+            wide,
+            1,
+            vec![QnnParamSpec::ScalarI32 {
+                name: "axis",
+                value: 1,
+            }],
+        );
+        denominator = Some(match denominator {
+            Some(sum) => lower.internal_op("ElementWiseAdd", vec![sum, term], wide, 1, Vec::new()),
+            None => term,
+        });
+    }
+    let normalized = lower.internal_op(
+        "ElementWiseDivide",
+        vec![terms, denominator.expect("nonempty regression targets")],
+        wide,
+        columns,
+        Vec::new(),
+    );
+    let normalized = lower.internal_op("Cast", vec![normalized], narrow, columns, Vec::new());
+    let nan = lower.constant("wide_softmax_invalid".into(), 1, [f64::NAN]);
+    lower.emit(
+        "ElementWiseSelect",
+        vec![valid, normalized, nan],
+        output,
+        Vec::new(),
+    );
 }
 
 fn projection_constant(

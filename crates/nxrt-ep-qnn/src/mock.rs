@@ -1106,27 +1106,32 @@ unsafe extern "C" fn mock_graph_execute(
             }
             "ElementWiseSelect"
                 if int_values.contains_key(&op.input_names[0])
-                    && op.input_names[1..]
+                    && (op.input_names[1..]
                         .iter()
-                        .all(|name| values.contains_key(name)) =>
+                        .all(|name| values.contains_key(name))
+                        || op.input_names[1..]
+                            .iter()
+                            .all(|name| wide_values.contains_key(name))) =>
             {
-                let mask = &int_values[&op.input_names[0]];
-                let yes = &values[&op.input_names[1]];
-                let no = &values[&op.input_names[2]];
-                let d = &g.tensors[&op.output_names[0]].dims;
-                let offset = |index, shape| broadcast_offset(index, shape, d);
-                let mask_dims = &g.tensors[&op.input_names[0]].dims;
-                let out = (0..d.iter().map(|&x| x as usize).product())
-                    .map(|i| {
-                        if mask[offset(i, mask_dims)] != 0 {
-                            yes[offset(i, &shapes[&op.input_names[1]])]
-                        } else {
-                            no[offset(i, &shapes[&op.input_names[2]])]
-                        }
-                    })
-                    .collect();
-                values.insert(op.output_names[0].clone(), out);
-                shapes.insert(op.output_names[0].clone(), d.clone());
+                let mask = &op.input_names[0];
+                let yes = &op.input_names[1];
+                let no = &op.input_names[2];
+                let output = &op.output_names[0];
+                let dims = &g.tensors[output].dims;
+                let mask = (int_values[mask].as_slice(), g.tensors[mask].dims.as_slice());
+                if let (Some(a), Some(b)) = (wide_values.get(yes), wide_values.get(no)) {
+                    let out = broadcast_select(mask, (a, &shapes[yes]), (b, &shapes[no]), dims);
+                    wide_values.insert(output.clone(), out);
+                } else {
+                    let out = broadcast_select(
+                        mask,
+                        (&values[yes], &shapes[yes]),
+                        (&values[no], &shapes[no]),
+                        dims,
+                    );
+                    values.insert(output.clone(), out);
+                }
+                shapes.insert(output.clone(), dims.clone());
             }
             "Gather" if int_values.contains_key(&op.input_names[1]) => {
                 let input = &op.input_names[0];
@@ -1305,7 +1310,11 @@ unsafe extern "C" fn mock_graph_execute(
                 wide_values.insert(output.clone(), out);
                 shapes.insert(output.clone(), dims.clone());
             }
-            "ElementWiseExp" | "Tanh" | "ElementWiseAbs"
+            "ElementWiseExp"
+            | "Tanh"
+            | "ElementWiseAbs"
+            | "ElementWiseLog"
+            | "ElementWiseSquareRoot"
                 if g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_64 =>
             {
                 let input = &op.input_names[0];
@@ -1313,6 +1322,8 @@ unsafe extern "C" fn mock_graph_execute(
                 let apply: fn(f64) -> f64 = match op.op_type.as_str() {
                     "ElementWiseExp" => f64::exp,
                     "ElementWiseAbs" => f64::abs,
+                    "ElementWiseLog" => f64::ln,
+                    "ElementWiseSquareRoot" => f64::sqrt,
                     _ => f64::tanh,
                 };
                 let out = wide_values[input].iter().copied().map(apply).collect();
@@ -1403,6 +1414,23 @@ unsafe extern "C" fn mock_graph_execute(
                     .collect();
                 values.insert(output.clone(), result);
                 shapes.insert(output.clone(), shapes[input].clone());
+            }
+            "ReduceMax" if g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_64 => {
+                let input = &op.input_names[0];
+                let output = &op.output_names[0];
+                let [rows, width] = *shapes[input].as_slice() else {
+                    return MOCK_ERR_INVALID_ARG;
+                };
+                let dims = &g.tensors[output].dims;
+                if width == 0 || op.reduce_axes != [1] || dims != &[rows, 1] {
+                    return MOCK_ERR_INVALID_ARG;
+                }
+                let reduced = wide_values[input]
+                    .chunks_exact(width as usize)
+                    .map(|row| row.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+                    .collect();
+                wide_values.insert(output.clone(), reduced);
+                shapes.insert(output.clone(), dims.clone());
             }
             "ReduceMax" | "ReduceSum" | "ReduceMean" => {
                 let mean = op.op_type == "ReduceMean";
@@ -1814,6 +1842,23 @@ fn broadcast_offset(mut index: usize, shape: &[u32], output: &[u32]) -> usize {
         index /= output_dim;
     }
     offset
+}
+
+fn broadcast_select<T: Copy>(
+    (mask, mask_shape): (&[i64], &[u32]),
+    (yes, yes_shape): (&[T], &[u32]),
+    (no, no_shape): (&[T], &[u32]),
+    output: &[u32],
+) -> Vec<T> {
+    (0..output.iter().map(|&d| d as usize).product())
+        .map(|i| {
+            if mask[broadcast_offset(i, mask_shape, output)] != 0 {
+                yes[broadcast_offset(i, yes_shape, output)]
+            } else {
+                no[broadcast_offset(i, no_shape, output)]
+            }
+        })
+        .collect()
 }
 
 fn pointwise_compare<T: PartialOrd>(
@@ -4326,6 +4371,109 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_float64_softmax_preserves_wide_logits_mask_cutoff_and_invalid_rows() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let cutoff = nxrt_ep_ops::score_transform::SOFTMAX_ZERO_EPSILON;
+        for (transform, width, values, coefficients, bias) in [
+            (
+                "SOFTMAX",
+                1,
+                vec![2.0f64.powi(30), -2.0f64.powi(30)],
+                vec![1.0, 1.0, 0.0],
+                vec![0.0, 1.0, 0.0],
+            ),
+            (
+                "SOFTMAX_ZERO",
+                3,
+                vec![
+                    -1000.0,
+                    -1001.0,
+                    cutoff,
+                    -1000.0,
+                    -1001.0,
+                    cutoff.next_up(),
+                    0.0,
+                    -0.0,
+                    cutoff,
+                ],
+                vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                vec![0.0; 3],
+            ),
+            (
+                "SOFTMAX",
+                1,
+                vec![1.0],
+                vec![1.0, 1.0, 0.0],
+                vec![0.0, f32::NAN, 1.0],
+            ),
+            (
+                "SOFTMAX_ZERO",
+                1,
+                vec![1.0],
+                vec![1.0, 1.0, 0.0],
+                vec![0.0, f32::INFINITY, 0.0],
+            ),
+        ] {
+            let rows = values.len() / width;
+            let mut graph = Graph::new();
+            graph.set_opset_import("ai.onnx.ml", 1);
+            let x = add_val(&mut graph, "x", DataType::Float64, &[rows, width]);
+            let y = add_val(&mut graph, "y", DataType::Float32, &[rows, 3]);
+            graph.set_inputs(vec![x]);
+            graph.set_outputs(vec![y]);
+            let mut node = Node::new(NodeId(0), "LinearRegressor", vec![Some(x)], vec![y]);
+            node.set_domain("ai.onnx.ml");
+            node.attributes.extend([
+                ("targets".into(), Attribute::Int(3)),
+                ("coefficients".into(), Attribute::Floats(coefficients)),
+                ("intercepts".into(), Attribute::Floats(bias)),
+                ("post_transform".into(), Attribute::String(transform.into())),
+            ]);
+            graph.insert_node(node);
+            let bytes: Vec<_> = values.into_iter().flat_map(f64::to_le_bytes).collect();
+            let input = Tensor::from_raw(DataType::Float64, vec![rows, width], &bytes).unwrap();
+            let expected = InferenceSession::builder()
+                .model_graph(graph.clone(), Default::default())
+                .option("opset_conversion", "off")
+                .build()
+                .unwrap()
+                .run(&[("x", &input)])
+                .unwrap();
+            let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+            let mut qnn = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(qnn.graph().opset_import("ai.onnx.ml"), Some(5));
+            assert!(qnn.execution_provider_fallback_report().is_none());
+            assert_eq!(
+                crate::compiled_qnn_backend(qnn.graph().nodes().values().next().unwrap()),
+                Some(QnnBackendKind::Gpu)
+            );
+            let actual = qnn.run(&[("x", &input)]).unwrap();
+            assert_eq!(actual[0].shape, expected[0].shape);
+            for (got, want) in actual[0]
+                .to_vec_f32()
+                .into_iter()
+                .zip(expected[0].to_vec_f32())
+            {
+                assert!(
+                    got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                    "{transform}: {got} != {want}"
+                );
+            }
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
     fn ml_regression_converts_and_runs_without_narrowing_on_adreno() {
         use nxrt_session::{InferenceSession, Tensor};
 
@@ -4490,22 +4638,7 @@ mod tests {
                 ("intercepts", Attribute::Floats(vec![0.5])),
             ],
         );
-        let mut nonlinear = linear.clone();
-        let linear_id = nonlinear.nodes().values().next().unwrap().id();
-        nonlinear
-            .node_mut(linear_id)
-            .attributes_mut()
-            .insert("post_transform".into(), Attribute::String("SOFTMAX".into()));
-        let (runtime, _) = mock_runtime(QnnConfig::gpu(), false, false, false);
-        let error = crate::lowering::lower_graph_candidates(&runtime, &nonlinear, None)
-            .into_values()
-            .next()
-            .unwrap()
-            .expect_err("Float64 scores must not be narrowed before a regression transform");
-        assert!(
-            error.to_string().contains("this Float64 score transform"),
-            "{error}"
-        );
+        let linear_id = linear.nodes().values().next().unwrap().id();
         let mut logistic = linear.clone();
         logistic.node_mut(linear_id).attributes_mut().insert(
             "post_transform".into(),
@@ -4697,6 +4830,73 @@ mod tests {
                 .contains("32-bit support-response buffers"),
             "{error}"
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_float64_probit_preserves_center_tails_and_endpoints_on_adreno() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let values = [
+            f64::NAN,
+            -0.5,
+            -0.0,
+            f64::from_bits(1),
+            1.0e-20,
+            0.001,
+            0.5f64.next_down(),
+            0.5,
+            0.5f64.next_up(),
+            1.0f64.next_down(),
+            1.0,
+            1.0f64.next_up(),
+        ];
+        let [rows, width] = [values.len(), 1];
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = add_val(&mut graph, "x", DataType::Float64, &[rows, width]);
+        let y = add_val(&mut graph, "y", DataType::Float32, &[rows, width]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "LinearRegressor", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes.extend([
+            ("coefficients".into(), Attribute::Floats(vec![1.0])),
+            ("post_transform".into(), Attribute::String("PROBIT".into())),
+        ]);
+        graph.insert_node(node);
+        let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+        let mut qnn = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                QnnSharedContext::new(runtime).unwrap(),
+                None,
+            )))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(qnn.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(qnn.execution_provider_fallback_report().is_none());
+        assert_eq!(
+            crate::compiled_qnn_backend(qnn.graph().nodes().values().next().unwrap()),
+            Some(QnnBackendKind::Gpu)
+        );
+        let x = Tensor::from_raw(
+            DataType::Float64,
+            vec![rows, width],
+            &values.map(f64::to_le_bytes).concat(),
+        )
+        .unwrap();
+        let actual = qnn.run(&[("x", &x)]).unwrap()[0].to_vec_f32();
+        assert_eq!(actual.len(), values.len());
+        for (probability, got) in values.into_iter().zip(actual) {
+            let want = nxrt_ep_ops::score_transform::probit(probability) as f32;
+            assert!(
+                got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                "PROBIT({probability:?}) = {got:?}, expected {want:?}"
+            );
+        }
+        assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
     }
 
     #[test]

@@ -9,7 +9,8 @@ use super::{LoweredQnnOp, LoweredTensor, QnnParamSpec, RuntimeCheck};
 use crate::config::QnnBackendKind;
 use crate::error::{QnnError, Result};
 use crate::ffi::{
-    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_16, QNN_DATATYPE_FLOAT_32, Qnn_DataType_t,
+    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_16, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_FLOAT_64,
+    Qnn_DataType_t,
 };
 use crate::shared_context::QuantEncoding;
 
@@ -66,6 +67,7 @@ impl<'a> ScoreOps<'a> {
             Transform::Probit => {
                 let result = ml_probit::lower(
                     &mut ProbitQnn {
+                        dtype: self.data_type,
                         builder: self,
                         constants: 0,
                     },
@@ -88,6 +90,19 @@ impl<'a> ScoreOps<'a> {
                 last.outputs[0] = output;
             }
         }
+        Ok(())
+    }
+
+    pub fn wide_probit(&mut self, score: LoweredTensor, output: LoweredTensor) -> Result<()> {
+        let quantile = ml_probit::lower_wide(
+            &mut ProbitQnn {
+                dtype: QNN_DATATYPE_FLOAT_64,
+                builder: self,
+                constants: 0,
+            },
+            &score,
+        )?;
+        self.emit("Cast", vec![quantile], output, Vec::new());
         Ok(())
     }
 
@@ -329,6 +344,7 @@ fn softmax_parameters() -> Vec<QnnParamSpec> {
 
 struct ProbitQnn<'b, 'node> {
     builder: &'b mut ScoreOps<'node>,
+    dtype: Qnn_DataType_t,
     constants: usize,
 }
 
@@ -347,14 +363,19 @@ impl ProbitQnn<'_, '_> {
     }
 }
 
-impl ml_probit::Builder for ProbitQnn<'_, '_> {
+impl<Scalar: Into<f64>> ml_probit::Builder<Scalar> for ProbitQnn<'_, '_> {
     type Value = LoweredTensor;
     type Error = QnnError;
 
-    fn constant(&mut self, value: f32) -> Result<LoweredTensor> {
+    fn constant(&mut self, value: Scalar) -> Result<LoweredTensor> {
         let name = format!("probit_constant_{}", self.constants);
         self.constants += 1;
-        Ok(self.builder.constant(name, 1, [f64::from(value)]))
+        let value = value.into();
+        Ok(if self.dtype == QNN_DATATYPE_FLOAT_64 {
+            super::ml_linear::wide_table(self.builder, &name, 1, [value])
+        } else {
+            self.builder.constant(name, 1, [value])
+        })
     }
 
     fn unary(&mut self, op: Unary, input: &LoweredTensor) -> Result<LoweredTensor> {
@@ -362,7 +383,7 @@ impl ml_probit::Builder for ProbitQnn<'_, '_> {
             Unary::Log => "ElementWiseLog",
             Unary::Sqrt => "ElementWiseSquareRoot",
         };
-        Ok(self.emit(name, self.builder.data_type, vec![input.clone()]))
+        Ok(self.emit(name, self.dtype, vec![input.clone()]))
     }
 
     fn binary(
@@ -372,10 +393,10 @@ impl ml_probit::Builder for ProbitQnn<'_, '_> {
         right: &LoweredTensor,
     ) -> Result<LoweredTensor> {
         let (name, dtype) = match op {
-            Binary::Add => ("ElementWiseAdd", self.builder.data_type),
-            Binary::Sub => ("ElementWiseSubtract", self.builder.data_type),
-            Binary::Mul => ("ElementWiseMultiply", self.builder.data_type),
-            Binary::Div => ("ElementWiseDivide", self.builder.data_type),
+            Binary::Add => ("ElementWiseAdd", self.dtype),
+            Binary::Sub => ("ElementWiseSubtract", self.dtype),
+            Binary::Mul => ("ElementWiseMultiply", self.dtype),
+            Binary::Div => ("ElementWiseDivide", self.dtype),
             Binary::Less => ("ElementWiseLess", QNN_DATATYPE_BOOL_8),
             Binary::Equal => ("ElementWiseEqual", QNN_DATATYPE_BOOL_8),
         };
@@ -390,7 +411,7 @@ impl ml_probit::Builder for ProbitQnn<'_, '_> {
     ) -> Result<LoweredTensor> {
         Ok(self.emit(
             "ElementWiseSelect",
-            self.builder.data_type,
+            self.dtype,
             vec![condition.clone(), yes.clone(), no.clone()],
         ))
     }

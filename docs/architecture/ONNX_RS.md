@@ -1217,9 +1217,12 @@ QNN lowers static `LinearRegressor` and `SVMRegressor` on Adreno in
 user-provided precision mode. Float32, Int32, and Int64 inputs use Float32
 projection and score transforms. Float64 inputs use ordered Float64
 projections, all four SVM support-vector kernels, one-class thresholds,
-and `LOGISTIC`, within a 512-term feature/support budget and subject to
-QAIRT validation. Float64 `SOFTMAX`, `SOFTMAX_ZERO`, and `PROBIT` regression
-transforms are not claimed. For the Float32 path,
+and `LOGISTIC`, `SOFTMAX`, `SOFTMAX_ZERO`, or `PROBIT`, within a 512-term
+feature/support/ordered-reduction budget and subject to QAIRT validation.
+Softmax keeps its logits, cutoff, exponential, and ordered denominator in
+Float64, and reports invalid rows as NaNs. Probit retains the Float64
+inverse-normal approximation through the last cast, including the center
+and tails. For the Float32 path,
 support-vector kernels compute each `LINEAR`,
 `POLY`, `RBF`, or `SIGMOID` response before applying its coefficient. RBF
 reduces squared feature differences rather than expanding squared norms.
