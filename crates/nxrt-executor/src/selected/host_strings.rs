@@ -1,7 +1,7 @@
 //! Native host-only execution for kernels consuming managed string tensors.
 
 use super::*;
-use nxrt_ep_api::{HostKernelData, HostKernelInput, HostStringInput};
+use nxrt_ep_api::{HostKernelData, HostKernelInput, HostKernelOutput, HostStringInput};
 use nxrt_ir::{checked_expected_bytes, compute_contiguous_strides};
 
 use super::geometry::{gather_view, view_bounds};
@@ -184,55 +184,61 @@ impl Executor {
             .copied()
             .collect::<smallvec::SmallVec<[_; 2]>>();
         for (value, output) in slots.into_iter().zip(outputs) {
-            let dtype = match &output.data {
-                HostKernelData::Strings(_) => DataType::String,
-                HostKernelData::Raw { dtype, .. } if *dtype != DataType::String => *dtype,
-                HostKernelData::Raw { .. } => {
-                    return Err(fail("kernel returned raw bytes for tensor(string)").into());
-                }
-            };
-            let declared = self.value_dtypes[&value];
-            if declared != dtype {
-                return Err(EpError::KernelFailed(format!(
-                    "{op}: output value#{} is {dtype:?}, but the graph declares {declared:?}",
-                    value.0
-                ))
-                .into());
+            self.store_managed_host_output(&op, value, output, resolved, external)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn store_managed_host_output(
+        &mut self,
+        op: &str,
+        value: ValueId,
+        output: HostKernelOutput,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
+        external: &ExternalBindings<'_>,
+    ) -> Result<()> {
+        let fail = |detail| EpError::KernelFailed(format!("{op}: {detail}"));
+        let dtype = match &output.data {
+            HostKernelData::Strings(_) => DataType::String,
+            HostKernelData::Raw { dtype, .. } if *dtype != DataType::String => *dtype,
+            HostKernelData::Raw { .. } => {
+                return Err(fail("kernel returned raw bytes for tensor(string)").into());
             }
-            if let Some(shape) = self.value_shapes.get(&value).and_then(Option::as_ref)
-                && (shape.len() != output.shape.len()
-                    || shape.iter().zip(&output.shape).any(
-                        |(dim, actual)| matches!(dim, Dim::Static(declared) if declared != actual),
-                    ))
-            {
-                return Err(EpError::KernelFailed(format!(
-                    "{op}: output value#{} has shape {:?}, but the graph declares {shape:?}",
-                    value.0, output.shape
+        };
+        let declared = self.value_dtypes[&value];
+        if declared != dtype {
+            return Err(EpError::KernelFailed(format!(
+                "{op}: output value#{} is {dtype:?}, but the graph declares {declared:?}",
+                value.0
+            ))
+            .into());
+        }
+        if let Some(shape) = self.value_shapes.get(&value).and_then(Option::as_ref)
+            && (shape.len() != output.shape.len()
+                || shape.iter().zip(&output.shape).any(
+                    |(dim, actual)| matches!(dim, Dim::Static(declared) if declared != actual),
                 ))
-                .into());
+        {
+            return Err(EpError::KernelFailed(format!(
+                "{op}: output value#{} has shape {:?}, but the graph declares {shape:?}",
+                value.0, output.shape
+            ))
+            .into());
+        }
+        match output.data {
+            HostKernelData::Strings(strings) => {
+                if external.outputs.contains_key(&value) {
+                    return Err(fail("tensor(string) cannot bind a raw external output; use the returned host tensor").into());
+                }
+                let tensor = Tensor::from_strings(output.shape, strings)?;
+                resolved.insert(value, tensor.shape.clone());
+                self.string_values.insert(value, tensor);
             }
-            match output.data {
-                HostKernelData::Strings(strings) => {
-                    if external.outputs.contains_key(&value) {
-                        return Err(fail("tensor(string) cannot bind a raw external output; use the returned host tensor").into());
-                    }
-                    let tensor = Tensor::from_strings(output.shape, strings)?;
-                    resolved.insert(value, tensor.shape.clone());
-                    self.string_values.insert(value, tensor);
+            HostKernelData::Raw { bytes, .. } => {
+                if checked_expected_bytes(dtype, &output.shape) != Some(bytes.len()) {
+                    return Err(fail("native host kernel returned a byte count incompatible with its dtype and shape").into());
                 }
-                HostKernelData::Raw { bytes, .. } => {
-                    if checked_expected_bytes(dtype, &output.shape) != Some(bytes.len()) {
-                        return Err(fail("native host kernel returned a byte count incompatible with its dtype and shape").into());
-                    }
-                    self.store_output_bytes(
-                        value,
-                        dtype,
-                        output.shape,
-                        &bytes,
-                        resolved,
-                        external,
-                    )?;
-                }
+                self.store_output_bytes(value, dtype, output.shape, &bytes, resolved, external)?;
             }
         }
         Ok(())

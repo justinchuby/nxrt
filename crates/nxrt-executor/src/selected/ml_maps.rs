@@ -1,5 +1,5 @@
 use super::*;
-use nxrt_ir::ml_maps::Labels;
+use nxrt_ir::ml_maps::{CastMap, Labels};
 use nxrt_ir::onnx::type_proto::Value as OnnxType;
 use nxrt_tensor::map_sequence::{MapKeys, MapSequence};
 
@@ -33,6 +33,42 @@ pub(super) fn float_map_key_dtype(value: &nxrt_ir::Value) -> Option<DataType> {
 }
 
 impl Executor {
+    pub(super) fn exec_cast_map(
+        &mut self,
+        node_id: NodeId,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
+        external: &ExternalBindings<'_>,
+    ) -> Result<()> {
+        let fail = |reason| RuntimeError::SequenceOp {
+            op: "CastMap".into(),
+            reason,
+        };
+        let node = self.graph.node(node_id);
+        let spec = CastMap::parse(node).map_err(fail)?;
+        let ([Some(input)], [Some(output)]) = (node.inputs(), node.outputs()) else {
+            return Err(fail("bind one map input and one tensor output".into()));
+        };
+        let map = external.map_input(*input).ok_or_else(|| {
+            fail(format!(
+                "map value#{} is missing; bind it via run_outputs_with_maps",
+                input.0
+            ))
+        })?;
+        let MapKeys::Int64(keys) = map.keys() else {
+            return Err(fail("CastMap requires Int64 map keys".into()));
+        };
+        let mut values = nxrt_ep_ops::ml_maps::cast_float_map(spec, keys, map.values())?;
+        // Honor the schema's documented vector shape when the model declares
+        // it, otherwise retain the legacy runtime's one-row tensor convention.
+        if self.value_shapes[output]
+            .as_ref()
+            .is_some_and(|shape| shape.len() == 1)
+        {
+            values.shape.remove(0);
+        }
+        self.store_managed_host_output("CastMap", *output, values, resolved, external)
+    }
+
     pub(super) fn exec_zip_map(
         &mut self,
         node_id: NodeId,

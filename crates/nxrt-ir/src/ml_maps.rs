@@ -5,6 +5,89 @@ use crate::{Attribute, DataType, Node};
 pub const DOMAIN: &str = "ai.onnx.ml";
 pub const ZIP_MAP: &str = "ZipMap";
 pub const DICT_VECTORIZER: &str = "DictVectorizer";
+pub const CAST_MAP: &str = "CastMap";
+
+#[derive(Clone, Copy)]
+pub enum MapCastTarget {
+    Float32,
+    Int64,
+    String,
+}
+
+impl MapCastTarget {
+    pub fn dtype(self) -> DataType {
+        match self {
+            Self::Float32 => DataType::Float32,
+            Self::Int64 => DataType::Int64,
+            Self::String => DataType::String,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct CastMap {
+    pub target: MapCastTarget,
+    /// The output width in sparse mode; `None` means dense in sorted key order.
+    pub sparse_width: Option<usize>,
+}
+
+impl CastMap {
+    pub fn parse(node: &Node) -> Result<Self, String> {
+        check_node(node, CAST_MAP)?;
+        let mut target = MapCastTarget::Float32;
+        let mut sparse = false;
+        let mut max_map = 1;
+        for (name, attr) in &node.attributes {
+            match (name.as_str(), attr) {
+                ("cast_to", Attribute::String(value)) => {
+                    target = match value.as_slice() {
+                        b"TO_FLOAT" => MapCastTarget::Float32,
+                        b"TO_INT64" => MapCastTarget::Int64,
+                        b"TO_STRING" => MapCastTarget::String,
+                        _ => return Err("cast_to must be TO_FLOAT, TO_INT64, or TO_STRING".into()),
+                    };
+                }
+                ("map_form", Attribute::String(value)) => {
+                    sparse = match value.as_slice() {
+                        b"DENSE" => false,
+                        b"SPARSE" => true,
+                        _ => return Err("map_form must be DENSE or SPARSE".into()),
+                    };
+                }
+                ("max_map", Attribute::Int(value)) => max_map = *value,
+                _ => {
+                    return Err(format!(
+                        "invalid CastMap attribute '{name}'; use cast_to, map_form, or max_map with its declared type"
+                    ));
+                }
+            }
+        }
+        let sparse_width =
+            sparse
+                .then(|| {
+                    usize::try_from(max_map).map_err(|_| {
+                format!("SPARSE max_map={max_map} must be a nonnegative representable output width")
+            })
+                })
+                .transpose()?;
+        Ok(Self {
+            target,
+            sparse_width,
+        })
+    }
+}
+
+fn check_node(node: &Node, op: &str) -> Result<(), String> {
+    if node.domain() != DOMAIN
+        || node.op_type != op
+        || !node.overload.is_empty()
+        || !matches!(node.inputs(), [Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
+    {
+        return Err(format!("bind one input and one output to standard {op}"));
+    }
+    Ok(())
+}
 
 pub enum Labels<'a> {
     Ints(&'a [i64]),
@@ -32,14 +115,7 @@ impl<'a> Labels<'a> {
     }
 
     fn parse(node: &'a Node, op: &str, ints: &str, strings: &str) -> Result<Self, String> {
-        if node.domain() != DOMAIN
-            || node.op_type != op
-            || !node.overload.is_empty()
-            || !matches!(node.inputs(), [Some(_)])
-            || !matches!(node.outputs(), [Some(_)])
-        {
-            return Err(format!("bind one input and one output to standard {op}"));
-        }
+        check_node(node, op)?;
         let mut labels = None;
         for (name, value) in &node.attributes {
             let next = match (name.as_str(), value) {

@@ -108,6 +108,28 @@ fn dict_vectorizer(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
+fn cast_map(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail: String| ShapeInferError::Invalid {
+        op: "CastMap".into(),
+        detail,
+    };
+    let spec = nxrt_ir::ml_maps::CastMap::parse(ctx.node).map_err(invalid)?;
+    if let Some(input) = ctx.input_value_type(0)
+        && !matches!(
+            input,
+            ValueType::Map(DataType::Int64, value)
+                if value.as_tensor().is_some_and(|tensor| matches!(tensor.dtype, DataType::Float32 | DataType::String))
+        )
+    {
+        return Err(invalid(
+            "bind a map with Int64 keys and Float32 or String values".into(),
+        ));
+    }
+    // The schema specifies the dtype but leaves shape inference to the consumer.
+    ctx.set_output_dtype(0, spec.target.dtype());
+    Ok(())
+}
+
 fn tree_ensemble(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let Some(input) = ctx.input_type(0) else {
         return Ok(());
@@ -477,6 +499,7 @@ pub fn register(reg: &mut InferenceRegistry) {
     const DEFAULT: &str = "";
     reg.register(ML, "ArrayFeatureExtractor", 1, array_feature_extractor);
     reg.register(ML, "Binarizer", 1, same_type);
+    reg.register(ML, "CastMap", 1, cast_map);
     reg.register(ML, "CategoryMapper", 1, category_mapper);
     reg.register(ML, "DictVectorizer", 1, dict_vectorizer);
     reg.register(ML, "FeatureVectorizer", 1, feature_vectorizer);

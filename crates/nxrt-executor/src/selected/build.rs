@@ -1723,6 +1723,7 @@ impl Executor {
             let node = graph.node(nid);
             let first = node.inputs().first().copied().flatten();
             let vectorizer = is_dict_vectorizer(&node.op_type, node.domain());
+            let cast = is_cast_map(&node.op_type, node.domain());
             let fail = |reason| RuntimeError::SequenceOp {
                 op: node.op_type.clone(),
                 reason,
@@ -1730,10 +1731,10 @@ impl Executor {
             for (slot, &input) in node.inputs().iter().enumerate() {
                 if let Some(input) = input
                     && facts.maps.contains(&input)
-                    && !(slot == 0 && vectorizer)
+                    && !(slot == 0 && (vectorizer || cast))
                 {
                     return Err(fail(format!(
-                        "map value#{} supports only DictVectorizer as a consumer; consume it there or return it via run_outputs_with_maps",
+                        "map value#{} supports only DictVectorizer and CastMap as consumers; use one of those operators or return it via run_outputs_with_maps",
                         input.0
                     )));
                 }
@@ -1759,6 +1760,17 @@ impl Executor {
                 if !first.is_some_and(|input| facts.maps.contains(&input)) {
                     return Err(fail(
                         "declare a Float32 map as a graph input and bind it via run_outputs_with_maps".into(),
+                    ));
+                }
+            }
+            if cast {
+                nxrt_ir::ml_maps::CastMap::parse(node).map_err(fail)?;
+                let keys = first
+                    .filter(|input| facts.maps.contains(input))
+                    .and_then(|input| super::ml_maps::float_map_key_dtype(graph.value(input)));
+                if keys != Some(DataType::Int64) {
+                    return Err(fail(
+                        "bind a declared map(int64, float) via run_outputs_with_maps".into(),
                     ));
                 }
             }

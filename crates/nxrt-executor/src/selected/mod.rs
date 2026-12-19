@@ -769,9 +769,14 @@ fn is_dict_vectorizer(op_type: &str, domain: &str) -> bool {
     op_type == nxrt_ir::ml_maps::DICT_VECTORIZER && domain == nxrt_ir::ml_maps::DOMAIN
 }
 
+fn is_cast_map(op_type: &str, domain: &str) -> bool {
+    op_type == nxrt_ir::ml_maps::CAST_MAP && domain == nxrt_ir::ml_maps::DOMAIN
+}
+
 pub fn is_container_op(op_type: &str, domain: &str) -> bool {
     is_sequence_op(op_type, domain)
         || is_dict_vectorizer(op_type, domain)
+        || is_cast_map(op_type, domain)
         || optional_ops::is_optional_op(op_type, domain)
 }
 

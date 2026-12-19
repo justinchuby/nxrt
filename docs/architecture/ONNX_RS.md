@@ -1089,7 +1089,12 @@ input with `run_outputs_with_maps`. Standard ONNX sequence operators do not
 accept sequences of maps. `DictVectorizer` on these maps produces a `[1, vocabulary width]` Float32
 tensor in vocabulary order. Repeated vocabulary entries repeat values;
 vocabulary entries with no value are zero, and input keys absent from the
-vocabulary are errors. Other map value types and consumers are not yet supported.
+vocabulary are errors. `CastMap` consumes Int64-keyed Float32 maps
+and returns a Float32, Int64, or String tensor with a declared `[width]`
+or legacy `[1, width]` shape. Dense packing
+uses sorted keys; sparse packing uses nonnegative keys as indices up to
+`max_map - 1`. Invalid sparse keys and out-of-range Float32-to-Int64
+conversions are rejected. Map values of other types are not yet supported.
 CPU, CUDA, and ROCm execute `Binarizer`, `Imputer`, `Normalizer`, and `Scaler` on
 Float32, Float64, Int32, and Int64 tensors. These operators keep their ML
 opset-1 schemas at import 5, so conversion needs no adapter. CPU, CUDA, ROCm,
