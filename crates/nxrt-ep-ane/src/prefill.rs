@@ -345,6 +345,7 @@ impl Counters {
     /// Multi-row then single-row inputs. Each reports tile count, input
     /// preparation ns, synchronous evaluation ns and output publication ns.
     /// Pipeline evaluation includes overlapped input preparation.
+    /// Contraction reduction is included in output publication.
     pub fn timings(&self) -> Option<[[u64; 4]; 2]> {
         self.timing
             .get()
@@ -357,7 +358,8 @@ impl Counters {
     }
 
     /// Logical F32 bytes copied between tensors and IOSurfaces. Excludes padding
-    /// and surface reads consumed directly by residual, bias or rotation.
+    /// and surface reads consumed directly by residual, bias, rotation or
+    /// contraction into the destination.
     pub fn staged_bytes(&self) -> usize {
         self.staged_bytes.load(Ordering::Relaxed)
     }
@@ -1400,20 +1402,6 @@ impl Program {
                     .join(peer, || {
                         parallel::run(exe, &self.input, &self.outputs[..cut])
                     })?;
-                if matches!(self.path, Path::Contraction(..)) {
-                    // Both branches have finished. Reuse the first surface for
-                    // the original FP16 add before any residual or output norm.
-                    let mut left = self.outputs[0].as_f32_slice_mut().map_err(error)?;
-                    let right = self.outputs[1].as_f32_slice().map_err(error)?;
-                    if left.len() != right.len() {
-                        return Err(error(
-                            "ANE contraction outputs have different lengths. Recompile both hidden slices with the same output layout",
-                        ));
-                    }
-                    for (a, b) in left.iter_mut().zip(right.iter()) {
-                        *a = f16::from_f32(*a + *b).to_f32();
-                    }
-                }
                 Ok(())
             }
         }
@@ -2031,7 +2019,41 @@ impl Kernel for Projection {
             for (i, ((y, &n), surface)) in
                 outputs.iter_mut().zip(widths).zip(&p.outputs).enumerate()
             {
-                let result = surface.as_f32_slice().map_err(error)?;
+                // Contraction slices are two physical outputs for one logical
+                // tile. Never read or round the padded rows.
+                let read;
+                let mut reduced;
+                let result: &[f32] = if matches!(p.path, Path::Contraction(..)) {
+                    let right = p.outputs[1].as_f32_slice().map_err(error)?;
+                    let len = count * n;
+                    let mismatch = || {
+                        error(format!(
+                            "ANE contraction needs {len} values per partial. Recompile both branches for {count} rows of width {n}"
+                        ))
+                    };
+                    if right.len() < len {
+                        return Err(mismatch());
+                    }
+                    if post.is_none() && y.is_contiguous() {
+                        let left = surface.as_f32_slice().map_err(error)?;
+                        if left.len() != right.len() {
+                            return Err(mismatch());
+                        }
+                        residual::contract(y, start * n, &left[..len], &right[..len], skip)?;
+                        continue;
+                    }
+                    // Post RMS needs the full reduced input. Keep the first
+                    // surface locked through normalization or strided scatter.
+                    reduced = surface.as_f32_slice_mut().map_err(error)?;
+                    if reduced.len() != right.len() {
+                        return Err(mismatch());
+                    }
+                    residual::reduce_in_place(&mut reduced[..len], &right[..len])?;
+                    &reduced
+                } else {
+                    read = surface.as_f32_slice().map_err(error)?;
+                    &read
+                };
                 let split_columns = widths.len() == 1 && matches!(p.path, Path::Outputs(..));
                 let valid = &result[..count * if split_columns { n / 2 } else { n }];
                 if let Some(Some(layout)) = self.layouts.banks.get(i) {

@@ -688,10 +688,12 @@ steps, two warm runs measured 150–164 ms for prefill using ANE plus Drift vers
 For prefill banks with exactly two existing hidden slices and a spare
 program, the provider can run both slices in parallel even for one tile.
 The two programs read one input IOSurface. Each owns its gate and up rows
-and the corresponding down columns. The host adds the two output tiles in
-place on the first IOSurface and rounds to FP16 before residual or output
-normalization. The serial compiler can fuse the last addition, so this
-opt-in mixed precision path can differ by rounding. Three or more slices
+and the corresponding down columns. For dense outputs the host reads both
+surfaces once, rounds the sum to FP16, and adds any residual in F32 while
+writing the destination. Post-projection RMS or strided publication reuses
+the first surface for the rounded sum under the same lock. The serial
+compiler can fuse the last addition, so this opt-in mixed precision path
+can differ by rounding. Three or more slices
 keep the original reduction order inside a single program. Recalibrate
 saved program grants after changing builds.
 
