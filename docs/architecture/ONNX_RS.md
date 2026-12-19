@@ -1064,6 +1064,11 @@ QNN lowers static Int32 `Binarizer` and `Imputer` on HTP and Adreno. In
 user-provided precision mode, Adreno also lowers Float32 preprocessing and
 Int32 `Normalizer` and `Scaler` with a Float32 cast. ANE's current Float16
 graph ABI does not admit these ML schemas' input types.
+CPU and Drift also execute ML opset-1 `ArrayFeatureExtractor` (last-axis,
+zero-based selection) and `FeatureVectorizer` (declared-width concatenation,
+truncation, and zero padding). CPU supports managed string feature extraction
+and Float64 vectorizer input; the Drift paths claim fixed-width numeric
+extraction and Float32, Int32, or Int64 vectorization.
 Drift supports numerical label tables with 32-bit or 64-bit keys and values. CUDA and ROCm use the same
 device-side lookup for 16-, 32-, and 64-bit numeric tables. QNN can lower a
 static INT32-to-INT32 table of at most 32 distinct keys into comparisons and

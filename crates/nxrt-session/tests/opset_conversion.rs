@@ -196,6 +196,122 @@ fn strict_ml_float_label_upgrade_preserves_signed_zero_and_nan_payloads() {
 }
 
 #[test]
+fn strict_ml_upgrade_extracts_numeric_and_string_features() {
+    let bytes = |values: &[f64]| {
+        values
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    for (input, shape, dtype, output_shape) in [
+        (
+            Tensor::from_raw(
+                DataType::Float64,
+                vec![1, 2, 3],
+                &bytes(&[
+                    -0.0,
+                    7.0,
+                    f64::from_bits(0x7ff8_0000_0000_0005),
+                    1.0,
+                    2.0,
+                    3.0,
+                ]),
+            )
+            .unwrap(),
+            vec![1, 2, 3],
+            DataType::Float64,
+            vec![1, 2, 2],
+        ),
+        (
+            Tensor::from_strings(
+                vec![3],
+                vec!["first".into(), "middle".into(), "last".into()],
+            )
+            .unwrap(),
+            vec![3],
+            DataType::String,
+            vec![1, 2],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = graph.create_named_value("x", dtype, static_shape(shape));
+        let i = graph.create_named_value("indices", DataType::Int64, static_shape([2, 1]));
+        let y = graph.create_named_value("y", dtype, static_shape(output_shape.clone()));
+        graph.add_input(x);
+        graph.add_input(i);
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "ArrayFeatureExtractor",
+            vec![Some(x), Some(i)],
+            vec![y],
+        );
+        node.set_domain("ai.onnx.ml");
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let indices = Tensor::from_i64(&[2, 1], &[2, 0]).unwrap();
+        let output = session
+            .run(&[("x", &input), ("indices", &indices)])
+            .unwrap();
+        assert_eq!(output[0].shape, output_shape);
+        if dtype == DataType::String {
+            assert_eq!(output[0].as_strings().unwrap(), ["last", "first"]);
+        } else {
+            assert_eq!(
+                output[0].as_bytes(),
+                bytes(&[f64::from_bits(0x7ff8_0000_0000_0005), -0.0, 3.0, 1.0])
+            );
+        }
+        let invalid = Tensor::from_i64(&[2, 1], &[0, -1]).unwrap();
+        let err = session
+            .run(&[("x", &input), ("indices", &invalid)])
+            .expect_err("ML indices cannot wrap");
+        assert!(err.to_string().contains("indices[1]=-1"), "{err}");
+    }
+}
+
+#[test]
+fn strict_ml_upgrade_vectorizes_features_with_per_input_truncation_and_padding() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let a = graph.create_named_value("a", DataType::Int64, static_shape([2, 3]));
+    let b = graph.create_named_value("b", DataType::Int64, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 5]));
+    graph.add_input(a);
+    graph.add_input(b);
+    graph.add_output(y);
+    let mut node = Node::new(
+        NodeId(0),
+        "FeatureVectorizer",
+        vec![Some(a), Some(b)],
+        vec![y],
+    );
+    node.set_domain("ai.onnx.ml");
+    node.attributes
+        .insert("inputdimensions".into(), Attribute::Ints(vec![2, 3]));
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    let a = Tensor::from_i64(&[2, 3], &[16_777_217, -2, 99, 4, 5, 98]).unwrap();
+    let b = Tensor::from_i64(&[2, 1], &[7, 8]).unwrap();
+    let output = session.run(&[("a", &a), ("b", &b)]).unwrap();
+    assert_eq!(
+        output[0].to_vec_f32(),
+        [16_777_216.0, -2.0, 7.0, 0.0, 0.0, 4.0, 5.0, 8.0, 0.0, 0.0],
+    );
+}
+
+#[test]
 fn strict_ml_upgrade_executes_native_preprocessing() {
     let f64_bytes = |data: &[f64]| {
         data.iter()

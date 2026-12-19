@@ -31,6 +31,7 @@ pub mod group_normalization;
 pub mod host_predicates;
 pub mod index_share;
 pub mod label_encoder;
+pub mod ml_features;
 pub mod ml_preprocess;
 pub mod non_max_suppression;
 pub mod planar_block_quant;

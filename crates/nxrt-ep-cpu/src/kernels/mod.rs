@@ -484,6 +484,8 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("ReverseSequence", "") => nxrt_ep_api::reverse_sequence::DTYPES,
         ("StringConcat", "") => STRING_ONLY,
         ("LabelEncoder", "ai.onnx.ml") => nxrt_ep_ops::label_encoder::DTYPES,
+        ("ArrayFeatureExtractor", "ai.onnx.ml") => nxrt_ep_ops::ml_features::EXTRACT_DTYPES,
+        ("FeatureVectorizer", "ai.onnx.ml") => nxrt_ep_ops::ml_features::VECTOR_DTYPES,
         ("Binarizer" | "Normalizer" | "Scaler" | "Imputer", "ai.onnx.ml") => {
             nxrt_ep_ops::ml_preprocess::DTYPES
         }
@@ -2017,6 +2019,16 @@ pub(crate) fn build_cpu_registry_with_resources(
         OpKey::new("LabelEncoder", "ai.onnx.ml", 1),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(nxrt_ep_ops::label_encoder::LabelEncoderFactory),
+    );
+    rec.register_native_only(
+        OpKey::new("ArrayFeatureExtractor", "ai.onnx.ml", 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(nxrt_ep_ops::ml_features::FeatureExtractorFactory),
+    );
+    rec.register(
+        OpKey::new("FeatureVectorizer", "ai.onnx.ml", 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(nxrt_ep_ops::ml_features::FeatureVectorizerFactory),
     );
     rec.register_native_only(
         OpKey::new("TreeEnsemble", "ai.onnx.ml", 5),
@@ -4193,7 +4205,7 @@ mod tests {
             reg.len(),
             PHASE1_OPS.len()
                 + 173
-                + 2 // Native ONNX ML LabelEncoder and TreeEnsemble.
+                + 4 // Native ONNX ML labels, trees, and feature assembly.
                 + nxrt_ep_ops::ml_preprocess::OPS.len()
                 + 9 // Fixed pkg.gguf movement, selection, geometry and backward ops.
                 + nxrt_ir::ai_ggml::reduction::Reduction::ALL.len()
@@ -4548,6 +4560,7 @@ mod tests {
             ),
             ("Celu", "", 28),
             ("LabelEncoder", "ai.onnx.ml", 1),
+            ("ArrayFeatureExtractor", "ai.onnx.ml", 1),
             ("TreeEnsemble", "ai.onnx.ml", 5),
         ]
         .into_iter()

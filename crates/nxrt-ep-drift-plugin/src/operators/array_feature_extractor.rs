@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
+use nxrt_ep_api::tensor::host::to_dense_i64;
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use nxrt_ep_ops::ml_features::{Extraction, admit_extractor, checked_feature_indices};
 use nxrt_ir::{DataType, Node, Shape};
 
 use super::{Backend, word_gather::WordGather};
@@ -22,21 +24,9 @@ fn data_width(dtype: DataType) -> Option<usize> {
 }
 
 pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
-    if !node.attributes.is_empty()
-        || !matches!(node.inputs(), [Some(_), Some(_)])
-        || !matches!(node.outputs(), [Some(_)])
-    {
-        return Err(failure(
-            "expects data, indices and a single output without attributes",
-        ));
-    }
-    let ([data, _], [dtype, DataType::Int64]) = (shapes, dtypes) else {
-        return Err(failure("expects numeric data and INT64 indices"));
-    };
-    if data.is_empty() || data_width(*dtype).is_none() {
-        return Err(failure(
-            "data must have a trailing feature axis and fixed numeric type",
-        ));
+    admit_extractor(node, shapes, dtypes)?;
+    if data_width(dtypes[0]).is_none() {
+        return Err(failure("device gather requires fixed-width numeric data"));
     }
     Ok(())
 }
@@ -51,9 +41,6 @@ impl Kernel for ExtractFeatures {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let ([data, indices], [output]) = (inputs, outputs) else {
             return Err(failure("expects data, indices and one output"));
-        };
-        let Some((&feature_count, prefix)) = data.shape.split_last() else {
-            return Err(failure("data must have a trailing feature axis"));
         };
         let width = data_width(data.dtype).ok_or_else(|| failure("unsupported data dtype"))?;
         if data.is_absent()
@@ -73,42 +60,27 @@ impl Kernel for ExtractFeatures {
             ));
         }
         data.validate()?;
-        indices.validate()?;
+        let selected = indices.validate()?;
         output.validate()?;
-        let outer = prefix
-            .iter()
-            .try_fold(1usize, |count, dim| count.checked_mul(*dim))
-            .ok_or_else(|| failure("data shape exceeds the supported element count"))?;
-        let selected = indices.byte_size() / size_of::<i64>();
-        if selected == 0 {
-            return Err(failure("indices must contain at least one feature index"));
-        }
-        let mut expected = if prefix.is_empty() {
-            vec![1]
-        } else {
-            prefix.to_vec()
-        };
-        expected.push(selected);
-        if output.shape != expected {
+        let extraction = Extraction::new(data.shape, selected)?;
+        if output.shape != extraction.output_shape {
             return Err(failure(format_args!(
-                "output shape {:?} must be {expected:?}",
-                output.shape
+                "output shape {:?} must be {:?}",
+                output.shape, extraction.output_shape,
             )));
         }
-        // Validate the input control tensor and narrow indices before GPU gather.
-        // Payload values and output bytes are kept in the existing word gather.
-        let bytes =
-            unsafe { std::slice::from_raw_parts(indices.data_ptr::<u8>(), indices.byte_size()) };
-        let lookup = bytes.chunks_exact(size_of::<i64>()).enumerate().map(|(slot, word)| {
-            let mut bytes = [0; 8];
-            bytes.copy_from_slice(word);
-            let index = i64::from_ne_bytes(bytes);
-            usize::try_from(index).ok()
-                .filter(|&index| index < feature_count)
-                .and_then(|index| i32::try_from(index).ok())
-                .ok_or_else(|| failure(format_args!("indices[{slot}]={index} is outside 0..{feature_count} or the GPU index range")))
-        }).collect::<Result<Vec<_>>>()?;
-        if outer == 0 {
+        let lookup = checked_feature_indices(to_dense_i64(indices)?, extraction.features)?
+            .into_iter()
+            .enumerate()
+            .map(|(slot, index)| {
+                i32::try_from(index).map_err(|_| {
+                    failure(format_args!(
+                        "indices[{slot}]={index} exceeds the GPU index range"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if extraction.outer == 0 || lookup.is_empty() {
             return Ok(());
         }
         // SAFETY: nonempty validated contiguous host buffers live through the synchronous gather.
@@ -116,7 +88,12 @@ impl Kernel for ExtractFeatures {
         let output_len = output.byte_size();
         let output =
             unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<u8>(), output_len) };
-        self.0
-            .run(data, output, [outer, feature_count, 1], &lookup, width)
+        self.0.run(
+            data,
+            output,
+            [extraction.outer, extraction.features, 1],
+            &lookup,
+            width,
+        )
     }
 }

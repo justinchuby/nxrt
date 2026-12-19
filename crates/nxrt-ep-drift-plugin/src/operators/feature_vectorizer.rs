@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use nxrt_ep_ops::ml_features::FeatureWidths;
 use nxrt_ir::{DataType, Node, Shape};
 
 use super::{
@@ -19,48 +20,14 @@ fn failure(reason: impl std::fmt::Display) -> EpError {
 
 const LIMIT: usize = (i32::MAX - 3) as usize;
 
-struct Widths {
-    capacities: Vec<i32>,
-    output: usize,
-}
-
-impl Widths {
-    fn read(node: &Node) -> Result<Self> {
-        if node.inputs().is_empty()
-            || node.inputs().iter().any(Option::is_none)
-            || !matches!(node.outputs(), [Some(_)])
-            || node.attributes.len() != 1
-        {
-            return Err(failure(
-                "requires one or more inputs, one output and the inputdimensions attribute",
-            ));
-        }
-        let raw = node
-            .attr("inputdimensions")
-            .and_then(|value| value.as_ints())
-            .filter(|values| values.len() == node.inputs().len())
-            .ok_or_else(|| failure("inputdimensions must be one positive width per input"))?;
-        let capacities = raw
-            .iter()
-            .enumerate()
-            .map(|(slot, &width)| {
-                i32::try_from(width)
-                    .ok()
-                    .filter(|&width| width > 0)
-                    .ok_or_else(|| {
-                        failure(format_args!(
-                            "inputdimensions[{slot}]={width} is outside the GPU feature range"
-                        ))
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let output = capacities
-            .iter()
-            .try_fold(0usize, |sum, &width| sum.checked_add(width as usize))
-            .filter(|&width| width <= LIMIT)
-            .ok_or_else(|| failure("total feature width exceeds the GPU limit"))?;
-        Ok(Self { capacities, output })
+fn device_widths(node: &Node) -> Result<FeatureWidths> {
+    let widths = FeatureWidths::read(node)?;
+    if widths.output() > LIMIT {
+        return Err(failure(
+            "total feature width exceeds the GPU limit; reduce inputdimensions",
+        ));
     }
+    Ok(widths)
 }
 
 fn storage(dtype: DataType) -> Result<i32> {
@@ -75,34 +42,8 @@ fn storage(dtype: DataType) -> Result<i32> {
 }
 
 pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
-    Widths::read(node)?;
-    let dtype = *dtypes
-        .first()
-        .ok_or_else(|| failure("input element type is missing"))?;
-    storage(dtype)?;
-    if shapes.len() != node.inputs().len()
-        || dtypes.len() != shapes.len()
-        || dtypes.iter().any(|&d| d != dtype)
-    {
-        return Err(failure("all input tensors must share a known element type"));
-    }
-    let mut rows = None;
-    for shape in shapes {
-        let (batch, width) = match shape.as_slice() {
-            [width] => (Some(1), width),
-            [batch, width] => (batch.as_static(), width),
-            _ => return Err(failure("input tensors must have rank 1 or 2")),
-        };
-        if width.as_static() == Some(0) {
-            return Err(failure("input tensors require a nonempty feature axis"));
-        }
-        if let Some(batch) = batch {
-            if rows.is_some_and(|rows| rows != batch) {
-                return Err(failure("input tensors must have the same row count"));
-            }
-            rows = Some(batch);
-        }
-    }
+    device_widths(node)?.admit(shapes, dtypes)?;
+    storage(dtypes[0])?;
     Ok(())
 }
 
@@ -115,14 +56,14 @@ struct Geometry {
 
 pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
     Ok(Box::new(Vectorizer {
-        widths: Widths::read(node)?,
+        widths: device_widths(node)?,
         backend,
         cache: Mutex::new(None),
     }))
 }
 
 struct Vectorizer {
-    widths: Widths,
+    widths: FeatureWidths,
     backend: Arc<Backend>,
     cache: Mutex<Option<(Geometry, DeviceGraph)>>,
 }
@@ -135,7 +76,7 @@ impl Kernel for Vectorizer {
         let code = storage(first.dtype)?;
         let mut rows = None;
         let mut widths = Vec::with_capacity(inputs.len());
-        if inputs.len() != self.widths.capacities.len() {
+        if inputs.len() != self.widths.capacities().len() {
             return Err(failure("input count does not match inputdimensions"));
         }
         for (slot, view) in inputs.iter().enumerate() {
@@ -167,14 +108,14 @@ impl Kernel for Vectorizer {
             || !output.is_contiguous()
             || !output.device.is_host_accessible()
             || output.dtype != DataType::Float32
-            || output.shape != [rows, self.widths.output]
+            || output.shape != [rows, self.widths.output()]
             || rows
-                .checked_mul(self.widths.output)
+                .checked_mul(self.widths.output())
                 .is_none_or(|count| count > LIMIT)
         {
             return Err(failure(format_args!(
                 "output must be dense FP32 [{rows}, {}] within GPU limits",
-                self.widths.output
+                self.widths.output()
             )));
         }
         output.validate()?;
@@ -236,12 +177,12 @@ impl Kernel for Vectorizer {
 fn compile(
     api: &Api,
     geometry: &Geometry,
-    widths: &Widths,
+    widths: &FeatureWidths,
 ) -> Result<crate::drift::HostExecutable> {
     let mut builder = Builder::new(api)?;
     let mut parts = Vec::with_capacity(geometry.widths.len());
     let rows = geometry.rows;
-    for (&width, &capacity) in geometry.widths.iter().zip(&widths.capacities) {
+    for (&width, &capacity) in geometry.widths.iter().zip(widths.capacities()) {
         let shape = [1, 1, rows, width];
         let (input, read) = match geometry.storage {
             0 => (builder.float_input(shape)?, READ_FLOAT),
@@ -264,11 +205,15 @@ MAIN_FUNCTION($0) {{
 }}
 "#
         );
-        parts.push(builder.named_shader([(c"source", input)], [1, 1, rows, capacity], &source)?);
+        parts.push(builder.named_shader(
+            [(c"source", input)],
+            [1, 1, rows, capacity as i32],
+            &source,
+        )?);
     }
     let output = match parts.as_slice() {
         [only] => *only,
-        _ => builder.concat(&parts, [1, 1, rows, widths.output as i32], 3)?,
+        _ => builder.concat(&parts, [1, 1, rows, widths.output() as i32], 3)?,
     };
     builder.finish(&[output])
 }
