@@ -33,6 +33,29 @@ fn direct_subset(
         .then_some(nxrt_apple_placement::fleet::Regions(direct))
 }
 
+/// A direct prefix can still start its suffix too early for a live peer.
+/// Return the least valuable projection to Host and time the whole plan again.
+fn trim_direct_banks(
+    banks: &[(u32, NonZeroUsize)],
+    offers: &[RegionEstimate],
+) -> Option<nxrt_apple_placement::fleet::Regions> {
+    if banks.len() < 2 {
+        return None;
+    }
+    let funded: std::collections::HashSet<_> = banks.iter().copied().collect();
+    let drop = offers
+        .iter()
+        .filter(|r| funded.contains(&(r.node.0, r.weight_bytes)))
+        .min_by(|a, b| {
+            a.prefill_saved_us
+                .total_cmp(&b.prefill_saved_us)
+                .then_with(|| b.weight_bytes.cmp(&a.weight_bytes))
+        })?;
+    let mut keep = banks.to_vec();
+    keep.retain(|&(node, _)| node != drop.node.0);
+    Some(nxrt_apple_placement::fleet::Regions(keep))
+}
+
 struct Sample {
     weight: NonZeroU32,
     reference: Vec<Vec<u32>>,
@@ -52,6 +75,7 @@ struct Trial {
 pub(super) struct Mix {
     direct: Vec<(bool, Placement)>,
     direct_limit: Option<NonZeroUsize>,
+    issued: usize,
     whole_setup_ms: f64,
     trials: Vec<Trial>,
     model: usize,
@@ -66,6 +90,7 @@ impl Mix {
         Some(Self {
             whole_setup_ms: 0.,
             direct: vec![],
+            issued: 0,
             direct_limit: search.guard_banks.map(|s| s.probes),
             trials: vec![],
             model,
@@ -83,15 +108,22 @@ impl Mix {
     // Retry the deepest misses first, then the shallowest feasible cuts.
     // Both can sit near the point at which a peer finishes decoding.
     pub(super) fn direct_probes(&mut self) -> impl Iterator<Item = Placement> {
-        let count = self.direct_limit.take().map_or(0, |limit| {
-            self.direct.sort_by_key(|(passed, placement)| {
+        let start = self.issued;
+        if let Some(limit) = self.direct_limit {
+            self.direct[start..].sort_by_key(|(passed, placement)| {
                 let cut = placement.cut(self.model).map_or(0, NonZeroUsize::get);
                 (*passed, if *passed { cut } else { usize::MAX - cut })
             });
             self.direct.truncate(limit.get());
-            self.direct.len()
-        });
-        self.direct.iter().take(count).map(|(_, p)| p.clone())
+            self.issued = self.direct.len();
+            // Leave the remaining budget available for feedback from this batch.
+            if start == self.issued || self.issued == limit.get() {
+                self.direct_limit = None;
+            }
+        }
+        self.direct[start..self.issued]
+            .iter()
+            .map(|(_, p)| p.clone())
     }
 
     pub(super) fn needs_alternate(&self) -> bool {
@@ -310,6 +342,7 @@ impl Mix {
                 .counters
                 .track_staging(banks.iter().map(|r| nxrt_ir::NodeId(r.0)))?;
         }
+        let mut peer_miss = false;
         let mut eligible = vec![];
         let mut approved = vec![];
         let mut costs = Vec::with_capacity(self.samples.len());
@@ -399,7 +432,11 @@ impl Mix {
                     Calibration::Full
                 },
             );
-            let (score, charge) = match result {
+            let Measurement {
+                score,
+                charge,
+                missed_retention,
+            } = match result {
                 Err(e)
                     if guard
                         && !validating
@@ -414,7 +451,7 @@ impl Mix {
                         "{}",
                         json!({"rows":rows, "rejected":"prediction_mismatch", "reason":e.to_string()})
                     );
-                    (None, SetupCharge::default())
+                    Measurement::default()
                 }
                 other => other?,
             };
@@ -437,6 +474,10 @@ impl Mix {
                 primary_costs.push((sample.weight, measured));
             } else if guard {
                 let ran = counters.snapshot().1 > calls;
+                // Only refine a measured prefix with no valid primary fallback.
+                peer_miss |= ran
+                    && sample.whole_ms.is_none()
+                    && missed_retention.iter().any(|&i| i != self.model);
                 let staged = counters.staged_bytes() - before;
                 let staging_ok = policy.is_none_or(|s| s.accepts(staged));
                 let use_guard =
@@ -521,7 +562,14 @@ impl Mix {
                 "{}",
                 json!({"staged_bytes_by_region":measured,"model":self.model,"cut":cut})
             );
-            if let Some(regions) = direct_subset(banks, staged) {
+            let direct = direct_subset(banks, staged).or_else(|| {
+                if peer_miss && measured.iter().all(|(_, bytes)| *bytes == Some(0)) {
+                    trim_direct_banks(banks, &entry.offers)
+                } else {
+                    None
+                }
+            });
+            if let Some(regions) = direct {
                 self.direct.push((
                     score.is_some(),
                     Placement {
@@ -581,6 +629,7 @@ fn direct_trials_keep_only_observed_zero_copy_regions_in_order_and_respect_the_c
         samples: vec![],
         trials: vec![],
         whole_setup_ms: 0.,
+        issued: 0,
         direct_limit: Some(n(3)),
         direct: [(true, 7), (false, 2), (true, 5), (false, 3)]
             .map(|(pass, cut)| {
@@ -603,6 +652,47 @@ fn direct_trials_keep_only_observed_zero_copy_regions_in_order_and_respect_the_c
         [n(3), n(2), n(5)]
     );
     assert_eq!(mix.direct_probes().count(), 0);
+
+    // New observations can propose another trial, but prior measurements
+    // must not be scheduled again or consume a second budget.
+    let mut next = mix.direct.split_off(1);
+    mix.issued = 0;
+    mix.direct_limit = Some(n(2));
+    assert_eq!(mix.direct_probes().next().unwrap().cut(1), Some(n(3)));
+    mix.direct.append(&mut next);
+    assert_eq!(
+        mix.direct_probes()
+            .map(|p| p.cut(1).unwrap())
+            .collect::<Vec<_>>(),
+        [n(2)]
+    );
+    assert_eq!(mix.direct_probes().count(), 0);
+    assert!(mix.direct_limit.is_none());
+}
+
+#[test]
+fn retention_retry_removes_the_smallest_prefill_gain_and_keeps_bank_order() {
+    let n = |v| NonZeroUsize::new(v).unwrap();
+    let banks = [(9, n(8)), (5, n(4)), (2, n(6))];
+    let offer = |node, bytes, gain| RegionEstimate {
+        node: nxrt_ir::NodeId(node),
+        weight_bytes: n(bytes),
+        prefill_saved_us: gain,
+        decode_saved_us: 0.,
+    };
+    let offers = [
+        offer(1, 1, 0.), // not funded
+        offer(9, 4, 0.), // different bank size
+        offer(2, 6, 12.),
+        offer(5, 4, 1.),
+        offer(9, 8, 9.),
+    ];
+    let first = trim_direct_banks(&banks, &offers).unwrap();
+    assert_eq!(first.0, [banks[0], banks[2]]);
+    let second = trim_direct_banks(&first.0, &offers).unwrap();
+    assert_eq!(second.0, [banks[2]]);
+    assert!(trim_direct_banks(&second.0, &offers).is_none());
+    assert!(trim_direct_banks(&banks, &offers[..2]).is_none());
 }
 
 #[test]
@@ -610,6 +700,7 @@ fn sharing_requires_a_new_measurement_when_the_short_graph_funds_extra_banks() {
     let n = |v| NonZeroUsize::new(v).unwrap();
     let mut mix = Mix {
         direct: vec![],
+        issued: 0,
         direct_limit: None,
         model: 0,
         whole_setup_ms: 0.,
@@ -694,6 +785,7 @@ fn combine_only_compatible_depths_with_distinct_winning_lengths() {
     let n = |i| NonZeroUsize::new(i).unwrap();
     let mut mix = Mix {
         direct: vec![],
+        issued: 0,
         direct_limit: None,
         model: 0,
         whole_setup_ms: 0.,

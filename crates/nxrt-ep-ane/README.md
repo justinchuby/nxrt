@@ -1432,8 +1432,16 @@ When only some selected regions copied data, the probe can keep those
 regions on Host and remeasure the remaining banks under the same limits.
 It tries the deepest failed cuts first, followed by the shallowest
 feasible cuts. A shorter period of device contention can outweigh
-additional Host work. By default, all candidates compete on the same
-prediction, cost and latency checks. Set `require_unstaged` to reject a guard length
+additional Host work.
+
+If the whole route fails a required length and a direct prefix misses a
+peer’s `min_decode_retention_percent`, the probe can return the funded
+projection with the smallest estimated prefill saving to Host. This can
+delay the suffix until the peer has finished decoding. The probe times
+the smaller bank set and can repeat after another measured miss, drawing
+from the same `guard_banks.probes` budget. A trial pruned before measuring
+retention supplies no such evidence. Every candidate still needs to pass
+the prediction, cost and latency checks. Set `require_unstaged` to reject a guard length
 that copied data during calibration. Independent replay checks this
 constraint again, including on shared prefixes. This constraint can
 leave no feasible plan if the primary misses a hard limit.
