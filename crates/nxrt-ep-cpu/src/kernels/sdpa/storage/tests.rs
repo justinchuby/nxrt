@@ -196,6 +196,95 @@ fn mqa_noncapture_partitions_match_independent_scalar_attention_and_refresh_loan
 }
 
 #[test]
+fn storage_prefill_striped_products_match_windowed_reference() {
+    // A query tile crosses a head boundary. Different K and V widths split
+    // the probability matrix at different offsets, both with partial tails.
+    let (heads, seq, kv_seq, dim, vdim) = (2, 67, 307, 64, 96);
+    let data = |n| {
+        (0..n)
+            .map(|i| ((i % 37) as f32 - 18.) / 32.)
+            .collect::<Vec<_>>()
+    };
+    let q = data(heads * seq * dim);
+    let k = Owned::f16(&[1, 1, kv_seq, dim], &data(kv_seq * dim));
+    let mut values = data(kv_seq * vdim);
+    values[(kv_seq - 1) * vdim] = f32::INFINITY;
+    values[(kv_seq - 1) * vdim + 1] = f32::NAN;
+    let v = Owned::f16(&[1, 1, kv_seq, vdim], &values);
+    let (kv, vv) = (k.view(), v.view());
+    let tensors = StorageTensors {
+        q: &q,
+        q_bshd: false,
+        y_bshd: false,
+        num_heads: heads,
+        q_seq: seq,
+        k: &Cache::new(&kv, None, "K", None).unwrap(),
+        v: &Cache::new(&vv, None, "V", None).unwrap(),
+        compute_precision: KvComputePrecision::Storage,
+    };
+    let cfg = SdpaConfig {
+        scale: ScaleMode::PostDot(0.125),
+        softcap: None,
+        causal: false,
+        past_seq: 0,
+        causal_fill: f32::NEG_INFINITY,
+    };
+    let bounds: Vec<_> = (0..seq)
+        .map(|i| if i == 0 { (0, 0) } else { (i, kv_seq - i % 3) })
+        .collect();
+    let plan = StoragePlan::with_partitions(
+        [1, heads, seq, dim],
+        tensors.k.shape(),
+        tensors.v.shape(),
+        Partitions::new(heads * seq, 1),
+    )
+    .unwrap();
+    let bytes = plan.requirement().capacity.minimum() as usize;
+    let mut backing = vec![u64::MAX; bytes.div_ceil(8)];
+    let mut actual = vec![91.; heads * seq * vdim];
+    execute_plan(
+        &plan,
+        &tensors,
+        &cfg,
+        &super::super::NoBias,
+        &mut actual,
+        None,
+        &bounds,
+        Some(WorkspaceView::new(
+            DevicePtrMut(backing.as_mut_ptr().cast()),
+            bytes,
+        )),
+    )
+    .unwrap();
+    let keys = to_dense_f32_widen("keys", &kv).unwrap();
+    for (row, out) in actual.chunks_exact(vdim).enumerate() {
+        let (lo, hi) = bounds[row % seq];
+        let query = &q[row * dim..(row + 1) * dim];
+        let mut expected = vec![0f64; vdim];
+        let mut sum = 0.;
+        for token in lo..hi {
+            let dot: f64 = query
+                .iter()
+                .zip(&keys[token * dim..])
+                .map(|(&a, &b)| f64::from(a * b))
+                .sum();
+            let weight = (dot * 0.125).exp();
+            sum += weight;
+            for (acc, &v) in expected.iter_mut().zip(&values[token * vdim..]) {
+                *acc += weight * f64::from(v);
+            }
+        }
+        for (&got, acc) in out.iter().zip(expected) {
+            let want = if sum == 0. { 0. } else { (acc / sum) as f32 };
+            assert!(
+                got == want || (got.is_nan() && want.is_nan()) || (got - want).abs() < 2e-6,
+                "row {row}: {got} != {want}"
+            );
+        }
+    }
+}
+
+#[test]
 fn f16_four_row_causal_prefill_does_not_poison_masked_rows_with_nonfinite_v() {
     let (batch, heads, kv_heads, seq, dim) = (1, 1, 1, 4, 8);
     let q = vec![0.5f32; batch * heads * seq * dim];

@@ -1672,22 +1672,10 @@ fn sdpa_f32_accelerate(
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn accelerate_products(
-    t: &SdpaTensors,
-    cfg: &SdpaConfig,
-    bias: &dyn AttnBias,
-    mask: &dyn KeyMask,
-    y: DenseOutput<'_>,
-    layout: ProductLayout,
-) {
-    use rayon::prelude::*;
-
-    #[cfg(test)]
-    SDPA_ACCELERATE_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
+mod apple_blas {
     #[link(name = "Accelerate", kind = "framework")]
     unsafe extern "C" {
-        fn cblas_sgemm(
+        pub(super) fn cblas_sgemm(
             order: i32,
             trans_a: i32,
             trans_b: i32,
@@ -1704,9 +1692,26 @@ fn accelerate_products(
             ldc: i32,
         );
     }
-    const CBLAS_ROW_MAJOR: i32 = 101;
-    const CBLAS_NO_TRANS: i32 = 111;
-    const CBLAS_TRANS: i32 = 112;
+    pub(super) const CBLAS_ROW_MAJOR: i32 = 101;
+    pub(super) const CBLAS_NO_TRANS: i32 = 111;
+    pub(super) const CBLAS_TRANS: i32 = 112;
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn accelerate_products(
+    t: &SdpaTensors,
+    cfg: &SdpaConfig,
+    bias: &dyn AttnBias,
+    mask: &dyn KeyMask,
+    y: DenseOutput<'_>,
+    layout: ProductLayout,
+) {
+    use rayon::prelude::*;
+
+    #[cfg(test)]
+    SDPA_ACCELERATE_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    use apple_blas::*;
 
     let SdpaTensors {
         q,

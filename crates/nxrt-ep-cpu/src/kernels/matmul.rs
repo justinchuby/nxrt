@@ -11250,6 +11250,23 @@ mod weight_cache_accounting {
                 NoWeightCache("GEMM operands are activations, never constant weights")
             }
 
+            "ArrayFeatureExtractor"
+            | "Binarizer"
+            | "CategoryMapper"
+            | "FeatureVectorizer"
+            | "Imputer"
+            | "LabelEncoder"
+            | "LinearClassifier"
+            | "LinearRegressor"
+            | "Normalizer"
+            | "OneHotEncoder"
+            | "SVMClassifier"
+            | "SVMRegressor"
+            | "Scaler"
+            | "TreeEnsemble" => {
+                NoWeightCache("shared ai.onnx.ml kernels do not use the CPU MatMulPrepack cache")
+            }
+
             // Everything else: elementwise, shape, reduction, normalization,
             // sampling and control ops. None hold weight-scaled process-global
             // state. Grouped rather than enumerated because the grouping *is*
