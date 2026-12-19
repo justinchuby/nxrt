@@ -25,6 +25,7 @@ pub struct ApplePlacement {
     linear_prefill: bool,
     direct_input: bool,
     decode_pair_us: Option<std::num::NonZeroU16>,
+    prefill_pipelines: Option<NonZeroUsize>,
     tile_rows: NonZeroUsize,
     exact_prefill: Option<nxrt_ep_ane::prefill::ExactPrefill>,
     pub weight_bytes: NonZeroU64,
@@ -50,6 +51,11 @@ impl Model {
     fn new(policy: &ApplePlacement) -> Self {
         let pools = (0..policy.replicas.get())
             .map(|_| {
+                if let Some(extra) = policy.prefill_pipelines {
+                    return Arc::new(nxrt_ep_ane::prefill::ProgramPool::with_prefill_pipelines(
+                        extra,
+                    ));
+                }
                 policy.decode_pair_us.map_or_else(Arc::default, |us| {
                     Arc::new(nxrt_ep_ane::prefill::ProgramPool::with_decode_pairing(us))
                 })
@@ -99,6 +105,7 @@ impl ApplePlacement {
             linear_prefill: false,
             direct_input: true,
             decode_pair_us: None,
+            prefill_pipelines: None,
             tile_rows: provider::profile(decode).tile_rows,
             exact_prefill: None,
             drift_projection: None,
@@ -301,6 +308,7 @@ impl Drop for PlacementRun {
             reused_surface_bytes,
             padding_rows = self.counters.padding_rows(),
             paired_dispatches = self.counters.paired_dispatches(),
+            pipeline_pairs = self.counters.pipeline_pairs(),
             staged_bytes = self.counters.staged_bytes(),
             host_projection_calls = self.counters.host_projections(),
             drift_calls = self.counters.packed_calls(),

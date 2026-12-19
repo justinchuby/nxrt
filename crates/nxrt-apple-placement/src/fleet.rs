@@ -20,7 +20,7 @@ pub struct FleetPlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_cores: Option<NonZeroUsize>,
     pub ane_weight_bytes: u64,
-    /// Count each owner's resident regions once, including shared worker banks.
+    /// Count resident programs once per replica, including extra pipeline stages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ane_max_regions: Option<NonZeroUsize>,
     pub models: Vec<Assignment>,
@@ -59,6 +59,9 @@ pub struct Assignment {
     /// Independent compiled program sets. Unspecified workers share one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ane_replicas: Option<NonZeroUsize>,
+    /// Extra resident FFN programs per replica, shared by sibling workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ane_prefill_pipelines: Option<NonZeroUsize>,
     /// Maximum rendezvous per shared SwiGLU bank for one-row calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_pair_us: Option<std::num::NonZeroU16>,
@@ -214,6 +217,16 @@ impl FleetPlan {
                     m.id
                 );
             }
+            if m.ane_prefill_pipelines.is_some() {
+                ensure!(
+                    !m.route.whole_drift()
+                        && m.decode_pair_us.is_none()
+                        && m.ane_prefill_widths.is_empty()
+                        && m.prompt_rows.get() > 1,
+                    "model '{}' needs an unpaired ANE prefill with general tile widths for ane_prefill_pipelines. Recalibrate or remove the grant",
+                    m.id
+                );
+            }
             let copies = m.ane_replicas.unwrap_or(NonZeroUsize::MIN).get();
             if m.ane_replicas.is_some() {
                 ensure!(
@@ -315,7 +328,14 @@ impl FleetPlan {
                     m.id
                 );
             }
-            let total = regions.0.len().saturating_mul(copies);
+            let extra = m.ane_prefill_pipelines.map_or(0, NonZeroUsize::get);
+            ensure!(
+                extra <= regions.0.len(),
+                "model '{}' requests {extra} extra pipelines for only {} regions. Reduce ane_prefill_pipelines",
+                m.id,
+                regions.0.len()
+            );
+            let total = (regions.0.len() + extra).saturating_mul(copies);
             remaining_regions = remaining_regions.checked_sub(total).with_context(|| format!(
                 "model '{}' needs {total} ANE regions across {copies} program sets but only {remaining_regions} remain in the shared region budget. Re-run --serve-plan", m.id
             ))?;
@@ -406,6 +426,7 @@ impl FleetPlan {
             p.direct_input = m.ane_direct_input;
             p.replicas = m.ane_replicas.unwrap_or(NonZeroUsize::MIN);
             p.decode_pair_us = m.decode_pair_us;
+            p.prefill_pipelines = m.ane_prefill_pipelines;
             if let Some(rows) = m.ane_tile_rows {
                 p.tile_rows = rows;
             }
@@ -527,6 +548,7 @@ impl FleetPlan {
             route,
             workers = ?m.workers,
             ane_replicas = ?m.ane_replicas,
+            ane_prefill_pipelines = ?m.ane_prefill_pipelines,
             ane_blockwise = m.ane_blockwise,
             ane_linear = m.ane_linear,
             ane_direct_input = m.ane_direct_input,
@@ -548,6 +570,7 @@ mod tests {
             id: id.into(),
             workers: None,
             ane_replicas: None,
+            ane_prefill_pipelines: None,
             decode_pair_us: None,
             ane_blockwise: false,
             ane_linear: false,
@@ -564,6 +587,52 @@ mod tests {
                 drift_projection: false,
             },
         }
+    }
+
+    #[test]
+    fn pipeline_slots_charge_each_replica_without_charging_weights_twice() -> Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut m = assignment("prefill");
+        m.prompt_rows = nz(8);
+        m.workers = Some(nz(2));
+        m.ane_prefill_pipelines = Some(nz(1));
+        m.route = Route::Pipeline {
+            scope: PipelineScope::All,
+            cut: nz(1),
+            regions: Regions(vec![(1, nz(10))]),
+        };
+        let mut plan = FleetPlan {
+            cpu_cores: None,
+            load: Default::default(),
+            ane_weight_bytes: 20,
+            ane_max_regions: Some(nz(2)),
+            models: vec![m],
+        };
+        plan.validate()?;
+        plan.models[0].ane_replicas = Some(nz(2));
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("shared region budget")
+        );
+        plan.ane_max_regions = Some(nz(4));
+        plan.validate()?;
+        plan.models[0].ane_prefill_pipelines = Some(nz(2));
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("extra pipelines")
+        );
+        plan.models[0].route = Route::Drift;
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("ane_prefill_pipelines")
+        );
+        Ok(())
     }
 
     #[test]

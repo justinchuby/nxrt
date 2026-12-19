@@ -1361,13 +1361,18 @@ struct LocalProgram {
     program: Arc<SharedProgram>,
 }
 
-type PoolEntries = Mutex<HashMap<nxrt_ir::NodeId, (BankKey, Arc<SharedProgram>)>>;
+#[derive(Default)]
+struct PoolEntries {
+    banks: HashMap<nxrt_ir::NodeId, (BankKey, Arc<SharedProgram>)>,
+    remaining: usize,
+    worker: Option<Arc<Mutex<parallel::Worker>>>,
+}
 
 /// Scope to one model and tile policy. No process-global pointers or KV.
 #[derive(Default)]
 pub struct ProgramPool {
     pairing: Option<Pairing>,
-    entries: Arc<PoolEntries>,
+    entries: Arc<Mutex<PoolEntries>>,
     aliases: Option<HashMap<nxrt_ir::NodeId, nxrt_ir::NodeId>>,
 }
 
@@ -1377,6 +1382,18 @@ struct Pairing {
     active: Arc<AtomicUsize>,
 }
 impl ProgramPool {
+    /// Reserve up to this many extra programs for profitable prefill FFNs
+    /// across all siblings and prefix views. One worker per program set.
+    pub fn with_prefill_pipelines(extra: std::num::NonZeroUsize) -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(PoolEntries {
+                remaining: extra.get(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
     /// A shorter optimized prefix may renumber its final projection.
     /// Positions propose a correspondence only. Binding still verifies
     /// the actual immutable banks, geometry and phase before sharing.
@@ -1434,6 +1451,7 @@ impl ProgramPool {
         node: nxrt_ir::NodeId,
         key: &BankKey,
         mut candidate: SharedProgram,
+        parallel: Option<(Profile, &Region)>,
     ) -> Result<Arc<SharedProgram>> {
         let node = match &self.aliases {
             Some(map) => *map.get(&node).ok_or_else(|| {
@@ -1447,7 +1465,12 @@ impl ProgramPool {
             .entries
             .lock()
             .map_err(|_| error("ANE program pool poisoned; reload the model"))?;
-        if let Some((prior, program)) = entries.get(&node) {
+        if let Some((prior, program)) = entries.banks.get(&node) {
+            if parallel.is_none() && program.compiled.split.is_some() {
+                return Err(error(
+                    "serial ANE worker cannot reuse a pipelined program. Use a separate program pool",
+                ));
+            }
             // Compare bytes at most once per local mapping, never per token.
             if prior.dimensions != key.dimensions
                 || prior.op != key.op
@@ -1470,8 +1493,30 @@ impl ProgramPool {
             }
             return Ok(program.clone());
         }
+        // Freeze the schedule on first binding, under the same lock as
+        // weight identity. Siblings cannot consume a second slot or compile
+        // another copy when their first prompt has a different length.
+        if entries.remaining > 0
+            && parallel.is_some_and(|(profile, region)| profile.pipeline_fits(region))
+        {
+            let worker = match &entries.worker {
+                Some(w) => w.clone(),
+                None => entries
+                    .worker
+                    .insert(Arc::new(Mutex::new(parallel::Worker::new()?)))
+                    .clone(),
+            };
+            candidate.compiled = Arc::new(CompiledBank {
+                split: Some(parallel::Split {
+                    schedule: parallel::Schedule::Pipeline,
+                    worker,
+                }),
+                ..Default::default()
+            });
+            entries.remaining -= 1;
+        }
         let program = Arc::new(candidate);
-        entries.insert(node, (key.clone(), program.clone()));
+        entries.banks.insert(node, (key.clone(), program.clone()));
         Ok(program)
     }
 }
@@ -2261,7 +2306,12 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         blockwise: self.blockwise,
                     };
                     let program = match &self.pool {
-                        Some(pool) => pool.bind(req.node.id(), &key, candidate)?,
+                        Some(pool) => pool.bind(
+                            req.node.id(),
+                            &key,
+                            candidate,
+                            self.parallel.then_some((self.profile, &region)),
+                        )?,
                         None => Arc::new(candidate),
                     };
                     cache.banks.insert(
@@ -2590,6 +2640,7 @@ mod tests {
                     blockwise,
                     decode: true,
                 },
+                None,
             )
         };
         let bind = |v, tile, blockwise| bind_at(&pool, 3, v, tile, blockwise);
@@ -2613,6 +2664,56 @@ mod tests {
         assert!(bind(2, 128, false).is_err());
         assert!(bind(1, 64, false).is_err());
         assert!(bind(1, 128, true).is_err());
+    }
+
+    #[test]
+    fn pipeline_grant_is_shared_across_siblings_and_prefixes() -> Result<()> {
+        use std::num::NonZeroUsize;
+        let pool = ProgramPool::with_prefill_pipelines(NonZeroUsize::MIN);
+        let mut p = profile();
+        p.min_rows = NonZeroUsize::new(2).unwrap();
+        let r = Region {
+            k: 2048,
+            n: 2048,
+            rows: 512,
+            op: Operation::SwiGlu {
+                hidden: 4096,
+                formats: [Format::Q4_0; 3],
+            },
+        };
+        let bind = |pool: &ProgramPool, id, parallel: bool| {
+            let banks: [_; 3] = std::array::from_fn(|_| nxrt_ir::TensorBytes::from(vec![1; 16]));
+            let key = BankKey::new(&r, &banks);
+            pool.bind(
+                nxrt_ir::NodeId(id),
+                &key,
+                SharedProgram {
+                    exact_prefill: None,
+                    banks: banks.into(),
+                    surfaces: Some(Arc::default()),
+                    compiled: Arc::default(),
+                    programs: Default::default(),
+                    pairing: None,
+                    tile: p.tile_rows.get(),
+                    blockwise: false,
+                    decode: false,
+                },
+                parallel.then_some((p, &r)),
+            )
+        };
+        let bytes = NonZeroUsize::new(48).unwrap();
+        let view = pool.prefix_view(&[(1, bytes)], &[(9, bytes)])?;
+        let first = bind(&view, 9, true)?;
+        assert!(first.compiled.split.is_some());
+        let sibling = bind(&pool, 1, true)?;
+        assert!(Arc::ptr_eq(&first.compiled, &sibling.compiled));
+        assert!(!Arc::ptr_eq(
+            first.surfaces.as_ref().unwrap(),
+            sibling.surfaces.as_ref().unwrap()
+        ));
+        assert!(bind(&pool, 1, false).is_err());
+        assert!(bind(&pool, 2, true)?.compiled.split.is_none());
+        Ok(())
     }
 
     #[test]
@@ -2678,6 +2779,7 @@ mod tests {
                         blockwise: false,
                         decode: false,
                     },
+                    None,
                 )?;
                 let bound = program.bind_procedures(&region, &counters)?;
                 bindings.push(bound);

@@ -19,7 +19,8 @@ impl Profile {
         };
         let tile = self.tile_rows.get();
         if r.rows <= tile
-            || !r.rows.is_multiple_of(tile)
+            // Tail padding must cost no more rows than the unsplit bank.
+            || r.rows.checked_next_multiple_of(tile).is_none_or(|padded| padded != executed_rows(r.rows, tile, false))
             || self.exact_prefill.is_some()
             || !r
                 .n
@@ -27,7 +28,7 @@ impl Profile {
         {
             return false;
         }
-        let tiles = (r.rows / tile) as f64;
+        let tiles = r.rows.div_ceil(tile) as f64;
         let stride = ane::DataType::Float16.aligned_row_stride(h);
         let bytes = tile as f64 * stride as f64 * 4.;
         let saved = 2. * tile as f64 * h as f64 * up.min(r.n) as f64 / (self.ane_gflops * 1000.);
@@ -193,6 +194,8 @@ mod tests {
             r.rows = rows;
             assert!(!profile.pipeline_fits(&r));
         }
+        r.rows = 511;
+        assert!(profile.pipeline_fits(&r));
         r.rows = 512;
         r.op = Operation::SwiGlu {
             hidden: MAX_CHANNELS + 32,
