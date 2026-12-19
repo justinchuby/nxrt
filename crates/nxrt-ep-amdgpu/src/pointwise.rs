@@ -1,6 +1,6 @@
 //! Device-side casts and broadcast arithmetic for the ONNX opset-29 path.
 
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use std::sync::{Arc, LazyLock};
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView};
@@ -27,6 +27,30 @@ pub(crate) enum Op {
     Less,
     Equal,
     Where,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Module {
+    Arithmetic,
+    DeviceMath,
+}
+
+impl Module {
+    pub(crate) fn source(self) -> &'static str {
+        static ARITHMETIC: LazyLock<String> = LazyLock::new(|| Module::Arithmetic.build_source());
+        static DEVICE_MATH: LazyLock<String> = LazyLock::new(|| Module::DeviceMath.build_source());
+        match self {
+            Self::Arithmetic => &ARITHMETIC,
+            Self::DeviceMath => &DEVICE_MATH,
+        }
+    }
+
+    pub(crate) fn entrypoint(self) -> &'static CStr {
+        match self {
+            Self::Arithmetic => c"pointwise",
+            Self::DeviceMath => c"pointwise_math",
+        }
+    }
 }
 
 #[repr(u32)]
@@ -80,45 +104,50 @@ fn fast_add<'a, T: PartialEq>(
     }
 }
 
-pub(crate) static SOURCE: LazyLock<String> = LazyLock::new(|| {
-    let mut source = format!(
-        "#define NXRT_POINTWISE_MAX_RANK {MAX_RANK}\n#define NXRT_POINTWISE_MAX_INPUTS {MAX_INPUTS}\n"
-    );
-    for (name, value) in [
-        ("NXRT_CAST_F64", Kind::CastF64),
-        ("NXRT_CAST_I32", Kind::CastI32),
-        ("NXRT_CAST_I64", Kind::CastI64),
-        ("NXRT_ADD_F32", Kind::AddF32),
-        ("NXRT_ADD_F64", Kind::AddF64),
-        ("NXRT_DIV_F32", Kind::DivF32),
-        ("NXRT_DIV_F64", Kind::DivF64),
-        ("NXRT_DENSE_ADD_F32", Kind::DenseAddF32),
-        ("NXRT_SUB_F32", Kind::SubF32),
-        ("NXRT_SUB_F64", Kind::SubF64),
-        ("NXRT_ABS_F32", Kind::AbsF32),
-        ("NXRT_ABS_F64", Kind::AbsF64),
-        ("NXRT_SIGMOID_F32", Kind::SigmoidF32),
-        ("NXRT_SIGMOID_F64", Kind::SigmoidF64),
-        ("NXRT_LESS_F32", Kind::LessF32),
-        ("NXRT_LESS_F64", Kind::LessF64),
-        ("NXRT_WHERE_F32", Kind::WhereF32),
-        ("NXRT_WHERE_F64", Kind::WhereF64),
-        ("NXRT_MUL_F32", Kind::MulF32),
-        ("NXRT_MUL_F64", Kind::MulF64),
-        ("NXRT_LOG_F32", Kind::LogF32),
-        ("NXRT_LOG_F64", Kind::LogF64),
-        ("NXRT_SQRT_F32", Kind::SqrtF32),
-        ("NXRT_SQRT_F64", Kind::SqrtF64),
-        ("NXRT_EQUAL_F32", Kind::EqualF32),
-        ("NXRT_EQUAL_F64", Kind::EqualF64),
-        ("NXRT_ADD_F32_LEFT_VECTOR", Kind::AddF32LeftVector),
-        ("NXRT_ADD_F32_RIGHT_VECTOR", Kind::AddF32RightVector),
-    ] {
-        source.push_str(&format!("#define {name} {}\n", value as u32));
+impl Module {
+    fn build_source(self) -> String {
+        let mut source = format!(
+            "#define NXRT_POINTWISE_MAX_RANK {MAX_RANK}\n#define NXRT_POINTWISE_MAX_INPUTS {MAX_INPUTS}\n"
+        );
+        if self == Self::DeviceMath {
+            source.push_str("#define NXRT_POINTWISE_DEVICE_MATH\n");
+        }
+        for (name, value) in [
+            ("NXRT_CAST_F64", Kind::CastF64),
+            ("NXRT_CAST_I32", Kind::CastI32),
+            ("NXRT_CAST_I64", Kind::CastI64),
+            ("NXRT_ADD_F32", Kind::AddF32),
+            ("NXRT_ADD_F64", Kind::AddF64),
+            ("NXRT_DIV_F32", Kind::DivF32),
+            ("NXRT_DIV_F64", Kind::DivF64),
+            ("NXRT_DENSE_ADD_F32", Kind::DenseAddF32),
+            ("NXRT_SUB_F32", Kind::SubF32),
+            ("NXRT_SUB_F64", Kind::SubF64),
+            ("NXRT_ABS_F32", Kind::AbsF32),
+            ("NXRT_ABS_F64", Kind::AbsF64),
+            ("NXRT_SIGMOID_F32", Kind::SigmoidF32),
+            ("NXRT_SIGMOID_F64", Kind::SigmoidF64),
+            ("NXRT_LESS_F32", Kind::LessF32),
+            ("NXRT_LESS_F64", Kind::LessF64),
+            ("NXRT_WHERE_F32", Kind::WhereF32),
+            ("NXRT_WHERE_F64", Kind::WhereF64),
+            ("NXRT_MUL_F32", Kind::MulF32),
+            ("NXRT_MUL_F64", Kind::MulF64),
+            ("NXRT_LOG_F32", Kind::LogF32),
+            ("NXRT_LOG_F64", Kind::LogF64),
+            ("NXRT_SQRT_F32", Kind::SqrtF32),
+            ("NXRT_SQRT_F64", Kind::SqrtF64),
+            ("NXRT_EQUAL_F32", Kind::EqualF32),
+            ("NXRT_EQUAL_F64", Kind::EqualF64),
+            ("NXRT_ADD_F32_LEFT_VECTOR", Kind::AddF32LeftVector),
+            ("NXRT_ADD_F32_RIGHT_VECTOR", Kind::AddF32RightVector),
+        ] {
+            source.push_str(&format!("#define {name} {}\n", value as u32));
+        }
+        source.push_str(concat!(include_str!("pointwise.hip"), "\0"));
+        source
     }
-    source.push_str(concat!(include_str!("pointwise.hip"), "\0"));
-    source
-});
+}
 
 pub(crate) fn matches(node: &Node) -> bool {
     named_op(node).is_some()
@@ -150,6 +179,21 @@ fn invalid(detail: impl std::fmt::Display) -> EpError {
 }
 
 impl Op {
+    pub(crate) fn module(self) -> Module {
+        match self {
+            Self::Sigmoid | Self::Log | Self::Sqrt => Module::DeviceMath,
+            Self::Cast
+            | Self::Add
+            | Self::Sub
+            | Self::Mul
+            | Self::Div
+            | Self::Abs
+            | Self::Less
+            | Self::Equal
+            | Self::Where => Module::Arithmetic,
+        }
+    }
+
     pub(crate) fn parse(node: &Node, opset: u64) -> Result<Self> {
         let Some(op) = named_op(node) else {
             return Err(invalid(format_args!(
