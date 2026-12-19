@@ -603,12 +603,31 @@ impl Engine {
                 .native_session
                 .as_ref()
                 .is_some_and(|native| native.supports_resident_stateless());
+        if resident_dispatch
+            && options
+                .speculative_mode
+                .as_ref()
+                .is_some_and(|mode| !matches!(mode, SpeculativeMode::None))
+        {
+            anyhow::ensure!(
+                speculation.as_ref().is_some_and(|plan| matches!(
+                    plan.kind,
+                    NativeSpeculationKind::PromptLookup { .. }
+                )),
+                "funded CUDA requires admitted greedy prompt lookup without a tool observer; disable other speculative modes or select a backend that supports them"
+            );
+            anyhow::ensure!(
+                self.native_session
+                    .as_ref()
+                    .is_some_and(|native| native.supports_funded_prompt_lookup()),
+                "funded CUDA prompt lookup requires a pre-enrolled append-only Device target without recurrent side state"
+            );
+        }
         anyhow::ensure!(
             !resident_dispatch
-                || (speculation.is_none()
-                    && options.semantic_prefix_len.is_none()
+                || (options.semantic_prefix_len.is_none()
                     && (!options.cold_start || transient_resident)),
-            "trusted Device decoder does not support speculation, cold starts or semantic prefix snapshots; remove those request options"
+            "trusted Device decoder cannot replace a named prefix or restore semantic snapshots; append to the current session or use stateless generation"
         );
         let block_runtime = speculation
             .as_ref()
@@ -875,8 +894,14 @@ impl Engine {
                             )
                         }
                     };
-                    let out = driver
-                        .generate_prepared(
+                    let driver = match &mut turn.baseline {
+                        NativeTurnBaseline::Resident { candidate, .. } => {
+                            driver.with_resident_candidate(candidate)?
+                        }
+                        _ => driver,
+                    };
+                    let forward = || {
+                        driver.generate_prepared(
                             &prompt_tokens,
                             prepared.prefix,
                             &options,
@@ -894,7 +919,13 @@ impl Engine {
                             control,
                             Some(&mut stage_token),
                         )
-                        .map(|prepared| NativeBufferedExecution::Speculative(Box::new(prepared)))?;
+                    };
+                    let out = if resident_dispatch {
+                        native_state_boundary("resident Device speculative turn", forward)
+                    } else {
+                        forward()
+                    }
+                    .map(|prepared| NativeBufferedExecution::Speculative(Box::new(prepared)))?;
                     if let Ok(mut pool) = self.proposer_pool.lock() {
                         let strategy = match plan.kind {
                             NativeSpeculationKind::GgufMtp => "mtp",
@@ -946,7 +977,7 @@ impl Engine {
             result.budget_cap = budget_cap;
             Ok(result)
         })();
-        let result = result.and_then(|result| {
+        let mut prepare_commit = |result: NativeBufferedExecution| {
             staged_output.prepare_channels(&result)?;
             if let Some(control) = control {
                 control.require_commit()?;
@@ -957,6 +988,15 @@ impl Engine {
                 &result.token_ids,
             )?;
             result.prepare_history(history)
+        };
+        let result = result.and_then(|result| {
+            if resident_dispatch {
+                native_state_boundary("resident Device semantic commit preparation", || {
+                    prepare_commit(result)
+                })
+            } else {
+                prepare_commit(result)
+            }
         });
         super::turn_lifecycle::resolve_turn(
             "native decoder",

@@ -24,6 +24,7 @@ use crate::decode_loop::{
     DecodeLoopState, commit_selected_token, finish_result, reached_context_limit,
 };
 use crate::logits::{ProcessorChain, TokenId};
+use crate::logits_batch::LogitsBatch;
 use crate::native_decode::sequence_state::{MaterializedPosition, SequenceState};
 use crate::native_decode::{NativeCpuVerifyTail, NativeDecodeSession, NativeReplayBoundary};
 use crate::sampling::sample_greedy;
@@ -120,6 +121,7 @@ pub(crate) fn verification_width(
 pub(crate) struct NativeSpeculativeDriver<'a> {
     session: &'a mut NativeDecodeSession,
     execution: NativeSpeculativeExecution,
+    resident: Option<&'a mut crate::native_decode::resident::ResidentCandidate>,
 }
 
 /// Persistent proposer and phase counters. It owns no physical session borrow;
@@ -627,6 +629,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
     ) -> anyhow::Result<Self> {
         Ok(Self {
             session,
+            resident: None,
             execution: NativeSpeculativeExecution::prompt_lookup(
                 ngram,
                 max_tokens,
@@ -642,6 +645,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
     ) -> Self {
         Self {
             session,
+            resident: None,
             execution: NativeSpeculativeExecution::ngram_simple(config, width),
         }
     }
@@ -649,7 +653,24 @@ impl<'a> NativeSpeculativeDriver<'a> {
         session: &'a mut NativeDecodeSession,
         execution: NativeSpeculativeExecution,
     ) -> Self {
-        Self { session, execution }
+        Self {
+            session,
+            execution,
+            resident: None,
+        }
+    }
+
+    pub(crate) fn with_resident_candidate(
+        mut self,
+        candidate: &'a mut crate::native_decode::resident::ResidentCandidate,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            matches!(&self.execution.proposer, NativeProposer::PromptLookup(_))
+                && self.session.supports_funded_prompt_lookup(),
+            "funded Device speculation requires prompt lookup and a complete append-only resident target"
+        );
+        self.resident = Some(candidate);
+        Ok(self)
     }
     pub(crate) fn into_execution(self) -> NativeSpeculativeExecution {
         self.execution
@@ -840,7 +861,12 @@ impl<'a> NativeSpeculativeDriver<'a> {
             self.session.current_len() >= prefix.tokens(),
             "prepared speculative physical prefix is shorter than its admitted proof; restore/reset the session before proposal execution"
         );
-        if prefix.tokens() == 0 {
+        if self.resident.is_some() {
+            anyhow::ensure!(
+                self.session.current_len() == prefix.tokens(),
+                "funded Device verification must start at the admitted append cursor; replacement or rewind is unsupported"
+            );
+        } else if prefix.tokens() == 0 {
             self.session.reset()?;
         } else if self.session.current_len() > prefix.tokens() {
             self.session.rewind(prefix.tokens())?;
@@ -1021,6 +1047,22 @@ impl<'a> NativeSpeculativeDriver<'a> {
         Ok(())
     }
 
+    fn restore_resident_verified_prefix(
+        &mut self,
+        base: &crate::native_decode::resident::ResidentVerifyBase,
+        accepted: &[TokenId],
+    ) -> anyhow::Result<()> {
+        let candidate = self
+            .resident
+            .as_deref_mut()
+            .context("missing funded resident verification candidate")?;
+        candidate.restore_verification_base(&mut self.session.current_len, base)?;
+        if !accepted.is_empty() {
+            self.session.resident_next_logits(candidate, accepted)?;
+        }
+        Ok(())
+    }
+
     /// Select a prompt-lookup target from its actual canonical row. Each call
     /// commits feedback exactly once for the token that will be emitted; no
     /// processor or RNG is advanced along an unaccepted proposal suffix.
@@ -1173,7 +1215,13 @@ impl<'a> NativeSpeculativeDriver<'a> {
                         .clock
                         .begin_forward(prompt_len, state.prefix_cache_hit_len);
                     let started = phase_profile.then(std::time::Instant::now);
-                    let rows = self.session.decode(&[token], past)?;
+                    let rows = if let Some(candidate) = self.resident.as_deref_mut() {
+                        LogitsBatch::from_rows(vec![
+                            self.session.resident_next_logits(candidate, &[token])?,
+                        ])
+                    } else {
+                        self.session.decode(&[token], past)?
+                    };
                     anyhow::ensure!(
                         rows.len() == 1 && !rows[0].is_empty(),
                         "sequential Native verification requires one nonempty target logits row, received {}; repair the declared single-token decoder ABI",
@@ -1371,10 +1419,13 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 control: control.clone(),
             }
         });
+        let resident = &mut self.resident;
         let mut base_logits = self
             .session
             .with_prefill_progress(progress_scope, |session| {
-                if first_forward && use_single_forward {
+                if let Some(candidate) = resident.as_deref_mut() {
+                    session.resident_next_logits(candidate, pending)
+                } else if first_forward && use_single_forward {
                     session
                         .decode_next_logits(pending, past)
                         .and_then(|mut batch| {
@@ -1872,11 +1923,15 @@ impl<'a> NativeSpeculativeDriver<'a> {
         let _verification = crate::execution_metrics::verification(
             crate::execution_metrics::ExecutedTokens(draft.len()),
         );
-        let compact = if can_defer {
+        let compact = if can_defer && self.resident.is_none() {
             self.session.stage_cpu_verify_tail(&draft, base)?
         } else {
             None
         };
+        let resident_base = self
+            .resident
+            .as_ref()
+            .map(|candidate| candidate.verification_base(base));
         let (rows, compact_tail, recurrent_snapshot) = match compact {
             Some((rows, tail)) => (rows, Some(tail), None),
             None => {
@@ -1887,7 +1942,14 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 } else {
                     None
                 };
-                (self.session.decode_verify(&draft, base)?, None, snapshot)
+                let rows = if let Some(candidate) = self.resident.as_deref_mut() {
+                    self.session
+                        .resident_verify_logits(candidate, &draft)
+                        .context("verify prompt-lookup rows on the funded Device candidate")?
+                } else {
+                    self.session.decode_verify(&draft, base)?
+                };
+                (rows, None, snapshot)
             }
         };
         drop(_verification);
@@ -1981,6 +2043,8 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 base + accepted,
                 "full-accept commit: verify must leave KV + state at base + accepted"
             );
+        } else if let Some(resident_base) = &resident_base {
+            self.restore_resident_verified_prefix(resident_base, &draft[..accepted])?;
         } else {
             match recurrent_snapshot.as_ref() {
                 Some(snapshot) => self.session.commit_recurrent_state_to_accepted(
@@ -2025,7 +2089,11 @@ impl<'a> NativeSpeculativeDriver<'a> {
             state.clock.resume_work();
             let mut finalize_stop_prefix = |reason: Option<&FinishReason>| -> anyhow::Result<()> {
                 if reason.is_some() && !is_bonus {
-                    self.restore_verified_prefix(base, idx, &draft, recurrent_snapshot.as_ref(), &base_conditioning)
+                    if let Some(resident_base) = &resident_base {
+                        self.restore_resident_verified_prefix(resident_base, &draft[..idx])
+                    } else {
+                        self.restore_verified_prefix(base, idx, &draft, recurrent_snapshot.as_ref(), &base_conditioning)
+                    }
                         .with_context(|| format!("restore actual Native selected-token lag at stop {idx}/{accepted} before publication"))?;
                 }
                 Ok(())
@@ -2058,7 +2126,11 @@ impl<'a> NativeSpeculativeDriver<'a> {
         if let Some((index, token)) = last_selection
             && index < accepted
         {
-            self.restore_verified_prefix(base, index, &draft, recurrent_snapshot.as_ref(), &base_conditioning)
+            if let Some(resident_base) = &resident_base {
+                self.restore_resident_verified_prefix(resident_base, &draft[..index])
+            } else {
+                self.restore_verified_prefix(base, index, &draft, recurrent_snapshot.as_ref(), &base_conditioning)
+            }
                 .context("preserve the final selected-token lag after Native output/context budget truncates a verified block")?;
             pending.push(token);
         }

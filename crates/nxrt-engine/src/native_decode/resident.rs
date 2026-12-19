@@ -420,6 +420,12 @@ impl NativeDecodeSession {
             .map(|funding| funding.device().tier)
     }
 
+    pub(crate) fn supports_funded_prompt_lookup(&self) -> bool {
+        // The eager plan has already certified separate append successors.
+        // Prompt lookup does not consume any optional hidden output.
+        self.funded_kv_tier().is_some() && !self.has_non_kv_recurrent_state()
+    }
+
     pub(crate) fn kv_commits_on_demand(&self) -> bool {
         self.funded_kv_tier().is_some() || self.commits_on_demand()
     }
@@ -430,7 +436,7 @@ impl NativeDecodeSession {
             .is_some_and(|plan| plan.serves_stateless)
     }
 
-    pub(super) fn resident_next_logits(
+    pub(crate) fn resident_next_logits(
         &mut self,
         candidate: &mut ResidentCandidate,
         pending: &[TokenId],
@@ -464,6 +470,14 @@ impl NativeDecodeSession {
         let mut offset = 0;
         let mut logits = None;
         for rows in chunks {
+            if eager {
+                logits = self
+                    .resident_eager_logits(candidate, &pending[offset..offset + rows], true)?
+                    .pop();
+                offset += rows;
+                self.report_text_prefill_chunk(offset, pending.len())?;
+                continue;
+            }
             let next = self
                 .current_len
                 .checked_add(rows)
@@ -494,32 +508,6 @@ impl NativeDecodeSession {
                 .growth
                 .as_ref()
                 .map(|growth| growth.invocation(self.current_len, next));
-            if let Some(geometry) = &plan.eager {
-                let result = candidate.eager_step(
-                    plan,
-                    geometry,
-                    &tensors,
-                    extents.expect("eager geometry"),
-                );
-                self.reclaim_cpu_step_inputs(tensors);
-                let (shape, bytes) = result?;
-                let tensor = self.session.host_tensor_allocator()?.from_raw(
-                    DataType::Float32,
-                    shape,
-                    &bytes,
-                )?;
-                logits = LogitsBatch::from_host_rows(tensor::extract_logits(&tensor)?).pop();
-                tracing::debug!(
-                    past = self.current_len,
-                    rows,
-                    present = next,
-                    "eager Device text decoder forward"
-                );
-                self.current_len = next;
-                offset += rows;
-                self.report_text_prefill_chunk(offset, pending.len())?;
-                continue;
-            }
             let bindings = plan.inputs.iter().map(|(port, slot)| {
                 let host = || tensors.iter().find(|(name, _)| name == port)
                     .with_context(|| format!("trusted Device decoder input '{port}' has no Host value; check decoder I/O metadata"))
@@ -546,6 +534,76 @@ impl NativeDecodeSession {
         }
         logits.context("trusted Device decoder requires a nonempty pending token suffix")
     }
+
+    pub(crate) fn resident_verify_logits(
+        &mut self,
+        candidate: &mut ResidentCandidate,
+        pending: &[TokenId],
+    ) -> anyhow::Result<LogitsBatch> {
+        ensure!(
+            self.supports_funded_prompt_lookup(),
+            "resident verification requires a funded append-only target without recurrent side state"
+        );
+        self.resident_eager_logits(candidate, pending, false)
+    }
+
+    fn resident_eager_logits(
+        &mut self,
+        candidate: &mut ResidentCandidate,
+        pending: &[TokenId],
+        last_logits: bool,
+    ) -> anyhow::Result<LogitsBatch> {
+        let past = self.current_len;
+        let rows = pending.len();
+        ensure!(
+            rows > 0 && candidate.current.is_some() == (past != 0),
+            "eager Device KV owners and requested token suffix disagree with cursor {past}"
+        );
+        let next = past
+            .checked_add(rows)
+            .context("eager Device decoder cursor overflows; shorten the conversation")?;
+        self.check_fixed_attention_context(past, rows)?;
+        let growth = self
+            .resident_plan
+            .as_ref()
+            .and_then(|plan| plan.growth.as_ref())
+            .context("eager Device decoder has no resolved append geometry")?;
+        growth.check_limit(next)?;
+        let extents = growth.invocation(past, next);
+        let mut tensors = self.prepare_cpu_step_inputs(pending, past, next, &[], last_logits)?;
+        if candidate.current.is_none() {
+            for name in &self.kv_inputs {
+                tensors.push((name.clone(), self.make_empty_past(name)?));
+            }
+        }
+        let plan = self.resident_plan.as_ref().expect("checked eager plan");
+        let result = candidate.eager_step(
+            plan,
+            plan.eager.as_ref().expect("checked eager geometry"),
+            &tensors,
+            extents,
+        );
+        self.reclaim_cpu_step_inputs(tensors);
+        let (shape, bytes) = result?;
+        let tensor =
+            self.session
+                .host_tensor_allocator()?
+                .from_raw(DataType::Float32, shape, &bytes)?;
+        let logits = LogitsBatch::from_host_rows(tensor::extract_logits(&tensor)?);
+        ensure!(
+            last_logits || logits.len() == rows,
+            "eager Device verification requires {rows} per-token logits rows, got {}; export complete target logits",
+            logits.len()
+        );
+        tracing::debug!(
+            past,
+            rows,
+            present = next,
+            "eager Device text decoder forward"
+        );
+        self.current_len = next;
+        Ok(logits)
+    }
 }
 
 type Owners = Rc<Vec<PluginDeviceTensor>>;
@@ -558,6 +616,12 @@ pub(crate) struct ResidentState(Rc<RefCell<Option<Owners>>>);
 pub(crate) struct ResidentCandidate {
     committed: Rc<RefCell<Option<Owners>>>,
     current: Option<Owners>,
+}
+
+pub(crate) struct ResidentVerifyBase {
+    committed: Rc<RefCell<Option<Owners>>>,
+    owners: Option<Owners>,
+    cursor: usize,
 }
 
 impl ResidentState {
@@ -601,6 +665,28 @@ enum ResidentBinding<'a> {
 }
 
 impl ResidentCandidate {
+    pub(crate) fn verification_base(&self, cursor: usize) -> ResidentVerifyBase {
+        ResidentVerifyBase {
+            committed: self.committed.clone(),
+            owners: self.current.clone(),
+            cursor,
+        }
+    }
+
+    pub(crate) fn restore_verification_base(
+        &mut self,
+        cursor: &mut usize,
+        base: &ResidentVerifyBase,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            Rc::ptr_eq(&self.committed, &base.committed) && base.cursor <= *cursor,
+            "cannot restore a foreign resident verification base; abort the enclosing generation turn"
+        );
+        self.current = base.owners.clone();
+        *cursor = base.cursor;
+        Ok(())
+    }
+
     pub(crate) fn commit(self) {
         *self.committed.borrow_mut() = self.current;
     }
@@ -1106,8 +1192,25 @@ mod tests {
         first.commit();
         {
             let mut abort = state.begin();
+            let base = abort.verification_base(1);
+            let foreign_state = ResidentState::default();
+            let foreign_base = foreign_state.begin().verification_base(0);
             assert_eq!(abort.step(&plan, &bindings, None)?, 8_f32.to_ne_bytes());
             assert_eq!(abort.step(&plan, &bindings, None)?, 9_f32.to_ne_bytes());
+            let mut cursor = 3;
+            assert!(
+                abort
+                    .restore_verification_base(&mut cursor, &foreign_base)
+                    .is_err()
+            );
+            assert_eq!(cursor, 3);
+            abort.restore_verification_base(&mut cursor, &base)?;
+            assert_eq!(cursor, 1);
+            assert_eq!(
+                abort.step(&plan, &bindings, None)?,
+                8_f32.to_ne_bytes(),
+                "replay reads the owner from before verification, not the rejected successor"
+            );
         }
         let mut retry = state.begin();
         assert_eq!(retry.step(&plan, &bindings, None)?, 8_f32.to_ne_bytes());

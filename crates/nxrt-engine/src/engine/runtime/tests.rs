@@ -347,10 +347,19 @@ fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-#[test]
-#[ignore = "requires NVIDIA CUDA device 0, the pinned Qwen GGUF, and a trusted CUDA cdylib"]
-fn funded_cuda_gguf_prefill_and_continuation() -> anyhow::Result<()> {
-    use nxrt_memory_api::{MemoryRole, Tier};
+struct QwenCudaFixture {
+    engine: Engine,
+    manager: nxrt_memory_governor::ProcessMemoryManager,
+    authority: crate::DeviceMemoryAuthority,
+    registered: nxrt_memory_governor::RegisteredMemoryAuthority,
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn qwen_cuda_fixture(
+    funded: bool,
+    speculation: crate::SpeculativeMode,
+) -> anyhow::Result<QwenCudaFixture> {
+    use nxrt_memory_api::Tier;
 
     struct EnrolledAuthority {
         manager: nxrt_memory_governor::ProcessMemoryManager,
@@ -399,12 +408,12 @@ fn funded_cuda_gguf_prefill_and_continuation() -> anyhow::Result<()> {
 
     let path = std::env::var_os("ONNX_GENAI_QWEN_CUDA_SMOKE_MODEL")
         .context("provide the pinned Qwen GGUF path")?;
-    let funded = true; // Funded arm; the exact comparison compiles this harness with false.
     let mut config = EngineConfig {
         decode_backend: crate::EngineDecodeBackend::Native,
         native_device: Some(crate::NativeDecodeDevice::Cuda { index: Some(0) }),
         native_cuda_funded_kv: funded,
         auto_enable_mtp: false,
+        speculative_mode: speculation,
         context_limit: std::num::NonZeroUsize::new(192),
         ..Default::default()
     };
@@ -432,11 +441,32 @@ fn funded_cuda_gguf_prefill_and_continuation() -> anyhow::Result<()> {
         device: authority.clone(),
         host: Default::default(),
     });
-    let mut engine = Engine::from_dir_with_memory_authority_provider(
+    let engine = Engine::from_dir_with_memory_authority_provider(
         std::path::Path::new(&path),
         config,
         provider,
     )?;
+    Ok(QwenCudaFixture {
+        engine,
+        manager,
+        authority,
+        registered,
+    })
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+#[ignore = "requires NVIDIA CUDA device 0, the pinned Qwen GGUF, and a trusted CUDA cdylib"]
+fn funded_cuda_gguf_prefill_and_continuation() -> anyhow::Result<()> {
+    use nxrt_memory_api::{MemoryRole, Tier};
+
+    let funded = true; // Funded arm; the exact comparison compiles this harness with false.
+    let QwenCudaFixture {
+        mut engine,
+        manager,
+        authority,
+        registered,
+    } = qwen_cuda_fixture(funded, crate::SpeculativeMode::None)?;
     let kv = engine
         .kv_model
         .as_ref()
@@ -648,6 +678,212 @@ fn funded_cuda_gguf_prefill_and_continuation() -> anyhow::Result<()> {
         "GGUF_CLOSE funded={funded} mapped_owners={}",
         pool_owners()?.len()
     );
+    Ok(())
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+#[ignore = "requires NVIDIA CUDA device 0, the pinned Qwen GGUF, and a trusted CUDA cdylib"]
+fn funded_cuda_gguf_prompt_lookup_verifies_and_rolls_back() -> anyhow::Result<()> {
+    use crate::GenerationBoundary;
+    use nxrt_memory_api::{MemoryRole, Tier};
+
+    let funded = true; // Funded arm; the exact comparison compiles this harness with false.
+    let QwenCudaFixture {
+        mut engine,
+        manager,
+        authority,
+        registered,
+    } = qwen_cuda_fixture(
+        funded,
+        crate::SpeculativeMode::PromptLookup {
+            ngram: 2,
+            max_tokens: 4,
+        },
+    )?;
+    let kv = engine
+        .kv_model
+        .as_ref()
+        .context("Qwen fixture needs declared attention KV")?;
+    assert_eq!(kv.tensor_config.dtype, nxrt_kv::KvDType::F16);
+    for layer in &kv.layers {
+        let native = engine
+            .native_session
+            .as_ref()
+            .context("missing Native CUDA decoder")?;
+        let session = native.inference_session();
+        for name in [&layer.key_past, &layer.value_past] {
+            assert!(
+                session
+                    .inputs()
+                    .iter()
+                    .any(|port| &port.name == name && port.dtype == nxrt_ir::DataType::Float16)
+            );
+        }
+        for name in [&layer.key_present, &layer.value_present] {
+            assert!(
+                session
+                    .outputs()
+                    .iter()
+                    .any(|port| &port.name == name && port.dtype == nxrt_ir::DataType::Float16)
+            );
+        }
+    }
+    assert!(!kv.layers.is_empty());
+    let owners = || -> anyhow::Result<Vec<_>> {
+        Ok(manager
+            .snapshot()?
+            .external_capacities
+            .into_iter()
+            .filter(|owner| {
+                owner.authority == registered.identity()
+                    && owner.tier == Tier::Device
+                    && owner.role == MemoryRole::KvCache
+            })
+            .map(|owner| (owner.id, owner.bytes))
+            .collect())
+    };
+    let phrase = engine.tokenize_prompt(&GeneratePrompt::Text("The cat sat on the mat.".into()))?;
+    assert!(phrase.len() >= 6);
+    // The final two-token key occurs earlier with at least four following
+    // tokens, including in the continuation after normalizing history.
+    let request = |repeats, tokens| {
+        let mut prompt = phrase.repeat(repeats);
+        prompt.extend_from_slice(&phrase[..2]);
+        let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(prompt));
+        request.options.max_new_tokens = tokens;
+        request.options.temperature = 0.0;
+        request.options.stop_on_eos = false;
+        request
+    };
+    let id = engine.create_session()?;
+    // Both arms start with the normal named-turn materialization before
+    // comparing the supported warm speculative continuation.
+    let mut warm = request(1, 1);
+    warm.options.speculative_mode = Some(crate::SpeculativeMode::None);
+    let warm = engine.generate_in_session(id, warm)?;
+    assert!(warm.retained_cache_tokens > 0);
+    let first = engine.generate_in_session(id, request(4, 20))?;
+    let stats = engine.last_speculative_stats();
+    assert!(
+        stats.verification_steps > 0
+            && stats.accepted_tokens > 0
+            && stats.proposed_tokens > stats.accepted_tokens,
+        "{stats:?}"
+    );
+    println!(
+        "SPEC_FIRST ids={:?} retained={} proposed={} accepted={} steps={}",
+        first.token_ids,
+        first.retained_cache_tokens,
+        stats.proposed_tokens,
+        stats.accepted_tokens,
+        stats.verification_steps
+    );
+    let next = request(3, 10);
+    if funded {
+        let before = owners()?;
+        assert_eq!(before.len(), 1);
+        assert!(before[0].1 > 0);
+        let old_limit = authority.limit_bytes();
+        let old_cursor = engine.native_session.as_ref().unwrap().current_len();
+        let old_tokens = engine.session_token_count(id)?;
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let control = crate::pipeline::GenerationControl::new().with_checkpoint({
+            let authority = authority.clone();
+            let seen = seen.clone();
+            move |boundary| {
+                if boundary == GenerationBoundary::AfterProposer
+                    && !seen.swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    // Base logits and its transaction-private KV already exist;
+                    // deny the additional mapped verification batch.
+                    authority.try_set_limit_bytes(authority.used_bytes() + (1 << 20))?;
+                }
+                Ok(())
+            }
+        });
+        let result = engine.generate_in_session_with_control_callbacks(
+            id,
+            next.clone(),
+            control,
+            None,
+            None,
+        );
+        authority.try_set_limit_bytes(old_limit)?;
+        let error = result.expect_err("an unfunded verification candidate must not publish");
+        assert!(seen.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            format!("{error:#}")
+                .contains("verify prompt-lookup rows on the funded Device candidate")
+                && format!("{error:#}").contains("stage host-funded CUDA KV successors"),
+            "{error:#}"
+        );
+        assert_eq!(
+            engine.native_session.as_ref().unwrap().current_len(),
+            old_cursor
+        );
+        assert_eq!(engine.session_token_count(id)?, old_tokens);
+        assert_eq!(owners()?, before);
+        let mut emitted = Vec::new();
+        let mut on_token = |event| {
+            emitted.push(event);
+            Ok(())
+        };
+        let verified = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let control = crate::pipeline::GenerationControl::new().with_checkpoint({
+            let verified = verified.clone();
+            move |boundary| {
+                if boundary == GenerationBoundary::AfterVerifier {
+                    verified.store(true, std::sync::atomic::Ordering::Release);
+                }
+                if boundary == GenerationBoundary::BeforeSemanticCommit {
+                    assert!(verified.load(std::sync::atomic::Ordering::Acquire));
+                    panic!("fixture panic before publishing verified resident KV");
+                }
+                Ok(())
+            }
+        });
+        let error = engine
+            .generate_in_session_with_control_callbacks(
+                id,
+                next.clone(),
+                control,
+                None,
+                Some(&mut on_token),
+            )
+            .expect_err("resident semantic preparation must contain the checkpoint panic");
+        assert!(
+            format!("{error:#}").contains("fixture panic before publishing verified resident KV"),
+            "{error:#}"
+        );
+        assert!(emitted.is_empty());
+        assert_eq!(
+            engine.native_session.as_ref().unwrap().current_len(),
+            old_cursor
+        );
+        assert_eq!(engine.session_token_count(id)?, old_tokens);
+        assert_eq!(owners()?, before);
+        println!(
+            "SPEC_REFUSAL retained_owner={} retained_bytes={}",
+            before[0].0, before[0].1
+        );
+    }
+    let next = engine.generate_in_session(id, next)?;
+    let stats = engine.last_speculative_stats();
+    println!(
+        "SPEC_NEXT ids={:?} retained={} proposed={} accepted={} steps={}",
+        next.token_ids,
+        next.retained_cache_tokens,
+        stats.proposed_tokens,
+        stats.accepted_tokens,
+        stats.verification_steps
+    );
+    if funded {
+        assert_eq!(owners()?.len(), 1);
+    }
+    engine.close_session(id)?;
+    assert!(owners()?.is_empty());
+    println!("SPEC_CLOSE funded={funded} mapped_owners=0");
     Ok(())
 }
 

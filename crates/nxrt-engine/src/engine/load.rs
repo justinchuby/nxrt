@@ -2273,11 +2273,14 @@ impl Engine {
                     && config.host_prefill.is_none()
                     && config.fixed_pipeline.is_none()
                     && config.draft_model.is_none()
-                    && matches!(config.speculative_mode, SpeculativeMode::None)
+                    && matches!(
+                        config.speculative_mode,
+                        SpeculativeMode::None | SpeculativeMode::PromptLookup { .. }
+                    )
                     && cuda_offload_policy.is_some_and(|policy| policy.managed_no_spill
                         && policy.dynamic_kv_weight_lending
                         && !policy.enabled)),
-            "funded CUDA KV needs a Native CUDA GGUF text decoder with managed lending enabled, resident weights, and no split placement or speculation"
+            "funded CUDA KV needs a Native CUDA GGUF text decoder with managed lending, resident weights, no split placement, and either prompt lookup or disabled speculation"
         );
         let (native_session, prefill_session, pipeline) = {
             let _span = nxrt_ort::prof_span!("engine.native_session_load");
@@ -3852,8 +3855,11 @@ fn admit_funded_cuda_kv_dispatch(
             && config.speculative_pool.eagle3_sidecar.is_none()
             && !config.auto_enable_mtp
             && config.draft_model.is_none()
-            && matches!(config.speculative_mode, SpeculativeMode::None),
-        "funded CUDA KV requires a caller-owned Device authority with delegated process quota; disable state files, speculation, and automatic MTP"
+            && matches!(
+                config.speculative_mode,
+                SpeculativeMode::None | SpeculativeMode::PromptLookup { .. }
+            ),
+        "funded CUDA KV requires a caller-owned Device authority with delegated process quota; disable state files and automatic MTP, and select prompt lookup or disable speculation"
     );
     Ok(())
 }
