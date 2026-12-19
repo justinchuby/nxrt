@@ -26,6 +26,7 @@ nxrt-session.workspace = true
 nxrt-loader.workspace = true
 onnx-std.workspace = true
 nxrt-optimizer.workspace = true
+nxrt-shape-inference.workspace = true
 nxrt-ep-cpu.workspace = true
 
 [lints]

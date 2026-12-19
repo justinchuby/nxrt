@@ -21,7 +21,7 @@
 //! * **`Gather`**, **`Unsqueeze`**, and **`Range`** on small constant integer
 //!   tensors evaluate shape vectors, preserving signed indices, output-axis
 //!   semantics, and checked arithmetic.
-//! * **Integer `Expand`/`Slice`** and boolean `And` and **boolean-to-FP32/INT64 `Cast`** evaluate
+//! * **Integer `Expand`/`Slice`** and boolean `And` and **boolean or integer `Cast` to FP32/INT64** evaluate
 //!   bounded index and mask operands. **FP32 `Trilu`** retains the selected
 //!   triangular payload and writes positive zero outside it.
 //! * **`ScatterND`** with verified full row-major overwrite reduces to
@@ -332,7 +332,7 @@ fn fold_node(
         "ConstantOfShape" => fold_dense(fold_constant_of_shape),
         "Expand" => fold_dense(fold_expand),
         "Slice" => fold_slice(graph, node),
-        "Cast" => fold_dense(fold_bool_cast),
+        "Cast" => fold_dense(fold_integer_cast),
         "Trilu" => fold_dense(fold_trilu),
         "Concat" => fold_concat(graph, node),
         "Reshape" => fold_reshape(graph, node),
@@ -819,7 +819,7 @@ fn fold_and(graph: &Graph, node: &nxrt_ir::Node, limit: usize) -> Option<TensorD
     Some(TensorData::from_raw(DataType::Bool, shape, bytes))
 }
 
-fn fold_bool_cast(graph: &Graph, node: &nxrt_ir::Node, limit: usize) -> Option<TensorData> {
+fn fold_integer_cast(graph: &Graph, node: &nxrt_ir::Node, limit: usize) -> Option<TensorData> {
     if graph.effective_opset(node)? < 6 || node.attributes.len() != 1 {
         return None;
     }
@@ -828,22 +828,36 @@ fn fold_bool_cast(graph: &Graph, node: &nxrt_ir::Node, limit: usize) -> Option<T
         return None;
     };
     let data = inline_const(graph, *data)?;
-    let values = bool_data(data, limit)?;
+    // Stream each element directly into the folded result. Shape and mask
+    // inputs can share their backing storage with other graph consumers.
+    let width = match data.dtype {
+        DataType::Bool => {
+            bool_data(data, limit)?;
+            1
+        }
+        DataType::Int32 | DataType::Int64 => {
+            bounded_dense_int_numel(data, limit)?;
+            data.dtype.byte_size()
+        }
+        _ => return None,
+    };
+    let values = data.data.chunks_exact(width).map(|bytes| match width {
+        1 => i64::from(bytes[0]),
+        4 => i64::from(i32::from_le_bytes(
+            bytes.try_into().expect("four-byte chunk"),
+        )),
+        _ => i64::from_le_bytes(bytes.try_into().expect("eight-byte chunk")),
+    });
     let (dtype, bytes) = match to {
         to if to == i64::from(DataType::Float32.to_onnx()) => (
             DataType::Float32,
             values
-                .iter()
-                .flat_map(|&value| f32::from(value).to_le_bytes())
+                .flat_map(|value| (value as f32).to_le_bytes())
                 .collect(),
         ),
-        to if to == i64::from(DataType::Int64.to_onnx()) => (
-            DataType::Int64,
-            values
-                .iter()
-                .flat_map(|&value| i64::from(value).to_le_bytes())
-                .collect(),
-        ),
+        to if to == i64::from(DataType::Int64.to_onnx()) => {
+            (DataType::Int64, values.flat_map(i64::to_le_bytes).collect())
+        }
         _ => return None,
     };
     Some(TensorData::from_raw(dtype, data.dims.clone(), bytes))
@@ -2103,6 +2117,32 @@ mod tests {
     }
 
     #[test]
+    fn folds_bounded_shape_casts_without_freezing_overrides() {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = const_init(&mut g, "shape", vec![2], &[-4, 16777217]);
+        let y = g.create_value(DataType::Float32, static_shape([2]));
+        let mut n = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![y]);
+        n.attributes.insert(
+            "to".into(),
+            Attribute::Int(i64::from(DataType::Float32.to_onnx())),
+        );
+        let t = fold_integer_cast(&g, &n, MAX_FOLD_ELEMS).unwrap();
+        assert_eq!(read_vec_le::<f32>(&t.data).unwrap(), [-4., 16777216.]);
+        assert!(fold_integer_cast(&g, &n, 1).is_none());
+        n.attributes.insert(
+            "to".into(),
+            Attribute::Int(i64::from(DataType::Int64.to_onnx())),
+        );
+        assert_eq!(
+            read_i64(&fold_integer_cast(&g, &n, MAX_FOLD_ELEMS).unwrap()).unwrap(),
+            [-4, 16777217]
+        );
+        g.add_input(x);
+        assert!(fold_integer_cast(&g, &n, MAX_FOLD_ELEMS).is_none());
+    }
+
+    #[test]
     fn folds_bool_cast_to_exact_fp32_zero_and_one() {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 17);
@@ -2120,12 +2160,12 @@ mod tests {
             "to".into(),
             Attribute::Int(i64::from(DataType::Float32.to_onnx())),
         );
-        let folded = fold_bool_cast(&graph, &node, MAX_FOLD_ELEMS).unwrap();
+        let folded = fold_integer_cast(&graph, &node, MAX_FOLD_ELEMS).unwrap();
         assert_eq!(folded.dtype, DataType::Float32);
         assert_eq!(folded.dims, [3]);
         assert_eq!(read_vec_le::<f32>(&folded.data).unwrap(), [0.0, 1.0, 0.0]);
         node.set_input(0, Some(malformed));
-        assert!(fold_bool_cast(&graph, &node, MAX_FOLD_ELEMS).is_none());
+        assert!(fold_integer_cast(&graph, &node, MAX_FOLD_ELEMS).is_none());
     }
 
     #[test]

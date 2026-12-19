@@ -94,3 +94,116 @@ pub(super) fn gemm(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tenso
     };
     Ok(b.linear(x, &w, bias.as_ref())?)
 }
+
+/// Admit only mappings that MIL can represent exactly. A rounded output
+/// extent alone does not recover the coordinate scale in the source graph.
+pub(super) fn resize(
+    g: &Graph,
+    b: &Builder,
+    n: &Node,
+    x: &Tensor,
+    target: &[usize],
+) -> Result<Tensor> {
+    use ane::ResizeSamplingMode as Sampling;
+    let unsupported = || "ANE Resize needs static NCHW sizes or exact integer scales and a supported coordinate mapping";
+    let [batch, channels, h, w] = x.shape()[..] else {
+        return Err(unsupported().into());
+    };
+    let [out_batch, out_channels, oh, ow] = *target else {
+        return Err(unsupported().into());
+    };
+    if (batch, channels) != (out_batch, out_channels) || !(3..=4).contains(&n.inputs().len()) {
+        return Err(unsupported().into());
+    }
+    let sampling = nxrt_ep_ops::resize::ResizeSampling::parse_resize(
+        n,
+        g.effective_opset(n).ok_or_else(unsupported)? as u32,
+    )?;
+    if sampling.antialias()
+        || n.attributes.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "mode"
+                    | "nearest_mode"
+                    | "coordinate_transformation_mode"
+                    | "cubic_coeff_a"
+                    | "antialias"
+            )
+        })
+    {
+        return Err(unsupported().into());
+    }
+    let port = |i| n.inputs().get(i).copied().flatten();
+    // Exporters may encode absent optional operands as empty constants.
+    // They are metadata and never become empty MIL tensors.
+    let empty = |v| {
+        let Some(WeightRef::Inline(w)) = g.initializer(v) else {
+            return false;
+        };
+        g.is_constant_initializer(v)
+            && g.value(v).dtype() == DataType::Float32
+            && g.value(v)
+                .tensor_shape()
+                .is_some_and(|s| s.as_slice() == [nxrt_ir::Dim::Static(0)])
+            && w.dtype == DataType::Float32
+            && w.dims == [0]
+            && w.data.is_empty()
+    };
+    let supplied = |i| port(i).filter(|&v| !empty(v));
+    if supplied(1).is_some() {
+        return Err(unsupported().into());
+    }
+    let scales = supplied(2)
+        .map(|v| floats(g, v))
+        .transpose()?
+        .unwrap_or_default();
+    if let Some(sizes) = port(3) {
+        if !scales.is_empty()
+            || dims(g, sizes)? != [4]
+            || ints(g, sizes)? != target.iter().map(|&i| i as i64).collect::<Vec<_>>()
+        {
+            return Err(unsupported().into());
+        }
+    } else if scales.len() != 4
+        || dims(g, input(n, 2)?)? != [4]
+        || scales
+            .iter()
+            .zip(x.shape())
+            .zip(target)
+            .any(|((&s, &a), &b)| {
+                !s.is_finite() || s < 1. || s.fract() != 0. || a.checked_mul(s as usize) != Some(b)
+            })
+    {
+        return Err(unsupported().into());
+    }
+    let attr = |k, default| n.attr(k).map_or(Some(default), |a| a.as_str());
+    let coordinates = attr("coordinate_transformation_mode", "half_pixel");
+    let size = [oh, ow];
+    match attr("mode", "nearest") {
+        Some("linear") => {
+            let mode = match coordinates {
+                Some("half_pixel") => Sampling::UnalignCorners,
+                Some("pytorch_half_pixel") if oh > 1 && ow > 1 => Sampling::UnalignCorners,
+                Some("align_corners") => Sampling::StrictAlignCorners,
+                Some("asymmetric") => Sampling::Default,
+                _ => return Err(unsupported().into()),
+            };
+            Ok(b.resize_bilinear(x, size, mode)?)
+        }
+        Some("nearest")
+            if oh % h == 0
+                && ow % w == 0
+                && matches!(
+                    (coordinates, attr("nearest_mode", "round_prefer_floor")),
+                    (Some("asymmetric"), Some("floor"))
+                        | (
+                            Some("half_pixel"),
+                            Some("round_prefer_floor" | "round_prefer_ceil")
+                        )
+                ) =>
+        {
+            Ok(b.resize_nearest(x, size)?)
+        }
+        _ => Err(unsupported().into()),
+    }
+}

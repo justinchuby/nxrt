@@ -47,7 +47,12 @@ pub(super) fn declare_varying_extents(
     Ok(())
 }
 
-pub(super) fn apply(graph: &mut Graph, overrides: &[(String, usize, usize)]) -> Result<()> {
+/// Bind concrete named boundary dimensions throughout a graph before
+/// inference. All constraints are checked before any symbols are replaced.
+pub fn apply_dimension_overrides(
+    graph: &mut Graph,
+    overrides: &[(String, usize, usize)],
+) -> Result<()> {
     if overrides.is_empty() {
         return Ok(());
     }
@@ -194,7 +199,7 @@ mod tests {
         graph.add_input(input);
         graph.add_output(output);
 
-        let error = apply(
+        let error = apply_dimension_overrides(
             &mut graph,
             &[("input".into(), 0, 3), ("output".into(), 0, 4)],
         )
@@ -202,7 +207,7 @@ mod tests {
         assert!(error.to_string().contains("while another axis fixes"));
         assert_eq!(graph.value(input).shape(), [symbol]);
 
-        apply(&mut graph, &[("input".into(), 0, 3)]).unwrap();
+        apply_dimension_overrides(&mut graph, &[("input".into(), 0, 3)]).unwrap();
         assert_eq!(graph.value(input).shape(), [Dim::Static(3)]);
         assert_eq!(graph.value(output).shape(), [Dim::Static(3)]);
     }

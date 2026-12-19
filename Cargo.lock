@@ -2799,6 +2799,7 @@ dependencies = [
  "nxrt-optimizer",
  "nxrt-quantization",
  "nxrt-session",
+ "nxrt-shape-inference",
  "objc2-foundation",
  "onnx-std",
 ]

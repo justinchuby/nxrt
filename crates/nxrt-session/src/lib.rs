@@ -76,6 +76,7 @@ mod selected_sibling_tests;
 mod session_build;
 mod session_plan;
 mod shape_specialization;
+pub use shape_specialization::apply_dimension_overrides;
 mod sibling_storage;
 pub use sibling_storage::{HostExecutorFunding, SiblingStoragePolicy};
 mod cpu_workers;
@@ -1526,7 +1527,7 @@ impl SessionBuilder {
             metadata: model_metadata,
         } = self.load_model_source(&providers.primary)?;
         executor::prepare_execution(&mut graph)?;
-        shape_specialization::apply(&mut graph, &self.dimension_overrides)?;
+        apply_dimension_overrides(&mut graph, &self.dimension_overrides)?;
         shape_specialization::declare_varying_extents(&mut graph, &self.varying_boundary_extents)?;
 
         let parameter_inputs = if let Some(sources) = sources.filter(|sources| !sources.is_empty())
