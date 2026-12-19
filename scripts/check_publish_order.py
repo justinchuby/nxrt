@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import collections
 import json
-import re
 import subprocess
 import sys
 import tomllib
@@ -25,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-WORKFLOW = ROOT / ".github/workflows/publish.yml"
+ORDER = ROOT / "scripts/crates-io-order.txt"
 
 # These workspace packages permit publishing but are intentionally outside the
 # crates.io release job. Packages with `publish = false` are excluded directly
@@ -39,15 +38,10 @@ EXCLUDED_PUBLISHABLE_PACKAGES = frozenset(
         "nxrt-memory-host",
     }
 )
-PUBLISH_LINE = re.compile(r"^\s*publish_crate\s+([A-Za-z0-9_-]+)\s*(?:#.*)?$")
 
 
-def published_order(workflow: Path = WORKFLOW) -> list[str]:
-    order = []
-    for line in workflow.read_text().splitlines():
-        if match := PUBLISH_LINE.match(line):
-            order.append(match.group(1))
-    return order
+def published_order(path: Path = ORDER) -> list[str]:
+    return path.read_text().split()
 
 
 def cargo_metadata(root: Path = ROOT) -> dict[str, Any]:
@@ -271,7 +265,7 @@ def validate_publish_order(
 def main() -> int:
     order = published_order()
     if not order:
-        print(f"No publish_crate lines found in {WORKFLOW}", file=sys.stderr)
+        print(f"No crate names found in {ORDER}", file=sys.stderr)
         return 1
     try:
         metadata = cargo_metadata()
@@ -283,7 +277,7 @@ def main() -> int:
         print(
             "Publish workflow validation failed:\n  "
             + "\n  ".join(problems)
-            + f"\n\nFix the release set or dependency order in {WORKFLOW.name}.",
+            + f"\n\nFix the release set or dependency order in {ORDER.name}.",
             file=sys.stderr,
         )
         return 1

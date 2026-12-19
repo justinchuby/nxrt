@@ -30,6 +30,12 @@ pub(super) enum Region {
     Normalize(ValueId, f32),
     MagnitudePower(ValueId, f32),
     Sigmoid(ValueId),
+    ProjectionSlice {
+        source: ValueId,
+        index: usize,
+        heads: usize,
+        depth: usize,
+    },
     Mean(ValueId, Vec<i64>),
 }
 impl Region {
@@ -37,6 +43,7 @@ impl Region {
         match *self {
             Self::Framed { signal, .. } | Self::Spectrum { signal, .. } => signal,
             Self::SpatialMax { source, .. }
+            | Self::ProjectionSlice { source, .. }
             | Self::Sigmoid(source)
             | Self::Mean(source, _)
             | Self::Normalize(source, _)
@@ -47,6 +54,56 @@ impl Region {
         let id = input(n, 0)?;
         let prev = |v, op| producer(g, v, op);
         match n.op_type.as_str() {
+            // Eliminate a transient rank-five packed projection layout.
+            // Each singleton section is a contiguous channel slice in the
+            // original B,T,C tensor, independent of the number of banks.
+            "Squeeze" if let Ok(split) = prev(id, "Split") => {
+                let transposed = input(split, 0)?;
+                let transpose = prev(transposed, "Transpose")?;
+                let packed = input(transpose, 0)?;
+                let view = prev(packed, "Reshape")?;
+                let source = input(view, 0)?;
+                let [batch, tokens, count, heads, depth] = dims(g, packed)?[..] else {
+                    return Err(
+                        "expected packed projection shape [batch,tokens,banks,heads,depth]".into(),
+                    );
+                };
+                let axis = split.attr("axis").map_or(Some(0), |a| a.as_int());
+                if n.inputs().len() != 2
+                    || !n.attributes.is_empty()
+                    || dims(g, input(n, 1)?)? != [1]
+                    || ints(g, input(n, 1)?)? != [0]
+                    || split.inputs().len() != 2
+                    || axis != Some(0)
+                    || split.attributes.keys().any(|k| k != "axis")
+                    || split.outputs().len() != count
+                    || dims(g, input(split, 1)?)? != [count]
+                    || ints(g, input(split, 1)?)?.iter().any(|&len| len != 1)
+                    || transpose.inputs().len() != 1
+                    || transpose.attributes.len() != 1
+                    || transpose.attr("perm").and_then(|a| a.as_ints()) != Some(&[2, 0, 3, 1, 4])
+                    || view.inputs().len() != 2
+                    || view.attributes.keys().any(|k| k != "allowzero")
+                    || dims(g, source)? != [batch, tokens, count * heads * depth]
+                    || dims(g, transposed)? != [count, batch, heads, tokens, depth]
+                    || dims(g, id)? != [1, batch, heads, tokens, depth]
+                {
+                    return Err(
+                        "expected singleton sections along the leading packed bank axis".into(),
+                    );
+                }
+                let index = split
+                    .outputs()
+                    .iter()
+                    .position(|v| *v == Some(id))
+                    .ok_or("missing projection section")?;
+                Ok(Some(Self::ProjectionSlice {
+                    source,
+                    index,
+                    heads,
+                    depth,
+                }))
+            }
             "MatMul"
                 if let Ok(first) = prev(id, "MatMul")
                     && let Ok(mul) = prev(input(first, 0)?, "Mul")
@@ -303,6 +360,22 @@ impl Compiler<'_> {
         let g = self.g;
         let shape = dims(g, out)?;
         match r {
+            Region::ProjectionSlice {
+                index,
+                heads,
+                depth,
+                ..
+            } => {
+                let [batch, tokens, _] = x.shape()[..] else {
+                    return Err("expected rank-three packed projection".into());
+                };
+                let width = heads * depth;
+                let part = b.slice(&x, [0, 0, index * width], [batch, tokens, width])?;
+                Ok(b.transpose(
+                    &b.reshape(&part, [batch, tokens, heads, depth])?,
+                    [0, 2, 1, 3],
+                )?)
+            }
             Region::Mean(_, axes) => reshape(b, &b.reduction_mean(&x, &axes)?, &shape),
             Region::MagnitudePower(_, power) => Ok(b.power(&b.absolute(&x)?, &scalar(b, power)?)?),
             Region::Normalize(_, eps) => {

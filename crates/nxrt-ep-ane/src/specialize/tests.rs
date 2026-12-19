@@ -408,3 +408,119 @@ fn clip_only_embeds_finite_immutable_scalar_bounds() {
         assert!(build(&g).is_err());
     }
 }
+
+#[test]
+fn packed_head_slices_preserve_order_and_reject_escaping_rank_five_outputs() {
+    use nxrt_ir::Attribute::{Int, Ints};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([2, 7, 48]));
+    g.add_input(x);
+    let shape = weight(&mut g, DataType::Int64, &[5], &[2i64, 7, 2, 3, 8]);
+    let view = op(&mut g, "Reshape", &[x, shape], &[2, 7, 2, 3, 8], &[]);
+    let transposed = op(
+        &mut g,
+        "Transpose",
+        &[view],
+        &[2, 2, 3, 7, 8],
+        &[("perm", Ints(vec![2, 0, 3, 1, 4]))],
+    );
+    let sizes = weight(&mut g, DataType::Int64, &[2], &[1i64, 1]);
+    let outputs = [0, 1].map(|_| g.create_value(DataType::Float32, static_shape([1, 2, 3, 7, 8])));
+    let mut split = Node::new(
+        NodeId(0),
+        "Split",
+        vec![Some(transposed), Some(sizes)],
+        outputs.to_vec(),
+    );
+    split.attributes.insert("axis".into(), Int(0));
+    let id = g.insert_node(split);
+    let axes = weight(&mut g, DataType::Int64, &[1], &[0i64]);
+    for index in [1, 0] {
+        let y = op(
+            &mut g,
+            "Squeeze",
+            &[outputs[index], axes],
+            &[2, 3, 7, 8],
+            &[],
+        );
+        g.add_output(y);
+        let n = producer(&g, y, "Squeeze").unwrap();
+        assert!(
+            matches!(Region::detect(&g,n).unwrap(),Some(Region::ProjectionSlice{index:i,..}) if i==index)
+        );
+    }
+    let p = build(&g).unwrap();
+    assert_eq!(p.outputs.len(), 2);
+    assert_eq!(
+        p.graph
+            .program(&p.outputs, &[Float32; 2])
+            .unwrap()
+            .feed_tensors()
+            .len(),
+        1
+    );
+    g.node_mut(id)
+        .attributes_mut()
+        .insert("axis".into(), Int(1));
+    assert!(build(&g).is_err());
+    g.node_mut(id)
+        .attributes_mut()
+        .insert("axis".into(), Int(0));
+    g.add_output(outputs[0]);
+    assert!(build(&g).is_err());
+}
+
+#[test]
+fn resize_binds_static_geometry_and_rejects_incompatible_sampling() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 4, 6, 9]));
+    g.add_input(x);
+    let roi = weight(&mut g, DataType::Float32, &[0], &[] as &[f32]);
+    let sizes = weight(&mut g, DataType::Int64, &[4], &[1i64, 4, 12, 18]);
+    let y = op(
+        &mut g,
+        "Resize",
+        &[x, roi, roi, sizes],
+        &[1, 4, 12, 18],
+        &[("mode", Attribute::String(b"linear".to_vec()))],
+    );
+    g.add_output(y);
+    let id = g.value(y).producer().unwrap();
+    assert!(build(&g).is_ok());
+    g.node_mut(id)
+        .attributes_mut()
+        .insert("mode".into(), Attribute::String(b"nearest".to_vec()));
+    g.set_node_inputs(id, vec![Some(x), None, None, Some(sizes)]);
+    assert!(build(&g).is_ok());
+    g.node_mut(id)
+        .attributes_mut()
+        .insert("nearest_mode".into(), Attribute::String(b"ceil".to_vec()));
+    assert!(build(&g).is_err());
+    g.node_mut(id).attributes_mut().remove("nearest_mode");
+    g.add_input(sizes);
+    assert!(build(&g).is_err());
+}
+
+#[test]
+fn expand_and_scalar_gather_require_static_compatible_operands() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 1, 8]));
+    g.add_input(x);
+    let shape = weight(&mut g, DataType::Int64, &[3], &[1i64, 3, 8]);
+    let expanded = op(&mut g, "Expand", &[x, shape], &[1, 3, 8], &[]);
+    let index = weight(&mut g, DataType::Int64, &[], &[-1i64]);
+    let y = op(
+        &mut g,
+        "Gather",
+        &[expanded, index],
+        &[1, 8],
+        &[("axis", Attribute::Int(1))],
+    );
+    g.add_output(y);
+    assert_eq!(build(&g).unwrap().outputs[0].shape(), [1, 8]);
+    g.add_input(index);
+    assert!(build(&g).is_err());
+}

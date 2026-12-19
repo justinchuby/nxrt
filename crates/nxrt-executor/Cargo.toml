@@ -13,7 +13,8 @@ staged-kv-tail-test-probe = ["nxrt-ep-api/staged-kv-tail-test-probe"]
 gpu-tests = ["nxrt-session/gpu-tests", "nxrt-ep-cuda/cuda", "nxrt-ep-cuda/gpu-tests"]
 
 [dependencies]
-nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.8", default-features = false }
+# Selected graph replay reads plugin shape and retained-state metadata.
+nxrt-ep-api = { workspace = true, features = ["ort-bridge"] }
 nxrt-ep-ops = { workspace = true }
 nxrt-ir = { workspace = true }
 nxrt-loader = { workspace = true }

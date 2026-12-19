@@ -92,9 +92,22 @@ inference Dropout supports the legacy ratio attribute at opsets 7–11
 and an optional immutable scalar ratio input at opset 12 and later.
 Training and non-spatial normalization are excluded.
 
+For static FP32 graphs the compiler can slice contiguous packed projection
+banks before a rank-five head reshape, transpose, singleton split and
+squeeze. It validates the complete layout and leaves any other live
+consumers intact. Rank-preserving Expand and scalar INT64 Gather require
+immutable metadata. Conv and window pooling resolve SAME_UPPER, SAME_LOWER
+and VALID padding before MIL lowering. Resize accepts static NCHW sizes or
+exact integer spatial expansion. Supported modes include bilinear half-pixel,
+align-corners and asymmetric sampling, and nearest integer expansion with
+compatible rounding. Dynamic or antialiased sampling is excluded.
+
 The ignored `strict_graph` test upgrades the loaded graph in memory with
-the runtime version converter, then runs constant folding and standard
-operator fusion before ANE compilation. It reports the resulting opset
+the runtime version converter, then runs constant folding, shape inference,
+another fold, standard fusion and dead-node elimination before ANE compilation.
+For symbolic images supply `NXRT_ANE_INPUT_SHAPE=1,3,224,224` with the desired
+dimensions. Set `NXRT_ANE_USE_DEFAULTS=1` only to explicitly bind all optional
+initializer inputs to their defaults for this single-feed probe. It reports the resulting opset
 and fails if conversion is unproven. The source file is unchanged.
 It accepts `NXRT_ANE_PROTO_ITEMS` to configure
 the loader's protobuf item limit for files with large repeated float
