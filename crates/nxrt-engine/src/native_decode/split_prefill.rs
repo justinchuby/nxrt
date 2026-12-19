@@ -14,18 +14,45 @@ pub struct PrefillParticipant {
     pub peer_wait_us: Option<std::num::NonZeroU16>,
 }
 
-/// One warm prefill measurement including the state handoff.
-#[derive(Clone, Copy, Debug)]
+/// Warm prefill measurements including state handoff. Used only to decide
+/// whether to start a trial. Live timings stay separate for each shape and load.
+#[derive(Clone, Debug)]
 pub struct PrefillCost {
-    pub rows: NonZeroUsize,
-    pub ns: std::num::NonZeroU64,
+    samples: Box<[(NonZeroUsize, std::num::NonZeroU64)]>,
 }
 impl PrefillCost {
-    // Throughput extrapolation is only a filter for starting a live
-    // trial. Keep measurements for different lengths strictly separate.
-    fn estimate_ns(self, rows: usize) -> u64 {
-        let ns = (u128::from(self.ns.get()) * rows as u128).div_ceil(self.rows.get() as u128);
-        ns.min(u128::from(u64::MAX)) as u64
+    pub fn new(
+        rows: NonZeroUsize,
+        ns: std::num::NonZeroU64,
+        additional: &[(NonZeroUsize, std::num::NonZeroU64)],
+    ) -> anyhow::Result<Self> {
+        let mut samples = additional.to_vec();
+        samples.push((rows, ns));
+        samples.sort_unstable_by_key(|&(rows, _)| rows);
+        anyhow::ensure!(
+            samples.windows(2).all(|pair| pair[0].0 != pair[1].0),
+            "duplicate prefill measurement length. Provide one warm latency per distinct prompt length"
+        );
+        Ok(Self {
+            samples: samples.into_boxed_slice(),
+        })
+    }
+
+    fn estimate_ns(&self, rows: usize) -> u64 {
+        let i = self.samples.partition_point(|&(r, _)| r.get() < rows);
+        let (right, b) = self.samples[i.min(self.samples.len() - 1)];
+        if right.get() == rows {
+            return b.get();
+        }
+        if i == 0 || i == self.samples.len() {
+            let ns = (u128::from(b.get()) * rows as u128).div_ceil(right.get() as u128);
+            return ns.min(u128::from(u64::MAX)) as u64;
+        }
+        // Convex weights support non-monotone measurements at tile boundaries.
+        let (left, a) = self.samples[i - 1];
+        let ns = u128::from(a.get()) * (right.get() - rows) as u128
+            + u128::from(b.get()) * (rows - left.get()) as u128;
+        ns.div_ceil((right.get() - left.get()) as u128) as u64
     }
 }
 
@@ -544,7 +571,7 @@ impl NativeDecodeSession {
         if let Some(trial) = trial {
             let elapsed = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             if let Some(p) = participant.as_ref()
-                && let Some(cost) = p.estimate
+                && let Some(cost) = &p.estimate
                 && matches!(mode, Output::Greedy | Output::LastLogits)
                 && !trial.screen.released
             {
@@ -569,15 +596,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_prefill_cost_screen_checks_sustained_slowdown() {
-        let mut cost = PrefillCost {
-            rows: NonZeroUsize::new(2).unwrap(),
-            ns: std::num::NonZeroU64::new(95).unwrap(),
+    fn split_prefill_estimates_measured_lengths_and_interpolates_neighbors() -> anyhow::Result<()> {
+        let point = |r, t| {
+            (
+                NonZeroUsize::new(r).unwrap(),
+                std::num::NonZeroU64::new(t).unwrap(),
+            )
         };
+        let (r, t) = point(6, 110);
+        let cost = PrefillCost::new(r, t, &[point(4, 120), point(2, 51)])?;
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6, 12].map(|n| cost.estimate_ns(n)),
+            [26, 51, 86, 120, 115, 110, 220]
+        );
+        assert!(PrefillCost::new(r, t, &[(r, t)]).is_err());
+        let cost = PrefillCost::new(
+            NonZeroUsize::MAX,
+            std::num::NonZeroU64::MAX,
+            &[point(1, u64::MAX)],
+        )?;
+        assert_eq!(cost.estimate_ns(usize::MAX - 1), u64::MAX);
+        Ok(())
+    }
+
+    #[test]
+    fn split_prefill_cost_screen_checks_sustained_slowdown() {
+        let rows = NonZeroUsize::new(2).unwrap();
+        let cost = PrefillCost::new(rows, std::num::NonZeroU64::new(95).unwrap(), &[]).unwrap();
         assert_eq!(cost.estimate_ns(1), 48);
         assert_eq!(cost.estimate_ns(2), 95);
         assert_eq!(cost.estimate_ns(4), 190);
-        cost.ns = std::num::NonZeroU64::MAX;
+        let cost = PrefillCost::new(rows, std::num::NonZeroU64::MAX, &[]).unwrap();
         assert_eq!(cost.estimate_ns(usize::MAX), u64::MAX);
         let mut s = Screen::default();
         assert_eq!(s.record(u64::MAX, 95), None);

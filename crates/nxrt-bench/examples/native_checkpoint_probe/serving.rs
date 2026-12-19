@@ -345,6 +345,17 @@ impl Config {
                 "model {i} guard_prompts require the same decode_guard index. Configure the guard or remove these prompts"
             );
             #[cfg(feature = "ane")]
+            if !m.adaptive_prefix_rows.is_empty() {
+                ensure!(
+                    self.drift_search
+                        .as_ref()
+                        .is_some_and(|s| s.adaptive_prefill.contains(&i))
+                        && m.adaptive_prefix_rows[0].get() > 1
+                        && m.adaptive_prefix_rows.windows(2).all(|p| p[0] < p[1]),
+                    "model {i} adaptive_prefix_rows requires adaptive_prefill and strictly increasing token counts starting at 2 or higher"
+                );
+            }
+            #[cfg(feature = "ane")]
             if let Some(weights) = &m.guard_prompt_weights {
                 ensure!(
                     !m.guard_prompts.is_empty() && weights.len() == m.guard_prompts.len() + 1,
@@ -900,6 +911,9 @@ struct Model {
     #[serde(default)]
     guard_prompts: Vec<Prompt>,
     #[cfg(feature = "ane")]
+    #[serde(default)]
+    adaptive_prefix_rows: Vec<NonZeroUsize>,
+    #[cfg(feature = "ane")]
     guard_prompt_weights: Option<Vec<std::num::NonZeroU32>>,
     drift_projection: Option<PathBuf>,
 }
@@ -1149,6 +1163,15 @@ fn serve(
         .collect::<anyhow::Result<Vec<_>>>()?;
     #[cfg(feature = "ane")]
     guard_prompts::check_lengths(model, prompt.len(), &extra_rows)?;
+    #[cfg(feature = "ane")]
+    if let Some(rows) = model.adaptive_prefix_rows.last() {
+        ensure!(
+            rows.get() < prompt.len(),
+            "adaptive_prefix_rows includes {rows} tokens. Choose prefixes shorter than the {} token prompt for {}",
+            prompt.len(),
+            model.path.display()
+        );
+    }
     let base = NonZeroUsize::new(prompt.len()).context("provide a nonempty serving prompt")?;
     let demand = fleet_prefix::Demand::single(base);
     #[cfg(feature = "ane")]
@@ -1409,6 +1432,17 @@ fn serve(
     {
         return Ok(());
     }
+    let extra: Vec<_> = extra.iter().map(Vec::as_slice).collect();
+    #[cfg(feature = "ane")]
+    let extra = if model.adaptive_prefix_rows.is_empty() {
+        extra
+    } else {
+        model
+            .adaptive_prefix_rows
+            .iter()
+            .map(|r| &prompt[..r.get()])
+            .collect()
+    };
     let mut forwards = [0u64; 3];
     while let Ok(Start {
         arrival,
@@ -1419,11 +1453,11 @@ fn serve(
         let prompt = if let Some(index) = case.extra
             && !extra.is_empty()
         {
-            extra
+            *extra
                 .get(index)
-                .context("unknown guard prompt index. Reopen the calibration workers")?
+                .context("unknown calibration prompt index. Reopen the calibration workers")?
         } else {
-            &prompt
+            prompt.as_slice()
         };
         let active_peer = match &replay {
             Replay::Peer(load) => Some(load.primary_request()),
@@ -1446,7 +1480,7 @@ fn serve(
         let mut worst_gap_ms = 0f64;
         for step in 0..=model.decode_steps {
             let input = if step == 0 {
-                prompt.as_slice()
+                prompt
             } else {
                 std::slice::from_ref(&token)
             };
@@ -1750,6 +1784,43 @@ fn trial(
     )
 }
 
+#[cfg(feature = "ane")]
+fn measure_prefix_cost(worker: &Worker, index: usize) -> anyhow::Result<NonZeroU64> {
+    let mut reference = vec![];
+    let mut run = |phase, round, force_whole| {
+        trial_case(
+            std::slice::from_ref(worker),
+            Schedule::Serial,
+            phase,
+            round,
+            &mut reference,
+            PromptCase {
+                extra: Some(index),
+                force_whole,
+            },
+        )
+        .map_err(|error| {
+            if error.is::<PredictionMismatch>() {
+                error.context(NoPlacement(
+                    "prefix predictions differ from the primary. Try the next ranked placement",
+                ))
+            } else {
+                error
+            }
+        })
+    };
+    run("prefix_reference", 0, true)?;
+    run("prefix_warmup", 0, false)?;
+    let mut samples = [0; 3];
+    for (round, sample) in samples.iter_mut().enumerate() {
+        let (_, results) = run("prefix_cost", round, false)?;
+        *sample = results[0].prefill_with_handoff_ns();
+    }
+    samples.sort_unstable();
+    NonZeroU64::new(samples[1])
+        .context("zero prefill latency. Repeat calibration with a longer prefix")
+}
+
 fn trial_case(
     workers: &[Worker],
     schedule: Schedule,
@@ -1845,6 +1916,11 @@ fn trial_case(
 }
 
 impl Measure {
+    #[cfg(feature = "ane")]
+    fn prefill_with_handoff_ns(&self) -> u64 {
+        ((self.prefill_ms + self.handoff_ms) * 1e6) as u64
+    }
+
     // Both intervals contain prefill. Gaps between decode tokens do not.
     fn prefill_latencies(&self, model: &Model) -> [Option<LatencySample>; 2] {
         [
@@ -3107,12 +3183,29 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                             &mut reference,
                         )?;
                         for (sample, result) in samples.iter_mut().zip(results) {
-                            sample[round] = ((result.prefill_ms + result.handoff_ms) * 1e6) as u64;
+                            sample[round] = result.prefill_with_handoff_ns();
                         }
                     }
                     for (cost, mut sample) in _validation.host_ns.iter_mut().zip(samples) {
                         sample.sort_unstable();
                         *cost = NonZeroU64::new(sample[1]);
+                    }
+                    for &i in &deployed.decode_only {
+                        for (index, &rows) in
+                            config.models[i].adaptive_prefix_rows.iter().enumerate()
+                        {
+                            let ns =
+                                measure_prefix_cost(&workers[i], index).with_context(|| {
+                                    format!(
+                                        "measuring model {i} at {rows} tokens against whole prefill"
+                                    )
+                                })?;
+                            _validation.prefix_costs[i].push((rows, ns));
+                            println!(
+                                "{}",
+                                json!({"model":i,"prefix_rows":rows,"prefill_with_handoff_ns":ns})
+                            );
+                        }
                     }
                 }
                 Ok(())
@@ -3126,6 +3219,8 @@ struct Validation {
     smaller: Option<NonZeroUsize>,
     #[cfg(feature = "ane")]
     host_ns: Vec<Option<NonZeroU64>>,
+    #[cfg(feature = "ane")]
+    prefix_costs: Vec<Vec<(NonZeroUsize, NonZeroU64)>>,
     #[cfg(feature = "ane")]
     guard: Option<Placement>,
 }
@@ -3225,6 +3320,8 @@ fn with_workers<T>(
             #[cfg(feature = "ane")]
             host_ns: vec![None; workers.len()],
             #[cfg(feature = "ane")]
+            prefix_costs: vec![vec![]; workers.len()],
+            #[cfg(feature = "ane")]
             guard: None,
         };
         let result = run(&workers, &assigned, &mut validation, &ready)?;
@@ -3287,6 +3384,7 @@ fn with_workers<T>(
                         Route::Adaptive {
                             regions,
                             packed_prefill: drift.packed_prefill.contains(&i),
+                            prefix_costs: std::mem::take(&mut validation.prefix_costs[i]),
                             host_ns: validation.host_ns[i]
                                 .context("adaptive route needs a positive measured prefill cost")?,
                         }
@@ -3405,9 +3503,53 @@ mod tests {
             #[cfg(feature = "ane")]
             guard_prompts: vec![],
             #[cfg(feature = "ane")]
+            adaptive_prefix_rows: vec![],
+            #[cfg(feature = "ane")]
             guard_prompt_weights: None,
             drift_projection: None,
         }
+    }
+
+    #[cfg(feature = "ane")]
+    #[test]
+    fn prefix_cost_checks_whole_then_times_warm_handoffs() -> anyhow::Result<()> {
+        for mismatch in [false, true] {
+            let (_, ready) = mpsc::channel();
+            let (start, receive) = mpsc::channel();
+            let (events, results) = mpsc::channel();
+            let worker = Worker {
+                ready,
+                start,
+                results,
+            };
+            let handle = std::thread::spawn(move || {
+                for (i, prefill_ms) in [90., 80., 1., 9., 3.].into_iter().enumerate() {
+                    let case = receive.recv().unwrap().case;
+                    assert_eq!(case.extra, Some(1));
+                    assert_eq!(case.force_whole, i == 0);
+                    events.send(Ok(Event::Prefilled)).unwrap();
+                    events
+                        .send(Ok(Event::Finished(Measure {
+                            guard_alternate: None,
+                            queue_ms: 11.,
+                            prefill_ms,
+                            handoff_ms: 2.,
+                            decode_ms: 12.,
+                            worst_gap_ms: 1.,
+                            predicted: vec![42 + u32::from(mismatch && i == 4)],
+                        })))
+                        .unwrap();
+                }
+            });
+            let result = measure_prefix_cost(&worker, 1);
+            if mismatch {
+                assert!(result.unwrap_err().is::<NoPlacement>());
+            } else {
+                assert_eq!(result?.get(), 5_000_000);
+            }
+            handle.join().unwrap();
+        }
+        Ok(())
     }
 
     #[cfg(feature = "ane")]
@@ -5292,7 +5434,14 @@ mod tests {
             config.drift_search.as_mut().unwrap().adaptive_prefill = vec![0];
             assert!(config.placements().is_err());
             config.models[0].id = Some("first".into());
+            for lengths in [[1, 2], [3, 2], [2, 2]] {
+                config.models[0].adaptive_prefix_rows =
+                    lengths.map(|r| NonZeroUsize::new(r).unwrap()).to_vec();
+                assert!(config.placements().is_err());
+            }
+            config.models[0].adaptive_prefix_rows = vec![NonZeroUsize::new(2).unwrap()];
             assert_eq!(config.placements().unwrap().len(), 9);
+            config.models[0].adaptive_prefix_rows.clear();
             let selected = Placement {
                 whole: vec![0],
                 decode_only: vec![2],

@@ -96,6 +96,9 @@ pub enum Route {
     },
     Adaptive {
         host_ns: std::num::NonZeroU64,
+        /// Additional (prefix length, warm prefill and transfer ns) measurements.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prefix_costs: Vec<(NonZeroUsize, std::num::NonZeroU64)>,
         regions: Regions,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         packed_prefill: bool,
@@ -313,6 +316,16 @@ impl FleetPlan {
             else {
                 continue;
             };
+            if let Route::Adaptive { prefix_costs, .. } = &m.route {
+                ensure!(
+                    prefix_costs
+                        .iter()
+                        .all(|&(n, _)| n.get() > 1 && n < m.prompt_rows)
+                        && prefix_costs.windows(2).all(|p| p[0].0 < p[1].0),
+                    "invalid adaptive prefix costs for '{}'. Recalibrate with distinct increasing lengths between 2 and prompt_rows - 1",
+                    m.id
+                );
+            }
             if matches!(m.route, Route::DecodeGuard { cut: Some(_), .. }) {
                 ensure!(
                     m.workers == Some(NonZeroUsize::MIN),
@@ -501,12 +514,15 @@ impl FleetPlan {
                     _ => vec![],
                 },
                 estimate: match &m.route {
-                    Route::Adaptive { host_ns, .. } => {
-                        Some(nxrt_engine::native_decode::PrefillCost {
-                            rows: m.prompt_rows,
-                            ns: *host_ns,
-                        })
-                    }
+                    Route::Adaptive {
+                        host_ns,
+                        prefix_costs,
+                        ..
+                    } => Some(nxrt_engine::native_decode::PrefillCost::new(
+                        m.prompt_rows,
+                        *host_ns,
+                        prefix_costs,
+                    )?),
                     _ => None,
                 },
             }));
@@ -1028,8 +1044,20 @@ mod tests {
         plan.models[0].route = Route::Adaptive {
             regions: Regions(vec![]),
             host_ns: std::num::NonZeroU64::MIN,
+            prefix_costs: vec![(NonZeroUsize::new(2).unwrap(), std::num::NonZeroU64::MIN)],
             packed_prefill: true,
         };
+        plan.validate()?;
+        for invalid in [2, 4] {
+            let mut bad: FleetPlan = serde_json::from_value(serde_json::to_value(&plan)?)?;
+            if let Route::Adaptive { prefix_costs, .. } = &mut bad.models[0].route {
+                prefix_costs.push((
+                    NonZeroUsize::new(invalid).unwrap(),
+                    std::num::NonZeroU64::MIN,
+                ));
+            }
+            assert!(bad.validate().is_err());
+        }
         let mut other = assignment("other");
         other.route = Route::Drift;
         plan.models.push(other);
