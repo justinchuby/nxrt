@@ -2481,6 +2481,106 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_one_hot_float32_truncates_without_saturating_or_rounding_the_keys() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let edge = -(i64::MIN as f32);
+        let categories = vec![
+            i64::MAX,
+            i64::MIN,
+            edge.next_down() as i64,
+            0,
+            -1,
+            1,
+            1,
+            16_777_217,
+            16_777_216,
+        ];
+        let width = categories.len();
+        let values = [
+            edge,
+            -edge,
+            edge.next_down(),
+            (-edge).next_down(),
+            16_777_216.,
+            16_777_218.,
+            (-1.0f32).next_up(),
+            -1.999,
+            1.0f32.next_down(),
+            1.999,
+            -0.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(1),
+            (-2.0f32).next_up(),
+        ];
+        let columns = [
+            None,
+            Some(1),
+            Some(2),
+            None,
+            Some(8),
+            None,
+            Some(3),
+            Some(4),
+            Some(3),
+            Some(6),
+            Some(3),
+            None,
+            None,
+            None,
+            Some(3),
+            Some(4),
+        ];
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = add_val(&mut graph, "x", DataType::Float32, &[4, 4]);
+        let y = add_val(&mut graph, "y", DataType::Float32, &[4, 4, width]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "OneHotEncoder", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes
+            .insert("cats_int64s".into(), Attribute::Ints(categories));
+        graph.insert_node(node);
+        let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                QnnSharedContext::new(runtime).unwrap(),
+                None,
+            )))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(QnnBackendKind::Gpu)
+        );
+        let x = Tensor::from_raw(
+            DataType::Float32,
+            vec![4, 4],
+            &values.map(f32::to_le_bytes).concat(),
+        )
+        .unwrap();
+        let output = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(output[0].shape, [4, 4, width]);
+        let mut expected = vec![0.0; values.len() * width];
+        for (row, column) in columns.into_iter().enumerate() {
+            if let Some(column) = column {
+                expected[row * width + column] = 1.0;
+            }
+        }
+        assert_eq!(output[0].to_vec_f32(), expected);
+        assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
     fn ml_feature_vectorizer_assembles_declared_blocks_in_float32_on_adreno() {
         use nxrt_session::{InferenceSession, Tensor};
 

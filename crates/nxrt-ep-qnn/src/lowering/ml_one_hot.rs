@@ -1,6 +1,6 @@
-//! Lower exact integer one-hot membership to a broadcast QNN comparison.
+//! Lower exact numeric one-hot membership to broadcast QNN comparisons.
 
-use nxrt_ep_ops::one_hot_encoder::device::NumericSpec;
+use nxrt_ep_ops::one_hot_encoder::device::{NumericSpec, float32_truncation_bounds};
 use nxrt_ir::{DataType, Graph, Node};
 
 use super::{LoweredTensor, LoweredUnit, ml_scores::ScoreOps, require_static_dims};
@@ -27,20 +27,23 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         ));
     }
     let ([Some(input)], [Some(output)]) = (node.inputs(), node.outputs()) else {
-        return Err(unsupported(
-            "bind one Int32 input and one Float32 output".into(),
-        ));
+        return Err(unsupported("bind one input and one Float32 output".into()));
     };
-    if graph.value(*input).dtype() != DataType::Int32 {
-        return Err(unsupported(
-            "exact QNN OneHotEncoder comparisons require Int32 keys; use a provider supporting the input dtype".into(),
-        ));
-    }
+    let dtype = graph.value(*input).dtype();
+    let data_type = match dtype {
+        DataType::Int32 => QNN_DATATYPE_INT_32,
+        DataType::Float32 => QNN_DATATYPE_FLOAT_32,
+        _ => {
+            return Err(unsupported(format!(
+                "exact QNN OneHotEncoder comparisons support Int32 and Float32 inputs, got {dtype:?}; choose a provider supporting that dtype"
+            )));
+        }
+    };
     if backend != QnnBackendKind::Gpu
         || runtime.config().gpu.precision != GpuPrecision::UserProvided
     {
         return Err(unsupported(
-            "Int32 comparison with Float32 output requires Adreno in user-provided precision mode; choose that mode or another provider".into(),
+            "exact comparison with Float32 output requires Adreno in user-provided precision mode; choose that mode or another provider".into(),
         ));
     }
 
@@ -54,7 +57,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         || graph.value(*output).dtype() != DataType::Float32
     {
         return Err(unsupported(
-            "bind a nonempty static Int32 input and a Float32 output shaped as the input plus the category count".into(),
+            "bind a nonempty static input and a Float32 output shaped as the input plus the category count".into(),
         ));
     }
     let rows = input_dims
@@ -72,42 +75,79 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         })?;
 
     let mut lower = ScoreOps::new(node, backend, "one_hot", QNN_DATATYPE_FLOAT_32, rows, width);
-    let mut keys = vec![0i32; width as usize];
-    let mut active = vec![0.0; width as usize];
-    // Columns that cannot match (earlier duplicates or non-Int32 keys) always emit zero.
-    for (key, index) in spec.winning_columns() {
-        if let Ok(key) = i32::try_from(key) {
-            keys[index] = key;
-            active[index] = 1.0;
-        }
-    }
-    let keys = LoweredTensor::StaticConstant {
-        name: lower.name("keys"),
-        data_type: QNN_DATATYPE_INT_32,
-        dims: vec![1, width],
-        quant: QuantEncoding::None,
-        bytes: keys.into_iter().flat_map(i32::to_le_bytes).collect(),
-    };
-    let active = lower.constant("active".into(), width, active);
-    let zero = lower.constant("zero".into(), 1, [0.0]);
     let x = LoweredTensor::OnnxValue {
         value_id: *input,
-        data_type: QNN_DATATYPE_INT_32,
+        data_type,
         dims: input_dims,
         quant: QuantEncoding::None,
     };
     let x = if x.dims() == [rows, 1] {
         x
     } else {
-        lower.internal_op("Reshape", vec![x], QNN_DATATYPE_INT_32, 1, Vec::new())
+        lower.internal_op("Reshape", vec![x], data_type, 1, Vec::new())
     };
-    let matches = lower.internal_op(
-        "ElementWiseEqual",
-        vec![x, keys],
-        QNN_DATATYPE_BOOL_8,
-        width,
-        Vec::new(),
-    );
+    let zero = lower.constant("zero".into(), 1, [0.0]);
+    let (matches, active) = if dtype == DataType::Int32 {
+        let mut keys = vec![0i32; width as usize];
+        let mut active = vec![0.0; width as usize];
+        // Earlier duplicates and unreachable keys retain zero-valued columns.
+        for (key, index) in spec.winning_columns() {
+            if let Ok(key) = i32::try_from(key) {
+                keys[index] = key;
+                active[index] = 1.0;
+            }
+        }
+        let keys = LoweredTensor::StaticConstant {
+            name: lower.name("keys"),
+            data_type,
+            dims: vec![1, width],
+            quant: QuantEncoding::None,
+            bytes: keys.into_iter().flat_map(i32::to_le_bytes).collect(),
+        };
+        let equal = lower.internal_op(
+            "ElementWiseEqual",
+            vec![x, keys],
+            QNN_DATATYPE_BOOL_8,
+            width,
+            Vec::new(),
+        );
+        (equal, lower.constant("active".into(), width, active))
+    } else {
+        // Reversed bounds make inactive columns impossible to match, including at zero.
+        let mut lo = vec![1.0; width as usize];
+        let mut hi = vec![-1.0; width as usize];
+        for (key, index) in spec.winning_columns() {
+            if let Some((low, high)) = float32_truncation_bounds(key) {
+                lo[index] = f64::from(low);
+                hi[index] = f64::from(high);
+            }
+        }
+        let lo = lower.constant("lower".into(), width, lo);
+        let hi = lower.constant("upper".into(), width, hi);
+        let above = lower.internal_op(
+            "ElementWiseGreaterEqual",
+            vec![x.clone(), lo],
+            QNN_DATATYPE_BOOL_8,
+            width,
+            Vec::new(),
+        );
+        let below = lower.internal_op(
+            "ElementWiseLessEqual",
+            vec![x, hi],
+            QNN_DATATYPE_BOOL_8,
+            width,
+            Vec::new(),
+        );
+        let one = lower.constant("one".into(), 1, [1.0]);
+        let active = lower.internal_op(
+            "ElementWiseSelect",
+            vec![below, one, zero.clone()],
+            QNN_DATATYPE_FLOAT_32,
+            width,
+            Vec::new(),
+        );
+        (above, active)
+    };
     let output = LoweredTensor::OnnxValue {
         value_id: *output,
         data_type: QNN_DATATYPE_FLOAT_32,

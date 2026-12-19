@@ -89,6 +89,27 @@ impl<'a> NumericSpec<'a> {
     }
 }
 
+/// Inclusive Float32 bounds for values that truncate toward zero to `key`.
+/// A key can be unreachable when adjacent Float32 values are more than one apart.
+pub fn float32_truncation_bounds(key: i64) -> Option<(f32, f32)> {
+    let key = i128::from(key);
+    let lower = if key > 0 { key } else { key - 1 };
+    let upper = if key < 0 { key } else { key + 1 };
+    let mut lo = lower as f32;
+    let mut hi = upper as f32;
+    // Compare the rounded endpoints back in the integer domain. Casting both
+    // sides to Float32 would lose unreachable keys and the exclusive +2^63 bound.
+    let rounded_lo = lo as i128;
+    let rounded_hi = hi as i128;
+    if rounded_lo < lower || (rounded_lo == lower && key <= 0) {
+        lo = lo.next_up();
+    }
+    if rounded_hi > upper || (rounded_hi == upper && key >= 0) {
+        hi = hi.next_down();
+    }
+    (lo <= hi).then_some((lo, hi))
+}
+
 pub fn validate_device_io(
     input: &TensorView<'_>,
     output: &mut TensorMut<'_>,
@@ -125,6 +146,55 @@ pub fn launch_geometry(elements: u64, width: u64) -> (u32, u32) {
 mod tests {
     use super::*;
     use nxrt_ir::{Attribute, NodeId, ValueId};
+
+    #[test]
+    fn float32_truncation_intervals_match_host_keys_at_representable_boundaries() {
+        let boundary = -(i64::MIN as f32);
+        for key in [
+            i64::MIN,
+            i64::MIN + 1,
+            -(1 << 24) - 1,
+            -(1 << 24),
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            (1 << 24) - 1,
+            1 << 24,
+            (1 << 24) + 1,
+            boundary.next_down() as i64,
+            i64::MAX,
+        ] {
+            let bounds = float32_truncation_bounds(key);
+            let mut candidates = vec![
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                0.0,
+                -0.0,
+                boundary,
+                -boundary,
+            ];
+            for center in [
+                key as f32,
+                (i128::from(key) - 1) as f32,
+                (i128::from(key) + 1) as f32,
+            ] {
+                candidates.extend([center.next_down(), center, center.next_up()]);
+            }
+            if let Some((lo, hi)) = bounds {
+                candidates.extend([lo.next_down(), lo, hi, hi.next_up()]);
+            }
+            for value in candidates {
+                assert_eq!(
+                    bounds.is_some_and(|(lo, hi)| (lo..=hi).contains(&value)),
+                    super::super::truncated_key(f64::from(value)) == Some(key),
+                    "{value:?}, key {key}, bounds {bounds:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn numeric_device_spec_keeps_original_columns_and_requests_strict_status() {

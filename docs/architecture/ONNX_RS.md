@@ -1089,8 +1089,10 @@ Drift supports numeric `OneHotEncoder` on Float32, Int32, and little-endian
 Float64 and Int64. CUDA and ROCm support the same numeric dtypes. For
 `zeros=0`, the device backends report unknown categories via a scalar status
 readback, without copying features back to Host. QNN Adreno lowers nonempty
-static Int32 `OneHotEncoder` with `zeros=1` in user-provided precision mode.
-It preserves the last duplicate's column and leaves out-of-range categories
+static Int32 or Float32 `OneHotEncoder` with `zeros=1` in user-provided
+precision mode. Float32 comparisons encode truncation-to-Int64 ranges without
+casting the input, so nonfinite and out-of-range values are unknown. Both
+paths preserve the last duplicate's column and leave unreachable categories
 in the output as zero columns. `zeros=0` requires a provider that can report
 runtime category errors. Both operators retain their opset-1 contracts under
 ML import 5.
