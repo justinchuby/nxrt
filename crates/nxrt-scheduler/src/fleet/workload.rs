@@ -1,7 +1,7 @@
 //! Select among measured, mutually compatible executors. The caller owns
 //! admission, resource sharing and replay. A case can represent any workload
 //! class, provided every route uses the same case order and time horizon.
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 /// One metric measured in the same round as the completion time.
 /// A weight of 100 charges one millisecond per millisecond beyond target.
@@ -205,6 +205,56 @@ fn marginal(fallback: &[(NonZeroU32, Option<f64>)], routes: &[RouteCost]) -> Opt
     })
 }
 
+/// Upper bound and relative cost of one owner's work. All owners
+/// compete for interchangeable slots from the same resource.
+#[derive(Clone, Copy)]
+pub struct SlotDemand {
+    pub capacity: usize,
+    pub weight: NonZeroU64,
+}
+
+/// Propose distinct total grants up to the affordable maximum. Divide each
+/// total in proportion to cost, satisfying capped owners first and passing
+/// unused capacity to the rest. Results follow input order. Re-measure
+/// each proposal before choosing a deployment.
+pub fn slot_trials(
+    demands: &[SlotDemand],
+    spare: usize,
+    probes: NonZeroUsize,
+) -> impl Iterator<Item = Vec<usize>> {
+    // Sort by capacity / weight without lossy conversions. Work scales
+    // with owner and trial counts even for very large slot budgets.
+    let mut order: Vec<_> = (0..demands.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ratio =
+            |i: usize, j: usize| demands[i].capacity as u128 * u128::from(demands[j].weight.get());
+        ratio(a, b).cmp(&ratio(b, a))
+    });
+    let capacity: u128 = demands.iter().map(|d| d.capacity as u128).sum();
+    let weight: u128 = demands.iter().map(|d| u128::from(d.weight.get())).sum();
+    let limit = capacity.min(spare as u128);
+    let count = limit.min(probes.get() as u128);
+    (1..=count).map(move |step| {
+        let mut left = step * limit / count;
+        let mut slots = vec![0; demands.len()];
+        let mut remaining_weight = weight;
+        let mut remaining_capacity = capacity;
+        for &i in &order {
+            let cap = demands[i].capacity as u128;
+            let cost = u128::from(demands[i].weight.get());
+            remaining_capacity -= cap;
+            let numerator = left * cost;
+            let nearest = numerator / remaining_weight
+                + u128::from(numerator % remaining_weight >= remaining_weight.div_ceil(2));
+            let grant = nearest.clamp(left.saturating_sub(remaining_capacity), cap);
+            slots[i] = grant as usize;
+            left -= grant;
+            remaining_weight -= cost;
+        }
+        slots
+    })
+}
+
 /// Bounded forward selection over independently calibrated alternatives.
 /// Each round adds one owner to the best measured combination of the
 /// previous width. A proposal must be measured before it can seed a round.
@@ -266,6 +316,38 @@ impl JointSearch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slot_trials_respect_capacity_prices_and_total_budget() {
+        let demand = |capacity, weight| SlotDemand {
+            capacity,
+            weight: NonZeroU64::new(weight).unwrap(),
+        };
+        let trials = |owners: &[SlotDemand], slots, n| {
+            slot_trials(owners, slots, NonZeroUsize::new(n).unwrap()).collect::<Vec<_>>()
+        };
+        assert!(trials(&[], 8, 2).is_empty());
+        assert!(trials(&[demand(7, 1)], 0, 1).is_empty());
+        assert_eq!(
+            trials(&[demand(7, 1)], 3, usize::MAX),
+            [vec![1], vec![2], vec![3]]
+        );
+        assert_eq!(
+            trials(&[demand(7, 1)], usize::MAX, 3),
+            [vec![2], vec![4], vec![7]]
+        );
+        assert_eq!(trials(&[demand(7, 1)], 5, 1), [vec![5]]);
+        let owners = [demand(10, 1), demand(0, 99), demand(6, 3)];
+        assert_eq!(
+            trials(&owners, 12, 3),
+            [vec![1, 0, 3], vec![2, 0, 6], vec![6, 0, 6]]
+        );
+        let huge = demand(usize::MAX, u64::MAX);
+        assert_eq!(
+            trials(&[huge, huge], usize::MAX, 1),
+            [vec![usize::MAX / 2 + 1, usize::MAX / 2]]
+        );
+    }
+
     #[test]
     fn joint_search_uses_measured_winners_and_bounds_each_round() {
         let mut search = super::JointSearch::new(4, 4);
