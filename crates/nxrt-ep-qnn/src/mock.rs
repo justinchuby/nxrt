@@ -5729,11 +5729,11 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
-    fn ml_legacy_float64_tree_average_and_softmax_stay_in_qnn() {
+    fn ml_legacy_float64_tree_average_and_score_transforms_stay_in_qnn() {
         use super::legacy_float64_tree::{LegacyScores, check_scores, legacy_float64_tree};
         use nxrt_session::InferenceSession;
 
-        for scores in [LegacyScores::Average, LegacyScores::Softmax] {
+        for scores in LegacyScores::ALL {
             let (graph, input, expected) = legacy_float64_tree(scores);
             for config in [
                 QnnConfig::htp(),

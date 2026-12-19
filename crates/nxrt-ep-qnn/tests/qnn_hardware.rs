@@ -593,12 +593,12 @@ fn ml_tree_min_max_keep_sparse_targets_on_adreno() {
 
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
-fn ml_legacy_float64_tree_average_and_softmax_execute_on_adreno_without_fallback() {
+fn ml_legacy_float64_tree_average_and_score_transforms_execute_on_adreno_without_fallback() {
     use legacy_float64_tree::{LegacyScores, check_scores, legacy_float64_tree};
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::InferenceSession;
 
-    for scores in [LegacyScores::Average, LegacyScores::Softmax] {
+    for scores in LegacyScores::ALL {
         let (graph, input, expected) = legacy_float64_tree(scores);
         let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
         let backend = config.backend;
