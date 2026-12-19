@@ -8,7 +8,7 @@ use super::{
     ScopedMemoryBinding,
 };
 use crate::{MappedAllowance, MappedGrowthGrant, MemoryLease};
-use nxrt_memory_api::{MechanismLifecycle, MemoryRole, Tier};
+use nxrt_memory_api::{BindingResource, MechanismLifecycle, MemoryRole, Tier};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -73,6 +73,8 @@ enum Owner {
 struct PhysicalPool {
     standing: Option<ExternalCapacityReservation>,
     owners: HashMap<MappedPoolOwnerId, Owner>,
+    backing_owner: Option<Arc<dyn BindingResource>>,
+    started_checkout: bool,
 }
 
 struct Admission {
@@ -158,12 +160,38 @@ impl ScopedMemoryBinding {
                 physical: Mutex::new(PhysicalPool {
                     standing: Some(standing),
                     owners: HashMap::new(),
+                    backing_owner: None,
+                    started_checkout: false,
                 }),
             })?)
     }
 }
 
 impl RegisteredMappedPool {
+    /// Retain the enrolled provider's backing and code alongside the standing
+    /// lease. Only an empty, unbound pool may take its first backing owner.
+    /// The backing owner must not retain this pool through a strong reference.
+    pub fn pin_backing_owner(
+        &self,
+        owner: Arc<dyn BindingResource>,
+    ) -> Result<(), AllocationTransactionError> {
+        let mut physical = self.physical();
+        if physical.backing_owner.is_some()
+            || physical.started_checkout
+            || physical
+                .standing
+                .as_ref()
+                .is_some_and(|standing| standing.bytes() != 0)
+        {
+            return Err(fail(
+                "enroll backing",
+                "bind the provider before the pool acquires physical ownership and do not replace its backing",
+            ));
+        }
+        physical.backing_owner = Some(owner);
+        Ok(())
+    }
+
     fn next_id(&self) -> Result<MappedPoolGrantId, AllocationTransactionError> {
         Ok(MappedPoolGrantId {
             manager: self.binding.manager.id,
@@ -313,6 +341,7 @@ impl RegisteredMappedPool {
                     }
                 },
             }
+            physical.started_checkout = true;
         }
         let mut outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(provider)) {
             Ok(outcome) => outcome,
@@ -435,6 +464,10 @@ impl RegisteredMappedPool {
     pub fn mapped_bytes(&self) -> u64 {
         self.allowance.mapped_bytes()
     }
+
+    pub fn handle_bytes(&self) -> u64 {
+        self.handle_bytes
+    }
 }
 
 impl Drop for RegisteredMappedPool {
@@ -450,6 +483,7 @@ impl Drop for RegisteredMappedPool {
             // Device capacity. Keep its actual owner and context registration.
             std::mem::forget((
                 physical.standing.take(),
+                physical.backing_owner.take(),
                 self.binding.clone(),
                 self.allowance.clone(),
             ));

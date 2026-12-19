@@ -36,6 +36,7 @@ pub mod input_backing;
 mod memory_info;
 pub mod model_function;
 pub mod native_arena;
+pub mod native_mapped_checkout;
 mod native_spec;
 mod output_allocation;
 pub mod resources;
