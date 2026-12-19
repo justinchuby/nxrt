@@ -11,7 +11,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-12-18
+updated: 2026-12-19
 ---
 
 # Execution Backends
@@ -52,14 +52,26 @@ CLI 默认使用原生后端，典型本地配置从 CPU 开始：
 
 ## Execution provider
 
-CPU、CUDA 和 QNN 是工作区内的原生 EP；Drift 和 Linux AMD GPU 也有可由原生
-Session 加载的动态插件。插件还可以通过 ORT 的插件接口接入，不同入口能用到的功能
-取决于各自的 ABI 和设备能力。
+CPU、CUDA 和 QNN 是工作区内的原生 EP；Drift、Linux AMD GPU 和 Apple Neural
+Engine（ANE）也有可由原生 Session 加载的动态插件。不同插件能否通过 ORT 的插件
+接口接入、以及能用到哪些功能，取决于各自的 ABI 和设备能力。
 
 EP 负责能力判断、内核编译和设备工作提交。原生 Session 可以按指定的 EP 顺序挑选
 执行方，也能在配置了异构放置时为不同分区选择不同 EP。调用方可以在构建会话时提供
 放置约束和已标定的成本模型。比如，一个加速器能运行矩阵乘但不能运行某个形状算子；
 如果配置允许混合放置，Session 可以把剩余工作交给 CPU，并安排跨分区的数据传输。
+
+### 在 Apple Silicon 上使用 ANE
+
+ANE 是独立于 Drift Metal 的设备后端，需要显式启用。ANE 插件接收静态形状的
+FP16 张量，只接手它能完整编译的分区；调用方通过 Host 张量传入输入并取得输出。
+如果应用需要保留 FP32 输入和输出，可显式使用进程内编译入口。该入口仍在 ANE 上
+以 FP16 计算，不能用端口类型判断计算精度；分类等任务应使用代表性输入核对结果。
+
+要在同一应用中组合 ANE 与 Drift，可按实际负载校准分区，再由 Apple 放置层配置
+执行方案；加载 ANE 插件本身不会自动启用这套方案。参见
+[ANE 构建与验证](../../crates/nxrt-ep-ane/README.md)和
+[Apple 混合放置](../../crates/nxrt-apple-placement/README.md)。
 
 ## 后端/设备选择
 
