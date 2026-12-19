@@ -1296,7 +1296,8 @@ HTP and FP32/FP64 on Adreno in user-provided precision mode, subject to backend
 validation. Adreno validates the FP64
 `Div`, `Add`, and final FP32 `Cast` in a converted legacy average regressor
 without narrowing the intermediates. Mock execution does not establish
-hardware parity.
+hardware parity. The Adreno fixtures also cover the converted Float64 legacy
+`SOFTMAX` graph, including the Float32 cast before normalization.
 The tree execution profiles above accept `LOGISTIC` and `SOFTMAX` after
 aggregation. `SOFTMAX` normalizes across targets independently for each sample.
 CPU, CUDA, ROCm, Drift, ANE, and QNN also support `PROBIT` using the portable

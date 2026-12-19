@@ -5729,48 +5729,50 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
-    fn ml_legacy_float64_tree_average_base_and_cast_stay_in_qnn() {
-        use super::legacy_float64_tree::{EXPECTED_SCORES, legacy_float64_tree};
+    fn ml_legacy_float64_tree_average_and_softmax_stay_in_qnn() {
+        use super::legacy_float64_tree::{LegacyScores, check_scores, legacy_float64_tree};
         use nxrt_session::InferenceSession;
 
-        let (graph, input) = legacy_float64_tree();
-        for config in [
-            QnnConfig::htp(),
-            QnnConfig::gpu().with_gpu(|gpu| gpu.precision = GpuPrecision::Float16),
-            QnnConfig::gpu(),
-        ] {
-            let wide = config.backend == QnnBackendKind::Gpu
-                && config.gpu.precision == GpuPrecision::UserProvided;
-            let (runtime, telemetry) = mock_runtime(config, false, false, false);
-            let session = InferenceSession::builder()
-                .model_graph(graph.clone(), Default::default())
-                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
-                    QnnSharedContext::new(runtime).unwrap(),
-                    None,
-                )))
-                .option("opset_conversion", "strict")
-                .build();
-            if !wide {
-                let error = session.err().expect("explicit wide precision is required");
-                assert!(
-                    error.to_string().contains("unsupported after conversion"),
-                    "{error}"
+        for scores in [LegacyScores::Average, LegacyScores::Softmax] {
+            let (graph, input, expected) = legacy_float64_tree(scores);
+            for config in [
+                QnnConfig::htp(),
+                QnnConfig::gpu().with_gpu(|gpu| gpu.precision = GpuPrecision::Float16),
+                QnnConfig::gpu(),
+            ] {
+                let wide = config.backend == QnnBackendKind::Gpu
+                    && config.gpu.precision == GpuPrecision::UserProvided;
+                let (runtime, telemetry) = mock_runtime(config, false, false, false);
+                let session = InferenceSession::builder()
+                    .model_graph(graph.clone(), Default::default())
+                    .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                        QnnSharedContext::new(runtime).unwrap(),
+                        None,
+                    )))
+                    .option("opset_conversion", "strict")
+                    .build();
+                if !wide {
+                    let error = session.err().expect("explicit wide precision is required");
+                    assert!(
+                        error.to_string().contains("unsupported after conversion"),
+                        "{error}"
+                    );
+                    continue;
+                }
+                let mut session = session.unwrap();
+                assert_eq!(session.graph().opset_import(""), Some(29));
+                assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+                assert!(session.execution_provider_fallback_report().is_none());
+                let nodes = session.graph().nodes();
+                assert_eq!(nodes.len(), 1);
+                assert_eq!(
+                    crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+                    Some(QnnBackendKind::Gpu)
                 );
-                continue;
+                let output = session.run(&[("x", &input)]).unwrap();
+                check_scores(scores, &output[0], &expected);
+                assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
             }
-            let mut session = session.unwrap();
-            assert_eq!(session.graph().opset_import(""), Some(29));
-            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
-            assert!(session.execution_provider_fallback_report().is_none());
-            let nodes = session.graph().nodes();
-            assert_eq!(nodes.len(), 1);
-            assert_eq!(
-                crate::compiled_qnn_backend(nodes.values().next().unwrap()),
-                Some(QnnBackendKind::Gpu)
-            );
-            let output = session.run(&[("x", &input)]).unwrap();
-            assert_eq!(output[0].to_vec_f32(), EXPECTED_SCORES);
-            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
         }
     }
 
