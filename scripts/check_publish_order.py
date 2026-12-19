@@ -35,7 +35,6 @@ EXCLUDED_PUBLISHABLE_PACKAGES = frozenset(
         "nxrt-genai-capi",
         "nxrt-ep-cpu-plugin",
         "nxrt-ep-cuda-plugin",
-        "nxrt-ep-plugin",
         "nxrt-memory-abi",
         "nxrt-memory-host",
     }

@@ -35,7 +35,8 @@ nxrt-ep-cpu = { workspace = true }
 nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.8" }
 nxrt-hostmon = { workspace = true }
 nxrt-ort-testkit = { workspace = true }
-nxrt-session = { workspace = true }
+# Workspace integration tests only: Session itself depends on Executor.
+nxrt-session = { path = "../nxrt-session" }
 libc = "0.2"
 prost = { workspace = true }
 serde_json = { workspace = true }
