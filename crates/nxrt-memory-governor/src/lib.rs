@@ -1921,6 +1921,11 @@ impl MemoryLease {
             });
         }
         self.bytes -= bytes;
+        if bytes != 0 {
+            // A split carries no live token. The original lease cannot
+            // prove which of its bytes were transferred to the new owner.
+            self.mapped_spend_id = 0;
+        }
         Ok(Self::new(
             self.tier,
             bytes,
@@ -2016,6 +2021,9 @@ impl MemoryLease {
         Ok(())
     }
 
+    /// Refund this token's spend on the original lease. Ordinary shrinking
+    /// or splitting that lease invalidates its old refund generation; use
+    /// this operation first for any already-proved mapped rollback.
     pub fn shrink_to_mapped_capacity(
         &mut self,
         token: &mut MappedPhysicalCapacityToken,
@@ -2051,6 +2059,7 @@ impl MemoryLease {
         if returned > 0 {
             self.accounting.release(self.tier, returned);
             self.bytes -= returned;
+            self.mapped_spend_id = 0;
         }
         returned
     }
@@ -3095,6 +3104,36 @@ mod tests {
             .grow_from_mapped_capacity(grant.physical_capacity(), 8)
             .unwrap();
         grant.commit_bytes(16).unwrap();
+        assert_eq!(governor.used(Tier::Device), 16);
+    }
+
+    #[test]
+    fn mapped_grant_cannot_refund_bytes_split_from_its_lease() {
+        let governor = LedgerGovernor::new(LeaseLedger::new(16, 0, 0));
+        let role = MemoryRole::KvCache;
+        let holder = HolderId::new(2);
+        let requester = mapped_allowance(&governor, 16, role, 2);
+        let cached = governor.reserve(Tier::Device, 8, role, holder).unwrap();
+        let mut standing = governor.reserve(Tier::Device, 0, role, holder).unwrap();
+        let mut grant = governor
+            .prepare_mapped_growth_with_bounds(&requester, MappedGrowthBounds::new(16, 8).unwrap())
+            .unwrap();
+        standing
+            .grow_from_mapped_capacity(grant.physical_capacity(), 8)
+            .unwrap();
+        let mut moved = standing.split_off(8).unwrap();
+        standing.absorb_sibling(cached).unwrap();
+        assert!(
+            standing
+                .shrink_to_mapped_capacity(grant.physical_capacity(), 8)
+                .is_err()
+        );
+        assert!(
+            moved
+                .shrink_to_mapped_capacity(grant.physical_capacity(), 8)
+                .is_err()
+        );
+        assert_eq!(grant.physical_capacity().remaining_bytes(), 0);
         assert_eq!(governor.used(Tier::Device), 16);
     }
 
