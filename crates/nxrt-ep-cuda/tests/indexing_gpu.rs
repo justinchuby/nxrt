@@ -32,6 +32,61 @@ use nxrt_loader::Model;
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn feature_vectorizer_ml5_cuda_copies_truncates_pads_and_casts_declared_segments() {
+    let ep = common::require_cuda();
+    let output = common::run_cuda(
+        &ep,
+        "FeatureVectorizer",
+        "ai.onnx.ml",
+        5,
+        &[
+            common::input(
+                DataType::Float64,
+                &[2, 3],
+                &[1.25f64, -0.5, 111.0, 4.0, 5.0, 999.0],
+            ),
+            common::input(DataType::Float64, &[2, 1], &[16_777_217.0f64, 7.5]),
+        ],
+        &[(DataType::Float32, vec![2, 5])],
+        &[("inputdimensions", Attribute::Ints(vec![2, 3]))],
+    );
+    assert_eq!(
+        output,
+        [common::raw(&[
+            1.25f32,
+            -0.5,
+            16_777_216.0,
+            0.0,
+            0.0,
+            4.0,
+            5.0,
+            7.5,
+            0.0,
+            0.0
+        ])]
+    );
+
+    let bits = [0x8000_0000u32, 0x7fc0_0042, 0x3f80_0000];
+    let output = common::run_cuda(
+        &ep,
+        "FeatureVectorizer",
+        "ai.onnx.ml",
+        5,
+        &[
+            common::input(DataType::Float32, &[2], &bits[..2]),
+            common::input(DataType::Float32, &[1, 1], &bits[2..]),
+        ],
+        &[(DataType::Float32, vec![1, 4])],
+        &[("inputdimensions", Attribute::Ints(vec![2, 2]))],
+    );
+    assert_eq!(output, [common::raw(&[bits[0], bits[1], bits[2], 0u32])]);
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn array_feature_extractor_ml5_cuda_keeps_bits_and_checks_flat_indices() {
     let ep = common::require_cuda();
     let bits = [

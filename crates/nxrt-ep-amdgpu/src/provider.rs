@@ -20,6 +20,7 @@ use crate::label_encoder;
 use crate::matmul::{self, MatMul};
 use crate::migraphx::Migraphx;
 use crate::ml_feature_extractor;
+use crate::ml_feature_vectorizer;
 use crate::ml_one_hot;
 use crate::ml_preprocess;
 use crate::pointwise;
@@ -48,6 +49,7 @@ pub struct AmdGpuExecutionProvider {
     label_lookup_module: OnceLock<Result<Arc<HipKernel>>>,
     one_hot_module: OnceLock<Result<Arc<HipKernel>>>,
     feature_extractor_module: OnceLock<Result<Arc<HipKernel>>>,
+    feature_vectorizer_module: OnceLock<Result<Arc<HipKernel>>>,
     ml_preprocess_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_phase_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -82,6 +84,7 @@ impl AmdGpuExecutionProvider {
             label_lookup_module: OnceLock::new(),
             one_hot_module: OnceLock::new(),
             feature_extractor_module: OnceLock::new(),
+            feature_vectorizer_module: OnceLock::new(),
             ml_preprocess_module: OnceLock::new(),
             rotary_phase_module: OnceLock::new(),
             tree_module: OnceLock::new(),
@@ -261,6 +264,20 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
+        if ml_features::matches_vectorizer(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU FeatureVectorizer compiler is unavailable: {error}"
+                ));
+            }
+            return match ml_features::read_vectorizer(node, opset)
+                .and_then(|widths| widths.admit(shapes, input_dtypes))
+                .and_then(|()| ml_features::check_dense_vectorizer_layouts(shapes, layouts))
+            {
+                Ok(()) => dense_output_match(node.inputs().len()),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if ml_features::matches_extractor(node) {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
@@ -482,6 +499,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             one_hot_spec::NumericSpec::parse(node, opset)?;
         } else if ml_features::matches_extractor(node) {
             ml_features::check_extractor(node, opset)?;
+        } else if ml_features::matches_vectorizer(node) {
+            ml_features::read_vectorizer(node, opset)?;
         } else if tree_ensemble::matches(node) {
             tree_ensemble::parse(node, opset)?;
         } else if nxrt_ep_ops::ml_preprocess::matches(node, opset) {
@@ -502,6 +521,17 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if ml_features::matches_vectorizer(node) {
+            return Ok(Box::new(ml_feature_vectorizer::Vectorize {
+                widths: ml_features::read_vectorizer(node, opset)?,
+                kernel: self.hip_kernel(
+                    &self.feature_vectorizer_module,
+                    &ml_feature_vectorizer::SOURCE,
+                    c"ml_vectorize_features",
+                )?,
+                device: self.device,
+            }));
+        }
         if ml_features::matches_extractor(node) {
             ml_features::check_extractor(node, opset)?;
             return Ok(Box::new(ml_feature_extractor::Extract::new(

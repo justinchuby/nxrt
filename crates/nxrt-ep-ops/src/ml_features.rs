@@ -232,6 +232,12 @@ pub struct FeatureWidths {
     output: usize,
 }
 
+struct VectorInputs {
+    rows: usize,
+    actual_widths: Vec<usize>,
+    dtype: DataType,
+}
+
 impl FeatureWidths {
     pub fn capacities(&self) -> &[usize] {
         &self.capacities
@@ -332,6 +338,58 @@ impl FeatureWidths {
         }
         Ok(())
     }
+
+    fn input_geometry(&self, inputs: &[TensorView<'_>]) -> Result<VectorInputs> {
+        let [first, ..] = inputs else {
+            return Err(invalid(VECTOR, "bind at least one numeric input"));
+        };
+        if inputs.len() != self.capacities.len() || !VECTOR_DTYPES.contains(&first.dtype) {
+            return Err(invalid(
+                VECTOR,
+                "bind one numeric tensor per declared width",
+            ));
+        }
+        let mut actual_widths = Vec::with_capacity(inputs.len());
+        let mut rows = None;
+        for (i, view) in inputs.iter().enumerate() {
+            let (batch, width) = match view.shape {
+                [width] => (1, *width),
+                [batch, width] => (*batch, *width),
+                _ => {
+                    return Err(invalid(
+                        VECTOR,
+                        format_args!("input {i} must have rank one or two"),
+                    ));
+                }
+            };
+            if view.dtype != first.dtype || width == 0 || rows.is_some_and(|r| r != batch) {
+                return Err(invalid(
+                    VECTOR,
+                    format_args!(
+                        "input {i} must share the input dtype and row count and have a nonempty feature axis"
+                    ),
+                ));
+            }
+            view.validate()?;
+            actual_widths.push(width);
+            rows = Some(batch);
+        }
+        Ok(VectorInputs {
+            rows: rows.expect("validated nonempty inputs"),
+            actual_widths,
+            dtype: first.dtype,
+        })
+    }
+
+    fn check_vector_output(&self, rows: usize, output: &TensorMut<'_>) -> Result<()> {
+        if output.dtype != DataType::Float32 || output.shape != [rows, self.output] {
+            return Err(invalid(
+                VECTOR,
+                format_args!("bind Float32 output with shape [{rows}, {}]", self.output),
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub struct FeatureVectorizerFactory;
@@ -361,53 +419,21 @@ impl Kernel for FeatureWidths {
     }
 
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
-        let ([first, ..], [output]) = (inputs, outputs) else {
+        let [output] = outputs else {
             return Err(invalid(VECTOR, "bind input tensors and one Float32 output"));
         };
-        if inputs.len() != self.capacities.len() || !VECTOR_DTYPES.contains(&first.dtype) {
-            return Err(invalid(
-                VECTOR,
-                "bind one numeric tensor per declared width",
-            ));
-        }
-        let mut dimensions = Vec::with_capacity(inputs.len());
-        let mut rows = None;
-        for (i, view) in inputs.iter().enumerate() {
-            let (batch, width) = match view.shape {
-                [width] => (1, *width),
-                [batch, width] => (*batch, *width),
-                _ => {
-                    return Err(invalid(
-                        VECTOR,
-                        format_args!("input {i} must have rank one or two"),
-                    ));
-                }
-            };
-            if view.dtype != first.dtype || width == 0 || rows.is_some_and(|r| r != batch) {
-                return Err(invalid(
-                    VECTOR,
-                    format_args!(
-                        "input {i} must share the input dtype and row count and have a nonempty feature axis"
-                    ),
-                ));
-            }
-            view.validate()?;
-            dimensions.push(width);
-            rows = Some(batch);
-        }
-        let rows = rows.unwrap_or_default();
-        if output.dtype != DataType::Float32 || output.shape != [rows, self.output] {
-            return Err(invalid(
-                VECTOR,
-                format_args!("bind Float32 output with shape [{rows}, {}]", self.output),
-            ));
-        }
+        let VectorInputs {
+            rows,
+            actual_widths,
+            dtype,
+        } = self.input_geometry(inputs)?;
+        self.check_vector_output(rows, output)?;
         let out_width = size_of::<f32>();
         let mut bytes = reserve_bytes(VECTOR, output.shape, out_width)?;
         bytes.resize(checked_dense_byte_len(output.shape, out_width)?.1, 0);
-        let in_width = first.dtype.byte_size();
+        let in_width = dtype.byte_size();
         let mut column = 0;
-        for ((view, actual), &capacity) in inputs.iter().zip(dimensions).zip(&self.capacities) {
+        for ((view, actual), &capacity) in inputs.iter().zip(actual_widths).zip(&self.capacities) {
             let data = to_dense_bytes(view)?;
             let kept = actual.min(capacity);
             for row in 0..rows {

@@ -1,11 +1,15 @@
-//! Shared CUDA/HIP contracts for fixed-width ONNX ML feature extraction.
+//! Shared CUDA/HIP contracts for fixed-width ONNX ML feature processing.
 
 use nxrt_ep_api::{Result, TensorMut, TensorView};
 use nxrt_ir::{DataType, DeviceId, Node, Shape, TensorLayout};
 
-use super::{EXTRACT, Extraction, VECTOR_DTYPES, admit_extractor, check_extract_node, invalid};
+use super::{
+    EXTRACT, Extraction, FeatureWidths, VECTOR, VECTOR_DTYPES, VectorInputs, admit_extractor,
+    check_extract_node, invalid,
+};
 
 pub const EXTRACT_SOURCE: &str = include_str!("extract.h");
+pub const VECTORIZE_SOURCE: &str = include_str!("vectorize.h");
 pub const THREADS: u32 = 256;
 
 pub fn matches_extractor(node: &Node) -> bool {
@@ -62,6 +66,37 @@ pub fn check_dense_layouts(shapes: &[Shape], layouts: &[TensorLayout]) -> Result
             "materialize strided data and indices before binding",
         ));
     }
+
+    Ok(())
+}
+
+pub fn matches_vectorizer(node: &Node) -> bool {
+    node.domain() == "ai.onnx.ml" && node.op_type == VECTOR
+}
+
+pub fn read_vectorizer(node: &Node, opset: u64) -> Result<FeatureWidths> {
+    if !(1..=5).contains(&opset) {
+        return Err(invalid(
+            VECTOR,
+            format_args!("use ML opset import 1 through 5, got {opset}"),
+        ));
+    }
+    FeatureWidths::read(node)
+}
+
+pub fn check_dense_vectorizer_layouts(shapes: &[Shape], layouts: &[TensorLayout]) -> Result<()> {
+    if shapes.len() != layouts.len()
+        || shapes.iter().zip(layouts).any(|(shape, layout)| {
+            layout.strides.is_some()
+                && !nxrt_ir::as_static_shape(shape)
+                    .is_some_and(|shape| layout.is_contiguous(&shape))
+        })
+    {
+        return Err(invalid(
+            VECTOR,
+            "bind contiguous input tensors with shape and layout metadata",
+        ));
+    }
     Ok(())
 }
 
@@ -88,6 +123,7 @@ impl DeviceExtraction {
                 ),
             ));
         }
+
         crate::dense_device::validate_bindings(
             EXTRACT, data, output, device, data.dtype, data.dtype,
         )?;
@@ -141,5 +177,71 @@ impl DeviceExtraction {
             ));
         }
         Ok(())
+    }
+}
+
+pub struct DeviceVectorization {
+    pub output_width: u64,
+    pub dtype: u32,
+    pub segments: Vec<FeatureSegment>,
+}
+
+pub struct FeatureSegment {
+    pub input_width: u64,
+    pub output_offset: u64,
+    pub capacity: u64,
+    pub elements: u64,
+}
+
+impl FeatureSegment {
+    pub fn blocks(&self) -> u32 {
+        self.elements.div_ceil(THREADS.into()).min(65_535) as u32
+    }
+}
+
+impl DeviceVectorization {
+    pub fn from_views(
+        widths: &FeatureWidths,
+        inputs: &[TensorView<'_>],
+        output: &mut TensorMut<'_>,
+        device: DeviceId,
+    ) -> Result<Self> {
+        let VectorInputs {
+            rows,
+            actual_widths,
+            dtype,
+        } = widths.input_geometry(inputs)?;
+        widths.check_vector_output(rows, output)?;
+        let mut output_offset = 0;
+        let mut segments = Vec::with_capacity(inputs.len());
+        for ((view, actual), &capacity) in inputs.iter().zip(actual_widths).zip(widths.capacities())
+        {
+            crate::dense_device::validate_bindings(
+                VECTOR,
+                view,
+                output,
+                device,
+                dtype,
+                DataType::Float32,
+            )?;
+            let elements = rows.checked_mul(capacity).ok_or_else(|| {
+                invalid(
+                    VECTOR,
+                    "feature segment exceeds the supported output extent",
+                )
+            })?;
+            segments.push(FeatureSegment {
+                input_width: actual as u64,
+                output_offset: output_offset as u64,
+                capacity: capacity as u64,
+                elements: elements as u64,
+            });
+            output_offset += capacity;
+        }
+        Ok(Self {
+            output_width: widths.output() as u64,
+            dtype: dtype.to_onnx() as u32,
+            segments,
+        })
     }
 }
