@@ -8,6 +8,7 @@ use super::{
     Backend, DeviceGraph, diagnostic,
     numeric_lookup::{self, KeyMode},
     region::builder::Builder,
+    word_buffer::with_word_buffers,
 };
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
@@ -35,11 +36,11 @@ impl Table {
         if !cfg!(target_endian = "little")
             || [table.key_dtype, table.output_dtype]
                 .iter()
-                .any(|dtype| !matches!(dtype.byte_size(), 4 | 8))
+                .any(|dtype| !matches!(dtype.byte_size(), 2 | 4 | 8))
             || table.rows.len() >= (i32::MAX / 4) as usize
         {
             return Err(failure(
-                "use little-endian 32- or 64-bit numeric tensors and a GPU-indexable dictionary",
+                "use little-endian 16-, 32-, or 64-bit numeric tensors and a GPU-indexable dictionary",
             ));
         }
         let mut rows: Vec<_> = table
@@ -115,9 +116,6 @@ impl Kernel for LabelEncoder {
             .ok()
             .filter(|&count| count <= i32::MAX / 4)
             .ok_or_else(|| failure("input element count exceeds the GPU indexing range"))?;
-        let key_words = (self.table.key_type.storage_bytes(1) / 4) as i32;
-        let value_words = (self.table.value_type.storage_bytes(1) / 4) as i32;
-        let mut error = [0; 1024];
         let mut cached = self
             .cached
             .lock()
@@ -129,9 +127,43 @@ impl Kernel for LabelEncoder {
                 _ => KeyMode::Raw,
             };
             let mut builder = Builder::new(&self.backend.builder_api)?;
-            let input = builder.word_input([1, 1, elements, key_words])?;
-            let result =
-                numeric_lookup::emit(&mut builder, input, value_words, mode, &self.table.rows)?;
+            let packed_keys = self.table.key_type == DataType::Int16;
+            let packed_values = self.table.value_type == DataType::Int16;
+            let packed_elements = (elements + 1) / 2;
+            let key_words = self.table.key_type.storage_bytes(1).div_ceil(4) as i32;
+            let value_words = self.table.value_type.storage_bytes(1).div_ceil(4) as i32;
+            let input = builder.word_input([
+                1,
+                1,
+                if packed_keys {
+                    packed_elements
+                } else {
+                    elements
+                },
+                key_words,
+            ])?;
+            let keys = if packed_keys {
+                builder.named_word_shader(
+                    [(c"source", input)],
+                    [1, 1, elements, 1],
+                    None,
+                    UNPACK_KEYS,
+                )?
+            } else {
+                input
+            };
+            let values =
+                numeric_lookup::emit(&mut builder, keys, value_words, mode, &self.table.rows)?;
+            let result = if packed_values {
+                builder.named_word_shader(
+                    [(c"source", values)],
+                    [1, 1, packed_elements, 1],
+                    None,
+                    PACK_VALUES,
+                )?
+            } else {
+                values
+            };
             let handle = builder.finish(&[result])?;
             *cached = Some((
                 elements,
@@ -144,20 +176,57 @@ impl Kernel for LabelEncoder {
         let (_, graph) = cached
             .as_ref()
             .ok_or_else(|| failure("compiled GPU graph is missing"))?;
-        let source = input.data_ptr::<u32>();
-        let destination = output.data_ptr_mut::<u32>();
-        if !source.is_aligned() || !destination.is_aligned() {
-            return Err(failure("input and output addresses must be word-aligned"));
+        let source = input.data_ptr::<u8>();
+        let destination = output.data_ptr_mut::<u8>();
+        let output_bytes = output.byte_size();
+        super::cast::validate_disjoint_buffers(
+            "LabelEncoder",
+            source,
+            input.byte_size(),
+            destination,
+            output_bytes,
+        )?;
+        let mut error = [0; 1024];
+        // SAFETY: these are validated, nonempty dense host bindings. The adapter
+        // stages partial words, and the graph finishes before the buffers are released.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(source, input.byte_size());
+            with_word_buffers(bytes, destination, output_bytes, |src, dst| {
+                let code = graph.handle.run(&[src.cast()], &[dst.cast()], &mut error);
+                if code == 0 {
+                    Ok(())
+                } else {
+                    Err(diagnostic("execute LabelEncoder", &error))
+                }
+            })
         }
-        // SAFETY: the validated contiguous bindings span exactly the compiled port sizes.
-        let code = unsafe {
-            graph
-                .handle
-                .run(&[source.cast()], &[destination.cast()], &mut error)
-        };
-        if code != 0 {
-            return Err(diagnostic("execute LabelEncoder", &error));
-        }
-        Ok(())
     }
 }
+
+const UNPACK_KEYS: &str = r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  if (x >= args.output.Width()) return;
+  uint pair = ucl::Reinterpret<int, uint>(args.source.Read(x / 2, 0, 0, 0).x);
+  uint bits = (pair >> ucl::Convert<uint>(16 * (x % 2))) & 0xffffu;
+  int4 result = ucl::Init<int4>(0);
+  result.x = ucl::Reinterpret<uint, int>(bits);
+  args.output.Write(result, x, 0, 0, 0);
+}
+"#;
+
+const PACK_VALUES: &str = r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  if (x >= args.output.Width()) return;
+  int low = 2 * x;
+  int high = low + 1;
+  uint pair = ucl::Reinterpret<int, uint>(args.source.Read(low, 0, 0, 0).x) & 0xffffu;
+  if (high < args.source.Width()) {
+    pair |= ucl::Reinterpret<int, uint>(args.source.Read(high, 0, 0, 0).x) << 16u;
+  }
+  int4 result = ucl::Init<int4>(0);
+  result.x = ucl::Reinterpret<uint, int>(pair);
+  args.output.Write(result, x, 0, 0, 0);
+}
+"#;

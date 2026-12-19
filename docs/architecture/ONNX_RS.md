@@ -1291,7 +1291,9 @@ direct classifiers, pairwise voting, and probability calibration; support
 responses, votes, and calibration must fit a 16 KiB shared row workspace.
 These paths reject uncalibrated one-margin `PROBIT` rather than returning an
 undefined binary score pair.
-Drift supports numerical label tables with 32-bit or 64-bit keys and values. CUDA and ROCm use the same
+Drift supports numeric label tables with 16-bit integers and 32- or 64-bit
+keys and values. On Metal, Int16 lookup uses packed words without rounding,
+including an odd final element. CUDA and ROCm use the same
 device-side lookup for 16-, 32-, and 64-bit numeric tables. QNN lowers static
 tables with Int32 on both backends, Int16/Int64 on Adreno, and Float32/Float64
 on Adreno in user-provided precision mode, subject to backend validation.

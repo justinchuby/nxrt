@@ -22171,6 +22171,98 @@ fn strict_ml_label_encoder_tensor_lookup() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_label_encoder_packs_int16_keys_and_values() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let raw16 = |data: &[i16]| {
+        data.iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let raw64 = |data: &[i64]| {
+        data.iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let floats = |data: &[f64]| {
+        data.iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let keys16 = raw16(&[i16::MIN, -1, 7, i16::MIN]);
+    let vals16 = raw16(&[1, i16::MIN, i16::MAX, 12]);
+    let in16 = raw16(&[i16::MIN, -1, 7, 0, i16::MIN]);
+    let out16 = raw16(&[12, i16::MIN, i16::MAX, -23, 12]);
+    for (key_type, value_type, keys, values, default, input, expected) in [
+        (
+            DataType::Int16,
+            DataType::Int16,
+            keys16.clone(),
+            vals16.clone(),
+            raw16(&[-23]),
+            in16.clone(),
+            out16.clone(),
+        ),
+        (
+            DataType::Int16,
+            DataType::Int64,
+            keys16,
+            raw64(&[15, i64::MAX, i64::MIN + 7, i64::MAX - 1]),
+            raw64(&[-23]),
+            in16,
+            raw64(&[i64::MAX - 1, i64::MAX, i64::MIN + 7, -23, i64::MAX - 1]),
+        ),
+        (
+            DataType::Float64,
+            DataType::Int16,
+            floats(&[-0.0, f64::NAN, 4.0, 0.0]),
+            vals16,
+            raw16(&[-23]),
+            floats(&[-0.0, f64::from_bits(0xfff8_0000_0000_0007), 4.0, 99.0, 0.0]),
+            out16,
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 4);
+        let count = Dim::Symbolic(graph.intern_symbol("count"));
+        let x = graph.create_named_value("x", key_type, vec![count]);
+        let y = graph.create_named_value("y", value_type, vec![count]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        for (name, dtype, len, bytes) in [
+            ("keys_tensor", key_type, 4, keys),
+            ("values_tensor", value_type, 4, values),
+            ("default_tensor", value_type, 1, default),
+        ] {
+            node.attributes.insert(
+                name.into(),
+                Attribute::Tensor(TensorData::from_raw(dtype, vec![len], bytes)),
+            );
+        }
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        for count in [1, 4, 5, 0, 5] {
+            let x = Tensor::from_raw(
+                key_type,
+                vec![count],
+                &input[..count * key_type.byte_size()],
+            )?;
+            let result = session.run(&[("x", &x)])?;
+            assert_eq!(result[0].dtype, value_type);
+            assert_eq!(result[0].shape, [count]);
+            assert_eq!(
+                result[0].as_bytes(),
+                &expected[..count * value_type.byte_size()],
+                "{key_type:?} -> {value_type:?}, {count} elements"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_scalar_shape_replay() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
     check_range(&build)?;
