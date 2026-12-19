@@ -155,8 +155,8 @@ The same immutable weights fund both stages.
 Inspect `pipeline_candidates` and `pipeline_pairs` in the per-model logs.
 The latter counts scheduled overlaps across calls. A winning grant
 appears as `ane_prefill_pipelines` in the exported model assignment.
-Retries, prefix cuts and joint splits have different region assignments
-and do not inherit these grants.
+Retries and prefix cuts do not inherit these grants. Joint trials
+measure their own demand after shared admission.
 
 ### Bounded joint prefill search
 
@@ -184,9 +184,23 @@ For a shortlist of n eligible models reserve up to the smaller of
 `joint_split_probes` and n(n−1)/2 extra candidates. The budget counts
 attempts, including rejected combinations. Failed trials, retries with a
 different fleet limit, guarded routes and pipeline cuts cannot seed a
-combination. Joint trials do not spawn variants or retries. Calibration
+combination. Joint trials do not spawn retries. Calibration
 pruning stays off for full splits in this mode so slower owners remain
 available for combinations. Omit the field for independent trials only.
+
+When `split_pipeline_probes` is also set, reserve that many additional
+trials per joint combination. Two independent splits, one joint split
+and two pipeline probes per split require ten slots in `max_candidates`
+including the whole reference, assuming one variant per model.
+
+Each joint split runs first without extra programs. The scheduler divides
+the remaining slots in proportion to each owner's measured prefill cost,
+including the configured latency targets and arrival weights. Each share
+is capped by the owner's eligible banks in that joint run. Unused slots
+go to the remaining owners. Inspect `split_prefill_cost_ms`, `spare_slots`
+and `pipeline_trials`. The search remeasures the resulting allocations
+and retains the baseline as a candidate. Grants are local to the exact
+combination that was measured.
 
 Set `drift_search.split_retries` to a positive count to retry a shortlisted
 split when its own predictions differ from whole Drift or ANE denies a

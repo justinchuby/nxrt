@@ -147,8 +147,8 @@ struct Placement {
     decode_only: Vec<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recovery: Option<split_probes::Recovery>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pipelines: Option<(usize, NonZeroUsize)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pipelines: Vec<(usize, NonZeroUsize)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     decode_guard: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -718,7 +718,7 @@ impl Config {
         if let Some(retry) = placement.recovery {
             config.to_mut().ane_max_regions = Some(retry.region_limit);
         }
-        if let Some((owner, extra)) = placement.pipelines {
+        for &(owner, extra) in &placement.pipelines {
             config.to_mut().models[owner].pipelines = Some(extra);
         }
         for &i in &placement.prefill_only {
@@ -2890,11 +2890,12 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                         Calibration::Full
                     },
                 )?;
-                pending.extend(split_probes::pipeline_candidates(
-                    &config, &drift, assigned, _ready,
-                ));
                 if let Some(probes) = probes {
-                    pending.extend(probes.propose(&drift, _ready)?);
+                    pending.extend(probes.propose(
+                        &drift,
+                        _ready,
+                        assigned.iter().map(Vec::len).sum(),
+                    )?);
                 }
                 if drift.whole.len() == config.models.len() {
                     primary_setup_ms = charge.total_ms;
@@ -4013,7 +4014,7 @@ mod tests {
         let trial = Placement {
             whole: vec![1],
             decode_only: vec![0],
-            pipelines: Some((0, nz(1))),
+            pipelines: vec![(0, nz(1))],
             ..Default::default()
         };
         let applied = config.for_candidate(&trial);
@@ -4027,7 +4028,7 @@ mod tests {
         assert_eq!(count(&applied)?, 2);
         assert!(split_probes::retry(&applied, &trial, 0, Some(nz(1))).is_none());
         assert!(split_probes::tile_owner(&applied, &trial).is_none());
-        assert!(split_probes::pipeline_candidates(&applied, &trial, &vec![], &[]).is_empty());
+        assert!(split_probes::Samples::new(&applied, &trial).is_none());
         config.ane_max_regions = None;
         assert!(
             config
@@ -4035,6 +4036,49 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("ane_max_regions")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn joint_pipeline_search_prices_each_combination_once() -> anyhow::Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":1024, "ane_max_regions":6, "setup_us_per_region":0, "runs":3,
+            "models":[model(1),model(1)],
+            "drift_search":{
+                "library":"test.dylib", "eligible":[0,1], "max_sessions":2,
+                "include_split":true, "require_drift_decode":true, "whole_reference":true,
+                "split_probes":2, "split_pipeline_probes":2, "joint_split_probes":1, "max_candidates":9
+            }
+        }))?;
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("max_candidates")
+        );
+        config.drift_search.as_mut().unwrap().max_candidates = nz(10);
+        config.placements()?;
+        let mut trial = Placement {
+            decode_only: vec![0, 1],
+            ..Default::default()
+        };
+        assert!(split_probes::Samples::new(&config, &trial).is_some());
+        trial.pipelines = vec![(1, nz(2)), (0, nz(1))];
+        let applied = config.for_candidate(&trial);
+        assert!(split_probes::Samples::new(&applied, &trial).is_none());
+        assert_eq!(applied.models[0].pipelines, Some(nz(1)));
+        assert_eq!(applied.models[1].pipelines, Some(nz(2)));
+        assert_eq!(applied.ane_max_regions, Some(nz(6)));
+        let offers = vec![ready().offers.remove(0); 3];
+        assert_eq!(
+            residency(&applied, [offers.as_slice(); 2].into_iter())?
+                .plan
+                .selected
+                .len(),
+            3
         );
         Ok(())
     }
@@ -4200,7 +4244,7 @@ mod tests {
             for i in 0..config.schedules().len() {
                 probes.record(i, &[request(1.), request(2.)])?;
             }
-            probes.propose(&whole, &inputs)
+            probes.propose(&whole, &inputs, 0)
         };
         for (tokens, expected) in [(150, 150), (84, 84), (96, 128)] {
             let plans = propose(tokens)?;
@@ -4489,7 +4533,7 @@ mod tests {
             for (prefill, queue) in [1., 10., 11.].into_iter().zip(queues) {
                 probes.record(0, &[request(15., 0.), request(prefill, queue)])?;
             }
-            let plans = probes.propose(&base, &[])?;
+            let plans = probes.propose(&base, &[], 0)?;
             assert_eq!(plans.len(), 1);
             Ok(plans[0].decode_only[0])
         };
@@ -4554,7 +4598,7 @@ mod tests {
                 &[request(50.), request(1.), request(300.), request(400.)],
             )?;
         }
-        let plans = probes.propose(&base, &[])?;
+        let plans = probes.propose(&base, &[], 0)?;
         assert_eq!(plans.len(), 2);
         for plan in &plans {
             assert_eq!(plan.decode_only, [1]);
@@ -4566,7 +4610,7 @@ mod tests {
         for s in 0..2 {
             tied.record(s, &[request(1.), request(1.), request(1.), request(1.)])?;
         }
-        assert_eq!(tied.propose(&base, &[])?[0].decode_only, [0]);
+        assert_eq!(tied.propose(&base, &[], 0)?[0].decode_only, [0]);
         config.drift_search.as_mut().unwrap().include_split = false;
         assert!(config.placements().is_err());
         Ok(())

@@ -3,24 +3,6 @@
 //! handoffs alternate, under the existing shared surface lease.
 use super::*;
 use parallel::{Branch, Dispatch, Worker};
-use std::num::NonZeroUsize;
-
-impl Counters {
-    /// Extra program counts to benchmark on the same admitted workload.
-    /// Space trials evenly up to the smaller of observed parallelism and
-    /// free slots. A zero count needs no trial beyond the original run.
-    pub fn pipeline_grants(
-        &self,
-        spare: usize,
-        probes: NonZeroUsize,
-    ) -> impl Iterator<Item = NonZeroUsize> {
-        let limit = spare.min(self.pipeline_candidates());
-        let count = probes.get().min(limit);
-        (1..=count).filter_map(move |step| {
-            NonZeroUsize::new(((step as u128 * limit as u128) / count as u128) as usize)
-        })
-    }
-}
 
 impl Profile {
     pub(super) fn pipeline_fits(self, r: &Region) -> bool {
@@ -163,21 +145,7 @@ impl Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn grants_are_distinct_and_capped_by_observed_banks_and_spare_programs() {
-        let c = Counters::default();
-        let trials = |slots, n| {
-            c.pipeline_grants(slots, NonZeroUsize::new(n).unwrap())
-                .map(NonZeroUsize::get)
-                .collect::<Vec<_>>()
-        };
-        assert!(trials(8, 2).is_empty());
-        c.pipeline_candidates.store(7, Ordering::Relaxed);
-        assert!(trials(0, 1).is_empty());
-        assert_eq!(trials(3, usize::MAX), [1, 2, 3]);
-        assert_eq!(trials(usize::MAX, 3), [2, 4, 7]);
-        assert_eq!(trials(5, 1), [5]);
-    }
+    use std::num::NonZeroUsize;
 
     #[test]
     fn pipeline_reserves_a_slot_only_for_overlappable_work() -> Result<()> {
