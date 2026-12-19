@@ -2099,46 +2099,85 @@ fn strict_group_norm_upgrade_retains_double_stash_and_affine() {
 }
 
 #[test]
-fn auto_retains_fp16_group_norm_when_rewrite_is_not_claimed() {
-    let mut graph = Graph::new();
-    graph.set_opset_import("", 18);
-    let x = graph.create_named_value("x", DataType::Float16, static_shape([1, 4, 3]));
-    let scale = graph.create_named_value("scale", DataType::Float16, static_shape([2]));
-    let bias = graph.create_named_value("bias", DataType::Float16, static_shape([2]));
-    let y = graph.create_named_value("y", DataType::Float16, static_shape([1, 4, 3]));
-    for value in [x, scale, bias] {
-        graph.add_input(value);
-    }
-
-    graph.add_output(y);
-    let mut node = Node::new(
-        NodeId(0),
-        "GroupNormalization",
-        vec![Some(x), Some(scale), Some(bias)],
-        vec![y],
-    );
-    node.attributes
-        .insert("num_groups".into(), Attribute::Int(2));
-    graph.insert_node(node);
-    let weights = std::sync::Arc::new(nxrt_loader::WeightStore::new());
-    let auto = InferenceSession::builder()
-        .model_graph(graph.clone(), weights.clone())
-        .build()
-        .unwrap();
-    assert_eq!(auto.graph().opset_import(""), Some(18));
-    let strict = match InferenceSession::builder()
-        .model_graph(graph, weights)
-        .option("opset_conversion", "strict")
-        .build()
-    {
-        Err(error) => error,
-        Ok(_) => {
-            panic!("strict conversion must report the unsupported rewritten GroupNormalization")
+fn strict_group_norm_upgrade_retains_low_precision_stashes() {
+    for (dtype, input, epsilon, expected) in [
+        (DataType::Float16, [0.0, 300.0], 0.75, [0.25, 0.25]),
+        (
+            DataType::BFloat16,
+            [16.0, 17.0],
+            0.75,
+            [
+                0.25 - half::bf16::from_f32(0.5 / half::bf16::from_f32(0.75f32.sqrt()).to_f32())
+                    .to_f32(),
+                0.25 + half::bf16::from_f32(0.5 / half::bf16::from_f32(0.75f32.sqrt()).to_f32())
+                    .to_f32(),
+            ],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 18);
+        let x = graph.create_named_value("x", dtype, static_shape([1, 2, 1]));
+        let scale = graph.create_named_value("scale", dtype, static_shape([1]));
+        let bias = graph.create_named_value("bias", dtype, static_shape([1]));
+        let y = graph.create_named_value("y", dtype, static_shape([1, 2, 1]));
+        for value in [x, scale, bias] {
+            graph.add_input(value);
         }
-    };
-    assert!(
-        matches!(strict, SessionError::OpsetConversion { diagnostics } if diagnostics.contains("GroupNormalization") && diagnostics.contains("stash_type=10"))
-    );
+
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "GroupNormalization",
+            vec![Some(x), Some(scale), Some(bias)],
+            vec![y],
+        );
+        node.attributes
+            .insert("num_groups".into(), Attribute::Int(1));
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(epsilon));
+        graph.insert_node(node);
+        let mut baseline = InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .option("opset_conversion", "off")
+            .build()
+            .unwrap();
+        let mut strict = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(strict.graph().opset_import(""), Some(29));
+        let node = strict
+            .graph()
+            .nodes()
+            .values()
+            .find(|node| node.op_type == "GroupNormalization")
+            .unwrap();
+        assert_eq!(
+            node.attr("stash_type").and_then(Attribute::as_int),
+            Some(dtype as i64)
+        );
+        let encode = |values: &[f32]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|&value| match dtype {
+                    DataType::Float16 => half::f16::from_f32(value).to_le_bytes(),
+                    _ => half::bf16::from_f32(value).to_le_bytes(),
+                })
+                .collect()
+        };
+        let x = Tensor::from_raw(dtype, vec![1, 2, 1], &encode(&input)).unwrap();
+        let scale = Tensor::from_raw(dtype, vec![1], &encode(&[1.0])).unwrap();
+        let bias = Tensor::from_raw(dtype, vec![1], &encode(&[0.25])).unwrap();
+        let feeds = [("x", &x), ("scale", &scale), ("bias", &bias)];
+        let output = strict.run(&feeds).unwrap();
+        assert_eq!(output[0].as_bytes(), encode(&expected), "{dtype:?}");
+        assert_eq!(
+            output[0].as_bytes(),
+            baseline.run(&feeds).unwrap()[0].as_bytes(),
+            "{dtype:?}"
+        );
+    }
 }
 
 fn relu_graph() -> Graph {
