@@ -115,6 +115,19 @@ impl SessionPlan {
         }
     }
 
+    pub(crate) fn run_outputs_with_maps(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        maps: &[(&str, &nxrt_tensor::map_sequence::FloatMap)],
+    ) -> Result<Vec<SessionOutput>> {
+        self.require_selected(|| SessionError::UnsupportedModel {
+            reason:
+                "map inputs require a selected native executor; build a single-provider session"
+                    .into(),
+        })?;
+        Ok(self.core_mut().run_outputs_with_maps(inputs, maps)?)
+    }
+
     pub(crate) fn run_host_inputs(
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],

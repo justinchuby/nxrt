@@ -327,6 +327,7 @@ pub struct Executor {
     /// build; these values own no [`DeviceBuffer`] and are skipped by buffer
     /// sizing — their storage lives in [`Self::sequences`] or [`Self::map_sequences`].
     pub(super) sequence_values: HashSet<ValueId>,
+    pub(super) map_values: HashSet<ValueId>,
     pub(super) optional_values: HashMap<ValueId, super::optional_ops::PayloadKind>,
     pub(super) optionals: HashMap<ValueId, Option<super::optional_ops::OptionalPayload>>,
     /// Most recent activation-memory planner result from a measured top-level
@@ -1970,6 +1971,7 @@ pub(super) enum RunBindingLifetime {
 pub(super) struct ExternalBindings<'input> {
     pub(super) device_bindings: &'input [DeviceIoBinding],
     pub(super) host_inputs: &'input [(&'input str, crate::HostTensorRef<'input>)],
+    pub(super) map_inputs: &'input [(ValueId, &'input nxrt_tensor::map_sequence::FloatMap)],
     pub(super) parent_sources: Option<&'input ExternalBindings<'input>>,
     pub(super) lifetime: RunBindingLifetime,
     pub(super) inputs: FastMap<ValueId, ExternalValue>,
@@ -2010,8 +2012,15 @@ impl<'input> ExternalBindings<'input> {
             compact_tail_full_shapes: Default::default(),
             device_bindings: &[],
             host_inputs: &[],
+            map_inputs: &[],
             parent_sources: None,
         }
+    }
+
+    pub(super) fn map_input(&self, vid: ValueId) -> Option<&nxrt_tensor::map_sequence::FloatMap> {
+        self.map_inputs
+            .iter()
+            .find_map(|&(id, map)| (id == vid).then_some(map))
     }
 
     pub(super) fn input_backing(

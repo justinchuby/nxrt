@@ -19,6 +19,7 @@ pub use error::{SequenceError, SequenceResult};
 pub use split::{SplitSpec, split, split_tensor};
 pub use tensor::SeqTensor;
 pub use value::SequenceValue;
+pub(crate) use value::resolve_index;
 
 use tensor::{
     addressable, checked_add, checked_mul, checked_product, normalize_axis, overflow, zeroed_bytes,

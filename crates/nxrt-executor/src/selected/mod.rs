@@ -762,11 +762,17 @@ pub fn is_sequence_op(op_type: &str, domain: &str) -> bool {
 }
 
 fn is_zip_map(op_type: &str, domain: &str) -> bool {
-    op_type == nxrt_ir::zip_map::OP && domain == nxrt_ir::zip_map::DOMAIN
+    op_type == nxrt_ir::ml_maps::ZIP_MAP && domain == nxrt_ir::ml_maps::DOMAIN
+}
+
+fn is_dict_vectorizer(op_type: &str, domain: &str) -> bool {
+    op_type == nxrt_ir::ml_maps::DICT_VECTORIZER && domain == nxrt_ir::ml_maps::DOMAIN
 }
 
 pub fn is_container_op(op_type: &str, domain: &str) -> bool {
-    is_sequence_op(op_type, domain) || optional_ops::is_optional_op(op_type, domain)
+    is_sequence_op(op_type, domain)
+        || is_dict_vectorizer(op_type, domain)
+        || optional_ops::is_optional_op(op_type, domain)
 }
 
 pub fn executor_owns_node(node: &Node) -> bool {
@@ -1070,12 +1076,12 @@ mod dispatch;
 pub mod host_strings;
 mod initializer_defaults;
 mod input_presence;
+mod ml_maps;
 mod optional_ops;
 mod platform;
 mod prefetch;
 mod run;
 mod sequence_ops;
-mod zip_map;
 #[cfg(test)]
 use platform::auto_detect_cpu_ep;
 pub use platform::validate_cpu_fallback;

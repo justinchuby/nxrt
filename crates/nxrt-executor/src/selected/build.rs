@@ -971,6 +971,13 @@ struct PreparedProviderGraph {
     shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
 }
 
+#[derive(Default)]
+pub(super) struct SpecialValues {
+    pub(super) sequences: HashSet<ValueId>,
+    maps: HashSet<ValueId>,
+    control_flow: HashSet<ValueId>,
+}
+
 impl Executor {
     pub fn load_limits(&self) -> nxrt_loader::OnnxLoadLimits {
         self.load_limits
@@ -1183,8 +1190,11 @@ impl Executor {
         let has_symbols =
             Self::collect_value_metadata(&graph, &order, &mut value_shapes, &mut value_dtypes);
 
-        let (mut sequence_values, control_flow_output_values) =
-            Self::classify_special_values(&graph, &order)?;
+        let SpecialValues {
+            sequences: mut sequence_values,
+            maps: map_values,
+            control_flow: control_flow_output_values,
+        } = Self::classify_special_values(&graph, &order)?;
         let optional_values =
             optional_ops::classify_optional_values(&graph, &order, &mut sequence_values)?;
 
@@ -1216,6 +1226,7 @@ impl Executor {
             .filter(|vid| {
                 !(graph.initializers().contains_key(vid) && !overridable_inputs.contains(vid))
                     && !sequence_values.contains(vid)
+                    && !map_values.contains(vid)
                     && !optional_values.contains_key(vid)
             })
             .collect();
@@ -1296,6 +1307,7 @@ impl Executor {
             has_unknown_rank: value_shapes.iter().any(|(vid, shape)| {
                 shape.is_none()
                     && !sequence_values.contains(vid)
+                    && !map_values.contains(vid)
                     && !optional_values.contains_key(vid)
             }),
             value_shapes,
@@ -1325,6 +1337,7 @@ impl Executor {
             views: FastMap::default(),
             pinned: FastSet::default(),
             sequence_values,
+            map_values,
             optional_values,
             optionals: HashMap::new(),
             activation_memory_plan: None,
@@ -1686,27 +1699,47 @@ impl Executor {
         })
     }
 
-    /// Classify values that need special buffer-sizing treatment: those produced
-    /// by a sequence-producing op (own no tensor buffer — a Sequence op stores
-    /// its list in `sequences` at run time) and the outputs of every
-    /// control-flow node (seeded into the capture plan so downstream capturable
-    /// consumers do not each form an eager seam). Returns
-    /// `(sequence_values, control_flow_output_values)`.
-    fn classify_special_values(
-        graph: &Graph,
-        order: &[NodeId],
-    ) -> Result<(HashSet<ValueId>, HashSet<ValueId>)> {
-        let mut sequence_values: HashSet<ValueId> = HashSet::new();
+    /// Containers are excluded from tensor buffer sizing. Control-flow outputs
+    /// seed the capture plan so capturable consumers do not each form an eager seam.
+    fn classify_special_values(graph: &Graph, order: &[NodeId]) -> Result<SpecialValues> {
+        let mut facts = SpecialValues::default();
         let mut captures = None;
+        for &input in graph.inputs() {
+            let value = graph.value(input);
+            if super::ml_maps::is_map(value) {
+                if super::ml_maps::float_map_key_dtype(value).is_none() {
+                    return Err(RuntimeError::SequenceOp {
+                        op: "<graph input>".into(),
+                        reason: format!(
+                            "map input value#{} must have Int64 or String keys and Float32 values",
+                            input.0
+                        ),
+                    });
+                }
+                facts.maps.insert(input);
+            }
+        }
         for &nid in order {
             let node = graph.node(nid);
+            let first = node.inputs().first().copied().flatten();
+            let vectorizer = is_dict_vectorizer(&node.op_type, node.domain());
+            let fail = |reason| RuntimeError::SequenceOp {
+                op: node.op_type.clone(),
+                reason,
+            };
+            for (slot, &input) in node.inputs().iter().enumerate() {
+                if let Some(input) = input
+                    && facts.maps.contains(&input)
+                    && !(slot == 0 && vectorizer)
+                {
+                    return Err(fail(format!(
+                        "map value#{} supports only DictVectorizer as a consumer; consume it there or return it via run_outputs_with_maps",
+                        input.0
+                    )));
+                }
+            }
             if is_zip_map(&node.op_type, node.domain()) {
-                nxrt_ir::zip_map::Labels::parse(node).map_err(|reason| {
-                    RuntimeError::SequenceOp {
-                        op: "ZipMap".into(),
-                        reason,
-                    }
-                })?;
+                nxrt_ir::ml_maps::Labels::zip_map(node).map_err(fail)?;
                 let captures = captures.get_or_insert_with(|| graph.captured_inputs_by_node());
                 for out in node.output_values() {
                     let value = graph.value(out);
@@ -1714,34 +1747,44 @@ impl Executor {
                         || !value.consumers().is_empty()
                         || captures.values().any(|inputs| inputs.contains(&out))
                     {
-                        return Err(RuntimeError::SequenceOp {
-                            op: "ZipMap".into(),
-                            reason: format!(
-                                "map sequence value#{} must be a terminal graph output; use run_outputs to read it, since internal map consumers are not supported",
-                                out.0
-                            ),
-                        });
+                        return Err(fail(format!(
+                            "map sequence value#{} must be a terminal graph output; use run_outputs to read it, since internal map-sequence consumers are not supported",
+                            out.0
+                        )));
                     }
                 }
             }
+            if vectorizer {
+                nxrt_ir::ml_maps::Labels::dict_vectorizer(node).map_err(fail)?;
+                if !first.is_some_and(|input| facts.maps.contains(&input)) {
+                    return Err(fail(
+                        "declare a Float32 map as a graph input and bind it via run_outputs_with_maps".into(),
+                    ));
+                }
+            }
             if produces_sequence_output(&node.op_type, node.domain()) {
-                for out in node.output_values() {
-                    sequence_values.insert(out);
-                }
+                facts.sequences.extend(node.output_values());
             }
-        }
-
-        let mut control_flow_output_values: HashSet<ValueId> = HashSet::new();
-        for &nid in order {
-            let node = graph.node(nid);
             if is_control_flow_op(&node.op_type, node.domain()) {
-                for out in node.output_values() {
-                    control_flow_output_values.insert(out);
-                }
+                facts.control_flow.extend(node.output_values());
             }
         }
-
-        Ok((sequence_values, control_flow_output_values))
+        if !facts.maps.is_empty()
+            && let Some(value) = graph
+                .captured_inputs_by_node()
+                .values()
+                .flatten()
+                .find(|value| facts.maps.contains(value))
+        {
+            return Err(RuntimeError::SequenceOp {
+                op: "<graph input>".into(),
+                reason: format!(
+                    "map value#{} cannot be captured by a subgraph; consume it in the same graph",
+                    value.0
+                ),
+            });
+        }
+        Ok(facts)
     }
 
     /// Build the structural per-node plan in topological order, skipping

@@ -1,8 +1,11 @@
 //! Typed Host storage for homogeneous sequences of scalar Float32 maps.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use crate::sequence::{SequenceResult, resolve_index};
 use crate::{Result, TensorError};
+use nxrt_ir::DataType;
 
 #[derive(Debug)]
 pub enum MapKeys {
@@ -11,6 +14,13 @@ pub enum MapKeys {
 }
 
 impl MapKeys {
+    pub fn dtype(&self) -> DataType {
+        match self {
+            Self::Int64(_) => DataType::Int64,
+            Self::String(_) => DataType::String,
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Int64(keys) => keys.len(),
@@ -19,13 +29,41 @@ impl MapKeys {
     }
 }
 
+/// One immutable map with scalar Float32 values and Int64 or String keys.
+#[derive(Clone, Debug)]
+pub struct FloatMap {
+    keys: Arc<MapKeys>,
+    values: Arc<Vec<f32>>,
+    offset: usize,
+}
+
+impl FloatMap {
+    /// Build a Float32 map from aligned keys and values. The last duplicate wins.
+    pub fn from_entries(keys: MapKeys, values: Vec<f32>) -> Result<Self> {
+        let sequence = MapSequence::from_columns(keys, 1, values)?;
+        Ok(Self {
+            keys: sequence.keys,
+            values: sequence.values,
+            offset: 0,
+        })
+    }
+
+    pub fn keys(&self) -> &MapKeys {
+        &self.keys
+    }
+
+    pub fn values(&self) -> &[f32] {
+        &self.values[self.offset..self.offset + self.keys.len()]
+    }
+}
+
 /// Sequence of maps with a shared key set. This stores typed keys and scalar
 /// values, not a byte tensor or a sequence of tensors.
 #[derive(Debug)]
 pub struct MapSequence {
-    keys: MapKeys,
+    keys: Arc<MapKeys>,
     rows: usize,
-    values: Vec<f32>,
+    values: Arc<Vec<f32>>,
 }
 
 impl MapSequence {
@@ -73,7 +111,11 @@ impl MapSequence {
             }
             mapped
         };
-        Ok(Self { keys, rows, values })
+        Ok(Self {
+            keys: Arc::new(keys),
+            rows,
+            values: Arc::new(values),
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -93,5 +135,15 @@ impl MapSequence {
     pub fn values_at(&self, index: usize) -> Option<&[f32]> {
         let columns = self.keys.len();
         (index < self.rows).then(|| &self.values[index * columns..(index + 1) * columns])
+    }
+
+    /// Share a row without copying keys or scores; negative indices count from the end.
+    pub fn at(&self, index: i64) -> SequenceResult<FloatMap> {
+        let row = resolve_index("MapSequence::at", index, self.rows, false)?;
+        Ok(FloatMap {
+            keys: Arc::clone(&self.keys),
+            values: Arc::clone(&self.values),
+            offset: row * self.keys.len(),
+        })
     }
 }

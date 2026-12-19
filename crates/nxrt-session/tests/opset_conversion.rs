@@ -195,15 +195,15 @@ fn strict_ml_zip_map_returns_typed_maps_without_tensor_encoding() {
 }
 
 #[test]
-fn zip_map_declines_internal_map_consumers_at_construction() {
+fn zip_map_declines_unsupported_map_sequence_mutation_at_construction() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 18);
     graph.set_opset_import("ai.onnx.ml", 1);
     let x = graph.create_named_value("scores", DataType::Float32, static_shape([1, 2]));
     let maps = graph.create_named_value("maps", DataType::Undefined, vec![]);
-    let length = graph.create_named_value("length", DataType::Int64, vec![]);
+    let remaining = graph.create_named_value("remaining", DataType::Undefined, vec![]);
     graph.add_input(x);
-    graph.add_output(length);
+    graph.add_output(remaining);
     let mut zip = Node::new(NodeId(0), "ZipMap", vec![Some(x)], vec![maps]);
     zip.set_domain("ai.onnx.ml");
     zip.attributes
@@ -211,9 +211,9 @@ fn zip_map_declines_internal_map_consumers_at_construction() {
     graph.insert_node(zip);
     graph.insert_node(Node::new(
         NodeId(0),
-        "SequenceLength",
+        "SequenceErase",
         vec![Some(maps)],
-        vec![length],
+        vec![remaining],
     ));
     let error = InferenceSession::builder()
         .model_graph(graph, Default::default())
@@ -225,6 +225,136 @@ fn zip_map_declines_internal_map_consumers_at_construction() {
         error.to_string().contains("terminal graph output"),
         "{error}"
     );
+}
+
+#[test]
+fn strict_ml_vectorizes_typed_map_inputs() {
+    use nxrt_ir::onnx::{TypeProto, type_proto};
+    use nxrt_session::map_sequence::{FloatMap, MapKeys, MapSequence};
+
+    for (keys, vocabulary, vocabulary_attr) in [
+        (
+            MapKeys::Int64(vec![42, -2, 42]),
+            Attribute::Ints(vec![-2, 7, 42, -2]),
+            "int64_vocabulary",
+        ),
+        (
+            MapKeys::String(vec!["z".into(), "a".into(), "z".into()]),
+            Attribute::Strings(vec![
+                b"a".to_vec(),
+                b"unknown".to_vec(),
+                b"z".to_vec(),
+                b"a".to_vec(),
+            ]),
+            "string_vocabulary",
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let map = graph.create_named_value("map", DataType::Undefined, vec![]);
+        let echo = graph.create_named_value("echo", DataType::Int64, vec![]);
+        let y = graph.create_named_value("vector", DataType::Float32, static_shape([1, 4]));
+        graph.value_mut(map).set_declared_type(Some(TypeProto {
+            value: Some(type_proto::Value::MapType(Box::new(type_proto::Map {
+                key_type: keys.dtype().to_onnx(),
+                value_type: Some(Box::new(TypeProto {
+                    value: Some(type_proto::Value::TensorType(type_proto::Tensor {
+                        elem_type: DataType::Float32.to_onnx(),
+                        shape: None,
+                    })),
+                    ..Default::default()
+                })),
+            }))),
+            ..Default::default()
+        }));
+        graph.set_inputs(vec![map, echo]);
+        graph.set_outputs(vec![map, y, echo]);
+        let mut vectorize = Node::new(NodeId(0), "DictVectorizer", vec![Some(map)], vec![y]);
+        vectorize.set_domain("ai.onnx.ml");
+        vectorize
+            .attributes
+            .insert(vocabulary_attr.into(), vocabulary);
+        let vectorizer_id = graph.insert_node(vectorize);
+        let missing_key = (vocabulary_attr == "int64_vocabulary").then(|| {
+            let mut graph = graph.clone();
+            graph
+                .node_mut(vectorizer_id)
+                .attributes_mut()
+                .insert(vocabulary_attr.into(), Attribute::Ints(vec![0, 7, 42, 0]));
+            graph
+        });
+        let builder = InferenceSession::builder().option("opset_conversion", "strict");
+        let builder = if vocabulary_attr == "string_vocabulary" {
+            graph.ir_version = Some(10);
+            builder
+                .model_bytes(nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap())
+        } else {
+            builder.model_graph(graph, Default::default())
+        };
+        let mut session = builder.build().unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nan = f32::from_bits(0x7fc0_0031);
+        let maps = MapSequence::from_columns(keys, 2, vec![1.0, 2.0, 3.0, 4.0, -0.0, nan]).unwrap();
+        let input = maps.at(-1).unwrap();
+        let echo = Tensor::from_i64(&[], &[23]).unwrap();
+        let tensors = [("echo", &echo)];
+        let last = session
+            .run_outputs_with_maps(&tensors, &[("map", &input)])
+            .unwrap();
+        let map = last[0].as_map().unwrap();
+        assert_eq!(
+            map.values().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            [0x8000_0000, 0x7fc0_0031]
+        );
+        let vector = last[1].as_tensor().unwrap();
+        assert_eq!(vector.shape, [1, 4]);
+        assert_eq!(
+            vector
+                .to_vec_f32()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>(),
+            [0x8000_0000, 0, 0x7fc0_0031, 0x8000_0000]
+        );
+        assert!(std::ptr::eq(map.values(), input.values()));
+        assert_eq!(
+            last[2].as_tensor().unwrap().as_bytes(),
+            23_i64.to_le_bytes()
+        );
+        assert!(maps.at(2).is_err());
+        let wrong_keys = match maps.keys() {
+            MapKeys::Int64(_) => MapKeys::String(vec!["a".into()]),
+            MapKeys::String(_) => MapKeys::Int64(vec![0]),
+        };
+        let wrong = FloatMap::from_entries(wrong_keys, vec![1.0]).unwrap();
+        let error = session
+            .run_outputs_with_maps(&tensors, &[("map", &wrong)])
+            .unwrap_err();
+        assert!(error.to_string().contains("key type"), "{error}");
+        let first = session
+            .run_outputs_with_maps(&tensors, &[("map", &maps.at(0).unwrap())])
+            .unwrap();
+        assert_eq!(
+            first[1].as_tensor().unwrap().to_vec_f32(),
+            [2.0, 0.0, 3.0, 2.0]
+        );
+        assert_eq!(map.values()[1].to_bits(), nan.to_bits());
+        if let Some(graph) = missing_key {
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            let error = session
+                .run_outputs_with_maps(&tensors, &[("map", &maps.at(0).unwrap())])
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("absent from the vocabulary"),
+                "{error}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -3061,9 +3061,18 @@ impl InferenceSession {
         self.exec.set_trace_context(trace);
     }
 
-    /// Run inference and preserve tensor, tensor-sequence, or map-sequence outputs.
+    /// Run inference and preserve tensor, map, or sequence outputs.
     pub fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {
         self.exec.run_outputs(inputs)
+    }
+
+    /// Run with tensor inputs and explicitly declared Host maps with Float32 values.
+    pub fn run_outputs_with_maps(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        maps: &[(&str, &map_sequence::FloatMap)],
+    ) -> Result<Vec<SessionOutput>> {
+        self.exec.run_outputs_with_maps(inputs, maps)
     }
 
     /// F5 Stage 1 decode-plan memo activity counters `(primed, rebuilt, replayed,

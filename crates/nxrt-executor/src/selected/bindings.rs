@@ -1610,6 +1610,14 @@ impl Executor {
                         .ok_or_else(|| RuntimeError::InputNotFound {
                             name: (*name).to_string(),
                         })?;
+                if self.map_values.contains(&vid) {
+                    return Err(RuntimeError::SequenceOp {
+                        op: "<graph input>".into(),
+                        reason: format!(
+                            "input '{name}' is a map, not a tensor; bind it via run_outputs_with_maps"
+                        ),
+                    });
+                }
                 self.supplied_host_inputs.record(vid, argument);
                 // Ordinary host uploads borrow/copy a contiguous byte prefix. A
                 // custom strided Tensor must never be silently reinterpreted as
@@ -1759,9 +1767,9 @@ impl Executor {
             .map(|output| {
                 match output {
                     SessionOutput::Tensor(tensor) => Ok(tensor),
-                    SessionOutput::Sequence(_) | SessionOutput::MapSequence(_) => Err(RuntimeError::SequenceOp {
+                    SessionOutput::Sequence(_) | SessionOutput::MapSequence(_) | SessionOutput::Map(_) => Err(RuntimeError::SequenceOp {
                         op: "<graph output>".to_string(),
-                        reason: "the tensor-only run API received a Sequence graph output; use InferenceSession::run_outputs to preserve sequence values".to_string(),
+                        reason: "the tensor-only run API received a container graph output; use InferenceSession::run_outputs to preserve it".to_string(),
                     }),
                 }
             })
@@ -1786,13 +1794,59 @@ impl Executor {
         };
         outputs.into_iter().map(|output| match output {
             Some(SessionOutput::Tensor(tensor)) => Ok(tensor),
-            Some(SessionOutput::Sequence(_) | SessionOutput::MapSequence(_)) => Err(RuntimeError::SequenceOp { op: "<graph output>".into(), reason: "run_host_inputs returns only tensor outputs; use run_outputs with owned Tensor inputs for Sequence graph outputs".into() }),
+            Some(SessionOutput::Sequence(_) | SessionOutput::MapSequence(_) | SessionOutput::Map(_)) => Err(RuntimeError::SequenceOp { op: "<graph output>".into(), reason: "run_host_inputs returns only tensor outputs; use run_outputs with owned Tensor inputs for container graph outputs".into() }),
             None => Err(RuntimeError::Internal("run_host_inputs unexpectedly suppressed an unbound graph output; inspect the output binding plan".into())),
         }).collect()
     }
 
     pub fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {
-        let result = self.run_scoped(inputs, &HashMap::new(), &ExternalBindings::default());
+        self.run_outputs_with_maps(inputs, &[])
+    }
+
+    pub fn run_outputs_with_maps(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        maps: &[(&str, &nxrt_tensor::map_sequence::FloatMap)],
+    ) -> Result<Vec<SessionOutput>> {
+        let mut bound_maps = Vec::with_capacity(maps.len());
+        for &(name, map) in maps {
+            let vid = *self
+                .input_index
+                .get(name)
+                .ok_or_else(|| RuntimeError::InputNotFound { name: name.into() })?;
+            let expected =
+                super::ml_maps::float_map_key_dtype(self.graph.value(vid)).ok_or_else(|| {
+                    RuntimeError::SequenceOp {
+                        op: "<graph input>".into(),
+                        reason: format!(
+                            "input '{name}' is not a Float32 map; bind tensor inputs separately"
+                        ),
+                    }
+                })?;
+            let actual = map.keys().dtype();
+            if expected != actual {
+                return Err(RuntimeError::SequenceOp {
+                    op: "<graph input>".into(),
+                    reason: format!(
+                        "input '{name}' expects {expected:?} map keys, got {actual:?}; supply a Float32 map with the declared key type"
+                    ),
+                });
+            }
+            if bound_maps.iter().any(|&(bound, _)| bound == vid) {
+                return Err(RuntimeError::SequenceOp {
+                    op: "<graph input>".into(),
+                    reason: format!(
+                        "map input '{name}' was supplied twice; provide one map per input"
+                    ),
+                });
+            }
+            bound_maps.push((vid, map));
+        }
+        let external = ExternalBindings {
+            map_inputs: &bound_maps,
+            ..Default::default()
+        };
+        let result = self.run_scoped(inputs, &HashMap::new(), &external);
         self.release_workspaces()?;
         result?
             .into_iter()
@@ -1851,7 +1905,7 @@ impl Executor {
             .map(|output| match output {
                 None => Ok(None),
                 Some(SessionOutput::Tensor(tensor)) => Ok(Some(tensor)),
-                Some(SessionOutput::Sequence(_) | SessionOutput::MapSequence(_)) => Err(RuntimeError::SequenceOp {
+                Some(SessionOutput::Sequence(_) | SessionOutput::MapSequence(_) | SessionOutput::Map(_)) => Err(RuntimeError::SequenceOp {
                     op: "<graph output>".to_string(),
                     reason: "run_with_device_bindings cannot return an unbound Sequence graph output; use run_outputs without tensor device bindings".to_string(),
                 }),
@@ -1921,7 +1975,11 @@ impl Executor {
                     match output {
                         None => tensors.push(None),
                         Some(SessionOutput::Tensor(tensor)) => tensors.push(Some(tensor)),
-                        Some(SessionOutput::Sequence(_) | SessionOutput::MapSequence(_)) => {
+                        Some(
+                            SessionOutput::Sequence(_)
+                            | SessionOutput::MapSequence(_)
+                            | SessionOutput::Map(_),
+                        ) => {
                             self.reset_device_graph()?;
                             return Ok(DeviceGraphCaptureResult::NotCapturable(
                                 CaptureDeclineReport::one(CaptureDecline::graph(
@@ -2527,7 +2585,9 @@ impl Executor {
                         "device binding output not found: {output_name}"
                     ))
                 })?;
-                if self.sequence_values.contains(&output_vid) {
+                if self.sequence_values.contains(&output_vid)
+                    || self.map_values.contains(&output_vid)
+                {
                     return Err(RuntimeError::SequenceOp {
                         op: "<graph output binding>".to_string(),
                         reason: format!(

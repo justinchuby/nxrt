@@ -84,6 +84,7 @@ pub mod matmul;
 pub mod matrix_ops;
 pub mod max_roi_pool;
 pub mod max_unpool;
+pub mod ml_maps;
 pub mod ml_probit;
 pub mod modulo;
 pub mod moe;
@@ -118,7 +119,6 @@ pub mod svm_regressor;
 pub mod topk;
 pub mod trig;
 pub mod weight_layout;
-pub mod zip_map;
 
 /// Descriptor for the same vendored schema that defines [`onnx`].
 pub const ONNX_FILE_DESCRIPTOR_SET: &[u8] =

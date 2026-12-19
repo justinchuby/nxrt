@@ -33,7 +33,7 @@ fn zip_map(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         op: "ZipMap".into(),
         detail,
     };
-    let labels = nxrt_ir::zip_map::Labels::parse(ctx.node).map_err(invalid)?;
+    let labels = nxrt_ir::ml_maps::Labels::zip_map(ctx.node).map_err(invalid)?;
     if let Some(dtype) = ctx.input_dtype(0)
         && !matches!(dtype, DataType::Float32 | DataType::Undefined)
     {
@@ -64,6 +64,47 @@ fn zip_map(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         Box::new(ValueType::Tensor(TensorType::dtype_only(DataType::Float32))),
     );
     ctx.set_output_value_type(0, ValueType::sequence(map));
+    Ok(())
+}
+
+fn dict_vectorizer(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail: String| ShapeInferError::Invalid {
+        op: "DictVectorizer".into(),
+        detail,
+    };
+    let vocabulary = nxrt_ir::ml_maps::Labels::dict_vectorizer(ctx.node).map_err(invalid)?;
+    let Some(input) = ctx.input_value_type(0) else {
+        return Ok(());
+    };
+    let ValueType::Map(key, value) = input else {
+        return Err(invalid(
+            "bind a map whose key type matches the vocabulary".into(),
+        ));
+    };
+    let dtype = value.as_tensor().map(|value| value.dtype).filter(|dtype| {
+        matches!(
+            (key, dtype),
+            (
+                DataType::Int64,
+                DataType::Float32 | DataType::Float64 | DataType::String
+            ) | (
+                DataType::String,
+                DataType::Float32 | DataType::Float64 | DataType::Int64
+            )
+        )
+    });
+    let Some(dtype) = dtype.filter(|_| *key == vocabulary.key_dtype()) else {
+        return Err(invalid(
+            "bind a map with a supported value type and keys matching the vocabulary".into(),
+        ));
+    };
+    let width = i64::try_from(vocabulary.count())
+        .map_err(|_| invalid("reduce the vocabulary to fit the output dimension".into()))?;
+    ctx.set_output(
+        0,
+        dtype,
+        vec![DimExpr::constant(1), DimExpr::constant(width)],
+    );
     Ok(())
 }
 
@@ -437,6 +478,7 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register(ML, "ArrayFeatureExtractor", 1, array_feature_extractor);
     reg.register(ML, "Binarizer", 1, same_type);
     reg.register(ML, "CategoryMapper", 1, category_mapper);
+    reg.register(ML, "DictVectorizer", 1, dict_vectorizer);
     reg.register(ML, "FeatureVectorizer", 1, feature_vectorizer);
     reg.register(ML, "Imputer", 1, same_type);
     reg.register(ML, "LabelEncoder", 1, label_encoder_v1);
