@@ -1,11 +1,11 @@
-//! Ordered, uncalibrated support-vector classification on QNN.
+//! Ordered support-vector classification on QNN.
 
 use nxrt_ep_ops::ml_linear::validate_svm_classifier_transform;
 use nxrt_ir::{svm_classifier::Attributes, svm_regressor::KernelKind};
 
 use super::{
-    Decision, LoweredTensor, QnnParamSpec, ScoreLayout, ScoreOps, binary_index, first_max,
-    gather_axis, index_constant,
+    Decision, LoweredTensor, QnnParamSpec, ScoreLayout, ScoreOps, binary_index, calibration,
+    first_max, gather_axis, index_constant,
 };
 use crate::ffi::{QNN_DATATYPE_FLOAT_32 as F32, QNN_DATATYPE_FLOAT_64 as F64};
 use crate::shared_context::QuantEncoding;
@@ -13,7 +13,15 @@ use crate::shared_context::QuantEncoding;
 pub(super) fn validate(model: &Attributes<'_>, width: u32, batch: u32) -> Result<(), String> {
     validate_svm_classifier_transform(model).map_err(|error| error.to_string())?;
     if model.probability.is_some() {
-        return Err("QNN support-vector voting requires an uncalibrated SVMClassifier; select another provider for probability calibration".into());
+        if model.classes() != 2 {
+            return Err("QNN probability calibration supports two classes; select another provider for multiclass coupling".into());
+        }
+        const MAX_CALIBRATED_ROWS: u32 = 256;
+        if batch > MAX_CALIBRATED_ROWS {
+            return Err(format!(
+                "QNN probability calibration is limited to {MAX_CALIBRATED_ROWS} rows; reduce the batch or use a provider with a native coupling kernel"
+            ));
+        }
     }
     if width as usize != model.features {
         return Err(format!(
@@ -114,11 +122,15 @@ pub(super) fn project(
             let first_wins = lower.compare("ElementWiseGreater", margin.clone(), wide_zero.clone());
             let score = lower.internal_op("Cast", vec![margin], F32, 1, Vec::new());
             if model.classes() == 2 {
-                return (
-                    binary_index(lower, first_wins, batch, true),
-                    score,
-                    ScoreLayout::Margin { svm: true },
-                );
+                let index = binary_index(lower, first_wins, batch, true);
+                if let Some(parameters) = model.probability {
+                    return (
+                        index,
+                        calibration::binary(lower, score, parameters),
+                        ScoreLayout::Complete,
+                    );
+                }
+                return (index, score, ScoreLayout::Margin { svm: true });
             }
             margins.push(score);
             for (class, yes, no) in [(first, &one, &zero), (second, &zero, &one)] {
@@ -255,7 +267,7 @@ fn gather_column(lower: &mut ScoreOps<'_>, input: &LoweredTensor, column: usize)
     lower.internal_op("Gather", vec![input.clone(), index], F32, 1, gather_axis(1))
 }
 
-fn wide_constant(lower: &ScoreOps<'_>, name: &str, value: f32) -> LoweredTensor {
+pub(super) fn wide_constant(lower: &ScoreOps<'_>, name: &str, value: f32) -> LoweredTensor {
     LoweredTensor::StaticConstant {
         name: lower.name(name),
         data_type: F64,

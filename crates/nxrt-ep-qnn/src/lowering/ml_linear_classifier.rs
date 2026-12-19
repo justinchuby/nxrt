@@ -17,6 +17,8 @@ use crate::ffi::{QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64
 use crate::runtime::QnnRuntime;
 use crate::shared_context::QuantEncoding;
 
+#[path = "ml_linear_classifier/calibration.rs"]
+mod calibration;
 #[path = "ml_linear_classifier/pairwise.rs"]
 mod pairwise;
 

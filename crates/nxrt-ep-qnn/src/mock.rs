@@ -1270,7 +1270,7 @@ unsafe extern "C" fn mock_graph_execute(
                 values.insert(op.output_names[0].clone(), out);
                 shapes.insert(op.output_names[0].clone(), out_dims);
             }
-            "ElementWiseAdd" | "ElementWisePower"
+            "ElementWiseAdd" | "ElementWisePower" | "ElementWiseMultiply" | "ElementWiseDivide"
                 if g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_64 =>
             {
                 let left = &op.input_names[0];
@@ -1284,25 +1284,26 @@ unsafe extern "C" fn mock_graph_execute(
                     .map(|i| {
                         let a = wide_values[left][broadcast_offset(i, &shapes[left], dims)];
                         let b = wide_values[right][broadcast_offset(i, &shapes[right], dims)];
-                        if op.op_type == "ElementWisePower" {
-                            a.powf(b)
-                        } else {
-                            a + b
+                        match op.op_type.as_str() {
+                            "ElementWisePower" => a.powf(b),
+                            "ElementWiseMultiply" => a * b,
+                            "ElementWiseDivide" => a / b,
+                            _ => a + b,
                         }
                     })
                     .collect();
                 wide_values.insert(output.clone(), out);
                 shapes.insert(output.clone(), dims.clone());
             }
-            "ElementWiseExp" | "Tanh"
+            "ElementWiseExp" | "Tanh" | "ElementWiseAbs"
                 if g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_64 =>
             {
                 let input = &op.input_names[0];
                 let output = &op.output_names[0];
-                let apply = if op.op_type == "ElementWiseExp" {
-                    f64::exp
-                } else {
-                    f64::tanh
+                let apply: fn(f64) -> f64 = match op.op_type.as_str() {
+                    "ElementWiseExp" => f64::exp,
+                    "ElementWiseAbs" => f64::abs,
+                    _ => f64::tanh,
                 };
                 let out = wide_values[input].iter().copied().map(apply).collect();
                 wide_values.insert(output.clone(), out);
@@ -3829,21 +3830,104 @@ mod tests {
             assert_eq!(actual[1].to_vec_f32(), expected_scores);
             assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
 
-            let mut node = graph.node_mut(classifier);
-            node.attributes_mut().extend([
-                ("prob_a".into(), Attribute::Floats(vec![1.0; pair_count])),
-                ("prob_b".into(), Attribute::Floats(vec![0.0; pair_count])),
-            ]);
-            let error = crate::lowering::lower_graph_candidates(&runtime, &graph, None)
-                .into_values()
-                .next()
-                .unwrap()
-                .expect_err("Adreno voting must not claim calibrated SVM scores");
+            if classes > 2 {
+                graph.node_mut(classifier).attributes_mut().extend([
+                    ("prob_a".into(), Attribute::Floats(vec![1.0; pair_count])),
+                    ("prob_b".into(), Attribute::Floats(vec![0.0; pair_count])),
+                ]);
+                let error = crate::lowering::lower_graph_candidates(&runtime, &graph, None)
+                    .into_values()
+                    .next()
+                    .unwrap()
+                    .expect_err("Adreno must decline multiclass SVM calibration");
+                assert!(error.to_string().contains("multiclass coupling"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_svm_binary_calibration_keeps_raw_votes_and_reference_probabilities() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let names = [i64::MAX - 3, i64::MIN + 7];
+        let rows = [
+            f32::NEG_INFINITY,
+            -10.0,
+            -0.01,
+            0.0,
+            0.01,
+            1.0,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = add_val(&mut graph, "x", DataType::Float32, &[rows.len(), 1]);
+        let labels = add_val(&mut graph, "labels", DataType::Int64, &[rows.len()]);
+        let scores = add_val(&mut graph, "scores", DataType::Float32, &[rows.len(), 2]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![labels, scores]);
+        let mut node = Node::new(
+            NodeId(0),
+            "SVMClassifier",
+            vec![Some(x)],
+            vec![labels, scores],
+        );
+        node.set_domain("ai.onnx.ml");
+        node.attributes.extend([
+            ("classlabels_ints".into(), Attribute::Ints(names.to_vec())),
+            ("vectors_per_class".into(), Attribute::Ints(vec![1, 1])),
+            ("support_vectors".into(), Attribute::Floats(vec![1.0, -1.0])),
+            ("coefficients".into(), Attribute::Floats(vec![1.0, -1.0])),
+            ("rho".into(), Attribute::Floats(vec![0.0])),
+            ("prob_a".into(), Attribute::Floats(vec![1.0])),
+            ("prob_b".into(), Attribute::Floats(vec![0.005])),
+        ]);
+        graph.insert_node(node);
+        let input = Tensor::from_f32(&[rows.len(), 1], &rows).unwrap();
+        let expected = InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .option("opset_conversion", "off")
+            .build()
+            .unwrap()
+            .run(&[("x", &input)])
+            .unwrap();
+        let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+        let mut qnn = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                QnnSharedContext::new(runtime).unwrap(),
+                None,
+            )))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(qnn.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(qnn.execution_provider_fallback_report().is_none());
+        let nodes = qnn.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(QnnBackendKind::Gpu)
+        );
+        let result = qnn.run(&[("x", &input)]).unwrap();
+        assert_eq!(result[0].as_bytes(), expected[0].as_bytes());
+        let actual_scores = result[1].to_vec_f32();
+        let expected_scores = expected[1].to_vec_f32();
+        assert_eq!(actual_scores.len(), expected_scores.len());
+        for (pair, (&got, &expected)) in actual_scores.iter().zip(&expected_scores).enumerate() {
             assert!(
-                error.to_string().contains("uncalibrated SVMClassifier"),
-                "{error}"
+                got.to_bits() == expected.to_bits() || (got.is_nan() && expected.is_nan()),
+                "score {pair}: {got} != {expected}"
             );
         }
+        assert_eq!(result[0].to_vec_i64()[5], names[0]);
+        assert!(
+            actual_scores[10] < actual_scores[11],
+            "probability must not select the label"
+        );
+        assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
     }
 
     #[test]

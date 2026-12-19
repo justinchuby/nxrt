@@ -791,6 +791,69 @@ fn ml_svm_linear_support_votes_preserve_margin_precision_on_adreno() {
 
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_svm_binary_calibration_matches_native_cpu_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let rows = [0.0, 0.01, 1.0, -20.0];
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = add_val(&mut graph, "x", DataType::Float32, &[rows.len(), 1]);
+    let y = add_val(&mut graph, "labels", DataType::Int64, &[rows.len()]);
+    let z = add_val(&mut graph, "scores", DataType::Float32, &[rows.len(), 2]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y, z]);
+    let mut node = Node::new(NodeId(0), "SVMClassifier", vec![Some(x)], vec![y, z]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes.extend([
+        (
+            "classlabels_ints".into(),
+            Attribute::Ints(vec![i64::MAX - 3, i64::MIN + 7]),
+        ),
+        ("vectors_per_class".into(), Attribute::Ints(vec![1, 1])),
+        ("support_vectors".into(), Attribute::Floats(vec![1.0, -1.0])),
+        ("coefficients".into(), Attribute::Floats(vec![1.0, -1.0])),
+        ("rho".into(), Attribute::Floats(vec![0.0])),
+        ("prob_a".into(), Attribute::Floats(vec![1.0])),
+        ("prob_b".into(), Attribute::Floats(vec![0.005])),
+    ]);
+    graph.insert_node(node);
+    let x = Tensor::from_f32(&[rows.len(), 1], &rows).unwrap();
+    let expected = InferenceSession::builder()
+        .model_graph(graph.clone(), Default::default())
+        .option("opset_conversion", "off")
+        .build()
+        .unwrap()
+        .run(&[("x", &x)])
+        .unwrap();
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        compiled_qnn_backend(session.graph().nodes().values().next().unwrap()),
+        Some(backend)
+    );
+    let actual = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(actual[0].as_bytes(), expected[0].as_bytes());
+    assert_eq!(actual[1].shape, expected[1].shape);
+    for (got, want) in actual[1]
+        .to_vec_f32()
+        .into_iter()
+        .zip(expected[1].to_vec_f32())
+    {
+        assert!((got - want).abs() <= 1e-6, "probability {got} != {want}");
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
 fn ml_svm_rbf_support_votes_use_centered_distances_on_adreno() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::{InferenceSession, Tensor};
