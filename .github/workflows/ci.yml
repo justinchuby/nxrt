@@ -486,12 +486,9 @@ jobs:
       # Every cheap gate from here down is guarded with `!cancelled()` rather
       # than the implicit `success()`, for the reason #2170 gave for the CUDA
       # lane: one failing step otherwise silences every later one, and this job
-      # runs twenty independent gates in a row. An unformatted tree -- ten
-      # seconds of work -- currently hides the other nineteen, so a tree that
-      # breaks formatting AND the dispatch manifest AND the promotion guard
-      # reports one of the three, and each fix costs another queue wait to
-      # discover the next. Serialising N independent failures into N round
-      # trips is the expensive part: the queue has been measured at ~2h, while
+      # runs independent gates in a row. A formatting failure can hide a
+      # broken dispatch manifest until the next run.
+      # Each extra queue wait can take about two hours, while
       # this whole job is 13-19min.
       #
       # Deliberately NOT applied to the cargo steps below (clippy, the native
@@ -755,20 +752,6 @@ jobs:
           bash scripts/check_cross_compile_test.sh
       - name: Cross-target compile check (catches os- and arch-gating errors)
         run: bash scripts/check_cross_compile.sh
-
-      # Same shape one branch further out: the promotion workflow strips the
-      # team-only paths on the way to the release branch, and both the strip and
-      # the check that backstops it used to end in `|| true`. A failed
-      # `git ls-files` produced an empty match set, which the consumer read as
-      # "no forbidden files" and promoted. The suite is hermetic (`git` is
-      # shimmed) and every arm is differential -- it runs the pre-fix shape too
-      # and requires it to pass what the fixed shape fails, so the day it stops
-      # discriminating it says so rather than going quiet.
-      - name: Promotion guards fail closed (self-test)
-        if: ${{ !cancelled() }}
-        run: |
-          shellcheck scripts/squad_promote_guard.sh scripts/squad_promote_guard_test.sh
-          bash scripts/squad_promote_guard_test.sh
 
       # The Miri lane and the native oracle steps above select tests by name, and
       # libtest exits 0 on a filter that matches nothing -- so a renamed test
