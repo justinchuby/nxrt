@@ -1029,11 +1029,14 @@ string labels. A nonzero classifier base value is admitted only if it can
 meet at most one nonzero vote per sample, so seeding the sum and adding it
 afterwards give the same result. `LOGISTIC` and `SOFTMAX` transform the scores,
 not the label ranking; they require explicit base values or a guaranteed
-vote for every class. Binary classifiers with two explicit
+vote for every class. Classifier `SOFTMAX_ZERO` uses `Equal`, `Where`, and
+`Softmax` to exclude exact zeros when the same score-range proof succeeds,
+including any admitted base offsets. It keeps label selection on the
+untransformed scores and does not repeat the tree traversal. Binary classifiers with two explicit
 labels and only nonnegative votes for class ID 0 expand the single accumulated
 probability `p` to `[1 - p, p]` before choosing a label. Both classifiers
 require a standard import of at least 13. Other binary layouts and the
-`SOFTMAX_ZERO` and `PROBIT` classifier transforms are not converted yet.
+`PROBIT` classifier transform are not converted yet.
 String labels require managed Host storage.
 Legacy INT32 and INT64 feature inputs are cast to Float32 before traversal.
 Classifier conversion preserves the legacy Float32 comparison behavior;

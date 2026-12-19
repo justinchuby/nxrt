@@ -19642,6 +19642,30 @@ fn strict_ml_tree_classifiers() -> anyhow::Result<()> {
         "post_transform".into(),
         Attribute::String(b"SOFTMAX".to_vec()),
     );
+    let (mut masked, id) = ml_classifier_graph(vec![-10, 5, 8], vec![0, 1], vec![1.0, 0.0]);
+    let mut tree = masked.node_mut(id);
+    tree.attributes_mut().insert(
+        "base_values".into(),
+        Attribute::Floats(vec![-4.0, 0.0, 2.0]),
+    );
+    tree.attributes_mut().insert(
+        "post_transform".into(),
+        Attribute::String(b"SOFTMAX_ZERO".to_vec()),
+    );
+    // Exceed Drift's small host-scalar predicate path for Equal and Where.
+    let repeats = 11;
+    let rows = repeats * 3;
+    let input_id = masked.inputs()[0];
+    let (label_id, score_id) = (masked.outputs()[0], masked.outputs()[1]);
+    masked
+        .value_mut(input_id)
+        .set_tensor_facts(DataType::Float32, static_shape([rows, 1]));
+    masked
+        .value_mut(label_id)
+        .set_tensor_facts(DataType::Int64, static_shape([rows]));
+    masked
+        .value_mut(score_id)
+        .set_tensor_facts(DataType::Float32, static_shape([rows, 3]));
 
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
@@ -19650,6 +19674,7 @@ fn strict_ml_tree_classifiers() -> anyhow::Result<()> {
     let provider = strict_provider(&path, &device)?;
     let x = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN])?;
     let int_x = Tensor::from_i64(&[3, 1], &[16_777_216, 16_777_217, 16_777_218])?;
+    let masked_x = Tensor::from_f32(&[rows, 1], &[0.5, 0.75, f32::NAN].repeat(repeats))?;
     let probabilities = |centered: [f32; 3]| {
         let exps = centered.map(f32::exp);
         let total: f32 = exps.into_iter().sum();
@@ -19657,20 +19682,32 @@ fn strict_ml_tree_classifiers() -> anyhow::Result<()> {
     };
     let yes = probabilities([0.0, -0.5, -0.25]);
     let no = probabilities([-2.5, 0.0, -1.75]);
+    let zero_masked = |gap: f32| {
+        let low = 1.0 / (1.0 + gap.exp());
+        [low, 0.0, 1.0 - low]
+    };
     for (graph, input, labels, expected) in [
         (
             binary,
             &x,
-            [-10, 5, -10],
+            vec![-10, 5, -10],
             vec![0.5, 0.5, 0.25, 0.75, 0.5, 0.5],
         ),
         (
             integer,
             &int_x,
-            [-10, -10, 5],
+            vec![-10, -10, 5],
             vec![0.5, 0.5, 0.5, 0.5, 0.25, 0.75],
         ),
-        (multiclass, &x, [-10, 5, -10], [yes, no, yes].concat()),
+        (multiclass, &x, vec![-10, 5, -10], [yes, no, yes].concat()),
+        (
+            masked,
+            &masked_x,
+            vec![8; rows],
+            [zero_masked(5.0), zero_masked(6.0), zero_masked(5.0)]
+                .concat()
+                .repeat(repeats),
+        ),
     ] {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))

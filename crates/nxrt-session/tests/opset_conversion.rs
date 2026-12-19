@@ -828,6 +828,93 @@ fn strict_ml_multiclass_transforms_scores_without_reselecting_the_label() {
 }
 
 #[test]
+fn strict_ml_classifier_softmax_zero_masks_exact_zeros_without_reselecting_labels() {
+    let input = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
+    let first = 1.0 / (1.0 + 5.0f32.exp());
+    let second = 1.0 / (1.0 + 6.0f32.exp());
+    for (class_ids, weights, base, expected) in [
+        (
+            vec![0, 2, 2],
+            vec![0.0, 1.0, 1.5],
+            None,
+            [0.0, 0.0, 1.0].repeat(3),
+        ),
+        (
+            vec![0, 0, 1],
+            vec![1.0, 0.0, 0.0],
+            Some(vec![-4.0, 0.0, 2.0]),
+            vec![
+                first,
+                0.0,
+                1.0 - first,
+                second,
+                0.0,
+                1.0 - second,
+                first,
+                0.0,
+                1.0 - first,
+            ],
+        ),
+    ] {
+        let mut graph =
+            ml_tree_classifier_graph(Attribute::Ints(vec![100, 300, 500]), class_ids, weights);
+        let id = graph.nodes().values().next().unwrap().id();
+        let mut tree = graph.node_mut(id);
+        tree.attributes_mut().insert(
+            "post_transform".into(),
+            Attribute::String(b"SOFTMAX_ZERO".to_vec()),
+        );
+        if let Some(base) = base {
+            tree.attributes_mut()
+                .insert("base_values".into(), Attribute::Floats(base));
+        }
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let output = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(output[0].to_vec_i64(), [500, 500, 500]);
+        let scores = output[1].to_vec_f32();
+        assert_eq!(scores.len(), expected.len());
+        for (got, want) in scores.into_iter().zip(expected) {
+            if want == 0.0 {
+                assert_eq!(got, 0.0);
+            } else {
+                assert!((got - want).abs() <= 1e-6, "got {got}, want {want}");
+            }
+        }
+    }
+}
+
+#[test]
+fn strict_ml_classifier_softmax_zero_proves_ranges_after_base_values() {
+    let mut graph = ml_tree_classifier_graph(
+        Attribute::Ints(vec![100, 300, 500]),
+        vec![0, 0, 1],
+        vec![0.0, 0.0, 0.0],
+    );
+    let id = graph.nodes().values().next().unwrap().id();
+    let mut tree = graph.node_mut(id);
+    tree.attributes_mut().insert(
+        "post_transform".into(),
+        Attribute::String(b"SOFTMAX_ZERO".to_vec()),
+    );
+    tree.attributes_mut().insert(
+        "base_values".into(),
+        Attribute::Floats(vec![1e-8, 0.0, 2.0]),
+    );
+    let error = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .option("opset_conversion", "strict")
+        .build()
+        .err()
+        .expect("a near-zero base changes the legacy mask behavior");
+    assert!(error.to_string().contains("near-zero interval"), "{error}");
+}
+
+#[test]
 fn strict_ml_multiclass_requires_class_coverage_for_transform_without_base() {
     let mut graph = ml_tree_classifier_graph(
         Attribute::Ints(vec![100, 300, 500]),

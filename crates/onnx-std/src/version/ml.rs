@@ -381,7 +381,7 @@ enum TreeScores<'a> {
     Multiclass {
         classes: i64,
         base: Option<&'a [f32]>,
-        transforms_scores: bool,
+        transform: Option<ClassifierTransform>,
     },
     BinaryProbability,
 }
@@ -389,6 +389,13 @@ enum TreeScores<'a> {
 #[derive(Clone, Copy)]
 enum ScoreRangeProof {
     Probit,
+    SoftmaxZero,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassifierTransform {
+    Logistic,
+    Softmax,
     SoftmaxZero,
 }
 
@@ -608,12 +615,15 @@ fn tree_attributes(
     if let TreeScores::Multiclass {
         classes,
         base,
-        transforms_scores,
+        transform,
     } = scores
     {
         if let Some(base) = base {
             validate_class_base_order(&trees, &votes, base)?;
-        } else if transforms_scores {
+        } else if matches!(
+            transform,
+            Some(ClassifierTransform::Logistic | ClassifierTransform::Softmax)
+        ) {
             validate_class_coverage(&trees, &votes, classes)?;
         }
     }
@@ -634,7 +644,17 @@ fn tree_attributes(
         ..
     } = scores
     {
-        validate_score_ranges(&trees, &votes, targets, proof)?;
+        validate_score_ranges(&trees, &votes, targets, None, proof)?;
+    }
+    if let TreeScores::Multiclass {
+        classes,
+        base,
+        transform: Some(ClassifierTransform::SoftmaxZero),
+    } = scores
+    {
+        // The guaranteed positive class also makes absent zero scores
+        // irrelevant to the legacy classifier's label selection.
+        validate_score_ranges(&trees, &votes, classes, base, ScoreRangeProof::SoftmaxZero)?;
     }
     let finite_max = if precision == TreePrecision::Float64 {
         f64::MAX
@@ -746,6 +766,7 @@ fn validate_score_ranges(
     trees: &BTreeMap<i64, Vec<usize>>,
     votes: &[Vec<(i64, f64)>],
     targets: i64,
+    base: Option<&[f32]>,
     proof: ScoreRangeProof,
 ) -> Result<(), String> {
     let mut forest = HashMap::<i64, ScoreBounds>::new();
@@ -802,6 +823,19 @@ fn validate_score_ranges(
             };
             total.magnitude += bounds.magnitude;
             total.additions += bounds.additions;
+        }
+    }
+    if let Some(base) = base {
+        for (target, &offset) in base.iter().enumerate() {
+            if offset == 0.0 {
+                continue;
+            }
+            let offset = f64::from(offset);
+            let total = forest.entry(target as i64).or_default();
+            total.lower += offset;
+            total.upper += offset;
+            total.magnitude += offset.abs();
+            total.additions += 1;
         }
     }
     let mut definitely_positive = false;
@@ -970,10 +1004,11 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
         None => None,
         Some(transform) => match transform.as_str() {
             Some("NONE") => None,
-            Some("LOGISTIC") => Some("Sigmoid"),
-            Some("SOFTMAX") => Some("Softmax"),
+            Some("LOGISTIC") => Some(ClassifierTransform::Logistic),
+            Some("SOFTMAX") => Some(ClassifierTransform::Softmax),
+            Some("SOFTMAX_ZERO") => Some(ClassifierTransform::SoftmaxZero),
             _ => return Err(
-                "TreeEnsembleClassifier conversion supports NONE, LOGISTIC, and SOFTMAX; retain ML opset 3 for other post-transforms".into()
+                "TreeEnsembleClassifier conversion supports NONE, LOGISTIC, SOFTMAX, and proven SOFTMAX_ZERO; retain ML opset 3 for other post-transforms".into()
             ),
         },
     };
@@ -983,7 +1018,7 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
         3.. => TreeScores::Multiclass {
             classes: class_count,
             base: base.as_deref(),
-            transforms_scores: transform.is_some(),
+            transform,
         },
         _ => return Err("TreeEnsembleClassifier requires at least two explicit class labels for conversion; retain ML opset 3 for implicit binary labels".into()),
     };
@@ -1055,8 +1090,34 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
             vec![logits],
         ));
     }
-    if let Some(kind) = transform {
-        let mut score_transform = Node::new(NodeId(0), kind, vec![Some(logits)], vec![*scores]);
+    if let Some(transform) = transform {
+        let score_input = if transform == ClassifierTransform::SoftmaxZero {
+            let mask = typed_like(graph, logits, DataType::Bool);
+            let masked_scores = typed_like(graph, logits, DataType::Float32);
+            let zero = initializer(graph, f32_tensor(vec![], vec![0.0]));
+            let excluded = initializer(graph, f32_tensor(vec![], vec![f32::NEG_INFINITY]));
+            replacement_nodes.push(Node::new(
+                NodeId(0),
+                "Equal",
+                vec![Some(logits), Some(zero)],
+                vec![mask],
+            ));
+            replacement_nodes.push(Node::new(
+                NodeId(0),
+                "Where",
+                vec![Some(mask), Some(excluded), Some(logits)],
+                vec![masked_scores],
+            ));
+            masked_scores
+        } else {
+            logits
+        };
+        let kind = match transform {
+            ClassifierTransform::Logistic => "Sigmoid",
+            ClassifierTransform::Softmax | ClassifierTransform::SoftmaxZero => "Softmax",
+        };
+        let mut score_transform =
+            Node::new(NodeId(0), kind, vec![Some(score_input)], vec![*scores]);
         if kind == "Softmax" {
             score_transform
                 .attributes
