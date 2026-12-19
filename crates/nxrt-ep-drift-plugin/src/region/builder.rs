@@ -432,17 +432,23 @@ impl<'a> Builder<'a> {
     }
 
     pub(crate) fn i64_import(&mut self, output: Shape) -> Result<Value> {
+        self.import_wide_words(output, "INT64", super::word_cast_shader::I64_TO_F32)
+    }
+
+    pub(crate) fn f64_import(&mut self, output: Shape) -> Result<Value> {
+        self.import_wide_words(output, "FP64", &super::word_cast_shader::f64_to_f32())
+    }
+
+    fn import_wide_words(&mut self, output: Shape, dtype: &str, shader: &str) -> Result<Value> {
         let count = elements(output)
             .filter(|&count| count <= (i32::MAX - 3) / 4)
             .ok_or_else(|| {
-                invalid("INT64 input exceeds word cast capacity; use a smaller tensor")
+                invalid(format!(
+                    "{dtype} input exceeds word cast capacity; use a smaller tensor"
+                ))
             })?;
         let input = self.word_input([1, 1, count, 2])?;
-        let result = self.named_shader(
-            [(c"source", input)],
-            [1, 1, count, 1],
-            super::word_cast_shader::I64_TO_F32,
-        )?;
+        let result = self.named_shader([(c"source", input)], [1, 1, count, 1], shader)?;
         self.reshape(result, output)
     }
 

@@ -173,6 +173,25 @@ pub(crate) const F64_WORDS_TO_F32_BITS: &str = r#"
     }
 "#;
 
+pub(super) fn f64_to_f32() -> String {
+    [
+        r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  if (x >= args.output.Width()) return;
+  int4 words = args.source.Read(x, 0, 0);
+"#,
+        F64_WORDS_TO_F32_BITS,
+        r#"
+  float4 result = ucl::Init<float4>(0.0f);
+  result.x = ucl::Reinterpret<uint, float>(narrowed);
+  args.output.Write(result, x, 0, 0);
+}
+"#,
+    ]
+    .concat()
+}
+
 const UNPACK: &str = r#"
   float4 result = ucl::Init<float4>(0.0f);
   for (int lane = 0; lane < 4; ++lane) {

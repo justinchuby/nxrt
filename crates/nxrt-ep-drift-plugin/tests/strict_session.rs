@@ -15297,6 +15297,21 @@ fn check_linear_classifier(
             vec![1.0 / (1.0 + 1.0f32.exp()), 1.0 / (1.0 + (-1.0f32).exp())],
         ),
         (
+            Tensor::from_raw(
+                DataType::Float64,
+                vec![2, 2],
+                &[16_777_217.0, 16_777_216.0, 16_777_218.0, 16_777_216.0]
+                    .map(f64::to_le_bytes)
+                    .concat(),
+            )?,
+            vec![1.0, -1.0, 0.0, 0.0],
+            vec![0.0, 0.5],
+            vec![label0, label1],
+            "NONE",
+            vec![label1, label0],
+            vec![0.0, 0.5, 2.0, 0.5],
+        ),
+        (
             Tensor::from_f32(&[2, 1], &[1.0, -1.0])?,
             vec![1.0, 1.0, -2.0],
             vec![0.0, 0.0, 0.0],
@@ -19807,7 +19822,7 @@ fn strict_ml_one_hot_encoder_after_opset_conversion() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_linear_score_transforms() -> anyhow::Result<()> {
-    let build = strict_test_builder()?;
+    let build = strict_test_builder_with_ml_conversion(true)?;
     check_linear_regressor(&build)?;
     check_linear_classifier(build)
 }

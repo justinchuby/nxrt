@@ -1108,7 +1108,10 @@ Native CPU executes `LinearRegressor` and `LinearClassifier` under ML import 5.
 They accept rank-one or rank-two Float32, Float64, Int32 and Int64 features and
 return Float32 scores. Float64 regression computes in Float64 before output
 rounding. Classifiers use Float32 projection, support Int64 and String labels,
-and select them from raw scores before post-transform. The legacy one-margin
+and select them from raw scores before post-transform. Drift also accepts
+little-endian Float64 `LinearClassifier` features and rounds them to Float32
+before projection; it does not apply that narrowing to Float64 regression.
+The legacy one-margin
 binary layout uses a zero label threshold and complementary scores (or sigmoid
 scores for `LOGISTIC`); native CPU rejects one-margin `PROBIT` rather than
 returning untransformed scores.

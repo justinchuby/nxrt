@@ -378,6 +378,7 @@ pub(super) fn feature_input(
     let shape = [1, 1, rows, features];
     match storage {
         2 => builder.i64_import(shape),
+        3 => builder.f64_import(shape),
         1 => {
             let input = builder.word_input(shape)?;
             builder.named_shader([(c"source", input)], shape, CAST_I32)

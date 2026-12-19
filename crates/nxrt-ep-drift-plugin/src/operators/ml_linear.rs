@@ -151,13 +151,14 @@ impl<'a> ModelAttributes<'a> {
     }
 }
 
-fn storage(dtype: DataType) -> Result<i32> {
+fn storage(dtype: DataType, float32_projection: bool) -> Result<i32> {
     match dtype {
         DataType::Float32 => Ok(0),
         DataType::Int32 => Ok(1),
         DataType::Int64 if cfg!(target_endian = "little") => Ok(2),
+        DataType::Float64 if cfg!(target_endian = "little") && float32_projection => Ok(3),
         _ => Err(error(format_args!(
-            "requires FP32, INT32, or INT64 input, got {dtype:?}"
+            "requires FP32, INT32, little-endian INT64, or little-endian FP64 with LinearClassifier; use a provider preserving the model's arithmetic for {dtype:?}"
         ))),
     }
 }
@@ -169,7 +170,7 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
     let ([shape], [dtype]) = (shapes, dtypes) else {
         return Err(error("requires one numeric input"));
     };
-    let code = storage(*dtype)?;
+    let code = storage(*dtype, node.op_type == classifier::OP)?;
     let (rows, features) = match shape.as_slice() {
         [features] => (Some(1), features),
         [rows, features] => (rows.as_static(), features),
@@ -201,7 +202,11 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
 }
 
 fn validate_geometry(rows: usize, features: usize, targets: usize, storage: i32) -> Result<()> {
-    let input_limit = if storage == 2 { LIMIT / 4 } else { LIMIT };
+    let input_limit = if matches!(storage, 2 | 3) {
+        LIMIT / 4
+    } else {
+        LIMIT
+    };
     if rows.checked_mul(features).is_none_or(|n| n > input_limit)
         || rows.checked_mul(targets).is_none_or(|n| n > LIMIT)
     {
@@ -222,6 +227,7 @@ fn validate_labels(rows: usize, classifier: bool) -> Result<()> {
 pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
     let attrs = ModelAttributes::parse(node)?;
     Ok(Box::new(LinearModel {
+        float32_projection: node.op_type == classifier::OP,
         coefficients: attrs.coefficients.to_vec(),
         intercepts: attrs.intercepts.map(<[f32]>::to_vec),
         features: attrs.features,
@@ -285,6 +291,7 @@ struct SvmClassifierModel {
 }
 
 struct LinearModel {
+    float32_projection: bool,
     coefficients: Vec<f32>,
     intercepts: Option<Vec<f32>>,
     features: usize,
@@ -311,7 +318,7 @@ impl Kernel for LinearModel {
             || self.labels.as_ref().map_or(self.targets, Vec::len),
             |model| model.scores,
         );
-        let code = storage(input.dtype)?;
+        let code = storage(input.dtype, self.float32_projection)?;
         let (rows, features) = match *input.shape {
             [features] => (1, features),
             [rows, features] => (rows, features),
