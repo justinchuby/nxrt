@@ -735,6 +735,53 @@ fn float64_legacy_softmax_casts_after_aggregation_and_preserves_base_coverage() 
     }
 }
 
+#[test]
+fn float64_legacy_logistic_uses_float32_complement_for_negative_scores() {
+    let (mut graph, tree) = float64_legacy_regressor(2, [0, 1, 0, 1], [-30.0, 30.0, -1.0, 2.0]);
+    attr(
+        &mut graph,
+        tree,
+        "post_transform",
+        Attribute::String("LOGISTIC".into()),
+    );
+    let graph = VersionConverter::new()
+        .convert_domain_copy(&Model::new(graph), OpsetDomain::Ml, 5)
+        .unwrap()
+        .graph;
+    let cast = find(&graph, "Cast");
+    let abs = find(&graph, "Abs");
+    let sigmoid = find(&graph, "Sigmoid");
+    let sub = find(&graph, "Sub");
+    let less = find(&graph, "Less");
+    let select = find(&graph, "Where");
+    assert!(
+        !graph
+            .nodes()
+            .values()
+            .any(|node| node.op_type == "TreeEnsembleRegressor")
+    );
+    assert_eq!(
+        graph.value(cast.inputs()[0].unwrap()).dtype(),
+        DataType::Float64
+    );
+    assert_eq!(
+        graph.value(cast.outputs()[0].unwrap()).dtype(),
+        DataType::Float32
+    );
+    assert_eq!(
+        graph.value(less.outputs()[0].unwrap()).dtype(),
+        DataType::Bool
+    );
+    assert_eq!(abs.inputs(), cast.outputs());
+    assert_eq!(sigmoid.inputs(), abs.outputs());
+    assert_eq!(sub.inputs()[1], sigmoid.outputs()[0]);
+    assert_eq!(less.inputs()[0], cast.outputs()[0]);
+    assert_eq!(
+        select.inputs(),
+        &[less.outputs()[0], sub.outputs()[0], sigmoid.outputs()[0]]
+    );
+}
+
 fn float64_legacy_regressor(targets: usize, ids: [i64; 4], weights: [f64; 4]) -> (Graph, NodeId) {
     let mut graph = graph(29);
     graph.set_opset_import("ai.onnx.ml", 3);

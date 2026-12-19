@@ -1075,10 +1075,12 @@ Float64 regressors without a post-transform retain Float64 thresholds,
 weights, aggregation, and base values before the final Float32 cast.
 `SUM` and `AVERAGE` are supported; `MIN` and `MAX` require a guaranteed vote
 for every target and reject ambiguous legacy weights (such as NaN or negative
-zero). Multi-target legacy `SOFTMAX` explicitly casts the Float64 logits to
-Float32 before normalization, matching the legacy rounding order. With base
-values it also requires a guaranteed vote per target. Float64 legacy classifiers
-and other Float64 regression post-transforms are not converted.
+zero). Multi-target legacy `SOFTMAX` and `LOGISTIC` explicitly cast Float64
+logits to Float32 before the score transform. `LOGISTIC` retains the legacy
+`1 - sigmoid(abs(logit))` rule for negative scores, including zeros caused by
+Float32 rounding. With base values both transforms require a guaranteed vote
+per target. Float64 legacy classifiers and other Float64 regression
+post-transforms are not converted.
 Generated numeric constants are inline initializers in model graphs; within a
 `FunctionProto` body they become `Constant` nodes because ONNX functions have
 no initializer table.
@@ -1296,8 +1298,9 @@ HTP and FP32/FP64 on Adreno in user-provided precision mode, subject to backend
 validation. Adreno validates the FP64
 `Div`, `Add`, and final FP32 `Cast` in a converted legacy average regressor
 without narrowing the intermediates. Mock execution does not establish
-hardware parity. The Adreno fixtures also cover the converted Float64 legacy
-`SOFTMAX` graph, including the Float32 cast before normalization.
+hardware parity. The Adreno fixtures also cover converted Float64 legacy
+`SOFTMAX` and `LOGISTIC` graphs, including the Float32 cast before the
+score transform.
 The tree execution profiles above accept `LOGISTIC` and `SOFTMAX` after
 aggregation. `SOFTMAX` normalizes across targets independently for each sample.
 CPU, CUDA, ROCm, Drift, ANE, and QNN also support `PROBIT` using the portable

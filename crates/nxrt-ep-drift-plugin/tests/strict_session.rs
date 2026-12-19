@@ -20726,6 +20726,48 @@ fn strict_float64_add_and_div_preserve_broadcast_and_ieee_rounding() -> anyhow::
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_legacy_float64_softmax_rounds_logits_before_normalizing() -> anyhow::Result<()> {
     let build = strict_test_builder_with_ml_conversion(true)?;
+    let large = (1_u64 << 53) as f64;
+    let graph =
+        legacy_float64_tree_with_transform("SOFTMAX", [large, large + 2.0, 0.0, 2.0], [0.0, 0.5]);
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 1],
+        &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
+    )?;
+    let result = build(graph)?.run(&[("x", &x)])?;
+    let scores = result[0].to_vec_f32();
+    let p = 1.0 / (1.0 + 2.5f32.exp());
+    assert_eq!(&scores[..2], &[0.5, 0.5]);
+    assert!((scores[2] - p).abs() <= 1e-6);
+    assert!((scores[3] - (1.0 - p)).abs() <= 1e-6);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_legacy_float64_logistic_keeps_legacy_negative_tail() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let large = (1_u64 << 25) as f64;
+    let graph = legacy_float64_tree_with_transform(
+        "LOGISTIC",
+        [large, -large, large + 31.0, -large - 28.0],
+        [-large - 32.0, large + 30.0],
+    );
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 1],
+        &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
+    )?;
+    let result = build(graph)?.run(&[("x", &x)])?;
+    assert_eq!(result[0].shape, [2, 2]);
+    let scores = result[0].to_vec_f32();
+    assert_eq!(&scores[..2], &[0.0, 1.0]);
+    assert!((scores[2] - (1.0 - 1.0 / (1.0 + (-1.0f32).exp()))).abs() <= 1e-6);
+    assert!((scores[3] - 1.0 / (1.0 + (-2.0f32).exp())).abs() <= 1e-6);
+    Ok(())
+}
+
+fn legacy_float64_tree_with_transform(transform: &str, weights: [f64; 4], base: [f64; 2]) -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     graph.set_opset_import("ai.onnx.ml", 3);
@@ -20747,13 +20789,9 @@ fn strict_ml_tree_legacy_float64_softmax_rounds_logits_before_normalizing() -> a
     ] {
         tree.attributes.insert(name.into(), Attribute::Ints(data));
     }
-    let large = (1_u64 << 53) as f64;
     for (name, scores) in [
-        (
-            "target_weights_as_tensor",
-            &[large, large + 2.0, 0.0, 2.0][..],
-        ),
-        ("base_values_as_tensor", &[0.0, 0.5][..]),
+        ("target_weights_as_tensor", weights.as_slice()),
+        ("base_values_as_tensor", base.as_slice()),
     ] {
         tree.attributes.insert(
             name.into(),
@@ -20775,21 +20813,10 @@ fn strict_ml_tree_legacy_float64_softmax_rounds_logits_before_normalizing() -> a
                     .into(),
             ),
         ),
-        ("post_transform".into(), Attribute::String("SOFTMAX".into())),
+        ("post_transform".into(), Attribute::String(transform.into())),
     ]);
     graph.insert_node(tree);
-    let x = Tensor::from_raw(
-        DataType::Float64,
-        vec![2, 1],
-        &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
-    )?;
-    let result = build(graph)?.run(&[("x", &x)])?;
-    let scores = result[0].to_vec_f32();
-    let p = 1.0 / (1.0 + 2.5f32.exp());
-    assert_eq!(&scores[..2], &[0.5, 0.5]);
-    assert!((scores[2] - p).abs() <= 1e-6);
-    assert!((scores[3] - (1.0 - p)).abs() <= 1e-6);
-    Ok(())
+    graph
 }
 
 #[test]
