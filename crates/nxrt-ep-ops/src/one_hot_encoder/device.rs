@@ -1,4 +1,4 @@
-//! Shared numeric OneHotEncoder table and launch contract for CUDA and HIP.
+//! Shared numeric OneHotEncoder attributes and device launch contracts.
 
 use std::collections::BTreeMap;
 
@@ -66,14 +66,22 @@ impl<'a> NumericSpec<'a> {
         self.reject_unknown
     }
 
+    /// One column per key, keeping the last duplicate and sorting by unsigned key bits.
+    pub fn winning_columns(&self) -> impl ExactSizeIterator<Item = (i64, usize)> + use<> {
+        let rows: BTreeMap<_, _> = self
+            .categories
+            .iter()
+            .enumerate()
+            .map(|(index, &key)| (key as u64, index))
+            .collect();
+        rows.into_iter().map(|(key, index)| (key as i64, index))
+    }
+
     pub fn dictionary(&self) -> (u64, Vec<u8>) {
-        let mut rows = BTreeMap::new();
-        for (index, &category) in self.categories.iter().enumerate() {
-            rows.insert(category as u64, index as u64);
-        }
+        let rows = self.winning_columns();
         let entries = rows.len() as u64;
         let bytes = rows
-            .into_iter()
+            .map(|(key, column)| (key as u64, column as u64))
             .chain(std::iter::once((0, u64::MAX)))
             .flat_map(|(key, column)| key.to_le_bytes().into_iter().chain(column.to_le_bytes()))
             .collect();

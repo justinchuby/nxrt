@@ -1035,12 +1035,31 @@ unsafe extern "C" fn mock_graph_execute(
             {
                 let a = &op.input_names[0];
                 let b = &op.input_names[1];
-                let mask = if let (Some(a), Some(b)) = (int_values.get(a), int_values.get(b)) {
-                    pointwise_compare(a, b, &op.op_type)
-                } else {
-                    pointwise_compare(&values[a], &values[b], &op.op_type)
+                let output = &op.output_names[0];
+                let dims = &g.tensors[output].dims;
+                let input_dims = |name| {
+                    g.tensors
+                        .get(name)
+                        .or_else(|| ctx.context_tensors.get(name))
+                        .map(|r| r.dims.as_slice())
                 };
-                int_values.insert(op.output_names[0].clone(), mask);
+                let (Some(a_dims), Some(b_dims), Some(count)) =
+                    (input_dims(a), input_dims(b), mock_numel(dims))
+                else {
+                    return MOCK_ERR_INVALID_ARG;
+                };
+                let compare = |i| {
+                    (
+                        broadcast_offset(i, a_dims, dims),
+                        broadcast_offset(i, b_dims, dims),
+                    )
+                };
+                let mask = if let (Some(a), Some(b)) = (int_values.get(a), int_values.get(b)) {
+                    pointwise_compare(a, b, &op.op_type, count, compare)
+                } else {
+                    pointwise_compare(&values[a], &values[b], &op.op_type, count, compare)
+                };
+                int_values.insert(output.clone(), mask);
             }
             "ElementWiseSelect"
                 if int_values.contains_key(&op.input_names[0])
@@ -1588,10 +1607,17 @@ fn broadcast_offset(mut index: usize, shape: &[u32], output: &[u32]) -> usize {
     offset
 }
 
-fn pointwise_compare<T: PartialOrd>(a: &[T], b: &[T], op: &str) -> Vec<i32> {
-    (0..a.len().max(b.len()))
+fn pointwise_compare<T: PartialOrd>(
+    a: &[T],
+    b: &[T],
+    op: &str,
+    count: usize,
+    offsets: impl Fn(usize) -> (usize, usize),
+) -> Vec<i32> {
+    (0..count)
         .map(|i| {
-            let (x, y) = (&a[i % a.len()], &b[i % b.len()]);
+            let (ai, bi) = offsets(i);
+            let (x, y) = (&a[ai], &b[bi]);
             i32::from(match op {
                 "ElementWiseEqual" => x == y,
                 "ElementWiseNotEqual" => x != y,
@@ -2360,6 +2386,96 @@ mod tests {
                 "{op}"
             );
             assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_one_hot_converts_with_exact_integer_keys_and_full_category_width() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let make_graph = |shape: &[usize], categories: &[i64], zeros| {
+            let mut graph = Graph::new();
+            graph.set_opset_import("ai.onnx.ml", 1);
+            let x = add_val(&mut graph, "x", DataType::Int32, shape);
+            let mut output_shape = shape.to_vec();
+            output_shape.push(categories.len());
+            let y = add_val(&mut graph, "y", DataType::Float32, &output_shape);
+            graph.set_inputs(vec![x]);
+            graph.set_outputs(vec![y]);
+            let mut node = Node::new(NodeId(0), "OneHotEncoder", vec![Some(x)], vec![y]);
+            node.set_domain("ai.onnx.ml");
+            node.attributes
+                .insert("cats_int64s".into(), Attribute::Ints(categories.to_vec()));
+            node.attributes
+                .insert("zeros".into(), Attribute::Int(zeros));
+            graph.insert_node(node);
+            (graph, output_shape)
+        };
+        let categories = [
+            16_777_217,
+            i64::from(i32::MIN),
+            16_777_217,
+            i64::from(i32::MAX),
+            i64::from(i32::MAX) + 1,
+            0,
+            i64::MIN,
+        ];
+        let keys = [16_777_217, 16_777_216, i32::MIN, i32::MAX, 0, -1];
+        let columns = [Some(2), None, Some(1), Some(3), Some(5), None];
+        for (shape, categories, keys, columns) in [
+            (&[2, 3][..], &categories[..], &keys[..], &columns[..]),
+            (&[2][..], &[0][..], &keys[4..], &[Some(0), None][..]),
+        ] {
+            let (graph, output_shape) = make_graph(shape, categories, 1);
+            let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            let nodes = session.graph().nodes();
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(
+                crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+                Some(QnnBackendKind::Gpu)
+            );
+            let bytes: Vec<_> = keys.iter().flat_map(|key| key.to_le_bytes()).collect();
+            let x = Tensor::from_raw(DataType::Int32, shape.to_vec(), &bytes).unwrap();
+            let output = session.run(&[("x", &x)]).unwrap();
+            assert_eq!(output[0].shape, output_shape);
+            let mut expected = vec![0.0; keys.len() * categories.len()];
+            for (row, column) in columns.iter().enumerate() {
+                if let Some(column) = column {
+                    expected[row * categories.len() + column] = 1.0;
+                }
+            }
+            assert_eq!(output[0].to_vec_f32(), expected);
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        }
+
+        for (config, zeros, reason) in [
+            (QnnConfig::gpu(), 0, "zeros=0 requires runtime reporting"),
+            (QnnConfig::htp(), 1, "requires Adreno"),
+            (
+                QnnConfig::gpu().with_gpu(|gpu| gpu.precision = GpuPrecision::Float16),
+                1,
+                "user-provided precision",
+            ),
+        ] {
+            let (graph, _) = make_graph(&[2, 3], &categories, zeros);
+            let (runtime, _) = mock_runtime(config, false, false, false);
+            let error = crate::lowering::lower_graph_candidates(&runtime, &graph, None)
+                .into_values()
+                .next()
+                .unwrap()
+                .expect_err("QNN must decline unsupported one-hot contracts");
+            assert!(error.to_string().contains(reason), "{error}");
         }
     }
 

@@ -10,6 +10,7 @@ mod ml_feature_extractor;
 mod ml_feature_vectorizer;
 mod ml_label_encoder;
 mod ml_linear;
+mod ml_one_hot;
 mod ml_preprocess;
 mod ml_scores;
 mod ml_tree_ensemble;
@@ -885,6 +886,8 @@ pub fn lower_graph_candidates(
             ml_feature_extractor::lower(runtime, graph, node, resolver)
         } else if nxrt_ep_ops::ml_features::device::matches_vectorizer(node) {
             ml_feature_vectorizer::lower(runtime, graph, node)
+        } else if nxrt_ep_ops::one_hot_encoder::device::matches(node) {
+            ml_one_hot::lower(runtime, graph, node)
         } else if nxrt_ep_ops::ml_preprocess::matches(
             node,
             graph.effective_opset(node).unwrap_or(0),
