@@ -1230,6 +1230,7 @@ unsafe extern "C" fn mock_graph_execute(
             "ElementWiseAdd"
             | "ElementWiseSubtract"
             | "ElementWiseMultiply"
+            | "ElementWisePower"
             | "ElementWiseDivide" => {
                 let a = &values[&op.input_names[0]];
                 let b = &values[&op.input_names[1]];
@@ -1247,6 +1248,7 @@ unsafe extern "C" fn mock_graph_execute(
                             "ElementWiseAdd" => x + y,
                             "ElementWiseSubtract" => x - y,
                             "ElementWiseMultiply" => x * y,
+                            "ElementWisePower" => x.powf(y),
                             _ => x / y,
                         };
                         round(record.data_type, value)
@@ -1262,7 +1264,11 @@ unsafe extern "C" fn mock_graph_execute(
                 values.insert(op.output_names[0].clone(), out);
                 shapes.insert(op.output_names[0].clone(), d);
             }
-            "ElementWiseAbs" | "ElementWiseLog" | "ElementWiseSquareRoot" => {
+            "ElementWiseAbs"
+            | "ElementWiseExp"
+            | "ElementWiseLog"
+            | "ElementWiseSquareRoot"
+            | "Tanh" => {
                 let input = &op.input_names[0];
                 let output = &op.output_names[0];
                 let dtype = g.tensors[output].data_type;
@@ -1271,7 +1277,9 @@ unsafe extern "C" fn mock_graph_execute(
                     .map(|x| {
                         let value = match op.op_type.as_str() {
                             "ElementWiseAbs" => x.abs(),
+                            "ElementWiseExp" => x.exp(),
                             "ElementWiseLog" => x.ln(),
+                            "Tanh" => x.tanh(),
                             _ => x.sqrt(),
                         };
                         round(dtype, value)
@@ -2979,6 +2987,102 @@ mod tests {
         assert_eq!(
             run(svm, Tensor::from_f32(&[3, 1], &[-1.0, 0.0, 1.0]).unwrap()),
             [-1.0, -1.0, 1.0],
+        );
+
+        for (kind, input_shape, values, vectors, one_class) in [
+            (
+                "LINEAR",
+                &[2, 2][..],
+                &[0.25, 2.0, -2.0, 0.25][..],
+                [1.0, -2.0, 2.0, 1.0],
+                false,
+            ),
+            (
+                "POLY",
+                &[2][..],
+                &[-1.0, 0.5][..],
+                [1.0, -2.0, 2.0, 1.0],
+                false,
+            ),
+            (
+                "RBF",
+                &[2, 2][..],
+                &[8193.0, 8192.0, 8192.0, 8192.0][..],
+                [8192.0, 8192.0, 8194.0, 8192.0],
+                false,
+            ),
+            (
+                "SIGMOID",
+                &[2][..],
+                &[0.5, 1.0][..],
+                [1.0, -2.0, 2.0, 1.0],
+                false,
+            ),
+            (
+                "SIGMOID",
+                &[2, 2][..],
+                &[0.5, 1.0, -1.0, 0.5][..],
+                [1.0, -2.0, 2.0, 1.0],
+                true,
+            ),
+        ] {
+            let graph = make_graph(
+                "SVMRegressor",
+                DataType::Float32,
+                input_shape,
+                &[values.len() / 2, 1],
+                vec![
+                    ("coefficients", Attribute::Floats(vec![1.0, -0.5])),
+                    ("rho", Attribute::Floats(vec![0.125])),
+                    ("support_vectors", Attribute::Floats(vectors.to_vec())),
+                    ("n_supports", Attribute::Int(2)),
+                    ("kernel_type", Attribute::String(kind.into())),
+                    ("kernel_params", Attribute::Floats(vec![0.5, -0.25, 3.0])),
+                    ("one_class", Attribute::Int(i64::from(one_class))),
+                ],
+            );
+            let mut cpu = InferenceSession::builder()
+                .model_graph(graph.clone(), Default::default())
+                .option("opset_conversion", "off")
+                .build()
+                .unwrap();
+            let input = Tensor::from_f32(input_shape, values).unwrap();
+            let expected = cpu.run(&[("x", &input)]).unwrap()[0].to_vec_f32();
+            let actual = run(graph, input);
+            assert_eq!(actual.len(), expected.len());
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() <= 1e-6,
+                    "{kind}: {actual} != {expected}"
+                );
+            }
+        }
+
+        let oversized = make_graph(
+            "SVMRegressor",
+            DataType::Float32,
+            &[1 << 20, 32],
+            &[1 << 20, 1],
+            vec![
+                ("coefficients", Attribute::Floats(vec![1.0; 32])),
+                ("rho", Attribute::Floats(vec![0.0])),
+                ("support_vectors", Attribute::Floats(vec![0.0; 32 * 32])),
+                ("n_supports", Attribute::Int(32)),
+                ("kernel_type", Attribute::String("RBF".into())),
+                ("kernel_params", Attribute::Floats(vec![1.0, 0.0, 0.0])),
+            ],
+        );
+        let (runtime, _) = mock_runtime(QnnConfig::gpu(), false, false, false);
+        let error = crate::lowering::lower_graph_candidates(&runtime, &oversized, None)
+            .into_values()
+            .next()
+            .unwrap()
+            .expect_err("the RBF expansion exceeds QNN's support-response buffer capacity");
+        assert!(
+            error
+                .to_string()
+                .contains("32-bit support-response buffers"),
+            "{error}"
         );
     }
 

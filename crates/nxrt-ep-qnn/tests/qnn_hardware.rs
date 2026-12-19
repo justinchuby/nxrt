@@ -305,6 +305,58 @@ fn ml_linear_regressor_converts_and_runs_without_host_fallback_on_adreno() {
 }
 
 #[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_svm_rbf_converts_and_runs_without_host_fallback_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = add_val(&mut graph, "x", DataType::Float32, &[2, 2]);
+    let y = add_val(&mut graph, "y", DataType::Float32, &[2, 1]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "SVMRegressor", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    for (name, value) in [
+        ("coefficients", Attribute::Floats(vec![1.0, -0.5])),
+        ("rho", Attribute::Floats(vec![0.125])),
+        (
+            "support_vectors",
+            Attribute::Floats(vec![8192.0, 8192.0, 8194.0, 8192.0]),
+        ),
+        ("n_supports", Attribute::Int(2)),
+        ("kernel_type", Attribute::String("RBF".into())),
+        ("kernel_params", Attribute::Floats(vec![0.5, 0.0, 0.0])),
+    ] {
+        node.attributes.insert(name.into(), value);
+    }
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    let nodes = session.graph().nodes();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        compiled_qnn_backend(nodes.values().next().unwrap()),
+        Some(backend)
+    );
+    let x = Tensor::from_f32(&[2, 2], &[8193.0, 8192.0, 8192.0, 8192.0]).unwrap();
+    let output = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(output[0].shape, [2, 1]);
+    let expected = [0.5 * (-0.5f32).exp() + 0.125, 1.125 - 0.5 * (-2.0f32).exp()];
+    for (actual, expected) in output[0].to_vec_f32().into_iter().zip(expected) {
+        assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+    }
+}
+
+#[test]
 #[ignore = "requires Qualcomm QAIRT libraries and both HTP and Adreno GPU hardware"]
 fn ml_label_encoder_converts_and_runs_exact_int32_without_host_fallback() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
