@@ -54,6 +54,7 @@ pub struct AmdGpuExecutionProvider {
     swish_mul_module: OnceLock<Result<Arc<HipKernel>>>,
     q8_module: OnceLock<Result<Arc<HipKernel>>>,
     q5_module: OnceLock<Result<Arc<HipKernel>>>,
+    q5_four_rows_module: OnceLock<Option<Arc<HipKernel>>>,
     q4_k_module: OnceLock<Result<Arc<HipKernel>>>,
     q6_k_module: OnceLock<Result<Arc<HipKernel>>>,
     packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -101,6 +102,7 @@ impl AmdGpuExecutionProvider {
             swish_mul_module: OnceLock::new(),
             q8_module: OnceLock::new(),
             q5_module: OnceLock::new(),
+            q5_four_rows_module: OnceLock::new(),
             q4_k_module: OnceLock::new(),
             q6_k_module: OnceLock::new(),
             packed_rows_module: OnceLock::new(),
@@ -185,6 +187,31 @@ impl AmdGpuExecutionProvider {
                 }
             }
         }).clone()
+    }
+
+    fn q5_four_rows_kernel(&self) -> Option<Arc<HipKernel>> {
+        self.q5_four_rows_module
+            .get_or_init(|| {
+                match self.hip.wave_width() {
+                    Ok(64) => {}
+                    Ok(_) => return None,
+                    Err(error) => {
+                        tracing::warn!(%error, "AMD Q5_0 projection is using the stock kernel because HIP wave width could not be queried");
+                        return None;
+                    }
+                }
+                match self.compile_hip_kernel(
+                    crate::packed_projection::Q5_FOUR_ROWS_SOURCE,
+                    c"packed_projection_four_rows",
+                ) {
+                    Ok(kernel) => Some(kernel),
+                    Err(error) => {
+                        tracing::warn!(%error, "AMD Q5_0 projection is using the stock kernel because the optional gfx942 four-row module is unavailable");
+                        None
+                    }
+                }
+            })
+            .clone()
     }
 
     /// Opaque HIP stream handle borrowed for the lifetime of this provider.
@@ -928,6 +955,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                         self.hip_kernel(module, source, c"packed_projection")?,
                         self.device,
                         shapes,
+                        || self.q5_four_rows_kernel(),
                     )?))
                 }
                 PackedGeometry::GetRows(geometry) => Ok(Box::new(GetRows::new(
