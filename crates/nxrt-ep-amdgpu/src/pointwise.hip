@@ -45,14 +45,22 @@ extern "C" __global__ void pointwise(
       static_cast<float*>(output)[i] = static_cast<float>(static_cast<const long long*>(input)[i]);
       continue;
     }
-    if (kind == NXRT_ABS_F32 || kind == NXRT_SIGMOID_F32) {
+    if (kind == NXRT_ABS_F32 || kind == NXRT_SIGMOID_F32 || kind == NXRT_LOG_F32 ||
+        kind == NXRT_SQRT_F32) {
       const float x = static_cast<const float*>(input)[i];
-      static_cast<float*>(output)[i] = kind == NXRT_ABS_F32 ? absolute(x) : sigmoid(x);
+      static_cast<float*>(output)[i] = kind == NXRT_ABS_F32 ? absolute(x)
+                                    : kind == NXRT_SIGMOID_F32 ? sigmoid(x)
+                                    : kind == NXRT_LOG_F32 ? __builtin_logf(x)
+                                    : __builtin_sqrtf(x);
       continue;
     }
-    if (kind == NXRT_ABS_F64 || kind == NXRT_SIGMOID_F64) {
+    if (kind == NXRT_ABS_F64 || kind == NXRT_SIGMOID_F64 || kind == NXRT_LOG_F64 ||
+        kind == NXRT_SQRT_F64) {
       const double x = static_cast<const double*>(input)[i];
-      static_cast<double*>(output)[i] = kind == NXRT_ABS_F64 ? absolute(x) : sigmoid(x);
+      static_cast<double*>(output)[i] = kind == NXRT_ABS_F64 ? absolute(x)
+                                     : kind == NXRT_SIGMOID_F64 ? sigmoid(x)
+                                     : kind == NXRT_LOG_F64 ? __builtin_log(x)
+                                     : __builtin_sqrt(x);
       continue;
     }
     auto remaining = i;
@@ -71,23 +79,25 @@ extern "C" __global__ void pointwise(
     } else if (kind == NXRT_WHERE_F64) {
       select<double>(input, rhs, third, output, i, offset);
     } else if (kind == NXRT_ADD_F64 || kind == NXRT_DIV_F64 || kind == NXRT_SUB_F64 ||
-               kind == NXRT_LESS_F64) {
+               kind == NXRT_LESS_F64 || kind == NXRT_MUL_F64 || kind == NXRT_EQUAL_F64) {
       const double x = static_cast<const double*>(input)[offset[0]];
       const double y = static_cast<const double*>(rhs)[offset[1]];
-      if (kind == NXRT_LESS_F64) {
-        static_cast<unsigned char*>(output)[i] = x < y;
+      if (kind == NXRT_LESS_F64 || kind == NXRT_EQUAL_F64) {
+        static_cast<unsigned char*>(output)[i] = kind == NXRT_LESS_F64 ? x < y : x == y;
       } else {
         static_cast<double*>(output)[i] = kind == NXRT_ADD_F64 ? x + y
-                                        : kind == NXRT_SUB_F64 ? x - y : x / y;
+                                        : kind == NXRT_SUB_F64 ? x - y
+                                        : kind == NXRT_MUL_F64 ? x * y : x / y;
       }
     } else {
       const float x = static_cast<const float*>(input)[offset[0]];
       const float y = static_cast<const float*>(rhs)[offset[1]];
-      if (kind == NXRT_LESS_F32) {
-        static_cast<unsigned char*>(output)[i] = x < y;
+      if (kind == NXRT_LESS_F32 || kind == NXRT_EQUAL_F32) {
+        static_cast<unsigned char*>(output)[i] = kind == NXRT_LESS_F32 ? x < y : x == y;
       } else {
         static_cast<float*>(output)[i] = kind == NXRT_ADD_F32 ? x + y
-                                      : kind == NXRT_SUB_F32 ? x - y : x / y;
+                                      : kind == NXRT_SUB_F32 ? x - y
+                                      : kind == NXRT_MUL_F32 ? x * y : x / y;
       }
     }
   }

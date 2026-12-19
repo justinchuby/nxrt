@@ -18,10 +18,14 @@ pub(crate) enum Op {
     Cast,
     Add,
     Sub,
+    Mul,
     Div,
     Abs,
     Sigmoid,
+    Log,
+    Sqrt,
     Less,
+    Equal,
     Where,
 }
 
@@ -45,6 +49,14 @@ enum Kind {
     LessF64,
     WhereF32,
     WhereF64,
+    MulF32,
+    MulF64,
+    LogF32,
+    LogF64,
+    SqrtF32,
+    SqrtF64,
+    EqualF32,
+    EqualF64,
 }
 
 fn dense_add<T: PartialEq>(kind: &Kind, left: &[T], right: &[T]) -> bool {
@@ -74,6 +86,14 @@ pub(crate) static SOURCE: LazyLock<String> = LazyLock::new(|| {
         ("NXRT_LESS_F64", Kind::LessF64),
         ("NXRT_WHERE_F32", Kind::WhereF32),
         ("NXRT_WHERE_F64", Kind::WhereF64),
+        ("NXRT_MUL_F32", Kind::MulF32),
+        ("NXRT_MUL_F64", Kind::MulF64),
+        ("NXRT_LOG_F32", Kind::LogF32),
+        ("NXRT_LOG_F64", Kind::LogF64),
+        ("NXRT_SQRT_F32", Kind::SqrtF32),
+        ("NXRT_SQRT_F64", Kind::SqrtF64),
+        ("NXRT_EQUAL_F32", Kind::EqualF32),
+        ("NXRT_EQUAL_F64", Kind::EqualF64),
     ] {
         source.push_str(&format!("#define {name} {}\n", value as u32));
     }
@@ -93,10 +113,14 @@ fn named_op(node: &Node) -> Option<Op> {
         "Cast" => Op::Cast,
         "Add" => Op::Add,
         "Sub" => Op::Sub,
+        "Mul" => Op::Mul,
         "Div" => Op::Div,
         "Abs" => Op::Abs,
         "Sigmoid" => Op::Sigmoid,
+        "Log" => Op::Log,
+        "Sqrt" => Op::Sqrt,
         "Less" => Op::Less,
+        "Equal" => Op::Equal,
         "Where" => Op::Where,
         _ => return None,
     })
@@ -160,12 +184,20 @@ impl Op {
             (Self::Div, [Float64, Float64]) => (Kind::DivF64, Float64),
             (Self::Sub, [Float32, Float32]) => (Kind::SubF32, Float32),
             (Self::Sub, [Float64, Float64]) => (Kind::SubF64, Float64),
+            (Self::Mul, [Float32, Float32]) => (Kind::MulF32, Float32),
+            (Self::Mul, [Float64, Float64]) => (Kind::MulF64, Float64),
             (Self::Abs, [Float32]) => (Kind::AbsF32, Float32),
             (Self::Abs, [Float64]) => (Kind::AbsF64, Float64),
             (Self::Sigmoid, [Float32]) => (Kind::SigmoidF32, Float32),
             (Self::Sigmoid, [Float64]) => (Kind::SigmoidF64, Float64),
+            (Self::Log, [Float32]) => (Kind::LogF32, Float32),
+            (Self::Log, [Float64]) => (Kind::LogF64, Float64),
+            (Self::Sqrt, [Float32]) => (Kind::SqrtF32, Float32),
+            (Self::Sqrt, [Float64]) => (Kind::SqrtF64, Float64),
             (Self::Less, [Float32, Float32]) => (Kind::LessF32, Bool),
             (Self::Less, [Float64, Float64]) => (Kind::LessF64, Bool),
+            (Self::Equal, [Float32, Float32]) => (Kind::EqualF32, Bool),
+            (Self::Equal, [Float64, Float64]) => (Kind::EqualF64, Bool),
             (Self::Where, [Bool, Float32, Float32]) => (Kind::WhereF32, Float32),
             (Self::Where, [Bool, Float64, Float64]) => (Kind::WhereF64, Float64),
             (Self::Cast, _) => {
@@ -184,8 +216,8 @@ impl Op {
 
     fn arity(self) -> usize {
         match self {
-            Self::Cast | Self::Abs | Self::Sigmoid => 1,
-            Self::Add | Self::Sub | Self::Div | Self::Less => 2,
+            Self::Cast | Self::Abs | Self::Sigmoid | Self::Log | Self::Sqrt => 1,
+            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Less | Self::Equal => 2,
             Self::Where => 3,
         }
     }

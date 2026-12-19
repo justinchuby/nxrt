@@ -39,9 +39,10 @@ base-value addition, and final cast of converted Float64 regressors on-device.
 Standard opset-29 `Softmax` normalizes dense Float32 or Float64 tensors on
 the requested axis. Converted legacy tree `SOFTMAX` uses it after the required
 Float32 cast, without moving logits to Host.
-Standard opset-29 `Abs`, `Sigmoid`, `Sub`, `Less`, and `Where` also run on dense
-Float32 and Float64 data. They keep the converted legacy `LOGISTIC` score
-program on the device, including its Boolean selection.
+Standard opset-29 `Abs`, `Sigmoid`, `Sub`, `Mul`, `Log`, `Sqrt`, `Less`,
+`Equal`, and `Where` also run on dense Float32 and Float64 data. These
+keep the converted legacy `LOGISTIC` and `PROBIT` score programs on the
+device, including their Boolean selections.
 `Binarizer`, `Imputer`, `Normalizer`, and `Scaler` also run through HIPRTC,
 with Float32, Float64, Int32, and Int64 tensor inputs.
 Numeric `ai.onnx.ml::OneHotEncoder` uses the same input dtypes, writing Float32

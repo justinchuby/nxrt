@@ -941,6 +941,12 @@ fn ml_fp64_legacy_score_transforms_convert_and_run_without_host_fallback_on_rocm
             None,
             vec![0.5, 0.5, 0.0, masked_p, 1.0 - masked_p, 0.0],
         ),
+        (
+            "PROBIT",
+            [f64::from(0.5f32.next_up()), 0.25, 0.5, 0.75],
+            None,
+            vec![0.0, -0.674_574_2, 0.0, 0.674_574_2],
+        ),
     ] {
         let mut graph = graph.clone();
         let mut tree = tree.clone();
@@ -993,13 +999,13 @@ fn ml_fp64_legacy_score_transforms_convert_and_run_without_host_fallback_on_rocm
         let result = session.run(&[("x", &x)])?;
         let scores = result[0].to_vec_f32();
         assert_eq!(result[0].shape, [2, targets]);
-        assert_eq!(&scores[..targets], &expected[..targets], "{transform}");
-        for (&actual, want) in scores[targets..]
-            .iter()
-            .zip(expected[targets..].iter().copied())
-        {
+        for (index, (&actual, want)) in scores.iter().zip(expected).enumerate() {
             assert!(
-                (actual - want).abs() <= 1e-6,
+                if want == 0.0 || (index < targets && transform != "PROBIT") {
+                    actual.to_bits() == want.to_bits()
+                } else {
+                    (actual - want).abs() <= 1e-6
+                },
                 "{transform}: {actual} != {want}"
             );
         }
