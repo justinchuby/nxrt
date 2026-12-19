@@ -140,6 +140,72 @@ fn standard_opset_conversion_routes_legacy_matmul_to_the_rocm_plugin()
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_opset_conversion_routes_feature_extraction_to_the_rocm_plugin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([3]));
+    let indices = graph.create_named_value("indices", DataType::Int64, static_shape([2, 2]));
+    let y = graph.create_named_value("y", DataType::Float64, static_shape([1, 4]));
+    graph.add_input(x);
+    graph.add_input(indices);
+    graph.add_output(y);
+    let mut node = Node::new(
+        NodeId(0),
+        "ArrayFeatureExtractor",
+        vec![Some(x), Some(indices)],
+        vec![y],
+    );
+    node.set_domain("ai.onnx.ml");
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("compiled ROCm partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let bits = [
+        0x8000_0000_0000_0000u64,
+        0x7ff8_0000_0000_0042,
+        0x3ff0_0000_0000_0000,
+    ];
+    let input = Tensor::from_raw(
+        DataType::Float64,
+        vec![3],
+        &bits.map(u64::to_le_bytes).concat(),
+    )?;
+    let good = Tensor::from_i64(&[2, 2], &[1, 0, 1, 2])?;
+    let outputs = session.run(&[("x", &input), ("indices", &good)])?;
+    assert_eq!(outputs[0].shape, [1, 4]);
+    assert_eq!(
+        outputs[0].as_bytes(),
+        [bits[1], bits[0], bits[1], bits[2]]
+            .map(u64::to_le_bytes)
+            .concat()
+    );
+    let bad = Tensor::from_i64(&[2, 2], &[0, 1, -1, 2])?;
+    let error = session
+        .run(&[("x", &input), ("indices", &bad)])
+        .expect_err("indices must never wrap around the feature axis");
+    assert!(error.to_string().contains("outside 0..3"), "{error}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn ml_opset_conversion_routes_one_hot_to_the_rocm_plugin() -> Result<(), Box<dyn std::error::Error>>
 {
     let mut graph = Graph::new();

@@ -833,6 +833,9 @@ impl ExecutionProvider for CudaExecutionProvider {
                 (_, nxrt_ep_api::mean_variance_normalization::OP) => {
                     Some(vec![TensorLayout::contiguous()])
                 }
+                ("ai.onnx.ml", "ArrayFeatureExtractor") => {
+                    Some(vec![TensorLayout::contiguous(); 2])
+                }
                 _ => None,
             },
             output_layouts,

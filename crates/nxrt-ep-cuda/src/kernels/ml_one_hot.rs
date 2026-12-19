@@ -1,7 +1,4 @@
-use std::{
-    ffi::c_void,
-    sync::{Arc, Mutex},
-};
+use std::{ffi::c_void, sync::Arc};
 
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 use nxrt_ep_api::{CaptureSupport, EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
@@ -14,6 +11,8 @@ use nxrt_memory_api::MemoryRole;
 
 use crate::error::driver_err;
 use crate::runtime::{CudaRuntime, NativeDeviceAllocation, cuptr};
+
+use super::status_flag::StatusFlag;
 
 pub struct OneHotFactory(pub Arc<CudaRuntime>);
 
@@ -43,14 +42,7 @@ impl KernelFactory for OneHotFactory {
         unsafe { self.0.htod(&bytes, dictionary.ptr()) }?;
         let status = spec
             .requires_status()
-            .then(|| {
-                NativeDeviceAllocation::allocate(
-                    &self.0,
-                    size_of::<u32>(),
-                    MemoryRole::Workspace { step_scoped: false },
-                )
-                .map(Mutex::new)
-            })
+            .then(|| StatusFlag::new(&self.0))
             .transpose()?;
         Ok(Box::new(OneHot {
             runtime: self.0.clone(),
@@ -65,7 +57,7 @@ impl KernelFactory for OneHotFactory {
 struct OneHot {
     runtime: Arc<CudaRuntime>,
     dictionary: NativeDeviceAllocation,
-    status: Option<Mutex<NativeDeviceAllocation>>,
+    status: Option<StatusFlag>,
     entries: u64,
     width: u64,
 }
@@ -109,49 +101,39 @@ impl Kernel for OneHot {
         let function = self
             .runtime
             .nvrtc_function("ml_one_hot", SOURCE, "ml_one_hot")?;
-        let flag = self
-            .status
-            .as_ref()
-            .map(|status| {
-                status.lock().map_err(|_| {
-                    EpError::KernelFailed(
-                        "CUDA OneHotEncoder: status lock was poisoned; rebuild the session".into(),
-                    )
-                })
-            })
-            .transpose()?;
-        let mut status_bytes = [0; size_of::<u32>()];
-        let status = flag.as_ref().map_or(0, |flag| flag.ptr());
-        if flag.is_some() {
-            // SAFETY: the locked allocation is live, exclusive, and exactly one u32.
-            unsafe { self.runtime.htod(&status_bytes, status) }?;
-        }
         let stream = self.runtime.stream();
-        let mut launch = stream.launch_builder(&function);
-        launch
-            .arg(&src)
-            .arg(&dst)
-            .arg(&table)
-            .arg(&elements)
-            .arg(&self.entries)
-            .arg(&self.width)
-            .arg(&dtype)
-            .arg(&status);
-        // SAFETY: the ABI matches the shared kernel and the validated disjoint views
-        // and immutable dictionary remain borrowed through synchronization.
-        unsafe {
-            launch.launch(LaunchConfig {
-                grid_dim: (blocks, 1, 1),
-                block_dim: (threads, 1, 1),
-                shared_mem_bytes: 0,
-            })
+        let dispatch = |status| {
+            let mut launch = stream.launch_builder(&function);
+            launch
+                .arg(&src)
+                .arg(&dst)
+                .arg(&table)
+                .arg(&elements)
+                .arg(&self.entries)
+                .arg(&self.width)
+                .arg(&dtype)
+                .arg(&status);
+            // SAFETY: the ABI matches and the validated disjoint views, dictionary,
+            // and optional locked flag remain borrowed through synchronization.
+            unsafe {
+                launch.launch(LaunchConfig {
+                    grid_dim: (blocks, 1, 1),
+                    block_dim: (threads, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(|error| driver_err("launch CUDA OneHotEncoder", error))?;
+            Ok(())
+        };
+        if let Some(flag) = &self.status {
+            check_device_unknown_category(flag.detect(
+                &self.runtime,
+                "CUDA OneHotEncoder",
+                dispatch,
+            )?)
+        } else {
+            dispatch(0)?;
+            self.runtime.synchronize()
         }
-        .map_err(|error| driver_err("launch CUDA OneHotEncoder", error))?;
-        self.runtime.synchronize()?;
-        if flag.is_some() {
-            // SAFETY: synchronization completed, and the locked flag remains live.
-            unsafe { self.runtime.dtoh(&mut status_bytes, status) }?;
-        }
-        check_device_unknown_category(u32::from_ne_bytes(status_bytes) != 0)
     }
 }

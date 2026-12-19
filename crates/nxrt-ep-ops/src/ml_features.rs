@@ -9,6 +9,8 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::{DataType, Node, Shape, checked_numel};
 
+pub mod device;
+
 pub const VECTOR_DTYPES: &[DataType] = &[
     DataType::Float32,
     DataType::Float64,

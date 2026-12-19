@@ -39,6 +39,9 @@ with Float32, Float64, Int32, and Int64 tensor inputs.
 Numeric `ai.onnx.ml::OneHotEncoder` uses the same input dtypes, writing Float32
 rows on-device after uploading the category table. `zeros=0` reads back only
 a status flag to report unknown categories.
+`ai.onnx.ml::ArrayFeatureExtractor` selects fixed-width numeric features
+directly from device buffers. It reads back only a status flag for invalid
+Int64 indices, which must be nonnegative and within the feature axis.
 The strict dynamic AMD Device plugin can fuse a closed opset-29 rotary phase
 into one HIP dispatch when both cosine and sine are used. It accepts rank-2
 INT64 positions with symbolic batch/sequence and a dense FP32 frequency

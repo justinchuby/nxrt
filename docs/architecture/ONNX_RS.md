@@ -1069,6 +1069,9 @@ zero-based selection) and `FeatureVectorizer` (declared-width concatenation,
 truncation, and zero padding). CPU supports managed string feature extraction
 and Float64 vectorizer input; the Drift paths claim fixed-width numeric
 extraction and Float32, Int32, or Int64 vectorization.
+CUDA and ROCm also execute fixed-width numeric `ArrayFeatureExtractor` with
+device-resident Int64 indices. They preserve the selected bits and read back
+only a scalar validation status for invalid indices.
 Native CPU also executes ML opset-1 `CategoryMapper` in both Int64/String
 directions and `OneHotEncoder` on String, Int32, Int64, Float32, and Float64
 inputs. Numeric `OneHotEncoder` truncates in-range floats to Int64 category

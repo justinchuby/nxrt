@@ -46,20 +46,23 @@ pub(crate) fn validate_bindings(
         )));
     }
     let elements = input.validate()?;
-    output.validate()?;
-    if elements != 0 {
-        let src = input.data_ptr::<u8>().addr();
-        let dst = output.data_ptr_mut::<u8>().addr();
-        let overlap = if src <= dst {
+    let out_elements = output.validate()?;
+    let src = input.data_ptr::<u8>().addr();
+    let dst = output.data_ptr_mut::<u8>().addr();
+    let overlap = elements != 0
+        && out_elements != 0
+        && if src <= dst {
             dst - src < input.byte_size()
         } else {
             src - dst < output.byte_size()
         };
-        if overlap || !src.is_multiple_of(in_width) || !dst.is_multiple_of(out_width) {
-            return Err(error(
-                "bind disjoint, element-aligned input and output storage",
-            ));
-        }
+    if overlap
+        || (elements != 0 && !src.is_multiple_of(in_width))
+        || (out_elements != 0 && !dst.is_multiple_of(out_width))
+    {
+        return Err(error(
+            "bind disjoint, element-aligned input and output storage",
+        ));
     }
     Ok(elements)
 }

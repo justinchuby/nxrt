@@ -32,6 +32,65 @@ use nxrt_loader::Model;
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn array_feature_extractor_ml5_cuda_keeps_bits_and_checks_flat_indices() {
+    let ep = common::require_cuda();
+    let bits = [
+        0x8000_0000_0000_0000u64,
+        0x7ff8_0000_0000_0042,
+        0x3ff0_0000_0000_0000,
+    ];
+    let selected = common::run_cuda(
+        &ep,
+        "ArrayFeatureExtractor",
+        "ai.onnx.ml",
+        5,
+        &[
+            common::input(DataType::Float64, &[3], &bits),
+            common::input(DataType::Int64, &[2, 2], &[1i64, 0, 1, 2]),
+        ],
+        &[(DataType::Float64, vec![1, 4])],
+        &[],
+    );
+    assert_eq!(
+        selected,
+        [common::raw(&[bits[1], bits[0], bits[1], bits[2]])]
+    );
+
+    let selected = common::run_cuda(
+        &ep,
+        "ArrayFeatureExtractor",
+        "ai.onnx.ml",
+        5,
+        &[
+            common::input(DataType::Int32, &[2, 3], &[10i32, 11, 12, 20, 21, 22]),
+            common::input(DataType::Int64, &[2], &[2i64, 0]),
+        ],
+        &[(DataType::Int32, vec![2, 2])],
+        &[],
+    );
+    assert_eq!(selected, [common::raw(&[12i32, 10, 22, 20])]);
+
+    let error = common::try_run_cuda(
+        &ep,
+        "ArrayFeatureExtractor",
+        "ai.onnx.ml",
+        5,
+        &[
+            common::input(DataType::Int32, &[0, 3], &[] as &[i32]),
+            common::input(DataType::Int64, &[2], &[-1i64, 3]),
+        ],
+        &[(DataType::Int32, vec![0, 2])],
+        &[],
+    )
+    .expect_err("indices must still be checked when no feature rows are copied");
+    assert!(error.to_string().contains("outside 0..3"), "{error}");
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn one_hot_encoder_ml5_cuda_preserves_category_keys_and_writes_complete_rows() {
     let ep = common::require_cuda();
     let edge = 9_223_372_036_854_775_808.0f64;
