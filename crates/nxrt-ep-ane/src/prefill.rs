@@ -905,7 +905,7 @@ impl Region {
                 g.placeholder([rows, width], ane::DataType::Float16)
                     .map_err(error)
             };
-            let y = match &constants {
+            let mut y = match &constants {
                 Constants::Linear(weights) => weights
                     .iter()
                     .enumerate()
@@ -962,17 +962,19 @@ impl Region {
                 }
             };
             if let Some(mid) = handoff {
-                return pipeline::compile(&g, x, mid, y[0], rows, counters);
+                y.push(mid);
             }
             feeds.push(x);
             outputs.push(y);
         }
-        let compile = |range: std::ops::Range<usize>| -> Result<Vec<ane::Executable>> {
+        let compile = |range: std::ops::Range<usize>,
+                       desc: Option<&ane::CompilationDescriptor>|
+         -> Result<Vec<ane::Executable>> {
             let targets: Vec<_> = outputs
                 .iter()
                 .map(|out| (&out[range.clone()], [].as_slice()))
                 .collect();
-            let programs = g.compile_shared(&targets, None).map_err(|e| {
+            let programs = g.compile_shared(&targets, desc).map_err(|e| {
                 let action = if program_capacity_error(&e) {
                     counters.program_denials.fetch_add(1, Ordering::Relaxed);
                     "insufficient ANE program resources. Reduce resident regions or release competing programs and retry"
@@ -996,17 +998,27 @@ impl Region {
         // MIL compilation walks only the dependencies of each target set.
         // The input is shared read-only, each weight belongs to one set.
         let count = physical.len();
-        let cut = match schedule {
-            Some(parallel::Schedule::Outputs(cut)) => cut,
-            _ => count,
+        // Pipelined banks append their private activation after the public
+        // outputs. Only the producer exports FP16. Each stage shares one
+        // set of constants across all its procedures.
+        let (programs, peers, cut) = match schedule {
+            Some(parallel::Schedule::Pipeline) => {
+                let desc = ane::CompilationDescriptor {
+                    output_types: Some(vec![ane::DataType::Float16]),
+                    ..Default::default()
+                };
+                (
+                    compile(count..count + 1, Some(&desc))?,
+                    compile(0..count, None)?,
+                    0,
+                )
+            }
+            Some(parallel::Schedule::Outputs(cut)) => {
+                (compile(0..cut, None)?, compile(cut..count, None)?, cut)
+            }
+            None => (compile(0..count, None)?, Vec::new(), count),
         };
-        let programs = compile(0..cut)?;
-        let mut peers = if cut < count {
-            compile(cut..count)?
-        } else {
-            Vec::new()
-        }
-        .into_iter();
+        let mut peers = peers.into_iter();
         programs
             .into_iter()
             .zip(feeds)
@@ -1017,6 +1029,7 @@ impl Region {
                 let peer = peers.next();
                 let outputs = ys
                     .into_iter()
+                    .take(count)
                     .enumerate()
                     .map(|(i, y)| {
                         let owner = if i < cut {
@@ -1131,7 +1144,11 @@ impl SharedProgram {
                         )
                     }
                     parallel::Schedule::Pipeline => {
-                        let buffers = [surface(2, spec, None)?, surface(3, spec, None)?];
+                        let full = |lane| match &compiled.first()?.path {
+                            Path::Pipeline(pipe) => Some(pipe.buffer(lane)),
+                            _ => None,
+                        };
+                        let buffers = [surface(2, spec, full(0))?, surface(3, spec, full(1))?];
                         Path::Pipeline(pipeline::Pipeline::bind(
                             procedure,
                             peer,
@@ -1827,20 +1844,20 @@ impl Kernel for Projection {
             .get()
             .map(|t| &t[usize::from(r.rows == 1)]);
         let mut start = 0;
-        let (mut counts, _) = shared.exact_prefill.map_or_else(
-            || tiles::schedule(r.rows, shared.tile, shared.decode),
-            |shapes| shapes.schedule(r.rows),
-        );
-        // A pipeline compiles a single full-width procedure. A later
-        // specialization of the same bank may need a padded last tile.
-        if programs.len() == 1 {
-            counts[0] = r.rows.div_ceil(shared.tile);
-        }
-        for p in programs
+        let counts = if matches!(programs.first().map(|p| &p.path), Some(Path::Pipeline(_))) {
+            pipeline::schedule(r, shared.tile).0
+        } else if let Some(shapes) = shared.exact_prefill {
+            shapes.schedule(r.rows).0
+        } else {
+            tiles::schedule(r.rows, shared.tile, shared.decode).0
+        };
+        let mut schedule = programs
             .iter()
             .zip(counts)
             .flat_map(|(p, n)| std::iter::repeat_n(p, n))
-        {
+            .enumerate()
+            .peekable();
+        while let Some((index, p)) = schedule.next() {
             let count = (r.rows - start).min(p.procedure.width);
             let values = count * r.k;
             let input_begin = timing.map(|_| std::time::Instant::now());
@@ -1852,7 +1869,7 @@ impl Kernel for Projection {
             } else {
                 None
             };
-            let stage = |start: usize| -> Result<()> {
+            let stage = |p: &Program, start: usize| -> Result<()> {
                 let count = (r.rows - start).min(p.procedure.width);
                 let values = count * r.k;
                 let src = match staged_attention {
@@ -1896,7 +1913,13 @@ impl Kernel for Projection {
             let run_begin = if let Path::Pipeline(pipe) = &p.path {
                 // Staging of the next tile overlaps the preceding down
                 // projection and is included in the pipeline wall time.
-                pipe.step(p, stage, start, r.rows, &self.counters)?;
+                pipe.step(
+                    (index, p),
+                    schedule.peek().map(|&(_, next)| next),
+                    stage,
+                    start,
+                    &self.counters,
+                )?;
                 input_begin
             } else {
                 if direct_bytes.is_some() {
@@ -1905,7 +1928,7 @@ impl Kernel for Projection {
                         .attention_calls
                         .fetch_add(1, Ordering::Relaxed);
                 } else {
-                    stage(start)?;
+                    stage(p, start)?;
                 }
                 let begin = timing.map(|_| std::time::Instant::now());
                 p.run().map_err(|e| {
@@ -2887,7 +2910,8 @@ mod tests {
         let counters = Arc::<Counters>::default();
         assert!(counters.timings().is_none());
         counters.enable_timing();
-        for rows in [32, 1, 33, 65, 31, 34, 1, 128, 129, 182, 257] {
+        let lengths = [32, 1, 33, 65, 31, 34, 1, 128, 129, 182, 257];
+        for rows in lengths {
             let region = Region {
                 rows,
                 k: K,
@@ -2964,8 +2988,24 @@ mod tests {
         let guard = shared.programs.lock(false).unwrap();
         let programs = guard.value.as_ref().unwrap();
         if pipeline {
-            assert_eq!(programs.len(), 1);
+            assert_eq!(programs.len(), 4);
             assert_eq!(counters.pipeline_pairs(), 8);
+            let full = &programs[0];
+            let Path::Pipeline(pipe) = &full.path else {
+                panic!("expected a pipelined SwiGLU bank");
+            };
+            assert_eq!(
+                counters.surface_bytes().0,
+                full.input.allocation_size()
+                    + full.outputs[0].allocation_size()
+                    + 2 * pipe.buffer(0).allocation_size(),
+                "narrow procedures must reuse both FP16 handoffs and F32 boundaries"
+            );
+            let padded: usize = lengths
+                .into_iter()
+                .map(|rows| executed_rows(rows, 128, false) - rows)
+                .sum();
+            assert_eq!(counters.padding_rows(), 2 * padded);
             assert_eq!(counters.snapshot(), (2, 60, 1786));
             assert_eq!(counters.staged_bytes(), 893 * K * (8 + 4));
             return Ok(());

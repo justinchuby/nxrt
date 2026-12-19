@@ -6,21 +6,17 @@ use parallel::{Branch, Dispatch, Worker};
 
 impl Profile {
     pub(super) fn pipeline_fits(self, r: &Region) -> bool {
-        let (h, up) = match r.op {
+        let h = match r.op {
             Operation::Activated {
                 hidden: Some(h), ..
-            } => (h, r.k),
+            } => h,
             // Keep one program for all decode widths and for contractions
             // spanning more than one private hidden bank.
-            Operation::SwiGlu { hidden, .. } if hidden <= MAX_CHANNELS && !self.decode(r) => {
-                (hidden, 2 * r.k)
-            }
+            Operation::SwiGlu { hidden, .. } if hidden <= MAX_CHANNELS && !self.decode(r) => hidden,
             _ => return false,
         };
         let tile = self.tile_rows.get();
         if r.rows <= tile
-            // Tail padding must cost no more rows than the unsplit bank.
-            || r.rows.checked_next_multiple_of(tile).is_none_or(|padded| padded != executed_rows(r.rows, tile, false))
             || self.exact_prefill.is_some()
             || !r
                 .n
@@ -28,49 +24,42 @@ impl Profile {
         {
             return false;
         }
-        let tiles = r.rows.div_ceil(tile) as f64;
         let stride = ane::DataType::Float16.aligned_row_stride(h);
-        let bytes = tile as f64 * stride as f64 * 4.;
-        let saved = 2. * tile as f64 * h as f64 * up.min(r.n) as f64 / (self.ane_gflops * 1000.);
-        // Charge a full write and read at the host staging rate plus one
-        // additional launch per tile. The first and last stages cannot overlap.
-        bytes <= self.max_program_bytes as f64
-            && (tiles - 1.) * saved
-                > tiles * (self.dispatch_us + bytes / (self.staging_gb_s * 1000.))
+        let bytes_per_row = stride as f64 * 4.;
+        if tile as f64 * bytes_per_row > self.max_program_bytes as f64 {
+            return false;
+        }
+
+        let (_, padding, overlap) = schedule(r, tile);
+        let saved = 2. * h as f64 * overlap as f64 / (self.ane_gflops * 1000.);
+        let staging = (r.rows + padding) as f64 * bytes_per_row / (self.staging_gb_s * 1000.);
+        saved > r.rows.div_ceil(tile) as f64 * self.dispatch_us + staging
     }
 }
 
-pub(super) fn compile(
-    g: &ane::Graph,
-    x: ane::Tensor,
-    y: ane::Tensor,
-    out: ane::Tensor,
-    width: usize,
-    counters: &Counters,
-) -> Result<Vec<Arc<Procedure>>> {
-    let desc = ane::CompilationDescriptor {
-        output_types: Some(vec![ane::DataType::Float16]),
-        ..Default::default()
+// Each consumer overlaps only the next producer. Price the same
+// descending widths used at dispatch, without walking every tile.
+// The hidden dimension is a common factor for both stages.
+pub(super) fn schedule(r: &Region, tile: usize) -> (tiles::Counts, usize, u128) {
+    let up = if matches!(r.op, Operation::SwiGlu { .. }) {
+        2 * r.k
+    } else {
+        r.k
     };
-    let failure = |e: ane::Error| {
-        if program_capacity_error(&e) {
-            counters.program_denials.fetch_add(1, Ordering::Relaxed);
+    tiles::schedule_by(r.rows, tile, false, |counts| {
+        let mut previous = 0u128;
+        let mut overlap = 0;
+        for (width, count) in procedure_widths(tile, false).zip(counts) {
+            if count == 0 {
+                continue;
+            }
+            let producer = width as u128 * up as u128;
+            let consumer = width as u128 * r.n as u128;
+            overlap += previous.min(producer) + (count - 1) as u128 * consumer.min(producer);
+            previous = consumer;
         }
-        error(format!(
-            "compiling pipelined ANE projections at {width} rows: {e}. Reduce the parallel projection budget or tile width"
-        ))
-    };
-    let executable = g.compile(&[y], &[], Some(&desc)).map_err(failure)?;
-    let peer = g.compile(&[out], &[], None).map_err(failure)?;
-    let input = executable.input(x).map_err(error)?.clone();
-    let output = peer.output(out).map_err(error)?.clone();
-    Ok(vec![Arc::new(Procedure {
-        width,
-        executable,
-        peer: Some(peer),
-        input,
-        outputs: Box::new([output]),
-    })])
+        overlap
+    })
 }
 
 pub(super) struct Pipeline {
@@ -105,35 +94,42 @@ impl Pipeline {
         Ok(Self { down, worker })
     }
 
+    pub(super) fn buffer(&self, lane: usize) -> &ane::TensorData {
+        &self.down[lane].input
+    }
+
     pub(super) fn step(
         &self,
-        p: &Program,
-        stage: impl Fn(usize) -> Result<()>,
+        (index, current): (usize, &Program),
+        next: Option<&Program>,
+        stage: impl Fn(&Program, usize) -> Result<()>,
         start: usize,
-        total: usize,
         counters: &Counters,
     ) -> Result<()> {
-        let rows = p.procedure.width;
-        let lane = (start / rows) % 2;
-        let up = |index: usize, offset: usize| -> Result<()> {
-            stage(offset)?;
-            parallel::run(
-                &p.procedure.executable,
-                &p.input,
-                std::slice::from_ref(&self.down[index].input),
-            )?;
+        // Alternate by invocation, not row offset. Adjacent procedures
+        // may have different widths and alias the same two backing stores.
+        let lane = index % 2;
+        let up = |p: &Program, dst: &ane::TensorData, offset: usize| -> Result<()> {
+            stage(p, offset)?;
+            parallel::run(&p.procedure.executable, &p.input, std::slice::from_ref(dst))?;
             counters.calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         };
         if start == 0 {
-            up(lane, start)?;
+            up(current, self.buffer(lane), start)?;
         }
-        let next = start + rows;
-        if next < total {
+        if let Some(next) = next {
+            let Path::Pipeline(peer) = &next.path else {
+                return Err(error(
+                    "inconsistent ANE pipeline procedures. Recompile the projection bank",
+                ));
+            };
             self.worker
                 .lock()
                 .map_err(|_| error("ANE pipeline worker poisoned. Reload the session"))?
-                .join(&self.down[lane], || up(1 - lane, next))?;
+                .join(&self.down[lane], || {
+                    up(next, peer.buffer(1 - lane), start + current.procedure.width)
+                })?;
             counters.pipeline_pairs.fetch_add(1, Ordering::Relaxed);
         } else {
             self.down[lane].run()?;
@@ -190,10 +186,22 @@ mod tests {
             }
             .pipeline_fits(&r)
         );
-        for rows in [1, 128, 257] {
+        for rows in [1, 128, 129] {
             r.rows = rows;
             assert!(!profile.pipeline_fits(&r));
         }
+        // 128 + 96 + 64 hides more work than 128 + 128 + 32
+        // at the same total padding and launch count.
+        r.rows = 257;
+        let (counts, padding, overlap) = schedule(&r, 128);
+        assert_eq!(counts, [1, 1, 1, 0, 0]);
+        assert_eq!(padding, 31);
+        assert_eq!(overlap, 224 * r.n as u128);
+        assert!(profile.pipeline_fits(&r));
+        // A narrow tail can overlap the preceding consumer without
+        // paying for another full-width tile.
+        r.rows = 449;
+        assert!(profile.pipeline_fits(&r));
         r.rows = 511;
         assert!(profile.pipeline_fits(&r));
         r.rows = 512;
