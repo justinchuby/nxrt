@@ -888,6 +888,8 @@ pub fn lower_graph_candidates(
             ml_linear::lower(runtime, graph, node)
         } else if ml_linear_classifier::matches(node) {
             ml_linear_classifier::lower(runtime, graph, node)
+        } else if ml_label_encoder::matches(node) {
+            ml_label_encoder::lower(runtime, graph, node)
         } else if nxrt_ep_ops::ml_features::device::matches_extractor(node) {
             ml_feature_extractor::lower(runtime, graph, node, resolver)
         } else if nxrt_ep_ops::ml_features::device::matches_vectorizer(node) {
@@ -926,10 +928,6 @@ pub fn lower_standard_node(
     } else {
         node.name.clone()
     };
-
-    if domain == "ai.onnx.ml" && op == "LabelEncoder" {
-        return ml_label_encoder::lower(backend, graph, node);
-    }
 
     // Explicitly reject Microsoft contrib ops per architectural contract.
     if domain == "com.microsoft" && matches!(op, "MatMulNBits" | "GroupQueryAttention") {

@@ -1192,10 +1192,12 @@ These paths reject uncalibrated one-margin `PROBIT` rather than returning an
 undefined binary score pair.
 Drift supports numerical label tables with 32-bit or 64-bit keys and values. CUDA and ROCm use the same
 device-side lookup for 16-, 32-, and 64-bit numeric tables. QNN lowers static
-tables of up to 32 distinct keys: Int32 on both backends, and Int64 keys and
-values on Adreno, subject to backend validation. Wide values are gathered
-from an Int64 table using Int32 row indices. Other lookup types are not
-claimed by QNN. These execution capabilities are independent of the
+tables of up to 32 distinct keys: Int32 on both backends, Int16/Int64 on Adreno,
+and Float32 on Adreno in user-provided precision mode, subject to backend
+validation. Float32 keys use the canonical NaN rule and cannot include zero
+or subnormal values, since device comparisons can flush subnormals. Non-Int32
+values are gathered from their original dtype using Int32 row indices.
+These execution capabilities are independent of the
 ability to convert the ML opset import.
 ANE lowers bounded, static FP16 `TreeEnsemble-5` forests with multiple trees
 and targets for `SUM`, `MIN`, and `MAX`. It merges roots in their declared

@@ -951,6 +951,12 @@ unsafe extern "C" fn mock_graph_execute(
 
     let mut load = |name: &str, bytes: &[u8], dtype, dims: &[u32], rec| {
         let integers = match dtype {
+            QNN_DATATYPE_INT_16 => Some(
+                bytes
+                    .chunks_exact(2)
+                    .map(|c| i64::from(i16::from_le_bytes(c.try_into().unwrap())))
+                    .collect(),
+            ),
             QNN_DATATYPE_INT_32 => Some(
                 bytes
                     .chunks_exact(4)
@@ -1471,10 +1477,21 @@ unsafe extern "C" fn mock_graph_execute(
                 .to_string_lossy()
                 .into_owned();
             let bytes = if let Some(vals) = int_values.get(&name)
-                && matches!(v1.dataType, QNN_DATATYPE_INT_32 | QNN_DATATYPE_INT_64)
-            {
+                && matches!(
+                    v1.dataType,
+                    QNN_DATATYPE_INT_16 | QNN_DATATYPE_INT_32 | QNN_DATATYPE_INT_64
+                ) {
                 if v1.dataType == QNN_DATATYPE_INT_64 {
                     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+                } else if v1.dataType == QNN_DATATYPE_INT_16 {
+                    let mut bytes = Vec::new();
+                    for &value in vals {
+                        let Ok(value) = i16::try_from(value) else {
+                            return MOCK_ERR_INVALID_ARG;
+                        };
+                        bytes.extend(value.to_le_bytes());
+                    }
+                    bytes
                 } else {
                     let mut bytes = Vec::new();
                     for &value in vals {
@@ -3515,6 +3532,132 @@ mod tests {
                 .contains("32-bit support-response buffers"),
             "{error}"
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_label_encoder_preserves_packed_labels_and_safe_float_keys_on_adreno() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let make_graph =
+            |key_dtype, value_dtype, keys: &[u8], values: &[u8], default: &[u8], entries| {
+                let mut graph = Graph::new();
+                graph.set_opset_import("ai.onnx.ml", 4);
+                let x = add_val(&mut graph, "x", key_dtype, &[6]);
+                let y = add_val(&mut graph, "y", value_dtype, &[6]);
+                graph.set_inputs(vec![x]);
+                graph.set_outputs(vec![y]);
+                let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+                node.set_domain("ai.onnx.ml");
+                for (name, dtype, bytes, count) in [
+                    ("keys_tensor", key_dtype, keys, entries),
+                    ("values_tensor", value_dtype, values, entries),
+                    ("default_tensor", value_dtype, default, 1),
+                ] {
+                    node.attributes.insert(
+                        name.into(),
+                        Attribute::Tensor(TensorData::from_raw(dtype, vec![count], bytes.to_vec())),
+                    );
+                }
+                graph.insert_node(node);
+                graph
+            };
+        let run = |graph, dtype, bytes: &[u8]| {
+            let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            let nodes = session.graph().nodes();
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(
+                crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+                Some(QnnBackendKind::Gpu)
+            );
+            let input = Tensor::from_raw(dtype, vec![6], bytes).unwrap();
+            let result = session.run(&[("x", &input)]).unwrap();
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+            result[0].as_bytes().to_vec()
+        };
+
+        let labels = [0x8000_0000u32, 0x7fc0_0042, 0x7f7f_ffff];
+        let fallback = 1.25f32.to_bits();
+        let graph = make_graph(
+            DataType::Int16,
+            DataType::Float32,
+            &[i16::MIN, -1, i16::MAX].map(i16::to_le_bytes).concat(),
+            &labels.map(u32::to_le_bytes).concat(),
+            &fallback.to_le_bytes(),
+            3,
+        );
+        let x = [i16::MIN, -1, 0, i16::MAX, 1, i16::MIN]
+            .map(i16::to_le_bytes)
+            .concat();
+        let expected = [
+            labels[0], labels[1], fallback, labels[2], fallback, labels[0],
+        ];
+        assert_eq!(
+            run(graph, DataType::Int16, &x),
+            expected.map(u32::to_le_bytes).concat()
+        );
+
+        let key = [1.0f32, 1.0f32.next_up(), f32::NAN, f32::NEG_INFINITY];
+        let values = [1i16, -4, i16::MIN, i16::MAX];
+        let fallback = -31i16;
+        let floats = [
+            key[0],
+            key[1],
+            f32::from_bits(1),
+            f32::from_bits(0xffc0_0042),
+            key[3],
+            -0.0,
+        ];
+        let graph = make_graph(
+            DataType::Float32,
+            DataType::Int16,
+            &key.map(f32::to_le_bytes).concat(),
+            &values.map(i16::to_le_bytes).concat(),
+            &fallback.to_le_bytes(),
+            4,
+        );
+        let actual = run(
+            graph,
+            DataType::Float32,
+            &floats.map(f32::to_le_bytes).concat(),
+        );
+        assert_eq!(
+            actual,
+            [
+                values[0], values[1], fallback, values[2], values[3], fallback
+            ]
+            .map(i16::to_le_bytes)
+            .concat()
+        );
+
+        for unsafe_key in [0.0f32, f32::from_bits(1)] {
+            let mut graph = make_graph(
+                DataType::Float32,
+                DataType::Int16,
+                &unsafe_key.to_le_bytes(),
+                &1i16.to_le_bytes(),
+                &fallback.to_le_bytes(),
+                1,
+            );
+            graph.set_opset_import("ai.onnx.ml", 5);
+            let (runtime, _) = mock_runtime(QnnConfig::gpu(), false, false, false);
+            let error = crate::lowering::lower_graph_candidates(&runtime, &graph, None)
+                .into_values()
+                .next()
+                .unwrap()
+                .expect_err("unsafe float lookup keys");
+            assert!(error.to_string().contains("zero or subnormal"), "{error}");
+        }
     }
 
     #[test]

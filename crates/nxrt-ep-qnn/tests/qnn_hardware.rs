@@ -644,6 +644,85 @@ fn ml_svm_rbf_converts_and_runs_without_host_fallback_on_adreno() {
 
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_label_encoder_matches_canonical_float_keys_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 4);
+    let x = add_val(&mut graph, "x", DataType::Float32, &[6]);
+    let y = add_val(&mut graph, "y", DataType::Int16, &[6]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    let keys = [1.0f32, 1.0f32.next_up(), f32::NAN, f32::NEG_INFINITY];
+    let values = [1i16, -4, i16::MIN, i16::MAX];
+    for (attr, dtype, dims, bytes) in [
+        (
+            "keys_tensor",
+            DataType::Float32,
+            vec![4],
+            keys.map(f32::to_le_bytes).concat(),
+        ),
+        (
+            "values_tensor",
+            DataType::Int16,
+            vec![4],
+            values.map(i16::to_le_bytes).concat(),
+        ),
+        (
+            "default_tensor",
+            DataType::Int16,
+            vec![1],
+            (-31i16).to_le_bytes().to_vec(),
+        ),
+    ] {
+        node.attributes.insert(
+            attr.into(),
+            Attribute::Tensor(TensorData::from_raw(dtype, dims, bytes)),
+        );
+    }
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let nodes = session.graph().nodes();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        compiled_qnn_backend(nodes.values().next().unwrap()),
+        Some(backend)
+    );
+    let x = Tensor::from_f32(
+        &[6],
+        &[
+            keys[0],
+            keys[1],
+            f32::from_bits(1),
+            f32::from_bits(0xffc0_0042),
+            keys[3],
+            -0.0,
+        ],
+    )
+    .unwrap();
+    let output = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(
+        output[0].as_bytes(),
+        [values[0], values[1], -31, values[2], values[3], -31]
+            .map(i16::to_le_bytes)
+            .concat(),
+    );
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
 fn ml_label_encoder_converts_exact_int64_on_adreno() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::{InferenceSession, Tensor};
