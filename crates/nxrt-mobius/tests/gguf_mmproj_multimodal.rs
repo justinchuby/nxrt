@@ -2250,57 +2250,93 @@ fn original_vision_ane_matches_native_cpu() {
             .run(&[("pixel_values", &input)])
             .unwrap();
         let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
-        let ep = MixedPrecisionProvider::new(
-            cpu,
-            Profile {
-                tile_rows: NonZeroUsize::new(768).unwrap(),
-                exact_prefill: None,
-                min_rows: NonZeroUsize::new(2).unwrap(),
-                linear_prefill: true,
-                host_gflops: 500.,
-                host_multi_gflops: 1000.,
-                host_gemv_gflops: 60.,
-                ane_gflops: 5000.,
-                ane_gemv_gflops: 250.,
-                dispatch_us: 160.,
-                staging_gb_s: 20.,
-                max_program_bytes: 128 << 20,
-            },
-        )
-        .unwrap();
-        let counters = ep.counters();
-        let mut session = builder().execution_provider(Arc::new(ep)).build().unwrap();
         let expected = reference[0].to_vec_f32();
-        for run in 0..4 {
-            let start = Instant::now();
-            let out = session.run(&[("pixel_values", &input)]).unwrap();
-            let elapsed = start.elapsed();
-            assert_eq!(out[0].shape, reference[0].shape);
-            let actual = out[0].to_vec_f32();
-            let dot = |a: &[f32], b: &[f32]| {
-                a.iter()
-                    .zip(b)
-                    .map(|(&x, &y)| f64::from(x) * f64::from(y))
-                    .sum::<f64>()
+        let mut serial_output = None;
+        let compare = nxrt_ep_ane::engine_count().unwrap().get() > 1;
+        // Keep an attention-only control to isolate the marginal value
+        // of spending additional program slots on projection branches.
+        for (serial, budget) in [(true, 0), (false, 0), (false, 32)]
+            .into_iter()
+            .filter(|&(serial, budget)| compare || (!serial && budget == 0))
+        {
+            let ep = MixedPrecisionProvider::new(
+                cpu.clone(),
+                Profile {
+                    tile_rows: NonZeroUsize::new(768).unwrap(),
+                    exact_prefill: None,
+                    min_rows: NonZeroUsize::new(2).unwrap(),
+                    linear_prefill: true,
+                    host_gflops: 500.,
+                    host_multi_gflops: 1000.,
+                    host_gemv_gflops: 60.,
+                    ane_gflops: 5000.,
+                    ane_gemv_gflops: 250.,
+                    dispatch_us: 160.,
+                    staging_gb_s: 20.,
+                    max_program_bytes: 128 << 20,
+                },
+            )
+            .unwrap();
+            let ep = if serial {
+                ep.with_serial_execution()
+            } else {
+                ep.with_parallel_projection_budget(budget)
             };
-            let cosine = dot(&actual, &expected)
-                / (dot(&actual, &actual) * dot(&expected, &expected)).sqrt();
-            let relative = ((dot(&actual, &actual) + dot(&expected, &expected)
-                - 2. * dot(&actual, &expected))
-                / dot(&expected, &expected))
-            .max(0.)
-            .sqrt();
-            eprintln!(
-                "{size}px run {run} {elapsed:?} cosine={cosine} relative_l2={relative} cumulative programs/calls/rows={:?} attention={} staged_bytes={}",
-                counters.snapshot(),
-                counters.attention_calls(),
-                counters.staged_bytes()
-            );
-            assert!(
-                cosine > 0.998 && relative < 0.05,
-                "{path:?} run {run}: cosine {cosine} relative L2 {relative}"
-            );
-            assert!(counters.snapshot().1 > 0, "no ANE work on {path:?}");
+            let counters = ep.counters();
+            let mut session = builder().execution_provider(Arc::new(ep)).build().unwrap();
+            for run in 0..4 {
+                let start = Instant::now();
+                let out = session.run(&[("pixel_values", &input)]).unwrap();
+                let elapsed = start.elapsed();
+                assert_eq!(out[0].shape, reference[0].shape);
+                let actual = out[0].to_vec_f32();
+                let dot = |a: &[f32], b: &[f32]| {
+                    a.iter()
+                        .zip(b)
+                        .map(|(&x, &y)| f64::from(x) * f64::from(y))
+                        .sum::<f64>()
+                };
+                let cosine = dot(&actual, &expected)
+                    / (dot(&actual, &actual) * dot(&expected, &expected)).sqrt();
+                let relative = ((dot(&actual, &actual) + dot(&expected, &expected)
+                    - 2. * dot(&actual, &expected))
+                    / dot(&expected, &expected))
+                .max(0.)
+                .sqrt();
+                eprintln!(
+                    "{size}px serial={serial} budget={budget} run {run} {elapsed:?} cosine={cosine} relative_l2={relative} cumulative programs/calls/rows={:?} attention={} parallel_pairs={} projection_pairs={} staged_bytes={}",
+                    counters.snapshot(),
+                    counters.attention_calls(),
+                    counters.parallel_attention_pairs(),
+                    counters.parallel_projection_pairs(),
+                    counters.staged_bytes()
+                );
+                assert!(
+                    cosine > 0.998 && relative < 0.05,
+                    "{path:?} run {run}: cosine {cosine} relative L2 {relative}"
+                );
+                assert!(counters.snapshot().1 > 0, "no ANE work on {path:?}");
+                if budget == 0 {
+                    assert_eq!(counters.parallel_projection_pairs(), 0);
+                }
+                if serial {
+                    assert_eq!(counters.parallel_attention_pairs(), 0);
+                    if run == 0 {
+                        serial_output = Some(actual);
+                    }
+                } else if let Some(reference) = &serial_output {
+                    let max_delta = actual
+                        .iter()
+                        .zip(reference)
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0f32, f32::max);
+                    eprintln!("max delta from serial execution {max_delta}");
+                    assert!(
+                        max_delta <= 0.002,
+                        "parallel execution changed vision features by {max_delta}"
+                    );
+                }
+            }
         }
     }
 }
