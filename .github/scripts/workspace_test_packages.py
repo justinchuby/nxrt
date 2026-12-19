@@ -166,7 +166,7 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
 # `pull_request:` for `workflow_dispatch:`, left every gate returning 0 while
 # printing a line byte-identical to a clean tree. See #2210.
 #
-# An empty set means "these jobs run unconditionally", which is the right
+# An empty mapping means "these jobs run unconditionally", which is the right
 # default for a gate: a check that can decline to run is not a gate. `ci.yml`
 # allows the docs-only guard described above `_ALLOWED_JOB_IF`. Runtime
 # conformance runs its sanitizer matrix on scheduled and manual runs, not PRs.
@@ -193,19 +193,22 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
 # expression would drift silently and each table would keep passing.
 _DOCS_ONLY_GUARD = "needs.changes.outputs.docs_only != 'true'"
 
-PR_TRIGGERED_WORKFLOWS: dict[str, frozenset[str]] = {
-    "audit.yml": frozenset(),
-    "ci.yml": frozenset({_DOCS_ONLY_GUARD}),
-    "diff-guard.yml": frozenset(),
-    "drift-ep.yml": frozenset(),
-    "fuzz.yml": frozenset(),
-    "hostlock.yml": frozenset(),
-    "miri.yml": frozenset(),
-    "runtime-conformance.yml": frozenset({"github.event_name != 'pull_request'"}),
-    "squad-ci.yml": frozenset(),
-    "visualizer-test.yml": frozenset(),
-    "weight-cache-guard.yml": frozenset(),
-    "wiki-lint.yml": frozenset(),
+# Condition keys are job display names; None supplies a workflow-wide default.
+PR_TRIGGERED_WORKFLOWS: dict[str, dict[str | None, frozenset[str]]] = {
+    "audit.yml": {},
+    "ci.yml": {None: frozenset({_DOCS_ONLY_GUARD})},
+    "diff-guard.yml": {},
+    "drift-ep.yml": {},
+    "fuzz.yml": {},
+    "hostlock.yml": {},
+    "miri.yml": {},
+    "runtime-conformance.yml": {
+        "sanitizer": frozenset({"github.event_name != 'pull_request'"}),
+    },
+    "squad-ci.yml": {},
+    "visualizer-test.yml": {},
+    "weight-cache-guard.yml": {},
+    "wiki-lint.yml": {},
 }
 
 # Workflows intentionally limited to operator-invoked diagnostics. Recording
@@ -1974,12 +1977,13 @@ def verify_trigger_integrity(
             )
         if not recorded:
             continue
-        allowed = PR_TRIGGERED_WORKFLOWS[name]
+        conditions = PR_TRIGGERED_WORKFLOWS[name]
         try:
             jobs = parse_jobs(text, source=source)
         except SystemExit:
             continue  # already reported by _integrity_failures
         for job, body in sorted(jobs.items()):
+            allowed = conditions.get(job, conditions.get(None, frozenset()))
             condition = job_condition(body)
             if simulate_gated_job == name:
                 condition = "false"
@@ -1987,7 +1991,7 @@ def verify_trigger_integrity(
                 continue
             failures.append(
                 f"{name}: {job!r} carries `if: {condition}`, which is not recorded "
-                f"for this file. A skipped job reports conclusion \"skipped\", which "
+                f"for this job. A skipped job reports conclusion \"skipped\", which "
                 f"is not a failure and does not appear as a red check -- so gating a "
                 f"PR check is indistinguishable from it passing. Allowed here: "
                 f"{sorted(allowed) or 'no condition at all'}."
@@ -2604,6 +2608,7 @@ _WORKFLOW_INTEGRITY_ARMS = (
     "an exact match is accepted (control)",
     "a renamed job is reported in both directions",
     "every workflow file on disk is actually read",
+    "runtime sanitizer condition cannot skip the contracts job",
 )
 
 
@@ -2684,6 +2689,23 @@ def _workflow_integrity_arms() -> int:
         print(f"  FAIL  {label}: workflow_files() never opened {skipped}", file=sys.stderr)
     else:
         print(f"  ok    {label} -> {len(read)} file(s), none skipped")
+
+    label = "runtime sanitizer condition cannot skip the contracts job"
+    text = """on: pull_request
+jobs:
+  contracts:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+  sanitizer:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+"""
+    found = verify_trigger_integrity(workflow_texts={"runtime-conformance.yml": text})
+    if len(found) != 1 or "'contracts'" not in found[0]:
+        failures += 1
+        print(f"  FAIL  {label}: expected only contracts to be refused; got {found}", file=sys.stderr)
+    else:
+        print(f"  ok    {label} -> refused")
     return failures
 
 
