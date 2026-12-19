@@ -100,18 +100,25 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     const MAX_OPS: usize = 256;
     const MAX_CONSTANT_SCORES: usize = 4096;
     let post_transform = forest.post_transform();
-    if dtype == DataType::Float64 && post_transform != PostTransform::None {
-        return Err(unsupported(format!(
-            "QNN does not yet lower Float64 tree post-transform {post_transform:?}; select a provider that preserves wide scores"
-        )));
-    }
+    // Wide softmax uses one Gather per term and an ordered Add chain.
+    let score_cost = if dtype == DataType::Float64
+        && matches!(
+            post_transform,
+            PostTransform::Softmax | PostTransform::SoftmaxZero
+        ) {
+        forest.targets().saturating_mul(2)
+    } else {
+        0
+    };
     let within_budget = forest
         .postorder()
         .try_fold(
-            forest
-                .roots()
-                .len()
-                .saturating_mul(1 + usize::from(comparator.is_some())),
+            score_cost.saturating_add(
+                forest
+                    .roots()
+                    .len()
+                    .saturating_mul(1 + usize::from(comparator.is_some())),
+            ),
             |cost, (_, split)| {
                 let compares = match &split.compare {
                     Compare::Threshold(..) => 1,

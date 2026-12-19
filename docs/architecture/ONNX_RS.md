@@ -1283,22 +1283,24 @@ ROCm plugin suites cover conversion from a legacy regressor without Host fallbac
 QNN lowers small static `SUM`, `MIN`, and `MAX` forests to feature gathers,
 comparisons, selections, and ordered accumulation. It admits FP16 tree tensors on
 HTP and FP32/FP64 on Adreno in user-provided precision mode, subject to backend
-validation. FP64 trees currently require `NONE`. Adreno validates the FP64
+validation. Adreno validates the FP64
 `Div`, `Add`, and final FP32 `Cast` in a converted legacy average regressor
 without narrowing the intermediates. Mock execution does not establish
 hardware parity.
-Except for the QNN FP64 profile, the tree execution profiles above accept `LOGISTIC` and `SOFTMAX` after
+The tree execution profiles above accept `LOGISTIC` and `SOFTMAX` after
 aggregation. `SOFTMAX` normalizes across targets independently for each sample.
-CPU, CUDA, ROCm, Drift, ANE, and QNN (FP16/FP32) also support `PROBIT` using the portable
+CPU, CUDA, ROCm, Drift, ANE, and QNN also support `PROBIT` using the portable
 inverse-normal approximation. It returns negative/positive infinity at
 probabilities 0/1 and NaN outside `[0, 1]`. ANE and QNN lower the calculation to
 native arithmetic, comparisons, and selections; their Float16 form keeps small
 nonzero quantiles near probability 0.5.
-CPU, CUDA, ROCm, Drift, QNN (FP16/FP32), and ANE also accept
+CPU, CUDA, ROCm, Drift, QNN, and ANE also accept
 native `SOFTMAX_ZERO`. It excludes scores with magnitude at most `1e-7` from
 normalization, returns zero for masked scores in a valid row, and returns NaNs
 when the entire row is masked. QNN explicitly guards invalid rows before
-dispatching Softmax and applies the same cutoff to FP16 scores.
+dispatching Softmax and applies the same cutoff to FP16 scores. QNN's FP64
+tree transforms retain FP64 outputs; softmax uses ordered binary64 sums
+within the tree's graph expansion budget.
 
 The device-only ML lookup regressions are
 `label_encoder_ml5_cuda_tensor_values_preserve_exact_bits` in `indexing_gpu`,

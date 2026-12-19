@@ -216,7 +216,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             let values = wide_logistic_to_f32(&mut lower, score, false);
             lower.emit("Reshape", vec![values], y, Vec::new());
         } else if matches!(transform, Transform::Softmax | Transform::SoftmaxZero) {
-            wide_softmax_to_f32(
+            wide_softmax(
                 &mut lower,
                 score,
                 y,
@@ -491,8 +491,16 @@ pub(super) fn wide_logistic_to_f32(
     value: LoweredTensor,
     negate_input: bool,
 ) -> LoweredTensor {
+    wide_logistic(lower, value, negate_input, QNN_DATATYPE_FLOAT_32)
+}
+
+pub(super) fn wide_logistic(
+    lower: &mut ScoreOps<'_>,
+    value: LoweredTensor,
+    negate_input: bool,
+    output_type: Qnn_DataType_t,
+) -> LoweredTensor {
     let wide = QNN_DATATYPE_FLOAT_64;
-    let narrow = QNN_DATATYPE_FLOAT_32;
     let columns = value.dims()[1];
     let zero = wide_table(lower, "logistic_zero", 1, [0.0]);
     let one = wide_table(lower, "logistic_one", 1, [1.0]);
@@ -539,18 +547,24 @@ pub(super) fn wide_logistic_to_f32(
         columns,
         Vec::new(),
     );
-    let upper = lower.internal_op("Cast", vec![upper], narrow, columns, Vec::new());
-    let lower_half = lower.internal_op("Cast", vec![lower_half], narrow, columns, Vec::new());
+    let (upper, lower_half) = if output_type == wide {
+        (upper, lower_half)
+    } else {
+        (
+            lower.internal_op("Cast", vec![upper], output_type, columns, Vec::new()),
+            lower.internal_op("Cast", vec![lower_half], output_type, columns, Vec::new()),
+        )
+    };
     lower.internal_op(
         "ElementWiseSelect",
         vec![nonnegative, upper, lower_half],
-        narrow,
+        output_type,
         columns,
         Vec::new(),
     )
 }
 
-fn wide_softmax_to_f32(
+pub(super) fn wide_softmax(
     lower: &mut ScoreOps<'_>,
     score: LoweredTensor,
     output: LoweredTensor,
@@ -558,7 +572,6 @@ fn wide_softmax_to_f32(
 ) {
     let columns = score.dims()[1];
     let wide = QNN_DATATYPE_FLOAT_64;
-    let narrow = QNN_DATATYPE_FLOAT_32;
     let inf = wide_table(lower, "wide_softmax_inf", 1, [f64::INFINITY]);
     let zero = wide_table(lower, "wide_softmax_zero", 1, [0.0]);
     let logits = if mask_zero {
@@ -672,8 +685,23 @@ fn wide_softmax_to_f32(
         columns,
         Vec::new(),
     );
-    let normalized = lower.internal_op("Cast", vec![normalized], narrow, columns, Vec::new());
-    let nan = lower.constant("wide_softmax_invalid".into(), 1, [f64::NAN]);
+    let (normalized, nan) = if output.data_type() == wide {
+        (
+            normalized,
+            wide_table(lower, "wide_softmax_invalid", 1, [f64::NAN]),
+        )
+    } else {
+        (
+            lower.internal_op(
+                "Cast",
+                vec![normalized],
+                output.data_type(),
+                columns,
+                Vec::new(),
+            ),
+            lower.constant("wide_softmax_invalid".into(), 1, [f64::NAN]),
+        )
+    };
     lower.emit(
         "ElementWiseSelect",
         vec![valid, normalized, nan],

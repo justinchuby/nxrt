@@ -5759,6 +5759,111 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_float64_tree_score_transforms_match_cpu_without_narrowing() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let cutoff = nxrt_ep_ops::score_transform::SOFTMAX_ZERO_EPSILON;
+        let high = (1_i64 << 53) as f64;
+        for (transform, weights) in [
+            (1, [high, f64::INFINITY, high.next_up(), 1.0]),
+            (2, [-120.0, f64::NEG_INFINITY, 0.5, 120.0]),
+            (3, [cutoff.next_up(), 0.0, cutoff, -cutoff]),
+            (4, [0.5f64.next_down(), 0.0, 1.0e-80, 1.0f64.next_down()]),
+        ] {
+            let mut graph = Graph::new();
+            graph.set_opset_import("ai.onnx.ml", 5);
+            let x = add_val(&mut graph, "x", DataType::Float64, &[2, 1]);
+            let y = add_val(&mut graph, "y", DataType::Float64, &[2, 2]);
+            graph.set_inputs(vec![x]);
+            graph.set_outputs(vec![y]);
+            let mut tree = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+            tree.set_domain("ai.onnx.ml");
+            for (name, data) in [
+                ("tree_roots", vec![0, 1]),
+                ("nodes_featureids", vec![0, 0]),
+                ("nodes_truenodeids", vec![0, 2]),
+                ("nodes_falsenodeids", vec![1, 3]),
+                ("nodes_trueleafs", vec![1, 1]),
+                ("nodes_falseleafs", vec![1, 1]),
+                ("leaf_targetids", vec![0, 0, 1, 1]),
+            ] {
+                tree.attributes.insert(name.into(), Attribute::Ints(data));
+            }
+            tree.attributes.extend([
+                ("n_targets".into(), Attribute::Int(2)),
+                ("post_transform".into(), Attribute::Int(transform)),
+                (
+                    "nodes_modes".into(),
+                    Attribute::Tensor(TensorData::from_raw(DataType::Uint8, vec![2], vec![0; 2])),
+                ),
+            ]);
+            for (name, data) in [
+                ("nodes_splits", &[0.0f64; 2][..]),
+                ("leaf_weights", weights.as_slice()),
+            ] {
+                tree.attributes.insert(
+                    name.into(),
+                    Attribute::Tensor(TensorData::from_raw(
+                        DataType::Float64,
+                        vec![data.len()],
+                        data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                    )),
+                );
+            }
+            graph.insert_node(tree);
+            let input = Tensor::from_raw(
+                DataType::Float64,
+                vec![2, 1],
+                &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
+            )
+            .unwrap();
+            let cpu = InferenceSession::builder()
+                .model_graph(graph.clone(), Default::default())
+                .build()
+                .unwrap()
+                .run(&[("x", &input)])
+                .unwrap();
+            let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            let partition = session.graph().nodes().values().next().unwrap();
+            assert_eq!(
+                crate::compiled_qnn_backend(partition),
+                Some(QnnBackendKind::Gpu)
+            );
+            assert!(session.execution_provider_fallback_report().is_none());
+            let output = session.run(&[("x", &input)]).unwrap();
+            assert_eq!(output[0].dtype, DataType::Float64);
+            assert_eq!(output[0].shape, [2, 2]);
+            for (got, want) in output[0]
+                .as_bytes()
+                .chunks_exact(8)
+                .zip(cpu[0].as_bytes().chunks_exact(8))
+            {
+                let got = f64::from_le_bytes(got.try_into().unwrap());
+                let want = f64::from_le_bytes(want.try_into().unwrap());
+                assert!(
+                    got.to_bits() == want.to_bits()
+                        || (got.is_nan() && want.is_nan())
+                        || (want.is_finite()
+                            && want != 0.0
+                            && (got - want).abs() <= 2e-14 * want.abs()),
+                    "Float64 tree transform {transform}: {got} != {want}"
+                );
+            }
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
     fn ml_tree_probit_keeps_small_quantiles_and_probability_edges_on_qnn() {
         use nxrt_session::{InferenceSession, Tensor};
 

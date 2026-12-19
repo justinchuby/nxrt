@@ -61,9 +61,27 @@ impl<'a> ScoreOps<'a> {
                     reason: "bind the untransformed score directly to its QNN output".into(),
                 });
             }
+            Transform::Logistic if self.data_type == QNN_DATATYPE_FLOAT_64 => {
+                let result =
+                    super::ml_linear::wide_logistic(self, score, false, output.data_type());
+                self.bind_result("LOGISTIC", result, output)?;
+            }
             Transform::Logistic => self.emit("Sigmoid", vec![score], output, Vec::new()),
+            Transform::Softmax | Transform::SoftmaxZero
+                if self.data_type == QNN_DATATYPE_FLOAT_64 =>
+            {
+                super::ml_linear::wide_softmax(
+                    self,
+                    score,
+                    output,
+                    matches!(kind, Transform::SoftmaxZero),
+                );
+            }
             Transform::Softmax => self.emit("Softmax", vec![score], output, softmax_parameters()),
             Transform::SoftmaxZero => self.softmax_zero(score, output),
+            Transform::Probit if self.data_type == QNN_DATATYPE_FLOAT_64 => {
+                self.wide_probit(score, output)?;
+            }
             Transform::Probit => {
                 let result = ml_probit::lower(
                     &mut ProbitQnn {
@@ -73,23 +91,34 @@ impl<'a> ScoreOps<'a> {
                     },
                     &score,
                 )?;
-                let Some(last) = self
-                    .ops
-                    .last_mut()
-                    .filter(|op| op.outputs.as_slice() == std::slice::from_ref(&result))
-                else {
-                    return Err(QnnError::UnsupportedOp {
-                        backend: self.backend,
-                        node: self.node.name.clone(),
-                        op_type: self.node.op_type.clone(),
-                        domain: self.node.domain().into(),
-                        reason: "could not bind the final PROBIT tensor to the QNN score output"
-                            .into(),
-                    });
-                };
-                last.outputs[0] = output;
+                self.bind_result("PROBIT", result, output)?;
             }
         }
+        Ok(())
+    }
+
+    fn bind_result(
+        &mut self,
+        transform: &str,
+        result: LoweredTensor,
+        output: LoweredTensor,
+    ) -> Result<()> {
+        let Some(last) = self.ops.last_mut().filter(|op| {
+            op.outputs.as_slice() == std::slice::from_ref(&result)
+                && result.data_type() == output.data_type()
+                && result.dims() == output.dims()
+        }) else {
+            return Err(QnnError::UnsupportedOp {
+                backend: self.backend,
+                node: self.node.name.clone(),
+                op_type: self.node.op_type.clone(),
+                domain: self.node.domain().into(),
+                reason: format!(
+                    "could not bind the final {transform} tensor to the QNN score output; check the declared output dtype and shape"
+                ),
+            });
+        };
+        last.outputs[0] = output;
         Ok(())
     }
 
@@ -102,8 +131,12 @@ impl<'a> ScoreOps<'a> {
             },
             &score,
         )?;
-        self.emit("Cast", vec![quantile], output, Vec::new());
-        Ok(())
+        if output.data_type() == QNN_DATATYPE_FLOAT_64 {
+            self.bind_result("PROBIT", quantile, output)
+        } else {
+            self.emit("Cast", vec![quantile], output, Vec::new());
+            Ok(())
+        }
     }
 
     fn softmax_zero(&mut self, score: LoweredTensor, output: LoweredTensor) {
