@@ -318,8 +318,14 @@ impl Forest {
     /// representable in the tree dtype. This preserves the per-root rounding
     /// of `score + weight / tree_count` without a wider intermediate on device.
     pub fn prescale_exact_average(mut self) -> Result<Self> {
+        self.try_prescale_exact_average()?;
+        Ok(self)
+    }
+
+    /// Try the narrow accumulation plan without changing the original forest on failure.
+    pub fn try_prescale_exact_average(&mut self) -> Result<()> {
         if self.aggregate != Aggregation::Average {
-            return Ok(self);
+            return Ok(());
         }
         let mut reachable = vec![false; self.leaves.len()];
         for (_, split) in self.postorder() {
@@ -330,7 +336,7 @@ impl Forest {
             }
         }
         let divisor = self.roots.len() as f64;
-        for (index, ((_, weight), reachable)) in self.leaves.iter_mut().zip(reachable).enumerate() {
+        for (index, ((_, weight), &reachable)) in self.leaves.iter().zip(&reachable).enumerate() {
             if !reachable {
                 continue;
             }
@@ -344,10 +350,14 @@ impl Forest {
                     self.dtype
                 )));
             }
-            *weight = scaled;
+        }
+        for ((_, weight), reachable) in self.leaves.iter_mut().zip(reachable) {
+            if reachable {
+                *weight /= divisor;
+            }
         }
         self.aggregate = Aggregation::Sum;
-        Ok(self)
+        Ok(())
     }
 
     pub fn post_transform(&self) -> PostTransform {
@@ -625,16 +635,16 @@ mod tests {
 
         node.attributes
             .insert("nodes_falsenodeids".into(), Attribute::Ints(vec![2]));
-        let error = Forest::parse(&node)
-            .unwrap()
-            .prescale_exact_average()
-            .err()
-            .unwrap();
+        let mut original = Forest::parse(&node).unwrap();
+        let error = original.try_prescale_exact_average().unwrap_err();
         assert!(
             error.to_string().contains("leaf 2")
                 && error.to_string().contains("not exactly representable"),
             "{error}"
         );
+        assert_eq!(original.aggregation(), Aggregation::Average);
+        assert_eq!(original.leaves()[0].1, 5.0);
+        assert_eq!(original.leaves()[2].1, f64::from(f32::from_bits(1)));
     }
 
     #[test]

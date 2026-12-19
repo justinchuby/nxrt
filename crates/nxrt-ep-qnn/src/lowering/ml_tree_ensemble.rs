@@ -6,7 +6,10 @@ use nxrt_ep_ops::tree_ensemble::{Aggregation, Branch, Compare, Forest, PostTrans
 use nxrt_ir::linear_regressor::Transform;
 use nxrt_ir::{DataType, Graph, Node};
 
-use super::{LoweredTensor, LoweredUnit, QnnParamSpec, ml_scores::ScoreOps, require_static_dims};
+use super::{
+    LoweredTensor, LoweredUnit, QnnParamSpec, ml_linear::wide_table, ml_scores::ScoreOps,
+    require_static_dims,
+};
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
 use crate::ffi::{
@@ -39,9 +42,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             "bind one feature tensor and one score output".into(),
         ));
     };
-    let forest = Forest::parse(node)
-        .and_then(Forest::prescale_exact_average)
-        .map_err(|error| unsupported(error.to_string()))?;
+    let mut forest = Forest::parse(node).map_err(|error| unsupported(error.to_string()))?;
     let dtype = forest.dtype();
     let adreno = backend == QnnBackendKind::Gpu
         && runtime.config().gpu.precision == GpuPrecision::UserProvided;
@@ -60,16 +61,25 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             "features and scores must match the {dtype:?} tree tensors"
         )));
     }
+    let average_divisor = match forest.try_prescale_exact_average() {
+        Ok(()) => None,
+        Err(_) if dtype == DataType::Float32 && adreno => Some(forest.roots().len() as f64),
+        Err(error) => return Err(unsupported(error.to_string())),
+    };
+    let vote_type = if average_divisor.is_some() {
+        QNN_DATATYPE_FLOAT_64
+    } else {
+        data_type
+    };
     let finite_max = match dtype {
         DataType::Float16 => half::f16::MAX.to_f64(),
         DataType::Float32 => f64::from(f32::MAX),
         _ => f64::MAX,
     };
     let (initial, comparator) = match forest.aggregation() {
-        Aggregation::Sum => (0.0, None),
+        Aggregation::Sum | Aggregation::Average => (0.0, None),
         Aggregation::Min => (finite_max, Some("ElementWiseLess")),
         Aggregation::Max => (-finite_max, Some("ElementWiseGreater")),
-        Aggregation::Average => unreachable!("checked AVERAGE was prescaled to SUM"),
     };
     let input_dims = require_static_dims(backend, graph, *input)?;
     let output_dims = require_static_dims(backend, graph, *output)?;
@@ -85,10 +95,20 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             "bind nonempty [batch, features] and [batch, n_targets] tensors".into(),
         ));
     }
-    if [*features, targets].into_iter().any(|width| {
+    let score_bytes = if average_divisor.is_some() {
+        size_of::<f64>() as u32
+    } else {
+        dtype.byte_size() as u32
+    };
+    if [
+        (*features, dtype.byte_size() as u32),
+        (targets, score_bytes),
+    ]
+    .into_iter()
+    .any(|(width, bytes)| {
         batch
             .checked_mul(width)
-            .and_then(|n| n.checked_mul(dtype.byte_size() as u32))
+            .and_then(|n| n.checked_mul(bytes))
             .is_none()
     }) {
         return Err(unsupported(format!(
@@ -113,12 +133,9 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     let within_budget = forest
         .postorder()
         .try_fold(
-            score_cost.saturating_add(
-                forest
-                    .roots()
-                    .len()
-                    .saturating_mul(1 + usize::from(comparator.is_some())),
-            ),
+            score_cost.saturating_add(forest.roots().len().saturating_mul(
+                1 + usize::from(comparator.is_some()) + 2 * usize::from(average_divisor.is_some()),
+            )),
             |cost, (_, split)| {
                 let compares = match &split.compare {
                     Compare::Threshold(..) => 1,
@@ -152,6 +169,15 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     let mut leaves = HashMap::new();
     let mut splits: HashMap<_, LoweredTensor> = HashMap::new();
     let seed = builder.constant("seed".into(), 1, [initial]);
+    let select_vote = |builder: &mut ScoreOps<'_>, mask, yes, no| {
+        builder.internal_op(
+            "ElementWiseSelect",
+            vec![mask, yes, no],
+            vote_type,
+            targets,
+            Vec::new(),
+        )
+    };
 
     for (id, split) in forest.postorder() {
         let mut resolve = |branch| match branch {
@@ -160,12 +186,22 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
                 .entry(index)
                 .or_insert_with(|| {
                     let (target, weight) = forest.leaves()[index];
-                    builder.constant(
-                        format!("leaf_{index}"),
-                        targets,
-                        (0..forest.targets())
-                            .map(|column| if column == target { weight } else { initial }),
-                    )
+                    let name = format!("leaf_{index}");
+                    if let Some(divisor) = average_divisor {
+                        // -0.0 is a no-op for both signed zeros on targets without a vote.
+                        let votes = (0..forest.targets()).map(|column| {
+                            if column == target {
+                                weight / divisor
+                            } else {
+                                -0.0
+                            }
+                        });
+                        wide_table(&builder, &name, targets, votes)
+                    } else {
+                        let votes = (0..forest.targets())
+                            .map(|column| if column == target { weight } else { initial });
+                        builder.constant(name, targets, votes)
+                    }
                 })
                 .clone(),
         };
@@ -222,20 +258,23 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
                 let threshold = builder.constant(format!("threshold_{id}"), 1, [*threshold]);
                 let mask =
                     builder.compare(COMPARATORS[usize::from(*mode)], column.clone(), threshold);
-                builder.select(mask, yes.clone(), no.clone())
+                select_vote(&mut builder, mask, yes.clone(), no.clone())
             }
             Compare::Membership(values) => {
                 let mut selected = no.clone();
                 for (i, &member) in values.iter().enumerate() {
                     let member = builder.constant(format!("member_{id}_{i}"), 1, [member]);
                     let mask = builder.compare("ElementWiseEqual", column.clone(), member);
-                    selected = builder.select(mask, yes.clone(), selected);
+                    selected = select_vote(&mut builder, mask, yes.clone(), selected);
                 }
                 selected
             }
         };
         let missing = if split.missing { yes } else { no };
-        splits.insert(id, builder.select(is_nan.clone(), missing, selected));
+        splits.insert(
+            id,
+            select_vote(&mut builder, is_nan.clone(), missing, selected),
+        );
     }
     if columns.is_empty() {
         return Err(unsupported("constant-only forests have no feature-dependent QNN computation; use a provider with constant tree support".into()));
@@ -246,12 +285,28 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     for (i, root) in forest.roots().iter().enumerate() {
         let vote = &splits[root];
         rows = rows.max(vote.dims()[0]);
-        let next = if i + 1 == forest.roots().len() && post_transform == PostTransform::None {
-            y.clone()
-        } else {
-            builder.internal(data_type, rows, targets)
+        let bind_next = |builder: &ScoreOps<'_>| {
+            if i + 1 == forest.roots().len() && post_transform == PostTransform::None {
+                y.clone()
+            } else {
+                builder.internal(data_type, rows, targets)
+            }
         };
-        if let Some(comparator) = comparator {
+        if average_divisor.is_some() {
+            let wide_score = builder.internal_shaped(QNN_DATATYPE_FLOAT_64, score.dims().to_vec());
+            builder.emit("Cast", vec![score], wide_score.clone(), Vec::new());
+            let sum = builder.internal(QNN_DATATYPE_FLOAT_64, rows, targets);
+            builder.emit(
+                "ElementWiseAdd",
+                vec![wide_score, vote.clone()],
+                sum.clone(),
+                Vec::new(),
+            );
+            score = bind_next(&builder);
+            builder.emit("Cast", vec![sum], score.clone(), Vec::new());
+            continue;
+        }
+        let mask = comparator.map(|comparator| {
             // Strict comparisons ignore NaN weights and retain the prior winner on ties.
             let mask = builder.internal(QNN_DATATYPE_BOOL_8, rows, targets);
             builder.emit(
@@ -260,6 +315,10 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
                 mask.clone(),
                 Vec::new(),
             );
+            mask
+        });
+        let next = bind_next(&builder);
+        if let Some(mask) = mask {
             builder.emit(
                 "ElementWiseSelect",
                 vec![mask, vote.clone(), score],
