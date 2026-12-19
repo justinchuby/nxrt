@@ -6,6 +6,7 @@
 //! quantized projections are fused internally inside [`qdq_fusion`].
 
 pub mod attention;
+mod ml_feature_extractor;
 mod ml_label_encoder;
 mod ml_linear;
 mod ml_preprocess;
@@ -879,6 +880,8 @@ pub fn lower_graph_candidates(
             ml_tree_ensemble::lower(runtime, graph, node)
         } else if ml_linear::matches(node) {
             ml_linear::lower(runtime, graph, node)
+        } else if nxrt_ep_ops::ml_features::device::matches_extractor(node) {
+            ml_feature_extractor::lower(runtime, graph, node, resolver)
         } else if nxrt_ep_ops::ml_preprocess::matches(
             node,
             graph.effective_opset(node).unwrap_or(0),

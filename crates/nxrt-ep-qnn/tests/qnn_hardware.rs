@@ -68,6 +68,67 @@ fn add_f16_init(g: &mut Graph, name: &str, dims: &[usize], vals: &[f32]) -> Valu
 }
 
 #[test]
+#[ignore = "requires Qualcomm QAIRT libraries and HTP or Adreno GPU hardware"]
+fn ml_array_feature_extractor_runs_exact_constant_int32_gather_without_host_fallback() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = add_val(&mut graph, "x", DataType::Int32, &[3]);
+    let indices = add_val(&mut graph, "indices", DataType::Int64, &[2, 2]);
+    let y = add_val(&mut graph, "y", DataType::Int32, &[1, 4]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    set_inline_init(
+        &mut graph,
+        indices,
+        DataType::Int64,
+        vec![2, 2],
+        [2i64, 0, 2, 1].map(i64::to_le_bytes).concat(),
+    );
+    let mut node = Node::new(
+        NodeId(0),
+        "ArrayFeatureExtractor",
+        vec![Some(x), Some(indices)],
+        vec![y],
+    );
+    node.set_domain("ai.onnx.ml");
+    graph.insert_node(node);
+    let values = [i32::MIN, 16_777_217, i32::MAX];
+    let input = Tensor::from_raw(
+        DataType::Int32,
+        vec![3],
+        &values.map(i32::to_le_bytes).concat(),
+    )
+    .unwrap();
+    let expected = [values[2], values[0], values[2], values[1]]
+        .map(i32::to_le_bytes)
+        .concat();
+    for config in [QnnConfig::htp(), QnnConfig::gpu()] {
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(
+                config.with_library_dir(qnn_lib_dir()),
+            )))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        let output = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(output[0].shape, [1, 4]);
+        assert_eq!(output[0].as_bytes(), expected);
+    }
+}
+
+#[test]
 #[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
 fn ml_linear_regressor_converts_and_runs_without_host_fallback_on_adreno() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};

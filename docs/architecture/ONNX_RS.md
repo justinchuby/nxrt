@@ -1072,6 +1072,10 @@ extraction and Float32, Int32, or Int64 vectorization.
 CUDA and ROCm also execute fixed-width numeric `ArrayFeatureExtractor` with
 device-resident Int64 indices. They preserve the selected bits and read back
 only a scalar validation status for invalid indices.
+QNN lowers `ArrayFeatureExtractor` to a static Gather when the Int64 indices
+are immutable, nonnegative, and within the feature axis. It accepts Int32
+data on both backends and Float32 on Adreno in user-provided precision mode.
+Dynamic indices need a provider that can report bounds errors at runtime.
 CUDA and ROCm execute `FeatureVectorizer` on Float32, Float64, Int32, and
 Int64 inputs. As on CPU, each declared `inputdimensions` block is truncated or
 zero-padded independently before concatenation into a Float32 result.

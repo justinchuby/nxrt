@@ -1033,35 +1033,25 @@ unsafe extern "C" fn mock_graph_execute(
                 shapes.insert(op.output_names[0].clone(), d.clone());
             }
             "Gather" if int_values.contains_key(&op.input_names[1]) => {
-                let input = &values[&op.input_names[0]];
+                let input = &op.input_names[0];
                 let indices = &int_values[&op.input_names[1]];
-                let dims = &shapes[&op.input_names[0]];
-                let axis = op.axis as usize;
-                let Some(&size) = dims.get(axis) else {
-                    return MOCK_ERR_INVALID_ARG;
-                };
-                let inner = dims[axis + 1..]
-                    .iter()
-                    .map(|&x| x as usize)
-                    .product::<usize>();
-                if size == 0 || inner == 0 {
-                    return MOCK_ERR_INVALID_ARG;
+                let dims = &shapes[input];
+                let output = &op.output_names[0];
+                if let Some(data) = int_values.get(input) {
+                    let Some(out) = gather_values(data, indices, dims, op.axis as usize) else {
+                        return MOCK_ERR_INVALID_ARG;
+                    };
+                    int_values.insert(output.clone(), out);
+                } else {
+                    let Some(out) = values
+                        .get(input)
+                        .and_then(|data| gather_values(data, indices, dims, op.axis as usize))
+                    else {
+                        return MOCK_ERR_INVALID_ARG;
+                    };
+                    values.insert(output.clone(), out);
                 }
-                let mut out = Vec::new();
-                for block in input.chunks_exact(size as usize * inner) {
-                    for &index in indices {
-                        if index < 0 || (index as u32) >= size {
-                            return MOCK_ERR_INVALID_ARG;
-                        }
-                        let offset = index as usize * inner;
-                        out.extend_from_slice(&block[offset..offset + inner]);
-                    }
-                }
-                values.insert(op.output_names[0].clone(), out);
-                shapes.insert(
-                    op.output_names[0].clone(),
-                    g.tensors[&op.output_names[0]].dims.clone(),
-                );
+                shapes.insert(output.clone(), g.tensors[output].dims.clone());
             }
             "FullyConnected" => {
                 let a = &values[&op.input_names[0]];
@@ -1298,6 +1288,12 @@ unsafe extern "C" fn mock_graph_execute(
                     g.tensors[&op.output_names[0]].dims.clone(),
                 );
             }
+            "Reshape" if int_values.contains_key(&op.input_names[0]) => {
+                let output = &op.output_names[0];
+                let data = int_values[&op.input_names[0]].clone();
+                int_values.insert(output.clone(), data);
+                shapes.insert(output.clone(), g.tensors[output].dims.clone());
+            }
             "Quantize" | "Dequantize" | "Identity" | "Reshape" | "Cast" => {
                 let a = values[&op.input_names[0]].clone();
                 let d = g
@@ -1353,6 +1349,33 @@ unsafe extern "C" fn mock_graph_execute(
     }
 
     QNN_SUCCESS
+}
+
+fn gather_values<T: Copy>(
+    data: &[T],
+    indices: &[i32],
+    dims: &[u32],
+    axis: usize,
+) -> Option<Vec<T>> {
+    let &size = dims.get(axis)?;
+    let inner = dims[axis + 1..]
+        .iter()
+        .try_fold(1usize, |n, &d| n.checked_mul(d as usize))?;
+    let width = (size as usize).checked_mul(inner)?;
+    if width == 0 || !data.len().is_multiple_of(width) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for block in data.chunks_exact(width) {
+        for &idx in indices {
+            let index = usize::try_from(idx)
+                .ok()
+                .filter(|&idx| idx < size as usize)?;
+            let offset = index * inner;
+            out.extend_from_slice(&block[offset..offset + inner]);
+        }
+    }
+    Some(out)
 }
 
 fn broadcast_offset(mut index: usize, shape: &[u32], output: &[u32]) -> usize {
@@ -2116,6 +2139,121 @@ mod tests {
                 "{op}"
             );
             assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_feature_extractor_lowers_flat_constant_indices_without_numeric_rounding() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let make_graph =
+            |dtype, data_shape: &[usize], output_shape: &[usize], indices: Option<[i64; 4]>| {
+                let mut graph = Graph::new();
+                graph.set_opset_import("ai.onnx.ml", 1);
+                let x = add_val(&mut graph, "x", dtype, data_shape);
+                let index_id = add_val(&mut graph, "indices", DataType::Int64, &[2, 2]);
+                let y = add_val(&mut graph, "y", dtype, output_shape);
+                graph.add_input(x);
+                if let Some(indices) = indices {
+                    let bytes = indices.map(i64::to_le_bytes).concat();
+                    set_inline_init(&mut graph, index_id, DataType::Int64, vec![2, 2], bytes);
+                } else {
+                    graph.add_input(index_id);
+                }
+                graph.add_output(y);
+                let mut node = Node::new(
+                    NodeId(0),
+                    "ArrayFeatureExtractor",
+                    vec![Some(x), Some(index_id)],
+                    vec![y],
+                );
+                node.set_domain("ai.onnx.ml");
+                graph.insert_node(node);
+                graph
+            };
+        let run = |graph, config: QnnConfig, input: Tensor, expected: &[u8]| {
+            let backend = config.backend;
+            let (runtime, telemetry) = mock_runtime(config, false, false, false);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            let partition = session.graph().nodes().values().next().unwrap();
+            assert_eq!(crate::compiled_qnn_backend(partition), Some(backend));
+            let output = session.run(&[("x", &input)]).unwrap();
+            assert_eq!(output[0].as_bytes(), expected);
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        };
+
+        let ints = [i32::MIN, 16_777_217, i32::MAX];
+        let input = Tensor::from_raw(
+            DataType::Int32,
+            vec![3],
+            &ints.map(i32::to_le_bytes).concat(),
+        )
+        .unwrap();
+        let expected = [ints[2], ints[0], ints[2], ints[1]]
+            .map(i32::to_le_bytes)
+            .concat();
+        let indices = [2, 0, 2, 1];
+        for config in [QnnConfig::htp(), QnnConfig::gpu()] {
+            run(
+                make_graph(DataType::Int32, &[3], &[1, 4], Some(indices)),
+                config,
+                input.clone(),
+                &expected,
+            );
+        }
+
+        let bits = [
+            0x8000_0000u32,
+            1.0f32.to_bits(),
+            0x7fc0_0042,
+            2.0f32.to_bits(),
+            3.0f32.to_bits(),
+            0x7fc0_0081,
+        ];
+        let float_graph = make_graph(DataType::Float32, &[2, 3], &[2, 4], Some(indices));
+        let expected = [
+            bits[2], bits[0], bits[2], bits[1], bits[5], bits[3], bits[5], bits[4],
+        ]
+        .map(u32::to_le_bytes)
+        .concat();
+        let input = Tensor::from_raw(
+            DataType::Float32,
+            vec![2, 3],
+            &bits.map(u32::to_le_bytes).concat(),
+        )
+        .unwrap();
+        run(float_graph.clone(), QnnConfig::gpu(), input, &expected);
+
+        for (config, graph, message) in [
+            (QnnConfig::htp(), float_graph, "preserves the input bits"),
+            (
+                QnnConfig::htp(),
+                make_graph(DataType::Int32, &[3], &[1, 4], Some([2, -1, 2, 1])),
+                "indices[1]=-1",
+            ),
+            (
+                QnnConfig::htp(),
+                make_graph(DataType::Int32, &[3], &[1, 4], None),
+                "runtime index validation",
+            ),
+        ] {
+            let (runtime, _) = mock_runtime(config, false, false, false);
+            let error = crate::lowering::lower_graph_candidates(&runtime, &graph, None)
+                .into_values()
+                .next()
+                .unwrap()
+                .expect_err("unsafe feature gather must not be lowered");
+            assert!(error.to_string().contains(message), "{error}");
         }
     }
 
