@@ -97,6 +97,8 @@ pub enum Route {
     Adaptive {
         host_ns: std::num::NonZeroU64,
         regions: Regions,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        packed_prefill: bool,
     },
     Split {
         regions: Regions,
@@ -111,6 +113,19 @@ pub enum Route {
 }
 
 impl Route {
+    fn uses_packed_prefill(&self) -> bool {
+        matches!(
+            self,
+            Self::Split {
+                packed_prefill: true,
+                ..
+            } | Self::Adaptive {
+                packed_prefill: true,
+                ..
+            }
+        )
+    }
+
     fn whole_drift(&self) -> bool {
         matches!(self, Self::Drift | Self::DynamicDrift)
     }
@@ -460,14 +475,7 @@ impl FleetPlan {
                 p.tile_rows = rows;
             }
             p.drift_projection = projection.then(|| library.clone());
-            p.drift_prefill = matches!(
-                m.route,
-                Route::Split {
-                    packed_prefill: true,
-                    ..
-                }
-            )
-            .then(|| library.clone());
+            p.drift_prefill = m.route.uses_packed_prefill().then(|| library.clone());
             p.assigned = Some(Arc::new(Regions(regions.0.clone())));
             Arc::new(p)
         };
@@ -628,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn only_explicit_split_replays_packed_prefill() -> Result<()> {
+    fn only_explicit_alternates_replay_packed_prefill() -> Result<()> {
         let ordinary: Route = serde_json::from_str(r#"{"split":{"regions":[]}}"#)?;
         assert!(matches!(
             ordinary,
@@ -1020,6 +1028,7 @@ mod tests {
         plan.models[0].route = Route::Adaptive {
             regions: Regions(vec![]),
             host_ns: std::num::NonZeroU64::MIN,
+            packed_prefill: true,
         };
         let mut other = assignment("other");
         other.route = Route::Drift;
@@ -1035,6 +1044,11 @@ mod tests {
         assert!(Arc::ptr_eq(&a.load, &b.load));
         let loaded: FleetPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
         assert!(!Arc::ptr_eq(&loaded.load, &a.load));
+        assert!(loaded.models[0].route.uses_packed_prefill());
+        assert!(!loaded.models[1].route.uses_packed_prefill());
+        let plain: Route = serde_json::from_str(r#"{"adaptive":{"host_ns":1,"regions":[]}}"#)?;
+        assert!(!plain.uses_packed_prefill());
+        assert!(!serde_json::to_string(&plain)?.contains("packed_prefill"));
         plan.models[0].route = Route::DecodeGuard {
             cut: None,
             prefixes: vec![],
