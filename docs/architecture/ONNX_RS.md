@@ -1189,8 +1189,8 @@ Float32 projection on the same feature types. They pick labels from the raw
 scores before post-transform, use the same bound for normalized multiclass
 scores, and keep the legacy single-margin binary score layout. Managed string
 labels require a provider with string support.
-QNN Adreno in user-provided precision mode lowers static Float32 or Int32
-`LinearClassifier` with two to 32 complete score rows and Int64 labels,
+QNN Adreno in user-provided precision mode lowers static Float32, Int32,
+Int64, or Float64 `LinearClassifier` with two to 32 complete score rows and Int64 labels,
 subject to backend validation of Int64 Gather. It chooses the first maximum
 from raw scores before the Float32 post-transform and gathers labels without
 narrowing. The two-label single-margin layout uses a zero label threshold and
@@ -1203,6 +1203,9 @@ any score transform. Adreno also lowers bounded, uncalibrated `LINEAR`,
 `POLY`, `RBF`, and `SIGMOID` support-vector classifiers when QAIRT validates
 the Float64 operations. Nonlinear functions use the same wide evaluation
 followed by Float32 rounding as the CPU reference.
+Int64 features cast directly to Float32. Float64 features are rounded to
+Float32 for direct and dot-based classifiers; Float64 RBF features are not
+claimed by this path.
 Float32 products are accumulated in support-vector order in Float64; pair
 votes compare the widened margin before it is narrowed to Float32. Calibrated
 binary and small multiclass support-vector models use the same bounded
@@ -1211,8 +1214,13 @@ Adreno combines class updates into vector operations without reordering
 the accumulation within a dot product. It admits up to six classes for
 calibration, with a batch limit governed by the unrolled graph budget.
 QNN lowers static `LinearRegressor` and `SVMRegressor` on Adreno in
-user-provided precision mode. Inputs may be Float32 or Int32; projection and
-score transforms stay Float32. Support-vector kernels compute each `LINEAR`,
+user-provided precision mode. Float32, Int32, and Int64 inputs use Float32
+projection and score transforms. Float64 inputs use ordered Float64
+projections for linear regression, including linear SVM support vectors and
+one-class thresholds, within a 512-term feature/support budget and subject
+to QAIRT validation. Float64 nonlinear
+regression kernels and score transforms are not claimed. For the Float32 path,
+support-vector kernels compute each `LINEAR`,
 `POLY`, `RBF`, or `SIGMOID` response before applying its coefficient. RBF
 reduces squared feature differences rather than expanding squared norms.
 HTP and forced FP16 modes are not claimed by this path.

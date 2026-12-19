@@ -3,6 +3,7 @@
 use nxrt_ep_ops::ml_linear::validate_svm_classifier_transform;
 use nxrt_ir::{svm_classifier::Attributes, svm_regressor::KernelKind};
 
+use super::super::ml_linear::ordered_dot;
 use super::{
     Decision, LoweredTensor, QnnParamSpec, ScoreLayout, ScoreOps, binary_index, calibration,
     first_max, gather_axis, index_constant,
@@ -165,7 +166,18 @@ fn ordered_responses(
 ) -> LoweredTensor {
     let supports = model.supports as u32;
     let rbf = matches!(model.kind, KernelKind::Rbf);
-    let mut sum = lower.constant("response_seed".into(), 1, [if rbf { 0.0 } else { -0.0 }]);
+    if !rbf {
+        let dot = ordered_dot(
+            lower,
+            x,
+            model.support_vectors,
+            supports,
+            "support_responses",
+            -0.0,
+        );
+        return evaluate_response(lower, dot, model);
+    }
+    let mut sum = lower.constant("distance_seed".into(), 1, [0.0]);
     for column in 0..model.features {
         let feature = gather_column(lower, &x, column);
         let coefficients = lower.constant(
@@ -176,19 +188,20 @@ fn ordered_responses(
                 .chunks_exact(model.features)
                 .map(|row| f64::from(row[column])),
         );
-        let factors = if rbf {
-            let delta = lower.internal_op(
-                "ElementWiseSubtract",
-                vec![feature, coefficients],
-                F32,
-                supports,
-                Vec::new(),
-            );
-            vec![delta.clone(), delta]
-        } else {
-            vec![feature, coefficients]
-        };
-        let product = lower.internal_op("ElementWiseMultiply", factors, F32, supports, Vec::new());
+        let delta = lower.internal_op(
+            "ElementWiseSubtract",
+            vec![feature, coefficients],
+            F32,
+            supports,
+            Vec::new(),
+        );
+        let product = lower.internal_op(
+            "ElementWiseMultiply",
+            vec![delta.clone(), delta],
+            F32,
+            supports,
+            Vec::new(),
+        );
         sum = lower.internal_op(
             "ElementWiseAdd",
             vec![sum, product],

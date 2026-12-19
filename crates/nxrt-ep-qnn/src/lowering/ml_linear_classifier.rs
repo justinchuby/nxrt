@@ -2,18 +2,20 @@
 
 use nxrt_ir::{
     DataType, Graph, Node, linear_classifier, linear_classifier::Labels,
-    linear_regressor::Transform, svm_classifier,
+    linear_regressor::Transform, svm_classifier, svm_regressor::KernelKind,
 };
 
 use super::{
     LoweredTensor, LoweredUnit, QnnParamSpec,
-    ml_linear::{fits_f32_buffer, projection, static_table},
+    ml_linear::{fits_buffer, fits_f32_buffer, projection, static_table},
     ml_scores::ScoreOps,
     require_static_dims,
 };
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
-use crate::ffi::{QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64};
+use crate::ffi::{
+    QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_FLOAT_64, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64,
+};
 use crate::runtime::QnnRuntime;
 use crate::shared_context::QuantEncoding;
 
@@ -197,12 +199,23 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             model.score_count as u32
         }
     };
-    let x_dtype = match graph.value(*input).dtype() {
+    let input_dtype = graph.value(*input).dtype();
+    let x_dtype = match input_dtype {
         DataType::Float32 => QNN_DATATYPE_FLOAT_32,
         DataType::Int32 => QNN_DATATYPE_INT_32,
+        DataType::Int64 => QNN_DATATYPE_INT_64,
+        DataType::Float64 => {
+            if matches!(&attrs.basis, Basis::SupportVectors(model) if matches!(model.kind, KernelKind::Rbf))
+            {
+                return Err(unsupported(
+                    "Float64 RBF classifier inputs need a provider that defines the Float64 distance precision; use explicit Float32 features or a provider supporting that profile".into(),
+                ));
+            }
+            QNN_DATATYPE_FLOAT_64
+        }
         dtype => {
             return Err(unsupported(format!(
-                "Adreno classification supports Float32 or Int32 features, got {dtype:?}; choose another provider for that input dtype"
+                "Adreno classification supports Float32, Int32, Int64, or supported Float64 features, got {dtype:?}; choose another provider for that input dtype"
             )));
         }
     };
@@ -217,7 +230,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             "bind Int64 [{batch}] labels and Float32 [{batch}, {score_columns}] scores"
         )));
     }
-    if !fits_f32_buffer(&input_dims)
+    if !fits_buffer(&input_dims, input_dtype.byte_size())
         || !fits_f32_buffer(&score_dims)
         || batch.checked_mul(8).is_none()
     {
@@ -241,7 +254,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         dims: input_dims,
         quant: QuantEncoding::None,
     };
-    if x_dtype == QNN_DATATYPE_INT_32 {
+    if x_dtype != f32_dtype {
         let cast = lower.internal_shaped(f32_dtype, x.dims().to_vec());
         lower.emit("Cast", vec![x], cast.clone(), Vec::new());
         x = cast;

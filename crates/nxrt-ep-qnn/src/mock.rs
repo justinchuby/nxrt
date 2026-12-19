@@ -1138,6 +1138,11 @@ unsafe extern "C" fn mock_graph_execute(
                         return MOCK_ERR_INVALID_ARG;
                     };
                     int_values.insert(output.clone(), out);
+                } else if let Some(data) = wide_values.get(input) {
+                    let Some(out) = gather_values(data, indices, dims, op.axis as usize) else {
+                        return MOCK_ERR_INVALID_ARG;
+                    };
+                    wide_values.insert(output.clone(), out);
                 } else {
                     let Some(out) = values
                         .get(input)
@@ -1558,6 +1563,12 @@ unsafe extern "C" fn mock_graph_execute(
                 let output = &op.output_names[0];
                 let data = int_values[&op.input_names[0]].clone();
                 int_values.insert(output.clone(), data);
+                shapes.insert(output.clone(), g.tensors[output].dims.clone());
+            }
+            "Reshape" if wide_values.contains_key(&op.input_names[0]) => {
+                let output = &op.output_names[0];
+                let data = wide_values[&op.input_names[0]].clone();
+                wide_values.insert(output.clone(), data);
                 shapes.insert(output.clone(), g.tensors[output].dims.clone());
             }
             "Cast" if g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_16 => {
@@ -4235,6 +4246,81 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_classifiers_round_wide_features_once_before_projection_on_adreno() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let wide_keys = (1_i64 << 60) + (1_i64 << 36) + 1;
+        let slightly_above_midpoint = f64::from_bits((1.0f64 + 2.0f64.powi(-24)).to_bits() + 1);
+        for (dtype, bytes, scale) in [
+            (
+                DataType::Int64,
+                [wide_keys, -wide_keys].map(i64::to_le_bytes).concat(),
+                2.0f32.powi(-60),
+            ),
+            (
+                DataType::Float64,
+                [slightly_above_midpoint, -slightly_above_midpoint]
+                    .map(f64::to_le_bytes)
+                    .concat(),
+                1.0,
+            ),
+        ] {
+            for op in ["LinearClassifier", "SVMClassifier"] {
+                let mut graph = Graph::new();
+                graph.set_opset_import("ai.onnx.ml", 1);
+                let x = add_val(&mut graph, "x", dtype, &[2, 1]);
+                let y = add_val(&mut graph, "labels", DataType::Int64, &[2]);
+                let z = add_val(&mut graph, "scores", DataType::Float32, &[2, 2]);
+                graph.set_inputs(vec![x]);
+                graph.set_outputs(vec![y, z]);
+                let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y, z]);
+                node.set_domain("ai.onnx.ml");
+                node.attributes.extend([
+                    (
+                        "classlabels_ints".into(),
+                        Attribute::Ints(vec![i64::MAX - 1, i64::MIN + 7]),
+                    ),
+                    ("coefficients".into(), Attribute::Floats(vec![scale, 0.0])),
+                ]);
+                if op == "LinearClassifier" {
+                    node.attributes
+                        .insert("intercepts".into(), Attribute::Floats(vec![0.0, 0.0]));
+                } else {
+                    node.attributes
+                        .insert("rho".into(), Attribute::Floats(vec![0.0]));
+                }
+                graph.insert_node(node);
+                let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+                let mut session = InferenceSession::builder()
+                    .model_graph(graph, Default::default())
+                    .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                        QnnSharedContext::new(runtime).unwrap(),
+                        None,
+                    )))
+                    .option("opset_conversion", "strict")
+                    .build()
+                    .unwrap();
+                assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+                assert!(session.execution_provider_fallback_report().is_none());
+                assert_eq!(
+                    crate::compiled_qnn_backend(session.graph().nodes().values().next().unwrap()),
+                    Some(QnnBackendKind::Gpu)
+                );
+                let x = Tensor::from_raw(dtype, vec![2, 1], &bytes).unwrap();
+                let outputs = session.run(&[("x", &x)]).unwrap();
+                let rounded = 1.0f32.next_up();
+                assert_eq!(
+                    outputs[1].to_vec_f32(),
+                    [rounded, 0.0, -rounded, 0.0],
+                    "{op} {dtype:?}"
+                );
+                assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
     fn ml_regression_converts_and_runs_without_narrowing_on_adreno() {
         use nxrt_session::{InferenceSession, Tensor};
 
@@ -4368,6 +4454,85 @@ mod tests {
         assert_eq!(
             run(svm, Tensor::from_f32(&[3, 1], &[-1.0, 0.0, 1.0]).unwrap()),
             [-1.0, -1.0, 1.0],
+        );
+
+        let wide = (1_i64 << 60) + (1_i64 << 36) + 1;
+        for op in ["LinearRegressor", "SVMRegressor"] {
+            let mut attrs = vec![("coefficients", Attribute::Floats(vec![2.0f32.powi(-60)]))];
+            if op == "SVMRegressor" {
+                attrs.push(("rho", Attribute::Floats(vec![0.0])));
+            }
+            let graph = make_graph(op, DataType::Int64, &[2, 1], &[2, 1], attrs);
+            let bytes = [wide, -wide].map(i64::to_le_bytes).concat();
+            let scores = run(
+                graph,
+                Tensor::from_raw(DataType::Int64, vec![2, 1], &bytes).unwrap(),
+            );
+            assert_eq!(scores, [1.0f32.next_up(), -1.0f32.next_up()], "{op}");
+        }
+        let doubles = |shape, values: &[f64]| {
+            let bytes: Vec<_> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+            Tensor::from_raw(DataType::Float64, shape, &bytes).unwrap()
+        };
+        let huge = 2.0f64.powi(200);
+        let linear = make_graph(
+            "LinearRegressor",
+            DataType::Float64,
+            &[3],
+            &[1, 1],
+            vec![
+                ("coefficients", Attribute::Floats(vec![1.0, -1.0, 1.0])),
+                ("intercepts", Attribute::Floats(vec![0.5])),
+            ],
+        );
+        let mut nonlinear = linear.clone();
+        let linear_id = nonlinear.nodes().values().next().unwrap().id();
+        nonlinear.node_mut(linear_id).attributes_mut().insert(
+            "post_transform".into(),
+            Attribute::String("LOGISTIC".into()),
+        );
+        let (runtime, _) = mock_runtime(QnnConfig::gpu(), false, false, false);
+        let error = crate::lowering::lower_graph_candidates(&runtime, &nonlinear, None)
+            .into_values()
+            .next()
+            .unwrap()
+            .expect_err("Float64 scores must not be narrowed before a regression transform");
+        assert!(
+            error.to_string().contains("Float64 nonlinear regression"),
+            "{error}"
+        );
+        assert_eq!(run(linear, doubles(vec![3], &[huge, huge, 1.0])), [1.5]);
+        let linear_svm = make_graph(
+            "SVMRegressor",
+            DataType::Float64,
+            &[2, 1],
+            &[2, 1],
+            vec![
+                ("coefficients", Attribute::Floats(vec![1.0, -1.0])),
+                ("support_vectors", Attribute::Floats(vec![1.0, 1.0])),
+                ("n_supports", Attribute::Int(2)),
+                ("rho", Attribute::Floats(vec![0.5])),
+            ],
+        );
+        assert_eq!(
+            run(linear_svm, doubles(vec![2, 1], &[huge, -huge])),
+            [0.5, 0.5]
+        );
+        let threshold = make_graph(
+            "SVMRegressor",
+            DataType::Float64,
+            &[3, 1],
+            &[3, 1],
+            vec![
+                ("coefficients", Attribute::Floats(vec![1.0])),
+                ("rho", Attribute::Floats(vec![0.0])),
+                ("one_class", Attribute::Int(1)),
+            ],
+        );
+        let tiny = 2.0f64.powi(-160);
+        assert_eq!(
+            run(threshold, doubles(vec![3, 1], &[-tiny, 0.0, tiny])),
+            [-1.0, -1.0, 1.0]
         );
 
         for (kind, input_shape, values, vectors, one_class) in [
