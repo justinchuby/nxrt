@@ -247,6 +247,66 @@ pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
     })
 }
 
+fn spatial_padding(n: &Node, args: &[Tensor], mode: &str) -> Result<Node> {
+    let invalid = || {
+        error(format!(
+            "{} {mode} requires NCHW, no explicit pads and positive 2D window parameters",
+            n.op_type
+        ))
+    };
+    if n.attr("pads").is_some() {
+        return Err(invalid());
+    }
+    let [_, _, h, w] = args.first().ok_or_else(invalid)?.shape()[..] else {
+        return Err(invalid());
+    };
+    let pair = |key, default| -> Result<[usize; 2]> {
+        let Some(a) = n.attr(key) else {
+            return Ok(default);
+        };
+        let Some(&[y, x]) = a.as_ints() else {
+            return Err(invalid());
+        };
+        if !(1..=i32::MAX as i64).contains(&y) || !(1..=i32::MAX as i64).contains(&x) {
+            return Err(invalid());
+        }
+        Ok([y as usize, x as usize])
+    };
+    let kernel = if n.op_type == "Conv" {
+        let [_, _, kh, kw] = args.get(1).ok_or_else(invalid)?.shape()[..] else {
+            return Err(invalid());
+        };
+        [kh, kw]
+    } else {
+        pair("kernel_shape", [0; 2])?
+    };
+    let stride = pair("strides", [1; 2])?;
+    let dilation = pair("dilations", [1; 2])?;
+    let mut pads = vec![0i64; 4];
+    if kernel.contains(&0) {
+        return Err(invalid());
+    }
+    if mode != "VALID" {
+        for (i, extent) in [h, w].into_iter().enumerate() {
+            let span = (kernel[i] - 1) * dilation[i] + 1;
+            let total = span.saturating_sub(1 + (extent - 1) % stride[i]);
+            let first = if mode == "SAME_LOWER" {
+                total.div_ceil(2)
+            } else {
+                total / 2
+            };
+            pads[i] = first as i64;
+            pads[i + 2] = (total - first) as i64;
+        }
+    }
+    let mut explicit = n.clone();
+    explicit.attributes.remove("auto_pad");
+    explicit
+        .attributes
+        .insert("pads".into(), nxrt_ir::Attribute::Ints(pads));
+    Ok(explicit)
+}
+
 fn convolution(
     b: &Builder,
     n: &Node,
@@ -342,6 +402,17 @@ pub(super) fn op(
     {
         return Err(unsupported());
     }
+    // MIL takes explicit leading and trailing padding for each spatial axis.
+    let normalized;
+    let n = if matches!(n.op_type.as_str(), "Conv" | "MaxPool" | "AveragePool")
+        && let Some(mode @ ("SAME_UPPER" | "SAME_LOWER" | "VALID")) =
+            n.attr("auto_pad").and_then(|a| a.as_str())
+    {
+        normalized = spatial_padding(n, args, mode)?;
+        &normalized
+    } else {
+        n
+    };
     let only = |names: &[&str]| n.attributes.keys().all(|s| names.contains(&s.as_str()));
     // MIL scalar activation parameters are stored in FP16.
     let parameter = |name, default| {
@@ -459,6 +530,7 @@ pub(super) fn op(
         ("Div", [x, y]) if only(&[]) => b.division(x, y),
         ("Pow", [x, y]) if only(&[]) => b.power(x, y),
         ("Max", [x, y]) if only(&[]) => b.maximum(x, y),
+        ("Erf", [x]) if only(&[]) => b.erf(x),
         ("Abs", [x]) if only(&[]) => b.absolute(x),
         ("Log", [x]) if only(&[]) => b.logarithm(x, 0.),
         ("Sqrt", [x]) if only(&[]) => b.square_root(x),
@@ -962,6 +1034,28 @@ mod tests {
         }
         g.add_input(w);
         reject(&g, "immutable");
+    }
+
+    #[test]
+    fn same_padding_splits_odd_totals_by_direction() {
+        let b = Builder::new();
+        let input = b.placeholder([1, 8, 6, 7], Float16).unwrap();
+        let mut n = Node::new(NodeId(0), "MaxPool", vec![], vec![]);
+        n.attributes
+            .insert("kernel_shape".into(), Attribute::Ints(vec![3, 2]));
+        n.attributes
+            .insert("strides".into(), Attribute::Ints(vec![2, 2]));
+        for (mode, expected) in [
+            ("SAME_UPPER", [0, 0, 1, 1]),
+            ("SAME_LOWER", [1, 1, 0, 0]),
+            ("VALID", [0; 4]),
+        ] {
+            let explicit = spatial_padding(&n, &[input], mode).unwrap();
+            assert_eq!(explicit.attr("pads").unwrap().as_ints().unwrap(), expected);
+        }
+        n.attributes
+            .insert("pads".into(), Attribute::Ints(vec![0; 4]));
+        assert!(spatial_padding(&n, &[input], "SAME_UPPER").is_err());
     }
 
     #[test]

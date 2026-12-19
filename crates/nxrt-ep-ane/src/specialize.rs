@@ -170,6 +170,7 @@ impl Compiler<'_> {
         let param = |i| ints(g, input(n, i)?);
         let op = n.op_type.as_str();
         match op {
+            "Resize" => vision::resize(g, b, n, &x, &target),
             "BatchNormalization" => vision::batch_norm(g, b, n, &x),
             "Clip" if n.inputs().len() == 3 && n.attributes.is_empty() => {
                 let bound = |i| -> Result<f32> {
@@ -241,6 +242,49 @@ impl Compiler<'_> {
             "Pad" | "ReduceL2" => {
                 Err(format!("unsupported {op} outside a framed transform").into())
             }
+            "Expand" if n.attributes.is_empty() && n.inputs().len() == 2 => {
+                let requested = param(1)?;
+                if dims(g, input(n, 1)?)? != [x.shape().len()] {
+                    return Err("expected rank-preserving Expand".into());
+                }
+                let requested = requested
+                    .into_iter()
+                    .map(usize::try_from)
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                if requested.contains(&0)
+                    || nxrt_ir::broadcast_shapes(x.shape(), &requested)? != target
+                {
+                    return Err("incompatible Expand dimensions".into());
+                }
+                let repeats = target
+                    .iter()
+                    .zip(x.shape())
+                    .map(|(a, b)| a / b)
+                    .collect::<Vec<_>>();
+                if repeats.iter().all(|&n| n == 1) {
+                    Ok(x)
+                } else {
+                    Ok(b.tile(&x, &repeats)?)
+                }
+            }
+            "Gather"
+                if n.inputs().len() == 2
+                    && n.attributes.keys().all(|k| k == "axis")
+                    && dims(g, input(n, 1)?)?.is_empty() =>
+            {
+                let axis = n
+                    .attr("axis")
+                    .map_or(Some(0), |a| a.as_int())
+                    .and_then(|v| nxrt_ir::try_resolve_axis(v, x.shape().len()))
+                    .ok_or("invalid Gather axis")?;
+                let index = nxrt_ir::try_resolve_axis(param(1)?[0], x.shape()[axis])
+                    .ok_or("Gather index out of range")?;
+                let mut begin = vec![0; x.shape().len()];
+                begin[axis] = index;
+                let mut size = x.shape().to_vec();
+                size[axis] = 1;
+                Ok(b.squeeze(&b.slice(&x, begin, size)?, &[axis])?)
+            }
             "Reshape" => reshape(b, &x, &target),
             "Unsqueeze" => reshape(
                 b,
@@ -307,6 +351,19 @@ fn build(g: &Graph) -> Result<lower::Plan> {
     let mut regions = HashMap::new();
     for &id in order.iter().rev() {
         let n = g.node(id);
+        if n.op_type == "Split"
+            && !n.outputs().is_empty()
+            && n.domain().is_empty()
+            && n.overload.is_empty()
+            && !n.has_runtime_artifact()
+            && vision::supported_opset(g, n)
+            && n.outputs().iter().all(|o| {
+                o.is_some_and(|v| !live.contains(&v) && g.value(v).dtype() == DataType::Float32)
+            })
+        {
+            // All live sections were lowered from their pre-reshape source.
+            continue;
+        }
         let &[Some(out)] = n.outputs() else {
             return Err(format!("expected one result at {id:?}").into());
         };
@@ -316,7 +373,7 @@ fn build(g: &Graph) -> Result<lower::Plan> {
             || n.has_runtime_artifact()
             || !vision::supported_opset(g, n)
             || g.value(out).dtype() != DataType::Float32
-            || n.inputs().iter().any(Option::is_none)
+            || (n.op_type != "Resize" && n.inputs().iter().any(Option::is_none))
         {
             return Err(format!(
                 "{id:?} {} requires a supported standard FP32 signature with populated operands at opset {:?}", n.op_type, g.effective_opset(n)

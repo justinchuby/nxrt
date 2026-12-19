@@ -15,6 +15,37 @@ fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
     }
     use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
     let mut g = nxrt_loader::load_model(&path, &limits)?;
+    // A single-feed probe may explicitly bind every optional initializer
+    // to its model default. Production sessions retain override semantics.
+    if std::env::var("NXRT_ANE_USE_DEFAULTS").as_deref() == Ok("1") {
+        let overrides = g
+            .overridable_initializer_inputs()
+            .collect::<std::collections::HashSet<_>>();
+        g.retain_inputs(|v| !overrides.contains(&v));
+    }
+    if let Ok(shape) = std::env::var("NXRT_ANE_INPUT_SHAPE") {
+        let &[x] = g.inputs() else {
+            return Err("expected one runtime input for the shape override".into());
+        };
+        let extents = shape
+            .split(',')
+            .map(str::parse::<usize>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let dims = g
+            .value(x)
+            .tensor_shape()
+            .ok_or("expected known input rank")?;
+        if dims.len() != extents.len() || extents.contains(&0) {
+            return Err("supply one positive extent per input dimension".into());
+        }
+        let port = g.value(x).name.as_deref().ok_or("expected a named input")?;
+        let overrides = extents
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| (port.to_owned(), i, n))
+            .collect::<Vec<_>>();
+        nxrt_session::apply_dimension_overrides(&mut g, &overrides)?;
+    }
     // This direct kernel probe bypasses session preparation. Use the same
     // runtime converter and fail visibly if a graph cannot upgrade.
     let target = onnx_std::OpsetDomain::Standard.latest();
@@ -27,7 +58,16 @@ fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     nxrt_optimizer::ConstantFolding.run(&mut g, &PassContext::new())?;
+    // Folding shape expressions can make previously unresolved data shapes concrete.
+    let imports = g.opset_imports().clone();
+    nxrt_shape_inference::InferenceRegistry::default_registry().infer_graph(
+        &mut g,
+        &imports,
+        nxrt_shape_inference::MergePolicy::Permissive,
+    )?;
+    nxrt_optimizer::ConstantFolding.run(&mut g, &PassContext::new())?;
     nxrt_optimizer::StandardOpFusion::new().run(&mut g, &PassContext::new())?;
+    nxrt_optimizer::DeadNodeElimination.run(&mut g, &PassContext::new())?;
     println!("standard opset {:?}", g.opset_import(""));
     let ep = AneExecutionProvider;
     let start = Instant::now();
