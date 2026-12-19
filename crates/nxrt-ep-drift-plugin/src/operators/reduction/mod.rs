@@ -80,6 +80,28 @@ fn can_collapse_static_axes(rank: usize, axes: &[i64]) -> bool {
     groups <= 4
 }
 
+/// A runtime axes count alone cannot rule out alternating reduction groups.
+/// Only widen the claim when immutable axes prove the four-dimensional view.
+pub(super) fn collapsible(graph: &nxrt_ir::Graph, node: &Node) -> Option<Reduction> {
+    let [Some(data), Some(axes)] = node.inputs() else {
+        return None;
+    };
+    let shape = graph.value(*data).tensor_shape()?;
+    if shape.len() <= 4 || graph.value(*data).dtype() != DataType::Float32 {
+        return None;
+    }
+    let mut spec = Reduction::for_node(node, graph.effective_opset(node)?)?;
+    if !spec.runtime_axes || spec.scan.is_some() || spec.spatial_only {
+        return None;
+    }
+    let axes = super::region::constant_i64(graph, *axes)?;
+    if axes.len() < 2 || !can_collapse_static_axes(shape.len(), &axes) {
+        return None;
+    }
+    spec.axes = Some(axes);
+    Some(spec)
+}
+
 impl Reduction {
     pub(super) fn for_node(node: &Node, opset: u64) -> Option<Self> {
         if !node.is_default_domain() || node.outputs().len() != 1 {
@@ -202,7 +224,8 @@ impl Reduction {
 
     pub(crate) fn graph_primitive(&self) -> Option<crate::drift::builder::Reduction> {
         use crate::drift::builder::Reduction as Primitive;
-        if self.spatial_only || self.scan.is_some() {
+        if self.scan.is_some() || (self.spatial_only && !matches!(self.operation, Operation::Mean))
+        {
             return None;
         }
         Some(match self.operation {
@@ -480,6 +503,33 @@ struct ReductionKernel {
 }
 
 impl Kernel for ReductionKernel {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        self.spec.runtime_axes && self.spec.axes.is_some()
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if !self.supports_metadata_output_shapes() {
+            return Ok(None);
+        }
+        let [data, axes] = inputs else {
+            return Err(EpError::KernelFailed(
+                "expected data and reduction axes".into(),
+            ));
+        };
+        if !data.present
+            || !axes.present
+            || data.dtype != DataType::Float32
+            || axes.dtype != DataType::Int64
+        {
+            return Err(EpError::KernelFailed("invalid reduction metadata".into()));
+        }
+        let (_, shape, _) = self.spec.graph_axes_collapsed(data.shape, None)?;
+        Ok(Some(vec![shape]))
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let dense = |value: &TensorView| {
             value.device.device_type.is_host_accessible()

@@ -20226,6 +20226,182 @@ fn check_fused_binary_broadcast(
     Ok(())
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_spatial_and_spectral_graphs() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    check_window_pool(&build)?;
+    check_dft(&build)?;
+    check_stft(&build)?;
+    check_dropout(&build)?;
+
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 8);
+    let batch = Dim::Symbolic(graph.intern_symbol("batch"));
+    let mut tensor = |name, h| {
+        graph.create_named_value(
+            name,
+            DataType::Float32,
+            vec![batch, Dim::Static(1), Dim::Static(h), Dim::Static(h)],
+        )
+    };
+    let x = tensor("x", 2);
+    let normalized = tensor("normalized", 2);
+    let dropped = tensor("dropped", 2);
+    let y = tensor("y", 1);
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut slots = vec![Some(x)];
+    for v in [2f32, 1., 3., 4.] {
+        let p = graph.create_value(DataType::Float32, static_shape([1]));
+        graph.set_initializer(
+            p,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![1],
+                v.to_le_bytes().to_vec(),
+            ))),
+        );
+        slots.push(Some(p));
+    }
+    let mut bn = Node::new(NodeId(0), "BatchNormalization", slots, vec![normalized]);
+    bn.attributes.insert("spatial".into(), Attribute::Int(1));
+    bn.attributes.insert("epsilon".into(), Attribute::Float(0.));
+    graph.insert_node(bn);
+    let mut drop = Node::new(NodeId(1), "Dropout", vec![Some(normalized)], vec![dropped]);
+    drop.attributes
+        .insert("ratio".into(), Attribute::Float(0.25));
+    graph.insert_node(drop);
+    let mut pool = Node::new(NodeId(2), "MaxPool", vec![Some(dropped)], vec![y]);
+    pool.attributes
+        .insert("kernel_shape".into(), Attribute::Ints(vec![2, 2]));
+    graph.insert_node(pool);
+    let mut session = build(graph)?;
+    for n in [1, 2, 1] {
+        let input = Tensor::from_f32(&[n, 1, 2, 2], &[1., 2., 3., 4., 5., 6., 7., 8.][..4 * n])?;
+        let result = session.run(&[("x", &input)])?;
+        assert_eq!(result[0].to_vec_f32(), &[2., 6.][..n]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_dft_projection_and_high_rank_reduction() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    let mut g = Graph::new();
+    g.set_opset_import(String::new(), 18);
+    let batch = Dim::Symbolic(g.intern_symbol("batch"));
+    let mut value = |name, tail: &[usize]| {
+        g.create_named_value(
+            name,
+            DataType::Float32,
+            std::iter::once(batch)
+                .chain(tail.iter().copied().map(Dim::Static))
+                .collect(),
+        )
+    };
+    let x = value("signal", &[2, 4, 1]);
+    let spec = value("spectrum", &[2, 3, 2]);
+    let projection = value("projection", &[2, 3, 1]);
+    let expanded = value("expanded", &[2, 3, 1, 1]);
+    let output = value("result", &[1, 1]);
+    let weights = g.create_named_value("weights", DataType::Float32, static_shape([2, 1]));
+    g.add_input(x);
+    g.add_input(weights);
+    g.add_output(output);
+    let mut constant = |dims: Vec<usize>, data: &[i64]| {
+        let id = g.create_value(DataType::Int64, static_shape(dims.clone()));
+        g.set_initializer(
+            id,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                dims,
+                data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            ))),
+        );
+        id
+    };
+    let length = constant(vec![], &[4]);
+    let shape = constant(vec![5], &[-1, 2, 3, 1, 1]);
+    let axes = constant(vec![2], &[1, 2]);
+    let mut dft = Node::new(NodeId(0), "DFT", vec![Some(x), Some(length)], vec![spec]);
+    dft.attributes.insert("axis".into(), Attribute::Int(-2));
+    dft.attributes.insert("onesided".into(), Attribute::Int(1));
+    g.insert_node(dft);
+    g.insert_node(Node::new(
+        NodeId(1),
+        "MatMul",
+        vec![Some(spec), Some(weights)],
+        vec![projection],
+    ));
+    g.insert_node(Node::new(
+        NodeId(2),
+        "Reshape",
+        vec![Some(projection), Some(shape)],
+        vec![expanded],
+    ));
+    let mut reduce = Node::new(
+        NodeId(3),
+        "ReduceMax",
+        vec![Some(expanded), Some(axes)],
+        vec![output],
+    );
+    reduce
+        .attributes
+        .insert("keepdims".into(), Attribute::Int(0));
+    g.insert_node(reduce);
+    let mut session = build(g)?;
+    let weights = Tensor::from_f32(&[2, 1], &[1., -1.])?;
+    for n in [1, 2, 1] {
+        let x = Tensor::from_f32(
+            &[n, 2, 4, 1],
+            &(1..=8 * n).map(|i| i as f32).collect::<Vec<_>>(),
+        )?;
+        let result = session.run(&[("signal", &x), ("weights", &weights)])?;
+        assert_eq!(result[0].to_vec_f32(), &[26., 58.][..n]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_padded_convolution_preserves_border_and_runtime_weights() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    let mut g = Graph::new();
+    g.set_opset_import(String::new(), 18);
+    let x = g.create_named_value("x", DataType::Float32, static_shape([1, 3, 2, 35]));
+    let w = g.create_named_value("w", DataType::Float32, static_shape([9, 3, 1, 3]));
+    let y = g.create_named_value("y", DataType::Float32, static_shape([1, 9, 2, 35]));
+    g.add_input(x);
+    g.add_input(w);
+    g.add_output(y);
+    let mut conv = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w)], vec![y]);
+    conv.attributes
+        .insert("pads".into(), Attribute::Ints(vec![0, 1, 0, 1]));
+    g.insert_node(conv);
+    let mut session = build(g)?;
+    let input = Tensor::from_f32(&[1, 3, 2, 35], &[1.; 210])?;
+    for first in [1., f32::INFINITY, f32::NAN, 2.] {
+        let mut weights = [1.; 81];
+        weights[0] = first;
+        let weights = Tensor::from_f32(&[9, 3, 1, 3], &weights)?;
+        let outputs = session.run(&[("x", &input), ("w", &weights)])?;
+        for (i, &actual) in outputs[0].to_vec_f32().iter().enumerate() {
+            let x = i % 35;
+            let mut expected = if x == 0 || x == 34 { 6. } else { 9. };
+            if i < 70 && x > 0 {
+                expected += first - 1.;
+            }
+            assert!(
+                actual == expected || (expected.is_nan() && actual.is_nan()),
+                "element {i} with first weight {first} expected {expected}, got {actual}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn strict_test_builder() -> anyhow::Result<impl Fn(Graph) -> anyhow::Result<InferenceSession>> {
     strict_test_builder_with_ml_conversion(false)
 }

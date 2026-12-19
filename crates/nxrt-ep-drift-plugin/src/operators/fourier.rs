@@ -101,36 +101,9 @@ impl Fourier {
         window: Option<&TensorView>,
         output: &mut TensorMut,
     ) -> Result<()> {
-        let Transform {
-            outer,
-            inner,
-            signal_length,
-            components,
-            length,
-        } = transform;
         let mode = self.mode;
-        let fft_len = if length.is_power_of_two() {
-            length
-        } else {
-            length
-                .checked_mul(2)
-                .and_then(|n| (n - 1).checked_next_power_of_two())
-                .ok_or_else(|| {
-                    failure("Bluestein convolution length exceeds addressable storage")
-                })?
-        };
-        checked_elements(&[outer, inner, fft_len, 2])?;
-        let key = [
-            outer,
-            inner,
-            signal_length,
-            components,
-            length,
-            mode.output_length(length),
-            mode.output_components(),
-            fft_len,
-        ]
-        .map(|n| n as i32);
+        let key = transform.geometry(mode)?;
+        let [_, _, signal_length, _, length, _, _, fft_len] = key.map(|n| n as usize);
         let framing_key = framing.map_or([0; 3], |framing| {
             [
                 framing.frames as i32,
@@ -151,17 +124,7 @@ impl Fourier {
         let graph = match cache.as_ref() {
             Some((cached, graph)) if *cached == cache_key => graph,
             _ => {
-                let twiddles: Vec<_> = (0..(fft_len / 2).max(1))
-                    .map(|k| {
-                        let (sin, cos) = (TAU * k as f64 / fft_len as f64).sin_cos();
-                        [cos as f32, sin as f32]
-                    })
-                    .collect();
-                let tables = if fft_len == length {
-                    BluesteinTables::default()
-                } else {
-                    bluestein(length, fft_len, mode.inverse())
-                };
+                let (twiddles, tables) = coefficients(length, fft_len, mode);
                 let handle = compile(
                     &self.backend.builder_api,
                     cache_key,
@@ -336,6 +299,145 @@ const POSTCHIRP: &str = r#"
     result[lane] = value * args.scale;
 "#;
 
+impl Transform {
+    fn geometry(&self, mode: DftMode) -> Result<[i32; 8]> {
+        let Transform {
+            outer,
+            inner,
+            signal_length,
+            components,
+            length,
+        } = *self;
+
+        let fft_len = if length.is_power_of_two() {
+            length
+        } else {
+            length
+                .checked_mul(2)
+                .and_then(|n| (n - 1).checked_next_power_of_two())
+                .ok_or_else(|| {
+                    failure("Bluestein convolution length exceeds addressable storage")
+                })?
+        };
+        checked_elements(&[outer, inner, fft_len, 2])?;
+        let key = [
+            outer,
+            inner,
+            signal_length,
+            components,
+            length,
+            mode.output_length(length),
+            mode.output_components(),
+            fft_len,
+        ]
+        .map(|n| n as i32);
+        Ok(key)
+    }
+}
+
+fn coefficients(length: usize, fft_len: usize, mode: DftMode) -> (Vec<[f32; 2]>, BluesteinTables) {
+    let twiddles: Vec<_> = (0..(fft_len / 2).max(1))
+        .map(|k| {
+            let (sin, cos) = (TAU * k as f64 / fft_len as f64).sin_cos();
+            [cos as f32, sin as f32]
+        })
+        .collect();
+    let tables = if fft_len == length {
+        BluesteinTables::default()
+    } else {
+        bluestein(length, fft_len, mode.inverse())
+    };
+    (twiddles, tables)
+}
+
+use crate::drift::builder as graph;
+use std::ffi::CStr;
+
+// The standalone and whole-graph builders have distinct value handles. Share
+// the FFT schedule, coefficients, dispatch grids and shader sources.
+trait FourierBuilder {
+    type Wire: Clone;
+    fn table(&mut self, shape: [i32; 4], data: &[f32]) -> Result<Self::Wire>;
+    fn dispatch(
+        &mut self,
+        inputs: &[(&CStr, Self::Wire)],
+        count: i32,
+        grid: [i32; 3],
+        source: &str,
+    ) -> Result<Self::Wire>;
+}
+
+impl FourierBuilder for Builder<'_> {
+    type Wire = Value;
+    fn table(&mut self, shape: [i32; 4], data: &[f32]) -> Result<Value> {
+        self.float_constant(shape, data)
+    }
+    fn dispatch(
+        &mut self,
+        inputs: &[(&CStr, Value)],
+        count: i32,
+        grid: [i32; 3],
+        source: &str,
+    ) -> Result<Value> {
+        self.named_shader_grid(inputs, flat(count), Some(grid), source)
+    }
+}
+impl FourierBuilder for graph::Builder {
+    type Wire = graph::Value;
+    fn table(&mut self, shape: [i32; 4], data: &[f32]) -> Result<Self::Wire> {
+        let bytes = data
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        self.constant(graph::Tensor::new(shape, graph::Scalar::F32)?, &bytes)
+    }
+    fn dispatch(
+        &mut self,
+        inputs: &[(&CStr, Self::Wire)],
+        count: i32,
+        grid: [i32; 3],
+        source: &str,
+    ) -> Result<Self::Wire> {
+        let inputs = inputs
+            .iter()
+            .map(|(name, value)| (*name, value))
+            .collect::<Vec<_>>();
+        let output = graph::Tensor::new(flat(count), graph::Scalar::F32)?;
+        // SAFETY: all FFT stages use the same bounded flat-word grid and checked
+        // signal, coefficient, workspace and result sizes as the standalone FFT.
+        let result = unsafe {
+            self.shader(
+                source,
+                &inputs,
+                &[(c"output", output)],
+                Some(grid.map(|x| x as u32)),
+                None,
+            )
+        }?;
+        Ok(result[0].clone())
+    }
+}
+
+pub(crate) fn emit_graph(
+    builder: &mut graph::Builder,
+    input: &graph::Value,
+    transform: Transform,
+    mode: DftMode,
+) -> Result<graph::Value> {
+    let key = transform.geometry(mode)?;
+    let (twiddles, tables) = coefficients(transform.length, key[7] as usize, mode);
+    let signal = builder.reshape(input, flat(key[0] * key[1] * key[2] * key[3]))?;
+    emit(
+        builder,
+        signal,
+        None,
+        (key, [0; 3]),
+        mode,
+        &twiddles,
+        &tables,
+    )
+}
+
 fn compile(
     api: &Api,
     (geometry, framing): WorkspaceKey,
@@ -343,6 +445,36 @@ fn compile(
     twiddles: &[[f32; 2]],
     tables: &BluesteinTables,
 ) -> Result<crate::drift::HostExecutable> {
+    let [outer, inner, signal_len, components, length, ..] = geometry;
+    let [frames, _, windowed] = framing;
+    let signal_outer = if frames == 0 { outer } else { outer / frames };
+    let signal_count = (signal_outer * inner * signal_len * components).max(1);
+    let mut builder = Builder::new(api)?;
+    let signal = builder.float_input(flat(signal_count))?;
+    let window = (windowed != 0)
+        .then(|| builder.float_input(flat(length)))
+        .transpose()?;
+    let output = emit(
+        &mut builder,
+        signal,
+        window,
+        (geometry, framing),
+        mode,
+        twiddles,
+        tables,
+    )?;
+    builder.finish(&[output])
+}
+
+fn emit<B: FourierBuilder>(
+    builder: &mut B,
+    signal: B::Wire,
+    window: Option<B::Wire>,
+    (geometry, framing): WorkspaceKey,
+    mode: DftMode,
+    twiddles: &[[f32; 2]],
+    tables: &BluesteinTables,
+) -> Result<B::Wire> {
     let [
         outer,
         inner,
@@ -353,23 +485,19 @@ fn compile(
         output_components,
         fft_len,
     ] = geometry;
-    let [frames, step, windowed] = framing;
+    let [frames, step, _] = framing;
     let convolution = fft_len != length;
-    let signal_outer = if frames == 0 { outer } else { outer / frames };
-    let signal_count = (signal_outer * inner * signal_len * components).max(1);
     let workspace = outer * inner * fft_len * 2;
     let output_count = outer * inner * output_len * output_components;
-    let mut builder = Builder::new(api)?;
-    let signal = builder.float_input(flat(signal_count))?;
     let mut load_inputs = vec![(c"signal", signal)];
     let mut load = vec![LOAD, if frames == 0 { INDEX } else { FRAME }, READ];
-    if windowed != 0 {
-        load_inputs.push((c"window", builder.float_input(flat(length))?));
+    if let Some(window) = window {
+        load_inputs.push((c"window", window));
         load.push(WINDOW);
     }
     let chirp = if convolution {
-        let chirp = builder.float_constant(flat(2 * length), tables.chirp.as_flattened())?;
-        load_inputs.push((c"chirp", chirp));
+        let chirp = builder.table(flat(2 * length), tables.chirp.as_flattened())?;
+        load_inputs.push((c"chirp", chirp.clone()));
         load.push(PRECHIRP);
         Some(chirp)
     } else {
@@ -389,15 +517,15 @@ fn compile(
         ("stages", stages),
         ("real_inverse", i32::from(mode == DftMode::RealInverse)),
     ];
-    let mut work = stage(&mut builder, &load_inputs, workspace, &load, &params)?;
-    let twiddle = builder.float_constant(flat(fft_len.max(2)), twiddles.as_flattened())?;
-    let transform = |builder: &mut Builder<'_>, mut input, backward| {
+    let mut work = stage(builder, &load_inputs, workspace, &load, &params)?;
+    let twiddle = builder.table(flat(fft_len.max(2)), twiddles.as_flattened())?;
+    let transform = |builder: &mut B, mut input, backward| {
         let butterfly = BUTTERFLY.replace("args.sign", if backward { "1.0f" } else { "-1.0f" });
         for level in 0..stages {
             let half = 1 << level;
             input = stage(
                 builder,
-                &[(c"input", input), (c"twiddle", twiddle)],
+                &[(c"input", input), (c"twiddle", twiddle.clone())],
                 workspace,
                 &[&butterfly],
                 &[("half_span", half), ("step", fft_len / (2 * half))],
@@ -405,17 +533,17 @@ fn compile(
         }
         Ok::<_, EpError>(input)
     };
-    work = transform(&mut builder, work, !convolution && mode.inverse())?;
+    work = transform(builder, work, !convolution && mode.inverse())?;
     if convolution {
-        let spectrum = builder.float_constant(flat(2 * fft_len), tables.spectrum.as_flattened())?;
+        let spectrum = builder.table(flat(2 * fft_len), tables.spectrum.as_flattened())?;
         work = stage(
-            &mut builder,
+            builder,
             &[(c"input", work), (c"spectrum", spectrum)],
             workspace,
             &[MULTIPLY],
             &[("fft_len", fft_len), ("stages", stages)],
         )?;
-        work = transform(&mut builder, work, true)?;
+        work = transform(builder, work, true)?;
     }
     let divisor = (if convolution { f64::from(fft_len) } else { 1.0 })
         * (if mode.inverse() {
@@ -434,7 +562,7 @@ fn compile(
     };
     let store = [STORE, tail, "}\n"].concat().replace("args.scale", &scale);
     let output = stage(
-        &mut builder,
+        builder,
         &inputs,
         output_count,
         &[&store],
@@ -445,20 +573,20 @@ fn compile(
             ("fft_len", fft_len),
         ],
     )?;
-    builder.finish(&[output])
+    Ok(output)
 }
 
 fn flat(count: i32) -> [i32; 4] {
     [1, 1, 1, count]
 }
 
-fn stage(
-    builder: &mut Builder<'_>,
-    inputs: &[(&std::ffi::CStr, Value)],
+fn stage<B: FourierBuilder>(
+    builder: &mut B,
+    inputs: &[(&CStr, B::Wire)],
     count: i32,
     parts: &[&str],
     params: &[(&str, i32)],
-) -> Result<Value> {
+) -> Result<B::Wire> {
     let grid = word_grid(count as usize);
     let mut source = flat_program(grid, &["float4 result = ucl::Init<float4>(0.0f);\n"]);
     for part in parts {
@@ -468,5 +596,5 @@ fn stage(
     for &(name, value) in params {
         source = source.replace(&format!("args.{name}"), &value.to_string());
     }
-    builder.named_shader_grid(inputs, flat(count), Some(grid), &source)
+    builder.dispatch(inputs, count, grid, &source)
 }
