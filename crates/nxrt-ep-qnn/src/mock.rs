@@ -5314,13 +5314,60 @@ mod tests {
             .concat()
         );
 
-        for unsafe_key in [0.0f32, f32::from_bits(1)] {
+        let keys = [1.0, 1.0f64.next_up(), f64::NAN, f64::NEG_INFINITY];
+        let values = [
+            (-0.0f64).to_bits(),
+            1.0f64.next_up().to_bits(),
+            0xfff8_0000_0000_0042,
+            f64::MAX.to_bits(),
+        ];
+        let wide_fallback = 1u64;
+        let wide_graph = make_graph(
+            DataType::Float64,
+            DataType::Float64,
+            &keys.map(f64::to_le_bytes).concat(),
+            &values.map(u64::to_le_bytes).concat(),
+            &wide_fallback.to_le_bytes(),
+            keys.len(),
+        );
+        let x = [
+            keys[0],
+            keys[1],
+            f64::from_bits(1),
+            f64::from_bits(0xfff8_0000_0042_0000),
+            keys[3],
+            -0.0,
+        ];
+        assert_eq!(
+            run(
+                wide_graph,
+                DataType::Float64,
+                &x.map(f64::to_le_bytes).concat()
+            ),
+            [
+                values[0],
+                values[1],
+                wide_fallback,
+                values[2],
+                values[3],
+                wide_fallback
+            ]
+            .map(u64::to_le_bytes)
+            .concat()
+        );
+
+        for (dtype, unsafe_key) in [
+            (DataType::Float32, 0.0f32.to_le_bytes().to_vec()),
+            (DataType::Float32, f32::from_bits(1).to_le_bytes().to_vec()),
+            (DataType::Float64, (-0.0f64).to_le_bytes().to_vec()),
+            (DataType::Float64, f64::from_bits(1).to_le_bytes().to_vec()),
+        ] {
             let mut graph = make_graph(
-                DataType::Float32,
+                dtype,
                 DataType::Int16,
-                &unsafe_key.to_le_bytes(),
+                &unsafe_key,
                 &1i16.to_le_bytes(),
-                &fallback.to_le_bytes(),
+                &(-31i16).to_le_bytes(),
                 1,
             );
             graph.set_opset_import("ai.onnx.ml", 5);

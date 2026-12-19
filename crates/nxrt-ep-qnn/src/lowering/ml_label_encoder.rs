@@ -7,8 +7,8 @@ use super::{LoweredQnnOp, LoweredTensor, LoweredUnit, require_static_dims};
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
 use crate::ffi::{
-    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_16, QNN_DATATYPE_INT_32,
-    QNN_DATATYPE_INT_64,
+    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_FLOAT_64, QNN_DATATYPE_INT_16,
+    QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64,
 };
 use crate::runtime::QnnRuntime;
 use crate::shared_context::QuantEncoding;
@@ -44,28 +44,36 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         DataType::Int16 if adreno => Ok(QNN_DATATYPE_INT_16),
         DataType::Int64 if adreno => Ok(QNN_DATATYPE_INT_64),
         DataType::Float32 if preserve_float => Ok(QNN_DATATYPE_FLOAT_32),
+        DataType::Float64 if preserve_float => Ok(QNN_DATATYPE_FLOAT_64),
         _ => Err(unsupported(format!(
-            "QNN LabelEncoder supports Int32 keys and values, Int16/Int64 on Adreno, and Float32 on Adreno in user-provided precision mode; choose a provider or precision mode supporting {dtype:?}"
+            "QNN LabelEncoder supports Int32 keys and values, Int16/Int64 on Adreno, and Float32/Float64 on Adreno in user-provided precision mode; choose a provider or precision mode supporting {dtype:?}"
         ))),
     };
     let key_type = supported_dtype(table.key_dtype)?;
     let value_type = supported_dtype(table.output_dtype)?;
-    if table.key_dtype == DataType::Float32 {
+    let float_key_range = match table.key_dtype {
+        DataType::Float32 => Some((0x7fff_ffff, u64::from(f32::MIN_POSITIVE.to_bits()))),
+        DataType::Float64 => Some((0x7fff_ffff_ffff_ffff, f64::MIN_POSITIVE.to_bits())),
+        _ => None,
+    };
+    if let Some((magnitude_mask, first_normal)) = float_key_range {
         if !table.canonical_float {
-            return Err(unsupported(
-                "bitwise Float32 keys require a provider with raw-bit comparison".into(),
-            ));
+            return Err(unsupported(format!(
+                "bitwise {:?} keys require a provider with raw-bit comparison",
+                table.key_dtype
+            )));
         }
-        // Even with Float32 binding, a backend can flush subnormals before comparison.
+        // A backend can flush subnormals before floating-point comparison.
         // A flushed input cannot create a hit when neither type of small key is present.
         if table
             .rows
             .iter()
-            .any(|&(key, _)| (key as u32 & 0x7fff_ffff) < f32::MIN_POSITIVE.to_bits())
+            .any(|&(key, _)| key & magnitude_mask < first_normal)
         {
-            return Err(unsupported(
-                "Float32 keys contain zero or subnormal values; use a provider with raw-bit numeric lookup to distinguish them without flushing".into(),
-            ));
+            return Err(unsupported(format!(
+                "{:?} keys contain zero or subnormal values; use a provider with raw-bit numeric lookup to distinguish them without flushing",
+                table.key_dtype
+            )));
         }
     }
     if graph.value(*input).dtype() != table.key_dtype
@@ -144,8 +152,11 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         } else {
             internal(&format!("result_{i}"), QNN_DATATYPE_INT_32)
         };
-        let is_nan_key =
-            table.key_dtype == DataType::Float32 && f32::from_bits(key as u32).is_nan();
+        let is_nan_key = match table.key_dtype {
+            DataType::Float32 => f32::from_bits(key as u32).is_nan(),
+            DataType::Float64 => f64::from_bits(key).is_nan(),
+            _ => false,
+        };
         let rhs = if is_nan_key {
             input.clone()
         } else {

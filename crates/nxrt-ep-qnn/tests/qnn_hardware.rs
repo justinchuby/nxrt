@@ -1405,77 +1405,97 @@ fn ml_label_encoder_matches_canonical_float_keys_on_adreno() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::{InferenceSession, Tensor};
 
-    let mut graph = Graph::new();
-    graph.set_opset_import("ai.onnx.ml", 4);
-    let x = add_val(&mut graph, "x", DataType::Float32, &[6]);
-    let y = add_val(&mut graph, "y", DataType::Int16, &[6]);
-    graph.set_inputs(vec![x]);
-    graph.set_outputs(vec![y]);
-    let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
-    node.set_domain("ai.onnx.ml");
-    let keys = [1.0f32, 1.0f32.next_up(), f32::NAN, f32::NEG_INFINITY];
-    let values = [1i16, -4, i16::MIN, i16::MAX];
-    for (attr, dtype, dims, bytes) in [
+    let keys32 = [1.0f32, 1.0f32.next_up(), f32::NAN, f32::NEG_INFINITY];
+    let keys64 = [1.0f64, 1.0f64.next_up(), f64::NAN, f64::NEG_INFINITY];
+    for (key_dtype, keys, input, value_dtype, values, fallback) in [
         (
-            "keys_tensor",
             DataType::Float32,
-            vec![4],
-            keys.map(f32::to_le_bytes).concat(),
-        ),
-        (
-            "values_tensor",
+            keys32.map(f32::to_le_bytes).concat(),
+            [
+                keys32[0],
+                keys32[1],
+                f32::from_bits(1),
+                f32::from_bits(0xffc0_0042),
+                keys32[3],
+                -0.0,
+            ]
+            .map(f32::to_le_bytes)
+            .concat(),
             DataType::Int16,
-            vec![4],
-            values.map(i16::to_le_bytes).concat(),
-        ),
-        (
-            "default_tensor",
-            DataType::Int16,
-            vec![1],
+            [1i16, -4, i16::MIN, i16::MAX]
+                .map(i16::to_le_bytes)
+                .concat(),
             (-31i16).to_le_bytes().to_vec(),
         ),
-    ] {
-        node.attributes.insert(
-            attr.into(),
-            Attribute::Tensor(TensorData::from_raw(dtype, dims, bytes)),
-        );
-    }
-    graph.insert_node(node);
-    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
-    let backend = config.backend;
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
-        .build()
-        .unwrap();
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
-    assert!(session.execution_provider_fallback_report().is_none());
-    let nodes = session.graph().nodes();
-    assert_eq!(nodes.len(), 1);
-    assert_eq!(
-        compiled_qnn_backend(nodes.values().next().unwrap()),
-        Some(backend)
-    );
-    let x = Tensor::from_f32(
-        &[6],
-        &[
-            keys[0],
-            keys[1],
-            f32::from_bits(1),
-            f32::from_bits(0xffc0_0042),
-            keys[3],
-            -0.0,
-        ],
-    )
-    .unwrap();
-    let output = session.run(&[("x", &x)]).unwrap();
-    assert_eq!(
-        output[0].as_bytes(),
-        [values[0], values[1], -31, values[2], values[3], -31]
-            .map(i16::to_le_bytes)
+        (
+            DataType::Float64,
+            keys64.map(f64::to_le_bytes).concat(),
+            [
+                keys64[0],
+                keys64[1],
+                f64::from_bits(1),
+                f64::from_bits(0xfff8_0000_0000_0042),
+                keys64[3],
+                -0.0,
+            ]
+            .map(f64::to_le_bytes)
             .concat(),
-    );
+            DataType::Float64,
+            [
+                -0.0f64,
+                1.0f64.next_up(),
+                f64::from_bits(0x7ff8_0000_0000_0042),
+                f64::MAX,
+            ]
+            .map(f64::to_le_bytes)
+            .concat(),
+            1u64.to_le_bytes().to_vec(),
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 4);
+        let x = add_val(&mut graph, "x", key_dtype, &[6]);
+        let y = add_val(&mut graph, "y", value_dtype, &[6]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        let labels: Vec<_> = values.chunks_exact(value_dtype.byte_size()).collect();
+        let expected = [
+            labels[0], labels[1], &fallback, labels[2], labels[3], &fallback,
+        ]
+        .concat();
+        for (attr, dtype, dims, bytes) in [
+            ("keys_tensor", key_dtype, vec![4], keys),
+            ("values_tensor", value_dtype, vec![4], values),
+            ("default_tensor", value_dtype, vec![1], fallback),
+        ] {
+            node.attributes.insert(
+                attr.into(),
+                Attribute::Tensor(TensorData::from_raw(dtype, dims, bytes)),
+            );
+        }
+        graph.insert_node(node);
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        let x = Tensor::from_raw(key_dtype, vec![6], &input).unwrap();
+        let output = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(output[0].as_bytes(), expected);
+    }
 }
 
 #[test]
