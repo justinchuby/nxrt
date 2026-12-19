@@ -1214,7 +1214,9 @@ calibration. Votes determine the label before probability calibration and
 score transforms. Without calibration, multiclass output is ordered by
 class pairs; with calibration, it has one column per class. Drift accepts
 Int64 labels and calibrates up to 21 classes on-device within its 2 KiB
-per-row private array budget. Drift rounds little-endian Float64 features
+per-row private array budget. It sums Float32 pairwise products in
+support-vector order using binary64 and votes before narrowing the margin.
+Drift rounds little-endian Float64 features
 before direct or `LINEAR`/`POLY`/`SIGMOID` SVM classification projections.
 For Float64 RBF classification, Drift subtracts the support vector in
 binary64 using integer words before rounding the difference to Float32.

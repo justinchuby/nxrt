@@ -16075,6 +16075,70 @@ fn check_svm_classifier(
         "strict FP64 RBF must subtract before narrowing: got {scores:?}"
     );
 
+    let mid = 1.0 + 2.0f32.powi(-12);
+    for (case, counts, weights, vectors, magnitude) in [
+        (
+            "FP32 cancellation",
+            vec![2, 1],
+            vec![16_777_216.0, 1.0, -16_777_216.0],
+            vec![1.0; 3],
+            1.0,
+        ),
+        (
+            "cross-class accumulation order",
+            vec![1, 2],
+            vec![2.0f32.powi(60), -2.0f32.powi(60), 1.0],
+            vec![1.0; 3],
+            1.0,
+        ),
+        (
+            "FP32 subnormal product",
+            vec![1, 2],
+            vec![0.0, f32::from_bits(1), 0.0],
+            vec![1.0; 3],
+            f32::from_bits(1),
+        ),
+        (
+            "product rounds before accumulation",
+            vec![1, 1],
+            vec![mid, -(1.0 + 2.0f32.powi(-11))],
+            vec![mid, 1.0],
+            0.0,
+        ),
+    ] {
+        let x = Tensor::from_f32(&[3, 1], &[1.0, -1.0, 0.0])?;
+        let graph = graph_for(
+            x.dtype,
+            1,
+            3,
+            &labels[..2],
+            2,
+            vec![
+                ("coefficients", Attribute::Floats(weights)),
+                ("support_vectors", Attribute::Floats(vectors)),
+                ("vectors_per_class", Attribute::Ints(counts)),
+                ("rho", Attribute::Floats(vec![0.0])),
+            ],
+        );
+        let actual = build(graph)?.run(&[("x", &x)])?;
+        let winner = if magnitude > 0.0 {
+            labels[0]
+        } else {
+            labels[1]
+        };
+        assert_eq!(
+            actual[0].to_vec_i64(),
+            [winner, labels[1], labels[1]],
+            "{case}: scores {:?}",
+            actual[1].to_vec_f32(),
+        );
+        assert_eq!(
+            actual[1].to_vec_f32(),
+            [-magnitude, magnitude, magnitude, -magnitude, -0.0, 0.0],
+            "{case}",
+        );
+    }
+
     for calibrated in [false, true] {
         let x = Tensor::from_raw(
             DataType::Int64,

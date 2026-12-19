@@ -1,0 +1,19 @@
+      uint sign32 = float_bits & 0x80000000u;
+      uint fraction32 = float_bits & 0x007fffffu;
+      uint exponent32 = (float_bits >> 23u) & 0xffu;
+      uint exponent64 = 0u;
+      if (exponent32 == 255u) {
+        exponent64 = 2047u;
+      } else if (exponent32 != 0u) {
+        exponent64 = exponent32 + 896u;
+      } else if (fraction32 != 0u) {
+        exponent64 = 897u;
+        while (fraction32 < 0x00800000u) {
+          fraction32 <<= 1u;
+          exponent64 -= 1u;
+        }
+        fraction32 &= 0x007fffffu;
+      }
+      int4 b_words = ucl::Init<int4>(0);
+      b_words.x = ucl::Reinterpret<uint, int>(fraction32 << 29u);
+      b_words.y = ucl::Reinterpret<uint, int>(sign32 | (exponent64 << 20u) | (fraction32 >> 3u));

@@ -134,6 +134,16 @@ MAIN_FUNCTION($0) {
 // Alignment retains guard/round/sticky bits for one binary64 rounding.
 pub(crate) const ADD_BINARY64: &str = include_str!("add_binary64.ucl");
 
+// Widen the binary32 bit pattern `float_bits` into `b_words.xy`.
+pub(crate) const F32_BITS_TO_F64_WORDS: &str = include_str!("widen_binary32.ucl");
+
+pub(crate) const F64_WORDS_IS_POSITIVE: &str = r#"
+    uint vote_hi = ucl::Reinterpret<int, uint>(words.y);
+    uint vote_lo = ucl::Reinterpret<int, uint>(words.x);
+    bool positive = (vote_hi | vote_lo) != 0u &&
+        (vote_hi < 0x7ff00000u || (vote_hi == 0x7ff00000u && vote_lo == 0u));
+"#;
+
 // Multiply binary64 `words.xy` by binary64 `factor.xy`, rounding back into `words.xy`.
 pub(crate) const MULTIPLY_BINARY64: &str = include_str!("multiply_binary64.ucl");
 

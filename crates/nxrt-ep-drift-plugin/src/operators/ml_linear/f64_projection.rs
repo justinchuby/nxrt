@@ -1,5 +1,7 @@
 use super::{Builder, LIMIT, Result, SvmModel, Value, error};
-use crate::region::word_cast_shader::{ADD_BINARY64, F64_WORDS_TO_F32_BITS, MULTIPLY_BINARY64};
+use crate::region::word_cast_shader::{
+    ADD_BINARY64, F64_WORDS_IS_POSITIVE, F64_WORDS_TO_F32_BITS, MULTIPLY_BINARY64,
+};
 
 pub(super) fn validate(
     rows: Option<usize>,
@@ -64,7 +66,11 @@ pub(super) fn emit(
     let parameters = builder.word_constant([1, 1, columns * (features + 1), 2], &parameters)?;
     let body = ordered_dot(features);
     let finish = if svm.is_some_and(|svm| svm.one_class) {
-        ONE_CLASS
+        &[
+            F64_WORDS_IS_POSITIVE,
+            "result[lane] = positive ? 1.0f : -1.0f;\n",
+        ]
+        .concat()
     } else {
         &[
             F64_WORDS_TO_F32_BITS,
@@ -167,13 +173,6 @@ const DOT_END: &str = r#"
 "#;
 
 const BIAS: &str = "int4 b_words = args.parameters.Read(base + FEATURE_COUNT, 0, 0);\n";
-
-const ONE_CLASS: &str = r#"
-    uint hi = ucl::Reinterpret<int, uint>(words.y);
-    uint lo = ucl::Reinterpret<int, uint>(words.x);
-    bool positive = (hi | lo) != 0u && (hi < 0x7ff00000u || (hi == 0x7ff00000u && lo == 0u));
-    result[lane] = positive ? 1.0f : -1.0f;
-"#;
 
 const END: &str = r#"
   }

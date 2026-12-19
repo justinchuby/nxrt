@@ -597,7 +597,7 @@ impl<'a> Builder<'a> {
         )
     }
 
-    fn multi_output_shader(
+    pub(crate) fn multi_output_shader(
         &mut self,
         inputs: &[(&CStr, Value)],
         outputs: &[(&CStr, Shape)],

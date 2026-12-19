@@ -15,6 +15,10 @@ use super::{
     lowering_binary::{ElementwiseOperation as Binary, Operation as BinaryOperation},
     ml_preprocess::feature_input,
     region::builder::{Builder, UnaryPrimitive as Unary, Value},
+    region::word_cast_shader::{
+        ADD_BINARY64, F32_BITS_TO_F64_WORDS, F64_WORDS_IS_POSITIVE, F64_WORDS_TO_F32_BITS,
+        MULTIPLY_BINARY64,
+    },
     score_shader::row_shader,
     word_buffer::{WordInput, with_word_output},
 };
@@ -835,34 +839,74 @@ MAIN_FUNCTION($0) {
 }
 "#;
 
-const PAIRWISE: &str = r#"
+const PAIRWISE_START: &str = r#"
 MAIN_FUNCTION($0) {
   int row = ucl::GetGlobalId<0>();
   int slice_id = ucl::GetGlobalId<2>();
-  if (row >= args.output.Width() || slice_id >= args.output.Slices()) return;
-  float4 result = ucl::Init<float4>(0.0f);
+  if (row >= args.margins.Width() || slice_id >= args.margins.Slices()) return;
+  float4 margins = ucl::Init<float4>(0.0f);
+  float4 wins = ucl::Init<float4>(0.0f);
   float4 offsets = args.rho.Read(0, 0, slice_id, 0);
   for (int lane = 0; lane < 4; ++lane) {
     int pair_index = slice_id * 4 + lane;
-    if (pair_index >= args.output.Channels()) continue;
+    if (pair_index >= args.margins.Channels()) continue;
     int4 pair_ids = args.pairs.Read(pair_index, 0, 0, 0);
     int4 first = args.ranges.Read(pair_ids.x, 0, 0, 0);
     int4 second = args.ranges.Read(pair_ids.y, 0, 0, 0);
-    float left = 0.0f;
-    for (int k = first.x; k < first.y; ++k) {
-      float4 values = args.kernel.Read(row, 0, k / 4, 0);
-      float4 coeff = args.coefficients.Read(pair_ids.y - 1, 0, k / 4, 0);
-      left += values[k % 4] * coeff[k % 4];
+    int4 a_words = ucl::Init<int4>(0);
+    for (int side = 0; side < 2; ++side) {
+      int4 range = side == 0 ? first : second;
+      int coeff_row = side == 0 ? pair_ids.y - 1 : pair_ids.x;
+      for (int k = range.x; k < range.y; ++k) {
+        float4 values = args.kernel.Read(row, 0, k / 4, 0);
+        float4 coeff = args.coefficients.Read(coeff_row, 0, k / 4, 0);
+        float response = values[k % 4];
+        float weight = coeff[k % 4];
+        uint float_bits = ucl::Reinterpret<float, uint>(response * weight);
+        uint lhs_bits = ucl::Reinterpret<float, uint>(response);
+        uint rhs_bits = ucl::Reinterpret<float, uint>(weight);
+        uint lhs_mag = lhs_bits & 0x7fffffffu;
+        uint rhs_mag = rhs_bits & 0x7fffffffu;
+        bool subnormal_lhs = lhs_mag != 0u && lhs_mag < 0x00800000u;
+        bool subnormal_rhs = rhs_mag != 0u && rhs_mag < 0x00800000u;
+        bool tiny_product = (float_bits & 0x7f800000u) == 0u && lhs_mag != 0u && rhs_mag != 0u;
+        if (subnormal_lhs || subnormal_rhs || tiny_product) {
+          int4 words;
+          int4 factor;
+          {
+            uint float_bits = lhs_bits;
+"#;
+
+const PAIRWISE_FACTOR: &str = r#"
+            words = b_words;
+          }
+          {
+            uint float_bits = rhs_bits;
+"#;
+
+const PAIRWISE_MULTIPLY: &str = r#"
+            factor = b_words;
+          }
+"#;
+
+const PAIRWISE_PRODUCT: &str = r#"
+          float_bits = narrowed;
+        }
+"#;
+
+const PAIRWISE_BIAS: &str = r#"
+        a_words = words;
+      }
     }
-    float right = 0.0f;
-    for (int k = second.x; k < second.y; ++k) {
-      float4 values = args.kernel.Read(row, 0, k / 4, 0);
-      float4 coeff = args.coefficients.Read(pair_ids.x, 0, k / 4, 0);
-      right += values[k % 4] * coeff[k % 4];
-    }
-    result[lane] = (left + right) + offsets[lane];
+    uint float_bits = ucl::Reinterpret<float, uint>(offsets[lane]);
+"#;
+
+const PAIRWISE_END: &str = r#"
+    margins[lane] = ucl::Reinterpret<uint, float>(narrowed);
+    wins[lane] = positive ? 1.0f : 0.0f;
   }
-  args.output.Write(result, row, 0, slice_id, 0);
+  args.margins.Write(margins, row, 0, slice_id, 0);
+  args.wins.Write(wins, row, 0, slice_id, 0);
 }
 "#;
 
@@ -880,8 +924,8 @@ MAIN_FUNCTION($0) {
       int second = max(candidate, other);
       int start = args.ranges.Read(first, 0, 0, 0).z;
       int pair_index = start + (second - first - 1);
-      float4 scores = args.scores.Read(row, 0, pair_index / 4, 0);
-      bool first_won = scores[pair_index % 4] > 0.0f;
+      float4 wins = args.wins.Read(row, 0, pair_index / 4, 0);
+      bool first_won = wins[pair_index % 4] > 0.0f;
       if (first_won == (candidate == first)) votes += 1;
     }
     if (votes > best) {
@@ -1051,22 +1095,50 @@ fn pairwise_votes(
     let coefficients = builder.float_constant([1, 1, classes - 1, supports], coefficients)?;
     let biases = builder.float_constant([1, 1, 1, pair_count], biases)?;
     let names = label_table(builder, labels)?;
-    let margins = builder.named_shader(
-        [
+    let shape = [1, 1, rows, pair_count];
+    // Float32 products round before an ordered binary64 sum. The exact widened
+    // product also lets the software path retain denormals on flushing devices.
+    let code = [
+        PAIRWISE_START,
+        F32_BITS_TO_F64_WORDS,
+        PAIRWISE_FACTOR,
+        F32_BITS_TO_F64_WORDS,
+        PAIRWISE_MULTIPLY,
+        MULTIPLY_BINARY64,
+        F64_WORDS_TO_F32_BITS,
+        PAIRWISE_PRODUCT,
+        F32_BITS_TO_F64_WORDS,
+        ADD_BINARY64,
+        PAIRWISE_BIAS,
+        F32_BITS_TO_F64_WORDS,
+        ADD_BINARY64,
+        F64_WORDS_IS_POSITIVE,
+        F64_WORDS_TO_F32_BITS,
+        PAIRWISE_END,
+    ]
+    .concat();
+    let scores = builder.multi_output_shader(
+        &[
             (c"kernel", kernel),
             (c"ranges", ranges),
             (c"pairs", pairs),
             (c"coefficients", coefficients),
             (c"rho", biases),
         ],
-        [1, 1, rows, pair_count],
-        PAIRWISE,
+        &[(c"margins", shape), (c"wins", shape)],
+        [rows, 1, (pair_count + 3) / 4],
+        &code,
     )?;
+    let [margins, wins] = scores.as_slice() else {
+        return Err(error(
+            "pairwise SVM shader did not emit margins and vote flags",
+        ));
+    };
     let choices = builder.named_word_shader(
-        [(c"scores", margins), (c"ranges", ranges), (c"names", names)],
+        [(c"wins", *wins), (c"ranges", ranges), (c"names", names)],
         [1, 1, rows, 2],
         None,
         VOTE,
     )?;
-    Ok((choices, margins))
+    Ok((choices, *margins))
 }
