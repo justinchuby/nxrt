@@ -2,18 +2,14 @@
 
 use std::collections::HashMap;
 
-use nxrt_ep_ops::score_transform::{SOFTMAX_ZERO_EPSILON, softmax_zero_f16_cutoff};
 use nxrt_ep_ops::tree_ensemble::{Branch, Compare, Forest, PostTransform};
-use nxrt_ir::ml_probit::{self, Binary, Unary};
+use nxrt_ir::linear_regressor::Transform;
 use nxrt_ir::{DataType, Graph, Node};
 
-use super::{LoweredQnnOp, LoweredTensor, LoweredUnit, QnnParamSpec, require_static_dims};
+use super::{LoweredTensor, LoweredUnit, QnnParamSpec, ml_scores::ScoreOps, require_static_dims};
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
-use crate::ffi::{
-    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_16, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32,
-    Qnn_DataType_t,
-};
+use crate::ffi::{QNN_DATATYPE_FLOAT_16, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32};
 use crate::runtime::QnnRuntime;
 use crate::shared_context::QuantEncoding;
 
@@ -115,13 +111,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     };
     let x = onnx(*input, input_dims);
     let y = onnx(*output, output_dims);
-    let mut builder = TreeOps {
-        node,
-        data_type,
-        batch,
-        targets,
-        ops: Vec::new(),
-    };
+    let mut builder = ScoreOps::new(node, backend, "tree", data_type, batch, targets);
     let mut columns = HashMap::new();
     let mut leaves = HashMap::new();
     let mut splits: HashMap<_, LoweredTensor> = HashMap::new();
@@ -233,31 +223,14 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         );
         score = next;
     }
-    match post_transform {
-        PostTransform::None => {}
-        PostTransform::Logistic => builder.emit("Sigmoid", vec![score], y, Vec::new()),
-        PostTransform::Softmax => builder.emit("Softmax", vec![score], y, softmax_parameters()),
-        PostTransform::SoftmaxZero => builder.softmax_zero(score, y),
-        PostTransform::Probit => {
-            let result = ml_probit::lower(
-                &mut ProbitQnn {
-                    builder: &mut builder,
-                    constants: 0,
-                },
-                &score,
-            )?;
-            let Some(last) = builder
-                .ops
-                .last_mut()
-                .filter(|op| op.outputs.as_slice() == std::slice::from_ref(&result))
-            else {
-                return Err(unsupported(
-                    "could not bind the final PROBIT tensor to the QNN tree output".into(),
-                ));
-            };
-            last.outputs[0] = y;
-        }
-    }
+    let transform = match post_transform {
+        PostTransform::None => Transform::None,
+        PostTransform::Logistic => Transform::Logistic,
+        PostTransform::Softmax => Transform::Softmax,
+        PostTransform::SoftmaxZero => Transform::SoftmaxZero,
+        PostTransform::Probit => Transform::Probit,
+    };
+    builder.transform(transform, score, y)?;
     if builder.ops.len() > MAX_OPS {
         return Err(unsupported(format!(
             "tree and score transform exceed the QNN expansion budget of {MAX_OPS} ops; use a traversal-based EP"
@@ -267,261 +240,4 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         consumed_nodes: vec![node.id()],
         ops: builder.ops,
     })
-}
-
-fn softmax_parameters() -> Vec<QnnParamSpec> {
-    vec![
-        QnnParamSpec::ScalarU32 {
-            name: "axis",
-            value: 1,
-        },
-        QnnParamSpec::ScalarF32 {
-            name: "beta",
-            value: 1.0,
-        },
-    ]
-}
-
-struct TreeOps<'a> {
-    node: &'a Node,
-    data_type: Qnn_DataType_t,
-    batch: u32,
-    targets: u32,
-    ops: Vec<LoweredQnnOp>,
-}
-
-struct ProbitQnn<'b, 'node> {
-    builder: &'b mut TreeOps<'node>,
-    constants: usize,
-}
-
-impl ProbitQnn<'_, '_> {
-    fn emit(
-        &mut self,
-        kind: &'static str,
-        dtype: Qnn_DataType_t,
-        inputs: Vec<LoweredTensor>,
-    ) -> LoweredTensor {
-        let rows = inputs.iter().map(|t| t.dims()[0]).max().unwrap_or(1);
-        let columns = inputs.iter().map(|t| t.dims()[1]).max().unwrap_or(1);
-        let output = self.builder.internal(dtype, rows, columns);
-        self.builder.emit(kind, inputs, output.clone(), Vec::new());
-        output
-    }
-}
-
-impl ml_probit::Builder for ProbitQnn<'_, '_> {
-    type Value = LoweredTensor;
-    type Error = QnnError;
-
-    fn constant(&mut self, value: f32) -> Result<LoweredTensor> {
-        let name = format!("probit_constant_{}", self.constants);
-        self.constants += 1;
-        Ok(self.builder.constant(name, 1, [f64::from(value)]))
-    }
-
-    fn unary(&mut self, op: Unary, input: &LoweredTensor) -> Result<LoweredTensor> {
-        let name = match op {
-            Unary::Log => "ElementWiseLog",
-            Unary::Sqrt => "ElementWiseSquareRoot",
-        };
-        Ok(self.emit(name, self.builder.data_type, vec![input.clone()]))
-    }
-
-    fn binary(
-        &mut self,
-        op: Binary,
-        left: &LoweredTensor,
-        right: &LoweredTensor,
-    ) -> Result<LoweredTensor> {
-        let (name, dtype) = match op {
-            Binary::Add => ("ElementWiseAdd", self.builder.data_type),
-            Binary::Sub => ("ElementWiseSubtract", self.builder.data_type),
-            Binary::Mul => ("ElementWiseMultiply", self.builder.data_type),
-            Binary::Div => ("ElementWiseDivide", self.builder.data_type),
-            Binary::Less => ("ElementWiseLess", QNN_DATATYPE_BOOL_8),
-            Binary::Equal => ("ElementWiseEqual", QNN_DATATYPE_BOOL_8),
-        };
-        Ok(self.emit(name, dtype, vec![left.clone(), right.clone()]))
-    }
-
-    fn select(
-        &mut self,
-        condition: &LoweredTensor,
-        yes: &LoweredTensor,
-        no: &LoweredTensor,
-    ) -> Result<LoweredTensor> {
-        Ok(self.emit(
-            "ElementWiseSelect",
-            self.builder.data_type,
-            vec![condition.clone(), yes.clone(), no.clone()],
-        ))
-    }
-}
-
-impl TreeOps<'_> {
-    fn softmax_zero(&mut self, score: LoweredTensor, output: LoweredTensor) {
-        let cutoff = if self.data_type == QNN_DATATYPE_FLOAT_16 {
-            softmax_zero_f16_cutoff().to_f64()
-        } else {
-            SOFTMAX_ZERO_EPSILON
-        };
-        let epsilon = self.constant("mask_cutoff".into(), 1, [cutoff]);
-        let neg_inf = self.constant("masked_score".into(), 1, [f64::NEG_INFINITY]);
-        let inf = self.constant("nonfinite_score".into(), 1, [f64::INFINITY]);
-        let nan = self.constant("invalid_row".into(), 1, [f64::NAN]);
-        let zero = self.constant("safe_row".into(), 1, [0.0]);
-
-        let magnitude = self.internal_op(
-            "ElementWiseAbs",
-            vec![score.clone()],
-            self.data_type,
-            self.targets,
-            Vec::new(),
-        );
-        let masked = self.internal_op(
-            "ElementWiseLessEqual",
-            vec![magnitude, epsilon],
-            QNN_DATATYPE_BOOL_8,
-            self.targets,
-            Vec::new(),
-        );
-        let logits = self.select(masked, neg_inf, score.clone());
-
-        // Mark NaN rows before reduction and keep invalid rows out of backend Softmax.
-        let has_nan = self.internal_op(
-            "ElementWiseNotEqual",
-            vec![score.clone(), score],
-            QNN_DATATYPE_BOOL_8,
-            self.targets,
-            Vec::new(),
-        );
-        let for_maximum = self.select(has_nan, inf.clone(), logits.clone());
-        let maximum = self.internal_op(
-            "ReduceMax",
-            vec![for_maximum],
-            self.data_type,
-            1,
-            vec![
-                QnnParamSpec::TensorU32 {
-                    name: "axes",
-                    dims: vec![1],
-                    values: vec![1],
-                },
-                QnnParamSpec::ScalarBool {
-                    name: "keep_dims",
-                    value: true,
-                },
-            ],
-        );
-        let magnitude = self.internal_op(
-            "ElementWiseAbs",
-            vec![maximum],
-            self.data_type,
-            1,
-            Vec::new(),
-        );
-        let valid = self.compare("ElementWiseLess", magnitude, inf);
-        let safe = self.select(valid.clone(), logits, zero);
-        let normalized = self.internal_op(
-            "Softmax",
-            vec![safe],
-            self.data_type,
-            self.targets,
-            softmax_parameters(),
-        );
-        self.emit(
-            "ElementWiseSelect",
-            vec![valid, normalized, nan],
-            output,
-            Vec::new(),
-        );
-    }
-
-    fn name(&self, suffix: &str) -> String {
-        format!("qnn_{}_tree_{suffix}", self.node.id().0)
-    }
-
-    fn constant(
-        &self,
-        suffix: String,
-        columns: u32,
-        values: impl IntoIterator<Item = f64>,
-    ) -> LoweredTensor {
-        let bytes = if self.data_type == QNN_DATATYPE_FLOAT_16 {
-            values
-                .into_iter()
-                .flat_map(|x| half::f16::from_f64(x).to_le_bytes())
-                .collect()
-        } else {
-            values
-                .into_iter()
-                .flat_map(|x| (x as f32).to_le_bytes())
-                .collect()
-        };
-        LoweredTensor::StaticConstant {
-            name: self.name(&suffix),
-            data_type: self.data_type,
-            dims: vec![1, columns],
-            quant: QuantEncoding::None,
-            bytes,
-        }
-    }
-
-    fn internal(&self, data_type: Qnn_DataType_t, rows: u32, columns: u32) -> LoweredTensor {
-        LoweredTensor::Internal {
-            name: self.name(&format!("result_{}", self.ops.len())),
-            data_type,
-            dims: vec![rows, columns],
-            quant: QuantEncoding::None,
-        }
-    }
-
-    fn emit(
-        &mut self,
-        qnn_op_type: &'static str,
-        inputs: Vec<LoweredTensor>,
-        output: LoweredTensor,
-        params: Vec<QnnParamSpec>,
-    ) {
-        self.ops.push(LoweredQnnOp {
-            name: self.name(&format!("op_{}", self.ops.len())),
-            qnn_op_type,
-            params,
-            inputs,
-            outputs: vec![output],
-        });
-    }
-
-    fn internal_op(
-        &mut self,
-        kind: &'static str,
-        inputs: Vec<LoweredTensor>,
-        dtype: Qnn_DataType_t,
-        cols: u32,
-        params: Vec<QnnParamSpec>,
-    ) -> LoweredTensor {
-        let output = self.internal(dtype, self.batch, cols);
-        self.emit(kind, inputs, output.clone(), params);
-        output
-    }
-
-    fn compare(&mut self, kind: &'static str, a: LoweredTensor, b: LoweredTensor) -> LoweredTensor {
-        self.internal_op(kind, vec![a, b], QNN_DATATYPE_BOOL_8, 1, Vec::new())
-    }
-
-    fn select(
-        &mut self,
-        mask: LoweredTensor,
-        yes: LoweredTensor,
-        no: LoweredTensor,
-    ) -> LoweredTensor {
-        self.internal_op(
-            "ElementWiseSelect",
-            vec![mask, yes, no],
-            self.data_type,
-            self.targets,
-            Vec::new(),
-        )
-    }
 }

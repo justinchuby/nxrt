@@ -2121,6 +2121,144 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_regression_converts_and_runs_without_narrowing_on_adreno() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let make_graph = |op,
+                          dtype,
+                          input_shape: &[usize],
+                          output_shape: &[usize],
+                          attributes: Vec<(&str, Attribute)>| {
+            let mut graph = Graph::new();
+            graph.set_opset_import("ai.onnx.ml", 1);
+            let input = add_val(&mut graph, "x", dtype, input_shape);
+            let output = add_val(&mut graph, "y", DataType::Float32, output_shape);
+            graph.add_input(input);
+            graph.add_output(output);
+            let mut node = Node::new(NodeId(0), op, vec![Some(input)], vec![output]);
+            node.set_domain("ai.onnx.ml");
+            node.attributes.extend(
+                attributes
+                    .into_iter()
+                    .map(|(name, attr)| (name.into(), attr)),
+            );
+            graph.insert_node(node);
+            graph
+        };
+        let run = |graph, input: Tensor| {
+            let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            let partition = session.graph().nodes().values().next().unwrap();
+            assert_eq!(
+                crate::compiled_qnn_backend(partition),
+                Some(QnnBackendKind::Gpu)
+            );
+            let values = session.run(&[("x", &input)]).unwrap()[0].to_vec_f32();
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+            values
+        };
+
+        let normalized = make_graph(
+            "LinearRegressor",
+            DataType::Float32,
+            &[2, 1],
+            &[2, 3],
+            vec![
+                (
+                    "coefficients",
+                    Attribute::Floats(vec![-1000.0, -1001.0, 0.0]),
+                ),
+                ("targets", Attribute::Int(3)),
+                ("post_transform", Attribute::String("SOFTMAX_ZERO".into())),
+            ],
+        );
+        for config in [
+            QnnConfig::htp(),
+            QnnConfig::gpu().with_gpu(|gpu| gpu.precision = GpuPrecision::Float16),
+        ] {
+            let (runtime, _) = mock_runtime(config, false, false, false);
+            let lowering_error =
+                crate::lowering::lower_graph_candidates(&runtime, &normalized, None)
+                    .into_values()
+                    .next()
+                    .unwrap()
+                    .expect_err("reduced-precision lowerings must decline Float32 regression");
+            assert!(
+                lowering_error
+                    .to_string()
+                    .contains("user-provided precision"),
+                "{lowering_error}"
+            );
+            let error = InferenceSession::builder()
+                .model_graph(normalized.clone(), Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .err()
+                .expect("Float32 regression cannot silently narrow to FP16");
+            assert!(
+                matches!(error, nxrt_session::SessionError::OpsetConversion { .. }),
+                "{error}"
+            );
+        }
+        let scores = run(normalized, Tensor::from_f32(&[2, 1], &[1.0, 0.0]).unwrap());
+        assert!((scores[0] - 0.731_058_6).abs() <= 1e-6);
+        assert!((scores[1] - 0.268_941_4).abs() <= 1e-6);
+        assert_eq!(scores[2], 0.0);
+        assert!(scores[3..].iter().all(|score| score.is_nan()));
+
+        let affine = make_graph(
+            "LinearRegressor",
+            DataType::Int32,
+            &[2],
+            &[1, 2],
+            vec![
+                ("coefficients", Attribute::Floats(vec![1.0, -1.0, 2.0, 1.0])),
+                ("intercepts", Attribute::Floats(vec![0.5, -1.0])),
+                ("targets", Attribute::Int(2)),
+            ],
+        );
+        let bytes = [1i32, 2].map(i32::to_le_bytes).concat();
+        assert_eq!(
+            run(
+                affine,
+                Tensor::from_raw(DataType::Int32, vec![2], &bytes).unwrap()
+            ),
+            [-0.5, 3.0],
+        );
+
+        let svm = make_graph(
+            "SVMRegressor",
+            DataType::Float32,
+            &[3, 1],
+            &[3, 1],
+            vec![
+                ("coefficients", Attribute::Floats(vec![1.0])),
+                ("rho", Attribute::Floats(vec![0.0])),
+                ("one_class", Attribute::Int(1)),
+                ("post_transform", Attribute::String("LOGISTIC".into())),
+            ],
+        );
+        assert_eq!(
+            run(svm, Tensor::from_f32(&[3, 1], &[-1.0, 0.0, 1.0]).unwrap()),
+            [-1.0, -1.0, 1.0],
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
     fn ml_label_encoder_converts_and_executes_exact_int32_on_qnn() {
         use nxrt_session::{InferenceSession, Tensor};
 

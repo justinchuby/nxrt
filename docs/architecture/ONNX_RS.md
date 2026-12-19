@@ -1102,6 +1102,10 @@ Float32 projection on the same feature types. They pick labels from the raw
 scores before post-transform, use the same bound for normalized multiclass
 scores, and keep the legacy single-margin binary score layout. Managed string
 labels require a provider with string support.
+QNN lowers static `LinearRegressor` and direct (zero-support-vector)
+`SVMRegressor` on Adreno in user-provided precision mode. Inputs may be
+Float32 or Int32; projection and score transforms stay Float32. HTP,
+forced FP16 modes, and SVM support-vector kernels are not claimed by this path.
 Native CPU, CUDA, and ROCm `SVMRegressor` cover the same numeric input types, direct linear
 projection, and support vectors with `LINEAR`, `POLY`, `RBF`, or `SIGMOID`
 kernels. Float64 features retain double precision through the margin. A

@@ -68,6 +68,60 @@ fn add_f16_init(g: &mut Graph, name: &str, dims: &[usize], vals: &[f32]) -> Valu
 }
 
 #[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_linear_regressor_converts_and_runs_without_host_fallback_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let input = add_val(&mut graph, "x", DataType::Int32, &[2]);
+    let output = add_val(&mut graph, "y", DataType::Float32, &[1, 2]);
+    graph.set_inputs(vec![input]);
+    graph.set_outputs(vec![output]);
+    let mut node = Node::new(
+        NodeId(0),
+        "LinearRegressor",
+        vec![Some(input)],
+        vec![output],
+    );
+    node.set_domain("ai.onnx.ml");
+    for (name, value) in [
+        ("coefficients", Attribute::Floats(vec![1.0, -1.0, 0.0, 0.0])),
+        ("intercepts", Attribute::Floats(vec![0.25, 0.0])),
+        ("targets", Attribute::Int(2)),
+        ("post_transform", Attribute::String("SOFTMAX".into())),
+    ] {
+        node.attributes.insert(name.into(), value);
+    }
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    let nodes = session.graph().nodes();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        compiled_qnn_backend(nodes.values().next().unwrap()),
+        Some(backend)
+    );
+    // Both integers are exact in Float32, but rounding them to FP16 changes their difference.
+    let bytes = [2049i32, 2048].map(i32::to_le_bytes).concat();
+    let input = Tensor::from_raw(DataType::Int32, vec![2], &bytes).unwrap();
+    let output = session.run(&[("x", &input)]).unwrap();
+    assert_eq!(output[0].shape, [1, 2]);
+    let scores = output[0].to_vec_f32();
+    let expected = 1.0 / (1.0 + (-1.25f32).exp());
+    assert!((scores[0] - expected).abs() < 1e-5, "{scores:?}");
+    assert!((scores[0] + scores[1] - 1.0).abs() < 1e-5, "{scores:?}");
+}
+
+#[test]
 #[ignore = "requires Qualcomm QAIRT libraries and both HTP and Adreno GPU hardware"]
 fn ml_label_encoder_converts_and_runs_exact_int32_without_host_fallback() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
