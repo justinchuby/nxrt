@@ -27,6 +27,11 @@ pub(super) enum Region {
         source: ValueId,
         weight: ValueId,
     },
+    TransposeChannels(ValueId),
+    GroupView {
+        source: ValueId,
+        groups: usize,
+    },
     Stack(Vec<ValueId>),
     UnitVector(ValueId),
     Normalize(ValueId, f32),
@@ -52,6 +57,8 @@ impl Region {
             Self::Stack(values) => return values,
             Self::Framed { signal, .. } | Self::Spectrum { signal, .. } => signal,
             Self::SpatialMax { source, .. }
+            | Self::TransposeChannels(source)
+            | Self::GroupView { source, .. }
             | Self::ProjectionSlice { source, .. }
             | Self::PermuteView { source, .. }
             | Self::Sigmoid(source)
@@ -65,6 +72,39 @@ impl Region {
         let id = input(n, 0)?;
         let prev = |v, op| producer(g, v, op);
         match n.op_type.as_str() {
+            // Transpose the intact channel block. Fusing a rank-four
+            // permutation into the projection can scramble keys when
+            // only the attention result is observable on ANE.
+            "Transpose"
+                if n.inputs().len() == 1
+                    && n.attributes.len() == 1
+                    && n.attr("perm").and_then(|a| a.as_ints()) == Some(&[0, 2, 3, 1])
+                    && let Ok(view) = prev(id, "Reshape")
+                    && view.inputs().len() == 2
+                    && view.attributes.keys().all(|k| k == "allowzero")
+                    && let source = input(view, 0)?
+                    && let [batch, rows, outer, inner] = dims(g, id)?[..]
+                    && dims(g, source)? == [batch, rows, outer * inner] =>
+            {
+                Ok(Some(Self::TransposeChannels(source)))
+            }
+            "Reshape"
+                if let Ok(norm) = prev(id, "InstanceNormalization")
+                    && let Ok(view) = prev(input(norm, 0)?, "Reshape")
+                    && let source = input(view, 0)?
+                    && let [batch, c, h, w] = dims(g, source)?[..]
+                    && let [n_batch, groups, span] = dims(g, input(norm, 0)?)?[..]
+                    && batch == n_batch
+                    && c % groups == 0
+                    && span == c / groups * h * w
+                    && dims(g, id)? == [batch, groups, span]
+                    && dims(g, n.outputs()[0].unwrap())? == [batch, c, h, w]
+                    && [view, n].iter().all(|op| {
+                        op.inputs().len() == 2 && op.attributes.keys().all(|k| k == "allowzero")
+                    }) =>
+            {
+                Ok(Some(Self::GroupView { source, groups }))
+            }
             "Reshape"
                 if let Ok(cat) = prev(id, "Concat")
                     && dims(g, id)?.len() == 5 =>
@@ -511,6 +551,30 @@ impl Compiler<'_> {
         let g = self.g;
         let shape = dims(g, out)?;
         match r {
+            Region::TransposeChannels(_) => {
+                let [batch, rows, outer, inner] =
+                    dims(g, input(producer(g, out, "Transpose")?, 0)?)?[..]
+                else {
+                    return Err("expected split channels".into());
+                };
+                Ok(b.reshape(&b.transpose(&x, [0, 2, 1])?, [batch, outer, inner, rows])?)
+            }
+            Region::GroupView { groups, .. } => {
+                let norm = producer(
+                    g,
+                    input(producer(g, out, "Reshape")?, 0)?,
+                    "InstanceNormalization",
+                )?;
+                let [batch, c, h, w] = shape[..] else {
+                    return Err("expected NCHW grouped normalization".into());
+                };
+                let rows = c / groups * h;
+                if rows > i32::MAX as usize {
+                    return Err("grouped spatial height exceeds MIL shape range".into());
+                }
+                let grouped = b.reshape(&x, [batch, groups, rows, w])?;
+                reshape(b, &vision::instance_norm(g, b, norm, &grouped)?, &shape)
+            }
             Region::Stack(_) => {
                 let size = x.shape().iter().product::<usize>();
                 if size > i32::MAX as usize {
