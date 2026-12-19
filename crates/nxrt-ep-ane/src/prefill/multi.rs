@@ -174,33 +174,46 @@ impl Group {
 }
 
 /// Copy each valid element once, adding an optional F32 vector in the same pass.
-pub(super) fn publish(
+pub(super) fn publish_parts(
     dst: &mut TensorMut,
     start: usize,
-    data: &[f32],
+    parts: &[&[f32]],
     bias: &TensorView,
 ) -> Result<()> {
     let bias = host::contiguous_f32_slice(bias)?;
     if bias.is_empty()
-        || !data.len().is_multiple_of(bias.len())
+        || parts.is_empty()
+        || !bias.len().is_multiple_of(parts.len())
         || !dst.is_contiguous()
-        || start
-            .checked_add(data.len())
-            .is_none_or(|end| end > dst.numel())
     {
         return Err(error(
             "invalid ANE projection tile; check contiguous destination and bias width",
         ));
     }
+    let width = bias.len() / parts.len();
+    let len = parts[0].len();
+    if !len.is_multiple_of(width)
+        || parts.iter().any(|p| p.len() != len)
+        || len
+            .checked_mul(parts.len())
+            .and_then(|n| start.checked_add(n))
+            .is_none_or(|end| end > dst.numel())
+    {
+        return Err(error(
+            "invalid ANE projection tile; check channel partitions and destination extent",
+        ));
+    }
     let ptr = dst.data_ptr_mut::<f32>();
-    // SAFETY: the caller validated the host F32 output. The tile bounds above
-    // cover exactly these writes, and the kernel forbids in-place multi-output
-    // execution. The destination may have an unaligned byte offset.
-    for (row, src) in data.chunks_exact(bias.len()).enumerate() {
-        for (col, (&value, &shift)) in src.iter().zip(bias).enumerate() {
-            unsafe {
-                ptr.add(start + row * bias.len() + col)
-                    .write_unaligned(value + shift);
+    // SAFETY: validated host F32 output. The bounds above cover all rows.
+    // Distinct channel slices fill disjoint columns and need no merge buffer.
+    for row in 0..len / width {
+        for (index, (part, shifts)) in parts.iter().zip(bias.chunks_exact(width)).enumerate() {
+            let src = &part[row * width..(row + 1) * width];
+            for (i, (&value, &shift)) in src.iter().zip(shifts).enumerate() {
+                unsafe {
+                    ptr.add(start + row * bias.len() + index * width + i)
+                        .write_unaligned(value + shift);
+                }
             }
         }
     }
@@ -435,6 +448,60 @@ mod tests {
     }
 
     #[test]
+    fn channel_slices_publish_bias_once_with_offsets_and_partial_tiles() -> Result<()> {
+        let mut data = [f32::NAN; 17];
+        let shape = [4, 4];
+        let mut y = TensorMut::new(
+            ep::DevicePtrMut(data.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &[4, 1],
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(4);
+        let shift = [1f32, 2., 3., 4.];
+        let b = TensorView::new(
+            ep::DevicePtr(shift.as_ptr().cast()),
+            DataType::Float32,
+            &[4],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let parts: &[&[f32]] = &[&[0., 10., 20., 30.], &[40., 50., 60., 70.]];
+        assert!(publish_parts(&mut y, 12, parts, &b).is_err());
+        assert!(publish_parts(&mut y, 4, &[parts[0], &parts[1][..2]], &b).is_err());
+        publish_parts(&mut y, 4, parts, &b)?;
+        assert!(data[..5].iter().chain(&data[13..]).all(|x| x.is_nan()));
+        assert_eq!(data[5..13], [1., 12., 43., 54., 21., 32., 63., 74.]);
+        Ok(())
+    }
+
+    #[test]
+    fn disjoint_projection_split_requires_dispatch_savings() {
+        let (node, shapes) = fixture();
+        let mut r = Region::parse(&node, &shapes).unwrap();
+        let mut profile = super::super::tests::profile();
+        assert_eq!(profile.split_at(&r), None);
+        profile.dispatch_us = 0.001;
+        assert_eq!(profile.split_at(&r), None);
+        profile.staging_gb_s = 1000.;
+        assert_eq!(profile.split_at(&r), Some(1));
+        let mut cache = LocalCache::default();
+        assert!(cache.reserve_split(profile, &r, 0).unwrap().is_none());
+        assert!(cache.worker.is_none());
+        assert!(cache.reserve_split(profile, &r, 1).unwrap().is_some());
+        assert!(cache.reserve_split(profile, &r, 1).unwrap().is_none());
+        r.op = Operation::Multi(Group::biased(Format::Q4_0, 96));
+        assert_eq!(profile.split_at(&r), Some(1));
+        r.rows = 1;
+        assert_eq!(profile.split_at(&r), None);
+        r.rows = 128;
+        r.n = 95;
+        r.op = Operation::Multi(Group::biased(Format::Q4_0, 95));
+        assert_eq!(profile.split_at(&r), None);
+    }
+
+    #[test]
     #[ignore = "requires Apple Neural Engine and IOSurface access"]
     fn one_input_reuses_distinct_surfaces_for_biased_and_plain_results() -> Result<()> {
         let (node, mut shapes) = fixture();
@@ -449,12 +516,23 @@ mod tests {
         }
         let banks: Arc<[nxrt_ir::TensorBytes]> =
             vec![raw.clone().into(), raw[32 * 36..].to_vec().into()].into();
-        for blockwise in [false, true] {
+        for (blockwise, paired) in [(false, false), (true, false), (false, true), (true, true)] {
+            let split = if paired {
+                Some(parallel::Split {
+                    cut: 1,
+                    worker: Arc::new(Mutex::new(parallel::Worker::new()?)),
+                })
+            } else {
+                None
+            };
             let shared = Arc::new(SharedProgram {
                 exact_prefill: None,
                 banks: banks.clone(),
                 surfaces: None,
-                compiled: Arc::default(),
+                compiled: Arc::new(CompiledBank {
+                    split,
+                    ..Default::default()
+                }),
                 programs: Default::default(),
                 pairing: None,
                 tile: 128,
@@ -604,7 +682,12 @@ mod tests {
                     assert!(out[0].is_nan() && out.last().unwrap().is_nan());
                 }
             }
-            assert_eq!(counters.snapshot(), (1, 8, 448));
+            let lanes = 1 + usize::from(paired);
+            assert_eq!(counters.snapshot(), (lanes, 8 * lanes, 448));
+            assert_eq!(
+                counters.parallel_projection_pairs(),
+                if paired { 8 } else { 0 }
+            );
             // Only the plain input and both unbiased outputs are copies.
             // RMS and the narrow bias operate directly on the surfaces.
             assert_eq!(counters.staged_bytes(), 224 * (64 + 64 + 64) * 4);
@@ -616,6 +699,17 @@ mod tests {
             let programs = guard.value.as_ref().unwrap();
             for p in programs {
                 assert_ne!(p.outputs[0].base_address(), p.outputs[1].base_address());
+                if let Some((branch, _)) = &p.branch {
+                    assert_eq!(branch.input.base_address(), p.input.base_address());
+                    assert_eq!(
+                        branch.outputs[0].base_address(),
+                        p.outputs[1].base_address()
+                    );
+                    assert!(
+                        branch.executable.report().constant_bytes
+                            < p.procedure.executable.report().constant_bytes
+                    );
+                }
                 for i in 0..2 {
                     assert_eq!(
                         p.outputs[i].base_address(),
