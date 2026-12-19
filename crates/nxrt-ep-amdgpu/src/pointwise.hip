@@ -81,6 +81,14 @@ extern "C" __global__ void pointwise(
       static_cast<float*>(output)[i] = static_cast<float>(static_cast<const long long*>(input)[i]);
       continue;
     }
+    if (kind == NXRT_CAST_F32_TO_F16) {
+      static_cast<_Float16*>(output)[i] = static_cast<_Float16>(static_cast<const float*>(input)[i]);
+      continue;
+    }
+    if (kind == NXRT_CAST_F16_TO_F32) {
+      static_cast<float*>(output)[i] = static_cast<float>(static_cast<const _Float16*>(input)[i]);
+      continue;
+    }
     if (kind == NXRT_ABS_F32) {
       static_cast<float*>(output)[i] = absolute(static_cast<const float*>(input)[i]);
       continue;

@@ -6,7 +6,7 @@ use nxrt_ep_api::abi::{
     StrictDevicePluginSpec,
     amdgpu_plugin::{AMDGPU_PROVIDER_NAME, discover_amdgpu_plugin_library},
 };
-use nxrt_ir::{DataType, DeviceType, Dim, Graph, Node, NodeId};
+use nxrt_ir::{Attribute, DataType, DeviceType, Dim, Graph, Node, NodeId};
 use nxrt_session::{InferenceSession, PluginExecutionProvider, Tensor};
 use std::{collections::HashMap, sync::Arc};
 
@@ -22,6 +22,115 @@ fn strict_rocm_add_reuses_resident_output_and_recovers_bad_extents()
 fn strict_rocm_add_broadcasts_one_trailing_vector() -> Result<(), Box<dyn std::error::Error>> {
     for vector_on_left in [false, true] {
         check_resident_add(Some(vector_on_left))?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn strict_rocm_cast_binary16_preserves_rounding_and_values()
+-> Result<(), Box<dyn std::error::Error>> {
+    let provider = strict_rocm_provider()?;
+    let cast = |from: DataType, to: DataType, len, bytes: &[u8]| {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let count = graph.intern_symbol("count");
+        let x = graph.create_named_value("x", from, vec![Dim::Symbolic(count)]);
+        let y = graph.create_named_value("y", to, vec![Dim::Symbolic(count)]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![y]);
+        node.attributes
+            .insert("to".into(), Attribute::Int(i64::from(to.to_onnx())));
+        graph.insert_node(node);
+        let session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(provider.clone())
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+            .build()?;
+        assert!(session.execution_provider_fallback_report().is_none());
+        assert_eq!(session.graph().num_nodes(), 1);
+        assert_eq!(
+            session.graph().nodes().values().next().unwrap().op_type,
+            PLUGIN_FUSED_OP
+        );
+        let read =
+            provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])?;
+        let extents = HashMap::from([(count, len)]);
+        let input = read.upload_input(0, bytes, Some(&extents))?;
+        let results = read.run(vec![PluginDeviceInput::Resident(&input)], Some(&extents))?;
+        let [PluginDeviceOutput::Host(out)] = results.as_slice() else {
+            panic!("strict Cast must publish its requested Host output");
+        };
+        assert_eq!(out.len(), len * to.byte_size());
+        Ok::<_, Box<dyn std::error::Error>>(out.clone())
+    };
+    let midpoint = 1.0_f32 + 2.0_f32.powi(-11);
+    let tiny = 2.0_f32.powi(-25);
+    let narrowing = [
+        0.0,
+        -0.0,
+        midpoint.next_down(),
+        midpoint,
+        midpoint.next_up(),
+        1.0 + 3.0 * 2.0_f32.powi(-11),
+        tiny,
+        -tiny,
+        tiny.next_up(),
+        2.0_f32.powi(-14).next_down(),
+        65504.0,
+        65519.0,
+        65520.0,
+        -65520.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    let bytes = narrowing
+        .into_iter()
+        .flat_map(f32::to_ne_bytes)
+        .collect::<Vec<_>>();
+    let out = cast(
+        DataType::Float32,
+        DataType::Float16,
+        narrowing.len(),
+        &bytes,
+    )?;
+    for (x, lane) in narrowing.into_iter().zip(out.chunks_exact(2)) {
+        let got = half::f16::from_bits(u16::from_ne_bytes(lane.try_into()?));
+        if x.is_nan() {
+            assert!(got.is_nan());
+        } else {
+            assert_eq!(
+                got.to_bits(),
+                half::f16::from_f32(x).to_bits(),
+                "Cast f32→f16 at {x:?}"
+            );
+        }
+    }
+
+    let bytes = (0..=u16::MAX)
+        .flat_map(u16::to_ne_bytes)
+        .collect::<Vec<_>>();
+    let out = cast(
+        DataType::Float16,
+        DataType::Float32,
+        usize::from(u16::MAX) + 1,
+        &bytes,
+    )?;
+    for (bits, lane) in (0..=u16::MAX).zip(out.chunks_exact(4)) {
+        let x = half::f16::from_bits(bits);
+        let got = f32::from_ne_bytes(lane.try_into()?);
+        if x.is_nan() {
+            assert!(got.is_nan());
+        } else {
+            assert_eq!(
+                got.to_bits(),
+                x.to_f32().to_bits(),
+                "Cast f16→f32 at {bits:#06x}"
+            );
+        }
     }
     Ok(())
 }
