@@ -2478,6 +2478,10 @@ fn mock_runtime_with_policy(
 }
 
 #[cfg(test)]
+#[path = "../tests/common/legacy_float64_tree.rs"]
+mod legacy_float64_tree;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{GpuPrecision, HtpPerformanceMode};
@@ -3756,7 +3760,7 @@ mod tests {
                 values.map(i64::to_le_bytes).concat(),
             );
         };
-        let lower = |graph: &Graph| lower_standard_node(QnnBackendKind::Gpu, graph, &node, None);
+        let lower = |graph: &Graph| lower_standard_node(&QnnConfig::gpu(), graph, &node, None);
         set_indices(&mut graph, [-1, 0]);
         let unit = lower(&graph).unwrap();
         let LoweredTensor::StaticConstant {
@@ -5708,6 +5712,53 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_legacy_float64_tree_average_base_and_cast_stay_in_qnn() {
+        use super::legacy_float64_tree::{EXPECTED_SCORES, legacy_float64_tree};
+        use nxrt_session::InferenceSession;
+
+        let (graph, input) = legacy_float64_tree();
+        for config in [
+            QnnConfig::htp(),
+            QnnConfig::gpu().with_gpu(|gpu| gpu.precision = GpuPrecision::Float16),
+            QnnConfig::gpu(),
+        ] {
+            let wide = config.backend == QnnBackendKind::Gpu
+                && config.gpu.precision == GpuPrecision::UserProvided;
+            let (runtime, telemetry) = mock_runtime(config, false, false, false);
+            let session = InferenceSession::builder()
+                .model_graph(graph.clone(), Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build();
+            if !wide {
+                let error = session.err().expect("explicit wide precision is required");
+                assert!(
+                    error.to_string().contains("unsupported after conversion"),
+                    "{error}"
+                );
+                continue;
+            }
+            let mut session = session.unwrap();
+            assert_eq!(session.graph().opset_import(""), Some(29));
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            assert!(session.execution_provider_fallback_report().is_none());
+            let nodes = session.graph().nodes();
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(
+                crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+                Some(QnnBackendKind::Gpu)
+            );
+            let output = session.run(&[("x", &input)]).unwrap();
+            assert_eq!(output[0].to_vec_f32(), EXPECTED_SCORES);
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
     fn ml_tree_probit_keeps_small_quantiles_and_probability_edges_on_qnn() {
         use nxrt_session::{InferenceSession, Tensor};
 
@@ -6193,7 +6244,7 @@ mod tests {
         graph.set_outputs(vec![y]);
 
         let lower = |graph: &Graph| {
-            lower_standard_node(QnnBackendKind::Htp, graph, graph.node(add), None).unwrap()
+            lower_standard_node(&QnnConfig::htp(), graph, graph.node(add), None).unwrap()
         };
         assert!(matches!(
             &lower(&graph).ops[0].inputs[1],

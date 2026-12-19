@@ -10,7 +10,8 @@ use super::{LoweredTensor, LoweredUnit, QnnParamSpec, ml_scores::ScoreOps, requi
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
 use crate::ffi::{
-    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_16, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32,
+    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_16, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_FLOAT_64,
+    QNN_DATATYPE_INT_32,
 };
 use crate::runtime::QnnRuntime;
 use crate::shared_context::QuantEncoding;
@@ -42,17 +43,15 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         .and_then(Forest::prescale_exact_average)
         .map_err(|error| unsupported(error.to_string()))?;
     let dtype = forest.dtype();
+    let adreno = backend == QnnBackendKind::Gpu
+        && runtime.config().gpu.precision == GpuPrecision::UserProvided;
     let data_type = match dtype {
         DataType::Float16 => QNN_DATATYPE_FLOAT_16,
-        DataType::Float32
-            if backend == QnnBackendKind::Gpu
-                && runtime.config().gpu.precision == GpuPrecision::UserProvided =>
-        {
-            QNN_DATATYPE_FLOAT_32
-        }
+        DataType::Float32 if adreno => QNN_DATATYPE_FLOAT_32,
+        DataType::Float64 if adreno => QNN_DATATYPE_FLOAT_64,
         _ => {
             return Err(unsupported(format!(
-                "{dtype:?} trees require explicit FP16 tensors on HTP or user-provided FP32 precision on Adreno; use a provider that preserves the tree's precision"
+                "{dtype:?} trees require explicit FP16 tensors or user-provided precision on Adreno for Float32/Float64; use a provider that preserves the tree's precision"
             )));
         }
     };
@@ -61,10 +60,10 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             "features and scores must match the {dtype:?} tree tensors"
         )));
     }
-    let finite_max = if dtype == DataType::Float16 {
-        half::f16::MAX.to_f64()
-    } else {
-        f64::from(f32::MAX)
+    let finite_max = match dtype {
+        DataType::Float16 => half::f16::MAX.to_f64(),
+        DataType::Float32 => f64::from(f32::MAX),
+        _ => f64::MAX,
     };
     let (initial, comparator) = match forest.aggregation() {
         Aggregation::Sum => (0.0, None),
@@ -86,11 +85,26 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             "bind nonempty [batch, features] and [batch, n_targets] tensors".into(),
         ));
     }
+    if [*features, targets].into_iter().any(|width| {
+        batch
+            .checked_mul(width)
+            .and_then(|n| n.checked_mul(dtype.byte_size() as u32))
+            .is_none()
+    }) {
+        return Err(unsupported(format!(
+            "reduce the batch, features, or targets to fit QNN's 32-bit {dtype:?} tree buffer sizes"
+        )));
+    }
     // At most five ops for a threshold split (including its feature and
     // missing-value mask); each membership entry costs a comparison and a select.
     const MAX_OPS: usize = 256;
     const MAX_CONSTANT_SCORES: usize = 4096;
     let post_transform = forest.post_transform();
+    if dtype == DataType::Float64 && post_transform != PostTransform::None {
+        return Err(unsupported(format!(
+            "QNN does not yet lower Float64 tree post-transform {post_transform:?}; select a provider that preserves wide scores"
+        )));
+    }
     let within_budget = forest
         .postorder()
         .try_fold(

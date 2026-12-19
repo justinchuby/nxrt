@@ -198,6 +198,9 @@ impl<'a> ScoreOps<'a> {
         columns: u32,
         values: impl IntoIterator<Item = f64>,
     ) -> LoweredTensor {
+        if self.data_type == QNN_DATATYPE_FLOAT_64 {
+            return super::ml_linear::wide_table(self, &suffix, columns, values);
+        }
         let bytes = if self.data_type == QNN_DATATYPE_FLOAT_16 {
             values
                 .into_iter()
