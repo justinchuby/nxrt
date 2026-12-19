@@ -34,6 +34,7 @@ use crate::residual_rms::{self, ResidualRms};
 use crate::rms_norm::{self, RmsNorm};
 use crate::rotary_embedding::{self, RotaryEmbedding};
 use crate::rotary_phase::{self, RotaryPhase};
+use crate::softmax;
 use crate::swiglu;
 use crate::tree_ensemble;
 use crate::{
@@ -70,6 +71,7 @@ pub struct AmdGpuExecutionProvider {
     tree_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_double_module: OnceLock<Result<Arc<HipKernel>>>,
     pointwise_module: OnceLock<Result<Arc<HipKernel>>>,
+    softmax_module: OnceLock<Result<Arc<HipKernel>>>,
 }
 
 impl AmdGpuExecutionProvider {
@@ -111,6 +113,7 @@ impl AmdGpuExecutionProvider {
             tree_module: OnceLock::new(),
             tree_double_module: OnceLock::new(),
             pointwise_module: OnceLock::new(),
+            softmax_module: OnceLock::new(),
         })
     }
 
@@ -406,6 +409,19 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
+        if softmax::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU Softmax compiler is unavailable: {error}"
+                ));
+            }
+            return match softmax::Spec::parse(node, opset)
+                .and_then(|spec| spec.admit(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if attention::matches(node) {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
@@ -628,6 +644,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             nxrt_ep_ops::ml_preprocess::Operation::parse(node)?;
         } else if pointwise::matches(node) {
             pointwise::Op::parse(node, opset)?;
+        } else if softmax::matches(node) {
+            softmax::Spec::parse(node, opset)?;
         } else if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             PackedGeometry::from_node(node, opset)?;
         } else {
@@ -709,6 +727,13 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     &pointwise::SOURCE,
                     c"pointwise",
                 )?,
+                device: self.device,
+            }));
+        }
+        if softmax::matches(node) {
+            return Ok(Box::new(softmax::Softmax {
+                spec: softmax::Spec::parse(node, opset)?,
+                kernel: self.hip_kernel(&self.softmax_module, softmax::SOURCE, c"softmax")?,
                 device: self.device,
             }));
         }

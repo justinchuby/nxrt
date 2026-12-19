@@ -36,6 +36,9 @@ also accepts shared symbolic extents and uses a flat device loop instead of
 computing broadcast offsets. `Cast` supports Float64,
 Int32, and Int64 inputs to Float32. These operations keep the average,
 base-value addition, and final cast of converted Float64 regressors on-device.
+Standard opset-29 `Softmax` normalizes dense Float32 or Float64 tensors on
+the requested axis. Converted legacy tree `SOFTMAX` uses it after the required
+Float32 cast, without moving logits to Host.
 `Binarizer`, `Imputer`, `Normalizer`, and `Scaler` also run through HIPRTC,
 with Float32, Float64, Int32, and Int64 tensor inputs.
 Numeric `ai.onnx.ml::OneHotEncoder` uses the same input dtypes, writing Float32

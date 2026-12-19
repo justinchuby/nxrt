@@ -1281,8 +1281,9 @@ The Metal fixture covers membership, missing values, signed-zero ties, and
 Float64-only threshold distinctions without Host fallback.
 Drift and ROCm both support the Float64 `Div` and `Add` emitted for converted
 legacy averages and base values, plus the final Float64-to-Float32 `Cast`.
-The Float64 average-with-base regression has opt-in Metal and ROCm plugin
-hardware fixtures.
+Both also support the standard Float32 `Softmax` after that cast for legacy
+`SOFTMAX` regressors. The Float64 average-with-base and legacy softmax graphs
+have opt-in Metal and ROCm plugin hardware fixtures.
 Drift, ANE, and QNN also accept `AVERAGE` when every reachable vote divided
 by the original tree count is exactly representable in the tree dtype.
 They prescale these votes and retain the original accumulation order; other

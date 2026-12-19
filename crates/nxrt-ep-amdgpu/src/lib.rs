@@ -47,6 +47,8 @@ mod rotary_embedding;
 #[cfg(target_os = "linux")]
 mod rotary_phase;
 #[cfg(target_os = "linux")]
+mod softmax;
+#[cfg(target_os = "linux")]
 mod swiglu;
 #[cfg(target_os = "linux")]
 mod tree_ensemble;
@@ -79,6 +81,7 @@ pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
         || kernel.as_any().is::<rotary_phase::RotaryPhase>()
         || kernel.as_any().is::<tree_ensemble::Traversal>()
         || kernel.as_any().is::<pointwise::Pointwise>()
+        || kernel.as_any().is::<softmax::Softmax>()
         || kernel.as_any().is::<ml_preprocess::Preprocess>()
 }
 

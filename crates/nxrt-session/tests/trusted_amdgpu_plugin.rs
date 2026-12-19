@@ -878,6 +878,158 @@ fn ml_fp64_legacy_average_converts_and_runs_on_rocm() -> Result<(), Box<dyn std:
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_fp64_legacy_softmax_converts_and_runs_without_host_fallback_on_rocm()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0; 3]),
+        ("nodes_nodeids", vec![0, 1, 2]),
+        ("nodes_featureids", vec![0; 3]),
+        ("nodes_truenodeids", vec![1, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0]),
+        ("target_treeids", vec![0; 4]),
+        ("target_nodeids", vec![1, 1, 2, 2]),
+        ("target_ids", vec![0, 1, 0, 1]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    let high = (1_u64 << 53) as f64;
+    tree.attributes.extend([
+        ("n_targets".into(), Attribute::Int(2)),
+        ("nodes_values".into(), Attribute::Floats(vec![0.0; 3])),
+        (
+            "nodes_modes".into(),
+            Attribute::Strings(
+                ["BRANCH_LEQ", "LEAF", "LEAF"]
+                    .map(|s| s.as_bytes().to_vec())
+                    .into(),
+            ),
+        ),
+        (
+            "target_weights_as_tensor".into(),
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Float64,
+                vec![4],
+                [high, high.next_up(), 0.0, 2.0]
+                    .map(f64::to_le_bytes)
+                    .concat(),
+            )),
+        ),
+        ("base_values".into(), Attribute::Floats(vec![0.0, 0.5])),
+        ("post_transform".into(), Attribute::String("SOFTMAX".into())),
+    ]);
+    graph.insert_node(tree);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import(""), Some(29));
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let partitions = session.graph().nodes();
+    assert!(!partitions.is_empty());
+    for partition in partitions.values() {
+        let artifact = partition
+            .runtime_artifact::<PluginPartitionArtifact>()
+            .expect("all converted operators must run on ROCm");
+        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    }
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 1],
+        &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
+    )?;
+    let result = session.run(&[("x", &x)])?;
+    let scores = result[0].to_vec_f32();
+    assert_eq!(result[0].shape, [2, 2]);
+    assert_eq!(&scores[..2], &[0.5, 0.5]);
+    let p = 1.0 / (1.0 + 2.5f32.exp());
+    assert!((scores[2] - p).abs() <= 1e-6);
+    assert!((scores[3] - (1.0 - p)).abs() <= 1e-6);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn softmax_fp64_reduces_the_strided_axis_and_writes_every_output_on_rocm()
+-> Result<(), Box<dyn std::error::Error>> {
+    let width = 257;
+    let shape = [2, width, 2];
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape(shape));
+    let y = graph.create_named_value("y", DataType::Float64, static_shape(shape));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut softmax = Node::new(NodeId(0), "Softmax", vec![Some(x)], vec![y]);
+    softmax.attributes.insert("axis".into(), Attribute::Int(-2));
+    graph.insert_node(softmax);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    let large = (1_u64 << 53) as f64;
+    let mut logits = Vec::new();
+    for row in 0..2 {
+        for column in 0..width {
+            logits.push(large + 2.0 * (column % 7) as f64);
+            logits.push(if row == 0 {
+                f64::NEG_INFINITY
+            } else if column == 193 {
+                f64::NAN
+            } else {
+                0.0
+            });
+        }
+    }
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        shape.to_vec(),
+        &logits
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )?;
+    let result = session.run(&[("x", &x)])?;
+    assert_eq!(result[0].shape, shape);
+    assert_eq!(result[0].dtype, DataType::Float64);
+    let denominator: f64 = (0..width)
+        .map(|i| (2.0 * (i % 7) as f64 - 12.0).exp())
+        .sum();
+    for (i, bits) in result[0].as_bytes().chunks_exact(8).enumerate() {
+        let got = f64::from_le_bytes(bits.try_into()?);
+        if i % 2 == 1 {
+            assert!(got.is_nan(), "invalid slice index {i}: {got}");
+        } else {
+            let expected = (logits[i] - (large + 12.0)).exp() / denominator;
+            assert!(
+                (got - expected).abs() <= 1e-14 * expected,
+                "{got} != {expected}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn ml_opset_upgrade_executes_preprocessing_chain_on_rocm() -> Result<(), Box<dyn std::error::Error>>
 {
     let mut graph = Graph::new();
