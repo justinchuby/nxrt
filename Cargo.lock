@@ -2797,9 +2797,11 @@ dependencies = [
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-memory-api",
+ "nxrt-optimizer",
  "nxrt-quantization",
  "nxrt-session",
  "objc2-foundation",
+ "onnx-std",
 ]
 
 [[package]]

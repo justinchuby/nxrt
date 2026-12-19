@@ -272,7 +272,7 @@ fn spatial_inference_uses_one_runtime_feed_and_rejects_overrides() {
 }
 
 #[test]
-fn legacy_dropout_lowering_is_scoped_to_inference_revisions() {
+fn dropout_checks_the_effective_revision() {
     let mut g = Graph::new();
     let x = g.create_value(DataType::Float32, static_shape([1, 16]));
     g.add_input(x);
@@ -280,6 +280,131 @@ fn legacy_dropout_lowering_is_scoped_to_inference_revisions() {
     g.add_output(y);
     g.set_opset_import("", 6);
     assert!(build(&g).is_err());
-    g.set_opset_import("", 18);
+    g.set_opset_import("", 29);
+    assert!(build(&g).is_ok());
+}
+
+#[test]
+fn upgraded_dropout_checks_ratio_and_excludes_training() {
+    for (ratio, training, ok) in [
+        (0.5f32, false, true),
+        (1., false, false),
+        (0.2, true, false),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([1, 16]));
+        g.add_input(x);
+        let r = weight(&mut g, DataType::Float32, &[], &[ratio]);
+        let mut args = vec![x, r];
+        if training {
+            args.push(weight(&mut g, DataType::Bool, &[], &[1u8]));
+        }
+        let y = op(&mut g, "Dropout", &args, &[1, 16], &[]);
+        g.add_output(y);
+        assert_eq!(build(&g).is_ok(), ok);
+        g.add_input(r);
+        assert!(build(&g).is_err());
+    }
+}
+
+#[test]
+fn mobile_channel_gate_keeps_spatial_axes_and_checks_revision() {
+    let mut g = Graph::new();
+    let shape = [1, 16, 7, 9];
+    let pooled = [1, 16, 1, 1];
+    let x = g.create_value(DataType::Float32, static_shape(shape));
+    g.add_input(x);
+    let y = op(&mut g, "HardSwish", &[x], &shape, &[]);
+    let mean = op(&mut g, "GlobalAveragePool", &[y], &pooled, &[]);
+    let gate = op(
+        &mut g,
+        "HardSigmoid",
+        &[mean],
+        &pooled,
+        &[
+            ("alpha", Attribute::Float(1. / 6.)),
+            ("beta", Attribute::Float(0.5)),
+        ],
+    );
+    let z = op(&mut g, "Mul", &[y, gate], &shape, &[]);
+    g.add_output(z);
+    for version in [18, 22, 29] {
+        g.set_opset_import("", version);
+        let p = build(&g).unwrap();
+        assert_eq!(p.outputs[0].shape(), shape);
+        assert_eq!(
+            p.graph
+                .program(&p.outputs, &[Float32])
+                .unwrap()
+                .feed_tensors()
+                .len(),
+            1
+        );
+    }
+    for version in [13, 30] {
+        g.set_opset_import("", version);
+        assert!(build(&g).is_err());
+    }
+}
+
+#[test]
+fn global_pooling_requires_spatial_axes() {
+    for kind in ["GlobalMaxPool", "GlobalAveragePool"] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 18);
+        let x = g.create_value(DataType::Float32, static_shape([1, 8]));
+        g.add_input(x);
+        let y = op(&mut g, kind, &[x], &[1, 8], &[]);
+        g.add_output(y);
+        assert!(build(&g).is_err());
+    }
+}
+
+#[test]
+fn upgraded_spectrum_reads_the_converted_axis_instead_of_guessing() {
+    let mut g = spectrum(true);
+    let report = onnx_std::VersionConverter::for_runtime()
+        .convert_graph(&mut g, 29)
+        .unwrap();
+    assert!(report.is_success(), "{}", report.diagnostics());
+    assert_eq!(g.opset_import(""), Some(29));
+    use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+    nxrt_optimizer::ConstantFolding
+        .run(&mut g, &PassContext::new())
+        .unwrap();
+    let (id, dft) = g.nodes().iter().find(|(_, n)| n.op_type == "DFT").unwrap();
+    assert!(dft.attr("axis").is_none());
+    let axis = input(dft, 2).unwrap();
+    assert_eq!(ints(&g, axis).unwrap(), [-2]);
+    assert_eq!(build(&g).unwrap().outputs[0].shape(), [1, 4, 3]);
+    g.node_mut(id)
+        .attributes_mut()
+        .insert("axis".into(), Attribute::Int(-2));
+    assert!(build(&g).err().unwrap().to_string().contains("axis input"));
+    g.node_mut(id).attributes_mut().remove("axis");
+    g.add_input(axis);
     assert!(build(&g).is_err());
+}
+
+#[test]
+fn clip_only_embeds_finite_immutable_scalar_bounds() {
+    for (lo, hi, valid) in [
+        (0f32, 6., true),
+        (-1., 2., true),
+        (2., 1., false),
+        (0., f32::INFINITY, false),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([1, 16]));
+        g.add_input(x);
+        let a = weight(&mut g, DataType::Float32, &[], &[lo]);
+        let b = weight(&mut g, DataType::Float32, &[], &[hi]);
+        let y = op(&mut g, "Clip", &[x, a, b], &[1, 16], &[]);
+        g.add_output(y);
+        assert_eq!(build(&g).is_ok(), valid);
+        g.add_input(a);
+        assert!(build(&g).is_err());
+    }
 }
