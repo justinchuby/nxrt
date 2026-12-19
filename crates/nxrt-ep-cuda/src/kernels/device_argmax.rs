@@ -18,18 +18,6 @@ pub(crate) fn partial_count(elements: usize) -> usize {
         .clamp(1, MAX_PARTIALS)
 }
 
-/// Scratch u32 words the device argmax result buffer needs *beyond* its
-/// `2 × batch` header words, for `batch` sequences of `elements` logits each.
-///
-/// The scratch holds, per sequence, `partial_count(elements)` partial values
-/// (f32, one u32 word each) followed by `partial_count(elements)` partial
-/// indices (u32), i.e. `2 × partial_count` words per sequence. At `batch == 1`
-/// this is byte-identical to the previous single-sequence `2 × partial_count`
-/// scratch (stage 2b-impl-3, #750).
-pub(crate) fn scratch_words(elements: usize, batch: usize) -> usize {
-    2 * partial_count(elements) * batch
-}
-
 const SOURCE: &str = r#"
 #include <cuda_fp16.h>
 #if __has_include(<cuda_bf16.h>)
@@ -225,15 +213,15 @@ extern "C" __global__ void greedy_argmax_finalize(
 }
 "#;
 
-pub(crate) fn launch(
-    runtime: &CudaRuntime,
-    logits: &DeviceBuffer,
-    elements: usize,
-    batch: usize,
-    dtype: DataType,
-    result: &mut DeviceBuffer,
-    select_last: bool,
-) -> Result<()> {
+struct ArgmaxBinding {
+    entry: &'static str,
+    logits_bytes: usize,
+    header_bytes: usize,
+    result_bytes: usize,
+    partial_count: usize,
+}
+
+fn binding(elements: usize, batch: usize, dtype: DataType) -> Result<ArgmaxBinding> {
     if elements == 0 {
         return Err(EpError::KernelFailed(
             "cuda_ep device argmax: logits must not be empty".into(),
@@ -274,12 +262,6 @@ pub(crate) fn launch(
         .ok_or_else(|| {
             EpError::KernelFailed("cuda_ep device argmax: logits byte size overflows".into())
         })?;
-    if logits_bytes > logits.len() {
-        return Err(EpError::KernelFailed(format!(
-            "cuda_ep device argmax: {batch}×{elements} values require {logits_bytes} bytes, buffer has {}",
-            logits.len()
-        )));
-    }
     let partial_count = partial_count(elements);
     // Header is `2 × batch` u32 words (a token id + capture-error pair per
     // sequence, laid out contiguously so sequence `s` owns `result[2*s..2*s+2]`),
@@ -288,12 +270,52 @@ pub(crate) fn launch(
     let header_bytes = batch.checked_mul(RESULT_BYTES).ok_or_else(|| {
         EpError::KernelFailed("cuda_ep device argmax: result header size overflows".into())
     })?;
-    let required_result_bytes = header_bytes
-        + scratch_words(elements, batch)
-            .checked_mul(std::mem::size_of::<u32>())
-            .ok_or_else(|| {
-                EpError::KernelFailed("cuda_ep device argmax: scratch byte size overflows".into())
-            })?;
+    let result_bytes = header_bytes.checked_mul(1 + partial_count).ok_or_else(|| {
+        EpError::KernelFailed(
+            "cuda_ep device argmax: result and scratch byte size overflows".into(),
+        )
+    })?;
+    Ok(ArgmaxBinding {
+        entry,
+        logits_bytes,
+        header_bytes,
+        result_bytes,
+        partial_count,
+    })
+}
+
+/// Exact bytes read from the logits and written to the result (including scratch).
+pub fn device_argmax_binding_bytes(
+    elements: usize,
+    batch: usize,
+    dtype: DataType,
+) -> Result<(usize, usize)> {
+    let binding = binding(elements, batch, dtype)?;
+    Ok((binding.logits_bytes, binding.result_bytes))
+}
+
+pub(crate) fn launch(
+    runtime: &CudaRuntime,
+    logits: &DeviceBuffer,
+    elements: usize,
+    batch: usize,
+    dtype: DataType,
+    result: &mut DeviceBuffer,
+    select_last: bool,
+) -> Result<()> {
+    let ArgmaxBinding {
+        entry,
+        logits_bytes,
+        header_bytes,
+        result_bytes: required_result_bytes,
+        partial_count,
+    } = binding(elements, batch, dtype)?;
+    if logits_bytes > logits.len() {
+        return Err(EpError::KernelFailed(format!(
+            "cuda_ep device argmax: {batch}×{elements} values require {logits_bytes} bytes, buffer has {}",
+            logits.len()
+        )));
+    }
     if result.len() < required_result_bytes {
         return Err(EpError::KernelFailed(format!(
             "cuda_ep device argmax: result buffer has {} bytes, need {required_result_bytes}",
@@ -398,7 +420,9 @@ mod tests {
     }
 
     fn result_bytes(elements: usize, batch: usize) -> usize {
-        (batch * RESULT_BYTES) + scratch_words(elements, batch) * std::mem::size_of::<u32>()
+        binding(elements, batch, DataType::Float32)
+            .unwrap()
+            .result_bytes
     }
 
     /// Force the freshly written input buffer to be coherent before the argmax

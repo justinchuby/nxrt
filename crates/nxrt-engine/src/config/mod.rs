@@ -13,6 +13,7 @@ use crate::logits::{LogitBias, StopSequence, TokenId};
 use anyhow::Context as _;
 use nxrt_kv::{CachePriority, DEFAULT_CHUNK_SIZE, KvDType, LocalTieredConfig, SequenceId};
 use nxrt_metadata::{GenerationContract, GenerationDefaults};
+use nxrt_model_io::gguf_source::GgufSourceSelection;
 use nxrt_ort::{Eagle3DraftKvMode, MtpDraftKvMode};
 use nxrt_scheduler::{Priority, ResourceLimit, ResourceLimits, SchedulerConfig};
 use serde::Deserialize;
@@ -806,7 +807,7 @@ pub struct EngineConfig {
     /// Explicit cache/scratch policy for regular-file GGUF import. Disk authority remains in limits.
     pub gguf_import: crate::GgufImportPolicy,
     /// Explicit original vision GGUF companion. No model/marker name is inferred.
-    pub mmproj: Option<crate::GgufSourceSelection>,
+    pub mmproj: Option<GgufSourceSelection>,
     /// Ordered explicit startup LoRA files; source admission precedes publication.
     pub startup_lora: Vec<crate::StartupLoraAdapter>,
     /// Register and load startup files while initially selecting only base weights.
@@ -833,6 +834,18 @@ pub struct EngineConfig {
     pub decode_backend: EngineDecodeBackend,
     /// Explicit authored model-package variant. Flat directories reject a selector.
     pub package_variant: Option<String>,
+    /// Optional mixed execution policy for an immutable Native host decoder.
+    #[cfg(feature = "native-backend")]
+    pub host_placement: Option<std::sync::Arc<dyn crate::native_decode::HostPlacement>>,
+    /// Optional Host prefill sibling for an immutable, fixed-state plugin decoder.
+    #[cfg(feature = "native-backend")]
+    pub host_prefill: Option<crate::native_decode::HostPrefill>,
+    /// Share forward pressure across owners that compete for the same devices.
+    #[cfg(feature = "native-backend")]
+    pub prefill_load: Option<std::sync::Arc<crate::native_decode::PrefillParticipant>>,
+    /// Optional layer partition competing with the whole fixed decoder.
+    #[cfg(feature = "native-backend")]
+    pub fixed_pipeline: Option<crate::engine::FixedPipeline>,
     /// Native decoder device override. `None` follows the execution provider in
     /// [`nxrt_ort::SessionOptions`], including `ONNX_GENAI_EP`.
     pub native_device: Option<crate::native_decode_device::NativeDecodeDevice>,
@@ -1125,6 +1138,14 @@ impl Default for EngineConfig {
             __test_hooks: EngineTestHooks::default(),
             decode_backend: EngineDecodeBackend::Native,
             package_variant: None,
+            #[cfg(feature = "native-backend")]
+            host_placement: None,
+            #[cfg(feature = "native-backend")]
+            host_prefill: None,
+            #[cfg(feature = "native-backend")]
+            prefill_load: None,
+            #[cfg(feature = "native-backend")]
+            fixed_pipeline: None,
             native_device: None,
             #[cfg(feature = "native-backend")]
             native_shared_kv_axes: None,

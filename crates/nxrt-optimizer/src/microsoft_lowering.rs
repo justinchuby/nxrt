@@ -572,6 +572,59 @@ fn trim_trailing_none(mut values: Vec<Option<ValueId>>) -> Vec<Option<ValueId>> 
 
 // ─── Activations ─────────────────────────────────────────────────────────────
 
+fn lower_gelu_bias_add(
+    graph: &mut Graph,
+    x: ValueId,
+    bias: ValueId,
+    name: &str,
+    emitted: &mut HashSet<NodeId>,
+) -> Option<ValueId> {
+    let dtype = graph.value(x).dtype();
+    if !is_full_precision_float(dtype) || graph.value(bias).dtype() != dtype {
+        return None;
+    }
+    let &width = graph.value(x).tensor_shape()?.last()?;
+    let &[bias_width] = graph.value(bias).tensor_shape()?.as_slice() else {
+        return None;
+    };
+    let bias = if width == bias_width {
+        bias
+    } else {
+        if width.is_static() && bias_width.is_static() {
+            return None;
+        }
+        // A contrib bias must match the last axis exactly. Reshaping the
+        // known vector to that width checks element count before Add can
+        // silently broadcast a different runtime width (especially a 1).
+        let last_axis = graph.create_value(DataType::Int64, vec![Dim::Static(1)]);
+        emitted.insert(graph.insert_node(make_default_node(
+            "Shape",
+            vec![Some(x)],
+            vec![Some(last_axis)],
+            HashMap::from([("start".into(), Attribute::Int(-1))]),
+            helper_name(name, "bias_target_shape"),
+        )));
+        let validated = graph.create_value(dtype, vec![width]);
+        emitted.insert(graph.insert_node(make_default_node(
+            "Reshape",
+            vec![Some(bias), Some(last_axis)],
+            vec![Some(validated)],
+            HashMap::from([("allowzero".into(), Attribute::Int(1))]),
+            helper_name(name, "bias_validate_width"),
+        )));
+        validated
+    };
+    let sum = create_value_like(graph, x);
+    emitted.insert(graph.insert_node(make_default_node(
+        "Add",
+        vec![Some(x), Some(bias)],
+        vec![Some(sum)],
+        HashMap::new(),
+        helper_name(name, "bias_add"),
+    )));
+    Some(sum)
+}
+
 fn lower_gelu(
     graph: &mut Graph,
     id: NodeId,
@@ -617,26 +670,12 @@ fn lower_fast_gelu(
         _ => return false,
     };
 
-    if let Some(b) = bias {
-        let x_dtype = graph.value(x).dtype();
-        // Legacy biased FastGelu accumulates `X + bias` in FP32 before GELU;
-        // splitting into `Add(narrow) + Gelu(narrow)` loses precision on FP16/BF16.
-        if !is_full_precision_float(x_dtype) || graph.value(b).dtype() != x_dtype {
-            return false;
-        }
-    }
-
     let gelu_input = if let Some(b) = bias {
-        let sum = create_value_like(graph, x);
-        let add = make_default_node(
-            "Add",
-            vec![Some(x), Some(b)],
-            vec![Some(sum)],
-            HashMap::new(),
-            helper_name(&name, "bias_add"),
-        );
-        let add_id = graph.insert_node(add);
-        emitted.insert(add_id);
+        // A narrow Add would store a rounded intermediate that biased FastGelu
+        // keeps in FP32. Only a full-precision bias add can lower here.
+        let Some(sum) = lower_gelu_bias_add(graph, x, b, &name, emitted) else {
+            return false;
+        };
         sum
     } else {
         x
@@ -667,23 +706,12 @@ fn lower_bias_gelu(
         return false;
     };
     let (x, bias, y) = (*x, *bias, *y);
-    let x_dtype = graph.value(x).dtype();
     // Legacy BiasGelu accumulates `X + bias` in FP32 before GELU; only lower
     // full-precision float tensors so FP16/BF16 intermediate precision is preserved.
-    if !is_full_precision_float(x_dtype) || graph.value(bias).dtype() != x_dtype {
-        return false;
-    }
     let name = node.name.clone();
-    let sum = create_value_like(graph, x);
-    let add = make_default_node(
-        "Add",
-        vec![Some(x), Some(bias)],
-        vec![Some(sum)],
-        HashMap::new(),
-        helper_name(&name, "bias_add"),
-    );
-    let add_id = graph.insert_node(add);
-    emitted.insert(add_id);
+    let Some(sum) = lower_gelu_bias_add(graph, x, bias, &name, emitted) else {
+        return false;
+    };
 
     let gelu = make_default_node("Gelu", vec![Some(sum)], vec![Some(y)], HashMap::new(), name);
     let gelu_id = graph.replace_node(id, gelu);
@@ -715,6 +743,16 @@ fn lower_silu(
     true
 }
 
+fn cast_node(src: ValueId, out: ValueId, to: DataType, name: String) -> Node {
+    make_default_node(
+        "Cast",
+        vec![Some(src)],
+        vec![Some(out)],
+        HashMap::from([("to".into(), Attribute::Int(i64::from(to.to_onnx())))]),
+        name,
+    )
+}
+
 fn emit_cast(
     graph: &mut Graph,
     src: ValueId,
@@ -730,10 +768,7 @@ fn emit_cast(
             v
         }
     };
-    let mut attrs = HashMap::new();
-    attrs.insert("to".into(), Attribute::Int(i64::from(to as u8)));
-    let cast = make_default_node("Cast", vec![Some(src)], vec![Some(out)], attrs, name);
-    let cast_id = graph.insert_node(cast);
+    let cast_id = graph.insert_node(cast_node(src, out, to, name));
     emitted.insert(cast_id);
     out
 }
@@ -1467,7 +1502,8 @@ fn lower_rotary_embedding(
         let Some(pos_shape) = graph.value(pos).tensor_shape() else {
             return false;
         };
-        if pos_shape.len() != 2
+        if !matches!(graph.value(pos).dtype(), DataType::Int32 | DataType::Int64)
+            || pos_shape.len() != 2
             || cos_shape.len() != 2
             || sin_shape.len() != 2
             || !dims_compatible(pos_shape[0], x_batch)
@@ -1480,11 +1516,22 @@ fn lower_rotary_embedding(
     }
 
     // ai.onnx::RotaryEmbedding (opset 23): (X, cos_cache, sin_cache[, position_ids])
+    let name = node.name.clone();
     let mut new_inputs = vec![Some(x), Some(cos_cache), Some(sin_cache)];
     if let Some(pos) = pos_ids {
+        let pos = if graph.value(pos).dtype() == DataType::Int32 {
+            emit_cast(
+                graph,
+                pos,
+                DataType::Int64,
+                helper_name(&name, "positions_i64"),
+                emitted,
+            )
+        } else {
+            pos
+        };
         new_inputs.push(Some(pos));
     }
-    let name = node.name.clone();
     let replacement = make_default_node(
         "RotaryEmbedding",
         new_inputs,
@@ -1749,12 +1796,33 @@ fn lower_fused_matmul(
             graph.value(a).dtype()
         }
     };
-    if alpha != 1.0 && !is_float_dtype(y_dtype) {
+    let widen = alpha != 1.0 && matches!(y_dtype, DataType::Float16 | DataType::BFloat16);
+    if alpha != 1.0 && !is_float_dtype(y_dtype)
+        || widen
+            && [a, b]
+                .iter()
+                .any(|&operand| !dtypes_compatible(graph.value(operand).dtype(), y_dtype))
+    {
         return false;
     }
 
     let name = node.name.clone();
 
+    // Widen before layout changes: a transpose of FP32 values can use the
+    // canonical matrix lane without permuting a packed half-word buffer.
+    let [a, b] = if widen {
+        [(a, "a_f32"), (b, "b_f32")].map(|(operand, suffix)| {
+            emit_cast(
+                graph,
+                operand,
+                DataType::Float32,
+                helper_name(&name, suffix),
+                emitted,
+            )
+        })
+    } else {
+        [a, b]
+    };
     let a_eff = if let Some((axes, raw_shape)) = perm_a {
         let permuted: Shape = axes.iter().map(|&ax| raw_shape[ax]).collect();
         let a_t = graph.create_value(graph.value(a).dtype(), permuted);
@@ -1810,10 +1878,19 @@ fn lower_fused_matmul(
         let mm_id = graph.replace_node(id, mm);
         emitted.insert(mm_id);
     } else {
-        let Some(alpha_val) = create_scalar_float_initializer(graph, y_dtype, alpha) else {
+        // Scale the accumulator before narrowing the result: the unscaled
+        // product may overflow FP16. Keep the original storage-typed alpha.
+        let compute_dtype = if widen { DataType::Float32 } else { y_dtype };
+        let alpha = match y_dtype {
+            DataType::Float16 => crate::standard_fusion::f16_to_f32(f32_to_f16_bits(alpha)),
+            DataType::BFloat16 => crate::standard_fusion::bf16_to_f32(f32_to_bf16_bits(alpha)),
+            _ => alpha,
+        };
+        let Some(alpha_val) = create_scalar_float_initializer(graph, compute_dtype, alpha) else {
             return false;
         };
         let mm_out = create_value_like(graph, y);
+        graph.value_mut(mm_out).set_dtype(compute_dtype);
         let mm = make_default_node(
             "MatMul",
             vec![Some(a_eff), Some(b_eff)],
@@ -1824,15 +1901,29 @@ fn lower_fused_matmul(
         let mm_id = graph.insert_node(mm);
         emitted.insert(mm_id);
 
-        let mul = make_default_node(
+        let scaled = if widen {
+            create_value_like(graph, mm_out)
+        } else {
+            y
+        };
+        let scale = make_default_node(
             "Mul",
             vec![Some(mm_out), Some(alpha_val)],
-            vec![Some(y)],
+            vec![Some(scaled)],
             HashMap::new(),
-            name,
+            if widen {
+                helper_name(&name, "scale")
+            } else {
+                name.clone()
+            },
         );
-        let mul_id = graph.replace_node(id, mul);
-        emitted.insert(mul_id);
+        let replacement = if widen {
+            emitted.insert(graph.insert_node(scale));
+            cast_node(scaled, y, y_dtype, name)
+        } else {
+            scale
+        };
+        emitted.insert(graph.replace_node(id, replacement));
     }
     true
 }
@@ -2301,6 +2392,36 @@ mod tests {
     }
 
     #[test]
+    fn rotary_embedding_widens_int32_positions_for_the_standard_schema() {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 23);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
+        let x = graph.create_value(DataType::Float32, static_shape([1, 2, 4, 8]));
+        let pos = graph.create_value(DataType::Int32, static_shape([1, 4]));
+        let cos = graph.create_value(DataType::Float32, static_shape([16, 4]));
+        let sin = graph.create_value(DataType::Float32, static_shape([16, 4]));
+        let y = graph.create_value(DataType::Float32, static_shape([1, 2, 4, 8]));
+        graph.set_inputs(vec![x, pos, cos, sin]);
+        graph.set_outputs(vec![y]);
+        graph.insert_node(contrib_node(
+            "RotaryEmbedding",
+            vec![Some(x), Some(pos), Some(cos), Some(sin)],
+            vec![Some(y)],
+            HashMap::new(),
+        ));
+        run(&mut graph);
+        let rotary = graph.node(graph.value(y).producer().unwrap());
+        assert!(rotary.is_default_domain());
+        let widened = rotary.inputs()[3].unwrap();
+        assert_eq!(&rotary.inputs()[..3], &[Some(x), Some(cos), Some(sin)]);
+        assert_eq!(graph.value(widened).dtype(), DataType::Int64);
+        let cast = graph.node(graph.value(widened).producer().unwrap());
+        assert_eq!(cast.op_type, "Cast");
+        assert_eq!(cast.inputs(), &[Some(pos)]);
+        assert_eq!(graph.value(pos).dtype(), DataType::Int32);
+    }
+
+    #[test]
     fn linear_attention_lowers_standard_and_skips_inverse_gqa() {
         let mut g = Graph::new();
         g.set_opset_import("", 17);
@@ -2442,6 +2563,88 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn narrow_fused_matmul_scales_before_narrowing() {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 13);
+            graph.set_opset_import(MICROSOFT_DOMAIN, 1);
+            let [a, b, y, unscaled] =
+                [(); 4].map(|()| graph.create_value(dtype, static_shape([1, 1])));
+            graph.set_inputs(vec![a, b]);
+            graph.set_outputs(vec![y, unscaled]);
+            for (output, alpha) in [(y, 0.50024), (unscaled, 1.0)] {
+                graph.insert_node(contrib_node(
+                    "FusedMatMul",
+                    vec![Some(a), Some(b)],
+                    vec![Some(output)],
+                    HashMap::from([("alpha".into(), Attribute::Float(alpha))]),
+                ));
+            }
+            run(&mut graph);
+            graph.validate().unwrap();
+            let producer = |value| graph.node(graph.value(value).producer().unwrap());
+            let result = producer(y);
+            assert_eq!(result.op_type, "Cast");
+            assert_eq!(
+                result.attr("to").and_then(Attribute::as_int),
+                Some(i64::from(dtype.to_onnx()))
+            );
+            let scale = producer(result.inputs()[0].unwrap());
+            assert_eq!(scale.op_type, "Mul");
+            let alpha = &graph.initializers()[&scale.inputs()[1].unwrap()];
+            let WeightRef::Inline(alpha) = alpha else {
+                panic!("scaled MatMul must bind an FP32 scalar initializer");
+            };
+            assert_eq!(alpha.dtype, DataType::Float32);
+            assert_eq!(nxrt_ir::read_scalar_le::<f32>(&alpha.data).unwrap(), 0.5);
+            let product = producer(scale.inputs()[0].unwrap());
+            assert_eq!(product.op_type, "MatMul");
+            for (operand, source) in product.input_values().zip([a, b]) {
+                assert_eq!(graph.value(operand).dtype(), DataType::Float32);
+                assert_eq!(producer(operand).op_type, "Cast");
+                assert_eq!(producer(operand).inputs(), &[Some(source)]);
+            }
+            assert_eq!(producer(unscaled).op_type, "MatMul");
+            assert_eq!(producer(unscaled).inputs(), &[Some(a), Some(b)]);
+        }
+    }
+
+    #[test]
+    fn biased_gelu_lowering_requires_a_proven_last_axis_vector() {
+        for op in ["BiasGelu", "FastGelu"] {
+            for (bias_shape, lowers) in [
+                (static_shape([4]), true),
+                (static_shape([1]), false),
+                (static_shape([2, 1]), false),
+            ] {
+                let mut graph = Graph::new();
+                graph.set_opset_import("", 20);
+                graph.set_opset_import(MICROSOFT_DOMAIN, 1);
+                let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 4]));
+                let bias = graph.create_named_value("bias", DataType::Float32, bias_shape);
+                let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 4]));
+                graph.add_input(x);
+                graph.add_input(bias);
+                graph.add_output(y);
+                graph.insert_node(contrib_node(
+                    op,
+                    vec![Some(x), Some(bias)],
+                    vec![Some(y)],
+                    HashMap::new(),
+                ));
+                run(&mut graph);
+                assert_eq!(
+                    count_domain(&graph, MICROSOFT_DOMAIN),
+                    usize::from(!lowers),
+                    "{op} with bias {:?}",
+                    graph.value(bias).tensor_shape()
+                );
+                graph.validate().unwrap();
+            }
+        }
     }
 
     #[test]

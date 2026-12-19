@@ -18,6 +18,9 @@ use crate::ffi::{
 };
 use crate::runtime::QnnRuntime;
 
+#[cfg(windows)]
+mod windows;
+
 /// `RPCMEM_HEAP_ID_SYSTEM = 25`, `RPCMEM_DEFAULT_FLAGS = 1` (Qualcomm FastRPC ABI).
 const RPCMEM_HEAP_ID_SYSTEM: i32 = 25;
 const RPCMEM_DEFAULT_FLAGS: u32 = 1;
@@ -25,6 +28,9 @@ const RPCMEM_DEFAULT_FLAGS: u32 = 1;
 type RpcMemAllocFn = unsafe extern "C" fn(heap_id: i32, flags: u32, size: i32) -> *mut c_void;
 type RpcMemFreeFn = unsafe extern "C" fn(ptr: *mut c_void);
 type RpcMemToFdFn = unsafe extern "C" fn(ptr: *mut c_void) -> i32;
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+type RpcMemRegisterFn = unsafe extern "C" fn(ptr: *mut c_void, size: usize, fd: i32, attrs: i32);
 
 /// Dynamically loaded `rpcmem` allocator (`libcdsprpc.so` / `cdsprpc.dll`).
 pub struct RpcMemLoader {
@@ -49,6 +55,10 @@ impl RpcMemLoader {
     /// Probe the platform FastRPC library for `rpcmem_*` symbols. Returns `None`
     /// cleanly when unavailable.
     pub fn try_load() -> Option<Arc<Self>> {
+        #[cfg(windows)]
+        if let Some(loader) = windows::load_driver_rpcmem() {
+            return Some(loader);
+        }
         #[cfg(target_os = "windows")]
         let candidates = ["libcdsprpc.dll", "cdsprpc.dll"];
         #[cfg(not(target_os = "windows"))]
@@ -59,23 +69,44 @@ impl RpcMemLoader {
             let Ok(lib) = (unsafe { libloading::Library::new(name) }) else {
                 continue;
             };
-            // SAFETY: querying standard Qualcomm `rpcmem_*` C API symbols.
-            let syms = unsafe {
-                let alloc = lib.get::<RpcMemAllocFn>(b"rpcmem_alloc\0").ok().map(|s| *s);
-                let free = lib.get::<RpcMemFreeFn>(b"rpcmem_free\0").ok().map(|s| *s);
-                let to_fd = lib.get::<RpcMemToFdFn>(b"rpcmem_to_fd\0").ok().map(|s| *s);
-                (alloc, free, to_fd)
-            };
-            if let (Some(alloc), Some(free), Some(to_fd)) = syms {
-                return Some(Arc::new(Self {
-                    alloc,
-                    free,
-                    to_fd,
-                    _lib: lib,
-                }));
+            if let Ok(loader) = Self::from_library(lib) {
+                return Some(loader);
             }
         }
         None
+    }
+
+    fn from_library(lib: libloading::Library) -> std::result::Result<Arc<Self>, libloading::Error> {
+        // SAFETY: query the allocator's documented C symbols. The handle
+        // stays owned alongside the pointers copied out of it.
+        let (alloc, free, to_fd) = unsafe {
+            (
+                *lib.get::<RpcMemAllocFn>(b"rpcmem_alloc\0")?,
+                *lib.get::<RpcMemFreeFn>(b"rpcmem_free\0")?,
+                *lib.get::<RpcMemToFdFn>(b"rpcmem_to_fd\0")?,
+            )
+        };
+        Ok(Arc::new(Self {
+            alloc,
+            free,
+            to_fd,
+            _lib: lib,
+        }))
+    }
+
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    pub(crate) fn read_only_importer(self: Arc<Self>) -> Option<ReadOnlyRpcMem> {
+        // SAFETY: this is the FastRPC import ABI from the same DLL as to_fd.
+        let register = unsafe {
+            *self
+                ._lib
+                .get::<RpcMemRegisterFn>(b"remote_register_buf_attr2\0")
+                .ok()?
+        };
+        Some(ReadOnlyRpcMem {
+            register,
+            loader: self,
+        })
     }
 
     /// Allocate a zero-copy `rpcmem` buffer of `bytes` bytes.
@@ -102,6 +133,35 @@ impl RpcMemLoader {
             fd,
             len: bytes,
         })
+    }
+}
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub(crate) struct ReadOnlyRpcMem {
+    register: RpcMemRegisterFn,
+    loader: Arc<RpcMemLoader>,
+}
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+impl ReadOnlyRpcMem {
+    const ATTRS: i32 = 256 | 512; // RPCMEM_ATTR_IMPORT_BUFFER | RPCMEM_ATTR_READ_ONLY
+
+    /// `ptr..ptr+len` must remain mapped until a successful release.
+    pub(crate) unsafe fn import(&self, ptr: *mut c_void, len: usize) -> i32 {
+        // SAFETY: the caller keeps the immutable host mapping alive.
+        unsafe {
+            (self.register)(ptr, len, 0, Self::ATTRS);
+            (self.loader.to_fd)(ptr)
+        }
+    }
+
+    /// `ptr` and `len` must match an import no longer borrowed by QNN.
+    pub(crate) unsafe fn release(&self, ptr: *mut c_void, len: usize) -> bool {
+        // SAFETY: the caller identified a live import and finished all of its uses.
+        unsafe {
+            (self.register)(ptr, len, -1, Self::ATTRS);
+            (self.loader.to_fd)(ptr) == -1
+        }
     }
 }
 

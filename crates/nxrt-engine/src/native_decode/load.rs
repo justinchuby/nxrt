@@ -3,6 +3,24 @@ use std::path::PathBuf;
 
 static NATIVE_CUDA_PROVIDER_CONSTRUCTION_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 
+fn with_declared_state_extents(
+    mut builder: nxrt_session::SessionBuilder,
+    io: Option<&DecoderAbi>,
+) -> nxrt_session::SessionBuilder {
+    if let Some(io) = io {
+        for port in io.state_groups.iter().flat_map(|group| &group.ports) {
+            if let nxrt_metadata::ShapeRecurrence::Growing { axis, .. }
+            | nxrt_metadata::ShapeRecurrence::Bounded { axis, .. } = &port.recurrence
+            {
+                builder = builder
+                    .varying_boundary_extent(&port.input, *axis)
+                    .varying_boundary_extent(&port.output, *axis);
+            }
+        }
+    }
+    builder
+}
+
 /// Typed refusal returned when an adjacent model package declares metadata that
 /// native decode cannot safely admit.
 #[derive(Debug)]
@@ -66,6 +84,14 @@ pub fn native_cuda_provider_construction_attempts() -> u64 {
 
 use crate::native_model_source::NativeModelSource;
 
+/// An explicit decoder contract, independent of global runtime defaults.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecoderLoadPolicy {
+    Configured,
+    StrictEagerCuda,
+}
+
+#[derive(Clone)]
 pub(crate) struct NativeDecodeLoadOptions<'a> {
     pub(crate) onnx_load_limits: &'a nxrt_loader::OnnxLoadLimits,
     pub(crate) state_scope: crate::ProcessorAllocationScope,
@@ -393,9 +419,54 @@ impl NativeDecodeSession {
         device: NativeDecodeDevice,
         options: NativeDecodeLoadOptions<'_>,
     ) -> anyhow::Result<Self> {
+        Self::load_placed(source, device, options, None)
+    }
+    pub(crate) fn load_placed(
+        source: NativeModelSource,
+        device: NativeDecodeDevice,
+        options: NativeDecodeLoadOptions<'_>,
+        placement: Option<&dyn HostPlacement>,
+    ) -> anyhow::Result<Self> {
+        Self::load_placed_with_policy(
+            source,
+            device,
+            options,
+            placement,
+            DecoderLoadPolicy::Configured,
+        )
+    }
+
+    pub(crate) fn load_strict_eager_cuda(
+        source: NativeModelSource,
+        device: NativeDecodeDevice,
+        options: NativeDecodeLoadOptions<'_>,
+    ) -> anyhow::Result<Self> {
+        Self::load_placed_with_policy(
+            source,
+            device,
+            options,
+            None,
+            DecoderLoadPolicy::StrictEagerCuda,
+        )
+    }
+
+    fn load_placed_with_policy(
+        source: NativeModelSource,
+        device: NativeDecodeDevice,
+        options: NativeDecodeLoadOptions<'_>,
+        placement: Option<&dyn HostPlacement>,
+        policy: DecoderLoadPolicy,
+    ) -> anyhow::Result<Self> {
+        let strict_eager_cuda = policy == DecoderLoadPolicy::StrictEagerCuda;
+        anyhow::ensure!(
+            !strict_eager_cuda
+                || (matches!(&device, NativeDecodeDevice::Cuda { .. }) && placement.is_none()),
+            "strict eager CUDA decoding requires a Native CUDA device without Host placement"
+        );
         #[cfg(feature = "native-cuda")]
-        let cuda_owner_recipe =
-            matches!(&device, NativeDecodeDevice::Cuda { .. }).then(|| CudaOwnerLoadRecipe {
+        let cuda_owner_recipe = (matches!(&device, NativeDecodeDevice::Cuda { .. })
+            && !strict_eager_cuda)
+            .then(|| CudaOwnerLoadRecipe {
                 device: device.clone(),
                 limits: *options.onnx_load_limits,
                 state_scope: options.state_scope.clone(),
@@ -487,6 +558,9 @@ impl NativeDecodeSession {
             // `MAX_WEIGHT_FOLD_ELEMS` in
             // `nxrt-optimizer::constant_folding` for the tradeoff.
             .option("optimization", optimization);
+        if matches!(&device, NativeDecodeDevice::Cuda { .. }) {
+            builder = with_declared_state_extents(builder, options.io);
+        }
         let header_funding = options
             .state_scope
             .host_resource_funding()
@@ -504,7 +578,29 @@ impl NativeDecodeSession {
                 .context("initialize session CPU execution provider and fallback resources")?,
         );
         let cpu: Arc<dyn nxrt_ep_api::ExecutionProvider> = host.clone();
-        builder = builder.cpu_fallback_provider(Arc::clone(&cpu));
+        if !strict_eager_cuda {
+            builder = builder.cpu_fallback_provider(Arc::clone(&cpu));
+        }
+
+        let (cpu, placement_run) = if let Some(policy) = placement {
+            anyhow::ensure!(
+                device == NativeDecodeDevice::Cpu && options.parameter_overlay_sources.is_empty(),
+                "Host placement requires Native CPU with immutable weights. Disable adapters and select --device cpu"
+            );
+            let (provider, run) = policy.attach(cpu)?;
+            let funding = options.state_scope.host_resource_funding()?;
+            anyhow::ensure!(
+                provider.device_id().is_host_accessible()
+                    && provider
+                        .host_payload_funding()
+                        .is_some_and(|proof| funding.matches_host_payload(&proof)),
+                "provider '{}' must retain the supplied CPU owner and its Host allocation authority",
+                provider.name()
+            );
+            (provider, Some(run))
+        } else {
+            (cpu, None)
+        };
         if device == NativeDecodeDevice::Cpu {
             if let Some(domain) = cpu.resource_domain() {
                 builder = builder.execution_resources(Arc::new(
@@ -591,7 +687,12 @@ impl NativeDecodeSession {
             plugin_ep = Some(Arc::clone(&ep_arc));
             builder = builder.execution_provider(ep_arc);
         }
-        builder = builder.runtime_policy(crate::native_decode_device::session_runtime_policy());
+        let runtime_policy = crate::native_decode_device::session_runtime_policy();
+        builder = builder.runtime_policy(if strict_eager_cuda {
+            runtime_policy.with_require_cuda(true)
+        } else {
+            runtime_policy
+        });
         let (session, parameter_inputs) = if options.parameter_overlay_sources.is_empty() {
             (
                 builder.build().context("load native decoder model")?,
@@ -601,6 +702,10 @@ impl NativeDecodeSession {
             builder.build_with_parameter_overlays(options.parameter_overlay_sources)
                 .context("resolve and lower ordinary Native decoder parameter overlays before optimizer/provider compilation")?
         };
+
+        if let Some(run) = placement_run.as_ref() {
+            run.commit(session.graph(), &options.state_scope)?;
+        }
         Self::validate_key_sequence_lengths_contract(
             &session,
             options.key_sequence_lengths_policy,
@@ -610,7 +715,7 @@ impl NativeDecodeSession {
             NativeDecodeCudaOptions {
                 kv_max_len: None,
                 metadata_max_len: options.metadata_max_len,
-                graph_capture: None,
+                graph_capture: strict_eager_cuda.then_some(false),
                 weight_offload_enabled: {
                     #[cfg(feature = "native-cuda")]
                     {
@@ -647,6 +752,7 @@ impl NativeDecodeSession {
         }
         native.parameter_inputs = parameter_inputs;
         native.cpu_owner_isolation = cpu_owner_isolation;
+        native.placement_run = placement_run;
         if let Some(provider) = resident_provider {
             let explicit_extents = provider
                 .spec()
@@ -852,6 +958,9 @@ impl NativeDecodeSession {
             // See the identical `.option("optimization", "basic")` rationale
             // in `load_with_resources` above.
             .option("optimization", "basic");
+        if requested_cuda {
+            builder = with_declared_state_extents(builder, io);
+        }
         for file in native_decoder_weight_files(path)? {
             builder = builder.keyed_weight_file(file);
         }
@@ -1577,11 +1686,46 @@ impl NativeDecodeSession {
             None
         };
 
+        let requested_slot_batch = if cuda.is_none() {
+            crate::config::resolve_native_decode_batch(cuda_options.decode_batch)?
+        } else {
+            1
+        };
+        // Slots swap the past map, not session-owned KV or mutable node state.
+        // Choose their backing before allocating optional persistent buffers.
+        let requested_slot_batch = if requested_slot_batch >= 2 {
+            match super::node_state::has_execution_state(&mut session) {
+                Ok(false) => requested_slot_batch,
+                Ok(true) => {
+                    tracing::debug!("declining native slot batching: graph has mutable node state");
+                    1
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        "declining native slot batching: could not inventory graph state"
+                    );
+                    1
+                }
+            }
+        } else {
+            requested_slot_batch
+        };
+        let use_slot_owned_cpu_state = requested_slot_batch >= 2
+            && session.device_id().device_type == DeviceType::Cpu
+            && present_to_past.values().all(|past| {
+                state_bindings
+                    .get(past)
+                    .is_some_and(|binding| binding.exact_cpu_update.is_some())
+            });
+        let use_persistent_cpu_kv =
+            !use_slot_owned_cpu_state && session.device_id().device_type != DeviceType::Cuda;
+
         // Persistent in-place CPU KV: eligible only for pure-attention decoders
         // (no recurrent state pairs, which are replaced wholesale each step and
         // cannot be appended in place) running on the CPU device. Any ineligible
         // KV geometry declines transparently with debug diagnostics.
-        let cpu_kv = if session.device_id().device_type != DeviceType::Cuda
+        let cpu_kv = if use_persistent_cpu_kv
             && state_bindings.replacements().next().is_none()
             && state_pairs.is_empty()
         {
@@ -1596,7 +1740,7 @@ impl NativeDecodeSession {
                 state_scope.as_ref(),
             )?
         } else {
-            if session.device_id().device_type != DeviceType::Cuda && !present_to_past.is_empty() {
+            if use_persistent_cpu_kv && !present_to_past.is_empty() {
                 tracing::debug!(
                     replacement_states = state_bindings.replacements().count(),
                     recurrent_state_pairs = state_pairs.len(),
@@ -1609,8 +1753,8 @@ impl NativeDecodeSession {
         let has_plugin_fused = graph_has_plugin_fused(session.graph());
         let uses_decode_pool = graph_uses_decode_pool(session.graph());
         let compact_gqa = paged_gqa::CompactGqaBinding::resolve(session.graph())?;
-        let cpu_kv = if cpu_kv.is_none()
-            && session.device_id().device_type != DeviceType::Cuda
+        let cpu_kv = if use_persistent_cpu_kv
+            && cpu_kv.is_none()
             && !has_plugin_fused
             && compact_gqa.is_empty()
             && compressed_state.is_empty()
@@ -1707,22 +1851,24 @@ impl NativeDecodeSession {
             program_context: None,
             target_verification: nxrt_metadata::TargetVerification::Sequential,
             state_identity: None,
+            fixed_prefix_identity: None,
             physical_output_origin: Arc::new(()),
             cpu_owner_isolation: false,
+            placement_run: None,
+            prefill_worker: None,
+            prefill_load: None,
+            fixed_pipeline: None,
             semantic_payload_scope: state_scope,
             shared_state_allocator,
             shared_state_pool: None,
+            shared_prefix_outputs: false,
             device_sampler: has_plugin_fused
                 .then_some(plugin_ep)
                 .flatten()
                 .map(device_sampler::DeviceLogitsSampler::new),
             prefill_progress: None,
             kv_dirty_rows: 0,
-            requested_slot_batch: if cuda.is_none() {
-                crate::config::resolve_native_decode_batch(cuda_options.decode_batch)?
-            } else {
-                1
-            },
+            requested_slot_batch,
             snapshot_funding: None,
             #[cfg(feature = "native-cuda")]
             cuda_owner_recipe: None,
@@ -1790,15 +1936,6 @@ impl NativeDecodeSession {
         };
         if decoder.session.device_id().is_host_accessible() {
             decoder.past = decoder.initial_replacement_map()?;
-        }
-        if decoder.requested_slot_batch >= 2
-            && !matches!(decoder.has_semantic_node_state(), Ok(false))
-        {
-            // Multi-slot continuous batching only swaps `NativePastMap` and
-            // sequence cursors; refuse slot batching when the graph holds
-            // mutable per-node execution state (e.g. seeded RNGs) or when its
-            // node-state inventory cannot be verified.
-            decoder.requested_slot_batch = 1;
         }
         Ok(decoder)
     }

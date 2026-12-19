@@ -108,7 +108,7 @@ The user authorized upgrading ORT to PyPI's latest stable release. Both
 uses SHA-256-pinned official PyPI wheels and the matching Microsoft C API 32
 headers from NuGet, bundled with license and provenance. GitHub availability no
 longer blocks default bootstrap. Python package floors and the producer CI pin
-are updated to 1.32 as well. See the [bootstrap documentation](../../crates/nxrt-ort/ort-sys/README.md).
+are updated to 1.32 as well. See the [bootstrap documentation](../../crates/nxrt-ort-sys/README.md).
 
 Full compilation exposed missing imports/visibility for the extracted
 `PIN_PROBE_GRANULE_BYTES`, eviction-order parser and test refill environment name.
@@ -1249,7 +1249,7 @@ suballocator.
 returns Ready or Bind; only Bind uses the optional host-only
 `workspace_requirement_for_bound_execution` hook. The shared resolver uses the
 same caller owner for prefix and final admission, and permits no planning loop.
-`nxrt-session/src/executor/bindings.rs` collects workspace peaks and
+`nxrt-executor/src/selected/bindings.rs` collects workspace peaks and
 `executor/dispatch.rs` passes `WorkspaceView`. Keep this single execution seam.
 An EP describes checked size/alignment/layout and consumes borrowed regions;
 the common resource layer owns admission, pooling, concurrency and release.

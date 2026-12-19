@@ -541,6 +541,33 @@ fn configured_cuda_factory_grows_governed_backing_without_moving_data()
     let initial = factory.allocation_committed_bytes(&state)?;
     assert!(initial >= 4 && initial < size);
     factory.copy_from_host(&[1, 2, 3, 4], &mut state)?;
+    let mut tail = factory.allocate(4, 256)?;
+    for refusal in [
+        factory.copy_from_host_at(&[5, 6, 7, 8], &mut state, offset),
+        factory.copy_device_to_device(&state, offset, &mut tail, 0, 4),
+        factory.copy_device_to_device(&tail, 0, &mut state, offset, 4),
+    ] {
+        let error = refusal.expect_err("an uncommitted range must never reach the CUDA stream");
+        assert!(
+            error
+                .to_string()
+                .contains("does not have live committed backing"),
+            "{error}"
+        );
+    }
+    let mut result = factory.allocate_committed(16, 256, &[])?;
+    let error = factory
+        .device_argmax(
+            &state,
+            4,
+            1,
+            DataType::Float32,
+            &mut result,
+            nxrt_ep_api::ArgmaxTieBreak::LowestIndex,
+        )
+        .expect_err("argmax cannot write an uncommitted result");
+    assert!(error.to_string().contains("result backing"), "{error}");
+    factory.deallocate(result)?;
 
     assert!(
         factory
@@ -557,7 +584,6 @@ fn configured_cuda_factory_grows_governed_backing_without_moving_data()
     let mut first = [0; 4];
     factory.copy_to_host(&state, &mut first)?;
     assert_eq!(first, [1, 2, 3, 4]);
-    let mut tail = factory.allocate(4, 256)?;
     factory.copy_device_to_device(&state, offset, &mut tail, 0, 4)?;
     factory.sync()?;
     let mut last = [0; 4];
@@ -620,6 +646,54 @@ fn configured_cuda_factory_replays_fixed_io_without_device_allocations()
     assert_eq!(
         plan.run(vec![PluginDeviceInput::Host(&input)], None)?.len(),
         1
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and the CUDA-enabled cdylib; set ONNX_GENAI_CUDA_EP_LIB"]
+fn configured_cuda_factory_retires_unpinned_buffer_after_recording()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::{
+        DeviceGraphOwner, DeviceGraphSlot, abi::cuda_plugin::CudaPluginFactoryHandle,
+    };
+
+    let factory = CudaPluginFactoryHandle::open(0, None, None)?;
+    let unused = factory.allocate(16, 256)?;
+    let before = factory
+        .device_allocation_counts()
+        .ok_or("missing CUDA allocation counters")?
+        .1;
+    let token = factory.begin_owned_device_graph_capture(
+        DeviceGraphOwner::from_raw(1).unwrap(),
+        DeviceGraphSlot::from_index(0).unwrap(),
+        None,
+    )?;
+    drop(unused);
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let wrong_thread = factory
+                    .abort_owned_device_graph_capture(token)
+                    .expect_err("capture is owned by the recording thread");
+                assert!(
+                    wrong_thread.to_string().contains("thread that began"),
+                    "{wrong_thread}"
+                );
+            })
+            .join()
+            .unwrap();
+    });
+    factory.abort_owned_device_graph_capture(token)?;
+    factory.wait_for_deferred_releases()?;
+    let after = factory
+        .device_allocation_counts()
+        .ok_or("missing CUDA allocation counters")?
+        .1;
+    assert_eq!(
+        after,
+        before + 1,
+        "recording must not strand the released allocation"
     );
     Ok(())
 }

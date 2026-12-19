@@ -34,7 +34,9 @@
 
 use std::borrow::Cow;
 
+pub(crate) use nxrt_ep_api::tensor::host::validate_host_output;
 use nxrt_ep_api::{EpError, Result, TensorMut, TensorView};
+use nxrt_ep_ops::arithmetic::ComputeDomain;
 use nxrt_ir::DataType;
 
 use crate::strided::{elem_offset, next_index};
@@ -73,72 +75,6 @@ pub(crate) fn scalar_i64(op: &str, name: &str, input: &TensorView<'_>) -> Result
         }
     }
 }
-
-/// The numeric domain a kernel evaluates arithmetic in.
-///
-/// Kept separate from the storage element type so several storage widths can
-/// share a single arithmetic implementation (all of `f16`/`bf16`/`f32` fold in
-/// `f32`) and so the delicate semantics — NaN-propagating `min`/`max`, integer
-/// wrapping, integer divide-by-zero → 0 — are written exactly once.
-pub trait ComputeDomain: Copy + Default {
-    fn c_add(self, o: Self) -> Self;
-    fn c_sub(self, o: Self) -> Self;
-    fn c_mul(self, o: Self) -> Self;
-    fn c_div(self, o: Self) -> Self;
-    fn c_pow(self, o: Self) -> Self;
-    fn c_div_usize(self, divisor: usize) -> Self;
-    /// ONNX/numpy `Min`: NaN-propagating for floats, `Ord::min` for integers.
-    fn c_min(self, o: Self) -> Self;
-    /// ONNX/numpy `Max`: NaN-propagating for floats, `Ord::max` for integers.
-    fn c_max(self, o: Self) -> Self;
-}
-
-macro_rules! impl_float_compute {
-    ($($t:ty),*) => {$(
-        impl ComputeDomain for $t {
-            #[inline] fn c_add(self, o: Self) -> Self { self + o }
-            #[inline] fn c_sub(self, o: Self) -> Self { self - o }
-            #[inline] fn c_mul(self, o: Self) -> Self { self * o }
-            #[inline] fn c_div(self, o: Self) -> Self { self / o }
-            #[inline] fn c_pow(self, o: Self) -> Self { self.powf(o) }
-            #[inline] fn c_div_usize(self, divisor: usize) -> Self { self / divisor as $t }
-            // Rust's `min`/`max` SUPPRESS NaN (return the non-NaN operand); ONNX
-            // `Min`/`Max` PROPAGATE it (numpy semantics), so guard explicitly.
-            #[inline] fn c_min(self, o: Self) -> Self {
-                if self.is_nan() || o.is_nan() { <$t>::NAN } else { self.min(o) }
-            }
-            #[inline] fn c_max(self, o: Self) -> Self {
-                if self.is_nan() || o.is_nan() { <$t>::NAN } else { self.max(o) }
-            }
-        }
-    )*};
-}
-impl_float_compute!(f32, f64);
-
-macro_rules! impl_int_compute {
-    ($($t:ty),*) => {$(
-        impl ComputeDomain for $t {
-            // C-style wrapping arithmetic, matching ONNX Runtime's integer ops.
-            #[inline] fn c_add(self, o: Self) -> Self { self.wrapping_add(o) }
-            #[inline] fn c_sub(self, o: Self) -> Self { self.wrapping_sub(o) }
-            #[inline] fn c_mul(self, o: Self) -> Self { self.wrapping_mul(o) }
-            // Integer divide-by-zero is UB in ONNX; return 0 (numpy's result)
-            // rather than panicking. `wrapping_div` also absorbs INT_MIN / -1.
-            #[inline] fn c_div(self, o: Self) -> Self {
-                if o == 0 { 0 } else { self.wrapping_div(o) }
-            }
-            // Integer Pow via f64 (exact for the magnitudes ONNX exercises);
-            // negative exponents (fractional result) truncate toward zero.
-            #[inline] fn c_pow(self, o: Self) -> Self { (self as f64).powf(o as f64) as $t }
-            #[inline] fn c_div_usize(self, divisor: usize) -> Self {
-                ((self as i128) / divisor as i128) as $t
-            }
-            #[inline] fn c_min(self, o: Self) -> Self { core::cmp::min(self, o) }
-            #[inline] fn c_max(self, o: Self) -> Self { core::cmp::max(self, o) }
-        }
-    )*};
-}
-impl_int_compute!(i8, i16, i32, i64, u8, u16, u32, u64);
 
 /// A tensor *storage* element type plus its widen/narrow to a [`ComputeDomain`].
 ///
@@ -323,6 +259,29 @@ pub fn to_dense_float<T: FloatElem>(view: &TensorView) -> Result<Vec<T>> {
 /// read it through this helper.
 pub fn to_dense_bool(view: &TensorView) -> Result<Vec<u8>> {
     read_strided::<u8>(view, DataType::Bool)
+}
+
+/// Boolean storage is byte-addressed. Keep noncanonical true values as bytes.
+pub(crate) fn borrow_dense_bool<'a>(op: &str, view: &'a TensorView<'_>) -> Result<Cow<'a, [u8]>> {
+    let read = StorageRead::<u8>::new(op, view, DataType::Bool)?;
+    if read.count == 0 {
+        return Ok(Cow::Borrowed(&[]));
+    }
+    if !view.is_contiguous() {
+        return to_dense_bool(view).map(Cow::Owned);
+    }
+    let ptr = view.data_ptr::<u8>();
+    if (ptr as usize).checked_add(read.count).is_none() {
+        return Err(EpError::KernelFailed(format!(
+            "{op}: boolean storage address wraps for shape {:?}; bind a valid host buffer",
+            view.shape
+        )));
+    }
+    // SAFETY: StorageRead validated host storage, byte dtype and addressable
+    // length. The contiguous bytes are live for the input view's borrow.
+    Ok(Cow::Borrowed(unsafe {
+        std::slice::from_raw_parts(ptr, read.count)
+    }))
 }
 
 /// Copy storage elements into an already admitted dense destination without
@@ -1278,22 +1237,6 @@ pub(crate) fn to_dense_f32_widen_into(
         }
         Ok(())
     })
-}
-
-/// Validate a CPU output before either typed borrowing or byte-wise stores.
-pub(crate) fn validate_host_output(op: &str, out: &TensorMut) -> Result<()> {
-    out.validate().map_err(|error| {
-        EpError::KernelFailed(format!(
-            "{op}: output view is invalid: {error}; bind valid Host-accessible storage"
-        ))
-    })?;
-    if !out.device.is_host_accessible() {
-        return Err(EpError::KernelFailed(format!(
-            "{op}: output on {:?} is not Host-accessible; explicitly transfer it before CPU execution",
-            out.device
-        )));
-    }
-    Ok(())
 }
 
 /// Narrow a dense f32 result into `out`, rounding to its float storage dtype

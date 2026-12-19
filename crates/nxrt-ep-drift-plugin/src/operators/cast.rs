@@ -98,7 +98,7 @@ pub(super) fn cast_supported(source: DataType, target: DataType) -> bool {
         ) | (
             DataType::Float32,
             DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
-        ) | (DataType::Bool, DataType::Int64)
+        ) | (DataType::Bool | DataType::Int32, DataType::Int64)
     )
 }
 
@@ -268,9 +268,20 @@ impl NumericCastKernel {
         source: DataType,
         target: DataType,
     ) -> Result<Box<dyn Kernel>> {
-        if (source, target) == (DataType::Bool, DataType::Int64) {
+        if target == DataType::Int64 && matches!(source, DataType::Bool | DataType::Int32) {
             let words = count * 2;
             let grid = region::builder::word_grid(words as usize);
+            let (source_words, read) = if source == DataType::Int32 {
+                (
+                    count,
+                    "int low = args.src.Read(0, 0, element / 4)[element % 4];",
+                )
+            } else {
+                (
+                    (count + 3) / 4,
+                    "int word = element / 4;\n    uint packed_word = ucl::Reinterpret<int, uint>(args.src.Read(0, 0, word / 4)[word % 4]);\n    int low = ((packed_word >> (8 * (element % 4))) & 255u) != 0u ? 1 : 0;",
+                )
+            };
             let shader = format!(
                 r#"
 MAIN_FUNCTION($0) {{
@@ -281,9 +292,9 @@ MAIN_FUNCTION($0) {{
   for (int pair = 0; pair < 2; ++pair) {{
     int element = slice * 2 + pair;
     if (element >= {count}) break;
-    int word = element / 4;
-    uint packed_word = ucl::Reinterpret<int, uint>(args.src.Read(0, 0, word / 4)[word % 4]);
-    result[2 * pair] = ((packed_word >> (8 * (element % 4))) & 255u) != 0u ? 1 : 0;
+    {read}
+    result[2 * pair] = low;
+    result[2 * pair + 1] = low < 0 ? -1 : 0;
   }}
   args.output.Write(result, 0, 0, slice);
 }}
@@ -293,7 +304,7 @@ MAIN_FUNCTION($0) {{
             );
             let handle = region::builder::word_shader_grid(
                 &backend.builder_api,
-                [(c"src", [1, 1, 1, (count + 3) / 4])],
+                [(c"src", [1, 1, 1, source_words])],
                 [1, 1, 1, words],
                 Some(grid),
                 &shader,
@@ -541,8 +552,9 @@ MAIN_FUNCTION($0) {{
 }
 
 /// Convert paired INT64 words without rounding the high and low parts separately.
-pub(crate) fn emit_graph_int64_float(
+pub(crate) fn emit_graph_int64(
     builder: &mut crate::drift::builder::Builder,
+    target: DataType,
     input: &crate::drift::builder::Value,
     output: crate::drift::builder::Tensor,
     count: usize,
@@ -555,9 +567,18 @@ pub(crate) fn emit_graph_int64_float(
         .ok_or_else(|| EpError::KernelFailed("Drift INT64 Cast exceeds word capacity".into()))?;
     let input = builder.reshape(input, [1, 1, 1, 2 * count])?;
     let grid = region::builder::word_grid(count as usize);
+    let (shader, scalar) = match target {
+        DataType::Float32 => (INT64_FLOAT_SHADER, Scalar::F32),
+        DataType::Bool => (INT64_BOOL_SHADER, Scalar::I32),
+        _ => {
+            return Err(EpError::KernelFailed(format!(
+                "Drift INT64 Cast cannot emit {target:?}; select BOOL or FLOAT"
+            )));
+        }
+    };
     let source = crate::packed_codecs::flat_program(
         grid,
-        &[&INT64_FLOAT_SHADER.replace("ELEMENT_COUNT", &count.to_string())],
+        &[&shader.replace("ELEMENT_COUNT", &count.to_string())],
     );
     // SAFETY: each iteration bounds-checks the element before reading its two
     // words, and each thread writes one validated flat output slice.
@@ -565,13 +586,28 @@ pub(crate) fn emit_graph_int64_float(
         builder.shader(
             &source,
             &[(c"src", &input)],
-            &[(c"output", Tensor::new([1, 1, 1, count], Scalar::F32)?)],
+            &[(c"output", Tensor::new([1, 1, 1, count], scalar)?)],
             Some(grid.map(|n| n as u32)),
             None,
         )
     }?;
     builder.reshape(&result[0], output.shape())
 }
+
+// Each logical INT64 occupies two adjacent words, including for negative
+// values and nonzero multiples of 2^32. BOOL uses one canonical 0/1 word.
+const INT64_BOOL_SHADER: &str = r#"
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int element = slice * 4 + lane;
+    if (element >= ELEMENT_COUNT) break;
+    int4 packed_word = args.src.Read(0, 0, element / 2);
+    int word = 2 * (element % 2);
+    result[lane] = (packed_word[word] | packed_word[word + 1]) != 0 ? 1 : 0;
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
 
 const INT64_FLOAT_SHADER: &str = r#"
   float4 result = ucl::Init<float4>(0.0f);
@@ -638,16 +674,21 @@ pub(crate) fn emit_graph_packed_float(
     };
     let count = i32::try_from(count)
         .ok()
-        .filter(|&n| n > 0 && n <= i32::MAX - 3 && n % elems_per_word == 0)
+        .filter(|&n| {
+            n > 0
+                && n <= i32::MAX - 3
+                && (elems_per_word == 2 || n % elems_per_word == 0)
+        })
         .ok_or_else(|| {
             EpError::KernelFailed(
                 "packed float Cast requires a word-aligned tensor within signed GPU indexing limits".into(),
             )
         })?;
+    let words = (count + elems_per_word - 1) / elems_per_word;
     let (source_width, width, scalar) = if unpack {
-        (count / elems_per_word, count, Scalar::F32)
+        (words, count, Scalar::F32)
     } else {
-        (count, count / elems_per_word, Scalar::I32)
+        (count, words, Scalar::I32)
     };
     let input = builder.reshape(input, [1, 1, 1, source_width])?;
     let (grid, source) = if unpack

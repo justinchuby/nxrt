@@ -1,17 +1,22 @@
 # nxrt
 
+[![PyPI: nxrt](https://img.shields.io/pypi/v/nxrt?include_prereleases=true&label=PyPI%20nxrt)](https://pypi.org/project/nxrt/)
+[![PyPI: nxrt-server](https://img.shields.io/pypi/v/nxrt-server?include_prereleases=true&label=PyPI%20nxrt-server)](https://pypi.org/project/nxrt-server/)
+
 NXRT is the neXt RunTime
 
-**A Rust inference runtime for ONNX graphs and generative AI.**
+**An end-to-end inference stack in Rust, from model import to serving.**
 
-nxrt brings graph execution, model loading, generation, and serving into one
-stack. Its native runtime executes models through CPU, CUDA, and plugin
-execution providers; inference metadata describes how model components,
-tokenizers, state, and preprocessing fit together.
+nxrt brings model preparation, ONNX graph execution, workflow orchestration,
+and deployment into one stack. Run a single ONNX graph directly or compose
+multiple models with typed inputs, outputs, and state. The same runtime supports
+workloads such as embeddings, speech recognition, and generative AI through
+CPU, CUDA, and plugin execution providers.
 
-This repository is named **nxrt**. The current CLI is `nxrt`, the
-Python distribution is `nxrt-server`, and Rust crates use the
-`onnx-runtime-*` and `onnx-genai-*` prefixes.
+The `nxrt` package provides Python bindings; `nxrt-server` installs the `nxrt`
+CLI and HTTP server. The badges show versions published on PyPI, not the
+version on `main`. Rust runtime crates use `nxrt` and `nxrt-*`; standalone ONNX
+tooling uses `onnx-*`.
 
 > **Pre-release:** APIs and model contracts are evolving. Support depends on
 > the model's operators, metadata, data types, and selected execution provider.
@@ -19,8 +24,8 @@ Python distribution is `nxrt-server`, and Rust crates use the
 
 ## What you can do
 
-- **Run models locally.** Generate text from ONNX model packages or import
-  supported GGUF models directly into the native CPU runtime.
+- **Run models locally.** Execute an ONNX graph through a native session,
+  import supported PyTorch or GGUF models, or use a prepared model package.
 - **Serve applications.** Use OpenAI-compatible HTTP endpoints, streaming,
   tool calling, structured output, and persistent sessions. An embedded
   Llama Chat frontend provides browser chat.
@@ -39,15 +44,17 @@ backend, rather than a requirement for native inference.
 
 ### Install
 
-The CLI/server package targets standard CPython 3.10+:
+On CPython 3.10+, install the CLI and HTTP server if PyPI has a
+[wheel for your platform](https://pypi.org/project/nxrt-server/#files):
 
 ```bash
-python -m pip install nxrt-server
+python -m pip install --pre nxrt-server
 nxrt version
 ```
 
-For source builds, use the repository's pinned Rust toolchain. A C/C++ build
-toolchain and libclang are needed by native dependencies and binding generation.
+If there is no wheel for your platform, build from source using the repository's
+pinned Rust toolchain. A C/C++ build toolchain and libclang are needed by native
+dependencies and binding generation.
 
 ```bash
 git clone --recurse-submodules https://github.com/justinchuby/nxrt.git
@@ -61,6 +68,22 @@ host with `--features native-cuda` and install a matching `nxrt-ep-cuda-plugin`
 shared library built with `--features cuda`. Place it beside the executable, or
 set `ONNX_GENAI_CUDA_EP_LIB` to its absolute path. Installing an ORT CUDA extra
 does not enable nxrt's CUDA kernels. See [build features](docs/build-features.md).
+
+For Python inference, eager operations, and local generation, install `nxrt`:
+
+```bash
+python -m pip install --pre nxrt
+```
+
+For example, generate text from a local model package:
+
+```python
+from nxrt.genai import Engine
+engine = Engine.from_dir("path/to/model_dir")
+print(engine.generate("Hello", max_tokens=64).text)
+```
+
+See the [Python bindings guide](crates/nxrt-python/README.md) for more examples.
 
 ### Choose a model
 
@@ -176,14 +199,17 @@ hard process RSS ceiling.
 | Area | Source |
 | --- | --- |
 | Graph representation, loading, optimization | `crates/nxrt-ir`, `nxrt-loader`, `nxrt-optimizer` |
-| Sessions and execution providers | `crates/nxrt-session`, `onnx-runtime-ep-*` |
-| Memory and resource control | `crates/onnx-runtime-memory-*` |
+| Sessions and execution providers | `crates/nxrt-session`, `nxrt-ep-*` |
+| Memory and resource control | `crates/nxrt-memory`, `nxrt-memory-*` |
 | Model construction | `crates/nxrt-mobius` |
 | Generation and workflows | `crates/nxrt-engine`, `nxrt-metadata` |
 | KV storage and scheduling | `crates/nxrt-kv`, `nxrt-scheduler` |
+| [Rust serving API](docs/RUST_SERVING.md) | `nxrt-serving`, `nxrt` with feature `serving` |
 | CLI and HTTP serving | `crates/nxrt-cli`, `nxrt-server` |
 
 ## Documentation and development
+
+Build a [custom Rust server](docs/RUST_SERVING.md) with the same generation and continuous batching APIs as `nxrt-server`.
 
 Start with the [documentation index](docs/README.md). Design documents can
 include proposed work; use implementation notes, tests, and dated validation
@@ -214,14 +240,3 @@ configuration matrix.
 ## License
 
 [MIT](LICENSE).
-
-Python inference, eager operations and local generation share one package:
-
-```python
-from nxrt.genai import Engine
-engine = Engine.from_dir("path/to/model_dir")
-print(engine.generate("Hello", max_tokens=64).text)
-```
-
-Install `nxrt` for this API. The independent `nxrt-server` distribution
-provides the command-line tool and HTTP server.

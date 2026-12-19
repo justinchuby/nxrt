@@ -1,9 +1,12 @@
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
+#[cfg(test)]
+use nxrt_ep_api::abi::plugin_shape_graph;
 use nxrt_ep_api::abi::{
-    NativePluginProfile, NativePluginSpec, PluginDeviceAlias, PluginLibrary,
-    PluginOutputDisposition, PreparedDeviceInvocation, shared_tensor::PluginSharedTensorAllocator,
+    NativePluginProfile, NativePluginSpec, PLUGIN_FUSED_DOMAIN, PLUGIN_FUSED_OP, PluginDeviceAlias,
+    PluginLibrary, PluginOutputDisposition, PluginPartitionArtifact, PreparedDeviceInvocation,
+    is_plugin_fused_node as is_plugin_fused, shared_tensor::PluginSharedTensorAllocator,
 };
 use nxrt_ep_api::{
     CaptureRegionShapeStatus, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence,
@@ -16,16 +19,6 @@ use nxrt_ir::{
 use nxrt_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext};
 use nxrt_tracer::{Args, annotate_current_span_with};
 
-/// Synthetic op type used after a plugin EP compiles and replaces a claimed subgraph.
-pub(crate) const PLUGIN_FUSED_OP: &str = "NativePluginFused";
-
-/// Our own domain, not `com.microsoft`.
-///
-/// This operator is invented here -- it stands for "a subgraph some plugin
-/// claimed" and has no meaning outside this runtime. Putting it in Microsoft's
-/// namespace would assert a specification that does not exist, and would
-/// collide the moment they define something by this name.
-pub(crate) const PLUGIN_FUSED_DOMAIN: &str = nxrt_ir::RUNTIME_DOMAIN;
 const FUSION_ID_ATTR: &str = "native_plugin_fusion_id";
 
 #[derive(Clone, Debug)]
@@ -98,14 +91,6 @@ impl PluginIdentity {
         self.library().ok().and_then(PluginFunctionMatcher::load)
     }
 }
-// A node retains only its actual kernel/runtime/image and a private identity,
-// never the enclosing provider. Separate graphs cannot overwrite this owner.
-struct PluginArtifact {
-    kernel: PluginCompiledKernel,
-    provider: Arc<PluginIdentity>,
-    shape_graph: Arc<Graph>,
-}
-
 /// Immutable execution authority for a one-input, one-output trusted Device session.
 pub struct ExternalDeviceInvocation {
     kernel: PluginCompiledKernel,
@@ -139,105 +124,13 @@ impl ExternalDeviceInvocation {
     }
 }
 
-/// Read-only source graph retained by an actual compiled plugin partition.
-///
-/// Used for metadata replay and partition diagnostics. This is bound to the
-/// native runtime artifact, never a model-supplied executable Graph attribute.
-/// Returns `None` for ordinary nodes and uncompiled model-authored nodes.
-pub fn plugin_shape_graph(node: &Node) -> Option<&Graph> {
-    Some(
-        node.runtime_artifact::<PluginArtifact>()?
-            .shape_graph
-            .as_ref(),
-    )
-}
-
-/// Check a Host write-range declaration on this compiled partition.
-pub fn plugin_supports_host_alias(
-    node: &Node,
-    input: &str,
-    output: &str,
-    slot: &str,
-    axis: u32,
-    rows: u32,
-) -> bool {
-    node.runtime_artifact::<PluginArtifact>()
-        .is_some_and(|artifact| {
-            artifact
-                .kernel
-                .supports_host_alias(input, output, slot, axis, rows)
-        })
-}
-
-/// Query the distinct compact verification contract on an actual compiled plan.
-pub fn plugin_host_kv_tail_rows(
-    node: &Node,
-    input: &str,
-    output: &str,
-    positions: &str,
-) -> Option<u32> {
-    node.runtime_artifact::<PluginArtifact>()?
-        .kernel
-        .host_kv_tail_rows(input, output, positions)
-}
-
-/// Query the original-retained-history contract on an actual caller-sized plan.
-pub fn plugin_host_retained_kv_tail_rows(
-    node: &Node,
-    input: &str,
-    output: &str,
-    positions: &str,
-) -> Option<u32> {
-    node.runtime_artifact::<PluginArtifact>()?
-        .kernel
-        .host_retained_kv_tail_rows(input, output, positions)
-}
-
-#[cfg(feature = "staged-kv-tail-test-probe")]
-pub fn plugin_uses_kernel_sized_outputs_for_test(node: &Node) -> Option<bool> {
-    Some(
-        node.runtime_artifact::<PluginArtifact>()?
-            .kernel
-            .uses_kernel_sized_outputs_for_test(),
-    )
-}
-
-#[cfg(feature = "staged-kv-tail-test-probe")]
-#[doc(hidden)]
-pub fn plugin_staged_caller_sized_kv_tail_rows_for_test(
-    node: &Node,
-    input: &str,
-    output: &str,
-    positions: &str,
-) -> Option<u32> {
-    node.runtime_artifact::<PluginArtifact>()?
-        .kernel
-        .staged_caller_sized_kv_tail_rows_for_test(input, output, positions)
-}
-
-fn require_provider_identity(
-    actual: &Arc<PluginIdentity>,
-    expected: &Arc<PluginIdentity>,
-) -> nxrt_ep_api::Result<()> {
-    if !Arc::ptr_eq(actual, expected) {
-        return Err(EpError::KernelFailed("plugin runtime artifact belongs to a different provider instance; preserve its actual compiled provider when cloning a runtime graph".into()));
-    }
-    Ok(())
-}
 fn artifact_kernel(
     node: &Node,
     provider: &Arc<PluginIdentity>,
 ) -> nxrt_ep_api::Result<PluginCompiledKernel> {
-    Ok(artifact_for_provider(node, provider)?.kernel.clone())
-}
-
-fn artifact_for_provider<'a>(
-    node: &'a Node,
-    provider: &Arc<PluginIdentity>,
-) -> nxrt_ep_api::Result<&'a PluginArtifact> {
-    let artifact = node.runtime_artifact::<PluginArtifact>().ok_or_else(|| EpError::KernelFailed("plugin fused node has no actual native runtime artifact; model-supplied fusion attributes cannot select a compiled kernel".into()))?;
-    require_provider_identity(&artifact.provider, provider)?;
-    Ok(artifact)
+    Ok(PluginPartitionArtifact::for_owner(node, provider)?
+        .kernel()
+        .clone())
 }
 
 impl PluginExecutionProvider {
@@ -256,9 +149,9 @@ impl PluginExecutionProvider {
             return Err(crate::SessionError::InputNotFound { name: input.into() });
         }
         let artifact = self.resident_partition_artifact(session)?;
-        artifact.kernel.require_external_device_invocation()?;
+        artifact.kernel().require_external_device_invocation()?;
         Ok(ExternalDeviceInvocation {
-            kernel: artifact.kernel.clone(),
+            kernel: artifact.kernel().clone(),
         })
     }
 
@@ -286,7 +179,7 @@ impl PluginExecutionProvider {
         aliases: &[PluginDeviceAlias],
     ) -> nxrt_ep_api::Result<PreparedDeviceInvocation> {
         let artifact = self.resident_partition_artifact(session)?;
-        let compiled = &artifact.shape_graph;
+        let compiled = artifact.shape_graph();
         let names_match = |values: &[nxrt_ir::ValueId], ports: &[crate::IoMeta]| {
             values
                 .iter()
@@ -301,14 +194,14 @@ impl PluginExecutionProvider {
             ));
         }
         artifact
-            .kernel
+            .kernel()
             .prepare_device_invocation_with_aliases(dispositions, aliases)
     }
 
     fn resident_partition_artifact<'a>(
         &self,
         session: &'a crate::InferenceSession,
-    ) -> nxrt_ep_api::Result<&'a PluginArtifact> {
+    ) -> nxrt_ep_api::Result<&'a PluginPartitionArtifact> {
         let error = |message: &str| EpError::KernelFailed(message.into());
         if matches!(self.identity.spec.profile(), NativePluginProfile::Host(_)) {
             return Err(error(
@@ -336,7 +229,7 @@ impl PluginExecutionProvider {
                 "resident partition boundary does not match the complete session input/output order; compile a standalone partition with matching ports",
             ));
         }
-        artifact_for_provider(node, &self.identity)
+        PluginPartitionArtifact::for_owner(node, &self.identity)
     }
 
     /// Bind a cold plugin spec to the CPU provider used for Host staging and,
@@ -663,6 +556,29 @@ impl ExecutionProvider for PluginExecutionProvider {
         } else {
             nxrt_ep_api::NestedGraphPolicy::PartitionIndependently
         }
+    }
+
+    fn claim_source_graph(
+        &self,
+        graph: &Graph,
+        initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+    ) -> nxrt_ep_api::Result<Vec<NodeId>> {
+        let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
+            EpError::KernelFailed(format!(
+                "cannot query '{}' plugin capabilities for this graph: {error}; provide a valid graph",
+                self.name()
+            ))
+        })?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let claims = nxrt_ep_api::abi::OrtGraphView::new(&view).query_plugin_capabilities(
+            self.library()?,
+            self.identity.spec.registration(),
+            Some(initializers),
+        )?;
+        Ok(claims
+            .into_iter()
+            .flat_map(|claim| claim.node_ids)
+            .collect())
     }
 
     fn claim_graph(&self, graph: &Graph) -> nxrt_ep_api::Result<Vec<NodeId>> {
@@ -1168,7 +1084,7 @@ impl OptimizationPass for PluginFusionPass {
         )> = Vec::new();
         let mut final_compat_info: Option<String> = None;
         for round in 0..=MAX_EXCLUSIVE_MODEL_FUNCTION_EXPANSION_ROUNDS {
-            let has_model_function_calls = crate::hetero::contains_model_function_calls(graph);
+            let has_model_function_calls = nxrt_executor::contains_model_function_calls(graph);
             let can_expand_declined_functions = !allow_cpu_fallback
                 && round < MAX_EXCLUSIVE_MODEL_FUNCTION_EXPANSION_ROUNDS
                 && has_model_function_calls;
@@ -1193,7 +1109,7 @@ impl OptimizationPass for PluginFusionPass {
             } else {
                 &*graph
             };
-            let (claims, plan) = if spec.profile().requires_explicit_extents(plugin_graph) {
+            let compilation = if spec.profile().requires_explicit_extents(plugin_graph) {
                 // SAFETY: the unsafe strict spec constructor requires this contract.
                 unsafe {
                     PluginExecutionPlan::compile_plan_with_explicit_device_extents_with_requirement(
@@ -1220,12 +1136,13 @@ impl OptimizationPass for PluginFusionPass {
                 )
             }
             .map_err(|err| OptimizerError::Fusion(format!("{err}")))?;
+            let plan = compilation.plan();
 
             let mut groups = Vec::new();
             let mut staged_ep_context = Vec::new();
             let mut accepted = Vec::new();
             let mut declined = Vec::new();
-            for (index, claim) in claims.iter().enumerate() {
+            for (index, claim) in compilation.claims().iter().enumerate() {
                 if claim.node_ids.is_empty() {
                     declined.push(ClaimDecisionAudit {
                         estimate: ClaimCostEstimate::empty(),
@@ -1249,24 +1166,17 @@ impl OptimizationPass for PluginFusionPass {
                     });
                     continue;
                 }
-                let shape_graph = shape_graph_for_claim(graph, claim)?;
                 let mut node = Node::new(
                     NodeId(0),
                     PLUGIN_FUSED_OP,
                     claim.input_values.iter().copied().map(Some).collect(),
                     claim.output_values.clone(),
                 );
-                let kernel = plan.kernel(index).ok_or_else(|| {
-                    OptimizerError::Fusion(format!(
-                        "plugin claim {index} has no actual compiled kernel"
-                    ))
-                })?;
-                let device_index = kernel.registered_device_ordinal().unwrap_or(0);
-                node.set_runtime_artifact(Arc::new(PluginArtifact {
-                    kernel,
-                    provider: self.identity.clone(),
-                    shape_graph: Arc::new(shape_graph),
-                }));
+                let artifact = compilation
+                    .retain_partition(index, self.identity.clone())
+                    .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
+                let device_index = artifact.kernel().registered_device_ordinal().unwrap_or(0);
+                node.set_runtime_artifact(artifact);
                 node.set_domain(PLUGIN_FUSED_DOMAIN);
                 node.name = format!("native_plugin_fused_{index}");
                 node.attributes
@@ -1299,6 +1209,8 @@ impl OptimizationPass for PluginFusionPass {
                     .to_string(),
                 });
             }
+            let compatibility_info = plan.compatibility_info().map(str::to_owned);
+            drop(compilation);
             if !allow_cpu_fallback {
                 let covered: HashSet<_> = groups
                     .iter()
@@ -1322,7 +1234,7 @@ impl OptimizationPass for PluginFusionPass {
                         })
                         .collect();
                     if !declined_functions.is_empty()
-                        && crate::hetero::expand_model_function_nodes(
+                        && nxrt_executor::expand_model_function_nodes(
                             graph,
                             &declined_functions,
                             &nxrt_loader::OnnxLoadLimits::default(),
@@ -1353,7 +1265,7 @@ impl OptimizationPass for PluginFusionPass {
             }
             final_groups = groups;
             final_ep_context = staged_ep_context;
-            final_compat_info = plan.compatibility_info().map(str::to_owned);
+            final_compat_info = compatibility_info;
             break;
         }
         let groups = final_groups;
@@ -1694,42 +1606,6 @@ fn decision_details(decisions: &[ClaimDecisionAudit]) -> String {
         .join("; ")
 }
 
-fn shape_graph_for_claim(
-    graph: &Graph,
-    claim: &nxrt_ep_api::abi::SubgraphClaim,
-) -> nxrt_ir::graph_rewrite::Result<Graph> {
-    let selected: HashSet<_> = claim.node_ids.iter().copied().collect();
-    let mut shape_graph = graph.clone();
-    shape_graph.set_inputs(claim.input_values.clone());
-    shape_graph.set_outputs(claim.output_values.clone());
-    let remove = shape_graph
-        .nodes()
-        .keys()
-        .filter(|node| !selected.contains(node))
-        .collect::<Vec<_>>();
-    shape_graph.remove_nodes(&remove);
-    let live_values = shape_graph.values().keys().collect::<HashSet<_>>();
-    shape_graph.retain_initializers(|value, _| live_values.contains(value));
-    shape_graph.topological_order().map_err(|err| {
-        OptimizerError::Fusion(format!(
-            "cannot build shape replay graph for plugin claim because it is not a DAG: {err}"
-        ))
-    })?;
-    Ok(shape_graph)
-}
-
-/// Identify the native runtime's synthetic plugin-fused node.
-///
-/// Callers outside this module use this to avoid treating the shape-replay
-/// subgraph metadata as executable host work.
-pub fn is_plugin_fused_node(node: &Node) -> bool {
-    node.domain() == PLUGIN_FUSED_DOMAIN && node.op_type == PLUGIN_FUSED_OP
-}
-
-fn is_plugin_fused(node: &Node) -> bool {
-    is_plugin_fused_node(node)
-}
-
 #[cfg(test)]
 mod domain_tests {
     use super::*;
@@ -1743,26 +1619,19 @@ mod domain_tests {
     use std::path::PathBuf;
 
     #[test]
-    fn model_attributes_and_foreign_provider_identity_cannot_authorize_a_kernel() {
-        let create_identity = || {
-            Arc::new(PluginIdentity {
-                spec: NativePluginSpec::host(
-                    "unused".into(),
-                    None,
-                    "fixture",
-                    "cpu",
-                    Default::default(),
-                    HostPluginPlacement::AllowCpuFallback,
-                )
-                .unwrap(),
-                image: OnceLock::new(),
-            })
-        };
-        let provider = create_identity();
-        let cloned_provider_identity = provider.clone();
-        let other_provider = create_identity();
-        assert!(require_provider_identity(&cloned_provider_identity, &provider).is_ok());
-        assert!(require_provider_identity(&other_provider, &provider).is_err());
+    fn model_attributes_cannot_authorize_a_plugin_kernel() {
+        let provider = Arc::new(PluginIdentity {
+            spec: NativePluginSpec::host(
+                "unused".into(),
+                None,
+                "fixture",
+                "cpu",
+                Default::default(),
+                HostPluginPlacement::AllowCpuFallback,
+            )
+            .unwrap(),
+            image: OnceLock::new(),
+        });
         let mut forged = Node::new(NodeId(0), PLUGIN_FUSED_OP, vec![], vec![]);
         forged.set_domain(PLUGIN_FUSED_DOMAIN);
         forged
@@ -2279,13 +2148,7 @@ mod domain_tests {
             .build()
             .unwrap();
         assert_eq!(mixed_session.graph().nodes().len(), 2);
-        assert!(
-            mixed_session
-                .graph()
-                .nodes()
-                .values()
-                .any(is_plugin_fused_node)
-        );
+        assert!(mixed_session.graph().nodes().values().any(is_plugin_fused));
         assert!(
             mixed_session
                 .graph()
@@ -2310,8 +2173,13 @@ mod domain_tests {
             .graph()
             .nodes()
             .values()
-            .find(|node| is_plugin_fused_node(node))
+            .find(|node| is_plugin_fused(node))
             .unwrap();
+        let replay = plugin_shape_graph(fused).unwrap();
+        assert_eq!(replay.inputs().len(), 1);
+        assert_eq!(replay.outputs().len(), 1);
+        assert_eq!(replay.nodes().len(), 1);
+        assert!(replay.nodes().values().any(|node| node.op_type == "Add"));
         let kernel = artifact_kernel(fused, &staged.identity).unwrap();
         assert!(
             kernel
@@ -2412,6 +2280,9 @@ mod domain_tests {
         assert!(
             plugin_shape_graph(&forged).is_none(),
             "model Graph attributes cannot select private shape replay metadata"
+        );
+        assert!(
+            nxrt_ep_api::abi::plugin_host_retained_kv_tail_rows(&forged, "x", "y", "x").is_none()
         );
         graph.insert_node(forged);
         let error = nxrt_loader::validate_model_for_native_execution(&graph).unwrap_err();

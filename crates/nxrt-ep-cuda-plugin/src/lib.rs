@@ -660,9 +660,16 @@ unsafe fn create_factories(
                 unsafe {
                     let exported = &mut *factory.cast::<nxrt_ep_plugin::factory::ExportedFactory>();
                     exported.bound_hardware_vendor = Some(c"NVIDIA");
-                    exported.governed_initializer_ownership = owns_initializers;
                     exported.inventories_node_run_state = true;
                     exported.admits_fixed_device_capture = configured_factory;
+                    use nxrt_ep_plugin::factory::DeviceInitializerOwnership;
+                    exported.device_initializer_ownership = if is_governed {
+                        DeviceInitializerOwnership::Governed
+                    } else if owns_initializers {
+                        DeviceInitializerOwnership::Provider
+                    } else {
+                        DeviceInitializerOwnership::None
+                    };
                 }
                 // SAFETY: the live factory has its registry and has not yet been exposed to ORT.
                 unsafe {
@@ -670,6 +677,20 @@ unsafe fn create_factories(
                         factory,
                         nxrt_ep_plugin::ep::SHIPPED_ORT_EXCLUSIONS,
                     );
+                    if configured_factory {
+                        let exported =
+                            &mut *factory.cast::<nxrt_ep_plugin::factory::ExportedFactory>();
+                        let mut native_entries = exported.kernel_registry_entries.clone();
+                        // Native can certify the output alias that fixed KV append requires.
+                        // External ORT does not have this binding contract.
+                        if let Some(append) = native_entries.iter_mut().find(|entry| {
+                            entry.domain == nxrt_ir::RUNTIME_DOMAIN
+                                && entry.op_type == "KvCacheCapacityAppend"
+                        }) {
+                            append.input_dtype_constraints = &[(2, &[nxrt_ir::DataType::Int64])];
+                        }
+                        exported.native_registry_entries = Some(native_entries);
+                    }
                 }
                 let api = unsafe {
                     (*api_base)
@@ -818,9 +839,9 @@ struct GraphBufferPins {
     /// Installed graph `(owner, slot, generation)` -> cumulative pinned buffer
     /// pointers across all committed segments of that generation.
     installed: std::collections::HashMap<(u64, u32, u64), std::collections::HashSet<usize>>,
-    /// Buffers deallocated by the caller while still pinned by a graph; moved out
-    /// of `live_buffers` (so user transfers reject them immediately) and physically
-    /// freed as soon as the last graph pinning their address is removed.
+    /// Buffers released while recording or still pinned by an installed graph.
+    /// They leave `live_buffers` immediately but cannot be physically released
+    /// until recording ends and all graph pins are retired.
     deferred_buffers: std::collections::HashMap<usize, nxrt_ep_api::DeviceBuffer>,
 }
 
@@ -833,12 +854,16 @@ impl GraphBufferPins {
             || self.installed.values().any(|set| set.contains(&ptr_key))
     }
 
+    fn must_defer_free(&self, ptr_key: usize) -> bool {
+        self.active_capture.is_some() || self.is_pinned(ptr_key)
+    }
+
     fn take_unpinned_deferred(&mut self) -> Vec<nxrt_ep_api::DeviceBuffer> {
         let keys: Vec<usize> = self
             .deferred_buffers
             .keys()
             .copied()
-            .filter(|&k| !self.is_pinned(k))
+            .filter(|&k| !self.must_defer_free(k))
             .collect();
         keys.into_iter()
             .filter_map(|k| self.deferred_buffers.remove(&k))
@@ -1736,29 +1761,36 @@ mod cuda_ext_hooks {
             if result_ptr.is_null() {
                 return Err("device_argmax: result_ptr must be non-null".to_owned());
             }
-            // Validate bounds against `live_buffers` when either buffer came
-            // from this factory's `rt_allocate`, and pin them during capture so
-            // `rt_deallocate` cannot retire captured argmax endpoints early.
+            let (logits_required, result_required) =
+                nxrt_ep_cuda::device_argmax_binding_bytes(elements, batch, dtype)
+                    .map_err(|error| error.to_string())?;
+            // ORT may lend external buffers. For factory-owned endpoints
+            // validate actual backing and pin it during recording.
             let (logits_owned, result_owned) = {
                 let table = reg
                     .live_buffers
                     .lock()
                     .map_err(|_| "CUDA plugin live buffer table poisoned".to_owned())?;
-                if let Some(entry) = table.get(&(logits_ptr as usize))
-                    && logits_bytes > entry.len()
-                {
-                    return Err(format!(
-                        "device_argmax: logits_bytes {logits_bytes} exceeds allocation length {}",
-                        entry.len()
-                    ));
-                }
-                if let Some(entry) = table.get(&(result_ptr as usize))
-                    && result_bytes > entry.len()
-                {
-                    return Err(format!(
-                        "device_argmax: result_bytes {result_bytes} exceeds allocation length {}",
-                        entry.len()
-                    ));
+                for (role, ptr, advertised, required) in [
+                    ("logits", logits_ptr, logits_bytes, logits_required),
+                    (
+                        "result",
+                        result_ptr.cast_const(),
+                        result_bytes,
+                        result_required,
+                    ),
+                ] {
+                    if let Some(entry) = table.get(&(ptr as usize)) {
+                        if advertised > entry.len() {
+                            return Err(format!(
+                                "device_argmax: {role} advertises {advertised} bytes but its allocation has {}",
+                                entry.len()
+                            ));
+                        }
+                        guard
+                            .validate_committed_range(entry, 0, required)
+                            .map_err(|error| format!("device_argmax: {role} backing: {error}"))?;
+                    }
                 }
                 (
                     table.contains_key(&(logits_ptr as usize)),
@@ -1889,6 +1921,9 @@ mod cuda_ext_hooks {
             let res = guard
                 .end_owned_device_graph_capture(token)
                 .map_err(|e| e.to_string());
+            if reg.capture_runtime.registered_capture_is_active() {
+                return res;
+            }
             if let Ok(mut pins) = reg.graph_pins.lock() {
                 if let Some((_, provisional)) = pins.active_capture.take()
                     && res.is_ok()
@@ -1937,6 +1972,9 @@ mod cuda_ext_hooks {
             let res = guard
                 .abort_owned_device_graph_capture(token)
                 .map_err(|e| e.to_string());
+            if reg.capture_runtime.registered_capture_is_active() {
+                return res;
+            }
             if let Ok(mut pins) = reg.graph_pins.lock() {
                 pins.active_capture = None;
                 drain_unpinned_deferred(guard.as_ref(), &mut pins);
@@ -2270,6 +2308,7 @@ mod cuda_ext_hooks {
 
     fn verify_owned_buffer_range(
         reg: &RegisteredFactory,
+        ep: &dyn nxrt_ep_api::ExecutionProvider,
         op: &str,
         role: &str,
         ptr: *const c_void,
@@ -2294,6 +2333,8 @@ mod cuda_ext_hooks {
                 entry.len()
             ));
         }
+        ep.validate_committed_range(entry, offset, len)
+            .map_err(|error| format!("{op}: {role} range [{offset}..{end}): {error}"))?;
         Ok((entry.len(), entry.alignment()))
     }
 
@@ -2521,12 +2562,14 @@ mod cuda_ext_hooks {
                 return Ok(());
             }
             let reg = lookup_factory(factory)?;
-            reject_if_capture_active(&reg, "rt_deallocate")?;
             let guard = reg
                 .ep
                 .lock()
                 .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
-            reject_if_capture_active(&reg, "rt_deallocate")?;
+            let mut pins = reg
+                .graph_pins
+                .lock()
+                .map_err(|_| "CUDA plugin graph pin table poisoned".to_owned())?;
             let buf = {
                 let mut table = reg
                     .live_buffers
@@ -2539,13 +2582,7 @@ mod cuda_ext_hooks {
                     "rt_deallocate: pointer {ptr:p} was not allocated by this CUDA plugin factory"
                 ));
             };
-            let mut pins = reg
-                .graph_pins
-                .lock()
-                .map_err(|_| "CUDA plugin graph pin table poisoned".to_owned())?;
-            if pins.is_pinned(ptr as usize) {
-                // Keep physical backing alive while installed graphs reference
-                // this address; freed automatically when the last pin clears.
+            if pins.must_defer_free(ptr as usize) {
                 pins.deferred_buffers.insert(ptr as usize, buf);
                 return Ok(());
             }
@@ -2578,8 +2615,15 @@ mod cuda_ext_hooks {
                 .lock()
                 .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
             reject_if_capture_active(&reg, "rt_copy_from_host")?;
-            let (alloc_len, alloc_align) =
-                verify_owned_buffer_range(&reg, "rt_copy_from_host", "dst", dst, 0, len)?;
+            let (alloc_len, alloc_align) = verify_owned_buffer_range(
+                &reg,
+                guard.as_ref(),
+                "rt_copy_from_host",
+                "dst",
+                dst,
+                0,
+                len,
+            )?;
             let device = guard.device_id();
             let host = unsafe { std::slice::from_raw_parts(src, len) };
             let mut dev = unsafe {
@@ -2621,6 +2665,7 @@ mod cuda_ext_hooks {
             reject_if_capture_active(&reg, "rt_copy_from_host_at")?;
             let (alloc_len, alloc_align) = verify_owned_buffer_range(
                 &reg,
+                guard.as_ref(),
                 "rt_copy_from_host_at",
                 "dst",
                 dst,
@@ -2663,8 +2708,15 @@ mod cuda_ext_hooks {
                 .lock()
                 .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
             reject_if_capture_active(&reg, "rt_copy_to_host")?;
-            let (alloc_len, alloc_align) =
-                verify_owned_buffer_range(&reg, "rt_copy_to_host", "src", src, 0, len)?;
+            let (alloc_len, alloc_align) = verify_owned_buffer_range(
+                &reg,
+                guard.as_ref(),
+                "rt_copy_to_host",
+                "src",
+                src,
+                0,
+                len,
+            )?;
             let device = guard.device_id();
             let dev = unsafe {
                 DeviceBuffer::from_borrowed_parts(src.cast_mut(), device, alloc_len, alloc_align)
@@ -2710,6 +2762,7 @@ mod cuda_ext_hooks {
                 .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
             let (src_len, src_align) = verify_owned_buffer_range(
                 &reg,
+                guard.as_ref(),
                 "rt_copy_device_to_device",
                 "src",
                 src,
@@ -2718,6 +2771,7 @@ mod cuda_ext_hooks {
             )?;
             let (dst_len, dst_align) = verify_owned_buffer_range(
                 &reg,
+                guard.as_ref(),
                 "rt_copy_device_to_device",
                 "dst",
                 dst,

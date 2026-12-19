@@ -13,8 +13,8 @@ use crate::ffi::{
 };
 use crate::kernel::QnnCompiledGraphKernel;
 use crate::lowering::{
-    LoweredQnnOp, LoweredTensor, LoweredUnit, OwnedQnnOpConfig, lower_graph_candidates,
-    onnx_to_qnn_dtype, read_initializer_bytes, require_static_dims,
+    LoweredTensor, LoweredUnit, OwnedQnnOpConfig, lower_graph_candidates, onnx_to_qnn_dtype,
+    read_initializer_bytes, require_static_dims,
 };
 use crate::shared_context::{IoTensorSpec, OwnedQnnTensor, QnnSharedContext, QuantEncoding};
 
@@ -41,7 +41,7 @@ pub fn partition_graph(
     allow_partial: bool,
 ) -> Result<Vec<QnnPartition>> {
     let runtime = shared_context.runtime();
-    let candidates = lower_graph_candidates(runtime, graph, resolver);
+    let mut candidates = lower_graph_candidates(runtime, graph, resolver);
     let topo = graph
         .topological_order()
         .map_err(|err| QnnError::InvalidConfig {
@@ -58,7 +58,7 @@ pub fn partition_graph(
         if node_to_unit.contains_key(&nid) {
             continue;
         }
-        match candidates.get(&nid) {
+        match candidates.remove(&nid) {
             Some(Ok(unit)) => {
                 // Ensure none of `unit.consumed_nodes` was already assigned.
                 if unit
@@ -72,7 +72,7 @@ pub fn partition_graph(
                 for &cid in &unit.consumed_nodes {
                     node_to_unit.insert(cid, idx);
                 }
-                accepted_units.push(unit.clone());
+                accepted_units.push(unit);
             }
             Some(Err(err)) if !allow_partial && first_error.is_none() => {
                 let node = graph.node(nid);
@@ -111,21 +111,23 @@ pub fn partition_graph(
         return Ok(Vec::new());
     }
 
+    let mut remaining: Vec<usize> = accepted_units
+        .iter()
+        .map(|unit| unit.consumed_nodes.len())
+        .collect();
+
     // Fast path: if every node in the graph is supported, emit ONE whole-graph partition.
     // Emit each (possibly multi-node fused) unit at the topological position of its LAST
     // consumed node so every external producer of every consumed node is guaranteed to
     // precede the unit in QNN `QnnGraph_addNode` order.
     if node_to_unit.len() == topo.len() {
-        let mut remaining: Vec<usize> = accepted_units
-            .iter()
-            .map(|u| u.consumed_nodes.len())
-            .collect();
         let mut ordered_units = Vec::with_capacity(accepted_units.len());
+        let mut units: Vec<_> = accepted_units.into_iter().map(Some).collect();
         for &nid in &topo {
             let uid = node_to_unit[&nid];
             remaining[uid] -= 1;
             if remaining[uid] == 0 {
-                ordered_units.push(accepted_units[uid].clone());
+                ordered_units.push(units[uid].take().expect("emit each lowered unit once"));
             }
         }
         let partition = build_partition(graph, topo, ordered_units);
@@ -181,10 +183,7 @@ pub fn partition_graph(
     }
 
     let mut by_epoch: HashMap<usize, (Vec<NodeId>, Vec<LoweredUnit>)> = HashMap::new();
-    let mut remaining: Vec<usize> = accepted_units
-        .iter()
-        .map(|u| u.consumed_nodes.len())
-        .collect();
+    let mut units: Vec<_> = accepted_units.into_iter().map(Some).collect();
     for &nid in &topo {
         let Some(&uid) = node_to_unit.get(&nid) else {
             continue;
@@ -194,7 +193,9 @@ pub fn partition_graph(
         entry.0.push(nid);
         remaining[uid] -= 1;
         if remaining[uid] == 0 {
-            entry.1.push(accepted_units[uid].clone());
+            entry
+                .1
+                .push(units[uid].take().expect("emit each lowered unit once"));
         }
     }
 
@@ -548,8 +549,8 @@ pub fn compile_partition(
 
                 // Static initializer weight -> deduplicate via `QnnSharedContext`!
                 if let Some(bytes) = read_initializer_bytes(graph, *value_id, resolver) {
-                    let reg =
-                        shared_context.get_or_register_weight(*data_type, dims, quant, bytes)?;
+                    let (reg, graph_local_backing) =
+                        shared_context.register_weight(*data_type, dims, quant, bytes)?;
                     let tref = if reg.is_context_tensor {
                         CreatedTensorRef {
                             id: reg.context_tensor_id,
@@ -562,15 +563,18 @@ pub fn compile_partition(
                     } else if let Some(existing_local) = graph_local_weights.get(&reg.weight_id) {
                         existing_local.clone()
                     } else {
-                        let mut owned_w = Box::new(OwnedQnnTensor::new(
-                            0,
-                            &reg.qnn_name,
-                            QNN_TENSOR_TYPE_STATIC,
-                            reg.data_type,
-                            &reg.dims,
-                            &reg.quant,
-                            Some(&reg.raw_bytes),
-                        )?);
+                        let mut owned_w = match graph_local_backing {
+                            Some(owned) => owned,
+                            None => Box::new(OwnedQnnTensor::new(
+                                0,
+                                &reg.qnn_name,
+                                QNN_TENSOR_TYPE_STATIC,
+                                reg.data_type,
+                                &reg.dims,
+                                &reg.quant,
+                                Some(bytes),
+                            )?),
+                        };
                         let mut raw = owned_w.to_raw_tensor();
                         // SAFETY: `owned_w` stays heap-pinned in `pinned_tensors` until `QnnGraph_finalize`.
                         let st = unsafe { create_graph_tensor(graph_handle, &mut raw) };
@@ -713,7 +717,8 @@ pub fn compile_partition(
                 bytes,
                 ..
             } => {
-                let reg = shared_context.get_or_register_weight(*data_type, dims, quant, bytes)?;
+                let (reg, graph_local_backing) =
+                    shared_context.register_weight(*data_type, dims, quant, bytes)?;
                 let tref = if reg.is_context_tensor {
                     CreatedTensorRef {
                         id: reg.context_tensor_id,
@@ -726,15 +731,18 @@ pub fn compile_partition(
                 } else if let Some(existing_local) = graph_local_weights.get(&reg.weight_id) {
                     existing_local.clone()
                 } else {
-                    let mut owned_w = Box::new(OwnedQnnTensor::new(
-                        0,
-                        &reg.qnn_name,
-                        QNN_TENSOR_TYPE_STATIC,
-                        reg.data_type,
-                        &reg.dims,
-                        &reg.quant,
-                        Some(&reg.raw_bytes),
-                    )?);
+                    let mut owned_w = match graph_local_backing {
+                        Some(owned) => owned,
+                        None => Box::new(OwnedQnnTensor::new(
+                            0,
+                            &reg.qnn_name,
+                            QNN_TENSOR_TYPE_STATIC,
+                            reg.data_type,
+                            &reg.dims,
+                            &reg.quant,
+                            Some(bytes),
+                        )?),
+                    };
                     let mut raw = owned_w.to_raw_tensor();
                     // SAFETY: `owned_w` stays heap-pinned in `pinned_tensors` until `QnnGraph_finalize`.
                     let st = unsafe { create_graph_tensor(graph_handle, &mut raw) };
@@ -775,25 +783,20 @@ pub fn compile_partition(
     // 3. Emit every lowered QNN op into `graph_handle` via `QnnGraph_addNode`.
     for unit in &partition.units {
         for op in &unit.ops {
-            let scoped_op = LoweredQnnOp {
-                name: format!("{graph_name}_{}", op.name),
-                qnn_op_type: op.qnn_op_type,
-                params: op.params.clone(),
-                inputs: op.inputs.clone(),
-                outputs: op.outputs.clone(),
-            };
-            let q_inputs = scoped_op
+            let scoped_name = format!("{graph_name}_{}", op.name);
+            let q_inputs = op
                 .inputs
                 .iter()
                 .map(&mut resolve_tensor)
                 .collect::<Result<Vec<_>>>()?;
-            let q_outputs = scoped_op
+            let q_outputs = op
                 .outputs
                 .iter()
                 .map(&mut resolve_tensor)
                 .collect::<Result<Vec<_>>>()?;
 
-            let mut owned_cfg = OwnedQnnOpConfig::build(&scoped_op, q_inputs, q_outputs)?;
+            let mut owned_cfg =
+                OwnedQnnOpConfig::build_named(&scoped_name, op, q_inputs, q_outputs)?;
             // SAFETY: `graph_handle` is a live unfinalized graph created on `runtime`.
             unsafe {
                 owned_cfg.register_param_tensors(backend, graph_handle, create_graph_tensor)?;
@@ -809,8 +812,8 @@ pub fn compile_partition(
                     status,
                     format!(
                         "op '{}' ({}): {}",
-                        scoped_op.name,
-                        scoped_op.qnn_op_type,
+                        scoped_name,
+                        op.qnn_op_type,
                         runtime.format_error_detail(status)
                     ),
                 ));

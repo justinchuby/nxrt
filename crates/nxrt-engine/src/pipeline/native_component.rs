@@ -224,7 +224,11 @@ fn host_value_to_tensor(
 /// by [`device_tensor_to_value`]. Reaching the guard below therefore means a
 /// device tensor surfaced on a path that cannot own it (the CPU path), so it
 /// fails closed rather than reading device memory as host bytes.
-fn native_tensor_to_value(component: &str, port: &str, tensor: Tensor) -> anyhow::Result<Value> {
+pub(crate) fn native_tensor_to_value(
+    component: &str,
+    port: &str,
+    tensor: Tensor,
+) -> anyhow::Result<Value> {
     native_tensor_to_value_inner(component, port, tensor, None)
 }
 fn native_tensor_to_value_inner(
@@ -2534,8 +2538,9 @@ impl nxrt_model_io::interop::ProposerGraphExecution for NativeProposerExecution 
                     "Native component '{component}' CUDA ordinal {ordinal} exceeds i32; select a valid device"
                 ))
             })?;
-            return value
-                .to_host_from_cuda(device)
+            // SAFETY: the component published the device value after draining
+            // its producing stream and retains its backing.
+            return unsafe { super::device_transfer::materialize_cuda_on_host(value, device) }
                 .and_then(|host| host.to_vec_f32_lossy())
                 .map_err(|error| {
                     proposer_backend_error(

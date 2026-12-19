@@ -1253,12 +1253,7 @@ impl ProcessMemoryManager {
             .registration_gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self
-            .inner
-            .book
-            .snapshots()
-            .iter()
-            .any(|allocation| allocation.holder == holder.record.id)
+        if self.inner.book.has_holder(holder.record.id)
             || self
                 .inner
                 .lock_state()
@@ -3113,6 +3108,18 @@ impl ScopedVirtualBacking {
             .map_err(AllocationTransactionError::Binding)
     }
 
+    pub fn validate_committed_range(
+        &self,
+        owner: &OwningAllocation,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<(), AllocationTransactionError> {
+        self.validate_owner(owner)?;
+        self.capability
+            .validate_committed_range(owner.bound(), offset, bytes)
+            .map_err(AllocationTransactionError::Binding)
+    }
+
     pub fn allocation_committed_bytes(
         &self,
         owner: &OwningAllocation,
@@ -3639,6 +3646,21 @@ impl SettlementBook {
         let mut seen = HashSet::new();
         charges.retain(|charge| seen.insert(charge.snapshot().identity));
         charges
+    }
+
+    // Unregistration holds the process registration gate. Ownership is immutable,
+    // so this check needs neither per-charge locks nor a sorted diagnostic snapshot.
+    fn has_holder(&self, holder: HolderId) -> bool {
+        let state = self.lock();
+        state
+            .quarantined
+            .values()
+            .any(|charge| charge.holder == holder)
+            || state
+                .live
+                .values()
+                .filter_map(Weak::upgrade)
+                .any(|charge| charge.holder == holder)
     }
 
     fn snapshots(&self) -> Vec<ManagedAllocationSnapshot> {

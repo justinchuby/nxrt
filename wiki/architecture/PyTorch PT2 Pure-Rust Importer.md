@@ -13,7 +13,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-12-16
-updated: 2026-12-16
+updated: 2026-12-18
 ---
 
 # PyTorch PT2 Pure-Rust Importer
@@ -25,7 +25,7 @@ updated: 2026-12-16
 
 传统把 PyTorch 模型送入 ONNX 运行时的路径，必须在导出侧挂载 Python 进程与庞大的 PyTorch 运行时依赖，并在导出器内部维护跨多个历史 opset 的分支逻辑。`crates/onnx-torch-importer` 采取了更紧凑的工程边界：
 
-- **纯 Rust、零 `unsafe`、无 Python/`libtorch`**：整个 crate 声明 `#![forbid(unsafe_code)]`，禁用默认 `session` feature（`default-features = false`）时可去掉 `nxrt-session` 与 `clap`，仅保留 5 个工作区依赖（`nxrt-ir`、`nxrt-loader`、`nxrt-shape-inference`、`nxrt-optimizer` 与 `nxrt-metadata`）及 `half`/`serde`/`serde_json`/`thiserror`/`flate2` 等基础纯 Rust 依赖；启用默认 `session` feature 则额外提供 `ImportedProgram::into_session_builder()` 与独立 CLI（`inspect` / `convert` / `run`）。
+- **纯 Rust、零 `unsafe`、无 Python/`libtorch`**：库返回 `Graph`、`WeightStore` 与可选的 `InferenceMetadata`，没有 `nxrt-session` 或 `clap` 生产依赖。独立 CLI（`inspect` / `convert` / `run`）由 `nxrt-cli` 的 `pt2` feature 构建，执行时由 CLI 用导入结果建立会话。参见[构建与用法](../../docs/architecture/TORCH_IMPORTER.md#6-usage)。
 - **单一目标 ONNX IR 14 / Opset 29**：每张导入图固定打标 `ir_version = 14` 与 `ai.onnx` opset 29（与 `nxrt-mobius` 共享 opset 29 目标；后者当前打标 IR 11）。导入器内部不维护多 opset 兼容分支，仓库也不提供向旧版 opset 降级的转换路径（`onnx-std::version::VersionConverter` 遇到更低目标 opset 会返回 `DowngradeUnsupported`）。
 - **确定性与 fail-closed**：拒绝包含 pickle（`use_pickle: true`）、`custom_obj_*` 或 `opaque_obj_*` 的不安全载荷，拒绝未函数化的原地修改算子（`aten.*_`）；顶层图在单次导入中按 `(target, input summary)` 汇总所有不支持算子一次性报错（高阶子图在遇到首个不支持算子时立即返回单条 `UnsupportedOps`）。
 
@@ -57,7 +57,7 @@ PyTorch `ExportedProgram` 通过 `OutputSpec::BufferMutation` 与 `OutputSpec::P
 1. **图层面（ONNX IR >= 4 可覆盖初始化器）**：
    - 为每个被修改的 buffer/parameter 经清洗与去重后生成一对唯一状态端口（记录在 `StatePortPair` 的 `input_name` / `output_name` 中，默认形态为 `state_in_*` / `state_out_*`），调用方应以 `StatePortPair` 暴露的实际名称为准；导入器同时将该输入注册为图输入（`graph.add_input`）并挂载初始权重（`graph.set_initializer`）。
    - 由于 `ir_version = 14 >= 4`，`Graph::is_constant_initializer` 对该值返回 `false`，保证 `ConstantFolding` 绝不内联或抹除状态输入。
-   - 在 `nxrt-session` 执行时（`executor/initializer_defaults.rs`），第 0 步省略状态输入会自动回填初始张量，第 1..N 步则由调用方把上一步的状态输出传回覆盖。
+   - 执行第一步时，可以省略状态输入，由运行时使用图中的初始张量。后续每一步把上一次的状态输出传回来，即可接着运行。
 2. **元数据层面（`metadata.rs` → 统一 `v1` `InferenceMetadata`）**：
    - 当图包含有状态 I/O（或启用 `MetadataPolicy::Always`）时，自动合成单组件 `WorkflowSpec`、`WorkflowStateCell`（`Semantic` / `Session` / `Runtime` / `Exclusive` 租约）以及针对 rank `>= 1` 状态单元的 `serving.state_service.groups`。
    - 初始状态编码方面，均匀初值压缩为 `LiteralValue::Scalar`，非均匀初值仅在不超过 65,536 元素且数据类型/值可无损表示为元数据字面量时内联为 `LiteralValue::Elements`（超出上限或不可无损表达时会拒绝合成；若仅需在图中保留 IR >= 4 初始化器而跳过元数据合成，可设置 `ImportOptions::metadata_policy = MetadataPolicy::Never`）。

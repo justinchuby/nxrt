@@ -153,7 +153,7 @@ impl PluginRuntime {
             .session_options
             .clone()
             .with_ep_prefix(factory_ep_name)
-            .with_staged_marker(library.execution == super::PluginExecution::StagedDevice);
+            .with_native_markers(library.execution == super::PluginExecution::StagedDevice);
         // SAFETY: the aligned arrays, immutable options and EP out-pointer
         // remain live for this synchronous CreateEp call.
         let mut ep = ptr::null_mut();
@@ -642,6 +642,24 @@ impl PreparedDeviceInvocation {
             .expect("prepared Device invocation")
             .invocation_partition(extents)?;
         partition.bind_cuda_input(&shared.runtime, index, allocation)
+    }
+
+    /// Upload one nonempty input once and retain it on this invocation's
+    /// Device allocator. Rebind the returned tensor with
+    /// [`super::PluginDeviceInput::Resident`] to avoid uploading it on each run.
+    pub fn upload_input(
+        &self,
+        slot: usize,
+        bytes: &[u8],
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PluginDeviceTensor> {
+        let shared = &self.kernel.shared;
+        let contract = shared
+            .device_contract
+            .as_ref()
+            .expect("prepared Device invocation")
+            .invocation_partition(extents)?;
+        super::device::upload_resident_input(shared, &contract, slot, bytes)
     }
 
     /// Run with Host seeds, read-only residents or exclusive in-place

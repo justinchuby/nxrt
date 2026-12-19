@@ -4,7 +4,7 @@ use crate::decode::clone_value;
 #[cfg(not(feature = "native-backend"))]
 use crate::engine::analyze_model_memory;
 use crate::engine::{
-    EngineConfig, EngineResourceGovernor, Holder, MemoryStrategyPlanInput,
+    EngineConfig, EngineResourceGovernor, Holder, MemoryStrategyPlanInput, WorkflowPackageConfig,
     admit_keyed_weight_backend, build_memory_strategy_plan, combine_graph_memory,
     component_governor, log_memory_strategy_plan, requested_decode_backend,
     resolve_memory_strategy_hot_tier_bytes, resolve_vram_limit_bytes,
@@ -44,12 +44,15 @@ mod audio;
 mod batching;
 mod committed_state;
 mod device_ops;
+pub mod device_transfer;
 mod execution_admission;
 mod execution_observation;
 pub(crate) mod generation;
 mod islands;
 #[cfg(feature = "native-backend")]
 mod native_component;
+#[cfg(feature = "native-backend")]
+pub(crate) use native_component::native_tensor_to_value;
 #[cfg(all(test, feature = "native-backend"))]
 pub(crate) use native_component::observe_host_allocations;
 #[cfg(feature = "native-backend")]
@@ -144,6 +147,7 @@ const GENERATION_COMMITTED: u8 = 3;
 /// cancellation or a caller-provided execution guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenerationBoundary {
+    BeforeImageProjection,
     BeforeWorkflowNode,
     AfterDecoderForward,
     AfterLoopSetup,
@@ -160,6 +164,7 @@ pub enum GenerationBoundary {
 impl std::fmt::Display for GenerationBoundary {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
+            Self::BeforeImageProjection => "before image projection",
             Self::BeforeWorkflowNode => "before workflow node execution",
             Self::AfterDecoderForward => "after decoder forward execution",
             Self::AfterLoopSetup => "after loop setup",
@@ -812,6 +817,19 @@ impl WorkflowRuntime {
         std::mem::take(&mut *self.worker.last_output_publications.borrow_mut())
     }
 
+    pub(crate) fn consume_committed_output_publications<R>(
+        &mut self,
+        consume: impl FnOnce(&[WorkflowOutputPublication]) -> R,
+    ) -> R {
+        let mut batch = self.take_committed_output_publications();
+        let result = consume(&batch);
+        if batch.capacity() <= output::CACHED_PUBLICATIONS {
+            batch.clear();
+            *self.worker.last_output_publications.borrow_mut() = batch;
+        }
+        result
+    }
+
     pub(crate) fn take_dflash_block_traces(&mut self) -> Vec<speculative::DFlashBlockTrace> {
         std::mem::take(&mut *self.worker.last_dflash_block_traces.borrow_mut())
     }
@@ -1246,10 +1264,7 @@ impl PreparedWorkflow {
             {
                 let image=metadata.preprocessing.as_ref().and_then(|spec|spec.image.as_ref()).with_context(||format!("hosted image adapter '{name}' requires its original preprocessing.image program"))?;
                 let pixels=image.outputs.iter().find(|output|output.content=="pixels").and_then(|output|output.contract.as_ref()).with_context(||format!("hosted image adapter '{name}' requires a declared pixels TensorContract"))?;
-                let shape=pixels.shape.iter().map(|dimension|match dimension{
-                    nxrt_metadata::TensorDimension::Fixed(n) => Ok(*n),
-                    other=>anyhow::bail!("hosted prepared image adapter '{name}' requires resolved pixels geometry at admission, got {other:?}; resolve the imported component's actual image dimensions before publishing its graph"),
-                }).collect::<anyhow::Result<Vec<_>>>()?;
+                let shape = workflow_adapter_shape(pixels);
                 nxrt_preprocess::image::GroupedVisionPreprocessor::from_input_and_program(
                     name, &shape, image,
                 )
@@ -1282,6 +1297,18 @@ impl PreparedWorkflow {
     pub(crate) fn hosted_decoder(&self) -> anyhow::Result<&str> {
         resolve_hosted_decoder(&self.directory, |name| self.graphs.contains_key(name))
     }
+}
+
+fn workflow_adapter_shape(contract: &TensorContract) -> Vec<i64> {
+    contract
+        .shape
+        .iter()
+        .map(|dimension| match dimension {
+            TensorDimension::Fixed(value) => *value,
+            // The adapter resolves these axes from its own typed preprocessing plan.
+            TensorDimension::Symbol(_) | TensorDimension::Any => -1,
+        })
+        .collect()
 }
 
 fn validate_workflow_adapter_support(workflow: &WorkflowSpec) -> anyhow::Result<()> {
@@ -1335,17 +1362,17 @@ impl WorkflowRuntime {
                     | crate::NativeDecodeDevice::Plugin { .. }
                     | crate::NativeDecodeDevice::TrustedDevicePlugin(_)
             ),
-            "all-component prepared GGUF workflow requires Native CPU or Plugin placement; got {device:?}"
+            "all-component prepared workflow requires Native CPU or Plugin placement; got {device:?}"
         );
         anyhow::ensure!(
             config.native_state_files != crate::NativeStateFilePolicy::Required,
-            "all-component prepared GGUF workflow has no portable state-file participant; do not require native state files for this source"
+            "all-component prepared workflow has no portable state-file participant; do not require native state files"
         );
         anyhow::ensure!(
             matches!(config.speculative_mode, crate::SpeculativeMode::None)
                 && config.draft_model.is_none()
                 && matches!(config.kv_connector.backend, crate::KvConnectorBackend::Null),
-            "all-component prepared GGUF workflow has no declared draft or external KV participant; clear draft/speculation and select the null KV connector"
+            "all-component prepared workflow has no declared draft or external KV participant; clear draft/speculation and select the null KV connector"
         );
         anyhow::ensure!(
             !product.uses_hosted_decoder(),
@@ -1522,7 +1549,7 @@ impl WorkflowRuntime {
         Ok(runtime)
     }
 
-    /// Load a workflow package.
+    /// Admit the source options and load an authored workflow package.
     ///
     /// Returns the interpreter and the one resource governor built for it. The
     /// governor is handed back rather than kept because exactly one exists per
@@ -1534,6 +1561,7 @@ impl WorkflowRuntime {
         config: EngineConfig,
         session_options: SessionOptions,
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
+        let config = WorkflowPackageConfig::admit(pipeline_dir, config)?;
         Self::build(pipeline_dir, config, session_options, None)
     }
 
@@ -1543,6 +1571,7 @@ impl WorkflowRuntime {
         session_options: SessionOptions,
         provider: Arc<dyn MemoryAuthorityProvider>,
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
+        let config = WorkflowPackageConfig::admit(pipeline_dir, config)?;
         Self::build(pipeline_dir, config, session_options, Some(provider))
     }
 
@@ -1630,20 +1659,12 @@ impl WorkflowRuntime {
 
     fn build(
         pipeline_dir: &Path,
-        config: EngineConfig,
+        config: WorkflowPackageConfig,
         mut session_options: SessionOptions,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
+        let config = config.into_inner();
         session_options.onnx_load_limits = config.onnx_load_limits;
-        anyhow::ensure!(
-            !config.gguf_import.has_source_configs(),
-            "workflow package {} has no GGUF source configuration consumer; remove --hf-config/--gguf-source-config or select original GGUF sources",
-            pipeline_dir.display()
-        );
-        anyhow::ensure!(
-            config.startup_lora.is_empty(),
-            "--lora/--lora-scaled startup files require an ordinary Native CPU contracted decoder and its proved low-rank targets; this composite workflow has no startup file-registration capability"
-        );
         let mut decode_backend = validate_pipeline_backend_request(config.decode_backend)?;
         let mut capability_error = None;
         let mut admitted_execution = None;
@@ -2530,7 +2551,6 @@ impl WorkflowRuntime {
                     cursor: state.cursor,
                     lineage: state.lineage,
                     closed: state.closed,
-                    legacy_event_sequence: state.legacy_event_sequence,
                     payload: state
                         .payload
                         .as_ref()
@@ -3454,7 +3474,7 @@ opset_import { domain: "" version: 13 }
 
         impl FixedAuthorityProvider {
             fn new(device_id: u32) -> Self {
-                let capacity = nxrt_model_io::interop::cuda::device_memory_info(device_id as i32)
+                let capacity = nxrt_cuda_memory::cudart::device_memory_info(device_id as i32)
                     .map(|memory| memory.total_bytes)
                     .unwrap_or(1 << 33);
                 Self::with_capacity(device_id, capacity as u64)
@@ -3523,7 +3543,7 @@ opset_import { domain: "" version: 13 }
                         .iter()
                         .any(|provider| provider.eq_ignore_ascii_case("CUDAExecutionProvider"))
                 })
-                && nxrt_model_io::interop::cuda::device_memory_info(0).is_ok()
+                && nxrt_cuda_memory::cudart::device_memory_info(0).is_ok()
         }
 
         fn package_root(name: &str) -> anyhow::Result<PathBuf> {

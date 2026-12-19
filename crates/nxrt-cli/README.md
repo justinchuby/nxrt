@@ -157,59 +157,35 @@ unset ONNX_GENAI_ORT_LIB ONNX_GENAI_ORT_LIB_DIR
 cargo run -p nxrt-cli --bin nxrt -- version
 ```
 
-CUDA has two independent switches:
+The CLI uses the native backend by default. To run on NVIDIA hardware, build
+with `native-cuda`, install the CUDA-enabled plugin, and use `--device cuda`
+or `--device cuda:1` to select the device. Native CUDA requires the plugin
+to accept the requested graph. For CPU execution, use `--device cpu`.
 
-1. `--features ort-cuda` enables ONNX Runtime's built-in
-   `CUDAExecutionProvider`. `--features native-cuda` also enables the Native
-   CUDA route, which loads `nxrt-ep-cuda-plugin` at runtime rather than linking
-   `nxrt-ep-cuda` into the CLI.
-2. Runtime settings select which path to use. `ONNX_GENAI_EP=cuda` asks the ORT
-   session to use CUDA, while `--backend auto|ort|native` selects the decoder
-   for `generate` and `transcribe`. Speech transcription uses the same
-   autoregressive pipeline decoder as multimodal generation. Profile output
-   reports the resolved backend.
-
-CUDA failure modes are intentionally distinct:
-
-- If CUDA support was not compiled into the ORT layer, `ONNX_GENAI_EP=cuda`
-  fails session creation with a "CUDA support not compiled in" error; request
-  `cpu` (or rebuild with `--features cuda` / `--features native-cuda`) instead.
-- If CUDA support was compiled in but the provider is unavailable at runtime
-  (for example, no loadable CUDA provider library, driver, or GPU),
-  `ONNX_GENAI_EP=cuda` also fails session creation and tells you to request
-  `ONNX_GENAI_EP=cpu` when CPU execution is intentional.
-- A Native CUDA session requires a complete Device plan. A missing plugin or
-  an unsupported graph is an error, not a node-level CPU fallback. On Apple
-  Silicon, install the optional plugin with `pip install 'nxrt-server[mlx]'`
-  and select its EP explicitly.
-
-Windows PowerShell example for the native CUDA path:
+Native CUDA in Windows PowerShell:
 
 ```powershell
-$env:ONNX_GENAI_EP = "cuda"
 cargo build --locked --release -p nxrt-ep-cuda-plugin --features cuda
 $env:ONNX_GENAI_CUDA_EP_LIB = (Resolve-Path .\target\release\nxrt_ep_cuda_plugin.dll).Path
 cargo run --release -p nxrt-cli --features native-cuda --bin nxrt -- `
-  generate .\path\to\model --prompt "Hello" --max-new-tokens 64 --backend native --profile
+  generate .\path\to\model --prompt "Hello" --max-new-tokens 64 --device cuda --profile
 ```
 
-PowerShell native-vs-ORT decode comparison, with the same ORT execution provider
-for both runs:
+For an ONNX Runtime CUDA reference run, select `--backend ort` and set
+`ONNX_GENAI_EP=cuda` to choose the ORT provider. This path requires GPU-enabled
+ONNX Runtime and a CLI build with `ort-cuda` (also included by `native-cuda`).
 
 ```powershell
-$env:ONNX_GENAI_EP = "cuda"  # or "cpu"
-cargo run --release -p nxrt-cli --features native-cuda --bin nxrt -- `
-  generate .\path\to\model --prompt "Hello" --max-new-tokens 128 --backend native --profile
-cargo run --release -p nxrt-cli --features native-cuda --bin nxrt -- `
-  generate .\path\to\model --prompt "Hello" --max-new-tokens 128 --backend ort --profile
+$env:ONNX_GENAI_EP = "cuda"
+cargo run --release -p nxrt-cli --features ort-cuda --bin nxrt -- `
+  generate .\path\to\model --prompt "Hello" --max-new-tokens 64 --backend ort --profile
 ```
 
-If `--backend native` is passed to a binary built without native decoder support,
-the command fails and tells you to rebuild with `--features native-backend` (CPU
-native/backend path) or `--features native-cuda` (native CUDA EP). It does not
-fall back to ORT.
+When comparing the two paths, use a model package supported by both backends and
+check the resolved backend and device in the profile. See the [build feature
+guide](../../docs/build-features.md) for plugin and build options.
 
-Python 3.11+ is required (the `onnxruntime` dependency ships no earlier wheels).
+The optional ONNX Runtime Python packages require Python 3.11 or newer.
 
 ## Running from source
 

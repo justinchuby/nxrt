@@ -2496,6 +2496,36 @@ impl BoundVirtualBacking {
         Ok(unmapped)
     }
 
+    pub fn validate_committed_range(
+        &self,
+        allocation: &BoundAllocation,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<(), BindingError> {
+        let _active = self
+            .binding
+            .mechanism
+            .begin_active("validating bound allocation coverage")?;
+        self.binding.mechanism.validate_allocation(
+            self.binding.identity,
+            allocation,
+            "validating allocation coverage query",
+        )?;
+        self.binding
+            .mechanism
+            .allocator()
+            .as_virtual_backing()
+            .expect("capability presence is stable for a registered allocator")
+            .validate_committed_range(AllocationCommitRange {
+                ptr: allocation.ptr,
+                allocation_bytes: allocation.bytes,
+                align: allocation.align,
+                offset,
+                bytes,
+            })?;
+        Ok(())
+    }
+
     pub fn allocation_committed_bytes(
         &self,
         allocation: &BoundAllocation,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail when the docs advertise an environment variable no code reads.
+"""Check documented environment variables and the runtime reader registry.
 
 # Why this exists
 
@@ -45,9 +45,12 @@ a false-positive class, not a one-off.
 
 from __future__ import annotations
 
+import argparse
 import re
 import sys
 from pathlib import Path
+
+from verify_env_var_registry import verify_registry
 
 # Names the docs mention specifically to say they are *not* implemented. Each
 # entry must stay accompanied by that statement in the prose; the point of
@@ -91,6 +94,8 @@ KNOWN_UNIMPLEMENTED: dict[str, str] = {
     "A/B knob (#3443); retained only in dated 2026-08-15-cpu-ep-vs-ort-attention-moe.md",
     "ONNX_GENAI_DEVICE_KV": "removed legacy alias for ONNX_GENAI_WEBGPU_DEVICE_KV; "
     "retained only in dated 2026-07 benchmark logs and runbook history",
+    "ONNX_GENAI_LEGACY_ALLOCATOR": "removed allocator opt-out; retained only "
+    "as a historical measurement setting, not a supported runtime variable",
 }
 
 # Uppercase only: the lowercase `onnx_genai_*` names in the docs are Prometheus
@@ -126,8 +131,7 @@ def collect_patch_additions(root: Path) -> dict[str, set[str]]:
     return found
 
 
-def main() -> int:
-    repo = Path(__file__).resolve().parents[2]
+def verify_documentation(repo: Path) -> int:
     documented = collect(repo / "docs", "*.md")
     in_code = collect(repo / "crates", "*.rs")
     for pattern in ("*.mm", "*.cc", "*.c", "*.h"):
@@ -145,7 +149,7 @@ def main() -> int:
         if name not in in_code and name not in KNOWN_UNIMPLEMENTED
     }
 
-    # The reverse check: an allowlisted name that has since been implemented
+    # An allowlisted name that has since been implemented
     # should leave the allowlist, or the list rots into a permanent excuse.
     stale = sorted(name for name in KNOWN_UNIMPLEMENTED if name in in_code)
 
@@ -172,6 +176,14 @@ def main() -> int:
             file=sys.stderr,
         )
     return 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--base", help="Git base revision for freezing legacy registry entries")
+    args = parser.parse_args()
+    repo = Path(__file__).resolve().parents[2]
+    return verify_documentation(repo) | verify_registry(repo, args.base)
 
 
 if __name__ == "__main__":

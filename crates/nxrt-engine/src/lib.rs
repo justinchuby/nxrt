@@ -329,6 +329,8 @@ pub use constraint_workspace::PreparedConstraint;
 
 /// Execution-side metrics, independent of HTTP response publication.
 pub mod execution_metrics;
+mod serving;
+pub use serving::{BatchReceiver, GenerationMedia, ServingCallbacks, ServingRequest};
 mod token_batch;
 pub use token_batch::{
     CommittedTokenBatch, CommittedTokenEvents, TokenBatchPermit, TokenBatchSink,
@@ -356,6 +358,3 @@ mod strip_domain;
 
 mod regex_program;
 mod regex_replace;
-
-mod gguf_source;
-pub use gguf_source::{GgufSourceFiles, GgufSourceSelection};

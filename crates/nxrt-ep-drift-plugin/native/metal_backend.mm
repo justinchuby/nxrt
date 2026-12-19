@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -41,14 +43,18 @@ bool MetalTimingEnabled() {
 
 size_t MetalDispatchesPerRange() {
   static const size_t dispatches = []() -> size_t {
-    const char *value = std::getenv("NXRT_DRIFT_METAL_RANGE_TIMING");
+    // This overrides scheduling even without a trace. Use the actual dispatch
+    // count so a one-dispatch probe doesn't inadvertently submit 256.
+    const char *value = std::getenv("NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE");
     if (!value) return 0;
-    char *end = nullptr;
-    const auto count = std::strtoul(value, &end, 10);
-    if (value == end || *end || count == 0 || count > 65536)
+    const std::string_view input(value);
+    const char *last = input.data() + input.size();
+    size_t count = 0;
+    const auto [end, error] = std::from_chars(input.data(), last, count);
+    if (error != std::errc{} || end != last || count == 0 || count > 65536)
       throw std::invalid_argument(
-          "NXRT_DRIFT_METAL_RANGE_TIMING requires 1 (256 dispatches) or a range size from 2 to 65536");
-    return count == 1 ? 256 : count;
+          "NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE requires 1..=65536 dispatches per range; unset it for adaptive sizing");
+    return count;
   }();
   return dispatches;
 }
@@ -490,11 +496,11 @@ struct SharedCopy {
 };
 
 constexpr size_t kMinStagedBytes = 64 * 1024;
-// Borrowed flat inputs can avoid repeated copies below the staging threshold.
-constexpr size_t kMinBorrowableInputBytes = 4 * 1024;
+// Small outputs can use a host copy instead of a separate external port.
+constexpr size_t kSmallPortBytes = 4 * 1024;
 
 bool CanApplySharedCopyOnHost(const SharedCopy &copy) {
-  return copy.packed_bytes <= kMinBorrowableInputBytes && copy.logical &&
+  return copy.packed_bytes <= kSmallPortBytes && copy.logical &&
          copy.logical->buffer &&
          copy.logical->buffer.storageMode == MTLStorageModeShared &&
          copy.logical->Data() != nullptr && copy.packed.handle &&
@@ -1256,13 +1262,17 @@ public:
         }
         for (const auto &[id, ref] : model.input_ids_and_refs) {
           if (!written.contains(id) && !output_ids.contains(id) &&
-              !output_refs.contains(ref))
-            register_flat_port(id, kMinBorrowableInputBytes, /*allow_dense_shape=*/true);
+              !output_refs.contains(ref)) {
+            // Mapped vectors can share their existing slab even when smaller
+            // than a page. Keeping them outside the scratch allocator avoids
+            // re-uploading weights after an intermediate reuses their span.
+            register_flat_port(id, /*min_bytes=*/1, /*allow_dense_shape=*/true);
+          }
         }
         for (const auto &[id, ref] : model.output_ids_and_refs) {
           if (!input_ids.contains(id) && !input_refs.contains(ref) &&
               output_ids.at(id) == 1 && output_refs.at(ref) == 1)
-            register_flat_port(id, kMinBorrowableInputBytes, /*allow_dense_shape=*/false);
+            register_flat_port(id, kSmallPortBytes, /*allow_dense_shape=*/false);
         }
       }
       const bool want_concurrent =

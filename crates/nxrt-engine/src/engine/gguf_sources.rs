@@ -2,7 +2,56 @@
 use anyhow::{Context, ensure};
 use nxrt_loader::{AdmittedWeightSource, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
+use nxrt_model_io::gguf_source::GgufSourceSelection;
 use std::{path::Path, sync::Arc};
+
+/// Resolve the container and model-family pairing at ingress. Execution only
+/// consumes the graph, decoder ABI and admitted backing files.
+pub(crate) fn build_mtp_sidecar(
+    group: &nxrt_loader::AdmittedGgufGroup<'_>,
+    target_sources: &[AdmittedWeightSource],
+    options: nxrt_mobius::gguf::BuildOptions,
+    policy: &super::GgufImportPolicy,
+    prefer_fixed_kv: bool,
+) -> anyhow::Result<nxrt_mobius::gguf::BuiltModel> {
+    use nxrt_loader::GgufMetadataValue::String as GgufString;
+    use nxrt_mobius::gguf;
+    let draft_index = &group.index().index;
+    let is_nemo = |index: &nxrt_loader::GgufIndex<'_>| {
+        matches!(
+            index.metadata.get("general.architecture"),
+            Some(GgufString("nemochonk"))
+        )
+    };
+    let target_index = target_sources
+        .first()
+        .map(|source| source.gguf_index())
+        .transpose()
+        .context("read target GGUF metadata to pair the MTP sidecar")?;
+    let model = if is_nemo(draft_index)
+        || target_index.as_ref().is_some_and(|target| is_nemo(target))
+    {
+        drop(target_index);
+        let target = nxrt_loader::AdmittedGgufGroup::from_sources(
+            target_sources,
+            policy.max_shards.get(),
+            policy.header_bytes.get(),
+            || Ok(()),
+        )
+        .context("NemoChonk MTP requires its complete target GGUF group alongside the sidecar")?;
+        gguf::validate_nemochonk_mtp_pair(&target.index().index, draft_index)?;
+        gguf::build_nemochonk_mtp_sidecar(group, options, Some("logits_indices"))?
+    } else {
+        gguf::build_qwen4_mtp_sidecar(
+            group,
+            options,
+            Some("logits_indices"),
+            prefer_fixed_kv,
+            prefer_fixed_kv,
+        )?
+    };
+    Ok(model)
+}
 fn open(
     path: &Path,
     label: &str,
@@ -27,13 +76,13 @@ fn open(
 }
 /// Output retains caller order until the group validator resolves canonical split order.
 pub(crate) fn admit(
-    selection: &crate::GgufSourceSelection,
+    selection: &GgufSourceSelection,
     mapping: &Arc<dyn ExternalMappingAdmission>,
     policy: &super::GgufImportPolicy,
     control: &crate::ModelLoadControl,
     label: &str,
 ) -> anyhow::Result<Vec<AdmittedWeightSource>> {
-    if let crate::GgufSourceSelection::Exact(files) = selection {
+    if let GgufSourceSelection::Exact(files) = selection {
         let explicit = files.members();
         ensure!(
             explicit.len() <= policy.max_shards.get(),
@@ -48,7 +97,7 @@ pub(crate) fn admit(
         }
         return Ok(sources);
     }
-    let crate::GgufSourceSelection::Discover(entry) = selection else {
+    let GgufSourceSelection::Discover(entry) = selection else {
         unreachable!("Exact handled")
     };
     let source = open(entry, label, mapping, control)?;
@@ -108,10 +157,10 @@ pub(crate) fn admit(
 /// complete header pass already proves the actual split ordering; do not parse
 /// every header again just to derive the same fact.
 pub(super) fn validate_source_order(
-    selection: &crate::GgufSourceSelection,
+    selection: &GgufSourceSelection,
     group: &nxrt_loader::AdmittedGgufGroup<'_>,
 ) -> anyhow::Result<()> {
-    if matches!(selection, crate::GgufSourceSelection::Discover(_)) {
+    if matches!(selection, GgufSourceSelection::Discover(_)) {
         for (header_number, &filename_number) in group.index().source_order.iter().enumerate() {
             ensure!(
                 header_number == filename_number,

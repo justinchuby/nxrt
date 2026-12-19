@@ -1452,8 +1452,47 @@ pub trait NodeRunState: Any + Send + Sync {
     fn restore_portable(&self, source: &[u8]) -> Result<()>;
 }
 
+/// Validate the arity of a kernel's input/output slices.
+pub fn check_arity(
+    op: &str,
+    inputs: &[TensorView],
+    outputs: &[TensorMut],
+    min_inputs: usize,
+    max_inputs: usize,
+    outputs_wanted: usize,
+) -> Result<()> {
+    if inputs.len() < min_inputs || inputs.len() > max_inputs {
+        return Err(crate::EpError::KernelFailed(format!(
+            "{op}: expected {min_inputs}..={max_inputs} inputs, got {}",
+            inputs.len()
+        )));
+    }
+    if outputs.len() < outputs_wanted {
+        return Err(crate::EpError::KernelFailed(format!(
+            "{op}: expected at least {outputs_wanted} output(s), got {}",
+            outputs.len()
+        )));
+    }
+    Ok(())
+}
+
 /// A kernel ready to execute a specific op with specific shapes (§4.2).
 pub trait Kernel: Send + KernelType {
+    /// Optional synchronous, workspace-free composition of a single output
+    /// with an equal-shape left addend: `output = addend + kernel(inputs)`.
+    /// Preserve the intermediate rounding and operand order. Callers may
+    /// supply a partial tile or several rows at once. Implementations must
+    /// validate live geometry and storage without relying on compiled extents.
+    /// Return false without writes or state changes to use separate operations.
+    fn try_execute_with_addend(
+        &self,
+        _inputs: &[TensorView<'_>],
+        _addend: &TensorView<'_>,
+        _output: &mut TensorMut<'_>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Positional inputs for which a plugin kernel can consume certified
     /// immutable host mapping bounds during synchronous execution.
     fn mapped_input_slots(&self) -> &[usize] {
@@ -2156,6 +2195,33 @@ mod tests {
             self.called.store(true, Ordering::Relaxed);
             Ok(())
         }
+    }
+
+    #[test]
+    fn kernel_declines_output_add_without_invoking_plain_execution() {
+        let called = Arc::new(AtomicBool::new(false));
+        let kernel = LegacyKernel {
+            called: called.clone(),
+        };
+        let data = [3f32; 4];
+        let mut dst = [-1f32; 4];
+        let x = TensorView::new(
+            DevicePtr(data.as_ptr().cast()),
+            DataType::Float32,
+            &[4],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let mut y = TensorMut::new(
+            DevicePtrMut(dst.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[4],
+            &[1],
+            DeviceId::cpu(),
+        );
+        assert!(!kernel.try_execute_with_addend(&[x], &x, &mut y).unwrap());
+        assert!(!called.load(Ordering::Relaxed));
+        assert_eq!(dst, [-1.; 4]);
     }
 
     struct WorkspaceAdapterKernel;

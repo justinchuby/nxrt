@@ -650,7 +650,7 @@ mod softmax_first {
     #[derive(Default)]
     struct WholeGraphProbe {
         expected_fused: bool,
-        compiler: nxrt_session::NativeGraphCompiler,
+        compiler: nxrt_executor::NativeGraphCompiler,
         claims: std::sync::Mutex<Vec<bool>>,
         compiled: std::sync::atomic::AtomicUsize,
     }
@@ -956,7 +956,7 @@ mod softmax_first {
         use nxrt_ep_api::{EpConfig, ExecutionProvider, GraphKernelCompiler};
         let mut cpu = nxrt_ep_cpu::CpuExecutionProvider::new().unwrap();
         cpu.initialize(&EpConfig::default()).unwrap();
-        let compiler = nxrt_session::NativeGraphCompiler::default();
+        let compiler = nxrt_executor::NativeGraphCompiler::default();
         for missing in [false, true] {
             let (mut parent, owner) = conditional_moe(
                 dynamic_softmax_fixture(2, [Some(Format::Q4_0), Some(Format::Q8_0)]).graph,

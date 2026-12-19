@@ -1751,6 +1751,12 @@ impl CudaRuntime {
         Ok(())
     }
 
+    /// Whether no device-validation generation is open on this runtime, i.e.
+    /// no caller currently owns the latch.
+    pub(crate) fn device_validation_idle(&self) -> bool {
+        validation_phase(self.validation_state.load(Ordering::Acquire)) == ValidationPhase::Idle
+    }
+
     /// Reserve a generation and clear its device latch before recipient
     /// attachment. `Idle -> Resetting` excludes both another begin and the
     /// isolated-test reset in one CAS protocol.
@@ -2327,19 +2333,17 @@ impl CudaRuntime {
 
     /// Slot-aware [`end_graph_capture`](Self::end_graph_capture).
     pub fn end_graph_capture_in(&self, slot: DeviceGraphSlot) -> Result<()> {
-        let result = self.graph_slot(slot).end_current();
-        self.registered_capture_active
-            .store(false, Ordering::Release);
-        self.active_capture_resources.store(None);
+        let mut ended = false;
+        let result = self.graph_slot(slot).end_current(&mut ended);
+        self.release_capture_registration(ended);
         result
     }
 
     /// Slot-aware [`abort_graph_capture`](Self::abort_graph_capture).
     pub fn abort_graph_capture_in(&self, slot: DeviceGraphSlot) -> Result<()> {
-        let result = self.graph_slot(slot).abort_current();
-        self.registered_capture_active
-            .store(false, Ordering::Release);
-        self.active_capture_resources.store(None);
+        let mut ended = false;
+        let result = self.graph_slot(slot).abort_current(&mut ended);
+        self.release_capture_registration(ended);
         result
     }
 
@@ -2451,6 +2455,7 @@ impl CudaRuntime {
     }
 
     pub(crate) fn end_owned_graph_capture(&self, token: DeviceGraphToken) -> Result<()> {
+        let mut ended = false;
         let result = self
             .owned_graph(token.owner(), token.slot())
             .ok_or_else(|| {
@@ -2458,22 +2463,32 @@ impl CudaRuntime {
                     "cuda_ep: cannot end a retired executor-owned CUDA graph".into(),
                 )
             })?
-            .end(token);
-        self.registered_capture_active
-            .store(false, Ordering::Release);
-        self.active_capture_resources.store(None);
+            .end(token, &mut ended);
+        self.release_capture_registration(ended);
         result
     }
 
     pub(crate) fn abort_owned_graph_capture(&self, token: DeviceGraphToken) -> Result<()> {
+        let mut ended = false;
         let result = match self.owned_graph(token.owner(), token.slot()) {
-            Some(graph) => graph.abort(token),
+            Some(graph) => graph.abort(token, &mut ended),
             None => Ok(()),
         };
-        self.registered_capture_active
-            .store(false, Ordering::Release);
-        self.active_capture_resources.store(None);
+        self.release_capture_registration(ended);
         result
+    }
+
+    fn release_capture_registration(&self, ended: bool) {
+        if ended {
+            self.active_capture_resources.store(None);
+            self.registered_capture_active
+                .store(false, Ordering::Release);
+        }
+    }
+
+    /// Was a recording still in progress after a capture termination call?
+    pub fn registered_capture_is_active(&self) -> bool {
+        self.registered_capture_active.load(Ordering::Acquire)
     }
 
     pub(crate) fn replay_owned_graph(&self, token: DeviceGraphToken) -> Result<()> {

@@ -8,7 +8,7 @@ use nxrt_mobius::{
     gguf::{self, BuildOptions},
     metadata,
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, SessionBuilder, Tensor};
 use std::collections::{BTreeMap, BTreeSet};
 pub fn options() -> BuildOptions {
     BuildOptions {
@@ -71,6 +71,29 @@ pub fn run_with_graph(
     tokens: &[i64],
     rewrite: impl FnOnce(&mut nxrt_ir::Graph),
 ) -> (Vec<f32>, Vec<f32>, Vec<serde_json::Value>) {
+    run_with_session(path, chunks, tokens, rewrite, |builder| {
+        builder.device(DevicePreference::Cpu).build().unwrap()
+    })
+}
+
+pub fn run_with_session(
+    path: &std::path::Path,
+    chunks: &[usize],
+    tokens: &[i64],
+    rewrite: impl FnOnce(&mut nxrt_ir::Graph),
+    build_session: impl FnOnce(SessionBuilder) -> InferenceSession,
+) -> (Vec<f32>, Vec<f32>, Vec<serde_json::Value>) {
+    run_with_profile(path, chunks, tokens, rewrite, build_session, false)
+}
+
+pub fn run_with_profile(
+    path: &std::path::Path,
+    chunks: &[usize],
+    tokens: &[i64],
+    rewrite: impl FnOnce(&mut nxrt_ir::Graph),
+    build_session: impl FnOnce(SessionBuilder) -> InferenceSession,
+    fixed_qsa: bool,
+) -> (Vec<f32>, Vec<f32>, Vec<serde_json::Value>) {
     let source = admitted_source::open(path);
     let bytes = source.bytes();
     let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
@@ -81,7 +104,22 @@ pub fn run_with_graph(
     )
     .unwrap();
     let index = &admitted_group.index().index;
-    let mut built = gguf::build(&admitted_group, options()).unwrap();
+    let mut built = if fixed_qsa {
+        let options = BuildOptions {
+            context_limit: std::num::NonZeroUsize::new(5),
+            ..options()
+        };
+        let limits = nxrt_mobius::builder::Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        };
+        gguf::resolve(&admitted_group, options, None)
+            .unwrap()
+            .build_with_cache_profile(options.sequence_source, limits, None, true)
+            .unwrap()
+    } else {
+        gguf::build(&admitted_group, options()).unwrap()
+    };
     let hidden_width = built.input_embedding.logical_shape[1];
     let output_vocab = built.output_vocab;
     assert!(hidden_width > 0 && output_vocab > 0);
@@ -135,13 +173,15 @@ pub fn run_with_graph(
             .iter()
             .filter(|g| g.update == Some(StateUpdate::Append))
             .count(),
-        1
+        usize::from(!fixed_qsa)
     );
-    assert!(abi.state_groups.iter().any(|g| {
-        g.ports
-            .iter()
-            .any(|p| p.input.ends_with("pooled") && p.maximum_extent == Some(maximum_pools))
-    }));
+    if !fixed_qsa {
+        assert!(abi.state_groups.iter().any(|g| {
+            g.ports
+                .iter()
+                .any(|p| p.input.ends_with("pooled") && p.maximum_extent == Some(maximum_pools))
+        }));
+    }
     let pairs = abi
         .state_groups
         .iter()
@@ -155,8 +195,8 @@ pub fn run_with_graph(
         .collect::<Vec<_>>();
     assert_eq!(
         state_ports.len(),
-        8,
-        "fixture has exactly eight actual state ports"
+        if fixed_qsa { 6 } else { 8 },
+        "fixture has the expected state ports for the selected cache profile"
     );
     assert_eq!(
         pairs.len(),
@@ -189,15 +229,14 @@ pub fn run_with_graph(
         expected_names
     );
     rewrite(&mut built.graph);
-    let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(
-            built.graph,
-            vec![KeyedWeightFile::gguf_source(source.clone())],
-        )
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
-        .build()
-        .unwrap();
+    let mut session = build_session(
+        InferenceSession::builder()
+            .model_graph_with_keyed_weights(
+                built.graph,
+                vec![KeyedWeightFile::gguf_source(source.clone())],
+            )
+            .option("optimization", "none"),
+    );
     let mut start = 0;
     let mut hidden = Vec::new();
     let mut logits = Vec::new();

@@ -18,6 +18,7 @@ mod modern_dense;
 mod modern_hybrid;
 mod modern_moe;
 mod mpt;
+mod nemochonk;
 mod package_functions;
 pub use package_functions::package_gguf_functions;
 mod scaled_dense;
@@ -157,6 +158,47 @@ pub fn build_qwen4_mtp_sidecar(
     )
 }
 
+/// Lower a standalone NemoChonk MTP sidecar to a draft decoder with
+/// token IDs and normalized target hidden rows as its sequence inputs.
+pub fn build_nemochonk_mtp_sidecar(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+    logits_indices: Option<&str>,
+) -> Result<BuiltModel> {
+    let index = &group.index().index;
+    if !matches!(
+        index.metadata.get("general.architecture"),
+        Some(nxrt_loader::GgufMetadataValue::String("nemochonk"))
+    ) {
+        return Err(MobiusError::InvalidArgument(
+            "NemoChonk MTP requires a sidecar declaring general.architecture=nemochonk".into(),
+        ));
+    }
+    let module = nemochonk::resolve_mtp(index, options)?;
+    let mut model = module.build_mtp(
+        crate::models::decoder::TaskOptions {
+            sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
+            context_limit: options.context_limit,
+        },
+        crate::builder::Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        },
+        logits_indices,
+    )?;
+    package_gguf_functions(&mut model.graph)?;
+    Ok(model)
+}
+
+/// Validate the token and hidden-row boundary before pairing a NemoChonk
+/// target with a standalone draft. Shape alone cannot identify a token table.
+pub fn validate_nemochonk_mtp_pair(
+    target: &nxrt_loader::GgufIndex<'_>,
+    draft: &nxrt_loader::GgufIndex<'_>,
+) -> Result<()> {
+    nemochonk::validate_mtp_pair(target, draft)
+}
+
 /// Build the actual architecture from one canonically admitted complete source group.
 /// Original payload owners, shared split encoding and scalar-role checks stay
 /// coupled to this group. For no-payload graph tooling use inspect_headers.
@@ -168,6 +210,57 @@ pub fn build(group: &AdmittedGgufGroup<'_>, options: BuildOptions) -> Result<Bui
             max_inline_bytes: options.max_inline_bytes,
         },
     )
+}
+
+/// Explicit opt-in graph for a decoder with declared split-half MRoPE sections.
+/// The caller binds INT64 `[3, batch, tokens]` in temporal, height, width order.
+/// Cache input lengths and causal visibility remain physical append order;
+/// continuation positions must come from the caller's rotary cursor, not the
+/// number of cached rows. The ordinary GGUF serving build does not use this API.
+pub fn build_mrope(group: &AdmittedGgufGroup<'_>, options: BuildOptions) -> Result<BuiltModel> {
+    build_mrope_task(group, options, None)
+}
+
+/// Build the same opt-in decoder, projecting only the query rows selected by
+/// the named INT64 logits-indices input. K/V still includes every input row.
+pub fn build_mrope_with_logits_indices(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+    logits_indices_input: &str,
+) -> Result<BuiltModel> {
+    build_mrope_task(group, options, Some(logits_indices_input))
+}
+
+fn build_mrope_task(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+    logits_indices_input: Option<&str>,
+) -> Result<BuiltModel> {
+    resolve_mrope(group, options)?.build_with_logits_indices(
+        options.sequence_source,
+        crate::builder::Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        },
+        logits_indices_input,
+    )
+}
+
+/// Resolve the opt-in decoder over its original source. Consumers must supply
+/// the three-axis tape and retain physical and rotary progress separately.
+pub fn resolve_mrope(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+) -> Result<ResolvedDecoder> {
+    let sections = modern_dense::mrope_sections(&group.index().index)?;
+    let mut model = resolve(group, options, None)?;
+    let ResolvedKind::Dense(dense) = &mut model.model else {
+        return Err(MobiusError::InvalidArgument(
+            "GGUF multi-axis rotary task requires the resolved dense decoder".into(),
+        ));
+    };
+    dense.set_rotary_sections(sections)?;
+    Ok(model)
 }
 /// Structural graph inspection only, not executable source-value admission.
 /// The graph remains editable IR; canonical Engine execution uses resolve(group).
@@ -261,6 +354,7 @@ enum ResolvedKind {
     Encoder(Box<crate::models::encoder::NonCausalEncoder>),
     Rwkv(Box<crate::models::rwkv::RwkvDecoder>),
     DsaMhc(Box<crate::models::dsa_mhc::DsaMhcDecoder>),
+    NemoChonk(Box<crate::models::nemochonk::NemoChonk>),
     WavTokenizer(Box<crate::models::wavtokenizer::WavTokenizerDecoder>),
     Hybrid {
         facts: Box<qwen4exp_facts::Qwen4ExpDefinition>,
@@ -278,6 +372,7 @@ impl ResolvedDecoder {
             | ResolvedKind::Encoder(_)
             | ResolvedKind::Rwkv(_)
             | ResolvedKind::DsaMhc(_)
+            | ResolvedKind::NemoChonk(_)
             | ResolvedKind::WavTokenizer(_)
             | ResolvedKind::Hybrid { .. } => Vec::new(),
         };
@@ -472,6 +567,7 @@ impl ResolvedDecoder {
             ResolvedKind::Encoder(module) => module.source_context(),
             ResolvedKind::Rwkv(module) => module.source_context(),
             ResolvedKind::DsaMhc(module) => module.source_context(),
+            ResolvedKind::NemoChonk(module) => module.source_context(),
             ResolvedKind::WavTokenizer(module) => module.source_context(),
             ResolvedKind::Hybrid { facts, .. } => facts.geometry().context,
         }
@@ -506,9 +602,23 @@ impl ResolvedDecoder {
         }
     }
 
+    /// Whether this task can produce target hidden rows without a padded verify graph.
+    pub fn supports_unpadded_mtp_hidden(&self) -> bool {
+        matches!(&self.model, ResolvedKind::NemoChonk(_))
+    }
+
     /// A declared index port selects query rows before the vocabulary
     /// projection. Supply an INT64 vector of query-relative indices, in
     /// output order. The default build returns every query row.
+    ///
+    /// Gemma 4 decoders with KV-shared layers run those layers only on
+    /// `len(indices)` contiguous rows: from the smallest requested row, or the
+    /// chunk's last `len(indices)` rows when that block would overrun it.
+    /// `indices` must be non-empty, `len(indices)` must not exceed the query
+    /// rows, and every requested row must fall in that block. Any order,
+    /// repeats and negative indices are allowed within it. A request outside
+    /// the block is rejected as an out-of-range index. `last_hidden_state`
+    /// then holds each requested row's final hidden state.
     pub fn build_with_logits_indices(
         &self,
         sequence_source: nxrt_metadata::SequenceInputKind,
@@ -670,7 +780,7 @@ impl ResolvedDecoder {
             sequence_source,
             context_limit: self.context_limit,
         };
-        let mut built = match &self.model {
+        let built = match &self.model {
             ResolvedKind::Dense(module) => model::CausalLMTask { options: task }.build_with_inputs(
                 module,
                 limits,
@@ -684,10 +794,21 @@ impl ResolvedDecoder {
                 module.build_with_inputs(task, limits, logits_indices_input, attention_mask_input)
             }
             ResolvedKind::Lfm3(module) => {
-                module.build_with_fixed_kv(task, limits, logits_indices_input, prefer_fixed_qsa)
+                use crate::models::lfm3::CacheProfile;
+                let profile = if prefer_fixed_qsa {
+                    CacheProfile::PreferFixed
+                } else {
+                    CacheProfile::Standard
+                };
+                module
+                    .build_profile(task, limits, logits_indices_input, profile)
+                    .map(|(model, _)| model)
             }
             ResolvedKind::Rwkv(module) => module.build(task, limits, logits_indices_input),
             ResolvedKind::DsaMhc(module) => module.build(task, limits, logits_indices_input),
+            ResolvedKind::NemoChonk(module) => {
+                module.build(task, limits, logits_indices_input, extras.export_mtp_hidden)
+            }
             ResolvedKind::Encoder(_) | ResolvedKind::WavTokenizer(_) => {
                 return Err(MobiusError::InvalidArgument(
                     "non-causal encoder / masked diffusion / wavtokenizer GGUF requires build_encoder() or build_wavtokenizer() rather than the causal KV-cached decoder task".into(),
@@ -715,6 +836,51 @@ impl ResolvedDecoder {
                 )
             }
         }?;
+        self.finish_decoder(built)
+    }
+
+    /// Build a single-sequence decoder with contiguous absolute positions,
+    /// fixed-size replacement K/V and no padding or external mask.
+    pub fn build_fixed_attention(
+        &self,
+        limits: crate::builder::Limits,
+        indices: Option<&str>,
+    ) -> Result<BuiltModel> {
+        self.build_fixed_attention_with_residuals(limits, indices)
+            .map(|(model, _)| model)
+    }
+
+    /// Return the post-block residual edges in source order, scoped to the returned graph.
+    /// Consumers must select boundaries before optimizing or rewriting the graph.
+    pub fn build_fixed_attention_with_residuals(
+        &self,
+        limits: crate::builder::Limits,
+        indices: Option<&str>,
+    ) -> Result<(BuiltModel, Vec<nxrt_ir::ValueId>)> {
+        if self.decision_config().is_some() {
+            return Err(MobiusError::InvalidArgument(
+                "fixed attention does not support decision decoders. Use the standard cache profile".into(),
+            ));
+        }
+        let task = model::CausalLMTask {
+            options: crate::models::decoder::TaskOptions {
+                sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
+                context_limit: self.context_limit,
+            },
+        };
+        let (model, edges) = match &self.model {
+            ResolvedKind::Dense(module) => task.build_profile(module, limits, indices, None, true)?,
+            ResolvedKind::Lfm3(module) => module.build_profile(
+                task.options, limits, indices, crate::models::lfm3::CacheProfile::FixedWithResiduals,
+            )?,
+            _ => return Err(MobiusError::InvalidArgument(
+                "this decoder cannot build fixed attention. Use the standard cache profile for this topology".into(),
+            )),
+        };
+        Ok((self.finish_decoder(model)?, edges))
+    }
+
+    fn finish_decoder(&self, mut built: BuiltModel) -> Result<BuiltModel> {
         if !self.graph_name.is_empty() {
             built.graph.name = self.graph_name.clone();
         }
@@ -987,6 +1153,14 @@ fn resolve_header_topology(
             index, arch, options,
         )?)));
     }
+    if matches!(
+        index.metadata.get("general.architecture"),
+        Some(GgufMetadataValue::String("nemochonk"))
+    ) {
+        return wrap(ResolvedKind::NemoChonk(Box::new(nemochonk::resolve(
+            index, options,
+        )?)));
+    }
     if let Some(GgufMetadataValue::String(arch)) = index.metadata.get("general.architecture")
         && rwkv::supports(arch)
     {
@@ -1178,290 +1352,7 @@ fn resolve_dense(
         )),
     }
 }
-/// Small source segments for the caller's existing framed identity digest.
-pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
-    vec![
-        ("gguf/mod.rs", include_bytes!("mod.rs")),
-        ("gguf/mmproj.rs", include_bytes!("mmproj.rs")),
-        (
-            "gguf/package_functions.rs",
-            include_bytes!("package_functions.rs"),
-        ),
-        ("gguf/source_values.rs", include_bytes!("source_values.rs")),
-        ("gguf/gpt2.rs", include_bytes!("gpt2.rs")),
-        ("gguf/gptneox.rs", include_bytes!("gptneox.rs")),
-        ("gguf/internlm2.rs", include_bytes!("internlm2.rs")),
-        ("gguf/orion.rs", include_bytes!("orion.rs")),
-        ("gguf/linear_rope.rs", include_bytes!("linear_rope.rs")),
-        ("gguf/gemma4.rs", include_bytes!("gemma4.rs")),
-        ("models/gemma4.rs", include_bytes!("../models/gemma4.rs")),
-        ("gguf/lfm3.rs", include_bytes!("lfm3.rs")),
-        ("models/lfm3.rs", include_bytes!("../models/lfm3.rs")),
-        ("gguf/qwen35.rs", include_bytes!("qwen35.rs")),
-        ("gguf/qwen2moe.rs", include_bytes!("qwen2moe.rs")),
-        ("gguf/minicpm5_moe.rs", include_bytes!("minicpm5_moe.rs")),
-        ("gguf/deepseek2.rs", include_bytes!("deepseek2.rs")),
-        ("gguf/encoder.rs", include_bytes!("encoder.rs")),
-        ("models/encoder.rs", include_bytes!("../models/encoder.rs")),
-        ("gguf/rwkv.rs", include_bytes!("rwkv.rs")),
-        ("models/rwkv.rs", include_bytes!("../models/rwkv.rs")),
-        ("gguf/dsa_mhc.rs", include_bytes!("dsa_mhc.rs")),
-        ("models/dsa_mhc.rs", include_bytes!("../models/dsa_mhc.rs")),
-        ("gguf/wavtokenizer.rs", include_bytes!("wavtokenizer.rs")),
-        (
-            "models/wavtokenizer.rs",
-            include_bytes!("../models/wavtokenizer.rs"),
-        ),
-        ("gguf/audio_mmproj.rs", include_bytes!("audio_mmproj.rs")),
-        (
-            "models/audio_mmproj.rs",
-            include_bytes!("../models/audio_mmproj.rs"),
-        ),
-        ("gguf/modern_dense.rs", include_bytes!("modern_dense.rs")),
-        ("gguf/modern_hybrid.rs", include_bytes!("modern_hybrid.rs")),
-        ("gguf/modern_moe.rs", include_bytes!("modern_moe.rs")),
-        (
-            "models/sequential_hybrid.rs",
-            include_bytes!("../models/sequential_hybrid.rs"),
-        ),
-        (
-            "models/state_ports.rs",
-            include_bytes!("../models/state_ports.rs"),
-        ),
-        (
-            "nn/learned_position.rs",
-            include_bytes!("../nn/learned_position.rs"),
-        ),
-        ("gguf/dense.rs", include_bytes!("dense.rs")),
-        ("gguf/command_r.rs", include_bytes!("command_r.rs")),
-        ("gguf/mpt.rs", include_bytes!("mpt.rs")),
-        ("gguf/arcee.rs", include_bytes!("arcee.rs")),
-        ("gguf/deci.rs", include_bytes!("deci.rs")),
-        ("gguf/jais2.rs", include_bytes!("jais2.rs")),
-        ("gguf/granite.rs", include_bytes!("granite.rs")),
-        ("gguf/minicpm.rs", include_bytes!("minicpm.rs")),
-        ("gguf/scaled_dense.rs", include_bytes!("scaled_dense.rs")),
-        ("gguf/exaone.rs", include_bytes!("exaone.rs")),
-        ("gguf/gemma2.rs", include_bytes!("gemma2.rs")),
-        ("gguf/companion.rs", include_bytes!("companion.rs")),
-        (
-            "gguf/gemma2_companion.rs",
-            include_bytes!("gemma2_companion.rs"),
-        ),
-        ("nn/softcap.rs", include_bytes!("../nn/softcap.rs")),
-        ("gguf/starcoder.rs", include_bytes!("starcoder.rs")),
-        ("gguf/starcoder2.rs", include_bytes!("starcoder2.rs")),
-        ("gguf/stablelm.rs", include_bytes!("stablelm.rs")),
-        ("gguf/olmo.rs", include_bytes!("olmo.rs")),
-        ("gguf/olmo2.rs", include_bytes!("olmo2.rs")),
-        ("gguf/olmoe.rs", include_bytes!("olmoe.rs")),
-        ("gguf/projection.rs", include_bytes!("projection.rs")),
-        (
-            "nn/head_layer_norm.rs",
-            include_bytes!("../nn/head_layer_norm.rs"),
-        ),
-        ("gguf/phi2.rs", include_bytes!("phi2.rs")),
-        ("gguf/phi3.rs", include_bytes!("phi3.rs")),
-        ("gguf/qwen.rs", include_bytes!("qwen.rs")),
-        ("nn/projection.rs", include_bytes!("../nn/projection.rs")),
-        (
-            "nn/attention_window.rs",
-            include_bytes!("../nn/attention_window.rs"),
-        ),
-        (
-            "nn/linear_distance_bias.rs",
-            include_bytes!("../nn/linear_distance_bias.rs"),
-        ),
-        ("models/mod.rs", include_bytes!("../models/mod.rs")),
-        (
-            "models/decision.rs",
-            include_bytes!("../models/decision.rs"),
-        ),
-        ("models/dense.rs", include_bytes!("../models/dense.rs")),
-        ("gguf/decision.rs", include_bytes!("decision.rs")),
-        ("builder.rs", include_bytes!("../builder.rs")),
-        ("nn.rs", include_bytes!("../nn.rs")),
-        (
-            "nn/indexed_sparse_attention.rs",
-            include_bytes!("../nn/indexed_sparse_attention.rs"),
-        ),
-        ("nn/mamba1.rs", include_bytes!("../nn/mamba1.rs")),
-        ("nn/mamba2.rs", include_bytes!("../nn/mamba2.rs")),
-        ("nn/routed.rs", include_bytes!("../nn/routed.rs")),
-        ("component.rs", include_bytes!("../component.rs")),
-        (
-            "models/embedding.rs",
-            include_bytes!("../models/embedding.rs"),
-        ),
-        ("gguf/qwen4exp.rs", include_bytes!("qwen4exp.rs")),
-        (
-            "gguf/qwen4exp_facts.rs",
-            include_bytes!("qwen4exp_facts.rs"),
-        ),
-        ("models/decoder.rs", include_bytes!("../models/decoder.rs")),
-        ("models/hybrid.rs", include_bytes!("../models/hybrid.rs")),
-        (
-            "models/hybrid_causal.rs",
-            include_bytes!("../models/hybrid_causal.rs"),
-        ),
-        (
-            "models/hybrid_mtp.rs",
-            include_bytes!("../models/hybrid_mtp.rs"),
-        ),
-        ("nn/ngram.rs", include_bytes!("../nn/ngram.rs")),
-        (
-            "nn/conditioned_ngram.rs",
-            include_bytes!("../nn/conditioned_ngram.rs"),
-        ),
-        ("nn/stateful.rs", include_bytes!("../nn/stateful.rs")),
-        (
-            "nn/stream_residual.rs",
-            include_bytes!("../nn/stream_residual.rs"),
-        ),
-        (
-            "nn/projection_views.rs",
-            include_bytes!("../nn/projection_views.rs"),
-        ),
-        ("nn/gated_delta.rs", include_bytes!("../nn/gated_delta.rs")),
-        (
-            "nn/gated_delta_mixer.rs",
-            include_bytes!("../nn/gated_delta_mixer.rs"),
-        ),
-        (
-            "nn/routed_shared.rs",
-            include_bytes!("../nn/routed_shared.rs"),
-        ),
-        (
-            "nn/compression_groups.rs",
-            include_bytes!("../nn/compression_groups.rs"),
-        ),
-        (
-            "nn/compression_boundaries.rs",
-            include_bytes!("../nn/compression_boundaries.rs"),
-        ),
-        (
-            "nn/pooled_key_indexer.rs",
-            include_bytes!("../nn/pooled_key_indexer.rs"),
-        ),
-        (
-            "nn/grouped_selection.rs",
-            include_bytes!("../nn/grouped_selection.rs"),
-        ),
-        (
-            "nn/rank_to_physical.rs",
-            include_bytes!("../nn/rank_to_physical.rs"),
-        ),
-    ]
-}
-
 /// Stateless vision frontend; not a decoder or complete chat package.
 pub mod clip;
 
 mod qwen4exp;
-
-#[cfg(test)]
-mod compiler_identity_tests {
-    use super::*;
-    use std::collections::BTreeSet;
-    use std::path::{Path, PathBuf};
-
-    fn collect_rs_files(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
-        for entry in std::fs::read_dir(dir).expect("read mobius src directory") {
-            let path = entry.expect("read dir entry").path();
-            if path.is_dir() {
-                collect_rs_files(root, &path, out);
-            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-                let rel = path
-                    .strip_prefix(root)
-                    .expect("path under src root")
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                out.insert(rel);
-            }
-        }
-    }
-
-    #[test]
-    fn compiler_source_inputs_covers_all_gguf_decoder_sources() {
-        let src_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut all_sources = BTreeSet::new();
-        collect_rs_files(&src_root, &src_root, &mut all_sources);
-
-        let mut covered = BTreeSet::new();
-        for (label, bytes) in compiler_source_inputs() {
-            assert!(
-                covered.insert(label.to_owned()),
-                "duplicate compiler_source_inputs label {label:?}; remove duplicate entry"
-            );
-            let expected = std::fs::read(src_root.join(label))
-                .unwrap_or_else(|e| panic!("read src/{label}: {e}"));
-            assert_eq!(
-                bytes,
-                expected.as_slice(),
-                "compiler_source_inputs entry {label:?} embeds bytes that do not match src/{label}"
-            );
-        }
-        for (label, bytes) in crate::compiler_source_inputs() {
-            let rel = label
-                .strip_prefix("mobius/")
-                .expect("crate compiler_source_inputs labels start with mobius/");
-            assert!(
-                covered.insert(rel.to_owned()),
-                "duplicate crate compiler_source_inputs label {label:?}"
-            );
-            let expected =
-                std::fs::read(src_root.join(rel)).unwrap_or_else(|e| panic!("read src/{rel}: {e}"));
-            assert_eq!(
-                bytes,
-                expected.as_slice(),
-                "crate compiler_source_inputs entry {label:?} embeds bytes that do not match src/{rel}"
-            );
-        }
-
-        // Files outside the main text-decoder GGUF pipeline (separate sidecars,
-        // vision/audio frontends, transitional regression oracle, and unit tests).
-        const NON_TEXT_DECODER_SOURCES: &[&str] = &[
-            "gguf/audio_codec.rs",
-            "gguf/causal_audio.rs",
-            "gguf/clip.rs",
-            "gguf/depthformer.rs",
-            "gguf/dflash.rs",
-            "gguf/eagle3.rs",
-            "gguf/omni.rs",
-            "graph_recipe.rs",
-            "graph_recipe/catalog.rs",
-            "graph_recipe/gguf_facts.rs",
-            "graph_recipe/metadata.rs",
-            "graph_recipe/recipe_tests.rs",
-            "models/audio_codec.rs",
-            "models/causal_audio.rs",
-            "models/causal_stack.rs",
-            "models/clip.rs",
-            "models/dense/position_history_tests.rs",
-            "models/depthformer.rs",
-            "models/dflash2.rs",
-            "models/eagle3.rs",
-        ];
-
-        for &exempt in NON_TEXT_DECODER_SOURCES {
-            assert!(
-                all_sources.contains(exempt),
-                "stale NON_TEXT_DECODER_SOURCES entry {exempt:?}; remove deleted file from allowlist"
-            );
-            assert!(
-                !covered.contains(exempt),
-                "file {exempt:?} is in both compiler_source_inputs() and NON_TEXT_DECODER_SOURCES"
-            );
-        }
-
-        let exempt_set: BTreeSet<&str> = NON_TEXT_DECODER_SOURCES.iter().copied().collect();
-        let uncovered: Vec<&String> = all_sources
-            .iter()
-            .filter(|rel| !covered.contains(rel.as_str()) && !exempt_set.contains(rel.as_str()))
-            .collect();
-        assert!(
-            uncovered.is_empty(),
-            "GGUF decoder source file(s) missing from gguf::compiler_source_inputs(): {uncovered:?}; add them so prepared GGUF cache digests invalidate on compiler changes"
-        );
-    }
-}

@@ -951,6 +951,247 @@ fn dynamic_slice_shape_propagates_directly_to_unsqueeze_and_comparison() {
     assert_eq!(outputs[0].as_bytes(), &[1, 1, 0, 1, 0, 0]);
 }
 
+#[cfg(feature = "cuda")]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires a CUDA device")]
+#[test]
+fn cuda_dynamic_decomposed_silu_executes_and_round_trips_portably() {
+    check_cuda_dynamic_decomposed_silu(17, "basic", DataType::Float16);
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        check_cuda_dynamic_decomposed_silu(24, "all", dtype);
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires a CUDA device")]
+#[test]
+fn cuda_decomposed_silu_uses_the_folded_nbits_bias_output() {
+    const K: usize = 32;
+    const N: usize = 8;
+    let dtype = DataType::Float16;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 17);
+    graph.set_opset_import("com.microsoft", 1);
+    let x = input(&mut graph, "x", dtype, &[1, K]);
+    let init = |graph: &mut Graph, name, dtype, shape: &[usize], bytes| {
+        let value = graph.create_named_value(name, dtype, static_shape(shape.iter().copied()));
+        graph.set_initializer(
+            value,
+            WeightRef::Inline(TensorData::from_raw(dtype, shape.to_vec(), bytes).into()),
+        );
+        value
+    };
+    let half_bytes = |value, count| half::f16::from_f32(value).to_le_bytes().repeat(count);
+    let packed = init(
+        &mut graph,
+        "packed",
+        DataType::Uint8,
+        &[N, 1, 16],
+        vec![0x99; N * 16],
+    );
+    let scales = init(&mut graph, "scales", dtype, &[N, 1], half_bytes(0.125, N));
+    let bias = init(&mut graph, "bias", dtype, &[N], half_bytes(-1.625, N));
+    let mm = graph.create_value(dtype, static_shape([1, N]));
+    let sum = graph.create_value(dtype, static_shape([1, N]));
+    let sig = graph.create_value(dtype, static_shape([1, N]));
+    let y = graph.create_named_value("y", dtype, static_shape([1, N]));
+    let mut projection = Node::new(
+        NodeId(0),
+        "MatMulNBits",
+        vec![Some(x), Some(packed), Some(scales)],
+        vec![mm],
+    )
+    .with_domain("com.microsoft");
+    for (name, value) in [
+        ("K", K as i64),
+        ("N", N as i64),
+        ("bits", 4),
+        ("block_size", 32),
+    ] {
+        projection
+            .attributes
+            .insert(name.into(), Attribute::Int(value));
+    }
+    graph.insert_node(projection);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(mm), Some(bias)],
+        vec![sum],
+    ));
+    graph.insert_node(Node::new(NodeId(0), "Sigmoid", vec![Some(sum)], vec![sig]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(sum), Some(sig)],
+        vec![y],
+    ));
+    graph.add_output(y);
+
+    let ep =
+        Arc::new(nxrt_ep_cuda::CudaExecutionProvider::initialized(0).expect("initialize CUDA"));
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
+        .execution_provider(ep)
+        .runtime_policy(nxrt_session::SessionRuntimePolicy::default().with_require_cuda(true))
+        .build()
+        .unwrap();
+    let graph = session.graph();
+    assert_eq!(graph.num_nodes(), 2);
+    let y = graph.outputs()[0];
+    let silu = graph.node(graph.value(y).producer().unwrap());
+    assert_eq!(silu.op_type, "DecomposedSilu");
+    let folded = graph.node(graph.value(silu.inputs()[0].unwrap()).producer().unwrap());
+    assert_eq!(folded.op_type, "MatMulNBits");
+    assert_eq!(folded.inputs()[5], Some(bias));
+
+    // Implicit zero point is 8, so the projection is exactly 0.125 and its
+    // biased output is -1.5. The narrow Sigmoid store distinguishes 0xb460
+    // from the single-rounding SiLU result 0xb461.
+    let x = Tensor::from_raw(dtype, vec![1, K], &half_bytes(0.03125, K)).unwrap();
+    let result = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(result[0].shape, [1, N]);
+    assert_eq!(result[0].as_bytes(), [0x60, 0xb4].repeat(N));
+}
+
+#[cfg(feature = "cuda")]
+fn check_cuda_dynamic_decomposed_silu(opset: u64, optimization: &str, dtype: DataType) {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", opset);
+    let data = input(&mut graph, "data", dtype, &[4]);
+    let end = input(&mut graph, "end", DataType::Int64, &[1]);
+    let start = i64_init(&mut graph, "start", &[1], &[0]);
+    let length = graph.intern_symbol("sliced_length");
+    let sliced = graph.create_value(dtype, vec![length.into()]);
+    let sigmoid = graph.create_value(dtype, vec![length.into()]);
+    let y = graph.create_named_value("y", dtype, vec![length.into()]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Slice",
+        vec![Some(data), Some(start), Some(end)],
+        vec![sliced],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Sigmoid",
+        vec![Some(sliced)],
+        vec![sigmoid],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(sliced), Some(sigmoid)],
+        vec![y],
+    ));
+    graph.add_output(y);
+    let bytes = encode_model(&Model::new(&graph)).unwrap();
+    let ep = std::sync::Arc::new(
+        nxrt_ep_cuda::CudaExecutionProvider::initialized(0).expect("initialize CUDA"),
+    );
+    let cuda = || {
+        InferenceSession::builder()
+            .execution_provider(ep.clone())
+            .option("optimization", optimization)
+            .runtime_policy(nxrt_session::SessionRuntimePolicy::default().with_require_cuda(true))
+    };
+    let mut fused = cuda().model_bytes(bytes.clone()).build().unwrap();
+    let domain = "pkg.nxrt._private.cuda";
+    assert!(
+        fused
+            .graph()
+            .nodes()
+            .values()
+            .any(|node| { node.domain() == domain && node.op_type == "DecomposedSilu" })
+    );
+
+    let path = std::env::temp_dir().join(format!(
+        "nxrt_cuda_decomposed_silu_{opset}_{dtype:?}_{}.onnx",
+        std::process::id()
+    ));
+    let already_rewritten = cuda()
+        .model_graph(
+            fused.graph().clone(),
+            std::sync::Arc::new(nxrt_loader::WeightStore::new()),
+        )
+        .option("ep.context_enable", "1")
+        .option("ep.context_file_path", path.to_str().unwrap())
+        .build()
+        .unwrap();
+    let error = already_rewritten
+        .export_ep_context(std::path::Path::new("source.onnx"), &[])
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("requires a runtime-only artifact")
+    );
+    assert!(!path.exists());
+
+    let mut portable = cuda()
+        .model_bytes(bytes)
+        .option("ep.context_enable", "1")
+        .option("ep.context_file_path", path.to_str().unwrap())
+        .build()
+        .unwrap();
+    let exported = portable
+        .export_ep_context(std::path::Path::new("source.onnx"), &[])
+        .unwrap();
+    let exported_graph =
+        nxrt_loader::load_model(&exported, &nxrt_loader::OnnxLoadLimits::default()).unwrap();
+    assert!(
+        exported_graph
+            .nodes()
+            .values()
+            .all(|node| node.is_default_domain())
+    );
+    assert!(!exported_graph.opset_imports().contains_key(domain));
+    for op in ["Sigmoid", "Mul"] {
+        assert!(
+            exported_graph
+                .nodes()
+                .values()
+                .any(|node| node.op_type == op)
+        );
+    }
+    drop(exported_graph);
+    let reloaded = std::fs::read(&exported).unwrap();
+    std::fs::remove_file(exported).unwrap();
+    let mut reloaded = cuda().model_bytes(reloaded).build().unwrap();
+    assert!(
+        reloaded
+            .graph()
+            .nodes()
+            .values()
+            .any(|node| { node.domain() == domain && node.op_type == "DecomposedSilu" })
+    );
+    assert!(
+        portable
+            .graph()
+            .nodes()
+            .values()
+            .all(|node| node.domain() != domain)
+    );
+
+    let (data, distinguishing) = match dtype {
+        DataType::Float16 => ([0, 0xbe, 0, 0x40, 0, 0xbc, 0, 0x3c], [0x60, 0xb4]),
+        DataType::BFloat16 => ([0x10, 0xc1, 0, 0x40, 0x80, 0xbf, 0x80, 0x3f], [0x91, 0xba]),
+        _ => unreachable!(),
+    };
+    let data = Tensor::from_raw(dtype, vec![4], &data).unwrap();
+    for len in [2, 4] {
+        let end = Tensor::from_i64(&[1], &[len as i64]).unwrap();
+        let inputs = [("data", &data), ("end", &end)];
+        let output = fused.run(&inputs).unwrap();
+        let expected = portable.run(&inputs).unwrap();
+        let round_trip = reloaded.run(&inputs).unwrap();
+        assert_eq!(output[0].shape, [len]);
+        assert_eq!(round_trip[0].shape, [len]);
+        assert_eq!(expected[0].shape, [len]);
+        assert_eq!(&expected[0].as_bytes()[..2], &distinguishing);
+        assert_eq!(output[0].as_bytes(), expected[0].as_bytes());
+        assert_eq!(round_trip[0].as_bytes(), expected[0].as_bytes());
+    }
+}
+
 #[test]
 fn dynamic_slice_shape_propagates_through_movement_and_broadcast_chain() {
     let mut g = Graph::new();
@@ -2094,6 +2335,113 @@ fn symbol_conflict_across_inputs_is_rejected() {
     let out = session.run(&[("A", &a_ok), ("B", &b_ok)]).expect("run");
     assert_close(&out[0].to_vec_f32(), &[3.0; 8]);
     assert_eq!(out[0].shape, vec![2, 4]);
+}
+
+#[test]
+fn contrib_causal_conv_uses_runtime_bound_history() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 18);
+    g.set_opset_import("com.microsoft", 1);
+    let kernel = g.intern_symbol("kernel_width");
+    let history = g.intern_symbol("history_width");
+    let x = input(&mut g, "x", DataType::Float32, &[1, 3, 1]);
+    let weight = input_shaped(
+        &mut g,
+        "weight",
+        DataType::Float32,
+        vec![3.into(), 1.into(), Dim::Symbolic(kernel)],
+    );
+    let past = input_shaped(
+        &mut g,
+        "past",
+        DataType::Float32,
+        vec![1.into(), 3.into(), Dim::Symbolic(history)],
+    );
+    let y = g.create_named_value("y", DataType::Float32, static_shape([1, 3, 1]));
+    let present = g.create_named_value("present", DataType::Float32, Shape::new());
+    g.mark_value_shape_unknown(present);
+    let mut conv = Node::new(
+        NodeId(0),
+        "CausalConvWithState",
+        vec![Some(x), Some(weight), None, Some(past)],
+        vec![y, present],
+    );
+    conv.set_domain("com.microsoft");
+    g.insert_node(conv);
+    g.set_outputs(vec![y, present]);
+
+    let mut session = InferenceSession::from_graph(g).expect("build native causal convolution");
+    let x = Tensor::from_f32(&[1, 3, 1], &[10.0, 20.0, 30.0]).unwrap();
+    for (history, previous, expected_y, expected_present) in [
+        (
+            2,
+            &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0][..],
+            [13.0, 32.0, 78.0],
+            &[2.0, 10.0, 8.0, 20.0, 32.0, 30.0][..],
+        ),
+        (
+            1,
+            &[1.0, 4.0, 16.0][..],
+            [11.0, 24.0, 46.0],
+            &[10.0, 20.0, 30.0][..],
+        ),
+    ] {
+        let weight = Tensor::from_f32(&[3, 1, history + 1], &vec![1.0; 3 * (history + 1)]).unwrap();
+        let past = Tensor::from_f32(&[1, 3, history], previous).unwrap();
+        let outputs = session
+            .run(&[("x", &x), ("weight", &weight), ("past", &past)])
+            .expect("size present state from runtime-bound history");
+        assert_eq!(outputs[0].to_vec_f32(), expected_y);
+        assert_eq!(outputs[1].shape, [1, 3, history]);
+        assert_eq!(outputs[1].to_vec_f32(), expected_present);
+    }
+    assert_eq!(
+        session.graph().value(present).tensor_shape(),
+        Some(&vec![1.into(), 3.into(), Dim::Symbolic(history)]),
+        "present state must use the runtime-bound past history symbol"
+    );
+}
+
+#[test]
+fn contrib_causal_conv_infers_named_carry_from_unranked_past_dtype() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 18);
+    g.set_opset_import("com.microsoft", 1);
+    let x = input(&mut g, "x", DataType::Float16, &[1, 3, 1]);
+    let weight = input(&mut g, "weight", DataType::Float16, &[3, 1, 3]);
+    let past = input(&mut g, "past", DataType::Float32, &[]);
+    g.mark_value_shape_unknown(past);
+    let y = g.create_named_value("y", DataType::Float16, static_shape([1, 3, 1]));
+    let present = g.create_named_value("present", DataType::Undefined, Shape::new());
+    g.mark_value_shape_unknown(present);
+    let mut conv = Node::new(
+        NodeId(0),
+        "CausalConvWithState",
+        vec![Some(x), Some(weight), None, Some(past)],
+        vec![y, present],
+    );
+    conv.set_domain("com.microsoft");
+    g.insert_node(conv);
+    g.set_outputs(vec![y, present]);
+
+    let mut session = InferenceSession::from_graph(g).expect("build native causal convolution");
+    assert!(session.graph().value(past).tensor_shape().is_none());
+    let fp16 = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|&value| half::f16::from_f32(value).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let x = Tensor::from_raw(DataType::Float16, vec![1, 3, 1], &fp16(&[10., 20., 30.])).unwrap();
+    let weight = Tensor::from_raw(DataType::Float16, vec![3, 1, 3], &fp16(&[1.; 9])).unwrap();
+    let past = Tensor::from_f32(&[1, 3, 2], &[1., 2., 4., 8., 16., 32.]).unwrap();
+    let outputs = session
+        .run(&[("x", &x), ("weight", &weight), ("past", &past)])
+        .expect("allocate the named FP32 carry without a declared output type");
+    assert_eq!(outputs[0].as_bytes(), fp16(&[13., 32., 78.]));
+    assert_eq!(outputs[1].dtype, DataType::Float32);
+    assert_eq!(outputs[1].shape, [1, 3, 2]);
+    assert_eq!(outputs[1].to_vec_f32(), [2., 10., 8., 20., 32., 30.]);
 }
 
 /// A registered op whose declared output shape carries an unbound symbol can be

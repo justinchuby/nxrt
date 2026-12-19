@@ -82,6 +82,7 @@ compile_error!(
 );
 
 pub mod arch;
+mod bench_tuning;
 pub mod blas;
 pub mod capture;
 pub mod cudnn;
@@ -107,10 +108,13 @@ pub mod prefill_double_buffer;
 pub mod route_residency;
 pub mod weight_paging;
 
+pub(crate) const CUDA_DOMAIN: &str = "pkg.nxrt._private.cuda";
+
 pub use capture::{require_subgraph_graph_capturable, subgraph_graph_capturable};
 pub use cufft::{CufftPlanCacheStats, cufft_plan_cache_stats};
 pub use dynamic_library::set_wheel_search_paths;
 pub use kernels::PACKED_GROUPED_CAPTURE_ERROR_ROUTE;
+pub use kernels::Q8_CAPTURE_ERROR_ARITHMETIC;
 pub use kernels::attention::AttentionKernel;
 pub use kernels::block_quantized_moe::{
     AdmittedBlockQuantizedMoeBanks, BlockQuantizedMoeBank, BlockQuantizedMoeBankIdentity,
@@ -180,6 +184,7 @@ pub use weight_paging::{
     weight_paging_key_trace, zero_copy_hybrid_from_env,
 };
 
+pub use kernels::device_argmax::device_argmax_binding_bytes;
 pub use nxrt_ep_api::RawDeviceAllocationSiteStats as CudaRawAllocationSiteStats;
 pub use nxrt_ep_api::offload::device_argmax_scratch_words;
 pub use runtime::{CudaAllocationCounts, CudaGraphExecutionCounts, CudaRuntime};
