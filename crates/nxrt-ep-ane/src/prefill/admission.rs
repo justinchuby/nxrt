@@ -260,7 +260,7 @@ impl Profile {
             return None;
         }
         Some(Arc::new(move |graph, source, replacement| {
-            packed::candidate(graph, source)
+            packed::prefill_candidate(graph, source)
                 && self.can_accelerate_group(graph, source)
                 && !self.candidate(graph, replacement)
         }))
@@ -652,6 +652,49 @@ mod tests {
         assert!(p.workload_prefill_tile(&graph, &[long], nz(129)).is_err());
         p.max_program_bytes = 1;
         assert_eq!(p.workload_prefill_tile(&graph, &[long], cap)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn biased_linear_prefill_preserves_bias_and_declines_other_arithmetic() -> Result<()> {
+        let (mut g, id) = linear_graph();
+        bind_linear(&mut g, id);
+        let bias = g.create_named_value("bias", DataType::Float32, nxrt_ir::static_shape([1024]));
+        let mut ports = g.node(id).inputs().to_vec();
+        ports.push(Some(bias));
+        g.set_node_inputs(id, ports);
+        let mut op = g.node(id).clone();
+        op.attributes.insert(
+            "activation_arithmetic".into(),
+            Attribute::String(b"float32".to_vec()),
+        );
+        op.attributes
+            .insert("block_layout_version".into(), Attribute::Int(1));
+        let p = Profile {
+            linear_prefill: true,
+            ..super::super::tests::profile()
+        };
+        assert!(p.candidate(&g, &op));
+        assert!(!packed::candidate(&g, &op));
+        let region = Region::from_graph(&g, &op, 128).unwrap();
+        assert!(p.select(&op, &region));
+        assert_eq!(region.staged_width(&op), region.k);
+        assert!(!p.select(&op, &Region::from_graph(&g, &op, 1).unwrap()));
+        assert!(
+            Region::parse(&op, &[vec![128, 1024], vec![1024, 32, 18], vec![1, 1024]]).is_none()
+        );
+        op.attributes
+            .insert("epilogue".into(), Attribute::String(b"gelu_tanh".to_vec()));
+        assert!(Region::from_graph(&g, &op, 128).is_none());
+        op.attributes.remove("epilogue");
+        op.attributes
+            .insert("block_layout_version".into(), Attribute::Int(2));
+        assert!(Region::from_graph(&g, &op, 128).is_none());
+        op.attributes.insert(
+            "activation_arithmetic".into(),
+            Attribute::String(b"q8_0".to_vec()),
+        );
+        assert!(Region::from_graph(&g, &op, 128).is_none());
         Ok(())
     }
 

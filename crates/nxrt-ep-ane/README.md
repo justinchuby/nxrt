@@ -202,8 +202,10 @@ procedures increase compilation work on a cache miss.
 ### Standalone projection prefill
 
 Enable `Profile::linear_prefill` (probe flag `--ane-linear`) to include
-bias-free Float32 `BlockQuantizedMatMul` nodes with an immutable packed
-bank. The EP uses the same geometry and resident-weight budget for offers
+Float32 `BlockQuantizedMatMul` nodes with an immutable packed bank and
+optional Float32 vector bias. The EP applies bias while publishing valid
+rows from the output IOSurface, avoiding a separate pass over the output.
+Fused activation epilogues remain on the host. The EP uses the same geometry and resident-weight budget for offers
 and concrete dispatch. Both feature dimensions must fit the 8192-channel
 limit used by the lowering, with full blocks along K. A single row stays
 on the host or configured packed target. A small multi-row input can
