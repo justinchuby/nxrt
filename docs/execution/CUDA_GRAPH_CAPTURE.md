@@ -27,9 +27,10 @@ continues without capture on the selected provider.
 ## Fixed-capacity attention
 
 A KV cache can keep the same physical capacity while its valid prefix grows.
-On the supported capacity-form CUDA `Attention` path, the kernel finds the
-valid prefix from the attention mask on the device. It does not need the
-past-KV input's shape to shrink or grow with the prefix.
+On the supported capacity-form CUDA paths for `Attention` and its private
+`StorageAttention` lowering (used for FP16 KV), the kernel can find the valid
+prefix from the attention mask on the device. The past-KV input shape does
+not have to change as the prefix grows.
 
 Before capture, the executor can resolve the present-KV shape from the
 matching past-KV binding. The capacity must already be pinned, and each
@@ -39,12 +40,13 @@ have to accept subshapes. This keeps eligible attention layers in the captured
 region instead of making them eager simply because their output shape was
 unresolved. Kernel warmup and the other capture checks still apply.
 
-CUDA `StorageAttention` with narrow KV storage still needs logical-length KV
-bindings and runs eagerly. If an attention layer splits the graph, look for
+FP16 KV storage does not by itself prevent capture. If an attention layer
+splits the graph, look for
 “data-dependent output shape was unresolved before capture” in the segment
 log. Check the cache and mask bindings before treating the seam as a kernel
 limitation. See the [fixed-capacity capture change](https://github.com/justinchuby/nxrt/pull/3881)
-for the original regression and hardware results.
+and the [FP16 KV capture fix](https://github.com/justinchuby/nxrt/pull/4034)
+for the hardware validation.
 
 ## Replay lifetime
 
