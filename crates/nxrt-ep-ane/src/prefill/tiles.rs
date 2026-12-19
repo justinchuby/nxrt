@@ -71,7 +71,7 @@ pub(super) fn procedure_widths(tile: usize, decode: bool) -> impl Iterator<Item 
 }
 
 const SLOTS: usize = PREFILL_PROCEDURES + 1; // optional single-row decode
-type Counts = [usize; SLOTS];
+pub(super) type Counts = [usize; SLOTS];
 
 // Starting with full tiles, replacing one with width w spends tile - w
 // rows of slack. Enumerate counts, never permutations or individual calls.
@@ -134,10 +134,25 @@ fn options(
 }
 
 pub(super) fn schedule(rows: usize, tile: usize, decode: bool) -> (Counts, usize) {
-    let mut best = ([0; SLOTS], usize::MAX);
+    let (counts, padding, _) = schedule_by(rows, tile, decode, |_| 0);
+    (counts, padding)
+}
+
+/// Keep launch count and padding optimal. Among ties prefer more
+/// overlappable work, then the original widest-first ordering.
+pub(super) fn schedule_by(
+    rows: usize,
+    tile: usize,
+    decode: bool,
+    overlap: impl Fn(Counts) -> u128,
+) -> (Counts, usize, u128) {
+    let mut best = ([0; SLOTS], usize::MAX, 0);
     options(rows, tile, decode, true, |counts, padding| {
-        if padding < best.1 || (padding == best.1 && counts > best.0) {
-            best = (counts, padding);
+        if padding <= best.1 {
+            let score = overlap(counts);
+            if padding < best.1 || (score, counts) > (best.2, best.0) {
+                best = (counts, padding, score);
+            }
         }
     });
     best
