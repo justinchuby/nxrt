@@ -7,7 +7,10 @@ use nxrt_ep_api::abi::{
     PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition, PluginPartitionArtifact,
     StrictDevicePluginSpec, amdgpu_plugin::discover_amdgpu_plugin_library,
 };
-use nxrt_ir::{Attribute, DataType, DeviceType, Dim, Graph, Node, NodeId, SymbolId};
+use nxrt_ir::{
+    Attribute, DataType, DeviceType, Dim, Graph, Node, NodeId, SymbolId, TensorData, ValueId,
+    WeightRef,
+};
 use nxrt_session::{DevicePreference, InferenceSession, PluginExecutionProvider, Tensor};
 
 fn graph(
@@ -87,6 +90,269 @@ fn symbolic_rocm_spec() -> Result<StrictDevicePluginSpec, Box<dyn std::error::Er
             PluginDeviceGeometry::Symbolic,
         )
     }?)
+}
+
+fn cast_port(graph: &mut Graph, source: ValueId, target: ValueId) {
+    let dtype = graph.value(target).dtype();
+    let mut node = Node::new(NodeId(0), "Cast", vec![Some(source)], vec![target]);
+    node.attributes
+        .insert("to".into(), Attribute::Int(i64::from(dtype.to_onnx())));
+    graph.insert_node(node);
+}
+
+fn half_cache_graph(key: usize, value: usize) -> (Graph, [SymbolId; 3], ValueId) {
+    let (mut g, symbols) = graph(1, 2, 1, key, value, 0.17);
+    let attn = g.nodes().values().next().unwrap().id();
+    let [q, k, v, pk, pv] = <[ValueId; 5]>::try_from(g.inputs()).unwrap();
+    let [y, nk, nv] = <[ValueId; 3]>::try_from(g.outputs()).unwrap();
+    let shaped =
+        |g: &mut Graph, original, dtype| g.create_value(dtype, g.value(original).shape().to_vec());
+    let bias = g.create_named_value("q_bias", DataType::Float32, vec![1.into()]);
+    g.set_initializer(
+        bias,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![1],
+            vec![0; 4],
+        ))),
+    );
+    let q_bias = shaped(&mut g, q, DataType::Float32);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(q), Some(bias)],
+        vec![q_bias],
+    ));
+    let kh = g.create_named_value(
+        "half_current_k",
+        DataType::Float16,
+        g.value(k).shape().to_vec(),
+    );
+    let vh = shaped(&mut g, v, DataType::Float16);
+    let kf = shaped(&mut g, k, DataType::Float32);
+    let vf = shaped(&mut g, v, DataType::Float32);
+    for (from, to) in [(k, kh), (kh, kf), (v, vh), (vh, vf)] {
+        cast_port(&mut g, from, to);
+    }
+    let pk_shape = g.value(pk).shape().to_vec();
+    let pv_shape = g.value(pv).shape().to_vec();
+    let pk_half = g.create_named_value("half_past_k", DataType::Float16, pk_shape);
+    let pv_half = g.create_named_value("half_past_v", DataType::Float16, pv_shape);
+    g.set_inputs(vec![q, k, v, pk_half, pv_half]);
+    cast_port(&mut g, pk_half, pk);
+    cast_port(&mut g, pv_half, pv);
+    g.set_node_inputs(
+        attn,
+        vec![Some(q_bias), Some(kf), Some(vf), None, Some(pk), Some(pv)],
+    );
+    let nk_shape = g.value(nk).shape().to_vec();
+    let nv_shape = g.value(nv).shape().to_vec();
+    let nk_half = g.create_named_value("half_present_k", DataType::Float16, nk_shape);
+    let nv_half = g.create_named_value("half_present_v", DataType::Float16, nv_shape);
+    cast_port(&mut g, nk, nk_half);
+    cast_port(&mut g, nv, nv_half);
+    g.set_outputs(vec![y, nk_half, nv_half]);
+    g.validate().unwrap();
+    (g, symbols, kh)
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn symbolic_rocm_fp16_cache_attention_matches_explicit_casts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let provider = Arc::new(PluginExecutionProvider::new(
+        symbolic_rocm_spec()?,
+        Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
+    )?);
+    for (key, value) in [(64, 64), (63, 64), (64, 65)] {
+        let (g, [sequence, past, present], escape) = half_cache_graph(key, value);
+        let mut original = g.clone();
+        original.insert_output(3, escape);
+        let build = |g| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(InferenceSession::builder()
+                .model_graph(g, Default::default())
+                .execution_provider(provider.clone())
+                .option("optimization", "none")
+                .option("opset_conversion", "none")
+                .build()?)
+        };
+        let fused = build(g)?;
+        let explicit = build(original)?;
+        for session in [&fused, &explicit] {
+            assert!(session.execution_provider_fallback_report().is_none());
+            assert_eq!(session.graph().num_nodes(), 1);
+            assert_eq!(session.outputs()[1].name, "half_present_k");
+            assert_eq!(session.outputs()[2].name, "half_present_v");
+        }
+        fn artifact(session: &InferenceSession) -> &PluginPartitionArtifact {
+            session
+                .graph()
+                .nodes()
+                .values()
+                .next()
+                .unwrap()
+                .runtime_artifact::<PluginPartitionArtifact>()
+                .unwrap()
+        }
+        fn slots(graph: &Graph, ports: &[ValueId], names: &[&str]) -> Vec<usize> {
+            let slots = ports
+                .iter()
+                .map(|&id| {
+                    let name = graph.value(id).name.as_deref().expect("named boundary");
+                    names
+                        .iter()
+                        .position(|&n| n == name)
+                        .unwrap_or_else(|| panic!("unexpected Attention port {name}"))
+                })
+                .collect::<Vec<_>>();
+            let mut sorted = slots.clone();
+            sorted.sort_unstable();
+            assert!(sorted.into_iter().eq(0..names.len()));
+            slots
+        }
+        let fused = artifact(&fused);
+        let explicit = artifact(&explicit);
+        let fused_graph = fused.shape_graph();
+        let explicit_graph = explicit.shape_graph();
+        let input_names = ["q", "k", "v", "half_past_k", "half_past_v"];
+        let fused_slots = slots(fused_graph, fused_graph.inputs(), &input_names);
+        let explicit_slots = slots(explicit_graph, explicit_graph.inputs(), &input_names);
+        let fused_outputs = slots(
+            fused_graph,
+            fused_graph.outputs(),
+            &["y", "half_present_k", "half_present_v"],
+        );
+        let explicit_outputs = slots(
+            explicit_graph,
+            explicit_graph.outputs(),
+            &["y", "half_present_k", "half_present_v", "half_current_k"],
+        );
+        fn declared_order(
+            outputs: Vec<PluginDeviceOutput>,
+            slots: &[usize],
+        ) -> Vec<PluginDeviceOutput> {
+            assert_eq!(outputs.len(), slots.len());
+            let mut named = slots.iter().copied().zip(outputs).collect::<Vec<_>>();
+            named.sort_unstable_by_key(|&(slot, _)| slot);
+            named.into_iter().map(|(_, output)| output).collect()
+        }
+        let read = fused
+            .kernel()
+            .prepare_device_invocation(&[PluginOutputDisposition::Host; 3])?;
+        let dispositions = fused_outputs
+            .iter()
+            .map(|&slot| {
+                if slot == 0 {
+                    PluginOutputDisposition::Host
+                } else {
+                    PluginOutputDisposition::Resident
+                }
+            })
+            .collect::<Vec<_>>();
+        let chain = fused.kernel().prepare_device_invocation(&dispositions)?;
+        let control = explicit
+            .kernel()
+            .prepare_device_invocation(&[PluginOutputDisposition::Host; 4])?;
+        let mut resident = None;
+        let mut history = [Vec::new(), Vec::new()];
+        for (p, s, edge) in [(0, 3, false), (3, 1, false), (0, 1, true), (1, 1, true)] {
+            let q = data([1, s, 2 * key], 11 + p);
+            let mut k = (0..s * key)
+                .map(|i| (((i * 13 + p * 19) % 79) as f32 - 40.) / 113.)
+                .collect::<Vec<_>>();
+            let mut v = (0..s * value)
+                .map(|i| (((i * 17 + p * 23) % 71) as f32 - 36.) / 127.)
+                .collect::<Vec<_>>();
+            k[0] = 1.0_f32 + 2.0_f32.powi(-11);
+            k[1] = k[0].next_up();
+            v[0] = -2.0_f32.powi(-24);
+            v[1] = -0.0;
+            if edge {
+                k[s * key - 1] = f32::INFINITY;
+                v[s * value - 1] = f32::NAN;
+            }
+            let k = Tensor::from_f32(&[1, s, key], &k)?;
+            let v = Tensor::from_f32(&[1, s, value], &v)?;
+            let extents = HashMap::from([(sequence, s), (past, p), (present, p + s)]);
+            let args = |slots: &[usize], use_resident| {
+                slots
+                    .iter()
+                    .map(|&slot| match slot {
+                        0 => PluginDeviceInput::Host(q.as_bytes()),
+                        1 => PluginDeviceInput::Host(k.as_bytes()),
+                        2 => PluginDeviceInput::Host(v.as_bytes()),
+                        n => {
+                            if let Some((pk, pv)) =
+                                resident.as_ref().filter(|_| p != 0 && use_resident)
+                            {
+                                PluginDeviceInput::Resident(if n == 3 { pk } else { pv })
+                            } else {
+                                PluginDeviceInput::Host(if p == 0 {
+                                    &[]
+                                } else {
+                                    history[n - 3].as_slice()
+                                })
+                            }
+                        }
+                    })
+                    .collect()
+            };
+            let actual = declared_order(
+                read.run(args(&fused_slots, true), Some(&extents))?,
+                &fused_outputs,
+            );
+            let expected = declared_order(
+                control.run(args(&explicit_slots, false), Some(&extents))?,
+                &explicit_outputs,
+            );
+            let [
+                PluginDeviceOutput::Host(y),
+                PluginDeviceOutput::Host(k),
+                PluginDeviceOutput::Host(v),
+            ] = actual.as_slice()
+            else {
+                panic!("expected all three fused outputs in order");
+            };
+            let [
+                PluginDeviceOutput::Host(ey),
+                PluginDeviceOutput::Host(ek),
+                PluginDeviceOutput::Host(ev),
+                PluginDeviceOutput::Host(_),
+            ] = expected.as_slice()
+            else {
+                panic!("expected explicit region outputs and escaping Cast");
+            };
+            assert_eq!(y.len(), ey.len());
+            assert!(
+                as_f32(y)
+                    .zip(as_f32(ey))
+                    .all(|(a, b)| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()))
+            );
+            assert_eq!(k, ek);
+            assert_eq!(v, ev);
+            assert_eq!(k.len(), (p + s) * key * 2);
+            assert_eq!(v.len(), (p + s) * value * 2);
+            let result: [_; 3] = declared_order(
+                chain.run(args(&fused_slots, true), Some(&extents))?,
+                &fused_outputs,
+            )
+            .try_into()
+            .ok()
+            .expect("three outputs");
+            let [
+                PluginDeviceOutput::Host(yy),
+                PluginDeviceOutput::Resident(pk),
+                PluginDeviceOutput::Resident(pv),
+            ] = result
+            else {
+                panic!("expected distinct resident present outputs");
+            };
+            assert_eq!(yy.as_slice(), y.as_slice());
+            resident = Some((pk, pv));
+            history = [ek.clone(), ev.clone()];
+        }
+    }
+    Ok(())
 }
 
 #[test]
