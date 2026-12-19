@@ -1418,11 +1418,14 @@ unsafe extern "C" fn mock_graph_execute(
             "ReduceMax" if g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_64 => {
                 let input = &op.input_names[0];
                 let output = &op.output_names[0];
-                let [rows, width] = *shapes[input].as_slice() else {
+                let Some((&width, leading)) = shapes[input].split_last() else {
                     return MOCK_ERR_INVALID_ARG;
                 };
                 let dims = &g.tensors[output].dims;
-                if width == 0 || op.reduce_axes != [1] || dims != &[rows, 1] {
+                if width == 0
+                    || op.reduce_axes != [leading.len() as u32]
+                    || dims.split_last() != Some((&1, leading))
+                {
                     return MOCK_ERR_INVALID_ARG;
                 }
                 let reduced = wide_values[input]
@@ -1671,6 +1674,10 @@ unsafe extern "C" fn mock_graph_execute(
                     }
                     bytes
                 }
+            } else if let Some(vals) = wide_values.get(&name)
+                && v1.dataType == QNN_DATATYPE_FLOAT_64
+            {
+                vals.iter().flat_map(|v| v.to_le_bytes()).collect()
             } else if let Some(vals) = values.get(&name) {
                 write_f32_buf(vals, v1.dataType, g.tensors.get(&name))
             } else {
@@ -2711,6 +2718,180 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_float64_preprocessing_preserves_comparisons_bits_and_reductions_on_adreno() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let huge = 2.0f64.powi(200);
+        let tiny = 2.0f64.powi(-537);
+        let nan = f64::from_bits(0x7ff8_0000_0000_0067);
+        // The small terms are lost one at a time but move the final Float32
+        // quotient across a rounding midpoint if added together first.
+        let midpoint = 2.0f64.powi(-25) + 2.0f64.powi(-50);
+        let small = 2.0f64.powi(-54);
+        let reordered = (1.0 / (1.0 + (midpoint + 8.0 * small))) as f32;
+        assert_eq!(reordered, 1.0f32.next_down());
+        for (op, shape, dtype, values, attrs) in [
+            (
+                "Binarizer",
+                vec![4],
+                DataType::Float64,
+                vec![1.0, 1.0f64.next_up(), nan, f64::INFINITY],
+                vec![("threshold", Attribute::Float(1.0))],
+            ),
+            (
+                "Imputer",
+                vec![2, 2],
+                DataType::Float64,
+                vec![nan, -0.0, 1.0f64.next_up(), f64::INFINITY],
+                vec![
+                    ("replaced_value_float", Attribute::Float(f32::NAN)),
+                    ("imputed_value_floats", Attribute::Floats(vec![3.0, 4.0])),
+                ],
+            ),
+            (
+                "Imputer",
+                vec![2, 2],
+                DataType::Float64,
+                vec![1.0, 1.0f64.next_up(), nan, -0.0],
+                vec![
+                    ("replaced_value_float", Attribute::Float(1.0)),
+                    ("imputed_value_floats", Attribute::Floats(vec![3.0])),
+                ],
+            ),
+            (
+                "Scaler",
+                vec![1, 3],
+                DataType::Float32,
+                vec![16_777_217.0, 16_777_216.0, 16_777_215.0],
+                vec![
+                    ("offset", Attribute::Floats(vec![16_777_216.0])),
+                    ("scale", Attribute::Floats(vec![0.5])),
+                ],
+            ),
+            (
+                "Normalizer",
+                vec![2],
+                DataType::Float32,
+                vec![-3.0, -6.0],
+                vec![("norm", Attribute::String("MAX".into()))],
+            ),
+            (
+                "Normalizer",
+                vec![3, 2],
+                DataType::Float32,
+                vec![-2.0, -4.0, -0.0, 0.0, nan, 1.0],
+                vec![("norm", Attribute::String("MAX".into()))],
+            ),
+            (
+                "Normalizer",
+                vec![2, 2],
+                DataType::Float32,
+                vec![huge, -2.0 * huge, -0.0, 0.0],
+                vec![("norm", Attribute::String("L1".into()))],
+            ),
+            (
+                "Normalizer",
+                vec![10],
+                DataType::Float32,
+                [&[1.0, midpoint][..], &[small; 8]].concat(),
+                vec![("norm", Attribute::String("L1".into()))],
+            ),
+            (
+                "Normalizer",
+                vec![2, 2],
+                DataType::Float32,
+                vec![tiny, -tiny, huge, -2.0 * huge],
+                vec![("norm", Attribute::String("L2".into()))],
+            ),
+        ] {
+            let mut graph = Graph::new();
+            graph.set_opset_import("ai.onnx.ml", 1);
+            let x = add_val(&mut graph, "x", DataType::Float64, &shape);
+            let y = add_val(&mut graph, "y", dtype, &shape);
+            graph.set_inputs(vec![x]);
+            graph.set_outputs(vec![y]);
+            let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+            node.set_domain("ai.onnx.ml");
+            node.attributes
+                .extend(attrs.into_iter().map(|(key, attr)| (key.into(), attr)));
+            graph.insert_node(node);
+            if op == "Binarizer" {
+                let config = QnnConfig::gpu().with_gpu(|gpu| gpu.precision = GpuPrecision::Float16);
+                let (narrow, _) = mock_runtime(config, false, false, false);
+                let error = crate::lowering::lower_graph_candidates(&narrow, &graph, None)
+                    .into_values()
+                    .next()
+                    .unwrap()
+                    .expect_err("Float64 preprocessing must not allow implicit FP16");
+                assert!(
+                    error.to_string().contains("user-provided precision"),
+                    "{error}"
+                );
+                let config = QnnConfig::gpu();
+                let policy = MockPolicy {
+                    backend_id: config.backend.expected_backend_id(),
+                    reject_float64_outputs: true,
+                    ..Default::default()
+                };
+                let (rejects_wide, _) = mock_runtime_with_policy(config, policy);
+                let error = crate::lowering::lower_graph_candidates(&rejects_wide, &graph, None)
+                    .into_values()
+                    .next()
+                    .unwrap()
+                    .expect_err("Float64 preprocessing must honor QAIRT validation");
+                assert!(error.to_string().contains("ElementWiseSelect"), "{error}");
+            }
+            let bytes: Vec<_> = values.into_iter().flat_map(f64::to_le_bytes).collect();
+            let input = Tensor::from_raw(DataType::Float64, shape, &bytes).unwrap();
+            let expected = InferenceSession::builder()
+                .model_graph(graph.clone(), Default::default())
+                .option("opset_conversion", "off")
+                .build()
+                .unwrap()
+                .run(&[("x", &input)])
+                .unwrap();
+            let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+            let mut qnn = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(qnn.graph().opset_import("ai.onnx.ml"), Some(5));
+            assert!(qnn.execution_provider_fallback_report().is_none());
+            assert_eq!(
+                crate::compiled_qnn_backend(qnn.graph().nodes().values().next().unwrap()),
+                Some(QnnBackendKind::Gpu)
+            );
+            let actual = qnn.run(&[("x", &input)]).unwrap();
+            assert_eq!(actual[0].shape, expected[0].shape);
+            assert_eq!(actual[0].dtype, dtype);
+            if dtype == DataType::Float64 {
+                assert_eq!(actual[0].as_bytes(), expected[0].as_bytes(), "{op}");
+            } else {
+                if input.shape == [10] {
+                    assert_eq!(expected[0].to_vec_f32()[0], 1.0);
+                }
+                for (got, want) in actual[0]
+                    .to_vec_f32()
+                    .into_iter()
+                    .zip(expected[0].to_vec_f32())
+                {
+                    assert!(
+                        got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                        "{op}: {got} != {want}"
+                    );
+                }
+            }
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
     fn ml_one_hot_converts_with_exact_integer_keys_and_full_category_width() {
         use nxrt_session::{InferenceSession, Tensor};
 
@@ -3102,6 +3283,21 @@ mod tests {
                 0.0,
             ]
         );
+        let wide_float_graph = make_graph(DataType::Float64, &[&[3], &[1]], &[2, 2], &[1, 4]);
+        let midpoint = 1.0 + 2.0f64.powi(-24);
+        let wide_float = |values: &[f64]| {
+            let bytes: Vec<_> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+            Tensor::from_raw(DataType::Float64, vec![values.len()], &bytes).unwrap()
+        };
+        let a = wide_float(&[midpoint.next_up(), midpoint, f64::NAN]);
+        let b = wide_float(&[-2.0f64.powi(-160)]);
+        let output = run(wide_float_graph, &[("x0", &a), ("x1", &b)]);
+        assert_eq!(
+            output[0].as_bytes(),
+            [1.0f32.next_up(), 1.0, -0.0, 0.0]
+                .map(f32::to_le_bytes)
+                .concat()
+        );
         for config in [
             QnnConfig::htp(),
             QnnConfig::gpu().with_gpu(|gpu| gpu.precision = GpuPrecision::Float16),
@@ -3258,6 +3454,22 @@ mod tests {
             input.clone(),
             &expected,
         );
+        let bits = [
+            (-0.0f64).to_bits(),
+            1.0f64.next_up().to_bits(),
+            0x7ff8_0000_0000_0042,
+        ];
+        let float_graph = make_graph(DataType::Float64, &[3], &[1, 4], Some(indices));
+        let float_input = Tensor::from_raw(
+            DataType::Float64,
+            vec![3],
+            &bits.map(u64::to_le_bytes).concat(),
+        )
+        .unwrap();
+        let float_expected = [bits[2], bits[0], bits[2], bits[1]]
+            .map(u64::to_le_bytes)
+            .concat();
+        run(float_graph, QnnConfig::gpu(), float_input, &float_expected);
 
         let graph = make_graph(DataType::Int64, &[3], &[1, 4], None);
         let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);

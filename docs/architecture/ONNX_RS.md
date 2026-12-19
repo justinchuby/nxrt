@@ -1117,6 +1117,11 @@ QNN lowers static Int32 `Binarizer` and `Imputer` on HTP and Adreno and
 Int64 on Adreno, subject to backend validation of wide comparisons and
 selection. In user-provided precision mode, Adreno also lowers Float32
 preprocessing and Int32/Int64 `Normalizer` and `Scaler` with a Float32 cast.
+Float64 preprocessing is lowered in user-provided precision mode when
+QAIRT validates the wide operators. `Binarizer` and `Imputer` keep Float64
+input/output; `Scaler` and `Normalizer` compute in Float64 before the
+Float32 output cast. Ordered Float64 L1/L2 normalization admits up to
+512 features.
 ANE's current Float16 graph ABI does not admit these ML schemas' input types.
 CPU and Drift also execute ML opset-1 `ArrayFeatureExtractor` (last-axis,
 zero-based selection) and `FeatureVectorizer` (declared-width concatenation,
@@ -1133,7 +1138,7 @@ It proves immutable Int64 indices at compile time. On Adreno in
 user-provided precision mode, it checks runtime indices in Int64, substitutes
 a safe in-range value before narrowing to Int32, and reports invalid indices
 via a device status scalar. QNN accepts Int32 data on both backends and
-Float32/Int64 on Adreno in user-provided precision mode, subject to backend
+Float32/Float64/Int64 on Adreno in user-provided precision mode, subject to backend
 validation of the comparison, Cast, and Gather operations.
 Standard ONNX `Gather` on Adreno uses the same device check for runtime Int64
 indices, but accepts negative indices within the axis extent and wraps them
@@ -1141,9 +1146,10 @@ before the Gather. `ArrayFeatureExtractor` does not wrap negative indices.
 CUDA and ROCm execute `FeatureVectorizer` on Float32, Float64, Int32, and
 Int64 inputs. As on CPU, each declared `inputdimensions` block is truncated or
 zero-padded independently before concatenation into a Float32 result.
-QNN lowers nonempty static Float32, Int32, or Int64 blocks on Adreno in
-user-provided precision mode, casting integers directly to Float32 without
-implicit FP16 conversion, subject to backend validation of the Cast dtype.
+QNN lowers nonempty static Float32, Float64, Int32, or Int64 blocks on
+Adreno in user-provided precision mode. Inputs cast directly to Float32
+without intermediate rounding, subject to backend validation of the Cast
+dtype.
 Native CPU also executes ML opset-1 `CategoryMapper` in both Int64/String
 directions and `OneHotEncoder` on String, Int32, Int64, Float32, and Float64
 inputs. Numeric `OneHotEncoder` truncates in-range floats to Int64 category

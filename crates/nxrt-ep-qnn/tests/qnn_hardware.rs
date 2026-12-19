@@ -188,6 +188,7 @@ fn ml_feature_vectorizer_converts_and_runs_without_host_fallback_on_adreno() {
     use nxrt_session::{InferenceSession, Tensor};
 
     let midpoint = (1_i64 << 60) + (1_i64 << 36);
+    let float_midpoint = 1.0 + 2.0f64.powi(-24);
     for (dtype, a_bytes, b_bytes, first) in [
         (
             DataType::Int32,
@@ -204,6 +205,21 @@ fn ml_feature_vectorizer_converts_and_runs_without_host_fallback_on_adreno() {
                 .concat(),
             [7i64, 8].map(i64::to_le_bytes).concat(),
             ((1_i64 << 60) + (1_i64 << 37)) as f32,
+        ),
+        (
+            DataType::Float64,
+            [
+                float_midpoint.next_up(),
+                -2.0,
+                f64::NAN,
+                4.0,
+                5.0,
+                f64::INFINITY,
+            ]
+            .map(f64::to_le_bytes)
+            .concat(),
+            [7.0f64, 8.0].map(f64::to_le_bytes).concat(),
+            1.0f32.next_up(),
         ),
     ] {
         let mut graph = Graph::new();
@@ -278,6 +294,16 @@ fn ml_array_feature_extractor_runs_exact_gather_without_host_fallback() {
         (
             DataType::Int64,
             [i64::MIN + 7, (1 << 60) + 1, i64::MAX],
+            QnnConfig::gpu(),
+            false,
+        ),
+        (
+            DataType::Float64,
+            [
+                (-0.0f64).to_bits() as i64,
+                1.0f64.next_up().to_bits() as i64,
+                0x7ff8_0000_0000_0042,
+            ],
             QnnConfig::gpu(),
             false,
         ),
@@ -1142,6 +1168,115 @@ fn ml_float64_probit_preserves_center_and_tails_on_adreno() {
             (got - expected).abs() <= 2e-6 * expected.abs(),
             "{got} != {expected}"
         );
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_float64_preprocessing_runs_without_host_fallback_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let shape = [3, 2];
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = add_val(&mut graph, "x", DataType::Float64, &shape);
+    graph.set_inputs(vec![x]);
+    let mut outputs = Vec::new();
+    for (index, (op, dtype, attrs)) in [
+        (
+            "Binarizer",
+            DataType::Float64,
+            vec![("threshold", Attribute::Float(1.0))],
+        ),
+        (
+            "Imputer",
+            DataType::Float64,
+            vec![
+                ("replaced_value_float", Attribute::Float(f32::NAN)),
+                ("imputed_value_floats", Attribute::Floats(vec![3.0])),
+            ],
+        ),
+        (
+            "Scaler",
+            DataType::Float32,
+            vec![
+                ("offset", Attribute::Floats(vec![1.0])),
+                ("scale", Attribute::Floats(vec![0.5])),
+            ],
+        ),
+        (
+            "Normalizer",
+            DataType::Float32,
+            vec![("norm", Attribute::String("MAX".into()))],
+        ),
+        (
+            "Normalizer",
+            DataType::Float32,
+            vec![("norm", Attribute::String("L2".into()))],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = add_val(&mut graph, &format!("y{index}"), dtype, &shape);
+        outputs.push(y);
+        let mut node = Node::new(NodeId(index as u32), op, vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes
+            .extend(attrs.into_iter().map(|(key, attr)| (key.into(), attr)));
+        graph.insert_node(node);
+    }
+    graph.set_outputs(outputs);
+    let huge = 2.0f64.powi(200);
+    let input = Tensor::from_raw(
+        DataType::Float64,
+        shape.to_vec(),
+        &[1.0, 1.0f64.next_up(), f64::NAN, -0.0, huge, -2.0 * huge]
+            .map(f64::to_le_bytes)
+            .concat(),
+    )
+    .unwrap();
+    let expected = InferenceSession::builder()
+        .model_graph(graph.clone(), Default::default())
+        .option("opset_conversion", "off")
+        .build()
+        .unwrap()
+        .run(&[("x", &input)])
+        .unwrap();
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut actual = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(actual.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(actual.execution_provider_fallback_report().is_none());
+    assert!(!actual.graph().nodes().is_empty());
+    for node in actual.graph().nodes().values() {
+        assert_eq!(compiled_qnn_backend(node), Some(backend));
+    }
+    let actual = actual.run(&[("x", &input)]).unwrap();
+    assert_eq!(actual.len(), expected.len());
+    for (got, want) in actual.iter().zip(&expected) {
+        assert_eq!(got.dtype, want.dtype);
+        assert_eq!(got.shape, want.shape);
+        if want.dtype == DataType::Float64 {
+            assert_eq!(got.as_bytes(), want.as_bytes());
+        } else {
+            for (got, want) in got.to_vec_f32().into_iter().zip(want.to_vec_f32()) {
+                assert!(
+                    got.to_bits() == want.to_bits()
+                        || (got.is_nan() && want.is_nan())
+                        || (want.is_finite()
+                            && want != 0.0
+                            && (got - want).abs() <= 2e-6 * want.abs()),
+                    "{got} != {want}"
+                );
+            }
+        }
     }
 }
 

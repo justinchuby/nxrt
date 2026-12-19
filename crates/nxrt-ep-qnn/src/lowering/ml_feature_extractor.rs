@@ -11,7 +11,9 @@ use super::{
 };
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
-use crate::ffi::{QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64};
+use crate::ffi::{
+    QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_FLOAT_64, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64,
+};
 use crate::runtime::QnnRuntime;
 use crate::shared_context::QuantEncoding;
 
@@ -41,16 +43,12 @@ pub(super) fn lower(
         && runtime.config().gpu.precision == GpuPrecision::UserProvided;
     let data_type = match dtype {
         DataType::Int32 => QNN_DATATYPE_INT_32,
-        DataType::Float32 | DataType::Int64 if adreno => {
-            if dtype == DataType::Int64 {
-                QNN_DATATYPE_INT_64
-            } else {
-                QNN_DATATYPE_FLOAT_32
-            }
-        }
+        DataType::Float32 if adreno => QNN_DATATYPE_FLOAT_32,
+        DataType::Float64 if adreno => QNN_DATATYPE_FLOAT_64,
+        DataType::Int64 if adreno => QNN_DATATYPE_INT_64,
         _ => {
             return Err(unsupported(format!(
-                "QNN supports Int32 feature data or Float32/Int64 on Adreno in user-provided precision mode; choose a provider that preserves the input bits for {dtype:?}"
+                "QNN supports Int32 feature data or Float32/Float64/Int64 on Adreno in user-provided precision mode; choose a provider that preserves the input bits for {dtype:?}"
             )));
         }
     };

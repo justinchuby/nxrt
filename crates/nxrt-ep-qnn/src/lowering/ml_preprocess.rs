@@ -5,12 +5,15 @@ use nxrt_ep_ops::ml_preprocess::{
 };
 use nxrt_ir::{DataType, Graph, Node};
 
-use super::{LoweredQnnOp, LoweredTensor, LoweredUnit, QnnParamSpec, require_static_dims};
+use super::{
+    LoweredQnnOp, LoweredTensor, LoweredUnit, QnnParamSpec, ml_scores::reduce_axis,
+    require_static_dims,
+};
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
 use crate::ffi::{
-    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64,
-    Qnn_DataType_t,
+    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_FLOAT_64, QNN_DATATYPE_INT_32,
+    QNN_DATATYPE_INT_64, Qnn_DataType_t,
 };
 use crate::runtime::QnnRuntime;
 use crate::shared_context::QuantEncoding;
@@ -30,17 +33,18 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     };
     let dtype = graph.value(*input).dtype();
     let output_dtype = op.output_dtype(dtype);
+    let wide = dtype == DataType::Float64;
     if dtype == DataType::Int64 && backend != QnnBackendKind::Gpu {
         return Err(unsupported(
             "Int64 preprocessing requires Adreno; choose that backend or another provider with Int64 tensor support".into(),
         ));
     }
-    if output_dtype == DataType::Float32
+    if (wide || output_dtype == DataType::Float32)
         && (backend != QnnBackendKind::Gpu
             || runtime.config().gpu.precision != GpuPrecision::UserProvided)
     {
         return Err(unsupported(
-            "Float32 preprocessing requires Adreno in user-provided precision mode; choose that mode or a provider preserving Float32".into(),
+            "floating preprocessing requires Adreno in user-provided precision mode; choose that mode or a provider preserving the floating precision".into(),
         ));
     }
     let data_type = raw_dtype(dtype).ok_or_else(|| {
@@ -65,6 +69,16 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     }
     op.validate(dtype, dims.len(), dims.last().map(|&n| n as usize))
         .map_err(|error| unsupported(error.to_string()))?;
+    const MAX_ORDERED_FEATURES: u32 = 512;
+    if wide
+        && matches!(op, Operation::Normalizer(Norm::L1 | Norm::L2))
+        && let Some(&features) = dims.last()
+        && features > MAX_ORDERED_FEATURES
+    {
+        return Err(unsupported(format!(
+            "ordered Float64 normalization has {features} features, exceeding QNN's {MAX_ORDERED_FEATURES}-feature graph expansion limit; choose a provider with a native wide reduction"
+        )));
+    }
     let element_bytes = dtype.byte_size().max(output_dtype.byte_size()) as u32;
     if dims
         .iter()
@@ -87,6 +101,11 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     let mut lower = Stages {
         dims: &dims,
         node,
+        float_type: if wide {
+            QNN_DATATYPE_FLOAT_64
+        } else {
+            QNN_DATATYPE_FLOAT_32
+        },
         ops: Vec::new(),
     };
     match op {
@@ -149,50 +168,38 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             );
         }
         Operation::Scaler { offset, scale } => {
-            let x = lower.float_features(x, dtype);
+            let x = lower.float_features(x);
             let offset = lower.floats("offset", &offset);
             let scale = lower.floats("scale", &scale);
             let centered = lower.float_stage("ElementWiseSubtract", vec![x, offset]);
-            lower.emit("ElementWiseMultiply", vec![centered, scale], y, Vec::new());
+            lower.emit_float_result("ElementWiseMultiply", vec![centered, scale], y);
         }
         Operation::Normalizer(norm) => {
-            let x = lower.float_features(x, dtype);
+            let x = lower.float_features(x);
             let mut reduced_dims = dims.clone();
             let axis = reduced_dims.len() - 1;
             reduced_dims[axis] = 1;
-            let (reduce_op, terms) = match norm {
-                Norm::Max => ("ReduceMax", x.clone()),
-                Norm::L1 => (
-                    "ReduceSum",
-                    lower.float_stage("ElementWiseAbs", vec![x.clone()]),
-                ),
-                Norm::L2 => (
-                    "ReduceSum",
-                    lower.float_stage("ElementWiseMultiply", vec![x.clone(), x.clone()]),
-                ),
+            let mut denominator = match norm {
+                Norm::Max if wide => lower.wide_max(x.clone(), &reduced_dims),
+                Norm::Max => lower.reduce("ReduceMax", x.clone(), &reduced_dims),
+                Norm::L1 | Norm::L2 => {
+                    let terms = if matches!(norm, Norm::L1) {
+                        lower.float_stage("ElementWiseAbs", vec![x.clone()])
+                    } else {
+                        lower.float_stage("ElementWiseMultiply", vec![x.clone(), x.clone()])
+                    };
+                    if wide {
+                        lower.ordered_sum(terms, &reduced_dims)
+                    } else {
+                        lower.reduce("ReduceSum", terms, &reduced_dims)
+                    }
+                }
             };
-            let mut denominator = lower.stage(
-                reduce_op,
-                vec![terms],
-                QNN_DATATYPE_FLOAT_32,
-                &reduced_dims,
-                vec![
-                    QnnParamSpec::TensorU32 {
-                        name: "axes",
-                        dims: vec![1],
-                        values: vec![axis as u32],
-                    },
-                    QnnParamSpec::ScalarBool {
-                        name: "keep_dims",
-                        value: true,
-                    },
-                ],
-            );
             if matches!(norm, Norm::L2) {
                 denominator = lower.stage(
                     "ElementWiseSquareRoot",
                     vec![denominator],
-                    QNN_DATATYPE_FLOAT_32,
+                    lower.float_type,
                     &reduced_dims,
                     Vec::new(),
                 );
@@ -208,12 +215,18 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             );
             let denominator = lower.stage(
                 "ElementWiseSelect",
-                vec![is_zero, one, denominator],
-                QNN_DATATYPE_FLOAT_32,
+                vec![is_zero.clone(), one, denominator],
+                lower.float_type,
                 &reduced_dims,
                 Vec::new(),
             );
-            lower.emit("ElementWiseDivide", vec![x, denominator], y, Vec::new());
+            if wide {
+                let quotient = lower.float_stage("ElementWiseDivide", vec![x.clone(), denominator]);
+                let values = lower.float_stage("ElementWiseSelect", vec![is_zero, x, quotient]);
+                lower.emit("Cast", vec![values], y, Vec::new());
+            } else {
+                lower.emit("ElementWiseDivide", vec![x, denominator], y, Vec::new());
+            }
         }
     }
     Ok(LoweredUnit {
@@ -225,6 +238,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
 fn raw_dtype(dtype: DataType) -> Option<Qnn_DataType_t> {
     match dtype {
         DataType::Float32 => Some(QNN_DATATYPE_FLOAT_32),
+        DataType::Float64 => Some(QNN_DATATYPE_FLOAT_64),
         DataType::Int32 => Some(QNN_DATATYPE_INT_32),
         DataType::Int64 => Some(QNN_DATATYPE_INT_64),
         _ => None,
@@ -234,6 +248,7 @@ fn raw_dtype(dtype: DataType) -> Option<Qnn_DataType_t> {
 struct Stages<'a> {
     dims: &'a [u32],
     node: &'a Node,
+    float_type: Qnn_DataType_t,
     ops: Vec<LoweredQnnOp>,
 }
 
@@ -257,11 +272,19 @@ impl Stages<'_> {
     }
 
     fn floats(&self, name: &str, values: &[f32]) -> LoweredTensor {
-        self.constant(
-            name,
-            QNN_DATATYPE_FLOAT_32,
-            values.iter().map(|x| x.to_le_bytes()),
-        )
+        if self.float_type == QNN_DATATYPE_FLOAT_64 {
+            self.constant(
+                name,
+                self.float_type,
+                values.iter().map(|&x| f64::from(x).to_le_bytes()),
+            )
+        } else {
+            self.constant(
+                name,
+                self.float_type,
+                values.iter().map(|x| x.to_le_bytes()),
+            )
+        }
     }
 
     fn ints(&self, name: &str, dtype: DataType, values: &[i64]) -> LoweredTensor {
@@ -319,14 +342,106 @@ impl Stages<'_> {
     }
 
     fn float_stage(&mut self, kind: &'static str, inputs: Vec<LoweredTensor>) -> LoweredTensor {
-        self.stage(kind, inputs, QNN_DATATYPE_FLOAT_32, self.dims, Vec::new())
+        self.stage(kind, inputs, self.float_type, self.dims, Vec::new())
     }
 
-    fn float_features(&mut self, input: LoweredTensor, dtype: DataType) -> LoweredTensor {
-        if dtype == DataType::Float32 {
+    fn float_features(&mut self, input: LoweredTensor) -> LoweredTensor {
+        if input.data_type() == self.float_type {
             input
         } else {
             self.float_stage("Cast", vec![input])
         }
+    }
+
+    fn emit_float_result(
+        &mut self,
+        kind: &'static str,
+        inputs: Vec<LoweredTensor>,
+        output: LoweredTensor,
+    ) {
+        if output.data_type() == self.float_type {
+            self.emit(kind, inputs, output, Vec::new());
+        } else {
+            let wide = self.float_stage(kind, inputs);
+            self.emit("Cast", vec![wide], output, Vec::new());
+        }
+    }
+
+    fn reduce(
+        &mut self,
+        kind: &'static str,
+        input: LoweredTensor,
+        reduced: &[u32],
+    ) -> LoweredTensor {
+        self.stage(
+            kind,
+            vec![input],
+            self.float_type,
+            reduced,
+            reduce_axis((reduced.len() - 1) as u32),
+        )
+    }
+
+    fn ordered_sum(&mut self, terms: LoweredTensor, reduced: &[u32]) -> LoweredTensor {
+        let axis = self.dims.len() - 1;
+        let mut sum = None;
+        for column in 0..self.dims[axis] {
+            let indices = LoweredTensor::StaticConstant {
+                name: format!("qnn_{}_ml_norm_index_{column}", self.node.id().0),
+                data_type: QNN_DATATYPE_INT_32,
+                dims: vec![1],
+                quant: QuantEncoding::None,
+                bytes: (column as i32).to_le_bytes().to_vec(),
+            };
+            let term = self.stage(
+                "Gather",
+                vec![terms.clone(), indices],
+                self.float_type,
+                reduced,
+                vec![QnnParamSpec::ScalarI32 {
+                    name: "axis",
+                    value: axis as i32,
+                }],
+            );
+            sum = Some(match sum {
+                None => term,
+                Some(sum) => self.stage(
+                    "ElementWiseAdd",
+                    vec![sum, term],
+                    self.float_type,
+                    reduced,
+                    Vec::new(),
+                ),
+            });
+        }
+        sum.expect("nonempty feature width validated")
+    }
+
+    fn wide_max(&mut self, input: LoweredTensor, reduced: &[u32]) -> LoweredTensor {
+        let nan = self.compare("ElementWiseNotEqual", input.clone(), input.clone());
+        let neg_inf = self.floats("max_masked", &[f32::NEG_INFINITY]);
+        let numeric = self.float_stage("ElementWiseSelect", vec![nan.clone(), neg_inf, input]);
+        let max = self.reduce("ReduceMax", numeric, reduced);
+
+        // A backend may ignore NaNs during ReduceMax; propagate them explicitly.
+        let zero = self.floats("max_valid", &[0.0]);
+        let one = self.floats("max_invalid", &[1.0]);
+        let flags = self.float_stage("ElementWiseSelect", vec![nan, one, zero.clone()]);
+        let flag = self.reduce("ReduceMax", flags, reduced);
+        let invalid = self.stage(
+            "ElementWiseGreater",
+            vec![flag, zero],
+            QNN_DATATYPE_BOOL_8,
+            reduced,
+            Vec::new(),
+        );
+        let nan = self.floats("max_nan", &[f32::NAN]);
+        self.stage(
+            "ElementWiseSelect",
+            vec![invalid, nan, max],
+            self.float_type,
+            reduced,
+            Vec::new(),
+        )
     }
 }

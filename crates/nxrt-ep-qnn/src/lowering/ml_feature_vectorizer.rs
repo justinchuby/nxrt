@@ -7,7 +7,8 @@ use super::{LoweredTensor, LoweredUnit, QnnParamSpec, ml_scores::ScoreOps, requi
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
 use crate::ffi::{
-    QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64, QNN_OP_PAD_SCHEME_CONSTANT,
+    QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_FLOAT_64, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64,
+    QNN_OP_PAD_SCHEME_CONSTANT,
 };
 use crate::runtime::QnnRuntime;
 use crate::shared_context::QuantEncoding;
@@ -42,11 +43,12 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         .map_err(|error| unsupported(error.to_string()))?;
     let data_type = match dtypes[0] {
         DataType::Float32 => QNN_DATATYPE_FLOAT_32,
+        DataType::Float64 => QNN_DATATYPE_FLOAT_64,
         DataType::Int32 => QNN_DATATYPE_INT_32,
         DataType::Int64 => QNN_DATATYPE_INT_64,
         dtype => {
             return Err(unsupported(format!(
-                "Adreno FeatureVectorizer requires Float32, Int32, or Int64 input, got {dtype:?}; choose a provider supporting that input dtype"
+                "Adreno FeatureVectorizer requires Float32, Float64, Int32, or Int64 input, got {dtype:?}; choose a provider supporting that input dtype"
             )));
         }
     };
