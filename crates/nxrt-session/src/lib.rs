@@ -1250,8 +1250,10 @@ impl SessionBuilder {
     /// shape inference on the rewritten graph before compiling so
     /// fused/introduced nodes get inferred shapes.
     /// `"opset_conversion" = "strict"` requires a complete conversion; `"none"`
-    /// retains the source versions. `"auto"` retains them with a diagnostic when
-    /// conversion is unproven, and does not upgrade EPContext export models.
+    /// retains the source versions. `"auto"` accepts later operand types when
+    /// the upgrade preserves semantics and the provider supports them. It
+    /// retains source versions when conversion is unproven and skips upgrades
+    /// for EPContext export models.
     pub fn option(mut self, key: &str, value: &str) -> Self {
         self.options.insert(key.to_string(), value.to_string());
         self
@@ -2108,7 +2110,10 @@ fn optimize_graph(
                 continue;
             }
             match converter
-                .get_or_insert_with(onnx_std::VersionConverter::new)
+                .get_or_insert_with(|| match conversion {
+                    OpsetConversionPolicy::Auto => onnx_std::VersionConverter::for_runtime(),
+                    _ => onnx_std::VersionConverter::new(),
+                })
                 .convert_domain_graph_candidate(graph, domain, domain.latest())
             {
                 Ok((candidate, report)) if report.is_success() => {

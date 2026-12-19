@@ -20228,6 +20228,78 @@ fn check_fused_binary_broadcast(
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_batch_norm_reads_runtime_parameters_across_channel_axes() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    for shape in [&[2, 5][..], &[2, 5, 7], &[2, 5, 3, 7]] {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 18);
+        let mut ports = Vec::new();
+        for name in ["x", "scale", "bias", "mean", "variance"] {
+            let dims = if name == "x" { shape } else { &[5] };
+            let value = graph.create_named_value(
+                name,
+                DataType::Float32,
+                static_shape(dims.iter().copied()),
+            );
+            graph.add_input(value);
+            ports.push(Some(value));
+        }
+        let y =
+            graph.create_named_value("y", DataType::Float32, static_shape(shape.iter().copied()));
+        graph.add_output(y);
+        // A residual consumer lets the backend link Add to the shader write.
+        let residual = ports[0];
+        let norm = graph.create_named_value(
+            "norm",
+            DataType::Float32,
+            static_shape(shape.iter().copied()),
+        );
+        let mut node = Node::new(NodeId(0), "BatchNormalization", ports, vec![norm]);
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(0.25));
+        graph.insert_node(node);
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Add",
+            vec![Some(norm), residual],
+            vec![y],
+        ));
+        let mut session = build(graph)?;
+        let spatial: usize = shape[2..].iter().product();
+        let values: Vec<_> = (0..10 * spatial).map(|i| (i % 19) as f32 - 9.).collect();
+        let x = Tensor::from_f32(shape, &values)?;
+        let scale = Tensor::from_f32(&[5], &[1., -2., 3., 0., 0.5])?;
+        let bias = Tensor::from_f32(&[5], &[3., 1., -1., 5., 0.])?;
+        let var = Tensor::from_f32(&[5], &[0., 0.75, 3.75, 2., 8.75])?;
+        for means in [[1., 2., 3., 4., 5.], [-2., 1., 0., -1., 7.]] {
+            let mean = Tensor::from_f32(&[5], &means)?;
+            let result = session.run(&[
+                ("x", &x),
+                ("scale", &scale),
+                ("bias", &bias),
+                ("mean", &mean),
+                ("variance", &var),
+            ])?;
+            let actual = result[0].to_vec_f32();
+            assert_eq!(actual.len(), values.len());
+            for (i, &v) in actual.iter().enumerate() {
+                let c = i / spatial % 5;
+                let expected = (values[i] - means[c]) / [0.5, 1., 2., 1.5, 3.][c]
+                    * [1., -2., 3., 0., 0.5][c]
+                    + [3., 1., -1., 5., 0.][c]
+                    + values[i];
+                assert!(
+                    (v - expected).abs() < 1e-5,
+                    "shape {shape:?} index {i} expected {expected}, got {v}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_spatial_and_spectral_graphs() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
     check_window_pool(&build)?;
@@ -20368,35 +20440,69 @@ fn strict_dft_projection_and_high_rank_reduction() -> anyhow::Result<()> {
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_padded_convolution_preserves_border_and_runtime_weights() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
-    let mut g = Graph::new();
-    g.set_opset_import(String::new(), 18);
-    let x = g.create_named_value("x", DataType::Float32, static_shape([1, 3, 2, 35]));
-    let w = g.create_named_value("w", DataType::Float32, static_shape([9, 3, 1, 3]));
-    let y = g.create_named_value("y", DataType::Float32, static_shape([1, 9, 2, 35]));
-    g.add_input(x);
-    g.add_input(w);
-    g.add_output(y);
-    let mut conv = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w)], vec![y]);
-    conv.attributes
-        .insert("pads".into(), Attribute::Ints(vec![0, 1, 0, 1]));
-    g.insert_node(conv);
-    let mut session = build(g)?;
-    let input = Tensor::from_f32(&[1, 3, 2, 35], &[1.; 210])?;
-    for first in [1., f32::INFINITY, f32::NAN, 2.] {
-        let mut weights = [1.; 81];
-        weights[0] = first;
-        let weights = Tensor::from_f32(&[9, 3, 1, 3], &weights)?;
-        let outputs = session.run(&[("x", &input), ("w", &weights)])?;
-        for (i, &actual) in outputs[0].to_vec_f32().iter().enumerate() {
-            let x = i % 35;
-            let mut expected = if x == 0 || x == 34 { 6. } else { 9. };
-            if i < 70 && x > 0 {
-                expected += first - 1.;
+    // Odd padding, partial vector lanes, more than one channel block
+    // and a second spatial tile expose phase or stride indexing mistakes.
+    for (stride, width, channels, kernel, pad) in [
+        (1usize, 35, 3, 3, 1),
+        (2, 69, 3, 7, 3),
+        (2, 69, 9, 7, 3),
+        (2, 68, 33, 8, 2),
+        (2, 13, 8, 1, 0),
+    ] {
+        let out = (width + 2 * pad - kernel) / stride + 1;
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 18);
+        let x = g.create_named_value(
+            "x",
+            DataType::Float32,
+            static_shape([1, channels, 2, width]),
+        );
+        let w = g.create_named_value(
+            "w",
+            DataType::Float32,
+            static_shape([9, channels, 1, kernel]),
+        );
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, 9, 2, out]));
+        g.add_input(x);
+        g.add_input(w);
+        g.add_output(y);
+        let mut conv = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w)], vec![y]);
+        conv.attributes.insert(
+            "pads".into(),
+            Attribute::Ints(vec![0, pad as i64, 0, pad as i64]),
+        );
+        conv.attributes
+            .insert("strides".into(), Attribute::Ints(vec![1, stride as i64]));
+        g.insert_node(conv);
+        let mut session = build(g)?;
+        let values: Vec<_> = (0..channels * 2 * width)
+            .map(|i| (i % 11 + 1) as f32)
+            .collect();
+        let input = Tensor::from_f32(&[1, channels, 2, width], &values)?;
+        for first in [1., f32::INFINITY, f32::NAN, 2.] {
+            let mut weights: Vec<_> = (0..9 * channels * kernel)
+                .map(|i| (i % 7) as f32 - 3.)
+                .collect();
+            weights[0] = first;
+            let tensor = Tensor::from_f32(&[9, channels, 1, kernel], &weights)?;
+            let outputs = session.run(&[("x", &input), ("w", &tensor)])?;
+            for (i, &actual) in outputs[0].to_vec_f32().iter().enumerate() {
+                let (oc, row, x) = (i / (2 * out), i / out % 2, i % out);
+                let mut expected = 0.;
+                for c in 0..channels {
+                    for k in 0..kernel {
+                        let col = x * stride + k;
+                        if (pad..pad + width).contains(&col) {
+                            expected += values[(c * 2 + row) * width + col - pad]
+                                * weights[(oc * channels + c) * kernel + k];
+                        }
+                    }
+                }
+                assert!(
+                    actual == expected || (expected.is_nan() && actual.is_nan()),
+                    "stride {stride} width {width} element {i} with first weight {first} expected {expected}, got {actual}"
+                );
             }
-            assert!(
-                actual == expected || (expected.is_nan() && actual.is_nan()),
-                "element {i} with first weight {first} expected {expected}, got {actual}"
-            );
         }
     }
     Ok(())

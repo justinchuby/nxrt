@@ -217,8 +217,12 @@ pub(super) struct Prefill {
 
 impl Prefill {
     fn prefers(&self, profile: Profile, region: &Region) -> bool {
+        self.savings_us(profile, region) > 0.
+    }
+
+    pub(super) fn savings_us(&self, profile: Profile, region: &Region) -> f64 {
         if region.rows < 2 || !matches!(region.op, Operation::Linear(_) | Operation::Multi(_)) {
-            return false;
+            return 0.;
         }
         let mut bytes = 0.;
         for (&format, &n) in region
@@ -230,7 +234,7 @@ impl Prefill {
             let (block, size) = format.block();
             let len = n * (region.k / block) * size;
             if !self.formats.contains(&format) || !len.is_multiple_of(4) {
-                return false;
+                return 0.;
             }
             bytes += len as f64;
         }
@@ -248,7 +252,7 @@ impl Prefill {
         let peer = self.target.dispatch_us
             + transfer
             + (work / self.gflops).max(bytes / (1000. * self.target.device_gb_s));
-        peer < (work / host).max(bytes / (1000. * self.target.host_gb_s))
+        ((work / host).max(bytes / (1000. * self.target.host_gb_s)) - peer).max(0.)
     }
 
     pub(super) fn compile(

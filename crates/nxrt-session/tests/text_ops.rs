@@ -211,10 +211,10 @@ fn equal_graph(opset: u64, dtype: DataType) -> Graph {
 }
 
 #[test]
-fn equal_string_broadcasts_exact_values_to_bool_at_opset_19_and_later() {
+fn equal_string_broadcasts_exact_values_across_the_opset_19_boundary() {
     let lhs = strings(&[3, 1], &["caf\u{e9}", "", "a\0b"]);
     let rhs = strings(&[4], &["cafe\u{301}", "", "a\0b", "caf\u{e9}"]);
-    for opset in [19, 20] {
+    for opset in [13, 18, 19, 20] {
         let mut session = InferenceSession::from_graph(equal_graph(opset, DataType::String))
             .unwrap_or_else(|error| panic!("Equal at opset {opset}: {error}"));
         let output = session.run(&[("X", &lhs), ("Y", &rhs)]).unwrap();
@@ -234,6 +234,7 @@ fn equal_conversion_respects_the_source_operand_types() {
             )
             .option("opset_conversion", policy)
             .build()
+            .map_err(Box::new)
     };
     for policy in ["strict", "none"] {
         let error = build(policy, 18, DataType::String)
@@ -251,17 +252,7 @@ fn equal_conversion_respects_the_source_operand_types() {
 }
 
 #[test]
-fn equal_string_requires_opset_19_without_changing_pre_19_numeric_equal() {
-    let error = InferenceSession::from_graph(equal_graph(18, DataType::String))
-        .err()
-        .expect("opset 18 must not admit string Equal");
-    let message = error.to_string();
-    assert!(
-        message.contains("Equal") && message.contains("opset 18"),
-        "{message}"
-    );
-    assert!(message.contains("opset 19"), "{message}");
-
+fn numeric_equal_preserves_nan_and_signed_zero_across_the_opset_19_boundary() {
     for opset in [18, 19] {
         let mut session = InferenceSession::from_graph(equal_graph(opset, DataType::Float32))
             .unwrap_or_else(|error| panic!("Equal at opset {opset}: {error}"));

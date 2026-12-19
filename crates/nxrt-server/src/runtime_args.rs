@@ -445,8 +445,17 @@ impl EngineArgs {
                     "--ane requires --device cpu and the native backend or an explicit split prefill configuration"
                 );
             }
-            let mut policy =
-                nxrt_apple_placement::ApplePlacement::new(matches!(phase, AnePhase::Both));
+            let mut policy = if let Some(path) = &self.drift_metal
+                && self.ane_cut.is_none()
+            {
+                anyhow::ensure!(
+                    self.ane_prompt_rows.is_none(),
+                    "split prefill uses the actual prompt length. Omit --ane-prompt-rows"
+                );
+                nxrt_apple_placement::ApplePlacement::split_prefill(path.clone())
+            } else {
+                nxrt_apple_placement::ApplePlacement::new(matches!(phase, AnePhase::Both))
+            };
             policy.blockwise = self.ane_blockwise;
             policy.weight_bytes = self.ane_weight_bytes.unwrap_or(policy.weight_bytes);
             policy.prompt_rows = self.ane_prompt_rows.unwrap_or(policy.prompt_rows);
@@ -460,7 +469,6 @@ impl EngineArgs {
                     self.calibrate_pipeline,
                 ));
             } else if self.drift_metal.is_some() {
-                policy.decode_steps = 0;
                 config.host_prefill = Some(nxrt_engine::native_decode::HostPrefill {
                     placement: std::sync::Arc::new(policy),
                     calibrate: self.calibrate_prefill,
@@ -725,6 +733,12 @@ mod tests {
             .engine
             .to_config()?;
         assert!(live.host_prefill.unwrap().calibrate);
+        assert!(
+            parse(&[split.as_slice(), &["--ane-prompt-rows", "64"]].concat())?
+                .engine
+                .to_config()
+                .is_err()
+        );
         let mut both = split;
         both[4] = "both";
         assert!(parse(&both)?.engine.to_config().is_err());
