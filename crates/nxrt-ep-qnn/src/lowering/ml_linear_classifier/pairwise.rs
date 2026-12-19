@@ -3,13 +3,12 @@
 use nxrt_ep_ops::ml_linear::validate_svm_classifier_transform;
 use nxrt_ir::{svm_classifier::Attributes, svm_regressor::KernelKind};
 
-use super::super::ml_linear::ordered_dot;
+use super::super::ml_linear::{ordered_support_responses, wide_table};
 use super::{
     Decision, LoweredTensor, QnnParamSpec, ScoreLayout, ScoreOps, binary_index, calibration,
     first_max, gather_axis, index_constant,
 };
 use crate::ffi::{QNN_DATATYPE_FLOAT_32 as F32, QNN_DATATYPE_FLOAT_64 as F64};
-use crate::shared_context::QuantEncoding;
 
 pub(super) fn validate(model: &Attributes<'_>, width: u32, batch: u32) -> Result<(), String> {
     validate_svm_classifier_transform(model).map_err(|error| error.to_string())?;
@@ -54,13 +53,20 @@ pub(super) fn project(
     model: &Attributes<'_>,
     batch: u32,
 ) -> (LoweredTensor, LoweredTensor, ScoreLayout) {
-    let responses = ordered_responses(lower, x, model);
+    let responses = ordered_support_responses(
+        lower,
+        x,
+        model.support_vectors,
+        model.supports as u32,
+        model.kind,
+        model.parameters,
+    );
     let responses: Vec<_> = (0..model.supports)
         .map(|column| gather_column(lower, &responses, column))
         .collect();
     let zero = lower.constant("vote_zero".into(), 1, [0.0]);
     let one = lower.constant("vote_one".into(), 1, [1.0]);
-    let wide_zero = wide_constant(lower, "margin_zero", 0.0);
+    let wide_zero = wide_table(lower, "margin_zero", 1, [0.0]);
     let mut ranges = Vec::with_capacity(model.classes());
     let mut start = 0;
     for &count in model.vectors_per_class {
@@ -110,7 +116,12 @@ pub(super) fn project(
                         lower.internal_op("ElementWiseAdd", vec![margin, term], F64, 1, Vec::new());
                 }
             }
-            let rho = wide_constant(lower, &format!("pair_{pair}_rho"), model.rho[pair]);
+            let rho = wide_table(
+                lower,
+                &format!("pair_{pair}_rho"),
+                1,
+                [f64::from(model.rho[pair])],
+            );
             margin = lower.internal_op("ElementWiseAdd", vec![margin, rho], F64, 1, Vec::new());
             let first_wins = lower.compare("ElementWiseGreater", margin.clone(), wide_zero.clone());
             let score = lower.internal_op("Cast", vec![margin], F32, 1, Vec::new());
@@ -159,124 +170,9 @@ pub(super) fn project(
     (index, scores, ScoreLayout::Complete)
 }
 
-fn ordered_responses(
-    lower: &mut ScoreOps<'_>,
-    x: LoweredTensor,
-    model: &Attributes<'_>,
-) -> LoweredTensor {
-    let supports = model.supports as u32;
-    let rbf = matches!(model.kind, KernelKind::Rbf);
-    if !rbf {
-        let dot = ordered_dot(
-            lower,
-            x,
-            model.support_vectors,
-            supports,
-            "support_responses",
-            -0.0,
-        );
-        return evaluate_response(lower, dot, model);
-    }
-    let mut sum = lower.constant("distance_seed".into(), 1, [0.0]);
-    for column in 0..model.features {
-        let feature = gather_column(lower, &x, column);
-        let coefficients = lower.constant(
-            format!("support_feature_{column}"),
-            supports,
-            model
-                .support_vectors
-                .chunks_exact(model.features)
-                .map(|row| f64::from(row[column])),
-        );
-        let delta = lower.internal_op(
-            "ElementWiseSubtract",
-            vec![feature, coefficients],
-            F32,
-            supports,
-            Vec::new(),
-        );
-        let product = lower.internal_op(
-            "ElementWiseMultiply",
-            vec![delta.clone(), delta],
-            F32,
-            supports,
-            Vec::new(),
-        );
-        sum = lower.internal_op(
-            "ElementWiseAdd",
-            vec![sum, product],
-            F32,
-            supports,
-            Vec::new(),
-        );
-    }
-    evaluate_response(lower, sum, model)
-}
-
-fn evaluate_response(
-    lower: &mut ScoreOps<'_>,
-    sum: LoweredTensor,
-    model: &Attributes<'_>,
-) -> LoweredTensor {
-    let [gamma, offset, degree] = model.parameters;
-    let supports = model.supports as u32;
-    if matches!(model.kind, KernelKind::Linear) {
-        return sum;
-    }
-    let gamma = if matches!(model.kind, KernelKind::Rbf) {
-        -gamma
-    } else {
-        gamma
-    };
-    let gamma = lower.constant("response_gamma".into(), 1, [f64::from(gamma)]);
-    let scaled = lower.internal_op(
-        "ElementWiseMultiply",
-        vec![sum, gamma],
-        F32,
-        supports,
-        Vec::new(),
-    );
-    let argument = if matches!(model.kind, KernelKind::Rbf) {
-        scaled
-    } else {
-        let offset = lower.constant("response_offset".into(), 1, [f64::from(offset)]);
-        lower.internal_op(
-            "ElementWiseAdd",
-            vec![scaled, offset],
-            F32,
-            supports,
-            Vec::new(),
-        )
-    };
-    let argument = lower.internal_op("Cast", vec![argument], F64, supports, Vec::new());
-    let (operation, operands) = match model.kind {
-        KernelKind::Rbf => ("ElementWiseExp", vec![argument]),
-        KernelKind::Polynomial => (
-            "ElementWisePower",
-            vec![argument, wide_constant(lower, "response_degree", degree)],
-        ),
-        KernelKind::Sigmoid => ("Tanh", vec![argument]),
-        KernelKind::Linear => unreachable!("linear response returns the dot product"),
-    };
-    // The reference evaluates the nonlinear function on the rounded Float32
-    // argument in double precision, then rounds the response back to Float32.
-    let response = lower.internal_op(operation, operands, F64, supports, Vec::new());
-    lower.internal_op("Cast", vec![response], F32, supports, Vec::new())
-}
-
 fn gather_column(lower: &mut ScoreOps<'_>, input: &LoweredTensor, column: usize) -> LoweredTensor {
     let index = index_constant(lower, column as i32, vec![1]);
     lower.internal_op("Gather", vec![input.clone(), index], F32, 1, gather_axis(1))
-}
-
-pub(super) fn wide_constant(lower: &ScoreOps<'_>, name: &str, value: f32) -> LoweredTensor {
-    LoweredTensor::StaticConstant {
-        name: lower.name(name),
-        data_type: F64,
-        dims: vec![1, 1],
-        quant: QuantEncoding::None,
-        bytes: f64::from(value).to_le_bytes().to_vec(),
-    }
 }
 
 fn concat_axis() -> Vec<QnnParamSpec> {

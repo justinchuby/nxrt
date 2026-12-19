@@ -1275,7 +1275,11 @@ unsafe extern "C" fn mock_graph_execute(
                 values.insert(op.output_names[0].clone(), out);
                 shapes.insert(op.output_names[0].clone(), out_dims);
             }
-            "ElementWiseAdd" | "ElementWisePower" | "ElementWiseMultiply" | "ElementWiseDivide"
+            "ElementWiseAdd"
+            | "ElementWiseSubtract"
+            | "ElementWisePower"
+            | "ElementWiseMultiply"
+            | "ElementWiseDivide"
                 if g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_64 =>
             {
                 let left = &op.input_names[0];
@@ -1291,6 +1295,7 @@ unsafe extern "C" fn mock_graph_execute(
                         let b = wide_values[right][broadcast_offset(i, &shapes[right], dims)];
                         match op.op_type.as_str() {
                             "ElementWisePower" => a.powf(b),
+                            "ElementWiseSubtract" => a - b,
                             "ElementWiseMultiply" => a * b,
                             "ElementWiseDivide" => a / b,
                             _ => a + b,
@@ -4487,10 +4492,10 @@ mod tests {
         );
         let mut nonlinear = linear.clone();
         let linear_id = nonlinear.nodes().values().next().unwrap().id();
-        nonlinear.node_mut(linear_id).attributes_mut().insert(
-            "post_transform".into(),
-            Attribute::String("LOGISTIC".into()),
-        );
+        nonlinear
+            .node_mut(linear_id)
+            .attributes_mut()
+            .insert("post_transform".into(), Attribute::String("SOFTMAX".into()));
         let (runtime, _) = mock_runtime(QnnConfig::gpu(), false, false, false);
         let error = crate::lowering::lower_graph_candidates(&runtime, &nonlinear, None)
             .into_values()
@@ -4498,8 +4503,17 @@ mod tests {
             .unwrap()
             .expect_err("Float64 scores must not be narrowed before a regression transform");
         assert!(
-            error.to_string().contains("Float64 nonlinear regression"),
+            error.to_string().contains("this Float64 score transform"),
             "{error}"
+        );
+        let mut logistic = linear.clone();
+        logistic.node_mut(linear_id).attributes_mut().insert(
+            "post_transform".into(),
+            Attribute::String("LOGISTIC".into()),
+        );
+        assert_eq!(
+            run(logistic, doubles(vec![3], &[huge, huge, 1.0])),
+            [(1.0 / (1.0 + (-1.5f64).exp())) as f32]
         );
         assert_eq!(run(linear, doubles(vec![3], &[huge, huge, 1.0])), [1.5]);
         let linear_svm = make_graph(
@@ -4534,6 +4548,59 @@ mod tests {
             run(threshold, doubles(vec![3, 1], &[-tiny, 0.0, tiny])),
             [-1.0, -1.0, 1.0]
         );
+        for (kind, shape, features, supports, transform, one_class) in [
+            (
+                "RBF",
+                [3, 1],
+                vec![16_777_217.0, 16_777_216.0, 16_777_218.0],
+                vec![16_777_216.0; 2],
+                "NONE",
+                true,
+            ),
+            (
+                "POLY",
+                [2, 2],
+                vec![16_777_217.0, 16_777_216.0, 16_777_216.0, 16_777_217.0],
+                vec![1.0, -1.0, 0.0, 0.0],
+                "NONE",
+                false,
+            ),
+            (
+                "SIGMOID",
+                [2, 2],
+                vec![16_777_217.0, 16_777_216.0, 16_777_216.0, 16_777_217.0],
+                vec![1.0, -1.0, 0.0, 0.0],
+                "LOGISTIC",
+                false,
+            ),
+        ] {
+            let graph = make_graph(
+                "SVMRegressor",
+                DataType::Float64,
+                &shape,
+                &[shape[0], 1],
+                vec![
+                    ("coefficients", Attribute::Floats(vec![1.0, 0.0])),
+                    ("support_vectors", Attribute::Floats(supports)),
+                    ("n_supports", Attribute::Int(2)),
+                    ("rho", Attribute::Floats(vec![-0.75])),
+                    ("kernel_type", Attribute::String(kind.into())),
+                    ("kernel_params", Attribute::Floats(vec![0.5, 0.25, 3.0])),
+                    ("post_transform", Attribute::String(transform.into())),
+                    ("one_class", Attribute::Int(i64::from(one_class))),
+                ],
+            );
+            let input = doubles(shape.to_vec(), &features);
+            let expected = InferenceSession::builder()
+                .model_graph(graph.clone(), Default::default())
+                .option("opset_conversion", "off")
+                .build()
+                .unwrap()
+                .run(&[("x", &input)])
+                .unwrap()[0]
+                .to_vec_f32();
+            assert_eq!(run(graph, input), expected, "{kind} {transform}");
+        }
 
         for (kind, input_shape, values, vectors, one_class) in [
             (

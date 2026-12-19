@@ -1216,10 +1216,10 @@ calibration, with a batch limit governed by the unrolled graph budget.
 QNN lowers static `LinearRegressor` and `SVMRegressor` on Adreno in
 user-provided precision mode. Float32, Int32, and Int64 inputs use Float32
 projection and score transforms. Float64 inputs use ordered Float64
-projections for linear regression, including linear SVM support vectors and
-one-class thresholds, within a 512-term feature/support budget and subject
-to QAIRT validation. Float64 nonlinear
-regression kernels and score transforms are not claimed. For the Float32 path,
+projections, all four SVM support-vector kernels, one-class thresholds,
+and `LOGISTIC`, within a 512-term feature/support budget and subject to
+QAIRT validation. Float64 `SOFTMAX`, `SOFTMAX_ZERO`, and `PROBIT` regression
+transforms are not claimed. For the Float32 path,
 support-vector kernels compute each `LINEAR`,
 `POLY`, `RBF`, or `SIGMOID` response before applying its coefficient. RBF
 reduces squared feature differences rather than expanding squared norms.

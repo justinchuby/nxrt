@@ -1038,6 +1038,62 @@ fn ml_regression_preserves_wide_numeric_features_on_adreno() {
 
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_float64_svm_rbf_uses_wide_distances_before_the_one_class_threshold() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = add_val(&mut graph, "x", DataType::Float64, &[3, 1]);
+    let y = add_val(&mut graph, "y", DataType::Float32, &[3, 1]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "SVMRegressor", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes.extend([
+        ("coefficients".into(), Attribute::Floats(vec![1.0])),
+        (
+            "support_vectors".into(),
+            Attribute::Floats(vec![16_777_216.0]),
+        ),
+        ("n_supports".into(), Attribute::Int(1)),
+        ("kernel_type".into(), Attribute::String("RBF".into())),
+        (
+            "kernel_params".into(),
+            Attribute::Floats(vec![0.5, 0.0, 0.0]),
+        ),
+        ("rho".into(), Attribute::Floats(vec![-0.75])),
+        ("one_class".into(), Attribute::Int(1)),
+    ]);
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        compiled_qnn_backend(session.graph().nodes().values().next().unwrap()),
+        Some(backend)
+    );
+    let input = Tensor::from_raw(
+        DataType::Float64,
+        vec![3, 1],
+        &[16_777_217.0f64, 16_777_216.0, 16_777_218.0]
+            .map(f64::to_le_bytes)
+            .concat(),
+    )
+    .unwrap();
+    let outputs = session.run(&[("x", &input)]).unwrap();
+    assert_eq!(outputs[0].to_vec_f32(), [-1.0, 1.0, -1.0]);
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
 fn ml_linear_regressor_converts_and_runs_without_host_fallback_on_adreno() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::{InferenceSession, Tensor};

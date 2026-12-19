@@ -5,9 +5,8 @@ use nxrt_ep_ops::score_transform::{
 };
 use nxrt_ir::svm_classifier::Calibration;
 
-use super::{
-    LoweredTensor, QnnParamSpec, ScoreOps, gather_axis, index_constant, pairwise::wide_constant,
-};
+use super::super::ml_linear::wide_logistic_to_f32;
+use super::{LoweredTensor, QnnParamSpec, ScoreOps, gather_axis, index_constant};
 use crate::ffi::{
     QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_32 as F32, QNN_DATATYPE_FLOAT_64 as F64,
     QNN_DATATYPE_INT_32,
@@ -59,8 +58,7 @@ pub(super) fn couple(
     let mut pair = 0;
     for i in 0..classes {
         for j in i + 1..classes {
-            let probability =
-                pair_probability(lower, margins[pair].clone(), calibration, pair, &zero);
+            let probability = pair_probability(lower, margins[pair].clone(), calibration, pair);
             let is_nan = lower.compare(
                 "ElementWiseNotEqual",
                 probability.clone(),
@@ -210,7 +208,6 @@ fn pair_probability(
     margin: LoweredTensor,
     calibration: Calibration<'_>,
     pair: usize,
-    zero: &LoweredTensor,
 ) -> LoweredTensor {
     let a = constant(
         lower,
@@ -224,43 +221,8 @@ fn pair_probability(
     );
     let equation = op(lower, "ElementWiseMultiply", &a, &margin);
     let equation = op(lower, "ElementWiseAdd", &equation, &b);
-    let nonpositive = lower.compare("ElementWiseLessEqual", equation.clone(), zero.clone());
     let argument = lower.internal_op("Cast", vec![equation], F64, 1, Vec::new());
-    let magnitude = lower.internal_op("ElementWiseAbs", vec![argument], F64, 1, Vec::new());
-    let one = wide_constant(lower, "probability_wide_one", 1.0);
-    let minus_one = wide_constant(lower, "probability_wide_minus_one", -1.0);
-    let neg = lower.internal_op(
-        "ElementWiseMultiply",
-        vec![magnitude, minus_one],
-        F64,
-        1,
-        Vec::new(),
-    );
-    let exp = lower.internal_op("ElementWiseExp", vec![neg], F64, 1, Vec::new());
-    let denominator = lower.internal_op(
-        "ElementWiseAdd",
-        vec![one.clone(), exp.clone()],
-        F64,
-        1,
-        Vec::new(),
-    );
-    let direct = lower.internal_op(
-        "ElementWiseDivide",
-        vec![one, denominator.clone()],
-        F64,
-        1,
-        Vec::new(),
-    );
-    let scaled = lower.internal_op(
-        "ElementWiseDivide",
-        vec![exp, denominator],
-        F64,
-        1,
-        Vec::new(),
-    );
-    let direct = lower.internal_op("Cast", vec![direct], F32, 1, Vec::new());
-    let scaled = lower.internal_op("Cast", vec![scaled], F32, 1, Vec::new());
-    select(lower, nonpositive, &direct, &scaled)
+    wide_logistic_to_f32(lower, argument, true)
 }
 
 fn column(lower: &mut ScoreOps<'_>, input: &LoweredTensor, i: i32) -> LoweredTensor {

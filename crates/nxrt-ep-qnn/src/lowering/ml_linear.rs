@@ -10,7 +10,8 @@ use super::{LoweredTensor, LoweredUnit, QnnParamSpec, ml_scores::ScoreOps, requi
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
 use crate::ffi::{
-    QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_FLOAT_64, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64,
+    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_FLOAT_64, QNN_DATATYPE_INT_32,
+    QNN_DATATYPE_INT_64, Qnn_DataType_t,
 };
 use crate::runtime::QnnRuntime;
 use crate::shared_context::QuantEncoding;
@@ -146,13 +147,9 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         x = lower.internal_op("Reshape", vec![x], dtype, width, Vec::new());
     }
     if data_type == QNN_DATATYPE_FLOAT_64 {
-        if !matches!(transform, Transform::None) && !one_class
-            || support
-                .as_ref()
-                .is_some_and(|model| !matches!(model.kind, KernelKind::Linear))
-        {
+        if !matches!(transform, Transform::None | Transform::Logistic) && !one_class {
             return Err(unsupported(
-                "Float64 regression on Adreno requires a linear projection and NONE or a one-class threshold; choose a provider with Float64 nonlinear regression".into(),
+                "Float64 regression on Adreno supports NONE, LOGISTIC, or a one-class threshold; choose another provider for this Float64 score transform".into(),
             ));
         }
         let supports = support.as_ref().map_or(0, |model| model.supports);
@@ -166,13 +163,13 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         }
         let (source, seed) = if let Some(model) = support {
             (
-                ordered_dot(
+                ordered_support_responses(
                     &mut lower,
                     x,
                     model.support_vectors,
                     model.supports as u32,
-                    "support_responses",
-                    -0.0,
+                    model.kind,
+                    model.parameters,
                 ),
                 0.0,
             )
@@ -214,6 +211,9 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
                 y,
                 Vec::new(),
             );
+        } else if matches!(transform, Transform::Logistic) {
+            let values = wide_logistic_to_f32(&mut lower, score, false);
+            lower.emit("Reshape", vec![values], y, Vec::new());
         } else {
             lower.emit("Cast", vec![score], y, Vec::new());
         }
@@ -312,16 +312,36 @@ pub(super) fn ordered_dot(
     name: &str,
     seed: f64,
 ) -> LoweredTensor {
+    ordered_reduction(
+        lower,
+        x,
+        weights,
+        columns,
+        name,
+        OrderedReduction::Dot(seed),
+    )
+}
+
+enum OrderedReduction {
+    Dot(f64),
+    SquaredDistance,
+}
+
+fn ordered_reduction(
+    lower: &mut ScoreOps<'_>,
+    x: LoweredTensor,
+    weights: &[f32],
+    columns: u32,
+    name: &str,
+    reduction: OrderedReduction,
+) -> LoweredTensor {
     let dtype = x.data_type();
-    let constant = |lower: &ScoreOps<'_>, name: String, columns, values: Vec<f64>| {
-        if dtype == QNN_DATATYPE_FLOAT_64 {
-            wide_table(lower, &name, columns, values)
-        } else {
-            lower.constant(name, columns, values)
-        }
+    let seed = match reduction {
+        OrderedReduction::Dot(seed) => seed,
+        OrderedReduction::SquaredDistance => 0.0,
     };
     let features = x.dims()[1] as usize;
-    let mut sum = constant(lower, format!("{name}_seed"), 1, vec![seed]);
+    let mut sum = projection_constant(lower, dtype, format!("{name}_seed"), 1, [seed]);
     for column in 0..features {
         let indices = LoweredTensor::StaticConstant {
             name: lower.name(&format!("{name}_index_{column}")),
@@ -340,22 +360,29 @@ pub(super) fn ordered_dot(
                 value: 1,
             }],
         );
-        let vector = constant(
+        let vector = projection_constant(
             lower,
+            dtype,
             format!("{name}_feature_{column}"),
             columns,
             weights
                 .chunks_exact(features)
-                .map(|row| f64::from(row[column]))
-                .collect(),
+                .map(|row| f64::from(row[column])),
         );
-        let product = lower.internal_op(
-            "ElementWiseMultiply",
-            vec![feature, vector],
-            dtype,
-            columns,
-            Vec::new(),
-        );
+        let factors = match reduction {
+            OrderedReduction::Dot(_) => vec![feature, vector],
+            OrderedReduction::SquaredDistance => {
+                let delta = lower.internal_op(
+                    "ElementWiseSubtract",
+                    vec![feature, vector],
+                    dtype,
+                    columns,
+                    Vec::new(),
+                );
+                vec![delta.clone(), delta]
+            }
+        };
+        let product = lower.internal_op("ElementWiseMultiply", factors, dtype, columns, Vec::new());
         sum = lower.internal_op(
             "ElementWiseAdd",
             vec![sum, product],
@@ -367,7 +394,167 @@ pub(super) fn ordered_dot(
     sum
 }
 
-fn wide_table(
+pub(super) fn ordered_support_responses(
+    lower: &mut ScoreOps<'_>,
+    x: LoweredTensor,
+    vectors: &[f32],
+    supports: u32,
+    kind: KernelKind,
+    parameters: [f32; 3],
+) -> LoweredTensor {
+    let dtype = x.data_type();
+    let rbf = matches!(kind, KernelKind::Rbf);
+    let reduction = if rbf {
+        OrderedReduction::SquaredDistance
+    } else {
+        OrderedReduction::Dot(-0.0)
+    };
+    let sum = ordered_reduction(lower, x, vectors, supports, "support_responses", reduction);
+    if matches!(kind, KernelKind::Linear) {
+        return sum;
+    }
+    let [gamma, offset, degree] = parameters.map(f64::from);
+    let gamma = projection_constant(
+        lower,
+        dtype,
+        "response_gamma".into(),
+        1,
+        [if rbf { -gamma } else { gamma }],
+    );
+    let scaled = lower.internal_op(
+        "ElementWiseMultiply",
+        vec![sum, gamma],
+        dtype,
+        supports,
+        Vec::new(),
+    );
+    let argument = if rbf {
+        scaled
+    } else {
+        let offset = projection_constant(lower, dtype, "response_offset".into(), 1, [offset]);
+        lower.internal_op(
+            "ElementWiseAdd",
+            vec![scaled, offset],
+            dtype,
+            supports,
+            Vec::new(),
+        )
+    };
+    // Both reference profiles evaluate the nonlinear function in Float64.
+    // Only the Float32 profile rounds its argument and response to Float32.
+    let argument = if dtype == QNN_DATATYPE_FLOAT_32 {
+        lower.internal_op(
+            "Cast",
+            vec![argument],
+            QNN_DATATYPE_FLOAT_64,
+            supports,
+            Vec::new(),
+        )
+    } else {
+        argument
+    };
+    let (operation, operands) = match kind {
+        KernelKind::Rbf => ("ElementWiseExp", vec![argument]),
+        KernelKind::Polynomial => (
+            "ElementWisePower",
+            vec![argument, wide_table(lower, "response_degree", 1, [degree])],
+        ),
+        KernelKind::Sigmoid => ("Tanh", vec![argument]),
+        KernelKind::Linear => unreachable!("linear response returns the dot product"),
+    };
+    let result = lower.internal_op(
+        operation,
+        operands,
+        QNN_DATATYPE_FLOAT_64,
+        supports,
+        Vec::new(),
+    );
+    if dtype == QNN_DATATYPE_FLOAT_32 {
+        lower.internal_op("Cast", vec![result], dtype, supports, Vec::new())
+    } else {
+        result
+    }
+}
+
+pub(super) fn wide_logistic_to_f32(
+    lower: &mut ScoreOps<'_>,
+    value: LoweredTensor,
+    negate_input: bool,
+) -> LoweredTensor {
+    let wide = QNN_DATATYPE_FLOAT_64;
+    let narrow = QNN_DATATYPE_FLOAT_32;
+    let columns = value.dims()[1];
+    let zero = wide_table(lower, "logistic_zero", 1, [0.0]);
+    let one = wide_table(lower, "logistic_one", 1, [1.0]);
+    let minus_one = wide_table(lower, "logistic_minus_one", 1, [-1.0]);
+    let comparison = if negate_input {
+        "ElementWiseLessEqual"
+    } else {
+        "ElementWiseGreaterEqual"
+    };
+    let nonnegative = lower.internal_op(
+        comparison,
+        vec![value.clone(), zero],
+        QNN_DATATYPE_BOOL_8,
+        columns,
+        Vec::new(),
+    );
+    let absolute = lower.internal_op("ElementWiseAbs", vec![value], wide, columns, Vec::new());
+    let negative = lower.internal_op(
+        "ElementWiseMultiply",
+        vec![absolute, minus_one],
+        wide,
+        columns,
+        Vec::new(),
+    );
+    let exp = lower.internal_op("ElementWiseExp", vec![negative], wide, columns, Vec::new());
+    let denominator = lower.internal_op(
+        "ElementWiseAdd",
+        vec![one.clone(), exp.clone()],
+        wide,
+        columns,
+        Vec::new(),
+    );
+    let upper = lower.internal_op(
+        "ElementWiseDivide",
+        vec![one, denominator.clone()],
+        wide,
+        columns,
+        Vec::new(),
+    );
+    let lower_half = lower.internal_op(
+        "ElementWiseDivide",
+        vec![exp, denominator],
+        wide,
+        columns,
+        Vec::new(),
+    );
+    let upper = lower.internal_op("Cast", vec![upper], narrow, columns, Vec::new());
+    let lower_half = lower.internal_op("Cast", vec![lower_half], narrow, columns, Vec::new());
+    lower.internal_op(
+        "ElementWiseSelect",
+        vec![nonnegative, upper, lower_half],
+        narrow,
+        columns,
+        Vec::new(),
+    )
+}
+
+fn projection_constant(
+    lower: &ScoreOps<'_>,
+    dtype: Qnn_DataType_t,
+    name: String,
+    columns: u32,
+    values: impl IntoIterator<Item = f64>,
+) -> LoweredTensor {
+    if dtype == QNN_DATATYPE_FLOAT_64 {
+        wide_table(lower, &name, columns, values)
+    } else {
+        lower.constant(name, columns, values)
+    }
+}
+
+pub(super) fn wide_table(
     lower: &ScoreOps<'_>,
     name: &str,
     columns: u32,
