@@ -5,24 +5,6 @@ use super::*;
 use parallel::{Branch, Dispatch, Worker};
 
 impl Profile {
-    pub(super) fn static_pipelines(self, graph: &Graph, limit: usize) -> usize {
-        graph
-            .nodes()
-            .values()
-            .filter_map(|n| {
-                if !self.candidate(graph, n) {
-                    return None;
-                }
-                let x = graph.value(n.inputs().first().copied().flatten()?);
-                let shape = nxrt_ir::as_static_shape(x.tensor_shape()?)?;
-                let (_, prefix) = shape.split_last()?;
-                let r = Region::from_graph(graph, n, nxrt_ir::checked_numel(prefix)?)?;
-                (self.pipeline_fits(&r) && self.select(n, &r)).then_some(())
-            })
-            .take(limit)
-            .count()
-    }
-
     pub(super) fn pipeline_fits(self, r: &Region) -> bool {
         let (h, up) = match r.op {
             Operation::Activated {
