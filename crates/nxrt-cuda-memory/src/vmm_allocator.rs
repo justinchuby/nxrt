@@ -532,6 +532,18 @@ impl Spans {
             .any(|record| record.unproven_granules.is_some())
     }
 
+    fn check_raw_access(&self) -> Result<(), MemoryError> {
+        if self.failed_commits.is_empty() {
+            return Ok(());
+        }
+        Err(invalid(
+            0,
+            "CUDA raw reservation access refused: this arena still owns a failed range \
+             commit; recover its exact residuals or recreate the arena"
+                .into(),
+        ))
+    }
+
     fn adopt_nonpooled_lease(
         &self,
         lease: &mut MemoryLease,
@@ -583,23 +595,6 @@ impl Spans {
             }
         }
         Ok(())
-    }
-
-    fn invalidate_raw_access_receipts(&mut self) -> bool {
-        let mut invalidated = false;
-        for record in &mut self.failed_commits {
-            if record.unproven_granules.is_none() && !record.mapped.is_empty() {
-                record.unproven_granules = Some(
-                    record
-                        .mapped
-                        .iter()
-                        .map(|block| block.offset / self.granularity)
-                        .collect(),
-                );
-                invalidated = true;
-            }
-        }
-        invalidated
     }
 
     fn retain_failed_commit(
@@ -1555,6 +1550,12 @@ impl CudaVmmAllocator {
     /// The closure receives `(&mut CudaReservation, &CudaVirtualBacking)`.
     /// It **must not** attempt to re-lock this allocator (would deadlock).
     ///
+    /// # Panics
+    /// A reservation retaining a failed commit cannot be exposed to a raw
+    /// edit: the callback could replace it and split ownership from its lease.
+    /// Recover its exact residuals or recreate the arena before using raw
+    /// reservation access again.
+    ///
     /// [`CudaReservation`]: nxrt_virtual_memory::ReservationBacking::Reservation
     pub fn with_reservation_mut<R, F>(&self, f: F) -> R
     where
@@ -1565,10 +1566,9 @@ impl CudaVmmAllocator {
     {
         let _section = crate::capture_gate::synchronizing_section();
         let mut arena = self.lock();
-        // A raw edit can remap the same handle at the same address. Revoke
-        // recovery before calling the closure, including on unwind.
-        if arena.spans.invalidate_raw_access_receipts() {
-            arena.reservation.retain_unknown_commit();
+        if let Err(error) = arena.spans.check_raw_access() {
+            drop(arena);
+            panic!("{error}");
         }
         f(&mut arena.reservation, &self.backing)
     }
@@ -2134,6 +2134,7 @@ impl CudaVmmAllocator {
                 ),
             ));
         }
+        let _section = crate::capture_gate::synchronizing_section();
         let mut arena = self.lock();
         let base = <CudaVirtualBacking as ReservationBacking>::base(&arena.reservation);
         let address = ptr.as_ptr() as usize;
@@ -3601,7 +3602,7 @@ mod tests {
     }
 
     #[test]
-    fn range_commit_revokes_recovery_before_raw_access_can_replace_an_identical_mapping() {
+    fn range_commit_blocks_raw_access_until_exact_recovery() {
         let granule = 4096;
         let block = MappedBlock::new(0, granule, 10);
         let mut spans = Spans::new(granule, granule);
@@ -3613,16 +3614,20 @@ mod tests {
         ) else {
             panic!("fixture must start with a mapped residual");
         };
-        assert!(spans.invalidate_raw_access_receipts());
-        // Raw code could replace the block with an identical address, size,
-        // and handle. An address/handle check alone sees no change.
-        use crate::release::ReleaseDriver;
-        driver.unmap(&[block]).unwrap();
-        driver.remap(block).unwrap();
-        assert_retry_refused(&mut spans, &receipt);
+        assert!(
+            spans.check_raw_access().is_err(),
+            "raw edits must not be admitted"
+        );
         assert_eq!(driver.mapped(), [block]);
         assert_eq!(spans.committed, granule);
-        assert!(spans.has_unproven_commits());
+        spans
+            .retry_failed_commit(&receipt, None, |blocks| {
+                Ok(release_runs(&driver, &contiguous_runs(blocks.to_vec())))
+            })
+            .unwrap();
+        spans
+            .check_raw_access()
+            .expect("exact recovery permits raw access again");
     }
 
     #[test]

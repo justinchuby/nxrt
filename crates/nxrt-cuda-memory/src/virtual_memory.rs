@@ -72,6 +72,7 @@
 //!   process to solve one allocation's problem.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
@@ -321,13 +322,15 @@ impl ReservationTeardownTicket {
         if let Err(error) = self.bind_context() {
             let retained = self.blocks.len() + self.quarantined.len();
             note_teardown_bind_failure(self.len, retained);
-            eprintln!(
+            self.armed = true;
+            let _ = writeln!(
+                std::io::stderr().lock(),
                 "cuda_ep: WARNING: could not bind the owning CUDA context for teardown of a {} B \
                  reservation at {:#x}: {error}; retaining its address range and {retained} \
                  physical handle(s) without issuing CUDA unmap, release, or address-free calls",
-                self.len, self.base
+                self.len,
+                self.base
             );
-            self.armed = true;
             return ReservationTeardownOutcome {
                 report: ReservationTeardownReport {
                     unmapped_bytes: 0,
@@ -394,15 +397,17 @@ impl ReservationTeardownTicket {
             // physical backing the driver would not release, hands the next
             // `cuMemAddressReserve` an address the driver still associates with
             // this reservation. Leaking the range is the conservative answer.
-            eprintln!(
-                "cuda_ep: WARNING: retaining a {} B CUDA reservation at {:#x}: {retained} \
-                 block(s) could not be fully released, so its address range is not returned to \
-                 the driver",
-                self.len, self.base,
-            );
             self.blocks = retained_mapped;
             self.quarantined = retained_unmapped;
             self.armed = true;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "cuda_ep: WARNING: retaining a {} B CUDA reservation at {:#x}: {retained} \
+                 block(s) could not be fully released, so its address range is not returned to \
+                 the driver",
+                self.len,
+                self.base,
+            );
             return ReservationTeardownOutcome {
                 report: ReservationTeardownReport {
                     unmapped_bytes: unmapped,
@@ -481,15 +486,6 @@ impl Drop for ReservationTeardownTicket {
         {
             return;
         }
-        eprintln!(
-            "cuda_ep: WARNING: a CUDA reservation teardown ticket for {} B at {:#x} was abandoned \
-             with {} mapped and {} quarantined block(s); its address range and physical handles \
-             are retained rather than reused",
-            self.len,
-            self.base,
-            self.blocks.len(),
-            self.quarantined.len()
-        );
         let retained = ReservationTeardownTicket {
             base: self.base,
             len: std::mem::take(&mut self.len),
@@ -503,7 +499,17 @@ impl Drop for ReservationTeardownTicket {
             faults: self.faults.clone(),
             armed: false,
         };
-        Box::leak(Box::new(retained));
+        let retained = Box::leak(Box::new(retained));
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "cuda_ep: WARNING: a CUDA reservation teardown ticket for {} B at {:#x} was abandoned \
+             with {} mapped and {} quarantined block(s); its address range and physical handles \
+             are retained rather than reused",
+            retained.len,
+            retained.base,
+            retained.blocks.len(),
+            retained.quarantined.len()
+        );
     }
 }
 
@@ -921,6 +927,7 @@ impl CudaVirtualBacking {
         &self,
         granule_count: usize,
     ) -> Result<SharedPrefixReservation, VirtualMemoryError> {
+        let _section = crate::capture_gate::synchronizing_section();
         let pool = self.pool.as_ref().ok_or_else(|| VirtualMemoryError::Os {
             operation: "reserving a shared prefix",
             reason: String::from(
@@ -1337,6 +1344,7 @@ impl CudaVirtualBacking {
         if blocks.is_empty() {
             return RangeDecommit::Unmapped(SpanReleaseReport::default());
         }
+        let _section = crate::capture_gate::synchronizing_section();
         if let Err(error) = self.bind("decommitting CUDA memory") {
             return RangeDecommit::RolledBack(DriverFault::new(
                 "cuCtxSetCurrent",
@@ -2542,12 +2550,6 @@ impl Drop for PhysicalHandlePool {
         if let Err(error) = self.context.bind_to_thread() {
             let retained = handles.len() + retained_handles.len();
             note_teardown_bind_failure(0, retained);
-            eprintln!(
-                "cuda_ep: WARNING: physical handle pool could not bind its owning CUDA context \
-                 during teardown: {error}; retaining {retained} handle(s) ({} B) without issuing \
-                 cuMemRelease",
-                retained.saturating_mul(self.granularity)
-            );
             retained_handles.extend(handles);
             if !retained_handles.is_empty() {
                 Box::leak(retained_handles.into_boxed_slice());
@@ -2555,6 +2557,13 @@ impl Drop for PhysicalHandlePool {
             if let Some(lease) = lease.take() {
                 Box::leak(Box::new(lease));
             }
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "cuda_ep: WARNING: physical handle pool could not bind its owning CUDA context \
+                 during teardown: {error}; retaining {retained} handle(s) ({} B) without issuing \
+                 cuMemRelease",
+                retained.saturating_mul(self.granularity)
+            );
             return;
         }
         let mut release_failed = false;
@@ -2579,14 +2588,6 @@ impl Drop for PhysicalHandlePool {
         // refused them once, and a second refusal at teardown would only turn a
         // recorded fault into a silent one.
         let quarantined = retained_handles.len();
-        if quarantined > 0 {
-            eprintln!(
-                "cuda_ep: WARNING: physical handle pool closing with {quarantined} quarantined \
-                 handle(s) ({} B) whose release the driver refused; their lease is retained until \
-                 CUDA context teardown",
-                self.counters.quarantined_bytes.load(Ordering::Acquire),
-            );
-        }
         let ownership_remains = self.counters.total_owned_bytes.load(Ordering::Acquire) > 0;
         if release_failed || ownership_remains || quarantined > 0 {
             // A failed driver release means physical ownership is uncertain.
@@ -2601,6 +2602,15 @@ impl Drop for PhysicalHandlePool {
             // teardown. Dropping these integers would turn owned quarantine into
             // an unowned leak that cannot be reconciled against the CUDA context.
             Box::leak(retained_handles.into_boxed_slice());
+        }
+        if quarantined > 0 {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "cuda_ep: WARNING: physical handle pool closing with {quarantined} quarantined \
+                 handle(s) ({} B) whose release the driver refused; their lease is retained until \
+                 CUDA context teardown",
+                quarantined.saturating_mul(self.granularity),
+            );
         }
     }
 }
@@ -2908,7 +2918,6 @@ impl Drop for CudaReservation {
     fn drop(&mut self) {
         if self.unknown_commit {
             let _ = self.take_teardown_ticket().retain();
-            use std::io::Write;
             let _ = writeln!(
                 std::io::stderr().lock(),
                 "cuda_ep: retaining CUDA reservation, context, and charges: a range commit \
@@ -2925,23 +2934,24 @@ impl Drop for CudaReservation {
             }
             let mapped = ticket.mapped_blocks().len();
             let Some(queue) = queue_ref.upgrade() else {
-                eprintln!(
+                let _ = ticket.retain();
+                let _ = writeln!(
+                    std::io::stderr().lock(),
                     "cuda_ep: WARNING: the deferred reservation queue was already gone; retaining \
                      this CUDA reservation and its {mapped} mapped block(s) rather than tearing it \
                      down without a stream-ordering proof"
                 );
-                let _ = ticket.retain();
                 return;
             };
             if let Err(error) = queue.enqueue_reservation(ticket) {
-                eprintln!(
+                let _ = error.ticket.retain();
+                let _ = writeln!(
+                    std::io::stderr().lock(),
                     "cuda_ep: WARNING: the deferred reservation queue refused a CUDA reservation \
                      teardown ({}); retaining its address range and {mapped} mapped block(s) \
                      rather than unmapping them before in-flight work has finished",
                     error.rejection.name()
                 );
-                // Retain: no unmap, no release, no address reuse.
-                let _ = error.ticket.retain();
             }
             return;
         }
@@ -2949,15 +2959,16 @@ impl Drop for CudaReservation {
             && let Some(synchronize) = &self.teardown_synchronizer
             && let Err(error) = synchronize()
         {
-            eprintln!(
-                "cuda_ep: WARNING: reservation teardown synchronization failed; retaining {} \
-                 mapped block(s) until CUDA context teardown: {error}",
-                self.blocks.len()
+            let mapped = self.blocks.len();
+            let _ = self.take_teardown_ticket().retain();
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "cuda_ep: WARNING: reservation teardown synchronization failed; retaining \
+                 {mapped} mapped block(s) until CUDA context teardown: {error}"
             );
             // The mappings and handles may still be in use. Forget the VA range
             // and mapped handles rather than making either reusable or
             // advertising their physical bytes as free.
-            let _ = self.take_teardown_ticket().retain();
             return;
         }
         // Legacy immediate teardown for a backing with no queue: the caller
