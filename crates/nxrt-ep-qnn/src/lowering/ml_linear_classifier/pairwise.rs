@@ -1,19 +1,19 @@
-//! Ordered, uncalibrated linear support-vector classification on QNN.
+//! Ordered, uncalibrated support-vector classification on QNN.
 
 use nxrt_ep_ops::ml_linear::validate_svm_classifier_transform;
 use nxrt_ir::{svm_classifier::Attributes, svm_regressor::KernelKind};
 
 use super::{
     Decision, LoweredTensor, QnnParamSpec, ScoreLayout, ScoreOps, binary_index, first_max,
-    fits_f32_buffer, gather_axis, index_constant,
+    gather_axis, index_constant,
 };
 use crate::ffi::{QNN_DATATYPE_FLOAT_32 as F32, QNN_DATATYPE_FLOAT_64 as F64};
 use crate::shared_context::QuantEncoding;
 
 pub(super) fn validate(model: &Attributes<'_>, width: u32, batch: u32) -> Result<(), String> {
     validate_svm_classifier_transform(model).map_err(|error| error.to_string())?;
-    if model.probability.is_some() || !matches!(model.kind, KernelKind::Linear) {
-        return Err("QNN support-vector voting requires an uncalibrated LINEAR SVMClassifier; select another provider for calibration or nonlinear kernels".into());
+    if model.probability.is_some() {
+        return Err("QNN support-vector voting requires an uncalibrated SVMClassifier; select another provider for probability calibration".into());
     }
     if width as usize != model.features {
         return Err(format!(
@@ -33,7 +33,15 @@ pub(super) fn validate(model: &Attributes<'_>, width: u32, batch: u32) -> Result
             "ordered QNN SVM voting expands beyond {MAX_UNROLLED_TERMS} terms; reduce feature, support, or class count, or use a provider with a native voting kernel"
         ));
     }
-    if !fits_f32_buffer(&[batch, model.supports as u32]) {
+    let response_bytes = match model.kind {
+        KernelKind::Linear => 4,
+        _ => 8,
+    };
+    if batch
+        .checked_mul(model.supports as u32)
+        .and_then(|n| n.checked_mul(response_bytes))
+        .is_none()
+    {
         return Err("reduce batch size or support count to fit QNN's response buffer".into());
     }
     Ok(())
@@ -155,7 +163,8 @@ fn ordered_responses(
     model: &Attributes<'_>,
 ) -> LoweredTensor {
     let supports = model.supports as u32;
-    let mut sum = lower.constant("dot_seed".into(), 1, [-0.0]);
+    let rbf = matches!(model.kind, KernelKind::Rbf);
+    let mut sum = lower.constant("response_seed".into(), 1, [if rbf { 0.0 } else { -0.0 }]);
     for column in 0..model.features {
         let feature = gather_column(lower, &x, column);
         let coefficients = lower.constant(
@@ -166,13 +175,19 @@ fn ordered_responses(
                 .chunks_exact(model.features)
                 .map(|row| f64::from(row[column])),
         );
-        let product = lower.internal_op(
-            "ElementWiseMultiply",
-            vec![feature, coefficients],
-            F32,
-            supports,
-            Vec::new(),
-        );
+        let factors = if rbf {
+            let delta = lower.internal_op(
+                "ElementWiseSubtract",
+                vec![feature, coefficients],
+                F32,
+                supports,
+                Vec::new(),
+            );
+            vec![delta.clone(), delta]
+        } else {
+            vec![feature, coefficients]
+        };
+        let product = lower.internal_op("ElementWiseMultiply", factors, F32, supports, Vec::new());
         sum = lower.internal_op(
             "ElementWiseAdd",
             vec![sum, product],
@@ -181,7 +196,58 @@ fn ordered_responses(
             Vec::new(),
         );
     }
-    sum
+    evaluate_response(lower, sum, model)
+}
+
+fn evaluate_response(
+    lower: &mut ScoreOps<'_>,
+    sum: LoweredTensor,
+    model: &Attributes<'_>,
+) -> LoweredTensor {
+    let [gamma, offset, degree] = model.parameters;
+    let supports = model.supports as u32;
+    if matches!(model.kind, KernelKind::Linear) {
+        return sum;
+    }
+    let gamma = if matches!(model.kind, KernelKind::Rbf) {
+        -gamma
+    } else {
+        gamma
+    };
+    let gamma = lower.constant("response_gamma".into(), 1, [f64::from(gamma)]);
+    let scaled = lower.internal_op(
+        "ElementWiseMultiply",
+        vec![sum, gamma],
+        F32,
+        supports,
+        Vec::new(),
+    );
+    let argument = if matches!(model.kind, KernelKind::Rbf) {
+        scaled
+    } else {
+        let offset = lower.constant("response_offset".into(), 1, [f64::from(offset)]);
+        lower.internal_op(
+            "ElementWiseAdd",
+            vec![scaled, offset],
+            F32,
+            supports,
+            Vec::new(),
+        )
+    };
+    let argument = lower.internal_op("Cast", vec![argument], F64, supports, Vec::new());
+    let (operation, operands) = match model.kind {
+        KernelKind::Rbf => ("ElementWiseExp", vec![argument]),
+        KernelKind::Polynomial => (
+            "ElementWisePower",
+            vec![argument, wide_constant(lower, "response_degree", degree)],
+        ),
+        KernelKind::Sigmoid => ("Tanh", vec![argument]),
+        KernelKind::Linear => unreachable!("linear response returns the dot product"),
+    };
+    // The reference evaluates the nonlinear function on the rounded Float32
+    // argument in double precision, then rounds the response back to Float32.
+    let response = lower.internal_op(operation, operands, F64, supports, Vec::new());
+    lower.internal_op("Cast", vec![response], F32, supports, Vec::new())
 }
 
 fn gather_column(lower: &mut ScoreOps<'_>, input: &LoweredTensor, column: usize) -> LoweredTensor {
