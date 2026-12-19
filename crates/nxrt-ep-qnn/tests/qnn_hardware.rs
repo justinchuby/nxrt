@@ -622,8 +622,43 @@ fn ml_legacy_float64_tree_average_and_score_transforms_execute_on_adreno_without
     }
 }
 
+#[path = "common/large_label_encoder.rs"]
+mod large_label_encoder;
 #[path = "common/legacy_float64_tree.rs"]
 mod legacy_float64_tree;
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and both HTP and Adreno GPU hardware"]
+fn ml_large_label_encoder_runs_without_host_fallback_on_qnn() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::InferenceSession;
+
+    let (graph, input, expected) = large_label_encoder::int32_lookup();
+    for config in [QnnConfig::htp(), QnnConfig::gpu()] {
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(
+                config.with_library_dir(qnn_lib_dir()),
+            )))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap_or_else(|error| {
+                panic!("{backend:?} could not build the large LabelEncoder: {error}")
+            });
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        let result = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(result[0].shape, [2, 1, 3]);
+        assert_eq!(result[0].as_bytes(), expected);
+    }
+}
 
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]

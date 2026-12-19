@@ -1041,30 +1041,6 @@ unsafe extern "C" fn mock_graph_execute(
     // Execute core ops in topological order.
     for op in &g.ops {
         match op.op_type.as_str() {
-            "ElementWiseSelect"
-                if op
-                    .input_names
-                    .iter()
-                    .all(|name| int_values.contains_key(name)) =>
-            {
-                let mask = &int_values[&op.input_names[0]];
-                let yes = &int_values[&op.input_names[1]];
-                let no = &int_values[&op.input_names[2]];
-                let out = mask
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &choice)| {
-                        if choice != 0 {
-                            yes[i % yes.len()]
-                        } else {
-                            no[i % no.len()]
-                        }
-                    })
-                    .collect();
-                let output = &op.output_names[0];
-                int_values.insert(output.clone(), out);
-                shapes.insert(output.clone(), g.tensors[output].dims.clone());
-            }
             "ElementWiseEqual"
             | "ElementWiseNotEqual"
             | "ElementWiseLess"
@@ -1111,38 +1087,34 @@ unsafe extern "C" fn mock_graph_execute(
                 };
                 int_values.insert(output.clone(), mask);
             }
-            "ElementWiseSelect"
-                if int_values.contains_key(&op.input_names[0])
-                    && (op.input_names[1..]
-                        .iter()
-                        .all(|name| values.contains_key(name))
-                        || op.input_names[1..]
-                            .iter()
-                            .all(|name| wide_values.contains_key(name))) =>
-            {
+            "ElementWiseSelect" if int_values.contains_key(&op.input_names[0]) => {
                 let mask = &op.input_names[0];
                 let yes = &op.input_names[1];
                 let no = &op.input_names[2];
                 let output = &op.output_names[0];
                 let dims = &g.tensors[output].dims;
-                let Some(mask_dims) = shapes
-                    .get(mask)
-                    .or_else(|| g.tensors.get(mask).map(|t| &t.dims))
+                let shape = |name| {
+                    shapes
+                        .get(name)
+                        .or_else(|| g.tensors.get(name).map(|t| &t.dims))
+                };
+                let (Some(mask_dims), Some(yes_dims), Some(no_dims)) =
+                    (shape(mask), shape(yes), shape(no))
                 else {
                     return MOCK_ERR_INVALID_ARG;
                 };
                 let mask = (int_values[mask].as_slice(), mask_dims.as_slice());
-                if let (Some(a), Some(b)) = (wide_values.get(yes), wide_values.get(no)) {
-                    let out = broadcast_select(mask, (a, &shapes[yes]), (b, &shapes[no]), dims);
+                if let (Some(a), Some(b)) = (int_values.get(yes), int_values.get(no)) {
+                    let out = broadcast_select(mask, (a, yes_dims), (b, no_dims), dims);
+                    int_values.insert(output.clone(), out);
+                } else if let (Some(a), Some(b)) = (wide_values.get(yes), wide_values.get(no)) {
+                    let out = broadcast_select(mask, (a, yes_dims), (b, no_dims), dims);
                     wide_values.insert(output.clone(), out);
-                } else {
-                    let out = broadcast_select(
-                        mask,
-                        (&values[yes], &shapes[yes]),
-                        (&values[no], &shapes[no]),
-                        dims,
-                    );
+                } else if let (Some(a), Some(b)) = (values.get(yes), values.get(no)) {
+                    let out = broadcast_select(mask, (a, yes_dims), (b, no_dims), dims);
                     values.insert(output.clone(), out);
+                } else {
+                    return MOCK_ERR_INVALID_ARG;
                 }
                 shapes.insert(output.clone(), dims.clone());
             }
@@ -1428,7 +1400,12 @@ unsafe extern "C" fn mock_graph_execute(
                 values.insert(output.clone(), result);
                 shapes.insert(output.clone(), shapes[input].clone());
             }
-            "ReduceMax" if g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_64 => {
+            "ReduceMax"
+                if matches!(
+                    g.tensors[&op.output_names[0]].data_type,
+                    QNN_DATATYPE_FLOAT_64 | QNN_DATATYPE_INT_32
+                ) =>
+            {
                 let input = &op.input_names[0];
                 let output = &op.output_names[0];
                 let Some((&width, leading)) = shapes[input].split_last() else {
@@ -1441,11 +1418,21 @@ unsafe extern "C" fn mock_graph_execute(
                 {
                     return MOCK_ERR_INVALID_ARG;
                 }
-                let reduced = wide_values[input]
-                    .chunks_exact(width as usize)
-                    .map(|row| row.iter().copied().fold(f64::NEG_INFINITY, f64::max))
-                    .collect();
-                wide_values.insert(output.clone(), reduced);
+                if let Some(values) = int_values.get(input) {
+                    let reduced = values
+                        .chunks_exact(width as usize)
+                        .map(|row| row.iter().copied().fold(i64::MIN, i64::max))
+                        .collect();
+                    int_values.insert(output.clone(), reduced);
+                } else if let Some(values) = wide_values.get(input) {
+                    let reduced = values
+                        .chunks_exact(width as usize)
+                        .map(|row| row.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+                        .collect();
+                    wide_values.insert(output.clone(), reduced);
+                } else {
+                    return MOCK_ERR_INVALID_ARG;
+                }
                 shapes.insert(output.clone(), dims.clone());
             }
             "ReduceMax" | "ReduceSum" | "ReduceMean" => {
@@ -2566,6 +2553,9 @@ fn mock_runtime_with_policy(
     (rt, telemetry)
 }
 
+#[cfg(test)]
+#[path = "../tests/common/large_label_encoder.rs"]
+mod large_label_encoder;
 #[cfg(test)]
 #[path = "../tests/common/legacy_float64_tree.rs"]
 mod legacy_float64_tree;
@@ -5465,6 +5455,49 @@ mod tests {
             .map(u64::to_le_bytes)
             .concat()
         );
+        let many_keys: Vec<_> = keys
+            .into_iter()
+            .chain((2..36).map(f64::from))
+            .chain([f64::from_bits(0xfff8_0000_0000_0007)])
+            .collect();
+        let many_values: Vec<_> = values
+            .into_iter()
+            .chain((2..36).map(|x| (-f64::from(x)).to_bits()))
+            .chain([0x7ff8_0000_0000_1234])
+            .collect();
+        let wide_graph = make_graph(
+            DataType::Float64,
+            DataType::Float64,
+            &many_keys
+                .into_iter()
+                .flat_map(f64::to_le_bytes)
+                .collect::<Vec<_>>(),
+            &many_values
+                .iter()
+                .copied()
+                .flat_map(u64::to_le_bytes)
+                .collect::<Vec<_>>(),
+            &wide_fallback.to_le_bytes(),
+            many_values.len(),
+        );
+        let result = run(
+            wide_graph,
+            DataType::Float64,
+            &x.map(f64::to_le_bytes).concat(),
+        );
+        assert_eq!(
+            result,
+            [
+                values[0],
+                values[1],
+                wide_fallback,
+                0x7ff8_0000_0000_1234,
+                values[3],
+                wide_fallback
+            ]
+            .map(u64::to_le_bytes)
+            .concat()
+        );
 
         for (dtype, unsafe_key) in [
             (DataType::Float32, 0.0f32.to_le_bytes().to_vec()),
@@ -5661,6 +5694,7 @@ mod tests {
                 )),
             );
         }
+
         graph.insert_node(node);
         let bytes = |values: [i32; 4]| {
             values
@@ -5703,6 +5737,66 @@ mod tests {
                     "ElementWiseSelect",
                     "ElementWiseEqual",
                     "ElementWiseSelect"
+                ]
+            );
+            assert_eq!(observed.graphs_executed, 1);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_label_encoder_vectorizes_large_tables_and_binds_the_scratch_budget() {
+        use nxrt_session::InferenceSession;
+
+        let (graph, input, expected) = super::large_label_encoder::int32_lookup();
+        for config in [QnnConfig::htp(), QnnConfig::gpu()] {
+            let backend = config.backend;
+            let (runtime, telemetry) = mock_runtime(config, false, false, false);
+
+            let mut over_budget = graph.clone();
+            over_budget.set_opset_import("ai.onnx.ml", 5);
+            for value in [graph.inputs()[0], graph.outputs()[0]] {
+                over_budget
+                    .value_mut(value)
+                    .set_shape(nxrt_ir::static_shape([8192, 2]));
+            }
+            let error = crate::lowering::lower_graph_candidates(&runtime, &over_budget, None)
+                .into_values()
+                .next()
+                .unwrap()
+                .expect_err("oversized compare matrix must decline before allocation");
+            assert!(error.to_string().contains("QNN lookup budget"), "{error}");
+
+            let mut session = InferenceSession::builder()
+                .model_graph(graph.clone(), Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            assert!(session.execution_provider_fallback_report().is_none());
+            let nodes = session.graph().nodes();
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(
+                crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+                Some(backend)
+            );
+            let result = session.run(&[("x", &input)]).unwrap();
+            assert_eq!(result[0].shape, [2, 1, 3]);
+            assert_eq!(result[0].as_bytes(), expected);
+            let observed = telemetry.lock().unwrap();
+            assert_eq!(
+                observed.ops_added,
+                [
+                    "Reshape",
+                    "ElementWiseEqual",
+                    "ElementWiseSelect",
+                    "ReduceMax",
+                    "Reshape",
+                    "Gather"
                 ]
             );
             assert_eq!(observed.graphs_executed, 1);
