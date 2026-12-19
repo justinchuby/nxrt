@@ -13782,6 +13782,123 @@ fn check_ml_preprocess(
         output[0].to_vec_i64()
     );
 
+    let f64 = DataType::Float64;
+    let doubles = [
+        f64::NEG_INFINITY,
+        (-1.0f64).next_down(),
+        -1.0,
+        (-1.0f64).next_up(),
+        -f64::from_bits(1),
+        -0.0,
+        0.0,
+        f64::from_bits(1),
+        1.0f64.next_down(),
+        1.0,
+        1.0f64.next_up(),
+        f64::INFINITY,
+        f64::from_bits(0xfff8_0000_0000_0017),
+    ];
+    let input = Tensor::from_raw(
+        f64,
+        vec![doubles.len()],
+        &doubles.map(f64::to_le_bytes).concat(),
+    )?;
+    for threshold in [-1.0f32, -0.0, 1.0, f32::INFINITY, f32::NAN] {
+        let output = session(
+            "Binarizer",
+            f64,
+            f64,
+            &[doubles.len()],
+            vec![("threshold", Attribute::Float(threshold))],
+        )?
+        .run(&[("x", &input)])?;
+        let expected = doubles
+            .map(|x| f64::from(u8::from(x > f64::from(threshold))).to_le_bytes())
+            .concat();
+        anyhow::ensure!(
+            output[0].as_bytes() == expected,
+            "strict FP64 Binarizer disagrees at threshold {threshold:?}"
+        );
+    }
+
+    let nan_a = f64::from_bits(0x7ff8_0000_0000_0142);
+    let nan_b = f64::from_bits(0xfff0_0000_0000_0042);
+    let impute_input = [
+        nan_a,
+        -0.0,
+        1.0,
+        1.0f64.next_up(),
+        f64::NEG_INFINITY,
+        0.0,
+        f64::from_bits(1),
+        nan_b,
+    ];
+    let input = Tensor::from_raw(
+        f64,
+        vec![2, 4],
+        &impute_input.map(f64::to_le_bytes).concat(),
+    )?;
+    for (sentinel, replacements, expected) in [
+        (
+            f32::NAN,
+            vec![4.0, -0.0, 7.0, 8.0],
+            [
+                4.0,
+                -0.0,
+                1.0,
+                1.0f64.next_up(),
+                f64::NEG_INFINITY,
+                0.0,
+                f64::from_bits(1),
+                8.0,
+            ],
+        ),
+        (
+            -0.0,
+            vec![2.0],
+            [
+                nan_a,
+                2.0,
+                1.0,
+                1.0f64.next_up(),
+                f64::NEG_INFINITY,
+                2.0,
+                f64::from_bits(1),
+                nan_b,
+            ],
+        ),
+        (
+            1.0,
+            vec![-0.0],
+            [
+                nan_a,
+                -0.0,
+                -0.0,
+                1.0f64.next_up(),
+                f64::NEG_INFINITY,
+                0.0,
+                f64::from_bits(1),
+                nan_b,
+            ],
+        ),
+    ] {
+        let output = session(
+            "Imputer",
+            f64,
+            f64,
+            &[2, 4],
+            vec![
+                ("imputed_value_floats", Attribute::Floats(replacements)),
+                ("replaced_value_float", Attribute::Float(sentinel)),
+            ],
+        )?
+        .run(&[("x", &input)])?;
+        anyhow::ensure!(
+            output[0].as_bytes() == expected.map(f64::to_le_bytes).concat(),
+            "strict FP64 Imputer changed unexpected bits for sentinel {sentinel:?}"
+        );
+    }
+
     let normal = Tensor::from_f32(&[2, 3], &[-6., -3., -2., -10., 0., -5.])?;
     let output = session("Normalizer", f32, f32, &[2, 3], vec![])?.run(&[("x", &normal)])?;
     anyhow::ensure!(
@@ -13859,9 +13976,7 @@ fn check_ml_preprocess(
         .is_err(),
         "strict Scaler must fail placement when a vector length differs from the feature width"
     );
-    println!(
-        "PASS: strict Binarizer, Normalizer and Scaler across FP32, INT32 and INT64 preprocessing"
-    );
+    println!("PASS: strict ML preprocessing, including FP64 Binarizer and Imputer");
     Ok(())
 }
 
@@ -19605,7 +19720,7 @@ fn strict_ml_tree_probit_maps_probability_edges_and_preserves_a_small_tail() -> 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_preprocessing_contracts() -> anyhow::Result<()> {
-    let build = strict_test_builder()?;
+    let build = strict_test_builder_with_ml_conversion(true)?;
     check_ml_preprocess(&build)?;
     check_ml_features(build)
 }

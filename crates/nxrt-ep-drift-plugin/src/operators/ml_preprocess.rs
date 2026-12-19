@@ -17,15 +17,23 @@ pub(super) fn matches(node: &Node, opset: u64) -> bool {
 
 fn imputation_words(imputation: &Imputation, storage: i32) -> Vec<i32> {
     match imputation {
+        Imputation::Float { values, .. } if storage == 3 => values
+            .iter()
+            .flat_map(|&value| wide_words(f64::from(value).to_bits()))
+            .collect(),
         Imputation::Float { values, .. } => {
             values.iter().map(|value| value.to_bits() as i32).collect()
         }
         Imputation::Integer { values, .. } if storage == 2 => values
             .iter()
-            .flat_map(|&value| [value as i32, (value >> 32) as i32])
+            .flat_map(|&value| wide_words(value as u64))
             .collect(),
         Imputation::Integer { values, .. } => values.iter().map(|&value| value as i32).collect(),
     }
+}
+
+fn wide_words(bits: u64) -> [i32; 2] {
+    [bits as i32, (bits >> 32) as i32]
 }
 
 fn failure(op: &str, reason: impl std::fmt::Display) -> EpError {
@@ -42,10 +50,18 @@ fn geometry(
         DataType::Float32 => 0,
         DataType::Int32 => 1,
         DataType::Int64 if cfg!(target_endian = "little") => 2,
+        DataType::Float64
+            if cfg!(target_endian = "little")
+                && matches!(operation, Operation::Binarizer(_) | Operation::Imputer(_)) =>
+        {
+            3
+        }
         _ => {
             return Err(failure(
                 op,
-                format_args!("expected FP32, INT32 or INT64 input, got {dtype:?}"),
+                format_args!(
+                    "expected FP32 or INT32, little-endian INT64, or little-endian FP64 for Binarizer/Imputer, got {dtype:?}"
+                ),
             ));
         }
     };
@@ -57,6 +73,8 @@ fn geometry(
         Operation::Binarizer(threshold) => {
             if dtype_code == 0 {
                 descriptor[5] = threshold.to_bits() as i32;
+            } else if dtype_code == 3 {
+                [descriptor[5], descriptor[6]] = wide_words(f64::from(*threshold).to_bits());
             } else {
                 descriptor[4] = match ml_preprocess::integer_threshold(*threshold, dtype) {
                     IntegerThreshold::Never => -1,
@@ -74,10 +92,12 @@ fn geometry(
         Operation::Imputer(imputation) => {
             let count = imputation.count();
             match imputation {
+                Imputation::Float { sentinel, .. } if dtype_code == 3 => {
+                    [descriptor[5], descriptor[6]] = wide_words(f64::from(*sentinel).to_bits());
+                }
                 Imputation::Float { sentinel, .. } => descriptor[5] = sentinel.to_bits() as i32,
                 Imputation::Integer { sentinel, .. } => {
-                    descriptor[5] = *sentinel as i32;
-                    descriptor[6] = (*sentinel >> 32) as i32;
+                    [descriptor[5], descriptor[6]] = wide_words(*sentinel as u64);
                 }
             }
             descriptor[7] =
@@ -95,7 +115,7 @@ fn geometry(
     if shape.contains(&0) {
         return Ok(None);
     }
-    let max_elements = (i32::MAX - 3) as usize / if dtype_code == 2 { 4 } else { 1 };
+    let max_elements = (i32::MAX - 3) as usize / if matches!(dtype_code, 2 | 3) { 4 } else { 1 };
     let elements = shape
         .iter()
         .try_fold(1usize, |count, dim| count.checked_mul(*dim))
@@ -261,6 +281,36 @@ const BINARY_FLOAT: &str = r#"
   }
 "#;
 
+// Both FP64 comparisons use magnitude words, with signs retained separately.
+const DOUBLE_FIELDS: &str = r#"
+  uint value_lo = ucl::Reinterpret<int, uint>(VALUE.x);
+  uint value_hi = ucl::Reinterpret<int, uint>(VALUE.y);
+  uint bound_lo = ucl::Reinterpret<int, uint>(BOUND_LOW);
+  uint bound_hi = ucl::Reinterpret<int, uint>(BOUND_HIGH);
+  uint v = value_hi & 0x7fffffffu;
+  uint b = bound_hi & 0x7fffffffu;
+  bool v_zero = (v | value_lo) == 0u;
+  bool b_zero = (b | bound_lo) == 0u;
+  bool v_nan = v > 0x7ff00000u || (v == 0x7ff00000u && value_lo != 0u);
+  bool b_nan = b > 0x7ff00000u || (b == 0x7ff00000u && bound_lo != 0u);
+"#;
+
+const BINARY_DOUBLE: &str = r#"
+  bool v_neg = (value_hi >> 31u) != 0u;
+  bool b_neg = (bound_hi >> 31u) != 0u;
+  bool greater = false;
+  if (!v_nan && !b_nan && !(v_zero && b_zero)) {
+    if (v_neg != b_neg) {
+      greater = !v_neg;
+    } else if (v_neg) {
+      greater = v < b || (v == b && value_lo < bound_lo);
+    } else {
+      greater = v > b || (v == b && value_lo > bound_lo);
+    }
+  }
+  result.y = greater ? 0x3ff00000 : 0;
+"#;
+
 const BINARY_END: &str = r#"
   args.output.Write(result, x, 0, slice);
 }
@@ -276,6 +326,14 @@ MAIN_FUNCTION($0) {
 
 const IMPUTE_WIDE: &str = r#"
   if (result.x == args.sentinel_low && result.y == args.sentinel_high) {
+    int feature = args.scalar != 0 ? 0 : x % args.features;
+    result = args.values.Read(feature, 0, 0, 0);
+  }
+"#;
+
+const IMPUTE_DOUBLE: &str = r#"
+  if ((b_nan && v_nan) || (b_zero && v_zero) ||
+      (value_lo == bound_lo && value_hi == bound_hi)) {
     int feature = args.scalar != 0 ? 0 : x % args.features;
     result = args.values.Read(feature, 0, 0, 0);
   }
@@ -336,7 +394,8 @@ fn compile(
     let [_, storage, rows, features, mode, low, high, count, _] = geometry;
     let mut builder = Builder::new(api)?;
     let matrix = [1, 1, rows, features];
-    let wire = if storage == 2 {
+    let wide = matches!(storage, 2 | 3);
+    let wire = if wide {
         [1, 1, rows * features, 2]
     } else {
         matrix
@@ -345,11 +404,16 @@ fn compile(
     let output = match operation {
         Operation::Binarizer(_) => {
             let body = match storage {
-                2 => BINARY_WIDE,
-                1 => BINARY_WORD,
-                _ => BINARY_FLOAT,
+                3 => [DOUBLE_FIELDS, BINARY_DOUBLE]
+                    .concat()
+                    .replace("VALUE", "values")
+                    .replace("BOUND_LOW", "args.low")
+                    .replace("BOUND_HIGH", "args.high"),
+                2 => BINARY_WIDE.into(),
+                1 => BINARY_WORD.into(),
+                _ => BINARY_FLOAT.into(),
             };
-            let code = [BINARY_START, body, BINARY_END]
+            let code = [BINARY_START, &body, BINARY_END]
                 .concat()
                 .replace("args.low", &word(low))
                 .replace("args.high", &word(high))
@@ -364,15 +428,21 @@ fn compile(
         }
         Operation::Imputer(imputation) => {
             let input = builder.word_input(wire)?;
-            let replacement_shape = if storage == 2 {
+            let replacement_shape = if wide {
                 [1, 1, count, 2]
             } else {
                 [1, 1, 1, count]
             };
             let replacement =
                 builder.word_constant(replacement_shape, &imputation_words(imputation, storage))?;
+            let double = DOUBLE_FIELDS
+                .replace("VALUE", "result")
+                .replace("BOUND_LOW", "args.sentinel_low")
+                .replace("BOUND_HIGH", "args.sentinel_high");
             let mut parts = vec![IMPUTE_START];
-            if storage == 2 {
+            if storage == 3 {
+                parts.extend([double.as_str(), IMPUTE_DOUBLE]);
+            } else if storage == 2 {
                 parts.push(IMPUTE_WIDE);
             } else {
                 parts.push(IMPUTE_WORD);

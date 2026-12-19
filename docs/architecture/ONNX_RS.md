@@ -1057,8 +1057,11 @@ Native CPU supports `LabelEncoder` on numeric and managed string tensors and
 CPU, CUDA, and ROCm execute `Binarizer`, `Imputer`, `Normalizer`, and `Scaler` on
 Float32, Float64, Int32, and Int64 tensors. These operators keep their ML
 opset-1 schemas at import 5, so conversion needs no adapter. CPU, CUDA, ROCm,
-and Drift share their attribute and feature-width validation; Drift's lowering
-does not admit Float64 inputs. CUDA and ROCm share the device kernels, including
+and Drift share their attribute and feature-width validation. On little-endian
+systems Drift also handles Float64 `Binarizer` and `Imputer` using two-word
+comparisons, without narrowing features or rewriting untouched values.
+Drift does not claim Float64 `Normalizer` or `Scaler`.
+CUDA and ROCm share the device kernels, including
 exact integer threshold comparisons and bit-preserving imputation.
 QNN lowers static Int32 `Binarizer` and `Imputer` on HTP and Adreno. In
 user-provided precision mode, Adreno also lowers Float32 preprocessing and
