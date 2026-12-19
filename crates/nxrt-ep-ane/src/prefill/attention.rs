@@ -1,6 +1,6 @@
 //! Cache-free self-attention. Split only independent heads, keeping
 //! the entire softmax reduction on the device. Identical layers share one
-//! executable and one set of ports per provider.
+//! executable and one set of ports per active lane.
 use super::*;
 use crate::lower;
 use ane::{DataType::Float32, TensorData};
@@ -9,6 +9,7 @@ use ane::{DataType::Float32, TensorData};
 pub(super) struct Key {
     shape: [usize; 4],
     scale: u32,
+    paired: bool,
 }
 
 pub(super) fn candidate(g: &Graph, n: &Node) -> bool {
@@ -86,6 +87,35 @@ impl<const N: usize> Ports<N> {
 }
 
 impl Profile {
+    fn head_plan(
+        self,
+        total: usize,
+        tile: usize,
+        s: usize,
+        d: usize,
+        parallel: bool,
+    ) -> (usize, bool) {
+        if !parallel {
+            return (tile, false);
+        }
+        let width = if total > tile {
+            tile
+        } else if tile.is_multiple_of(2) {
+            tile / 2
+        } else {
+            return (tile, false);
+        };
+        let scores = s as f64 * s as f64 * width as f64;
+        let compute = 4. * scores * d as f64 / (self.ane_gflops * 1000.);
+        if compute > self.dispatch_us
+            && self.attention_fits(scores, d, 16. * width as f64 * s as f64 * d as f64)
+        {
+            (width, true)
+        } else {
+            (tile, false)
+        }
+    }
+
     // Price one complete softmax domain, including the actual surface traffic.
     pub(super) fn attention_fits(self, scores: f64, d: usize, bytes: f64) -> bool {
         let ops = 4. * scores * d as f64;
@@ -97,13 +127,60 @@ impl Profile {
     }
 }
 
-pub(super) struct Bank {
+pub(super) struct Banks {
+    first: Arc<Bank>,
+    peer: Option<(Bank, Arc<Mutex<Worker>>)>,
+}
+
+// One extra worker per provider. The caller runs the other tile. Holding
+// the worker lock from send through receive ties each completion to its
+// request and avoids reentering a host thread pool under the bank lock.
+pub(super) struct Worker {
+    submit: std::sync::mpsc::SyncSender<Arc<Bank>>,
+    done: std::sync::mpsc::Receiver<Result<()>>,
+}
+
+impl Worker {
+    fn new() -> Result<Self> {
+        use std::sync::mpsc::sync_channel;
+        let (submit, jobs) = sync_channel::<Arc<Bank>>(1);
+        let (complete, done) = sync_channel(1);
+        std::thread::Builder::new()
+            .name("ane-attention".into())
+            .spawn(move || {
+                while let Ok(bank) = jobs.recv() {
+                    if complete.send(bank.run()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| {
+                error(format!(
+                    "cannot start ANE attention worker: {e}. Use with_serial_attention()"
+                ))
+            })?;
+        Ok(Self { submit, done })
+    }
+
+    fn join(&mut self, first: &Arc<Bank>, other: impl FnOnce() -> Result<()>) -> Result<()> {
+        let stopped = || {
+            error("ANE attention worker stopped. Reload the session or use with_serial_attention()")
+        };
+        self.submit.send(first.clone()).map_err(|_| stopped())?;
+        let result = other();
+        // Always drain before either surface can be reused, even on errors.
+        self.done.recv().map_err(|_| stopped())??;
+        result
+    }
+}
+
+struct Bank {
     ports: Ports<3>,
     result: TensorData,
 }
 
 struct Attention {
-    bank: Arc<Mutex<Bank>>,
+    bank: Arc<Mutex<Banks>>,
     shape: [usize; 4],
     heads: usize,
     counters: Arc<Counters>,
@@ -142,11 +219,15 @@ impl MixedPrecisionProvider {
         if !p.attention_fits(scores * heads as f64, d, bytes * heads as f64) {
             return Ok(None);
         }
+        // Split a resident tile only when each half pays for another dispatch.
+        // Otherwise use existing independent tiles, including a serial odd tail.
+        let (heads, paired) = p.head_plan(h, heads, s, d, self.parallel_attention);
         let scale = n
             .attr("scale")
             .and_then(Attribute::as_float)
             .unwrap_or_else(|| 1. / (d as f32).sqrt());
         let key = Key {
+            paired,
             shape: [1, heads, s, d],
             scale: scale.to_bits(),
         };
@@ -157,10 +238,26 @@ impl MixedPrecisionProvider {
         let bank = match cache.attention.get(&key).and_then(std::sync::Weak::upgrade) {
             Some(bank) => bank,
             None => {
-                let bank = Arc::new(Mutex::new(Bank::new(key)?));
+                let first = Arc::new(Bank::new(key)?);
+                let peer = if paired {
+                    // LoadedProgram serializes evaluate. Load a separate program.
+                    let worker = match &cache.attention_worker {
+                        Some(worker) => worker.clone(),
+                        None => cache
+                            .attention_worker
+                            .insert(Arc::new(Mutex::new(Worker::new()?)))
+                            .clone(),
+                    };
+                    Some((Bank::new(key)?, worker))
+                } else {
+                    None
+                };
+                let bank = Arc::new(Mutex::new(Banks { first, peer }));
                 cache.attention.retain(|_, b| b.strong_count() > 0);
                 cache.attention.insert(key, Arc::downgrade(&bank));
-                self.counters.compiled.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .compiled
+                    .fetch_add(1 + usize::from(paired), Ordering::Relaxed);
                 bank
             }
         };
@@ -174,6 +271,10 @@ impl MixedPrecisionProvider {
 }
 
 impl Bank {
+    fn run(&self) -> Result<()> {
+        self.ports.run(&self.result)
+    }
+
     fn new(key: Key) -> Result<Self> {
         let [_, h, s, d] = key.shape;
         let g = ane::Graph::new();
@@ -228,12 +329,12 @@ impl Kernel for Attention {
                 return Err(invalid());
             }
         }
-        let bank = self
+        let banks = self
             .bank
             .lock()
             .map_err(|_| error("ANE attention bank poisoned. Reload the session"))?;
         let [_, h, s, d] = self.shape;
-        for start in (0..h).step_by(self.heads) {
+        let stage = |bank: &Bank, start: usize| -> Result<()> {
             for (x, feed) in inputs.iter().zip(&bank.ports.feeds) {
                 let mut dst = feed.as_f32_slice_mut().map_err(error)?;
                 if x.is_contiguous() {
@@ -267,7 +368,9 @@ impl Kernel for Attention {
                     }
                 }
             }
-            bank.ports.run(&bank.result)?;
+            Ok(())
+        };
+        let mut publish = |bank: &Bank, start: usize| -> Result<()> {
             let shape = [1, self.heads, s, d];
             let offset = host::elem_offset(y.strides, &[0, start, 0, 0]);
             // SAFETY: start is an in-bounds head of the validated output.
@@ -284,6 +387,33 @@ impl Kernel for Attention {
             self.counters
                 .staged_bytes
                 .fetch_add(16 * self.heads * s * d, Ordering::Relaxed);
+            Ok(())
+        };
+        // Publish in order even for strided output views. join drains both
+        // submissions on error before releasing either bank for reuse.
+        let Banks { first, peer } = &*banks;
+        let mut tiles = (0..h).step_by(self.heads);
+        while let Some(start) = tiles.next() {
+            stage(first, start)?;
+            if let Some((second, worker)) = peer
+                && let Some(next) = tiles.next()
+            {
+                worker
+                    .lock()
+                    .map_err(|_| error("ANE attention worker poisoned. Reload the session"))?
+                    .join(first, || {
+                        stage(second, next)?;
+                        second.run()
+                    })?;
+                self.counters
+                    .parallel_attention_pairs
+                    .fetch_add(1, Ordering::Relaxed);
+                publish(first, start)?;
+                publish(second, next)?;
+            } else {
+                first.run()?;
+                publish(first, start)?;
+            }
         }
         self.counters
             .attention_calls
@@ -298,11 +428,118 @@ mod tests {
     use nxrt_ir::{NodeId, static_shape};
 
     #[test]
+    #[ignore = "requires two Apple Neural Engines"]
+    fn paired_head_dispatch_matches_serial() -> Result<()> {
+        if crate::engine_count()?.get() < 2 {
+            return Ok(());
+        }
+        let key = Key {
+            shape: [1, 8, 2304, 64],
+            scale: 0.125f32.to_bits(),
+            paired: true,
+        };
+        let a = Arc::new(Bank::new(key)?);
+        let b = Bank::new(key)?;
+        let mut worker = Worker::new()?;
+        for (i, bank) in [a.as_ref(), &b].into_iter().enumerate() {
+            for (j, feed) in bank.ports.feeds.iter().enumerate() {
+                for (k, x) in feed
+                    .as_f32_slice_mut()
+                    .map_err(error)?
+                    .iter_mut()
+                    .enumerate()
+                {
+                    *x = ((k * 13 + i + j) % 47) as f32 / 32. - 0.5;
+                }
+            }
+        }
+        a.run()?;
+        b.run()?;
+        let expected = [a.as_ref(), &b].map(|x| x.result.as_f32_slice().unwrap().to_vec());
+        assert_ne!(expected[0], expected[1]);
+        // Refill the second tile from a host view, as in the production handoff.
+        let sources = b
+            .ports
+            .feeds
+            .each_ref()
+            .map(|x| x.as_f32_slice().unwrap().to_vec());
+        let other = || -> Result<()> {
+            for (feed, src) in b.ports.feeds.iter().zip(&sources) {
+                feed.as_f32_slice_mut().map_err(error)?.copy_from_slice(src);
+            }
+            b.run()
+        };
+        let failure = worker
+            .join(&a, || Err(error("injected staging failure")))
+            .unwrap_err();
+        assert!(failure.to_string().contains("injected staging failure"));
+        for parallel in [false, true, true, false] {
+            for bank in [a.as_ref(), &b] {
+                bank.result
+                    .as_f32_slice_mut()
+                    .map_err(error)?
+                    .fill(f32::NAN);
+            }
+            let mut samples = Vec::new();
+            let epoch = || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs_f64()
+            };
+            let begin = epoch();
+            for _ in 0..64 {
+                let start = std::time::Instant::now();
+                if parallel {
+                    worker.join(&a, other)?;
+                } else {
+                    a.run()?;
+                    other()?;
+                }
+                samples.push(start.elapsed());
+            }
+            samples.sort_unstable();
+            eprintln!(
+                "paired={parallel} begin={begin} end={} mean={:?} p50={:?}",
+                epoch(),
+                samples.iter().sum::<std::time::Duration>() / samples.len() as u32,
+                samples[32]
+            );
+            for (bank, reference) in [a.as_ref(), &b].into_iter().zip(&expected) {
+                assert_eq!(
+                    &*bank.result.as_f32_slice().map_err(error)?,
+                    reference.as_slice()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn head_plan_prices_split_and_preserves_serial_fallback() {
+        let p = super::super::tests::profile();
+        assert_eq!(p.head_plan(8, 8, 1024, 64, false), (8, false));
+        assert_eq!(p.head_plan(8, 8, 128, 64, true), (8, false));
+        assert_eq!(p.head_plan(8, 8, 1024, 64, true), (4, true));
+        assert_eq!(p.head_plan(9, 9, 1024, 64, true), (9, false));
+        assert_eq!(p.head_plan(12, 4, 1024, 64, true), (4, true));
+    }
+
+    #[test]
     #[ignore = "requires Apple Neural Engine and IOSurface access"]
     fn attention_splits_only_heads_and_reuses_bindings() -> Result<()> {
+        for heads in [4, 6] {
+            check_heads(heads)?;
+        }
+        Ok(())
+    }
+
+    fn check_heads(heads: usize) -> Result<()> {
+        let row = heads * 24;
+        let len = row * 32;
         let mut g = Graph::new();
         g.set_opset_import("", 24);
-        let shape = [1, 4, 32, 24];
+        let shape = [1, heads, 32, 24];
         let ports = [0; 3].map(|_| {
             let id = g.create_value(DataType::Float32, static_shape(shape));
             g.add_input(id);
@@ -320,6 +557,7 @@ mod tests {
             Profile {
                 linear_prefill: true,
                 host_gflops: 0.01,
+                dispatch_us: 0.001,
                 // Enough for two heads per dispatch.
                 max_program_bytes: 2 * (16 * 32 * 24 + 2 * 32 * 32),
                 ..super::super::tests::profile()
@@ -342,11 +580,11 @@ mod tests {
         };
         // A non-aligned unprofitable specialization must resolve to a
         // host Attention kernel even when this graph was already claimed.
-        let _host = make(&[1, 4, 3, 24])?;
+        let _host = make(&[1, heads, 3, 24])?;
         let kernels = [make(&shape)?, make(&shape)?];
-        let strides = [3072, 24, 96, 1];
-        let dense = [3072, 768, 24, 1];
-        let zeros = vec![0f32; 3072];
+        let strides = [len as i64, 24, row as i64, 1];
+        let dense = [len as i64, 768, 24, 1];
+        let zeros = vec![0f32; len];
         let q = TensorView::new(
             ep::DevicePtr(zeros.as_ptr().cast()),
             DataType::Float32,
@@ -355,9 +593,9 @@ mod tests {
             DeviceId::cpu(),
         );
         for (index, kernel) in kernels.iter().enumerate() {
-            let mut v = vec![0f32; 3073];
+            let mut v = vec![0f32; len + 1];
             for (i, x) in v[1..].iter_mut().enumerate() {
-                *x = (index * 128 + i % 96 + i / 96) as f32;
+                *x = (index * 128 + i % row + i / row) as f32;
             }
             let view = TensorView::new(
                 ep::DevicePtr(v.as_ptr().cast()),
@@ -367,7 +605,7 @@ mod tests {
                 DeviceId::cpu(),
             )
             .with_byte_offset(4);
-            let mut out = vec![f32::NAN; 3074];
+            let mut out = vec![f32::NAN; len + 2];
             let result = TensorMut::new(
                 ep::DevicePtrMut(out.as_mut_ptr().cast()),
                 DataType::Float32,
@@ -377,14 +615,16 @@ mod tests {
             )
             .with_byte_offset(4);
             kernel.execute(&[q, q, view], &mut [result])?;
-            assert!(out[0].is_nan() && out[3073].is_nan());
-            for (i, &value) in out[1..3073].iter().enumerate() {
-                assert_eq!(value, (index * 128 + i % 96) as f32 + 15.5);
+            assert!(out[0].is_nan() && out[len + 1].is_nan());
+            for (i, &value) in out[1..len + 1].iter().enumerate() {
+                assert_eq!(value, (index * 128 + i % row) as f32 + 15.5);
             }
         }
         assert_eq!(ep.counters.attention_calls(), 2);
-        assert_eq!(ep.counters.snapshot().0, 1);
-        assert_eq!(ep.counters.snapshot().1, 4);
+        let parallel = usize::from(crate::engine_count()?.get() > 1);
+        assert_eq!(ep.counters.parallel_attention_pairs(), 2 * parallel);
+        assert_eq!(ep.counters.snapshot().0, 1 + parallel);
+        assert_eq!(ep.counters.snapshot().1, heads);
         Ok(())
     }
 }
