@@ -3,7 +3,7 @@
 use nxrt_ep_api::{Result, TensorMut, TensorView};
 use nxrt_ir::{DataType, DeviceId, Node, Shape};
 
-use super::{Aggregation, Branch, Compare, Forest, PostTransform, invalid};
+use super::{Branch, Compare, Forest, PostTransform, invalid};
 
 pub const TRAVERSAL: &str = include_str!("traversal.h");
 
@@ -109,8 +109,9 @@ impl DeviceForest {
             .collect())
     }
 
-    pub fn uses_average(&self) -> bool {
-        self.forest.aggregate == Aggregation::Average
+    pub fn prescale_exact_average(mut self) -> Result<Self> {
+        self.forest = self.forest.prescale_exact_average()?;
+        Ok(self)
     }
 
     pub fn post_transform(&self) -> PostTransform {

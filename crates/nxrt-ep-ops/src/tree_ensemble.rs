@@ -314,8 +314,52 @@ impl Forest {
         self.aggregate
     }
 
+    /// Replace AVERAGE with SUM when every reachable scaled vote is exactly
+    /// representable in the tree dtype. This preserves the per-root rounding
+    /// of `score + weight / tree_count` without a wider intermediate on device.
+    pub fn prescale_exact_average(mut self) -> Result<Self> {
+        if self.aggregate != Aggregation::Average {
+            return Ok(self);
+        }
+        let mut reachable = vec![false; self.leaves.len()];
+        for (_, split) in self.postorder() {
+            for branch in [split.yes, split.no] {
+                if let Branch::Leaf(index) = branch {
+                    reachable[index] = true;
+                }
+            }
+        }
+        let divisor = self.roots.len() as f64;
+        for (index, ((_, weight), reachable)) in self.leaves.iter_mut().zip(reachable).enumerate() {
+            if !reachable {
+                continue;
+            }
+            let scaled = *weight / divisor;
+            if scaled.is_nan()
+                || Self::round_score(self.dtype, scaled).to_bits() != scaled.to_bits()
+            {
+                return Err(invalid(format_args!(
+                    "AVERAGE leaf {index} weight {weight} divided by {} trees is not exactly representable in {:?}; select a provider with wider AVERAGE arithmetic",
+                    self.roots.len(),
+                    self.dtype
+                )));
+            }
+            *weight = scaled;
+        }
+        self.aggregate = Aggregation::Sum;
+        Ok(self)
+    }
+
     pub fn post_transform(&self) -> PostTransform {
         self.post_transform
+    }
+
+    fn round_score(dtype: DataType, value: f64) -> f64 {
+        match dtype {
+            DataType::Float16 => half::f16::from_f64(value).to_f64(),
+            DataType::Float32 => f64::from(value as f32),
+            _ => value,
+        }
     }
 
     /// Visit each reachable interior split once, after its interior children.
@@ -430,11 +474,7 @@ impl Kernel for Forest {
             Aggregation::Max => -finite_max,
             _ => 0.0,
         };
-        let round = |value| match self.dtype {
-            DataType::Float16 => half::f16::from_f64(value).to_f64(),
-            DataType::Float32 => f64::from(value as f32),
-            _ => value,
-        };
+        let round = |value| Self::round_score(self.dtype, value);
         if batch == 0 {
             return write_dense_bytes(output, &[]);
         }
@@ -545,6 +585,56 @@ mod tests {
             );
         }
         node
+    }
+
+    #[test]
+    fn average_prescaling_preserves_scores_and_only_checks_reachable_votes() {
+        let mut node = fixture();
+        node.attributes
+            .insert("aggregate_function".into(), Attribute::Int(0));
+        node.attributes
+            .insert("tree_roots".into(), Attribute::Ints(vec![0, 0]));
+        node.attributes
+            .insert("leaf_targetids".into(), Attribute::Ints(vec![0, 1, 1]));
+        node.attributes.insert(
+            "leaf_weights".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float32,
+                vec![3],
+                [5.0, -3.0, f32::from_bits(1)]
+                    .map(f32::to_le_bytes)
+                    .concat(),
+            )),
+        );
+        let baseline = Forest::parse(&node).unwrap();
+        let folded = Forest::parse(&node)
+            .unwrap()
+            .prescale_exact_average()
+            .unwrap();
+        assert_eq!(folded.aggregation(), Aggregation::Sum);
+        let input = Owned::f32(&[3, 1], &[-0.0, f32::NAN, 4.0]);
+        let mut output = Owned::f32(&[3, 2], &[f32::NAN; 6]);
+        let mut expected = Owned::f32(&[3, 2], &[f32::NAN; 6]);
+        baseline
+            .execute(&[input.view()], &mut [expected.view_mut()])
+            .unwrap();
+        folded
+            .execute(&[input.view()], &mut [output.view_mut()])
+            .unwrap();
+        assert_eq!(output.to_f32(), expected.to_f32());
+
+        node.attributes
+            .insert("nodes_falsenodeids".into(), Attribute::Ints(vec![2]));
+        let error = Forest::parse(&node)
+            .unwrap()
+            .prescale_exact_average()
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("leaf 2")
+                && error.to_string().contains("not exactly representable"),
+            "{error}"
+        );
     }
 
     #[test]

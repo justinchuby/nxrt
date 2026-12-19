@@ -38,7 +38,9 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             "bind one feature tensor and one score output".into(),
         ));
     };
-    let forest = Forest::parse(node).map_err(|error| unsupported(error.to_string()))?;
+    let forest = Forest::parse(node)
+        .and_then(Forest::prescale_exact_average)
+        .map_err(|error| unsupported(error.to_string()))?;
     let dtype = forest.dtype();
     let data_type = match dtype {
         DataType::Float16 => QNN_DATATYPE_FLOAT_16,
@@ -68,9 +70,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         Aggregation::Sum => (0.0, None),
         Aggregation::Min => (finite_max, Some("ElementWiseLess")),
         Aggregation::Max => (-finite_max, Some("ElementWiseGreater")),
-        Aggregation::Average => return Err(unsupported(
-            "AVERAGE needs wide intermediates; use SUM/MIN/MAX or a provider preserving the AVERAGE rounding".into(),
-        )),
+        Aggregation::Average => unreachable!("checked AVERAGE was prescaled to SUM"),
     };
     let input_dims = require_static_dims(backend, graph, *input)?;
     let output_dims = require_static_dims(backend, graph, *output)?;

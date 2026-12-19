@@ -3919,7 +3919,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
-    fn ml_tree_min_max_keep_sparse_targets_ties_and_nan_votes_on_qnn() {
+    fn ml_tree_aggregation_preserves_sparse_targets_and_rounding_on_qnn() {
         use nxrt_session::{InferenceSession, Tensor};
 
         for (dtype, config, extreme) in [
@@ -3977,6 +3977,7 @@ mod tests {
             let id = graph.insert_node(tree);
             let x = Tensor::from_raw(dtype, vec![2, 1], &encode(&[-1.0, 1.0])).unwrap();
             for (aggregate, expected) in [
+                (0, [0.0, -2.0, 0.5, -1.5]),
                 (2, [-0.0, extreme, 0.0, -3.0]),
                 (3, [-0.0, -extreme, 2.0, -3.0]),
             ] {
@@ -3985,6 +3986,19 @@ mod tests {
                     .node_mut(id)
                     .attributes_mut()
                     .insert("aggregate_function".into(), Attribute::Int(aggregate));
+                if aggregate == 0 {
+                    let mut tree = graph.node_mut(id);
+                    tree.attributes_mut()
+                        .insert("tree_roots".into(), Attribute::Ints(vec![0, 1, 2, 2]));
+                    tree.attributes_mut().insert(
+                        "leaf_weights".into(),
+                        Attribute::Tensor(TensorData::from_raw(
+                            dtype,
+                            vec![5],
+                            encode(&[-0.0, 2.0, 0.0, -4.0, -3.0]),
+                        )),
+                    );
+                }
                 let mut cpu = InferenceSession::builder()
                     .model_graph(graph.clone(), Default::default())
                     .build()

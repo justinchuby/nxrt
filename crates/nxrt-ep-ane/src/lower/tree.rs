@@ -21,7 +21,9 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
     if version != 5 {
         return Err(error("TreeEnsemble requires ai.onnx.ml opset 5"));
     }
-    let forest = Forest::parse(node).map_err(error)?;
+    let forest = Forest::parse(node)
+        .and_then(Forest::prescale_exact_average)
+        .map_err(error)?;
     if forest.dtype() != DataType::Float16 {
         return Err(error(
             "TreeEnsemble on ANE requires FP16 split and leaf tensors",
@@ -32,11 +34,7 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
         Aggregation::Sum => 0.0,
         Aggregation::Min => finite_max,
         Aggregation::Max => -finite_max,
-        Aggregation::Average => {
-            return Err(error(
-                "TreeEnsemble AVERAGE needs wider intermediates than ANE FP16 MIL; use SUM/MIN/MAX or a provider preserving the AVERAGE rounding",
-            ));
-        }
+        Aggregation::Average => unreachable!("checked AVERAGE was prescaled to SUM"),
     };
     let targets = forest.targets();
     // MIL materializes comparisons before the selects. Bound the total
@@ -154,7 +152,7 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
             Aggregation::Max => b
                 .greater_than(value, &score)
                 .and_then(|better| b.select(&better, value, &score)),
-            Aggregation::Average => unreachable!("ANE rejects wider intermediate precision above"),
+            Aggregation::Average => unreachable!("checked AVERAGE was prescaled to SUM"),
         }
         .map_err(error)?;
     }

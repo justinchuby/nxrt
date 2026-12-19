@@ -19902,6 +19902,63 @@ fn strict_test_builder_with_ml_conversion(
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_prescales_only_exact_average_votes() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(2));
+    tree.attributes
+        .insert("aggregate_function".into(), Attribute::Int(0));
+    for (name, data) in [
+        ("tree_roots", vec![0; 4]),
+        ("nodes_featureids", vec![0]),
+        ("nodes_truenodeids", vec![0]),
+        ("nodes_falsenodeids", vec![1]),
+        ("nodes_trueleafs", vec![1]),
+        ("nodes_falseleafs", vec![1]),
+        ("leaf_targetids", vec![0, 1]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Tensor(TensorData::from_raw(DataType::Uint8, vec![1], vec![0])),
+    );
+    for (name, values) in [
+        ("nodes_splits", &[0.0f32][..]),
+        ("leaf_weights", &[5.0, -3.0][..]),
+    ] {
+        tree.attributes.insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float32,
+                vec![values.len()],
+                values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            )),
+        );
+    }
+    let tree = graph.insert_node(tree);
+    let x = Tensor::from_f32(&[2, 1], &[-1.0, 1.0])?;
+    let output = build(graph.clone())?.run(&[("x", &x)])?;
+    assert_eq!(output[0].to_vec_f32(), [5.0, 0.0, 0.0, -3.0]);
+
+    graph
+        .node_mut(tree)
+        .attributes_mut()
+        .insert("tree_roots".into(), Attribute::Ints(vec![0; 3]));
+    assert!(build(graph).is_err(), "5/3 would round before accumulation");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_softmax_zero_excludes_missing_target_scores() -> anyhow::Result<()> {
     let mut graph = Graph::new();
     graph.set_opset_import("ai.onnx.ml", 5);

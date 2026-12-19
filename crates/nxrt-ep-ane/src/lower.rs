@@ -747,7 +747,13 @@ mod tests {
         g.node_mut(id)
             .attributes_mut()
             .insert("aggregate_function".into(), Attribute::Int(0));
-        reject(&g, "AVERAGE needs wider intermediates");
+        reject(&g, "not exactly representable");
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("tree_roots".into(), Attribute::Ints(vec![0, 1, 2, 2]));
+        let p = plan(&g, true).unwrap();
+        assert_eq!(p.outputs[0].shape(), [2, 2]);
+        p.graph.program(&p.outputs, &[Float16]).unwrap();
         g.node_mut(id)
             .attributes_mut()
             .insert("aggregate_function".into(), Attribute::Int(1));

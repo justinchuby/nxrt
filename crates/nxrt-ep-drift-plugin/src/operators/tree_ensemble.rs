@@ -25,13 +25,7 @@ fn parse(node: &Node, opset: u64) -> Result<DeviceForest> {
             "use the standard ML TreeEnsemble at opset 5 on a little-endian host",
         ));
     }
-    let forest = DeviceForest::parse_fp32(node)?;
-    if forest.uses_average() {
-        return Err(error(
-            "AVERAGE needs the FP64 intermediate used by the reference traversal; select an EP with FP64 arithmetic",
-        ));
-    }
-    Ok(forest)
+    DeviceForest::parse_fp32(node)?.prescale_exact_average()
 }
 
 fn extent(count: usize) -> Result<i32> {
