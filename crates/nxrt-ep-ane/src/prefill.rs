@@ -2676,6 +2676,50 @@ mod tests {
         assert!(offers[0].pipeline_saved_us > 0.);
         assert!(offers[1].pipeline_saved_us > offers[0].pipeline_saved_us);
         assert!(offers[3].pipeline_saved_us > offers[1].pipeline_saved_us);
+        // One tile cannot overlap, but still pays for a second launch.
+        // Keep that negative delta until after weighting and never charge
+        // a length that the host executes instead.
+        let priced = |short, weight| {
+            p.estimate_regions_with_pipeline_mix(
+                &g,
+                NonZeroUsize::new(512).unwrap(),
+                &[
+                    (
+                        NonZeroUsize::new(short).unwrap(),
+                        std::num::NonZeroU32::new(weight).unwrap(),
+                    ),
+                    (NonZeroUsize::new(512).unwrap(), std::num::NonZeroU32::MIN),
+                ],
+            )
+        };
+        let mixed = priced(128, 1)?;
+        for (a, b) in offers.iter().zip(&mixed) {
+            assert_eq!(a.prefill_saved_us, b.prefill_saved_us);
+            assert_eq!(
+                b.pipeline_saved_us,
+                (a.pipeline_saved_us - p.dispatch_us) / 2.
+            );
+        }
+        assert!(priced(128, 1000)?.iter().all(|o| o.pipeline_saved_us == 0.));
+        assert!(
+            priced(1, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("pipeline prompt length")
+        );
+        let gated = Profile {
+            min_rows: NonZeroUsize::new(129).unwrap(),
+            ..p
+        };
+        let sparse = gated.estimate_regions_with_pipeline_mix(
+            &g,
+            NonZeroUsize::new(512).unwrap(),
+            &[128, 512].map(|n| (NonZeroUsize::new(n).unwrap(), std::num::NonZeroU32::MIN)),
+        )?;
+        assert_eq!(
+            sparse[0].pipeline_saved_us,
+            offers[0].pipeline_saved_us / 2.
+        );
         // Omit the most profitable bank. Rank the remaining banks
         // independently of both the offer order and lazy binding order.
         let admission = Admission::default();

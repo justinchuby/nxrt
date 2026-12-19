@@ -26,6 +26,7 @@ pub struct ApplePlacement {
     direct_input: bool,
     decode_pair_us: Option<std::num::NonZeroU16>,
     prefill_pipelines: Option<NonZeroUsize>,
+    pipeline_mix: Arc<[(NonZeroUsize, std::num::NonZeroU32)]>,
     tile_rows: NonZeroUsize,
     exact_prefill: Option<nxrt_ep_ane::prefill::ExactPrefill>,
     pub weight_bytes: NonZeroU64,
@@ -106,6 +107,7 @@ impl ApplePlacement {
             direct_input: true,
             decode_pair_us: None,
             prefill_pipelines: None,
+            pipeline_mix: Arc::default(),
             tile_rows: provider::profile(decode).tile_rows,
             exact_prefill: None,
             drift_projection: None,
@@ -197,9 +199,11 @@ impl HostPlacementRun for PlacementRun {
         scope: &nxrt_engine::ProcessorAllocationScope,
     ) -> Result<()> {
         let policy = &self.worker_policy;
-        let regions = policy
-            .profile()
-            .estimate_regions(graph, policy.prompt_rows)?;
+        let regions = policy.profile().estimate_regions_with_pipeline_mix(
+            graph,
+            policy.prompt_rows,
+            &policy.pipeline_mix,
+        )?;
         let (selected, bytes) = if let Some(assigned) = &policy.assigned {
             let indices = assigned.resolve(&regions)?;
             if indices.is_empty() {

@@ -154,10 +154,25 @@ single engine or zero spare slots adds no trials. Each trial
 uses a fresh pool and pays the configured setup cost per extra program.
 The same immutable weights fund both stages.
 
+For a weighted `decode_guard`, omit `split_probes` and set
+`split_pipeline_probes` with `ane_max_regions`. Reserve this many extra
+candidates per full guard variant and tile width in `max_candidates`.
+The probe measures each grant against the original weighted requests,
+including whole Drift fallbacks. Prefix cuts keep their own budget.
+
 Within each grant the ANE provider ranks admitted banks by estimated
-microseconds saved from overlapping tiles at the anchor prompt length.
-This is separate from the weighted prefill gain used to choose resident
-weights. The provider resolves ties by graph node ID before lazy binding.
+microseconds saved from overlapping tiles. With no mix it uses the
+anchor length. With a mix it subtracts extra dispatch time for every
+executed tile before averaging, including requests too short for any
+overlap. Host-only projections contribute zero. A net loss earns no
+grant. The residency planner still prices baseline prefill separately.
+A winning weighted guard exports sorted `ane_pipeline_mix` pairs of
+prompt lengths and positive relative frequencies for the retained
+lengths. Reopening rebuilds the ranking for those lengths. If validation
+drops another length, the search rejects that trial to avoid deploying
+a different program allocation.
+
+The provider resolves ties by graph node ID before lazy binding.
 A short first prompt cannot revoke an admitted bank's rank or change its
 estimated savings. Binding still checks the actual layout and memory limit.
 A single tile executes both stages without overlap and later requests reuse

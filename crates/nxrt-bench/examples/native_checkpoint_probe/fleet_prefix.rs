@@ -57,6 +57,28 @@ impl Demand {
         Ok(Self { anchor, mix })
     }
 
+    pub fn pipeline_mix(&self) -> Vec<(NonZeroUsize, std::num::NonZeroU32)> {
+        let mut active: Vec<_> = self
+            .mix
+            .iter()
+            .filter_map(|&(rows, w)| Some((rows?, w)))
+            .collect();
+        active.sort_unstable_by_key(|&(rows, _)| rows);
+        active
+    }
+
+    pub fn offers(&self, profile: Profile, graph: &nxrt_ir::Graph) -> Result<Vec<RegionEstimate>> {
+        let mix = self.pipeline_mix();
+        self.estimates(|rows| {
+            let demand = if rows == self.anchor {
+                mix.as_slice()
+            } else {
+                &[]
+            };
+            Ok(profile.estimate_regions_with_pipeline_mix(graph, rows, demand)?)
+        })
+    }
+
     pub fn estimates(
         &self,
         mut estimate: impl FnMut(NonZeroUsize) -> Result<Vec<RegionEstimate>>,
@@ -209,10 +231,7 @@ impl HostPlacement for Prefix {
 
 impl HostPlacementRun for Run {
     fn commit(&self, graph: &nxrt_ir::Graph, scope: &ProcessorAllocationScope) -> Result<()> {
-        let offers = self
-            .prefix
-            .demand
-            .estimates(|rows| Ok(self.prefix.profile.estimate_regions(graph, rows)?))?;
+        let offers = self.prefix.demand.offers(self.prefix.profile, graph)?;
         // Optimizers can append an early layer at the end of the node
         // arena. Match prefix banks in dependency order after admission.
         #[cfg(feature = "ane")]

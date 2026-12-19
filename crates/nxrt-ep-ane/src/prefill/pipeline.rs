@@ -61,10 +61,13 @@ impl Profile {
     }
 
     pub(super) fn pipeline_saved_us(self, r: &Region) -> f64 {
+        self.pipeline_delta_us(r).max(0.)
+    }
+
+    // A split bank incurs one extra launch per tile even if the request
+    // cannot overlap any work. Preserve that loss until the workload sum.
+    pub(super) fn pipeline_delta_us(self, r: &Region) -> f64 {
         let tile = self.tile_rows.get();
-        if r.rows <= tile {
-            return 0.;
-        }
         let Some(h) = self.pipeline_hidden(r) else {
             return 0.;
         };
@@ -77,7 +80,7 @@ impl Profile {
         // As for output splits, screen for traffic risk without pricing
         // an IOSurface handoff as a host copy in the ranking.
         let gain = saved - r.rows.div_ceil(tile) as f64 * self.dispatch_us;
-        if gain > staging { gain } else { 0. }
+        if gain > staging { gain } else { gain.min(0.) }
     }
 }
 
