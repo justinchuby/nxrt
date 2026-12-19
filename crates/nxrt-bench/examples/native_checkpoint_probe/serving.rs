@@ -57,6 +57,9 @@ struct DriftSearch {
     max_candidates: NonZeroUsize,
     /// Bound the number of distinct calibrated placements reopened per CPU budget.
     max_validation_candidates: Option<NonZeroUsize>,
+    /// End a trial once even its best possible median cannot advance.
+    #[serde(default)]
+    prune_calibration: bool,
     #[serde(default)]
     include_split: bool,
     /// Probe this many single-owner splits after measuring the whole fleet.
@@ -755,6 +758,19 @@ impl Model {
         }
     }
 
+    fn offer(&self, config: &Config, r: &RegionEstimate) -> anyhow::Result<ResidencyOffer> {
+        let calls = self.expected_requests.get() as f64;
+        Ok(ResidencyOffer {
+            bytes: NonZeroU64::new(r.weight_bytes.get() as u64).context("empty projection")?,
+            prefill_savings_ns: (r.prefill_saved_us * calls * 1000.) as u64,
+            decode_savings_ns: (r.decode_saved_us * calls * self.decode_steps as f64 * 1000.)
+                as u64,
+            setup_ns: self.setup_us(config).checked_mul(1000).context(
+                "setup_us_per_region overflows nanoseconds. Reduce the per-region setup estimate",
+            )?,
+        })
+    }
+
     fn setup_us(&self, config: &Config) -> u64 {
         self.setup_us_per_region
             .unwrap_or(config.setup_us_per_region)
@@ -1286,17 +1302,7 @@ fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<(Assigned, Option<
     let mut regions = vec![];
     for (i, (entry, model)) in ready.iter().zip(&config.models).enumerate() {
         for r in &entry.offers {
-            let calls = model.expected_requests.get() as f64;
-            offers.push(ResidencyOffer {
-                bytes: NonZeroU64::new(r.weight_bytes.get() as u64).context("empty projection")?,
-                prefill_savings_ns: (r.prefill_saved_us * calls * 1000.) as u64,
-                decode_savings_ns: (r.decode_saved_us * calls * model.decode_steps as f64 * 1000.)
-                    as u64,
-                setup_ns: model
-                    .setup_us(config)
-                    .checked_mul(1000)
-                    .context("setup time overflow")?,
-            });
+            offers.push(model.offer(config, r)?);
             regions.push((i, r));
         }
     }
@@ -1799,7 +1805,8 @@ fn ranked_placements(
             .map(|(_, score)| score.total())
             .min_by(f64::total_cmp);
         if let Some(ms) = best {
-            scores.retain(|(p, score)| !candidate(p) || score.total() < ms * (1. - margin / 100.));
+            scores
+                .retain(|(p, score)| !candidate(p) || score.total() < pipeline_ceiling(ms, margin));
         }
     };
     // A full guarded prefill also retains an alternate executor. A gain
@@ -1892,6 +1899,83 @@ fn rank_schedules(
     })
 }
 
+impl DriftSearch {
+    fn validation_limit(&self) -> NonZeroUsize {
+        self.max_validation_candidates.unwrap_or(NonZeroUsize::MIN)
+    }
+
+    fn pipeline_margin(&self) -> f64 {
+        self.min_pipeline_gain_percent.unwrap_or(3.)
+    }
+
+    fn ceiling(&self, drift: &Placement, scores: &[(Placement, Score)]) -> Option<f64> {
+        // Keep the reference and all trials that may generate retries intact.
+        if !self.prune_calibration
+            || !self.whole_reference
+            || (self.split_retries.is_some() && drift.cuts.is_empty())
+            || drift.decode_guard.is_some()
+            || drift.whole.len() == self.eligible.len()
+        {
+            return None;
+        }
+        // Only unguarded, uncut scores are immune to later gain gates.
+        let mut stable: Vec<_> = scores
+            .iter()
+            .filter(|(p, _)| p.cuts.is_empty() && p.decode_guard.is_none())
+            .map(|(_, s)| s.total())
+            .collect();
+        if !drift.cuts.is_empty() {
+            let best = stable.into_iter().min_by(f64::total_cmp)?;
+            return Some(pipeline_ceiling(best, self.pipeline_margin()));
+        }
+        let k = self.validation_limit().get();
+        if stable.len() < k {
+            return None;
+        }
+        Some(*stable.select_nth_unstable_by(k - 1, f64::total_cmp).1)
+    }
+}
+
+fn pipeline_ceiling(best: f64, margin: f64) -> f64 {
+    best * (1. - margin / 100.)
+}
+
+enum Calibration<'a, 'cfg> {
+    Full,
+    Probe(&'a mut split_probes::Samples<'cfg>),
+    Bounded(f64),
+}
+
+fn score_floor(
+    samples: &[RoundSamples],
+    runs: usize,
+    schedules: &[Schedule],
+    mix: Option<&[Arrival]>,
+    setup: f64,
+) -> Option<f64> {
+    // With a strict majority observed, even replacing every remaining
+    // cost with zero cannot push either middle order statistic below
+    // the smallest observation. Let every schedule pass its latency gates.
+    if runs <= 2
+        || samples.len() != schedules.len()
+        || samples.iter().any(|s| s.costs.len() != runs / 2 + 1)
+    {
+        return None;
+    }
+    let floors = samples
+        .iter()
+        .map(|s| s.costs.iter().copied().min_by(f64::total_cmp))
+        .collect::<Option<Vec<_>>>()?;
+    rank_schedules(
+        mix,
+        schedules.to_vec(),
+        &floors,
+        &vec![true; schedules.len()],
+        setup,
+    )
+    .map(|s| s.total())
+}
+
 fn measure(
     config: &Config,
     workers: &[Worker],
@@ -1899,7 +1983,7 @@ fn measure(
     reference: &mut Vec<Vec<u32>>,
     case: PromptCase,
     basis: SetupBasis,
-    mut probes: Option<&mut split_probes::Samples>,
+    mut calibration: Calibration<'_, '_>,
 ) -> anyhow::Result<(Option<Score>, SetupCharge)> {
     let (_, cold) = trial_case(workers, Schedule::Serial, "warmup", 0, reference, case)?;
     let charge = if case.extra.is_none()
@@ -1929,9 +2013,25 @@ fn measure(
             let (wall, requests) =
                 trial_case(workers, schedules[i], "calibration", round, reference, case)?;
             samples[i].record(config, wall, &requests)?;
-            if let Some(samples) = probes.as_deref_mut() {
-                samples.record(i, &requests);
+            if let Calibration::Probe(probes) = &mut calibration {
+                probes.record(i, &requests);
             }
+        }
+        if let Calibration::Bounded(ceiling) = calibration
+            && let Some(floor) = score_floor(
+                &samples,
+                config.runs.get(),
+                &schedules,
+                config.arrival_mix(),
+                charge.total_ms,
+            )
+            && floor > ceiling
+        {
+            println!(
+                "{}",
+                json!({"pruned_after_rounds":round+1, "score_floor_ms":floor, "ceiling_ms":ceiling})
+            );
+            return Ok((None, charge));
         }
     }
     let (medians, eligible): (Vec<_>, Vec<_>) = schedules
@@ -2126,7 +2226,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                     pending.push_back(candidate);
                 }
                 #[cfg(feature = "ane")]
-                pending.extend(prefix_cuts::proposals(&config, &drift, _ready, assigned));
+                pending.extend(prefix_cuts::proposals(&config, &drift, _ready, assigned)?);
                 if let Some(i) = drift.decode_guard {
                     if assigned[i].is_empty() {
                         rejection = "no_funded_guard_regions";
@@ -2155,7 +2255,18 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                     &mut reference,
                     PromptCase::default(),
                     SetupBasis::for_placement(&drift, primary_setup_ms),
-                    probes.as_mut(),
+                    if let Some(probes) = probes.as_mut() {
+                        Calibration::Probe(probes)
+                    } else if let Some(limit) = config
+                        .drift_search
+                        .as_ref()
+                        .and_then(|s| s.ceiling(&drift, &scores))
+                    {
+                        rejection = "no_competitive_schedule";
+                        Calibration::Bounded(limit)
+                    } else {
+                        Calibration::Full
+                    },
                 )?;
                 if let Some(probes) = probes {
                     pending.extend(probes.propose(&config, &drift)?);
@@ -2222,7 +2333,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
     let Some(search) = &config.drift_search else {
         return Ok(());
     };
-    let margin = search.min_pipeline_gain_percent.unwrap_or(3.);
+    let margin = search.pipeline_margin();
     #[cfg(feature = "ane")]
     if let Some((candidate, score)) = weighted.as_ref().and_then(|mix| mix.combined(&config)) {
         println!(
@@ -2235,9 +2346,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
         scores.push((candidate, score));
     }
     let ranked = ranked_placements(scores, margin);
-    let limit = search
-        .max_validation_candidates
-        .unwrap_or(NonZeroUsize::MIN);
+    let limit = search.validation_limit();
     let reopen = |drift: &Placement, selected: &Score| {
         println!(
             "{}",
@@ -2626,8 +2735,30 @@ mod tests {
                 ..full.offers[0].clone()
             })
             .collect();
-        let suggest_cuts = |ready: &Ready, banks: &[(u32, NonZeroUsize)], count| {
-            prefix_cuts::suggest_cuts(ready, banks, count, &[])
+        let suggest_cuts = |ready: &Ready, banks: &[(u32, NonZeroUsize)], count: NonZeroUsize| {
+            let config: Config = serde_json::from_value(json!({
+                "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 3,
+                "models": [model(1)],
+                "drift_search": {
+                    "library":"test.dylib", "eligible":[0], "max_sessions":1,
+                    "decode_guard":0, "guard_cut_probes":count, "max_candidates":10
+                }
+            }))
+            .unwrap();
+            let guard = Placement {
+                decode_guard: Some(0),
+                ..Default::default()
+            };
+            prefix_cuts::proposals(
+                &config,
+                &guard,
+                std::slice::from_ref(ready),
+                &vec![banks.to_vec()],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|p| p.cut(0).unwrap())
+            .collect::<Vec<_>>()
         };
         assert_eq!(
             suggest_cuts(&full, &banks[..1], nz(3)),
@@ -2828,6 +2959,61 @@ mod tests {
                 setup_ms,
             },
         )
+    }
+
+    #[test]
+    fn calibration_ceiling_preserves_reopen_slots_and_retry_sources() -> anyhow::Result<()> {
+        let mut search: DriftSearch = serde_json::from_value(json!({
+            "library":"example.dylib","eligible":[0,1],"max_sessions":2,
+            "max_candidates":8,"whole_reference":true,"max_validation_candidates":2
+        }))?;
+        let plain = Placement::default();
+        let cut = scored_cut(1, 0., 0.).0;
+        let mut scores = vec![scored_cut(0, 90., 10.), scored_cut(1, 60., 1.)];
+        let mut guarded = scored_cut(0, 70., 0.);
+        guarded.0.decode_guard = Some(1);
+        scores.push(guarded);
+        assert_eq!(search.ceiling(&cut, &scores), None);
+        search.prune_calibration = true;
+        assert_eq!(search.ceiling(&cut, &scores), Some(97.));
+        assert_eq!(search.ceiling(&plain, &scores), None);
+        scores.push(scored_cut(0, 100., 7.));
+        assert_eq!(search.ceiling(&plain, &scores), Some(107.));
+        assert_eq!(search.ceiling(&scores[2].0, &scores), None);
+        let reference = Placement {
+            whole: vec![0, 1],
+            ..Default::default()
+        };
+        assert_eq!(search.ceiling(&reference, &scores), None);
+        search.split_retries = Some(NonZeroUsize::MIN);
+        assert_eq!(search.ceiling(&plain, &scores), None);
+        assert_eq!(search.ceiling(&cut, &scores), Some(97.));
+        search.whole_reference = false;
+        assert_eq!(search.ceiling(&cut, &scores), None);
+        Ok(())
+    }
+
+    #[test]
+    fn majority_floor_prices_best_schedule_or_mandatory_mix() -> anyhow::Result<()> {
+        let schedules = [Schedule::Isolated, Schedule::Concurrent];
+        let mix: Vec<Arrival> = serde_json::from_value(json!([
+            {"schedule":"Isolated","weight":3},
+            {"schedule":"Concurrent","weight":1}
+        ]))?;
+        let samples = [vec![120., 100., 110.], vec![35., 22., 20.]].map(|costs| RoundSamples {
+            costs,
+            ..Default::default()
+        });
+        // Half the rounds can still pull down the lower middle statistic.
+        assert_eq!(score_floor(&samples, 6, &schedules, None, 5.), None);
+        for runs in [4, 5] {
+            assert_eq!(score_floor(&samples, runs, &schedules, None, 5.), Some(25.));
+            assert_eq!(
+                score_floor(&samples, runs, &schedules, Some(&mix), 5.),
+                Some(85.)
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -3119,11 +3305,17 @@ mod tests {
         let mut inputs = [ready(), ready()];
         inputs[1].residuals = 8;
         let assigned = vec![vec![], vec![(42, nz(100))]];
-        let propose =
-            |c: &Config, p: &Placement, r: &[Ready]| prefix_cuts::proposals(c, p, r, &assigned);
+        let propose = |c: &Config, p: &Placement, r: &[Ready]| {
+            prefix_cuts::proposals(c, p, r, &assigned).unwrap()
+        };
         assert!(propose(&config, &whole, &inputs).is_empty());
         assert!(propose(&config, &split, &inputs).is_empty());
         inputs[1].offer_depths = Some(vec![nz(3)]);
+        // Reuse admission's traffic horizon and per-model setup override.
+        inputs[1].offers[0].decode_saved_us = 0.;
+        config.models[1].setup_us_per_region = Some(5);
+        assert!(propose(&config, &split, &inputs).is_empty());
+        config.models[1].expected_requests = NonZeroU64::new(2).unwrap();
         let cuts = propose(&config, &split, &inputs);
         assert_eq!(cuts.len(), 1);
         let cut = &cuts[0];
@@ -3417,6 +3609,7 @@ mod tests {
                 max_sessions: NonZeroUsize::new(limit).unwrap(),
                 max_candidates: NonZeroUsize::new(candidates).unwrap(),
                 max_validation_candidates: None,
+                prune_calibration: false,
                 include_split: false,
                 split_probes: None,
                 split_retries: None,
@@ -3811,16 +4004,26 @@ mod tests {
 
     #[test]
     fn measurement_replays_the_selected_prompt_and_route_for_every_round() -> anyhow::Result<()> {
-        let config = Config {
+        check_rounds(Calibration::Full, 5)?;
+        check_rounds(Calibration::Bounded(f64::MAX), 5)?;
+        // The synthetic completion cost already exceeds the ceiling.
+        check_rounds(Calibration::Bounded(1.), 3)
+    }
+
+    fn check_rounds(calibration: Calibration<'_, '_>, rounds: usize) -> anyhow::Result<()> {
+        let mut config = Config {
             cpu_cores: None,
             cpu_core_candidates: vec![],
             ane_weight_bytes: 100,
             ane_max_regions: None,
             setup_us_per_region: 0,
-            runs: NonZeroUsize::MIN,
+            runs: NonZeroUsize::new(5).unwrap(),
             models: vec![model(1)],
             drift_search: None,
         };
+        config.models[0].completion_cost = Some(serde_json::from_value(json!({
+            "target_ms":0, "weight_percent":100
+        }))?);
         let (_, ready) = mpsc::channel();
         let (start, receive) = mpsc::channel();
         let (events, results) = mpsc::channel();
@@ -3830,7 +4033,7 @@ mod tests {
             results,
         };
         let handle = std::thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..=rounds {
                 let case = receive.recv().unwrap().case;
                 assert_eq!(case.extra, Some(0));
                 assert!(case.force_whole);
@@ -3859,11 +4062,11 @@ mod tests {
                 force_whole: true,
             },
             SetupBasis::Standalone,
-            None,
+            calibration,
         )?;
         handle.join().unwrap();
         assert_eq!(reference, [vec![42]]);
-        assert!(score.is_some());
+        assert_eq!(score.is_some(), rounds == config.runs.get());
         assert_eq!(setup, SetupCharge::default());
         Ok(())
     }

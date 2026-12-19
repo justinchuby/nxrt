@@ -66,6 +66,18 @@ exported plan through the server with the same catalog and verify client
 outputs separately. A shared weight budget can change the precise set
 of regions in a split as soon as a second model also uses the ANE.
 
+For faster offline search with `whole_reference=True`, set
+`plan["drift_search"]["prune_calibration"] = True`. The default measures
+every round. After a strict majority of `runs`, the lowest cost observed
+per schedule bounds its final median from below. The probe prices these
+bounds with the usual arrival weights and setup cost, assuming all
+latency checks pass. It can stop a trial that cannot enter the configured
+validation shortlist or meet the pipeline gain requirement. Look for
+`pruned_after_rounds`, `score_floor_ms` and `ceiling_ms` in the log.
+Pruned trials have no final median. Reference, weighted prompt and guard
+trials still run in full, as do uncut trials with split retries enabled.
+Use full calibration for reporting all candidate timings.
+
 To test a single split without enumerating combinations, use the same
 configuration with a smaller search budget.
 
@@ -108,7 +120,13 @@ Drift. Retries and prefix trials do not trigger one another.
 
 The probe estimates region depths from fixed state dependencies in the
 optimized graph and samples interior residual boundaries by cumulative
-estimated savings under the funded byte allowance. Inspect
+net savings. It uses the admission estimates for traffic and per-region
+setup. Regions with no net benefit consume neither bytes nor slots in
+this estimate. Sampling stops before the first boundary whose profitable
+regions would exceed the full split's funded bytes or the configured
+region limit. This avoids proposing a deep prefix on the strength of
+small projections beyond an unfunded large projection. Use explicit
+cuts to measure such partial placements. Inspect
 `split_cut_model`, `offer_depths` and `suggested_cuts`. Explicit
 `prefill_cuts` are excluded. A single token, no funded regions or
 incomplete depth information yields no inferred cuts. Full prefill
