@@ -618,6 +618,101 @@ fn converted_ml_only_protobuf_does_not_gain_a_standard_import() {
 }
 
 #[test]
+fn float64_legacy_extrema_require_guaranteed_finite_unambiguous_votes() {
+    let weights = [3.0f64, -2.0, 4.0, -1.0];
+    for (targets, ids, weights, reason) in [
+        (2, [0, 1, 0, 1], weights, None),
+        (
+            2,
+            [0, 1, 0, 0],
+            weights,
+            Some("guaranteed vote for every target"),
+        ),
+        (
+            2,
+            [0, 1, 0, 1],
+            [3.0, -0.0, 4.0, -1.0],
+            Some("nonfinite or negative-zero weight"),
+        ),
+        (
+            2,
+            [0, 1, 0, 1],
+            [3.0, f64::NAN, 4.0, -1.0],
+            Some("nonfinite or negative-zero weight"),
+        ),
+        (
+            1,
+            [0; 4],
+            weights,
+            Some("multiple votes for a single target"),
+        ),
+    ] {
+        let mut graph = graph(29);
+        graph.set_opset_import("ai.onnx.ml", 3);
+        let x = input(&mut graph, "x", DataType::Float64, &[3, 1]);
+        let y = output(&mut graph, "y", DataType::Float32, &[3, targets]);
+        let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+        tree.set_domain("ai.onnx.ml");
+        for (name, data) in [
+            ("nodes_treeids", vec![0, 0, 0]),
+            ("nodes_nodeids", vec![0, 1, 2]),
+            ("nodes_featureids", vec![0, 0, 0]),
+            ("nodes_truenodeids", vec![1, 0, 0]),
+            ("nodes_falsenodeids", vec![2, 0, 0]),
+            ("target_treeids", vec![0; 4]),
+            ("target_nodeids", vec![1, 1, 2, 2]),
+            ("target_ids", ids.to_vec()),
+        ] {
+            tree.attributes.insert(name.into(), Attribute::Ints(data));
+        }
+        tree.attributes.extend([
+            ("n_targets".into(), Attribute::Int(targets as i64)),
+            ("aggregate_function".into(), Attribute::String("MIN".into())),
+            (
+                "nodes_modes".into(),
+                Attribute::Strings(
+                    ["BRANCH_LEQ", "LEAF", "LEAF"]
+                        .map(|s| s.as_bytes().to_vec())
+                        .into(),
+                ),
+            ),
+            ("nodes_values".into(), Attribute::Floats(vec![0.0; 3])),
+            (
+                "target_weights_as_tensor".into(),
+                Attribute::Tensor(TensorData::from_raw(
+                    DataType::Float64,
+                    vec![weights.len()],
+                    weights.map(f64::to_le_bytes).concat(),
+                )),
+            ),
+        ]);
+        graph.insert_node(tree);
+        let model = Model::new(graph);
+        let converted = VersionConverter::new().convert_domain_copy(&model, OpsetDomain::Ml, 5);
+        assert_eq!(model.graph.opset_import("ai.onnx.ml"), Some(3));
+        if let Some(reason) = reason {
+            let error = converted
+                .err()
+                .expect("ambiguous legacy extrema must not convert");
+            assert!(error.to_string().contains(reason), "{error}");
+        } else {
+            let graph = converted.unwrap().graph;
+            let ensemble = find(&graph, "TreeEnsemble");
+            let cast = find(&graph, "Cast");
+            assert_eq!(
+                ensemble
+                    .attr("aggregate_function")
+                    .and_then(Attribute::as_int),
+                Some(2)
+            );
+            let interim = ensemble.outputs()[0].unwrap();
+            assert_eq!(graph.value(interim).dtype(), DataType::Float64);
+            assert_eq!(cast.inputs(), &[Some(interim)]);
+        }
+    }
+}
+
+#[test]
 fn ml_function_keeps_generated_initializers_as_standard_constants_on_export() {
     use nxrt_ir::onnx::{FunctionProto, OperatorSetIdProto};
 

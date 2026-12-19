@@ -20592,7 +20592,12 @@ fn strict_ml_tree_legacy_float64_scoring_casts_once_on_metal() -> anyhow::Result
         ),
     ]);
     let tree = graph.insert_node(tree);
-    for (aggregate, base) in [("SUM", None), ("AVERAGE", Some(0.125f64.next_down()))] {
+    for (aggregate, base) in [
+        ("SUM", None),
+        ("AVERAGE", Some(0.125f64.next_down())),
+        ("MIN", None),
+        ("MAX", Some(0.125)),
+    ] {
         let mut graph = graph.clone();
         let mut node = graph.node_mut(tree);
         node.attributes_mut().insert(
@@ -20634,7 +20639,13 @@ fn strict_ml_tree_legacy_float64_scoring_casts_once_on_metal() -> anyhow::Result
                     } else {
                         negative_subnormal
                     };
-                    (base.map_or(vote, |base| vote / 2.0 + base) as f32).to_le_bytes()
+                    let score = match aggregate {
+                        "MIN" => vote.min(0.0),
+                        "MAX" => vote.max(0.0),
+                        "AVERAGE" => vote / 2.0,
+                        _ => vote,
+                    };
+                    ((score + base.unwrap_or(0.0)) as f32).to_le_bytes()
                 })
                 .collect::<Vec<_>>();
             assert_eq!(output[0].as_bytes(), expected, "{aggregate}");

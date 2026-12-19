@@ -99,8 +99,8 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
             }
         },
     };
-    if precision == TreePrecision::Float64 && (aggregate != 1 || native_transform != 0) {
-        return Err("Float64 TreeEnsembleRegressor conversion supports SUM and AVERAGE without a post-transform; retain ML opset 3 for other legacy Double score profiles".into());
+    if precision == TreePrecision::Float64 && native_transform != 0 {
+        return Err("Float64 TreeEnsembleRegressor conversion requires NONE; retain ML opset 3 when a legacy score transform's rounding cannot be preserved".into());
     }
     let base = if node.attr("base_values").is_some() || node.attr("base_values_as_tensor").is_some()
     {
@@ -630,6 +630,15 @@ fn tree_attributes(
             validate_class_coverage(&trees, &votes, classes)?;
         }
     }
+    if precision == TreePrecision::Float64
+        && let TreeScores::Regressor {
+            targets,
+            aggregate: 2 | 3,
+            ..
+        } = scores
+    {
+        validate_wide_extrema(&trees, &votes, targets)?;
+    }
     // v5 has one vote at each leaf. Replicate each tree once per vote ordinal
     // and keep the original ordering of trees and votes (not grouped by target).
     // A missing ordinal contributes the reduction's identity to target 0.
@@ -923,11 +932,10 @@ fn validate_class_base_order(
     Ok(())
 }
 
-fn validate_class_coverage(
+fn guaranteed_targets(
     trees: &BTreeMap<i64, Vec<usize>>,
     votes: &[Vec<(i64, f64)>],
-    classes: i64,
-) -> Result<(), String> {
+) -> HashSet<i64> {
     let mut covered = HashSet::new();
     for rows in trees.values() {
         let mut leaf_votes = rows
@@ -946,8 +954,43 @@ fn validate_class_coverage(
             covered.extend(common);
         }
     }
-    if i64::try_from(covered.len()).ok() != Some(classes) {
+    covered
+}
+
+fn validate_class_coverage(
+    trees: &BTreeMap<i64, Vec<usize>>,
+    votes: &[Vec<(i64, f64)>],
+    classes: i64,
+) -> Result<(), String> {
+    if i64::try_from(guaranteed_targets(trees, votes).len()).ok() != Some(classes) {
         return Err("classifier post-transform requires explicit base values or a guaranteed vote for every class; retain ML opset 3 when absent scores can change the winning class".into());
+    }
+    Ok(())
+}
+
+fn validate_wide_extrema(
+    trees: &BTreeMap<i64, Vec<usize>>,
+    votes: &[Vec<(i64, f64)>],
+    targets: i64,
+) -> Result<(), String> {
+    // Legacy evaluators disagree on absent extrema, NaN votes, and zero ties.
+    // A guaranteed finite, unambiguous vote makes the v5 sentinel unobservable.
+    if i64::try_from(guaranteed_targets(trees, votes).len()).ok() != Some(targets) {
+        return Err("Float64 MIN/MAX needs a guaranteed vote for every target; retain ML opset 3 when a target can be absent".into());
+    }
+    for (row, entries) in votes.iter().enumerate() {
+        if targets == 1 && entries.len() > 1 {
+            return Err(format!(
+                "Float64 MIN/MAX leaf row {row} has multiple votes for a single target; retain ML opset 3 to preserve legacy single-target aggregation"
+            ));
+        }
+        for &(target, weight) in entries {
+            if !weight.is_finite() || weight.to_bits() == (-0.0f64).to_bits() {
+                return Err(format!(
+                    "Float64 MIN/MAX leaf row {row}, target {target}, has a nonfinite or negative-zero weight; retain ML opset 3 to preserve the legacy result"
+                ));
+            }
+        }
     }
     Ok(())
 }
