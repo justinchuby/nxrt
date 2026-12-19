@@ -20724,6 +20724,76 @@ fn strict_float64_add_and_div_preserve_broadcast_and_ieee_rounding() -> anyhow::
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_legacy_float64_softmax_rounds_logits_before_normalizing() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0; 3]),
+        ("nodes_nodeids", vec![0, 1, 2]),
+        ("nodes_featureids", vec![0; 3]),
+        ("nodes_truenodeids", vec![1, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0]),
+        ("target_treeids", vec![0; 4]),
+        ("target_nodeids", vec![1, 1, 2, 2]),
+        ("target_ids", vec![0, 1, 0, 1]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    let large = (1_u64 << 53) as f64;
+    for (name, scores) in [
+        (
+            "target_weights_as_tensor",
+            &[large, large + 2.0, 0.0, 2.0][..],
+        ),
+        ("base_values_as_tensor", &[0.0, 0.5][..]),
+    ] {
+        tree.attributes.insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![scores.len()],
+                scores.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            )),
+        );
+    }
+    tree.attributes.extend([
+        ("n_targets".into(), Attribute::Int(2)),
+        ("nodes_values".into(), Attribute::Floats(vec![0.0; 3])),
+        (
+            "nodes_modes".into(),
+            Attribute::Strings(
+                ["BRANCH_LEQ", "LEAF", "LEAF"]
+                    .map(|s| s.as_bytes().to_vec())
+                    .into(),
+            ),
+        ),
+        ("post_transform".into(), Attribute::String("SOFTMAX".into())),
+    ]);
+    graph.insert_node(tree);
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 1],
+        &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
+    )?;
+    let result = build(graph)?.run(&[("x", &x)])?;
+    let scores = result[0].to_vec_f32();
+    let p = 1.0 / (1.0 + 2.5f32.exp());
+    assert_eq!(&scores[..2], &[0.5, 0.5]);
+    assert!((scores[2] - p).abs() <= 1e-6);
+    assert!((scores[3] - (1.0 - p)).abs() <= 1e-6);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_prescales_only_exact_average_votes() -> anyhow::Result<()> {
     let build = strict_test_builder_with_ml_conversion(true)?;
     let mut graph = Graph::new();

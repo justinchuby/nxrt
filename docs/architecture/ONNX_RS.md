@@ -1075,8 +1075,10 @@ Float64 regressors without a post-transform retain Float64 thresholds,
 weights, aggregation, and base values before the final Float32 cast.
 `SUM` and `AVERAGE` are supported; `MIN` and `MAX` require a guaranteed vote
 for every target and reject ambiguous legacy weights (such as NaN or negative
-zero). Float64 legacy classifiers and regression post-transforms are not
-converted.
+zero). Multi-target legacy `SOFTMAX` explicitly casts the Float64 logits to
+Float32 before normalization, matching the legacy rounding order. With base
+values it also requires a guaranteed vote per target. Float64 legacy classifiers
+and other Float64 regression post-transforms are not converted.
 Generated numeric constants are inline initializers in model graphs; within a
 `FunctionProto` body they become `Constant` nodes because ONNX functions have
 no initializer table.

@@ -99,8 +99,9 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
             }
         },
     };
-    if precision == TreePrecision::Float64 && native_transform != 0 {
-        return Err("Float64 TreeEnsembleRegressor conversion requires NONE; retain ML opset 3 when a legacy score transform's rounding cannot be preserved".into());
+    let wide_softmax = precision == TreePrecision::Float64 && standard_transform == Some("Softmax");
+    if precision == TreePrecision::Float64 && native_transform != 0 && !wide_softmax {
+        return Err("Float64 TreeEnsembleRegressor conversion supports NONE and multi-target SOFTMAX; retain ML opset 3 when a legacy score transform's rounding cannot be preserved".into());
     }
     let base = if node.attr("base_values").is_some() || node.attr("base_values_as_tensor").is_some()
     {
@@ -125,10 +126,11 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
             targets,
             aggregate,
             proof,
+            require_target_coverage: wide_softmax && base.is_some(),
         },
     )?;
     let score_ops = average || base.is_some();
-    if !score_ops {
+    if !score_ops && !wide_softmax {
         if native_transform != 0 {
             encoded
                 .attributes
@@ -143,31 +145,27 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
     }
     let mut replacement_nodes = Vec::new();
     let feature_input = precision.feature_input(graph, *input, &mut replacement_nodes);
-    let mut intermediate = || typed_like(graph, *output, precision.dtype());
-    let score_end = if precision == TreePrecision::Float64 {
-        intermediate()
-    } else {
-        *output
+    let cast = precision == TreePrecision::Float64;
+    let transform = standard_transform.filter(|_| score_ops || wide_softmax);
+    let mut remaining = [average, base.is_some(), cast, transform.is_some()]
+        .into_iter()
+        .filter(|&stage| stage)
+        .count();
+    let mut next = |graph: &mut Graph, dtype| {
+        if remaining == 0 {
+            *output
+        } else {
+            remaining -= 1;
+            typed_like(graph, *output, dtype)
+        }
     };
-    let ensemble_output = if score_ops { intermediate() } else { score_end };
-    let transform = standard_transform.filter(|_| score_ops);
-    let raw_output = if transform.is_some() {
-        intermediate()
-    } else {
-        score_end
-    };
-    let average_out = if average && base.is_some() {
-        intermediate()
-    } else {
-        raw_output
-    };
+    let mut score = next(graph, precision.dtype());
     replacement_nodes.push(ensemble_node(
         node,
         feature_input,
-        ensemble_output,
+        score,
         encoded.attributes,
     ));
-    let mut score = ensemble_output;
     if average {
         // Legacy averaging divides once, by the number of original trees,
         // never by the number of v5 replicas used to preserve individual votes.
@@ -175,35 +173,46 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
             graph,
             precision.tensor(vec![], vec![encoded.original_trees as f64]),
         );
+        let averaged = next(graph, precision.dtype());
         replacement_nodes.push(Node::new(
             NodeId(0),
             "Div",
             vec![Some(score), Some(divisor)],
-            vec![average_out],
+            vec![averaged],
         ));
-        score = average_out;
+        score = averaged;
     }
     if let Some(base) = base {
         let offset = initializer(graph, precision.tensor(vec![base.len()], base));
+        let adjusted = next(graph, precision.dtype());
         replacement_nodes.push(Node::new(
             NodeId(0),
             "Add",
             vec![Some(score), Some(offset)],
-            vec![raw_output],
+            vec![adjusted],
         ));
-        score = raw_output;
+        score = adjusted;
+    }
+    if cast {
+        // Legacy SOFTMAX rounds each logit to Float32 before finding the
+        // maximum and evaluating exponentials, even with Float64 votes.
+        let narrowed = next(graph, DataType::Float32);
+        replacement_nodes.push(cast_node(score, narrowed, DataType::Float32));
+        score = narrowed;
     }
     if let Some(kind) = transform {
-        let mut transform = Node::new(NodeId(0), kind, vec![Some(score)], vec![score_end]);
+        let mut transform = Node::new(
+            NodeId(0),
+            kind,
+            vec![Some(score)],
+            vec![next(graph, DataType::Float32)],
+        );
         if kind == "Softmax" {
             transform
                 .attributes
                 .insert("axis".into(), Attribute::Int(1));
         }
         replacement_nodes.push(transform);
-    }
-    if precision == TreePrecision::Float64 {
-        replacement_nodes.push(cast_node(score_end, *output, DataType::Float32));
     }
     Ok(AdaptResult::Decomposed { replacement_nodes })
 }
@@ -379,6 +388,7 @@ enum TreeScores<'a> {
         targets: i64,
         aggregate: i64,
         proof: Option<ScoreRangeProof>,
+        require_target_coverage: bool,
     },
     Multiclass {
         classes: i64,
@@ -638,6 +648,15 @@ fn tree_attributes(
         } = scores
     {
         validate_wide_extrema(&trees, &votes, targets)?;
+    }
+    if let TreeScores::Regressor {
+        targets,
+        require_target_coverage: true,
+        ..
+    } = scores
+        && i64::try_from(guaranteed_targets(&trees, &votes).len()).ok() != Some(targets)
+    {
+        return Err("Float64 SOFTMAX with base values needs a guaranteed vote for every target; retain ML opset 3 when legacy evaluators can disagree on a missing target's base value".into());
     }
     // v5 has one vote at each leaf. Replicate each tree once per vote ordinal
     // and keep the original ordering of trees and votes (not grouped by target).

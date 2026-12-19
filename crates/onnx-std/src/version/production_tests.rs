@@ -647,46 +647,13 @@ fn float64_legacy_extrema_require_guaranteed_finite_unambiguous_votes() {
             Some("multiple votes for a single target"),
         ),
     ] {
-        let mut graph = graph(29);
-        graph.set_opset_import("ai.onnx.ml", 3);
-        let x = input(&mut graph, "x", DataType::Float64, &[3, 1]);
-        let y = output(&mut graph, "y", DataType::Float32, &[3, targets]);
-        let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
-        tree.set_domain("ai.onnx.ml");
-        for (name, data) in [
-            ("nodes_treeids", vec![0, 0, 0]),
-            ("nodes_nodeids", vec![0, 1, 2]),
-            ("nodes_featureids", vec![0, 0, 0]),
-            ("nodes_truenodeids", vec![1, 0, 0]),
-            ("nodes_falsenodeids", vec![2, 0, 0]),
-            ("target_treeids", vec![0; 4]),
-            ("target_nodeids", vec![1, 1, 2, 2]),
-            ("target_ids", ids.to_vec()),
-        ] {
-            tree.attributes.insert(name.into(), Attribute::Ints(data));
-        }
-        tree.attributes.extend([
-            ("n_targets".into(), Attribute::Int(targets as i64)),
-            ("aggregate_function".into(), Attribute::String("MIN".into())),
-            (
-                "nodes_modes".into(),
-                Attribute::Strings(
-                    ["BRANCH_LEQ", "LEAF", "LEAF"]
-                        .map(|s| s.as_bytes().to_vec())
-                        .into(),
-                ),
-            ),
-            ("nodes_values".into(), Attribute::Floats(vec![0.0; 3])),
-            (
-                "target_weights_as_tensor".into(),
-                Attribute::Tensor(TensorData::from_raw(
-                    DataType::Float64,
-                    vec![weights.len()],
-                    weights.map(f64::to_le_bytes).concat(),
-                )),
-            ),
-        ]);
-        graph.insert_node(tree);
+        let (mut graph, tree) = float64_legacy_regressor(targets, ids, weights);
+        attr(
+            &mut graph,
+            tree,
+            "aggregate_function",
+            Attribute::String("MIN".into()),
+        );
         let model = Model::new(graph);
         let converted = VersionConverter::new().convert_domain_copy(&model, OpsetDomain::Ml, 5);
         assert_eq!(model.graph.opset_import("ai.onnx.ml"), Some(3));
@@ -710,6 +677,105 @@ fn float64_legacy_extrema_require_guaranteed_finite_unambiguous_votes() {
             assert_eq!(cast.inputs(), &[Some(interim)]);
         }
     }
+}
+
+#[test]
+fn float64_legacy_softmax_casts_after_aggregation_and_preserves_base_coverage() {
+    let scores = [16_777_216.0, 16_777_217.0, 3.0, 2.0];
+    for (ids, base, accepted) in [
+        ([0, 1, 0, 1], true, true),
+        ([0, 1, 0, 0], false, true),
+        ([0, 1, 0, 0], true, false),
+    ] {
+        let (mut graph, tree) = float64_legacy_regressor(2, ids, scores);
+        attr(
+            &mut graph,
+            tree,
+            "post_transform",
+            Attribute::String("SOFTMAX".into()),
+        );
+        if base {
+            attr(
+                &mut graph,
+                tree,
+                "base_values",
+                Attribute::Floats(vec![0.0, 0.5]),
+            );
+        }
+        let result =
+            VersionConverter::new().convert_domain_copy(&Model::new(graph), OpsetDomain::Ml, 5);
+        if !accepted {
+            let error = result
+                .err()
+                .expect("legacy base on a missing target is ambiguous");
+            assert!(
+                error
+                    .to_string()
+                    .contains("guaranteed vote for every target"),
+                "{error}"
+            );
+            continue;
+        }
+        let graph = result.unwrap().graph;
+        let ensemble = find(&graph, "TreeEnsemble");
+        let cast = find(&graph, "Cast");
+        let softmax = find(&graph, "Softmax");
+        let logits = if base { find(&graph, "Add") } else { ensemble };
+        assert!(ensemble.attr("post_transform").is_none());
+        assert_eq!(cast.inputs(), logits.outputs());
+        assert_eq!(softmax.inputs(), cast.outputs());
+        assert_eq!(
+            graph.value(cast.inputs()[0].unwrap()).dtype(),
+            DataType::Float64
+        );
+        assert_eq!(
+            graph.value(softmax.inputs()[0].unwrap()).dtype(),
+            DataType::Float32
+        );
+    }
+}
+
+fn float64_legacy_regressor(targets: usize, ids: [i64; 4], weights: [f64; 4]) -> (Graph, NodeId) {
+    let mut graph = graph(29);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = input(&mut graph, "x", DataType::Float64, &[3, 1]);
+    let y = output(&mut graph, "y", DataType::Float32, &[3, targets]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0, 0, 0]),
+        ("nodes_nodeids", vec![0, 1, 2]),
+        ("nodes_featureids", vec![0, 0, 0]),
+        ("nodes_truenodeids", vec![1, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0]),
+        ("target_treeids", vec![0; 4]),
+        ("target_nodeids", vec![1, 1, 2, 2]),
+        ("target_ids", ids.to_vec()),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes.extend([
+        ("n_targets".into(), Attribute::Int(targets as i64)),
+        (
+            "nodes_modes".into(),
+            Attribute::Strings(
+                ["BRANCH_LEQ", "LEAF", "LEAF"]
+                    .map(|s| s.as_bytes().to_vec())
+                    .into(),
+            ),
+        ),
+        ("nodes_values".into(), Attribute::Floats(vec![0.0; 3])),
+        (
+            "target_weights_as_tensor".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![weights.len()],
+                weights.map(f64::to_le_bytes).concat(),
+            )),
+        ),
+    ]);
+    let tree = graph.insert_node(tree);
+    (graph, tree)
 }
 
 #[test]
