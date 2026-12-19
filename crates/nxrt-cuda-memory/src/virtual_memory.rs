@@ -670,6 +670,7 @@ impl CudaVirtualBacking {
         max_additional_owned_bytes: u64,
         mut capacity: Option<&mut MappedPhysicalCapacityToken>,
     ) -> Result<u64, CommitFailure> {
+        let _section = crate::capture_gate::synchronizing_section();
         self.bind("committing CUDA memory")
             .map_err(CommitFailure::clean)?;
         if let Some(pool) = &self.pool {
@@ -2906,11 +2907,13 @@ impl Drop for CudaReservation {
     /// cannot be established must never be handed back to the driver.
     fn drop(&mut self) {
         if self.unknown_commit {
-            eprintln!(
-                "cuda_ep: retaining CUDA reservation, context, and charges: a range commit \
-                 did not provide an exact mapping outcome; restart the CUDA context/process"
-            );
             let _ = self.take_teardown_ticket().retain();
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "cuda_ep: retaining CUDA reservation, context, and charges: a range commit \
+                 did not provide an exact mapping outcome; restart the process"
+            );
             return;
         }
         if let Some(queue_ref) = self.reservation_queue.clone() {

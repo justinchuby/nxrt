@@ -280,27 +280,11 @@ fn note_commit(granularity: usize) {
     let now = GLOBAL_COMMITTED_BYTES.fetch_add(granularity as u64, Ordering::Relaxed)
         + granularity as u64;
     GLOBAL_PEAK_COMMITTED_BYTES.fetch_max(now, Ordering::Relaxed);
-    #[cfg(feature = "tracing")]
-    tracing::debug!(
-        target: "onnx_runtime::cuda::vmm",
-        granule_bytes = granularity,
-        committed_bytes = now,
-        "vmm arena committed a granule"
-    );
 }
 
 fn note_release(bytes: usize) {
     GLOBAL_RELEASES.fetch_add(1, Ordering::Relaxed);
     subtract_counted(&GLOBAL_COMMITTED_BYTES, bytes as u64);
-    let now = GLOBAL_COMMITTED_BYTES.load(Ordering::Relaxed);
-    let _ = now;
-    #[cfg(feature = "tracing")]
-    tracing::debug!(
-        target: "onnx_runtime::cuda::vmm",
-        released_bytes = bytes,
-        committed_bytes = now,
-        "vmm arena released a contiguous granule run"
-    );
 }
 
 fn contiguous_granule_runs(granules: impl IntoIterator<Item = usize>) -> Vec<(usize, usize)> {
@@ -542,6 +526,82 @@ impl Spans {
             .find(|granule| self.poisoned.contains(granule))
     }
 
+    fn has_unproven_commits(&self) -> bool {
+        self.failed_commits
+            .iter()
+            .any(|record| record.unproven_granules.is_some())
+    }
+
+    fn adopt_nonpooled_lease(
+        &self,
+        lease: &mut MemoryLease,
+        governor: &dyn MemoryGovernor,
+        holder: HolderId,
+    ) -> VmmAdoption {
+        let owned = lease.bytes();
+        // An unknown attempt might not be represented by the mapped gauge or
+        // the nominal lease balance. Keep its original authority pinned.
+        if !self.has_unproven_commits()
+            && let Ok(replacement) =
+                governor.record_committed(Tier::Device, owned, lease.role(), holder)
+        {
+            *lease = replacement;
+            VmmAdoption {
+                recorded_bytes: owned,
+                unaccounted_bytes: 0,
+            }
+        } else {
+            VmmAdoption {
+                recorded_bytes: 0,
+                unaccounted_bytes: owned,
+            }
+        }
+    }
+
+    fn validate_shared_prefix_target(
+        &self,
+        granules: std::ops::Range<usize>,
+        allocation_bytes: usize,
+    ) -> Result<(), MemoryError> {
+        if let Some(granule) = self.first_poisoned(granules.clone()) {
+            return Err(invalid(
+                allocation_bytes,
+                format!(
+                    "shared prefix would overlay quarantined CUDA granule {granule}; settle the failed commit or restart the CUDA context/process before remapping it"
+                ),
+            ));
+        }
+        for granule in granules {
+            if self.granule_refs[granule] != 0 {
+                return Err(invalid(
+                    allocation_bytes,
+                    format!(
+                        "shared prefix would overlay granule {granule}, which is already \
+                         committed; a shared prefix maps only into an uncommitted region"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn invalidate_raw_access_receipts(&mut self) -> bool {
+        let mut invalidated = false;
+        for record in &mut self.failed_commits {
+            if record.unproven_granules.is_none() && !record.mapped.is_empty() {
+                record.unproven_granules = Some(
+                    record
+                        .mapped
+                        .iter()
+                        .map(|block| block.offset / self.granularity)
+                        .collect(),
+                );
+                invalidated = true;
+            }
+        }
+        invalidated
+    }
+
     fn retain_failed_commit(
         &mut self,
         mapped: Vec<MappedBlock>,
@@ -621,7 +681,9 @@ impl Spans {
             release(&record.mapped)
         })) {
             Ok(report) => report?,
-            Err(_) => {
+            Err(payload) => {
+                // A user-defined panic payload can panic in Drop.
+                std::mem::forget(payload);
                 record.unproven_granules = Some(
                     record
                         .mapped
@@ -1215,26 +1277,10 @@ impl CudaVmmAllocator {
             };
         }
         let mut arena = self.lock();
-        let committed = arena.spans.committed as u64;
-        match governor.record_committed(Tier::Device, committed, self.role, holder) {
-            Ok(lease) => {
-                // Replacing the lease drops the private one, which returns the
-                // bytes to a ledger nobody reads. The real governor now holds
-                // them, even if doing so puts the tier over its limit.
-                arena.lease = lease;
-                VmmAdoption {
-                    recorded_bytes: committed,
-                    unaccounted_bytes: 0,
-                }
-            }
-            Err(_) => {
-                GLOBAL_UNACCOUNTED_COMMITTED_BYTES.fetch_add(committed, Ordering::Relaxed);
-                VmmAdoption {
-                    recorded_bytes: 0,
-                    unaccounted_bytes: committed,
-                }
-            }
-        }
+        let Arena { spans, lease, .. } = &mut *arena;
+        let adoption = spans.adopt_nonpooled_lease(lease, governor, holder);
+        GLOBAL_UNACCOUNTED_COMMITTED_BYTES.fetch_add(adoption.unaccounted_bytes, Ordering::Relaxed);
+        adoption
     }
 
     /// Reserve `capacity` bytes of device address space to allocate from.
@@ -1517,7 +1563,13 @@ impl CudaVmmAllocator {
             &CudaVirtualBacking,
         ) -> R,
     {
+        let _section = crate::capture_gate::synchronizing_section();
         let mut arena = self.lock();
+        // A raw edit can remap the same handle at the same address. Revoke
+        // recovery before calling the closure, including on unwind.
+        if arena.spans.invalidate_raw_access_receipts() {
+            arena.reservation.retain_unknown_commit();
+        }
         f(&mut arena.reservation, &self.backing)
     }
 
@@ -1600,7 +1652,8 @@ impl CudaVmmAllocator {
                 self.release_granules(arena, &shared_claimed);
                 return Err(error.into());
             }
-            Err(_) => {
+            Err(payload) => {
+                std::mem::forget(payload);
                 arena.reservation.retain_unknown_commit();
                 let outcome = arena.spans.record_unknown_commit(
                     invalid(mapped_bytes, "range commit panicked without an exact mapping outcome; no new ranges were published and the CUDA arena remains charged; restart the CUDA context/process".into()),
@@ -1933,6 +1986,7 @@ impl CudaVmmAllocator {
         max_additional_mapped_bytes: u64,
         max_additional_owned_bytes: u64,
     ) -> Result<SpanCommit, MemoryError> {
+        let _section = crate::capture_gate::synchronizing_section();
         let mut arena = self.lock();
         let (offset, granules) =
             self.uncommitted_granules(&arena, ptr, allocation_bytes, byte_offset, bytes)?;
@@ -1999,6 +2053,7 @@ impl CudaVmmAllocator {
     /// handle under it has reached a terminal state, which is what stops a
     /// later allocation from inheriting a stale mapping.
     pub fn deallocate_span_outcome(&self, ptr: NonNull<u8>) -> AllocationReleaseOutcome {
+        let _section = crate::capture_gate::synchronizing_section();
         let mut arena = self.lock();
         let base = <CudaVirtualBacking as ReservationBacking>::base(&arena.reservation);
         let address = ptr.as_ptr() as usize;
@@ -2424,6 +2479,7 @@ impl CudaVmmAllocator {
         allocation_bytes: usize,
         byte_offset: usize,
     ) -> Result<SharedPrefixCommit, MemoryError> {
+        let _section = crate::capture_gate::synchronizing_section();
         if self.capture_depth.load(Ordering::Acquire) > 0 {
             return Err(invalid(
                 allocation_bytes,
@@ -2510,18 +2566,10 @@ impl CudaVmmAllocator {
 
         let first_granule = (offset + byte_offset) / granularity;
         let granule_count = prefix.granule_count();
-        for i in 0..granule_count {
-            let granule = first_granule + i;
-            if arena.spans.granule_refs[granule] != 0 {
-                return Err(invalid(
-                    allocation_bytes,
-                    format!(
-                        "shared prefix would overlay granule {granule}, which is already \
-                         committed; a shared prefix maps only into an uncommitted region"
-                    ),
-                ));
-            }
-        }
+        arena.spans.validate_shared_prefix_target(
+            first_granule..first_granule + granule_count,
+            allocation_bytes,
+        )?;
 
         // Map every granule read-only, unwinding cleanly on any failure so a
         // partial map never lingers.
@@ -2718,6 +2766,9 @@ impl CudaVmmAllocator {
         ranges: &[AllocationCommitRange],
         mut capacity: Option<&mut MappedPhysicalCapacityToken>,
     ) -> Result<SpanCommit, RangeCommitFailure> {
+        // Take capture exclusion before the arena lock: a capturing thread
+        // can need the arena before it releases the gate.
+        let _section = crate::capture_gate::synchronizing_section();
         let mut arena = self.lock();
         if let Some(capacity) = capacity.as_deref()
             && let Some(owner) = arena.mapped_owner
@@ -2842,7 +2893,19 @@ impl CudaVmmAllocator {
         &self,
         ranges: &[AllocationCommitRange],
     ) -> Result<SpanCommit, RangeCommitFailure> {
-        self.commit_allocation_ranges_inner(ranges, None)
+        let outcome = self.commit_allocation_ranges_inner(ranges, None);
+        #[cfg(feature = "tracing")]
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tracing::debug!(target: "onnx_runtime::cuda::vmm", ?outcome, "CUDA range commit settled");
+        })) {
+            std::mem::forget(payload);
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "cuda_ep: tracing subscriber panicked after a CUDA range commit; delivering the recorded outcome"
+            );
+        }
+        outcome
     }
 
     /// Retry disposal of the exact unpublished mappings named by this receipt.
@@ -2853,6 +2916,7 @@ impl CudaVmmAllocator {
         &self,
         receipt: &RangeCommitReceipt,
     ) -> Result<RangeCommitRollback, MemoryError> {
+        let _section = crate::capture_gate::synchronizing_section();
         let mut arena = self.lock();
         let Arena {
             spans,
@@ -2872,11 +2936,7 @@ impl CudaVmmAllocator {
             // span or execution-stream reader. Never release by a VA range.
             Ok(self.backing.release_blocks_reporting(reservation, blocks.to_vec()))
         });
-        if spans
-            .failed_commits
-            .iter()
-            .any(|record| record.unproven_granules.is_some())
-        {
+        if spans.has_unproven_commits() {
             reservation.retain_unknown_commit();
         }
         let outcome = result?;
@@ -2960,6 +3020,8 @@ impl MemoryVirtualBacking for CudaVmmAllocator {
                 format!("alignment {align} is not a power of two"),
             ));
         }
+        let _section =
+            (!committed_ranges.is_empty()).then(crate::capture_gate::synchronizing_section);
         let mut arena = self.lock();
         let Some(offset) = arena.spans.carve(bytes, align) else {
             let free: usize = arena.spans.free.values().sum();
@@ -3050,6 +3112,8 @@ impl MemoryVirtualBacking for CudaVmmAllocator {
         if bytes == 0 {
             return Ok(());
         }
+
+        let _section = crate::capture_gate::synchronizing_section();
         let mut arena = self.lock();
         let base = <CudaVirtualBacking as ReservationBacking>::base(&arena.reservation);
         let address = ptr.as_ptr() as usize;
@@ -3297,27 +3361,10 @@ impl Drop for CudaVmmAllocator {
                 arena.spans.quarantine.len(),
             )
         };
-        eprintln!(
-            "cuda_ep: VMM arena closing: committed {committed} B of {reserved} B reserved \
-             ({} granules of {granularity} B)",
-            committed / granularity.max(1),
-        );
-        if quarantined_spans > 0 {
-            eprintln!(
-                "cuda_ep: WARNING: VMM arena closing with {quarantined_spans} quarantined span(s) \
-                 holding {quarantined_mapped} B still mapped; those bytes stay charged because \
-                 the driver never confirmed they were released"
-            );
-        }
-
         let mut arena = self.lock();
         let held = (arena.spans.committed as u64).saturating_sub(quarantined_mapped);
         let charged = arena.lease.bytes();
-        let unknown_commit = arena
-            .spans
-            .failed_commits
-            .iter()
-            .any(|record| record.unproven_granules.is_some());
+        let unknown_commit = arena.spans.has_unproven_commits();
         if charged != 0 || unknown_commit {
             // Moving the charge to the backing does not require admission.
             let lease = arena
@@ -3339,6 +3386,24 @@ impl Drop for CudaVmmAllocator {
         // mapped.
         subtract_counted(&GLOBAL_COMMITTED_BYTES, held);
         subtract_counted(&GLOBAL_RESERVED_BYTES, reserved as u64);
+
+        drop(arena);
+        use std::io::Write;
+        let mut diagnostics = std::io::stderr().lock();
+        let _ = writeln!(
+            diagnostics,
+            "cuda_ep: VMM arena closing: committed {committed} B of {reserved} B reserved \
+             ({} granules of {granularity} B)",
+            committed / granularity.max(1),
+        );
+        if quarantined_spans > 0 {
+            let _ = writeln!(
+                diagnostics,
+                "cuda_ep: WARNING: VMM arena closing with {quarantined_spans} quarantined span(s) \
+                 holding {quarantined_mapped} B still mapped; those bytes stay charged because \
+                 the driver never confirmed they were released"
+            );
+        }
     }
 }
 
@@ -3495,6 +3560,8 @@ mod tests {
         };
         assert_retry_refused(&mut spans, &receipt);
         assert_eq!(spans.first_poisoned([1, 2]), Some(1));
+        assert!(spans.validate_shared_prefix_target(1..2, granule).is_err());
+        spans.validate_shared_prefix_target(2..3, granule).unwrap();
         assert_eq!(spans.granule_refs, [0, 0, 0]);
         let RangeCommitFailure::Retained { receipt, .. } =
             spans.record_mapping_failure(failure(), vec![block], vec![])
@@ -3512,10 +3579,16 @@ mod tests {
                 HolderId::new(1),
             )
             .unwrap();
+        struct PanicsOnDrop;
+        impl Drop for PanicsOnDrop {
+            fn drop(&mut self) {
+                panic!("panic payload must not suppress the retained outcome");
+            }
+        }
         assert!(
             spans
-                .retry_failed_commit(&receipt, Some(&mut lease), |_| panic!(
-                    "completion lost during retry"
+                .retry_failed_commit(&receipt, Some(&mut lease), |_| std::panic::panic_any(
+                    PanicsOnDrop
                 ))
                 .is_err()
         );
@@ -3525,6 +3598,107 @@ mod tests {
         assert_eq!(spans.granule_refs, [1, 0, 0]);
         assert_eq!(spans.committed, granule);
         assert_eq!(spans.failed_commits.len(), 2);
+    }
+
+    #[test]
+    fn range_commit_revokes_recovery_before_raw_access_can_replace_an_identical_mapping() {
+        let granule = 4096;
+        let block = MappedBlock::new(0, granule, 10);
+        let mut spans = Spans::new(granule, granule);
+        let driver = ScriptedDriver::new(vec![block], Arc::new(DriverFaultPlan::new()));
+        let RangeCommitFailure::Retained { receipt, .. } = spans.record_mapping_failure(
+            invalid(granule, "injected range commit failure".into()),
+            vec![block],
+            vec![],
+        ) else {
+            panic!("fixture must start with a mapped residual");
+        };
+        assert!(spans.invalidate_raw_access_receipts());
+        // Raw code could replace the block with an identical address, size,
+        // and handle. An address/handle check alone sees no change.
+        use crate::release::ReleaseDriver;
+        driver.unmap(&[block]).unwrap();
+        driver.remap(block).unwrap();
+        assert_retry_refused(&mut spans, &receipt);
+        assert_eq!(driver.mapped(), [block]);
+        assert_eq!(spans.committed, granule);
+        assert!(spans.has_unproven_commits());
+    }
+
+    #[test]
+    fn range_commit_adoption_keeps_unmapped_and_unknown_charges() {
+        let granule = 4096;
+        let create_authority = || {
+            nxrt_memory_governor::LedgerGovernor::new(nxrt_memory_governor::LeaseLedger::new(
+                2 * granule as u64,
+                0,
+                0,
+            ))
+        };
+        let initial = create_authority();
+        let target = create_authority();
+        let holder = HolderId::new(1);
+        let mut lease = initial
+            .reserve(Tier::Device, granule as u64, MemoryRole::KvCache, holder)
+            .unwrap();
+        let mut spans = Spans::new(granule, 2 * granule);
+        let failure = || invalid(granule, "injected range commit failure".into());
+        spans.record_mapping_failure(failure(), vec![], vec![MappedBlock::new(0, granule, 10)]);
+        assert_eq!(
+            spans.committed, 0,
+            "an unmapped handle has no mapping to count"
+        );
+        let adoption = spans.adopt_nonpooled_lease(&mut lease, &target, holder);
+        assert_eq!(adoption.recorded_bytes, granule as u64);
+        assert_eq!(target.used(Tier::Device), granule as u64);
+        assert_eq!(initial.used(Tier::Device), 0);
+
+        lease.grow(granule as u64).unwrap();
+        spans.record_unknown_commit(failure(), &[1]);
+        let adoption = spans.adopt_nonpooled_lease(&mut lease, &initial, holder);
+        assert_eq!(adoption.recorded_bytes, 0);
+        assert_eq!(adoption.unaccounted_bytes, 2 * granule as u64);
+        assert_eq!(target.used(Tier::Device), 2 * granule as u64);
+        assert_eq!(initial.used(Tier::Device), 0);
+    }
+
+    #[test]
+    fn range_commit_recovering_a_pooled_mapping_does_not_refund_pool_ownership() {
+        let granule = 4096;
+        let live_mapping = MappedBlock::new(0, granule, 10);
+        let handle_only = MappedBlock::new(granule, granule, 11);
+        let driver = ScriptedDriver::new(vec![live_mapping], Arc::new(DriverFaultPlan::new()));
+        let pool_governor = nxrt_memory_governor::LedgerGovernor::new(
+            nxrt_memory_governor::LeaseLedger::new(2 * granule as u64, 0, 0),
+        );
+        let _pool_lease = pool_governor
+            .reserve(
+                Tier::Device,
+                2 * granule as u64,
+                MemoryRole::KvCache,
+                HolderId::new(1),
+            )
+            .unwrap();
+        let mut spans = Spans::new(granule, 2 * granule);
+        let RangeCommitFailure::Retained { receipt, .. } = spans.record_mapping_failure(
+            invalid(2 * granule, "injected range commit failure".into()),
+            vec![live_mapping],
+            vec![handle_only],
+        ) else {
+            panic!("fixture must start with both kinds of residual");
+        };
+        let outcome = spans
+            .retry_failed_commit(&receipt, None, |blocks| {
+                Ok(release_runs(&driver, &contiguous_runs(blocks.to_vec())))
+            })
+            .unwrap();
+        assert_eq!(outcome.released.unmapped_bytes(), granule as u64);
+        assert_eq!(outcome.retained_mapped_bytes, 0);
+        assert_eq!(outcome.retained_unmapped_owned_bytes, granule as u64);
+        assert_eq!(spans.committed, 0);
+        assert_eq!(spans.failed_commits.len(), 1);
+        assert_eq!(pool_governor.used(Tier::Device), 2 * granule as u64);
+        assert_retry_refused(&mut spans, &receipt);
     }
 
     /// The retained-pool bound is read from a value, not from the process
