@@ -343,15 +343,100 @@ fn binary_row_strided_f32(op: BinOp, inputs: &[TensorView], output: &mut TensorM
     }
     // Align row/col splits: if one operand is fully contiguous (r==1) and the
     // other has r>1 rows of width c, reinterpret the contiguous one as (r, c, c).
-    let (rows, cols, lhs_stride, rhs_stride) = if r0 == r1 && c0 == c1 {
-        (r0, c0, s0, s1)
+    let (cols, lhs_stride, rhs_stride) = if r0 == r1 && c0 == c1 {
+        (c0, s0, s1)
     } else if r0 == 1 && r1 * c1 == c0 {
-        (r1, c1, c1, s1)
+        (c1, c1, s1)
     } else if r1 == 1 && r0 * c0 == c1 {
-        (r0, c0, s0, c0)
+        (c0, s0, c0)
     } else {
         return false;
     };
+    run_binary_rows(
+        op,
+        inputs,
+        output,
+        cols,
+        [RowAccess::Pitch(lhs_stride), RowAccess::Pitch(rhs_stride)],
+        [left_t, right_t],
+    )
+}
+
+#[derive(Clone, Copy)]
+enum RowAccess<'a> {
+    Pitch(usize),
+    // Each logical row is contiguous, but outer axes may be permuted,
+    // padded, or broadcast. Keep only the aligned output axes.
+    Indexed {
+        dims: &'a [usize],
+        shape: &'a [usize],
+        strides: &'a [i64],
+    },
+}
+
+impl<'a> RowAccess<'a> {
+    fn broadcast(v: &TensorView<'a>, out: &'a [usize]) -> Option<Self> {
+        let (&width, shape) = v.shape.split_last()?;
+        let (&step, strides) = v.strides.split_last()?;
+        if step != 1
+            || out.last() != Some(&width)
+            || !shape_broadcasts_to(v.shape, out)
+            || strides.iter().any(|&s| s < 0)
+        {
+            return None;
+        }
+        Some(Self::Indexed {
+            dims: &out[out.len() - v.shape.len()..out.len() - 1],
+            shape,
+            strides,
+        })
+    }
+
+    fn span(self, rows: usize, cols: usize) -> Option<usize> {
+        match self {
+            Self::Pitch(step) => (rows - 1).checked_mul(step)?.checked_add(cols),
+            Self::Indexed { shape, strides, .. } => {
+                shape.iter().zip(strides).try_fold(cols, |span, (&d, &s)| {
+                    span.checked_add((d - 1).checked_mul(s as usize)?)
+                })
+            }
+        }
+    }
+
+    // The checked span bounds every term, including for broadcast axes.
+    fn offset(self, mut row: usize) -> usize {
+        match self {
+            Self::Pitch(step) => row * step,
+            Self::Indexed {
+                dims,
+                shape,
+                strides,
+            } => {
+                let mut offset = 0;
+                for ((&d, &size), &step) in dims.iter().zip(shape).zip(strides).rev() {
+                    if size > 1 {
+                        offset += row % d * step as usize;
+                    }
+                    row /= d;
+                }
+                offset
+            }
+        }
+    }
+}
+
+// Callers validate host f32 views, nonempty contiguous destination,
+// supported arithmetic and row geometry before entering this loop.
+fn run_binary_rows(
+    op: BinOp,
+    inputs: &[TensorView],
+    output: &mut TensorMut,
+    cols: usize,
+    [lhs_stride, rhs_stride]: [RowAccess<'_>; 2],
+    [left_t, right_t]: [bool; 2],
+) -> bool {
+    let n = output.numel();
+    let rows = n / cols;
     let lhs_ptr = inputs[0].data_ptr::<f32>();
     let rhs_ptr = inputs[1].data_ptr::<f32>();
     let out_ptr = output.data_ptr_mut::<f32>();
@@ -362,15 +447,9 @@ fn binary_row_strided_f32(op: BinOp, inputs: &[TensorView], output: &mut TensorM
     {
         return false;
     }
-    let span_elems = |stride: usize| {
-        rows.checked_sub(1)
-            .and_then(|r| r.checked_mul(stride))
-            .and_then(|off| off.checked_add(cols))
-    };
-    let Some(lhs_span) = span_elems(lhs_stride) else {
-        return false;
-    };
-    let Some(rhs_span) = span_elems(rhs_stride) else {
+    let (Some(lhs_span), Some(rhs_span)) =
+        (lhs_stride.span(rows, cols), rhs_stride.span(rows, cols))
+    else {
         return false;
     };
     let elem_size = std::mem::size_of::<f32>();
@@ -409,7 +488,8 @@ fn binary_row_strided_f32(op: BinOp, inputs: &[TensorView], output: &mut TensorM
                 // Read just one logical row of the other input, excluding
                 // any padding. Both spans are disjoint from the output.
                 let transposed = unsafe { std::slice::from_raw_parts(matrix.0, n) };
-                let row = unsafe { std::slice::from_raw_parts(other.0.add(r * stride), cols) };
+                let row =
+                    unsafe { std::slice::from_raw_parts(other.0.add(stride.offset(r)), cols) };
                 for ((dst, &x), column) in
                     out.iter_mut().zip(row).zip(transposed.chunks_exact(rows))
                 {
@@ -424,8 +504,10 @@ fn binary_row_strided_f32(op: BinOp, inputs: &[TensorView], output: &mut TensorM
             }
             // SAFETY: disjoint non-overlapping host f32 rows verified above; never
             // forms a slice over inter-row padding gaps.
-            let lhs = unsafe { std::slice::from_raw_parts(lhs_base.0.add(r * lhs_stride), cols) };
-            let rhs = unsafe { std::slice::from_raw_parts(rhs_base.0.add(r * rhs_stride), cols) };
+            let lhs =
+                unsafe { std::slice::from_raw_parts(lhs_base.0.add(lhs_stride.offset(r)), cols) };
+            let rhs =
+                unsafe { std::slice::from_raw_parts(rhs_base.0.add(rhs_stride.offset(r)), cols) };
             match op {
                 BinOp::Sum => {
                     for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
@@ -1258,8 +1340,10 @@ fn dense_operand(view: &TensorView, out_shape: &[usize]) -> Option<DenseOperand>
     None
 }
 
-/// Fast path for strictly-binary `Sub`/`Mul`/`Div` where the operands broadcast
-/// onto the output as a **suffix repeat** or **trailing-unit row broadcast** —
+/// Binary Add/Sub/Mul/Div into a contiguous destination. For Float32 views
+/// with contiguous inner rows, compute the broadcast offsets once per row
+/// even if the outer axes are sliced or transposed.
+/// Dense specializations include suffix repeats and trailing-unit broadcasts,
 /// covering scalar ops (`x * 0.5`), row-bias ops (`[..., C] op [C]`), and
 /// per-stream/per-head gates (`[..., R, C] op [..., R, 1]`).
 ///
@@ -1300,7 +1384,25 @@ fn binary_broadcast_contiguous(op: BinOp, inputs: &[TensorView], output: &mut Te
         dense_operand(&inputs[0], out_shape),
         dense_operand(&inputs[1], out_shape),
     ) else {
-        return false;
+        if output.dtype != DataType::Float32
+            || !matches!(op, BinOp::Sum | BinOp::Sub | BinOp::Mul | BinOp::Div)
+        {
+            return false;
+        }
+        let (Some(lhs), Some(rhs)) = (
+            RowAccess::broadcast(&inputs[0], out_shape),
+            RowAccess::broadcast(&inputs[1], out_shape),
+        ) else {
+            return false;
+        };
+        return run_binary_rows(
+            op,
+            inputs,
+            output,
+            out_shape[out_shape.len() - 1],
+            [lhs, rhs],
+            [false, false],
+        );
     };
     // Nothing to gain over `binary_contiguous`, which already handles this and
     // also accepts dense-but-permuted layouts.
@@ -2212,6 +2314,76 @@ mod tests {
         let values = out.to_f32();
         assert_eq!(&values[..5], &[5., -12., -21., 2., 0.]);
         assert!(values[5].is_nan());
+    }
+
+    #[test]
+    fn broadcast_permuted_rows_skips_gaps_and_preserves_operand_order() {
+        use nxrt_ep_api::DevicePtr;
+        use nxrt_ir::DeviceId;
+        let data: Vec<f32> = (1..=60).map(|x| x as f32).collect();
+        let table = Owned::f32(&[1, 3, 2], &[2., 3., 4., 5., 6., 7.]);
+        let shape = [2, 2, 3, 2];
+        for op in [BinOp::Sum, BinOp::Mul, BinOp::Sub, BinOp::Div] {
+            for reverse in [false, true] {
+                let x = TensorView::new(
+                    DevicePtr(data[1..].as_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &[30, 4, 10, 1],
+                    DeviceId::cpu(),
+                );
+                let inputs = if reverse {
+                    [table.view(), x]
+                } else {
+                    [x, table.view()]
+                };
+                let mut dst = Owned::zeros_f32(&shape);
+                assert!(binary_broadcast_contiguous(
+                    op,
+                    &inputs,
+                    &mut dst.view_mut()
+                ));
+                for (i, actual) in dst.to_f32().into_iter().enumerate() {
+                    let a = data[1 + i / 12 * 30 + i / 6 % 2 * 4 + i / 2 % 3 * 10 + i % 2];
+                    let b = (i % 6 + 2) as f32;
+                    let expected = if reverse {
+                        op.apply(b, a)
+                    } else {
+                        op.apply(a, b)
+                    };
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn broadcast_rows_reject_overlap_in_last_padded_row() {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+        use nxrt_ir::DeviceId;
+        let mut storage = [1f32; 24];
+        let ptr = storage.as_mut_ptr();
+        let x = TensorView::new(
+            DevicePtr(ptr.cast()),
+            DataType::Float32,
+            &[3, 2],
+            &[8, 1],
+            DeviceId::cpu(),
+        );
+        let table = Owned::f32(&[2], &[2., 3.]);
+        let mut dst = TensorMut::new(
+            DevicePtrMut(ptr.wrapping_add(17).cast()),
+            DataType::Float32,
+            &[3, 2],
+            &[2, 1],
+            DeviceId::cpu(),
+        );
+        assert!(!binary_broadcast_contiguous(
+            BinOp::Mul,
+            &[x, table.view()],
+            &mut dst
+        ));
+        assert_eq!(storage, [1.; 24]);
     }
 
     #[test]
