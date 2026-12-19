@@ -6,7 +6,9 @@ use nxrt_ir::{DataType, Graph, Node};
 use super::{LoweredTensor, LoweredUnit, ml_scores::ScoreOps, require_static_dims};
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
-use crate::ffi::{QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32};
+use crate::ffi::{
+    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64,
+};
 use crate::runtime::QnnRuntime;
 use crate::shared_context::QuantEncoding;
 
@@ -32,10 +34,11 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     let dtype = graph.value(*input).dtype();
     let data_type = match dtype {
         DataType::Int32 => QNN_DATATYPE_INT_32,
+        DataType::Int64 => QNN_DATATYPE_INT_64,
         DataType::Float32 => QNN_DATATYPE_FLOAT_32,
         _ => {
             return Err(unsupported(format!(
-                "exact QNN OneHotEncoder comparisons support Int32 and Float32 inputs, got {dtype:?}; choose a provider supporting that dtype"
+                "exact QNN OneHotEncoder comparisons support Int32, Int64, and Float32 inputs, got {dtype:?}; choose a provider supporting that dtype"
             )));
         }
     };
@@ -60,13 +63,16 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             "bind a nonempty static input and a Float32 output shaped as the input plus the category count".into(),
         ));
     }
+    let input_bytes = dtype.byte_size() as u32;
     let rows = input_dims
         .iter()
         .try_fold(1u32, |n, &dim| n.checked_mul(dim))
         .filter(|&n| {
-            n.checked_mul(width)
-                .and_then(|n| n.checked_mul(4))
-                .is_some()
+            n.checked_mul(input_bytes).is_some()
+                && width.checked_mul(input_bytes).is_some()
+                && n.checked_mul(width)
+                    .and_then(|n| n.checked_mul(4))
+                    .is_some()
         })
         .ok_or_else(|| {
             unsupported(
@@ -87,22 +93,27 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         lower.internal_op("Reshape", vec![x], data_type, 1, Vec::new())
     };
     let zero = lower.constant("zero".into(), 1, [0.0]);
-    let (matches, active) = if dtype == DataType::Int32 {
-        let mut keys = vec![0i32; width as usize];
+    let (matches, active) = if matches!(dtype, DataType::Int32 | DataType::Int64) {
+        let mut keys = vec![0; width as usize * input_bytes as usize];
         let mut active = vec![0.0; width as usize];
         // Earlier duplicates and unreachable keys retain zero-valued columns.
         for (key, index) in spec.winning_columns() {
-            if let Ok(key) = i32::try_from(key) {
-                keys[index] = key;
-                active[index] = 1.0;
+            let lane = &mut keys[index * input_bytes as usize..(index + 1) * input_bytes as usize];
+            if dtype == DataType::Int64 {
+                lane.copy_from_slice(&key.to_le_bytes());
+            } else if let Ok(key) = i32::try_from(key) {
+                lane.copy_from_slice(&key.to_le_bytes());
+            } else {
+                continue;
             }
+            active[index] = 1.0;
         }
         let keys = LoweredTensor::StaticConstant {
             name: lower.name("keys"),
             data_type,
             dims: vec![1, width],
             quant: QuantEncoding::None,
-            bytes: keys.into_iter().flat_map(i32::to_le_bytes).collect(),
+            bytes: keys,
         };
         let equal = lower.internal_op(
             "ElementWiseEqual",

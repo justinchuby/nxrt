@@ -83,6 +83,13 @@ fn ml_one_hot_converts_and_runs_without_host_fallback_on_adreno() {
                 .concat(),
         ),
         (
+            DataType::Int64,
+            vec![i64::MAX, i64::MIN, i64::MAX, 0],
+            [i64::MAX, i64::MAX - 1, i64::MIN, 1 << 32]
+                .map(i64::to_le_bytes)
+                .concat(),
+        ),
+        (
             DataType::Float32,
             vec![-1, i64::MIN, -1, i64::MAX],
             [-1.75, f32::NAN, -edge, edge]
@@ -191,46 +198,60 @@ fn ml_feature_vectorizer_converts_and_runs_without_host_fallback_on_adreno() {
 
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and HTP or Adreno GPU hardware"]
-fn ml_array_feature_extractor_runs_exact_constant_int32_gather_without_host_fallback() {
+fn ml_array_feature_extractor_runs_exact_constant_gather_without_host_fallback() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::{InferenceSession, Tensor};
 
-    let mut graph = Graph::new();
-    graph.set_opset_import("ai.onnx.ml", 1);
-    let x = add_val(&mut graph, "x", DataType::Int32, &[3]);
-    let indices = add_val(&mut graph, "indices", DataType::Int64, &[2, 2]);
-    let y = add_val(&mut graph, "y", DataType::Int32, &[1, 4]);
-    graph.set_inputs(vec![x]);
-    graph.set_outputs(vec![y]);
-    set_inline_init(
-        &mut graph,
-        indices,
-        DataType::Int64,
-        vec![2, 2],
-        [2i64, 0, 2, 1].map(i64::to_le_bytes).concat(),
-    );
-    let mut node = Node::new(
-        NodeId(0),
-        "ArrayFeatureExtractor",
-        vec![Some(x), Some(indices)],
-        vec![y],
-    );
-    node.set_domain("ai.onnx.ml");
-    graph.insert_node(node);
-    let values = [i32::MIN, 16_777_217, i32::MAX];
-    let input = Tensor::from_raw(
-        DataType::Int32,
-        vec![3],
-        &values.map(i32::to_le_bytes).concat(),
-    )
-    .unwrap();
-    let expected = [values[2], values[0], values[2], values[1]]
-        .map(i32::to_le_bytes)
-        .concat();
-    for config in [QnnConfig::htp(), QnnConfig::gpu()] {
+    for (dtype, values, config) in [
+        (
+            DataType::Int32,
+            [i32::MIN, 16_777_217, i32::MAX].map(i64::from),
+            QnnConfig::htp(),
+        ),
+        (
+            DataType::Int32,
+            [i32::MIN, 16_777_217, i32::MAX].map(i64::from),
+            QnnConfig::gpu(),
+        ),
+        (
+            DataType::Int64,
+            [i64::MIN + 7, (1 << 60) + 1, i64::MAX],
+            QnnConfig::gpu(),
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = add_val(&mut graph, "x", dtype, &[3]);
+        let indices = add_val(&mut graph, "indices", DataType::Int64, &[2, 2]);
+        let y = add_val(&mut graph, "y", dtype, &[1, 4]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        set_inline_init(
+            &mut graph,
+            indices,
+            DataType::Int64,
+            vec![2, 2],
+            [2i64, 0, 2, 1].map(i64::to_le_bytes).concat(),
+        );
+        let mut node = Node::new(
+            NodeId(0),
+            "ArrayFeatureExtractor",
+            vec![Some(x), Some(indices)],
+            vec![y],
+        );
+        node.set_domain("ai.onnx.ml");
+        graph.insert_node(node);
+        let encode = |values: &[i64]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|key| key.to_le_bytes().into_iter().take(dtype.byte_size()))
+                .collect()
+        };
+        let input = Tensor::from_raw(dtype, vec![3], &encode(&values)).unwrap();
+        let expected = encode(&[values[2], values[0], values[2], values[1]]);
         let backend = config.backend;
         let mut session = InferenceSession::builder()
-            .model_graph(graph.clone(), Default::default())
+            .model_graph(graph, Default::default())
             .execution_provider(Arc::new(QnnExecutionProvider::new(
                 config.with_library_dir(qnn_lib_dir()),
             )))

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
-use crate::ffi::{QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32};
+use crate::ffi::{QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64};
 use crate::runtime::QnnRuntime;
 use crate::shared_context::QuantEncoding;
 
@@ -38,15 +38,19 @@ pub(super) fn lower(
     let dtype = graph.value(*data).dtype();
     let data_type = match dtype {
         DataType::Int32 => QNN_DATATYPE_INT_32,
-        DataType::Float32
+        DataType::Float32 | DataType::Int64
             if backend == QnnBackendKind::Gpu
                 && runtime.config().gpu.precision == GpuPrecision::UserProvided =>
         {
-            QNN_DATATYPE_FLOAT_32
+            if dtype == DataType::Int64 {
+                QNN_DATATYPE_INT_64
+            } else {
+                QNN_DATATYPE_FLOAT_32
+            }
         }
         _ => {
             return Err(unsupported(format!(
-                "{dtype:?} feature data requires Int32 or Adreno in user-provided Float32 precision mode; choose a provider that preserves the input bits"
+                "QNN supports Int32 feature data or Float32/Int64 on Adreno in user-provided precision mode; choose a provider that preserves the input bits for {dtype:?}"
             )));
         }
     };
@@ -94,6 +98,15 @@ pub(super) fn lower(
     .map_err(|error| unsupported(error.to_string()))?;
     if data_dims.contains(&0) || selected == 0 {
         return Err(unsupported("QNN feature extraction requires nonempty data and indices; use a provider supporting empty tensors".into()));
+    }
+    if [&data_dims, &output_dims].into_iter().any(|dims| {
+        dims.iter()
+            .try_fold(dtype.byte_size() as u32, |n, &dim| n.checked_mul(dim))
+            .is_none()
+    }) {
+        return Err(unsupported(
+            "reduce the feature input or selection to fit QNN's 32-bit buffer sizes".into(),
+        ));
     }
     let selected = u32::try_from(selected)
         .map_err(|_| unsupported("reduce the number of indices to fit a QNN extent".into()))?;

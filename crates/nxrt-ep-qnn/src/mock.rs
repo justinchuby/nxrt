@@ -946,18 +946,27 @@ unsafe extern "C" fn mock_graph_execute(
     ctx.telemetry.lock().unwrap().graphs_executed += 1;
 
     let mut values: HashMap<String, Vec<f32>> = HashMap::new();
-    let mut int_values: HashMap<String, Vec<i32>> = HashMap::new();
+    let mut int_values: HashMap<String, Vec<i64>> = HashMap::new();
     let mut shapes: HashMap<String, Vec<u32>> = HashMap::new();
 
     let mut load = |name: &str, bytes: &[u8], dtype, dims: &[u32], rec| {
-        if dtype == QNN_DATATYPE_INT_32 {
-            int_values.insert(
-                name.to_owned(),
+        let integers = match dtype {
+            QNN_DATATYPE_INT_32 => Some(
                 bytes
                     .chunks_exact(4)
-                    .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                    .map(|c| i64::from(i32::from_le_bytes(c.try_into().unwrap())))
                     .collect(),
-            );
+            ),
+            QNN_DATATYPE_INT_64 => Some(
+                bytes
+                    .chunks_exact(8)
+                    .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                    .collect(),
+            ),
+            _ => None,
+        };
+        if let Some(integers) = integers {
+            int_values.insert(name.to_owned(), integers);
         }
         values.insert(name.to_owned(), read_f32_buf(bytes, dtype, rec));
         shapes.insert(name.to_owned(), dims.to_vec());
@@ -1438,10 +1447,21 @@ unsafe extern "C" fn mock_graph_execute(
             let name = unsafe { CStr::from_ptr(v1.name) }
                 .to_string_lossy()
                 .into_owned();
-            let bytes = if v1.dataType == QNN_DATATYPE_INT_32
-                && let Some(vals) = int_values.get(&name)
+            let bytes = if let Some(vals) = int_values.get(&name)
+                && matches!(v1.dataType, QNN_DATATYPE_INT_32 | QNN_DATATYPE_INT_64)
             {
-                vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+                if v1.dataType == QNN_DATATYPE_INT_64 {
+                    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+                } else {
+                    let mut bytes = Vec::new();
+                    for &value in vals {
+                        let Ok(value) = i32::try_from(value) else {
+                            return MOCK_ERR_INVALID_ARG;
+                        };
+                        bytes.extend(value.to_le_bytes());
+                    }
+                    bytes
+                }
             } else if let Some(vals) = values.get(&name) {
                 write_f32_buf(vals, v1.dataType, g.tensors.get(&name))
             } else {
@@ -1465,7 +1485,7 @@ unsafe extern "C" fn mock_graph_execute(
 
 fn gather_values<T: Copy>(
     data: &[T],
-    indices: &[i32],
+    indices: &[i64],
     dims: &[u32],
     axis: usize,
 ) -> Option<Vec<T>> {
@@ -1621,12 +1641,12 @@ fn pointwise_compare<T: PartialOrd>(
     op: &str,
     count: usize,
     offsets: impl Fn(usize) -> (usize, usize),
-) -> Vec<i32> {
+) -> Vec<i64> {
     (0..count)
         .map(|i| {
             let (ai, bi) = offsets(i);
             let (x, y) = (&a[ai], &b[bi]);
-            i32::from(match op {
+            i64::from(match op {
                 "ElementWiseEqual" => x == y,
                 "ElementWiseNotEqual" => x != y,
                 "ElementWiseLess" => x < y,
@@ -2402,10 +2422,10 @@ mod tests {
     fn ml_one_hot_converts_with_exact_integer_keys_and_full_category_width() {
         use nxrt_session::{InferenceSession, Tensor};
 
-        let make_graph = |shape: &[usize], categories: &[i64], zeros| {
+        let make_graph = |dtype, shape: &[usize], categories: &[i64], zeros| {
             let mut graph = Graph::new();
             graph.set_opset_import("ai.onnx.ml", 1);
-            let x = add_val(&mut graph, "x", DataType::Int32, shape);
+            let x = add_val(&mut graph, "x", dtype, shape);
             let mut output_shape = shape.to_vec();
             output_shape.push(categories.len());
             let y = add_val(&mut graph, "y", DataType::Float32, &output_shape);
@@ -2429,13 +2449,32 @@ mod tests {
             0,
             i64::MIN,
         ];
-        let keys = [16_777_217, 16_777_216, i32::MIN, i32::MAX, 0, -1];
+        let keys = [16_777_217, 16_777_216, i32::MIN, i32::MAX, 0, -1].map(i64::from);
         let columns = [Some(2), None, Some(1), Some(3), Some(5), None];
-        for (shape, categories, keys, columns) in [
-            (&[2, 3][..], &categories[..], &keys[..], &columns[..]),
-            (&[2][..], &[0][..], &keys[4..], &[Some(0), None][..]),
+        for (dtype, shape, categories, keys, columns) in [
+            (
+                DataType::Int32,
+                &[2, 3][..],
+                &categories[..],
+                &keys[..],
+                &columns[..],
+            ),
+            (
+                DataType::Int32,
+                &[2][..],
+                &[0][..],
+                &keys[4..],
+                &[Some(0), None][..],
+            ),
+            (
+                DataType::Int64,
+                &[2, 3][..],
+                &[i64::MAX, i64::MIN, i64::MAX, -1, 0][..],
+                &[i64::MAX, i64::MAX - 1, i64::MIN, -1, 0, 1 << 32][..],
+                &[Some(2), None, Some(1), Some(3), Some(4), None][..],
+            ),
         ] {
-            let (graph, output_shape) = make_graph(shape, categories, 1);
+            let (graph, output_shape) = make_graph(dtype, shape, categories, 1);
             let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
             let mut session = InferenceSession::builder()
                 .model_graph(graph, Default::default())
@@ -2453,8 +2492,11 @@ mod tests {
                 crate::compiled_qnn_backend(nodes.values().next().unwrap()),
                 Some(QnnBackendKind::Gpu)
             );
-            let bytes: Vec<_> = keys.iter().flat_map(|key| key.to_le_bytes()).collect();
-            let x = Tensor::from_raw(DataType::Int32, shape.to_vec(), &bytes).unwrap();
+            let bytes: Vec<_> = keys
+                .iter()
+                .flat_map(|key| key.to_le_bytes().into_iter().take(dtype.byte_size()))
+                .collect();
+            let x = Tensor::from_raw(dtype, shape.to_vec(), &bytes).unwrap();
             let output = session.run(&[("x", &x)]).unwrap();
             assert_eq!(output[0].shape, output_shape);
             let mut expected = vec![0.0; keys.len() * categories.len()];
@@ -2476,7 +2518,7 @@ mod tests {
                 "user-provided precision",
             ),
         ] {
-            let (graph, _) = make_graph(&[2, 3], &categories, zeros);
+            let (graph, _) = make_graph(DataType::Int32, &[2, 3], &categories, zeros);
             let (runtime, _) = mock_runtime(config, false, false, false);
             let error = crate::lowering::lower_graph_candidates(&runtime, &graph, None)
                 .into_values()
@@ -2807,6 +2849,19 @@ mod tests {
             );
         }
 
+        let wide = [i64::MIN + 7, (1 << 60) + 1, i64::MAX];
+        let wide_graph = make_graph(DataType::Int64, &[3], &[1, 4], Some(indices));
+        let input = Tensor::from_raw(
+            DataType::Int64,
+            vec![3],
+            &wide.map(i64::to_le_bytes).concat(),
+        )
+        .unwrap();
+        let expected = [wide[2], wide[0], wide[2], wide[1]]
+            .map(i64::to_le_bytes)
+            .concat();
+        run(wide_graph.clone(), QnnConfig::gpu(), input, &expected);
+
         let bits = [
             0x8000_0000u32,
             1.0f32.to_bits(),
@@ -2831,6 +2886,7 @@ mod tests {
 
         for (config, graph, message) in [
             (QnnConfig::htp(), float_graph, "preserves the input bits"),
+            (QnnConfig::htp(), wide_graph, "preserves the input bits"),
             (
                 QnnConfig::htp(),
                 make_graph(DataType::Int32, &[3], &[1, 4], Some([2, -1, 2, 1])),

@@ -1074,7 +1074,8 @@ device-resident Int64 indices. They preserve the selected bits and read back
 only a scalar validation status for invalid indices.
 QNN lowers `ArrayFeatureExtractor` to a static Gather when the Int64 indices
 are immutable, nonnegative, and within the feature axis. It accepts Int32
-data on both backends and Float32 on Adreno in user-provided precision mode.
+data on both backends and Float32/Int64 on Adreno in user-provided precision
+mode, subject to backend validation of the Gather dtype.
 Dynamic indices need a provider that can report bounds errors at runtime.
 CUDA and ROCm execute `FeatureVectorizer` on Float32, Float64, Int32, and
 Int64 inputs. As on CPU, each declared `inputdimensions` block is truncated or
@@ -1089,9 +1090,11 @@ Drift supports numeric `OneHotEncoder` on Float32, Int32, and little-endian
 Float64 and Int64. CUDA and ROCm support the same numeric dtypes. For
 `zeros=0`, the device backends report unknown categories via a scalar status
 readback, without copying features back to Host. QNN Adreno lowers nonempty
-static Int32 or Float32 `OneHotEncoder` with `zeros=1` in user-provided
-precision mode. Float32 comparisons encode truncation-to-Int64 ranges without
-casting the input, so nonfinite and out-of-range values are unknown. Both
+static Int32, Int64, or Float32 `OneHotEncoder` with `zeros=1` in user-provided
+precision mode, subject to backend validation of the comparison dtype. Int64
+categories are compared without narrowing. Float32 comparisons encode
+truncation-to-Int64 ranges without casting the input, so nonfinite and
+out-of-range values are unknown. All three
 paths preserve the last duplicate's column and leave unreachable categories
 in the output as zero columns. `zeros=0` requires a provider that can report
 runtime category errors. Both operators retain their opset-1 contracts under
