@@ -818,6 +818,25 @@ pub fn validate_single_lowered_op(
         // SAFETY: `owned` keeps all buffers pinned for the synchronous `validate_op_config` call.
         unsafe { runtime.validate_op_config(raw_cfg) }
     })
+    .map_err(|mut error| {
+        if let QnnError::ApiFailed { detail, .. } = &mut error {
+            let describe = |tensors: &[LoweredTensor]| {
+                tensors
+                    .iter()
+                    .map(|tensor| format!("0x{:04x} {:?}", tensor.data_type(), tensor.dims()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            *detail = format!(
+                "{} ({}) with QNN inputs [{}] and outputs [{}]: {detail}; use a backend or precision mode supporting these operands",
+                op.name,
+                op.qnn_op_type,
+                describe(&op.inputs),
+                describe(&op.outputs),
+            );
+        }
+        error
+    })
 }
 
 /// Lower an ONNX `Graph` into a map of candidate [`LoweredUnit`]s (anchored at each

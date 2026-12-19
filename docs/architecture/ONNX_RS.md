@@ -1195,7 +1195,11 @@ That layout does not support `PROBIT`. Managed string labels require another pro
 Under the same device, precision, and dtype constraints, QNN also lowers
 direct (zero-support-vector) `SVMClassifier`. It applies the legacy binary
 threshold to raw scores only when probability attributes are absent, before
-any score transform. Support-vector voting and calibration are not lowered.
+any score transform. Adreno also lowers bounded, uncalibrated `LINEAR`
+support-vector classifiers when QAIRT validates the Float64 operations.
+Float32 products are accumulated in support-vector order in Float64; pair
+votes compare the widened margin before it is narrowed to Float32. Nonlinear
+support kernels and probability calibration are not lowered.
 QNN lowers static `LinearRegressor` and `SVMRegressor` on Adreno in
 user-provided precision mode. Inputs may be Float32 or Int32; projection and
 score transforms stay Float32. Support-vector kernels compute each `LINEAR`,

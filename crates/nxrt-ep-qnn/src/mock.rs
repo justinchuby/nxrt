@@ -52,6 +52,7 @@ struct MockPolicy {
     reject_lpbq_matmul: bool,
     reject_relu: bool,
     reject_context_tensors: bool,
+    reject_float64_outputs: bool,
 }
 
 thread_local! {
@@ -330,6 +331,13 @@ unsafe extern "C" fn mock_backend_validate_op_config(
     }
     if b.policy.reject_relu && op_type == "Relu" {
         return 3001; // Validation failure
+    }
+    if b.policy.reject_float64_outputs && v1.numOfOutputs != 0 && !v1.outputTensors.is_null() {
+        // SAFETY: the live V1 op config owns at least one output descriptor.
+        let output = unsafe { (*v1.outputTensors).__bindgen_anon_1.v1 };
+        if output.dataType == QNN_DATATYPE_FLOAT_64 {
+            return 3001;
+        }
     }
     if (b.policy.reject_direct_quant_weight_matmul || b.policy.reject_lpbq_matmul)
         && op_type == "MatMul"
@@ -946,10 +954,22 @@ unsafe extern "C" fn mock_graph_execute(
     ctx.telemetry.lock().unwrap().graphs_executed += 1;
 
     let mut values: HashMap<String, Vec<f32>> = HashMap::new();
+    let mut wide_values: HashMap<String, Vec<f64>> = HashMap::new();
     let mut int_values: HashMap<String, Vec<i64>> = HashMap::new();
     let mut shapes: HashMap<String, Vec<u32>> = HashMap::new();
 
     let mut load = |name: &str, bytes: &[u8], dtype, dims: &[u32], rec| {
+        if dtype == QNN_DATATYPE_FLOAT_64 {
+            wide_values.insert(
+                name.to_owned(),
+                bytes
+                    .chunks_exact(8)
+                    .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+                    .collect(),
+            );
+            shapes.insert(name.to_owned(), dims.to_vec());
+            return;
+        }
         let integers = match dtype {
             QNN_DATATYPE_INT_16 => Some(
                 bytes
@@ -1048,7 +1068,11 @@ unsafe extern "C" fn mock_graph_execute(
                     || op
                         .input_names
                         .iter()
-                        .all(|name| int_values.contains_key(name)) =>
+                        .all(|name| int_values.contains_key(name))
+                    || op
+                        .input_names
+                        .iter()
+                        .all(|name| wide_values.contains_key(name)) =>
             {
                 let a = &op.input_names[0];
                 let b = &op.input_names[1];
@@ -1072,6 +1096,8 @@ unsafe extern "C" fn mock_graph_execute(
                     )
                 };
                 let mask = if let (Some(a), Some(b)) = (int_values.get(a), int_values.get(b)) {
+                    pointwise_compare(a, b, &op.op_type, count, compare)
+                } else if let (Some(a), Some(b)) = (wide_values.get(a), wide_values.get(b)) {
                     pointwise_compare(a, b, &op.op_type, count, compare)
                 } else {
                     pointwise_compare(&values[a], &values[b], &op.op_type, count, compare)
@@ -1243,6 +1269,25 @@ unsafe extern "C" fn mock_graph_execute(
                     .unwrap_or_else(|| vec![m as u32, n as u32]);
                 values.insert(op.output_names[0].clone(), out);
                 shapes.insert(op.output_names[0].clone(), out_dims);
+            }
+            "ElementWiseAdd"
+                if g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_64 =>
+            {
+                let left = &op.input_names[0];
+                let right = &op.input_names[1];
+                let output = &op.output_names[0];
+                let dims = &g.tensors[output].dims;
+                let Some(count) = mock_numel(dims) else {
+                    return MOCK_ERR_INVALID_ARG;
+                };
+                let out = (0..count)
+                    .map(|i| {
+                        wide_values[left][broadcast_offset(i, &shapes[left], dims)]
+                            + wide_values[right][broadcast_offset(i, &shapes[right], dims)]
+                    })
+                    .collect();
+                wide_values.insert(output.clone(), out);
+                shapes.insert(output.clone(), dims.clone());
             }
             "ElementWiseAdd"
                 if op
@@ -1440,6 +1485,28 @@ unsafe extern "C" fn mock_graph_execute(
                 let d = shapes[&op.input_names[0]].clone();
                 values.insert(op.output_names[0].clone(), out);
                 shapes.insert(op.output_names[0].clone(), d);
+            }
+            "Cast" if g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_64 => {
+                let output = &op.output_names[0];
+                let converted = values[&op.input_names[0]]
+                    .iter()
+                    .copied()
+                    .map(f64::from)
+                    .collect();
+                wide_values.insert(output.clone(), converted);
+                shapes.insert(output.clone(), g.tensors[output].dims.clone());
+            }
+            "Cast"
+                if wide_values.contains_key(&op.input_names[0])
+                    && g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_32 =>
+            {
+                let output = &op.output_names[0];
+                let converted = wide_values[&op.input_names[0]]
+                    .iter()
+                    .map(|&x| x as f32)
+                    .collect();
+                values.insert(output.clone(), converted);
+                shapes.insert(output.clone(), g.tensors[output].dims.clone());
             }
             "Cast"
                 if int_values.contains_key(&op.input_names[0])
@@ -3627,6 +3694,133 @@ mod tests {
                 assert!((actual - expected).abs() <= 1e-6, "{actual} != {expected}");
             }
             assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_svm_linear_support_votes_preserve_margin_precision_and_first_tie() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let all_labels = [i64::MAX - 1, i64::MIN + 7, (1 << 60) + 1, -77];
+        let huge = 2.0f32.powi(60);
+        for (counts, weights, expected_labels, expected_scores) in [
+            (
+                vec![1, 2],
+                vec![huge, -huge, 1.0],
+                vec![all_labels[0], all_labels[1], all_labels[1]],
+                vec![-1.0, 1.0, 1.0, -1.0, -0.0, 0.0],
+            ),
+            (
+                vec![1, 2, 0],
+                vec![16_777_216.0, 1.0, -16_777_216.0, -1.0, 2.0, 0.0],
+                vec![all_labels[0], all_labels[0], all_labels[2]],
+                vec![1.0, -1.0, 2.0, -1.0, 1.0, -2.0, 0.0, 0.0, 0.0],
+            ),
+            (
+                vec![1, 2, 0, 0],
+                vec![
+                    16_777_216.0,
+                    1.0,
+                    -16_777_216.0,
+                    -1.0,
+                    2.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+                vec![all_labels[3]; 3],
+                vec![
+                    1.0, -1.0, 0.0, 2.0, 0.0, 0.0, -1.0, 1.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0,
+                ],
+            ),
+        ] {
+            let classes = counts.len();
+            let pair_count = classes * (classes - 1) / 2;
+            let mut graph = Graph::new();
+            graph.set_opset_import("ai.onnx.ml", 1);
+            let x = add_val(&mut graph, "x", DataType::Float32, &[3, 1]);
+            let labels = add_val(&mut graph, "labels", DataType::Int64, &[3]);
+            let scores = add_val(
+                &mut graph,
+                "scores",
+                DataType::Float32,
+                &[3, expected_scores.len() / 3],
+            );
+            graph.set_inputs(vec![x]);
+            graph.set_outputs(vec![labels, scores]);
+            let mut node = Node::new(
+                NodeId(0),
+                "SVMClassifier",
+                vec![Some(x)],
+                vec![labels, scores],
+            );
+            node.set_domain("ai.onnx.ml");
+            node.attributes.extend([
+                (
+                    "classlabels_ints".into(),
+                    Attribute::Ints(all_labels[..classes].to_vec()),
+                ),
+                ("vectors_per_class".into(), Attribute::Ints(counts)),
+                ("support_vectors".into(), Attribute::Floats(vec![1.0; 3])),
+                ("coefficients".into(), Attribute::Floats(weights)),
+                ("rho".into(), Attribute::Floats(vec![0.0; pair_count])),
+            ]);
+            let classifier = graph.insert_node(node);
+            if classes == 2 {
+                let config = QnnConfig::gpu();
+                let policy = MockPolicy {
+                    backend_id: config.backend.expected_backend_id(),
+                    reject_float64_outputs: true,
+                    ..Default::default()
+                };
+                let (without_float64, _) = mock_runtime_with_policy(config, policy);
+                let error = crate::lowering::lower_graph_candidates(&without_float64, &graph, None)
+                    .into_values()
+                    .next()
+                    .unwrap()
+                    .expect_err(
+                        "Adreno voting must decline when validation rejects Float64 output",
+                    );
+                assert!(error.to_string().contains("Cast"), "{error}");
+            }
+            let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph.clone(), Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(Arc::clone(&runtime)).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            assert!(session.execution_provider_fallback_report().is_none());
+            let nodes = session.graph().nodes();
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(
+                crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+                Some(QnnBackendKind::Gpu)
+            );
+            let input = Tensor::from_f32(&[3, 1], &[1.0, -1.0, 0.0]).unwrap();
+            let actual = session.run(&[("x", &input)]).unwrap();
+            assert_eq!(actual[0].to_vec_i64(), expected_labels);
+            assert_eq!(actual[1].to_vec_f32(), expected_scores);
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+
+            let mut node = graph.node_mut(classifier);
+            node.attributes_mut().extend([
+                ("prob_a".into(), Attribute::Floats(vec![1.0; pair_count])),
+                ("prob_b".into(), Attribute::Floats(vec![0.0; pair_count])),
+            ]);
+            let error = crate::lowering::lower_graph_candidates(&runtime, &graph, None)
+                .into_values()
+                .next()
+                .unwrap()
+                .expect_err("Adreno voting must not claim calibrated SVM scores");
+            assert!(error.to_string().contains("uncalibrated LINEAR"), "{error}");
         }
     }
 

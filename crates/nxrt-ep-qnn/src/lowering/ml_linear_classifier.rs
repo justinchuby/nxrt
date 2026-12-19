@@ -17,6 +17,9 @@ use crate::ffi::{QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64
 use crate::runtime::QnnRuntime;
 use crate::shared_context::QuantEncoding;
 
+#[path = "ml_linear_classifier/pairwise.rs"]
+mod pairwise;
+
 pub(super) fn matches(node: &Node) -> bool {
     node.domain() == linear_classifier::DOMAIN
         && matches!(
@@ -37,11 +40,23 @@ enum Decision {
 
 struct Classification<'a> {
     labels: Labels<'a>,
-    weights: &'a [f32],
-    biases: Option<&'a [f32]>,
-    scored: usize,
+    basis: Basis<'a>,
     transform: Transform,
-    decision: Decision,
+}
+
+enum Basis<'a> {
+    Projection {
+        weights: &'a [f32],
+        biases: Option<&'a [f32]>,
+        scored: usize,
+        decision: Decision,
+    },
+    SupportVectors(svm_classifier::Attributes<'a>),
+}
+
+enum ScoreLayout {
+    Complete,
+    Margin { svm: bool },
 }
 
 impl<'a> Classification<'a> {
@@ -49,7 +64,11 @@ impl<'a> Classification<'a> {
         if node.op_type == svm_classifier::OP {
             let attrs = svm_classifier::Attributes::parse(node)?;
             if attrs.supports != 0 {
-                return Err("QNN supports direct SVMClassifier coefficients only; choose a provider supporting support-vector voting and its accumulation precision".into());
+                return Ok(Self {
+                    labels: attrs.labels,
+                    transform: attrs.transform,
+                    basis: Basis::SupportVectors(attrs),
+                });
             }
             let decision = if attrs.classes() == 2 && attrs.probability.is_none() {
                 if attrs.coefficients.iter().all(|&weight| weight >= 0.0) {
@@ -68,11 +87,13 @@ impl<'a> Classification<'a> {
             };
             Ok(Self {
                 labels: attrs.labels,
-                weights: attrs.coefficients,
-                biases: Some(&attrs.rho[..1]),
-                scored: attrs.classes(),
+                basis: Basis::Projection {
+                    weights: attrs.coefficients,
+                    biases: Some(&attrs.rho[..1]),
+                    scored: attrs.classes(),
+                    decision,
+                },
                 transform: attrs.transform,
-                decision,
             })
         } else {
             let attrs = linear_classifier::Attributes::parse(node)?;
@@ -87,15 +108,17 @@ impl<'a> Classification<'a> {
             }
             Ok(Self {
                 labels: attrs.labels,
-                weights: attrs.coefficients,
-                biases: attrs.intercepts,
-                scored,
-                transform: attrs.transform,
-                decision: if scored == 1 {
-                    Decision::Margin
-                } else {
-                    Decision::Ordered
+                basis: Basis::Projection {
+                    weights: attrs.coefficients,
+                    biases: attrs.intercepts,
+                    scored,
+                    decision: if scored == 1 {
+                        Decision::Margin
+                    } else {
+                        Decision::Ordered
+                    },
                 },
+                transform: attrs.transform,
             })
         }
     }
@@ -151,17 +174,27 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         )));
     }
     let classes = labels.len() as u32;
-    let scored = attrs.scored;
-    if batch == 0
-        || width == 0
-        || (scored != labels.len() && !(classes == 2 && scored == 1))
-        || (width as usize).checked_mul(scored) != Some(attrs.weights.len())
-    {
-        return Err(unsupported(format!(
-            "bind nonempty feature rows and {width} coefficients per score row; supply one row per class or one margin for two classes"
-        )));
+    if batch == 0 || width == 0 {
+        return Err(unsupported("bind nonempty feature rows".into()));
     }
-    let scored = scored as u32;
+    let score_columns = match &attrs.basis {
+        Basis::Projection {
+            weights, scored, ..
+        } => {
+            if (*scored != labels.len() && !(classes == 2 && *scored == 1))
+                || (width as usize).checked_mul(*scored) != Some(weights.len())
+            {
+                return Err(unsupported(format!(
+                    "bind {width} coefficients per score row; supply one row per class or one margin for two classes"
+                )));
+            }
+            classes
+        }
+        Basis::SupportVectors(model) => {
+            pairwise::validate(model, width, batch).map_err(unsupported)?;
+            model.score_count as u32
+        }
+    };
     let x_dtype = match graph.value(*input).dtype() {
         DataType::Float32 => QNN_DATATYPE_FLOAT_32,
         DataType::Int32 => QNN_DATATYPE_INT_32,
@@ -176,10 +209,10 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     if graph.value(*label_output).dtype() != DataType::Int64
         || graph.value(*score_output).dtype() != DataType::Float32
         || label_dims != [batch]
-        || score_dims != [batch, classes]
+        || score_dims != [batch, score_columns]
     {
         return Err(unsupported(format!(
-            "bind Int64 [{batch}] labels and Float32 [{batch}, {classes}] scores"
+            "bind Int64 [{batch}] labels and Float32 [{batch}, {score_columns}] scores"
         )));
     }
     if !fits_f32_buffer(&input_dims)
@@ -192,7 +225,14 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     }
 
     let f32_dtype = QNN_DATATYPE_FLOAT_32;
-    let mut lower = ScoreOps::new(node, backend, "ml_classifier", f32_dtype, batch, classes);
+    let mut lower = ScoreOps::new(
+        node,
+        backend,
+        "ml_classifier",
+        f32_dtype,
+        batch,
+        score_columns,
+    );
     let mut x = LoweredTensor::OnnxValue {
         value_id: *input,
         data_type: x_dtype,
@@ -207,52 +247,48 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     if x.dims().len() == 1 {
         x = lower.internal_op("Reshape", vec![x], f32_dtype, width, Vec::new());
     }
-    let weights = static_table(
-        &lower,
-        "weights",
-        vec![scored, width],
-        attrs.weights,
-        &unsupported,
-    )?;
-    let mut scores = lower.internal(f32_dtype, batch, scored);
-    projection(&mut lower, x, weights, scores.clone());
-    if let Some(bias) = attrs.biases {
-        let bias = lower.constant(
-            "bias".into(),
-            bias.len() as u32,
-            bias.iter().map(|&v| f64::from(v)),
-        );
-        scores = lower.internal_op(
-            "ElementWiseAdd",
-            vec![scores, bias],
-            f32_dtype,
+    let (index, scores, layout) = match &attrs.basis {
+        Basis::Projection {
+            weights,
+            biases,
             scored,
-            Vec::new(),
-        );
-    }
-
-    let margin_zero =
-        matches!(attrs.decision, Decision::Margin).then(|| lower.constant("zero".into(), 1, [0.0]));
-    let index = if let Some(zero) = &margin_zero {
-        let positive = lower.compare("ElementWiseGreater", scores.clone(), zero.clone());
-        let one = index_constant(&lower, 1, vec![1, 1]);
-        let zero = index_constant(&lower, 0, vec![1, 1]);
-        let column = lower.internal_op(
-            "ElementWiseSelect",
-            vec![positive, one, zero],
-            QNN_DATATYPE_INT_32,
-            1,
-            Vec::new(),
-        );
-        flatten_indices(&mut lower, column, batch)
-    } else {
-        first_max(
-            &mut lower,
-            scores.clone(),
-            classes as i32,
-            batch,
-            attrs.decision,
-        )
+            decision,
+        } => {
+            let scored = *scored as u32;
+            let table = static_table(
+                &lower,
+                "weights",
+                vec![scored, width],
+                weights,
+                &unsupported,
+            )?;
+            let mut scores = lower.internal(f32_dtype, batch, scored);
+            projection(&mut lower, x, table, scores.clone());
+            if let Some(bias) = biases {
+                let bias = lower.constant(
+                    "bias".into(),
+                    bias.len() as u32,
+                    bias.iter().map(|&v| f64::from(v)),
+                );
+                scores = lower.internal_op(
+                    "ElementWiseAdd",
+                    vec![scores, bias],
+                    f32_dtype,
+                    scored,
+                    Vec::new(),
+                );
+            }
+            if matches!(decision, Decision::Margin) {
+                let zero = lower.constant("zero".into(), 1, [0.0]);
+                let positive = lower.compare("ElementWiseGreater", scores.clone(), zero);
+                let index = binary_index(&mut lower, positive, batch, false);
+                (index, scores, ScoreLayout::Margin { svm: false })
+            } else {
+                let index = first_max(&mut lower, scores.clone(), classes as i32, batch, *decision);
+                (index, scores, ScoreLayout::Complete)
+            }
+        }
+        Basis::SupportVectors(model) => pairwise::project(&mut lower, x, model, batch),
     };
     let table = LoweredTensor::StaticConstant {
         name: lower.name("labels"),
@@ -277,20 +313,27 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         dims: score_dims,
         quant: QuantEncoding::None,
     };
-    if let Some(zero) = margin_zero {
+    if let ScoreLayout::Margin { svm } = layout {
         let logistic = matches!(attrs.transform, Transform::Logistic);
-        let lhs = if logistic {
-            zero
+        let left = if svm && (logistic || matches!(attrs.transform, Transform::None)) {
+            let minus_one = lower.constant("negate_margin".into(), 1, [-1.0]);
+            lower.internal_op(
+                "ElementWiseMultiply",
+                vec![scores.clone(), minus_one],
+                f32_dtype,
+                1,
+                Vec::new(),
+            )
         } else {
-            lower.constant("complement".into(), 1, [1.0])
+            let lhs = lower.constant("complement".into(), 1, [if logistic { 0.0 } else { 1.0 }]);
+            lower.internal_op(
+                "ElementWiseSubtract",
+                vec![lhs, scores.clone()],
+                f32_dtype,
+                1,
+                Vec::new(),
+            )
         };
-        let left = lower.internal_op(
-            "ElementWiseSubtract",
-            vec![lhs, scores.clone()],
-            f32_dtype,
-            1,
-            Vec::new(),
-        );
         let pair = if logistic {
             lower.internal(f32_dtype, batch, classes)
         } else {
@@ -317,6 +360,24 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         consumed_nodes: vec![node.id()],
         ops: lower.ops,
     })
+}
+
+fn binary_index(
+    lower: &mut ScoreOps<'_>,
+    positive: LoweredTensor,
+    batch: u32,
+    first_wins: bool,
+) -> LoweredTensor {
+    let yes = index_constant(lower, i32::from(!first_wins), vec![1, 1]);
+    let no = index_constant(lower, i32::from(first_wins), vec![1, 1]);
+    let index = lower.internal_op(
+        "ElementWiseSelect",
+        vec![positive, yes, no],
+        QNN_DATATYPE_INT_32,
+        1,
+        Vec::new(),
+    );
+    flatten_indices(lower, index, batch)
 }
 
 fn gather_axis(value: i32) -> Vec<QnnParamSpec> {
