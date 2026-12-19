@@ -26,11 +26,6 @@ fn variants(
     let mut plans = vec![split];
     config.expand_variants(search, &mut plans)?;
     if search.compare_packed_prefill {
-        #[cfg(feature = "ane")]
-        ensure!(
-            !search.adaptive_prefill.contains(&index),
-            "compare_packed_prefill needs a fixed split. Remove model {index} from adaptive_prefill"
-        );
         ensure!(
             plans.len() <= search.max_candidates.get() / 2,
             "compare_packed_prefill exceeds max_candidates. Raise the trial budget or reduce variants"

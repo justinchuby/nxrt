@@ -222,6 +222,38 @@ impl Placement {
             .find_map(|&(i, c)| (i == model).then_some(c))
     }
 
+    /// When the primary wins, retain the cheapest measured alternate with
+    /// identical funding and topology. Never synthesize a joint winner from
+    /// isolated probes or retry an already rejected validation candidate.
+    #[cfg(feature = "ane")]
+    fn adaptive_replay<'a>(
+        &self,
+        indices: &[usize],
+        remaining: impl IntoIterator<Item = &'a Placement>,
+    ) -> Self {
+        let deployed = self.with_adaptive(indices);
+        if deployed == *self {
+            return deployed;
+        }
+        let mut matched = deployed.clone();
+        for candidate in remaining {
+            if candidate.packed_prefill.iter().any(|i| {
+                !self.packed_prefill.contains(i) && !(self.whole.contains(i) && indices.contains(i))
+            }) || !self
+                .packed_prefill
+                .iter()
+                .all(|i| candidate.packed_prefill.contains(i))
+            {
+                continue;
+            }
+            matched.packed_prefill.clone_from(&candidate.packed_prefill);
+            if &matched == candidate {
+                return matched;
+            }
+        }
+        deployed
+    }
+
     #[cfg(feature = "ane")]
     fn with_adaptive(&self, indices: &[usize]) -> Self {
         let mut result = self.clone();
@@ -2247,7 +2279,7 @@ struct Score {
 fn ranked_placements(
     mut scores: Vec<(Placement, Score)>,
     margin: f64,
-) -> impl Iterator<Item = (Placement, Score)> {
+) -> std::vec::IntoIter<(Placement, Score)> {
     // Compare each more expensive execution strategy with the best
     // surviving alternative. Reopening a runner-up never relaxes a gate.
     let mut require_gain = |baseline: fn(&Placement) -> bool, candidate: fn(&Placement) -> bool| {
@@ -2274,13 +2306,14 @@ fn ranked_placements(
 }
 
 fn validate_ranked(
-    ranked: impl Iterator<Item = (Placement, Score)>,
+    ranked: std::vec::IntoIter<(Placement, Score)>,
     limit: NonZeroUsize,
-    mut validate: impl FnMut(&Placement, &Score) -> anyhow::Result<()>,
+    mut validate: impl FnMut(&Placement, &Score, &[(Placement, Score)]) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let mut last = NoPlacement("no measured placement passed all constraints. Check the calibration log for prediction, latency and staging rejections").into();
-    for (index, (placement, score)) in ranked.take(limit.get()).enumerate() {
-        match validate(&placement, &score) {
+    let ranked = ranked.as_slice();
+    for (index, (placement, score)) in ranked.iter().take(limit.get()).enumerate() {
+        match validate(placement, score, &ranked[index + 1..]) {
             Err(error)
                 if error.is::<NoPlacement>()
                     || error.is::<ProgramPressure>()
@@ -2991,7 +3024,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
     }
     let ranked = ranked_placements(scores, margin);
     let limit = search.validation_limit();
-    let reopen = |drift: &Placement, selected: &Score| {
+    let reopen = |drift: &Placement, selected: &Score, _remaining: &[(Placement, Score)]| {
         println!(
             "{}",
             selected.report(
@@ -3003,7 +3036,8 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
         // Reopen only the chosen sessions. No candidate KV or program pool
         // may leak into the validation workload.
         #[cfg(feature = "ane")]
-        let deployed = drift.with_adaptive(&search.adaptive_prefill);
+        let deployed =
+            drift.adaptive_replay(&search.adaptive_prefill, _remaining.iter().map(|(p, _)| p));
         #[cfg(not(feature = "ane"))]
         let deployed = drift.clone();
         if &deployed != drift {
@@ -3195,6 +3229,15 @@ fn with_workers<T>(
         };
         let result = run(&workers, &assigned, &mut validation, &ready)?;
         verify(config, &ready, drift)?;
+        if validated {
+            ensure!(
+                drift
+                    .packed_prefill
+                    .iter()
+                    .all(|&i| ready[i].counters.packed_calls() > 0),
+                NoPlacement("reopened split ran no packed prefill projections")
+            );
+        }
         #[cfg(feature = "ane")]
         if validated && config.models.iter().any(|m| m.id.is_some()) {
             use nxrt_apple_placement::fleet::{Assignment, FleetPlan, Regions, Route};
@@ -3243,6 +3286,7 @@ fn with_workers<T>(
                     {
                         Route::Adaptive {
                             regions,
+                            packed_prefill: drift.packed_prefill.contains(&i),
                             host_ns: validation.host_ns[i]
                                 .context("adaptive route needs a positive measured prefill cost")?,
                         }
@@ -3968,7 +4012,7 @@ mod tests {
             )
         };
         let mut attempts = vec![];
-        let mut validate = |p: &Placement, _: &Score| {
+        let mut validate = |p: &Placement, _: &Score, _: &[(Placement, Score)]| {
             attempts.push(p.cut(0));
             if p.cuts.is_empty() {
                 Ok(())
@@ -3983,7 +4027,7 @@ mod tests {
         );
         validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), validate).unwrap();
         assert_eq!(attempts, [NonZeroUsize::new(1), NonZeroUsize::new(1), None]);
-        validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |p, _| {
+        validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |p, _, _| {
             if p.cuts.is_empty() {
                 Ok(())
             } else {
@@ -3993,7 +4037,7 @@ mod tests {
         .unwrap();
         // Losing traffic on replay can leave no prefix with enough
         // expected savings to recover setup. Try the next measured plan.
-        validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |p, _| {
+        validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |p, _, _| {
             if p.cuts.is_empty() {
                 Ok(())
             } else {
@@ -4002,7 +4046,7 @@ mod tests {
         })
         .unwrap();
         let mut count = 0;
-        let error = validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |_, _| {
+        let error = validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |_, _, _| {
             count += 1;
             anyhow::bail!("device failure")
         })
@@ -4662,24 +4706,44 @@ mod tests {
         );
         config.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(3).unwrap();
         let whole = config.placements()?.remove(0);
-        let mut probes = split_probes::Samples::new(&config, &whole).unwrap();
-        probes.record(
-            0,
-            &[Measure {
-                guard_alternate: None,
-                queue_ms: 0.,
-                prefill_ms: 4.,
-                handoff_ms: 0.,
-                decode_ms: 1.,
-                worst_gap_ms: 1.,
-                predicted: vec![],
-            }],
-        )?;
-        let plans = probes.propose(&whole, &[], 0)?;
+        let propose = |config: &Config, primary: &Placement| -> anyhow::Result<Vec<Placement>> {
+            let mut probes = split_probes::Samples::new(config, primary).unwrap();
+            probes.record(
+                0,
+                &[Measure {
+                    guard_alternate: None,
+                    queue_ms: 0.,
+                    prefill_ms: 4.,
+                    handoff_ms: 0.,
+                    decode_ms: 1.,
+                    worst_gap_ms: 1.,
+                    predicted: vec![],
+                }],
+            )?;
+            probes.propose(primary, &[], 0)
+        };
+        let plans = propose(&config, &whole)?;
         assert_eq!(plans.len(), 2);
         assert!(plans[0].packed_prefill.is_empty());
         assert_eq!(plans[1].packed_prefill, [0]);
         assert_eq!(plans[0].decode_only, plans[1].decode_only);
+        #[cfg(feature = "ane")]
+        {
+            config.models[0].id = Some("adaptive".into());
+            config.drift_search.as_mut().unwrap().adaptive_prefill = vec![0];
+            let primary = config.placements()?.remove(0);
+            let variants = propose(&config, &primary)?;
+            assert_eq!(variants, plans);
+            assert_eq!(variants[1].with_adaptive(&[0]), variants[1]);
+            assert!(primary.with_adaptive(&[0]).packed_prefill.is_empty());
+            assert_eq!(primary.adaptive_replay(&[0], &variants), variants[0]);
+            let mut incompatible = variants[1].clone();
+            incompatible.tile_rows.push((0, NonZeroUsize::MIN));
+            let ranked = [incompatible, variants[1].clone(), variants[0].clone()];
+            assert_eq!(primary.adaptive_replay(&[0], &ranked), variants[1]);
+            assert_eq!(primary.adaptive_replay(&[0], &ranked[2..]), variants[0]);
+            assert_eq!(variants[0].adaptive_replay(&[0], &ranked), variants[0]);
+        }
         Ok(())
     }
 
