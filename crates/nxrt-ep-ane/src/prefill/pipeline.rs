@@ -38,6 +38,10 @@ impl PipelineTiming {
 
 impl Profile {
     pub(super) fn pipeline_fits(self, r: &Region) -> bool {
+        self.pipeline_saved_us(r) > 0.
+    }
+
+    pub(super) fn pipeline_saved_us(self, r: &Region) -> f64 {
         let h = match r.op {
             Operation::Activated {
                 hidden: Some(h), ..
@@ -45,7 +49,7 @@ impl Profile {
             // Keep one program for all decode widths and for contractions
             // spanning more than one private hidden bank.
             Operation::SwiGlu { hidden, .. } if hidden <= MAX_CHANNELS && !self.decode(r) => hidden,
-            _ => return false,
+            _ => return 0.,
         };
         let tile = self.tile_rows.get();
         if r.rows <= tile
@@ -54,12 +58,12 @@ impl Profile {
                 .n
                 .is_multiple_of(ane::DataType::Float32.aligned_row_stride(1))
         {
-            return false;
+            return 0.;
         }
         let stride = ane::DataType::Float16.aligned_row_stride(h);
         let bytes_per_row = stride as f64 * 4.;
         if tile as f64 * bytes_per_row > self.max_program_bytes as f64 {
-            return false;
+            return 0.;
         }
 
         let Plan {
@@ -67,7 +71,10 @@ impl Profile {
         } = schedule(r, tile);
         let saved = 2. * h as f64 * overlap as f64 / (self.ane_gflops * 1000.);
         let staging = (r.rows + padding) as f64 * bytes_per_row / (self.staging_gb_s * 1000.);
-        saved > r.rows.div_ceil(tile) as f64 * self.dispatch_us + staging
+        // As for output splits, screen for traffic risk without pricing
+        // an IOSurface handoff as a host copy in the ranking.
+        let gain = saved - r.rows.div_ceil(tile) as f64 * self.dispatch_us;
+        if gain > staging { gain } else { 0. }
     }
 }
 
@@ -372,7 +379,7 @@ mod tests {
         profile.min_rows = NonZeroUsize::new(2).unwrap();
         assert!(profile.pipeline_fits(&r));
         let mut cache = LocalCache {
-            pending_pipelines: 1,
+            pending_splits: [nxrt_ir::NodeId(2)].into(),
             ..LocalCache::default()
         };
         let wide = Region {
@@ -381,10 +388,20 @@ mod tests {
             ..r.clone()
         };
         assert!(profile.split_at(&wide).is_some());
-        assert!(cache.reserve_split(profile, &wide, 1)?.is_none());
-        let slot = cache.reserve_split(profile, &r, 1)?.unwrap();
+        assert!(
+            cache
+                .reserve_split(profile, nxrt_ir::NodeId(1), &wide, 1)?
+                .is_none()
+        );
+        let slot = cache
+            .reserve_split(profile, nxrt_ir::NodeId(2), &r, 1)?
+            .unwrap();
         assert!(matches!(slot.schedule, parallel::Schedule::Pipeline));
-        assert!(cache.reserve_split(profile, &r, 1)?.is_none());
+        assert!(
+            cache
+                .reserve_split(profile, nxrt_ir::NodeId(2), &r, 1)?
+                .is_none()
+        );
         assert!(
             !Profile {
                 max_program_bytes: 128 * 4096 * 4 - 1,

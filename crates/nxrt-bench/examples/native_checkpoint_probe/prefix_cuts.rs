@@ -208,6 +208,7 @@ mod tests {
             weight_bytes: n(10),
             prefill_saved_us: 1.,
             decode_saved_us: 0.,
+            pipeline_saved_us: 0.,
         });
         let layers = std::collections::HashMap::from([("state".to_string(), 0)]);
         assert_eq!(
@@ -235,6 +236,7 @@ mod tests {
             weight_bytes: n(10),
             prefill_saved_us: 1.,
             decode_saved_us: 0.,
+            pipeline_saved_us: 0.,
         });
         let layers =
             std::collections::HashMap::from([("late".to_string(), 4), ("early".to_string(), 0)]);

@@ -511,12 +511,21 @@ mod tests {
             n.attributes.insert("scale".into(), Attribute::Float(scale));
             g.insert_node(n);
             g.add_output(y);
-            assert_eq!(p.parallel_plan(&g, ProjectionBudget::Target(8)), (spare, 0));
+            assert_eq!(
+                p.parallel_plan(&g, ProjectionBudget::Target(8)),
+                (spare, Default::default())
+            );
         }
         let symbol = g.intern_symbol("rows");
         g.value_mut(x).set_dim(2, nxrt_ir::Dim::Symbolic(symbol));
-        assert_eq!(p.parallel_plan(&g, ProjectionBudget::Target(8)), (0, 0));
-        assert_eq!(p.parallel_plan(&g, ProjectionBudget::Extra(8)), (8, 0));
+        assert_eq!(
+            p.parallel_plan(&g, ProjectionBudget::Target(8)),
+            (0, Default::default())
+        );
+        assert_eq!(
+            p.parallel_plan(&g, ProjectionBudget::Extra(8)),
+            (8, Default::default())
+        );
     }
 
     #[test]

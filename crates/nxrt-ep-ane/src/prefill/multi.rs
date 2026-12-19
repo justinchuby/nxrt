@@ -487,10 +487,25 @@ mod tests {
         profile.staging_gb_s = 1000.;
         assert_eq!(profile.split_at(&r), Some(1));
         let mut cache = LocalCache::default();
-        assert!(cache.reserve_split(profile, &r, 0).unwrap().is_none());
+        assert!(
+            cache
+                .reserve_split(profile, nxrt_ir::NodeId(0), &r, 0)
+                .unwrap()
+                .is_none()
+        );
         assert!(cache.worker.is_none());
-        assert!(cache.reserve_split(profile, &r, 1).unwrap().is_some());
-        assert!(cache.reserve_split(profile, &r, 1).unwrap().is_none());
+        assert!(
+            cache
+                .reserve_split(profile, nxrt_ir::NodeId(0), &r, 1)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            cache
+                .reserve_split(profile, nxrt_ir::NodeId(0), &r, 1)
+                .unwrap()
+                .is_none()
+        );
         r.op = Operation::Multi(Group::biased(Format::Q4_0, 96));
         assert_eq!(profile.split_at(&r), Some(1));
         r.rows = 1;

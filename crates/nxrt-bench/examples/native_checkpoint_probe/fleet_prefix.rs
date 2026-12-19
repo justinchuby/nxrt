@@ -124,6 +124,7 @@ fn optimized_prefix_can_append_its_first_bank_last() {
         weight_bytes: NonZeroUsize::MIN,
         prefill_saved_us: 1.,
         decode_saved_us: 0.,
+        pipeline_saved_us: 0.,
     };
     let (first, next) = (offer(7), offer(2));
     let mut selected = [&next, &first];

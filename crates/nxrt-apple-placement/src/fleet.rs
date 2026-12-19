@@ -734,6 +734,7 @@ mod tests {
             weight_bytes: NonZeroUsize::MIN,
             prefill_saved_us: 1.,
             decode_saved_us: 0.,
+            pipeline_saved_us: 0.,
         });
         let mut regions = Regions(vec![(2, NonZeroUsize::MIN)]);
         assert_eq!(regions.resolve(&offers).unwrap(), [1]);
