@@ -4136,6 +4136,96 @@ fn check_packed_group_normalization(
     Ok(())
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_group_normalization_with_low_stash_after_opset_conversion() -> anyhow::Result<()> {
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let provider = strict_provider(&path, &device)?;
+    let bf16_deviation =
+        half::bf16::from_f32(0.5 / half::bf16::from_f32(0.75f32.sqrt()).to_f32()).to_f32();
+    for (opset, dtype, stash, values, normalized) in [
+        (18, DataType::Float16, 10, [0.0, 300.0], [-0.0, 0.0]),
+        (
+            18,
+            DataType::BFloat16,
+            16,
+            [16.0, 17.0],
+            [-bf16_deviation, bf16_deviation],
+        ),
+        (21, DataType::Float32, 10, [0.0, 300.0], [-0.0, 0.0]),
+        (
+            21,
+            DataType::Float32,
+            16,
+            [16.0, 17.0],
+            [-bf16_deviation, bf16_deviation],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", opset);
+        let affine = if opset == 18 { 1 } else { 2 };
+        let x = graph.create_named_value("x", dtype, static_shape([1, 2, 1]));
+        let scale = graph.create_named_value("scale", dtype, static_shape([affine]));
+        let bias = graph.create_named_value("bias", dtype, static_shape([affine]));
+        let y = graph.create_named_value("y", dtype, static_shape([1, 2, 1]));
+        graph.set_inputs(vec![x, scale, bias]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(
+            NodeId(0),
+            "GroupNormalization",
+            vec![Some(x), Some(scale), Some(bias)],
+            vec![y],
+        );
+        node.attributes
+            .insert("num_groups".into(), Attribute::Int(1));
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(0.75));
+        if opset != 18 {
+            node.attributes
+                .insert("stash_type".into(), Attribute::Int(stash));
+        }
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .option("opset_conversion", "strict")
+            .build()?;
+        assert_eq!(session.graph().opset_import(""), Some(29));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let encode = |values: &[f32]| -> Vec<u8> {
+            match dtype {
+                DataType::Float16 => values
+                    .iter()
+                    .flat_map(|&x| half::f16::from_f32(x).to_le_bytes())
+                    .collect(),
+                DataType::BFloat16 => values
+                    .iter()
+                    .flat_map(|&x| half::bf16::from_f32(x).to_le_bytes())
+                    .collect(),
+                _ => values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            }
+        };
+        let bias_values = [0.25, -0.75];
+        let expected = [
+            normalized[0] + bias_values[0],
+            normalized[1] + bias_values[affine - 1],
+        ];
+        let x = Tensor::from_raw(dtype, vec![1, 2, 1], &encode(&values))?;
+        let scale = Tensor::from_raw(dtype, vec![affine], &encode(&[1.0, 1.0][..affine]))?;
+        let bias = Tensor::from_raw(dtype, vec![affine], &encode(&bias_values[..affine]))?;
+        let output = session.run(&[("x", &x), ("scale", &scale), ("bias", &bias)])?;
+        assert_eq!(
+            output[0].as_bytes(),
+            encode(&expected),
+            "{dtype:?} stash={stash} opset={opset}"
+        );
+    }
+    Ok(())
+}
+
 fn check_packed_instance_normalization(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -18999,6 +19089,24 @@ fn check_gather(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> an
         .run(&[("shape", &shape), ("axes", &axes)])
         .unwrap_err();
     anyhow::ensure!(error.to_string().contains("out of range"), "{error}");
+
+    let mut packed = Graph::new();
+    packed.set_opset_import("", 29);
+    let x = packed.create_named_value("x", DataType::Uint8, static_shape([3]));
+    let ids = packed.create_named_value("ids", DataType::Int64, static_shape([5]));
+    let y = packed.create_named_value("y", DataType::Uint8, static_shape([5]));
+    packed.set_inputs(vec![x, ids]);
+    packed.set_outputs(vec![y]);
+    packed.insert_node(Node::new(
+        NodeId(0),
+        "Gather",
+        vec![Some(x), Some(ids)],
+        vec![y],
+    ));
+    let x = Tensor::from_raw(DataType::Uint8, vec![3], &[255, 0, 3])?;
+    let ids = Tensor::from_i64(&[5], &[-1, 0, 1, 1, 0])?;
+    let output = build(packed)?.run(&[("x", &x), ("ids", &ids)])?;
+    assert_eq!(output[0].as_bytes(), [3, 255, 0, 0, 255]);
 
     let values = [
         i64::MIN,

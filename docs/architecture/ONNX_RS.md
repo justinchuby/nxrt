@@ -972,6 +972,10 @@ normalizes in Float32, then applies scale and bias in Float64. CPU also
 supports Float16 and BFloat16 stashes with rounding between normalization
 stages. Opset 18 uses the input dtype for the stash; upgrading preserves that
 dtype and expands the per-group affine parameters to per-channel parameters.
+For bounded static channel counts and known affine shapes, the converter
+shares a constant Gather index table between Scale and Bias; symbolic shapes
+keep the shape-driven expansion. Drift Metal executes low-precision stashes
+with Float16, BFloat16, or Float32 input and applies affine in the input dtype.
 Scan opset 8 is rejected
 because its batch/time ABI differs from opset 9; retain the source or rewrite
 the body explicitly. Legacy Cast string `to` names are translated to the

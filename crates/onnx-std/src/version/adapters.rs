@@ -1376,6 +1376,61 @@ fn group_norm21(node: &Node, graph: &mut Graph) -> Result<bool, ConvertError> {
     let dtype = graph.value(data).tensor_dtype().ok_or_else(|| ConvertError::Adapter {
         node: node.name.clone(), message: "GroupNormalization 20 to 21 requires a known data dtype to preserve stash precision".into(),
     })?;
+    let parameter = |index| {
+        slot(node, index).ok_or_else(|| ConvertError::Adapter {
+            node: node.name.clone(),
+            message: format!("GroupNormalization 20 to 21 requires input {index} (scale/bias)"),
+        })
+    };
+    let affine = [parameter(1)?, parameter(2)?];
+    let groups = usize::try_from(groups).map_err(|_| ConvertError::Adapter {
+        node: node.name.clone(),
+        message: "GroupNormalization num_groups exceeds the host dimension range".into(),
+    })?;
+    // Keep metadata growth bounded even for declared shapes with enormous channels.
+    const MAX_AFFINE_INDEX_BYTES: usize = 64 * 1024;
+    let static_channels = graph.value(data).tensor_shape()
+        .and_then(|shape| shape.get(1))
+        .and_then(|dim| dim.as_static())
+        .filter(|&channels| {
+            channels > 0
+                && channels.is_multiple_of(groups)
+                && (channels == groups || channels <= MAX_AFFINE_INDEX_BYTES / size_of::<i64>())
+        })
+        .filter(|_| affine.iter().all(|&id| {
+            matches!(graph.value(id).tensor_shape().map(Vec::as_slice), Some([dim]) if dim.as_static() == Some(groups))
+        }));
+    if let Some(channels) = static_channels {
+        if channels != groups {
+            let per_group = channels / groups;
+            let indices: Vec<_> = (0..channels)
+                .map(|channel| (channel / per_group) as i64)
+                .collect();
+            let indices = initializer(graph, int_tensor(&indices, false));
+            for (index, input) in (1..=2).zip(affine) {
+                let output =
+                    graph.create_value(graph.value(input).dtype(), vec![Dim::Static(channels)]);
+                helper(graph, "Gather", vec![Some(input), Some(indices)], output);
+                set_input(graph, node.id(), index, Some(output));
+            }
+        }
+    } else {
+        expand_group_norm_affine(graph, node.id(), data, groups as i64, affine);
+    }
+    graph
+        .node_mut(node.id())
+        .attributes_mut()
+        .insert("stash_type".into(), Attribute::Int(dtype as i64));
+    Ok(true)
+}
+
+fn expand_group_norm_affine(
+    graph: &mut Graph,
+    node: NodeId,
+    data: ValueId,
+    groups: i64,
+    affine: [ValueId; 2],
+) {
     let channels = unknown_value(graph, DataType::Int64);
     let shape = helper(graph, "Shape", vec![Some(data)], channels);
     graph
@@ -1403,13 +1458,7 @@ fn group_norm21(node: &Node, graph: &mut Graph) -> Result<bool, ConvertError> {
         .insert("axis".into(), Attribute::Int(0));
     let first_shape = constant(graph, int_tensor(&[-1, 1], false));
     let last_shape = constant(graph, int_tensor(&[-1], false));
-    for index in [1, 2] {
-        let Some(input) = slot(node, index) else {
-            return Err(ConvertError::Adapter {
-                node: node.name.clone(),
-                message: format!("GroupNormalization 20 to 21 requires input {index} (scale/bias)"),
-            });
-        };
+    for (index, input) in (1..=2).zip(affine) {
         let dtype = graph.value(input).dtype();
         let a = unknown_value(graph, dtype);
         let b = unknown_value(graph, dtype);
@@ -1417,13 +1466,8 @@ fn group_norm21(node: &Node, graph: &mut Graph) -> Result<bool, ConvertError> {
         helper(graph, "Reshape", vec![Some(input), Some(first_shape)], a);
         helper(graph, "Expand", vec![Some(a), Some(expand_shape)], b);
         helper(graph, "Reshape", vec![Some(b), Some(last_shape)], c);
-        set_input(graph, node.id(), index, Some(c));
+        set_input(graph, node, index, Some(c));
     }
-    graph
-        .node_mut(node.id())
-        .attributes_mut()
-        .insert("stash_type".into(), Attribute::Int(dtype as i64));
-    Ok(true)
 }
 
 fn quantize19(node: &Node, graph: &Graph) -> Result<bool, ConvertError> {

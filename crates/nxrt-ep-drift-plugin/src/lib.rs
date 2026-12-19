@@ -2156,7 +2156,7 @@ impl ExecutionProvider for DriftProvider {
         } else if node.is_default_domain() && node.op_type == "Gather" {
             Some((
                 GatherShape::admit(node, opset, shapes, dtypes),
-                "ML Drift Gather needs whole-word data and signed integer indices",
+                "ML Drift Gather needs whole-word or little-endian packed byte/halfword data and signed integer indices",
             ))
         } else if node.is_default_domain() && node.op_type == "GatherND" {
             Some((

@@ -613,15 +613,14 @@ MAIN_FUNCTION($0) {{
                 if groups == 0 || groups > i32::MAX as usize {
                     return None;
                 }
-                let stash = if per_channel {
-                    Some(match node.attr("stash_type").map(Attribute::as_int) {
-                        None | Some(Some(1)) => 0,
-                        Some(Some(10)) => 1,
-                        Some(Some(16)) => 2,
-                        _ => return None,
-                    })
-                } else {
-                    None
+                let stash = match nxrt_ep_ops::group_normalization::declared_stash_type(node, opset)
+                    .ok()?
+                {
+                    None => None,
+                    Some(1) => Some(0),
+                    Some(10) => Some(1),
+                    Some(16) => Some(2),
+                    _ => return None,
                 };
                 (
                     Kind::Group {
@@ -639,7 +638,7 @@ MAIN_FUNCTION($0) {{
             return None;
         };
         let [x, scale, bias, y] = [x, scale, bias, y].map(|&id| graph.value(id));
-        if !matches!(storage(x.dtype()), Some(1 | 2))
+        if !storage(x.dtype()).is_some_and(|storage| channel_storage_supported(&kind, storage))
             || [scale, bias, y]
                 .iter()
                 .any(|value| value.dtype() != x.dtype())
@@ -724,6 +723,18 @@ fn rms_fp32(node: &Node, opset: u64, x: &Shape, scale: &Shape) -> Option<Spec> {
         }
     ) && bias_broadcasts(scale, x, |dim| dim.as_static()))
     .then_some(spec)
+}
+
+fn channel_storage_supported(kind: &Kind, storage: i32) -> bool {
+    // Let ordinary FP32 channel normalization keep its separate fusion lane.
+    storage != 0
+        || matches!(
+            kind,
+            Kind::Group {
+                stash: Some(1 | 2),
+                ..
+            }
+        )
 }
 
 fn graph_rms_fp32_shapes<'a>(
@@ -857,7 +868,10 @@ impl Kernel for Normalization {
                 .failure("Scale requires FP32, FP16 or BF16 storage")
         })?;
         let storage = storage(x.dtype)
-            .filter(|&storage| rms || matches!(self.spec.kind, Kind::Layer) || storage != 0)
+            .filter(|&storage| {
+                rms || matches!(self.spec.kind, Kind::Layer)
+                    || channel_storage_supported(&self.spec.kind, storage)
+            })
             .ok_or_else(|| {
                 self.spec
                     .failure("X dtype differs from the supported floating-point signature")

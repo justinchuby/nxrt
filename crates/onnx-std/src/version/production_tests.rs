@@ -1,5 +1,5 @@
 use super::*;
-use nxrt_ir::{DataType, ModelFunction, TensorData, ValueId, WeightRef, static_shape};
+use nxrt_ir::{DataType, Dim, ModelFunction, TensorData, ValueId, WeightRef, static_shape};
 
 fn graph(opset: u32) -> Graph {
     let mut graph = Graph::new();
@@ -335,6 +335,11 @@ fn group_norm_expands_group_parameters_and_preserves_stash_dtype() {
         &[y],
     );
     attr(&mut graph, id, "num_groups", Attribute::Int(2));
+    let mut symbolic = graph.clone();
+    let channels = Dim::Symbolic(symbolic.intern_symbol("channels"));
+    let symbolic_shape = vec![Dim::Static(2), channels, Dim::Static(3)];
+    symbolic.value_mut(x).set_shape(symbolic_shape.clone());
+    symbolic.value_mut(y).set_shape(symbolic_shape);
     let report = VersionConverter::new()
         .convert_graph(&mut graph, 29)
         .unwrap();
@@ -344,8 +349,31 @@ fn group_norm_expands_group_parameters_and_preserves_stash_dtype() {
         converted.attr("stash_type").unwrap().as_int(),
         Some(DataType::Float16 as i64)
     );
+    let gathers: Vec<_> = graph
+        .nodes()
+        .values()
+        .filter(|node| node.op_type == "Gather")
+        .collect();
+    assert_eq!(gathers.len(), 2);
+    let indices = gathers[0].inputs()[1].unwrap();
+    assert_eq!(gathers[1].inputs()[1], Some(indices));
+    let WeightRef::Inline(table) = &graph.initializers()[&indices] else {
+        panic!("expected an inline Gather index table");
+    };
+    assert_eq!(table.data, [0i64, 0, 1, 1].map(i64::to_le_bytes).concat());
+    assert!(
+        !graph
+            .nodes()
+            .values()
+            .any(|node| matches!(node.op_type.as_str(), "Shape" | "Expand"))
+    );
+
+    let report = VersionConverter::new()
+        .convert_graph(&mut symbolic, 29)
+        .unwrap();
+    assert!(report.is_success(), "{}", report.diagnostics());
     assert_eq!(
-        graph
+        symbolic
             .nodes()
             .values()
             .filter(|node| node.op_type == "Expand")
