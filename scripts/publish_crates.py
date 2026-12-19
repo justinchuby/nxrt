@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import urllib.error
@@ -125,6 +126,17 @@ def publish(name: str, version: str) -> None:
                        "Inspect crates.io and rerun the same release after resolving the failure.")
 
 
+def verify_packages(order: list[str]) -> None:
+    # Cargo keys unpacked local registry sources by path, name and version.
+    # Two revisions of the same prerelease must never share that cache.
+    args = [arg for name in order for arg in ("-p", name)]
+    with tempfile.TemporaryDirectory(prefix="nxrt-release-") as target:
+        subprocess.run(
+            ["cargo", "package", "--locked", "--target-dir", target, *args],
+            cwd=ROOT, check=True,
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["preflight", "verify", "upload"])
@@ -146,8 +158,7 @@ def main() -> None:
             raise ReleaseError(f"Use tag v{version} or v{version}-crates-only for this release.")
     preflight(order, version)
     if action == "verify":
-        args = [arg for name in order for arg in ("-p", name)]
-        subprocess.run(["cargo", "package", "--locked", *args], cwd=ROOT, check=True)
+        verify_packages(order)
     elif action == "upload":
         for name in order:
             publish(name, version)

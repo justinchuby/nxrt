@@ -92,6 +92,32 @@ class Registry(unittest.TestCase):
         self.assertEqual(release.retry_delay("rate limited", 1), 240)
         self.assertEqual(release.retry_delay("index lag", 0), 10)
 
+    @patch("subprocess.run")
+    def test_same_version_rebuild_uses_new_local_registry(self, run):
+        for _ in range(2):
+            release.verify_packages(["nxrt-a", "nxrt-b"])
+        targets = set()
+        for call in run.call_args_list:
+            argv = call.args[0]
+            self.assertIn("--locked", argv)
+            self.assertNotIn("--no-verify", argv)
+            targets.add(argv[argv.index("--target-dir") + 1])
+        self.assertEqual(len(targets), 2)
+
+    def test_upload_requires_token_and_matching_tag(self):
+        for ref, token in ((self.tag(), ""), ("refs/heads/main", "test"),
+                           ("refs/tags/v0.0.0", "test")):
+            with self.subTest(ref=ref), patch.dict(
+                os.environ, CARGO_REGISTRY_TOKEN=token, GITHUB_REF=ref
+            ), patch.object(release, "cargo_metadata", return_value={"packages": []}), patch.object(
+                release, "validate_publish_order", return_value=([], 0)
+            ), patch("sys.argv", ["publish_crates.py", "upload"]), patch.object(
+                release, "preflight"
+            ) as preflight:
+                with self.assertRaises(release.ReleaseError):
+                    release.main()
+                preflight.assert_not_called()
+
     def test_cannot_skip_foreign_or_yanked_version(self):
         for change in ({"published_by": {"id": 1}}, {"yanked": True},
                        {"num": "2.0.0"}, {"crate": "other"}, {"published_by": None}):
