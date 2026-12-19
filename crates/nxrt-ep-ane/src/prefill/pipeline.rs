@@ -37,7 +37,9 @@ impl PipelineTiming {
 }
 
 impl Profile {
-    pub(super) fn pipeline_saved_us(self, r: &Region) -> f64 {
+    // A shared bank must support the split for every invocation. The number
+    // of rows changes how much overlap we get, not the compiled procedures.
+    pub(super) fn pipeline_hidden(self, r: &Region) -> Option<usize> {
         let h = match r.op {
             Operation::Activated {
                 hidden: Some(h), ..
@@ -45,23 +47,28 @@ impl Profile {
             // Keep one program for all decode widths and for contractions
             // spanning more than one private hidden bank.
             Operation::SwiGlu { hidden, .. } if hidden <= MAX_CHANNELS && !self.decode(r) => hidden,
-            _ => return 0.,
+            _ => return None,
         };
-        let tile = self.tile_rows.get();
-        if r.rows <= tile
-            || self.exact_prefill.is_some()
+        if self.exact_prefill.is_some()
             || !r
                 .n
                 .is_multiple_of(ane::DataType::Float32.aligned_row_stride(1))
         {
-            return 0.;
+            return None;
         }
         let stride = ane::DataType::Float16.aligned_row_stride(h);
-        let bytes_per_row = stride as f64 * 4.;
-        if tile as f64 * bytes_per_row > self.max_program_bytes as f64 {
+        (stride <= self.max_program_bytes / 4 / self.tile_rows).then_some(h)
+    }
+
+    pub(super) fn pipeline_saved_us(self, r: &Region) -> f64 {
+        let tile = self.tile_rows.get();
+        if r.rows <= tile {
             return 0.;
         }
-
+        let Some(h) = self.pipeline_hidden(r) else {
+            return 0.;
+        };
+        let bytes_per_row = ane::DataType::Float16.aligned_row_stride(h) as f64 * 4.;
         let Plan {
             padding, overlap, ..
         } = schedule(r, tile);
