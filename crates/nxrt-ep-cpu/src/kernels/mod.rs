@@ -488,9 +488,10 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("OneHotEncoder", "ai.onnx.ml") => nxrt_ep_ops::one_hot_encoder::DTYPES,
         ("ArrayFeatureExtractor", "ai.onnx.ml") => nxrt_ep_ops::ml_features::EXTRACT_DTYPES,
         ("FeatureVectorizer", "ai.onnx.ml") => nxrt_ep_ops::ml_features::VECTOR_DTYPES,
-        ("LinearRegressor" | "LinearClassifier" | "SVMRegressor", "ai.onnx.ml") => {
-            nxrt_ep_ops::ml_linear::DTYPES
-        }
+        (
+            "LinearRegressor" | "LinearClassifier" | "SVMRegressor" | "SVMClassifier",
+            "ai.onnx.ml",
+        ) => nxrt_ep_ops::ml_linear::DTYPES,
         ("Binarizer" | "Normalizer" | "Scaler" | "Imputer", "ai.onnx.ml") => {
             nxrt_ep_ops::ml_preprocess::DTYPES
         }
@@ -2055,11 +2056,13 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(nxrt_ep_ops::ml_linear::LinearFactory),
     );
-    rec.register_native_only(
-        OpKey::new("LinearClassifier", "ai.onnx.ml", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(nxrt_ep_ops::ml_linear::LinearFactory),
-    );
+    for op in ["LinearClassifier", "SVMClassifier"] {
+        rec.register_native_only(
+            OpKey::new(op, "ai.onnx.ml", 1),
+            nxrt_ep_api::WorkspacePlanning::None,
+            Box::new(nxrt_ep_ops::ml_linear::LinearFactory),
+        );
+    }
     rec.register_native_only(
         OpKey::new("TreeEnsemble", "ai.onnx.ml", 5),
         nxrt_ep_api::WorkspacePlanning::None,
@@ -4235,7 +4238,7 @@ mod tests {
             reg.len(),
             PHASE1_OPS.len()
                 + 173
-                + 9 // Native ONNX ML labels, trees, feature assembly, categories, and linear/SVM models.
+                + 10 // Native ONNX ML labels, trees, feature assembly, categories, and linear/SVM models.
                 + nxrt_ep_ops::ml_preprocess::OPS.len()
                 + 9 // Fixed pkg.gguf movement, selection, geometry and backward ops.
                 + nxrt_ir::ai_ggml::reduction::Reduction::ALL.len()
@@ -4593,6 +4596,7 @@ mod tests {
             ("CategoryMapper", "ai.onnx.ml", 1),
             ("OneHotEncoder", "ai.onnx.ml", 1),
             ("LinearClassifier", "ai.onnx.ml", 1),
+            ("SVMClassifier", "ai.onnx.ml", 1),
             ("ArrayFeatureExtractor", "ai.onnx.ml", 1),
             ("TreeEnsemble", "ai.onnx.ml", 5),
         ]

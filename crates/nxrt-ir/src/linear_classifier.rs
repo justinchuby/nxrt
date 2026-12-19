@@ -8,6 +8,7 @@ use crate::{
 pub const DOMAIN: &str = "ai.onnx.ml";
 pub const OP: &str = "LinearClassifier";
 
+#[derive(Clone, Copy)]
 pub enum Labels<'a> {
     Ints(&'a [i64]),
     Strings(&'a [Vec<u8>]),

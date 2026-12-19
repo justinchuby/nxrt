@@ -74,6 +74,11 @@ impl<'a> ModelAttributes<'a> {
             let classifier::Labels::Ints(labels) = attrs.labels else {
                 return Err(error("SVMClassifier requires numeric INT64 class labels"));
             };
+            if attrs.probability.is_some() && labels.len() != 2 {
+                return Err(error(
+                    "SVMClassifier on Drift supports probability calibration only for two classes; select a provider with multiclass calibration",
+                ));
+            }
             if !cfg!(target_endian = "little")
                 || attrs.supports > LIMIT
                 || attrs.support_vectors.len() > LIMIT
@@ -236,7 +241,9 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
                 rho: model.rho.to_vec(),
                 kind: model.kind as i32,
                 parameters: model.parameters,
-                probability: model.probability,
+                probability: model
+                    .probability
+                    .map(|calibration| [calibration.a[0], calibration.b[0]]),
             }),
         svm: attrs.svm.as_ref().map(|model| SvmModel {
             supports: model.supports,

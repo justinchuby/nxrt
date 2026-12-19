@@ -8,10 +8,14 @@ use nxrt_ep_api::{
 use nxrt_ir::{
     DataType, Node, Shape, checked_expected_bytes, linear_classifier as classifier,
     linear_regressor::{self as regressor, Transform},
+    svm_classifier,
     svm_regressor::{self as svm, KernelKind},
 };
 
 use crate::score_transform::{SOFTMAX_ZERO_EPSILON, logistic, probit, softmax};
+
+mod svm_classification;
+use svm_classification::SvmClassifier;
 
 pub const DTYPES: &[DataType] = &[
     DataType::Float32,
@@ -34,13 +38,13 @@ enum ScoreRows {
 struct Layout {
     op: &'static str,
     scored: ScoreRows,
-    classes: Option<usize>,
+    classification_columns: Option<usize>,
     transform: Transform,
 }
 
 impl Layout {
     fn validate_transform(self, scored: usize) -> Result<()> {
-        if self.classes.is_some() && scored == 1 && matches!(self.transform, Transform::Probit) {
+        if self.op == classifier::OP && scored == 1 && matches!(self.transform, Transform::Probit) {
             return Err(invalid(
                 self.op,
                 "one-margin PROBIT is not supported; supply two explicit score rows or select a compatible provider",
@@ -98,7 +102,23 @@ struct Spec<'a> {
     coefficients: &'a [f32],
     intercepts: Option<&'a [f32]>,
     labels: Option<classifier::Labels<'a>>,
-    svm: Option<svm::Attributes<'a>>,
+    svm: Option<SvmSpec<'a>>,
+}
+
+enum SvmSpec<'a> {
+    Regressor(svm::Attributes<'a>),
+    Classifier(svm_classifier::Attributes<'a>),
+}
+
+fn validate_labels(op: &str, labels: classifier::Labels<'_>) -> Result<()> {
+    if let classifier::Labels::Strings(values) = labels
+        && values
+            .iter()
+            .any(|value| std::str::from_utf8(value).is_err())
+    {
+        return Err(invalid(op, "encode classlabels_strings as UTF-8"));
+    }
+    Ok(())
 }
 
 impl<'a> Spec<'a> {
@@ -106,16 +126,7 @@ impl<'a> Spec<'a> {
         if node.op_type == classifier::OP {
             let attrs = classifier::Attributes::parse(node)
                 .map_err(|detail| invalid(classifier::OP, detail))?;
-            if let classifier::Labels::Strings(labels) = attrs.labels
-                && labels
-                    .iter()
-                    .any(|label| std::str::from_utf8(label).is_err())
-            {
-                return Err(invalid(
-                    classifier::OP,
-                    "encode classlabels_strings as UTF-8",
-                ));
-            }
+            validate_labels(classifier::OP, attrs.labels)?;
             let layout = Layout {
                 op: classifier::OP,
                 scored: match (attrs.features, attrs.scored_classes) {
@@ -124,7 +135,7 @@ impl<'a> Spec<'a> {
                         coefficients: attrs.coefficients.len(),
                     },
                 },
-                classes: Some(attrs.classes()),
+                classification_columns: Some(attrs.classes()),
                 transform: attrs.transform,
             };
             if let ScoreRows::Fixed { count, .. } = layout.scored {
@@ -137,6 +148,35 @@ impl<'a> Spec<'a> {
                 labels: Some(attrs.labels),
                 svm: None,
             })
+        } else if node.op_type == svm_classifier::OP {
+            let attrs = svm_classifier::Attributes::parse(node)
+                .map_err(|detail| invalid(svm_classifier::OP, detail))?;
+            validate_labels(svm_classifier::OP, attrs.labels)?;
+            if attrs.supports > 0
+                && attrs.classes() == 2
+                && attrs.probability.is_none()
+                && matches!(attrs.transform, Transform::Probit)
+            {
+                return Err(invalid(
+                    svm_classifier::OP,
+                    "one-margin PROBIT requires calibrated probabilities; supply prob_a/prob_b or use a compatible score transform",
+                ));
+            }
+            Ok(Self {
+                layout: Layout {
+                    op: svm_classifier::OP,
+                    scored: ScoreRows::Fixed {
+                        features: attrs.features,
+                        count: attrs.score_count,
+                    },
+                    classification_columns: Some(attrs.score_count),
+                    transform: attrs.transform,
+                },
+                coefficients: attrs.coefficients,
+                intercepts: None,
+                labels: Some(attrs.labels),
+                svm: Some(SvmSpec::Classifier(attrs)),
+            })
         } else if node.op_type == svm::OP {
             let attrs = svm::Attributes::parse(node).map_err(|detail| invalid(svm::OP, detail))?;
             Ok(Self {
@@ -146,13 +186,13 @@ impl<'a> Spec<'a> {
                         features: attrs.features,
                         count: 1,
                     },
-                    classes: None,
+                    classification_columns: None,
                     transform: attrs.transform,
                 },
                 coefficients: attrs.coefficients,
                 intercepts: None,
                 labels: None,
-                svm: Some(attrs),
+                svm: Some(SvmSpec::Regressor(attrs)),
             })
         } else {
             let attrs = regressor::Attributes::parse(node)
@@ -164,7 +204,7 @@ impl<'a> Spec<'a> {
                         features: attrs.features,
                         count: attrs.targets,
                     },
-                    classes: None,
+                    classification_columns: None,
                     transform: attrs.transform,
                 },
                 coefficients: attrs.coefficients,
@@ -228,7 +268,7 @@ impl KernelFactory for LinearFactory {
                     .iter()
                     .map(|label| {
                         String::from_utf8(label.clone()).map_err(|_| {
-                            invalid(classifier::OP, "encode classlabels_strings as UTF-8")
+                            invalid(spec.layout.op, "encode classlabels_strings as UTF-8")
                         })
                     })
                     .collect::<Result<_>>()?,
@@ -240,14 +280,17 @@ impl KernelFactory for LinearFactory {
             coefficients: spec.coefficients.to_vec(),
             intercepts: spec.intercepts.map(<[f32]>::to_vec),
             labels,
-            svm: spec.svm.map(|attrs| SvmProjection {
-                rho: attrs.rho,
-                one_class: attrs.one_class,
-                supports: (attrs.supports > 0).then(|| SupportKernel {
-                    vectors: attrs.support_vectors.to_vec(),
-                    kind: attrs.kind,
-                    parameters: attrs.parameters,
+            svm: spec.svm.map(|svm| match svm {
+                SvmSpec::Regressor(attrs) => SvmModel::Regressor(SvmProjection {
+                    rho: attrs.rho,
+                    one_class: attrs.one_class,
+                    supports: (attrs.supports > 0).then(|| SupportKernel {
+                        vectors: attrs.support_vectors.to_vec(),
+                        kind: attrs.kind,
+                        parameters: attrs.parameters,
+                    }),
                 }),
+                SvmSpec::Classifier(attrs) => SvmModel::Classifier(SvmClassifier::new(attrs)),
             }),
         }))
     }
@@ -258,7 +301,12 @@ struct LinearModel {
     coefficients: Vec<f32>,
     intercepts: Option<Vec<f32>>,
     labels: Option<Labels>,
-    svm: Option<SvmProjection>,
+    svm: Option<SvmModel>,
+}
+
+enum SvmModel {
+    Regressor(SvmProjection),
+    Classifier(SvmClassifier),
 }
 
 struct SvmProjection {
@@ -409,6 +457,9 @@ impl LinearModel {
             ));
         }
         let read: fn(&[u8]) -> f64 = match dtype {
+            DataType::Float64 if self.labels.is_some() => {
+                |v| f64::from(f64::from_le_bytes(v.try_into().expect("8 byte chunk")) as f32)
+            }
             DataType::Float64 => |v| f64::from_le_bytes(v.try_into().expect("8 byte chunk")),
             DataType::Float32 => {
                 |v| f64::from(f32::from_le_bytes(v.try_into().expect("4 byte chunk")))
@@ -427,7 +478,7 @@ impl LinearModel {
             }
         };
         let count = rows
-            .checked_mul(self.layout.classes.unwrap_or(scored))
+            .checked_mul(self.layout.classification_columns.unwrap_or(scored))
             .ok_or_else(|| {
                 invalid(
                     op,
@@ -454,6 +505,10 @@ impl LinearModel {
             return Ok(Predictions { scores, indices });
         }
         let double = dtype == DataType::Float64 && self.labels.is_none();
+        let mut svm_classifier = match &self.svm {
+            Some(SvmModel::Classifier(model)) => Some((model, model.scratch()?)),
+            _ => None,
+        };
         let mut sample = vec![0.0; features];
         let mut raw = vec![0.0; scored];
         let mut elements = bytes.chunks_exact(dtype.byte_size());
@@ -461,7 +516,18 @@ impl LinearModel {
             for value in &mut sample {
                 *value = read(elements.next().expect("validated input byte count"));
             }
-            if let Some(svm) = &self.svm {
+            if let Some((model, scratch)) = &mut svm_classifier {
+                indices.push(model.evaluate(
+                    &sample,
+                    &self.coefficients,
+                    &mut raw,
+                    self.layout.transform,
+                    scratch,
+                ));
+                scores.extend(raw.iter().map(|&value| value as f32));
+                continue;
+            }
+            if let Some(SvmModel::Regressor(svm)) = &self.svm {
                 let margin = if double {
                     svm.margin::<true>(&sample, &self.coefficients)
                 } else {
@@ -533,7 +599,7 @@ impl Kernel for LinearModel {
         if input.is_absent()
             || output.is_absent()
             || output.dtype != DataType::Float32
-            || output.shape != [rows, self.layout.classes.unwrap_or(scored)]
+            || output.shape != [rows, self.layout.classification_columns.unwrap_or(scored)]
         {
             return Err(invalid(
                 op,
@@ -587,7 +653,7 @@ impl Kernel for LinearModel {
                 ),
             },
             HostKernelOutput {
-                shape: vec![rows, self.layout.classes.unwrap_or(scored)],
+                shape: vec![rows, self.layout.classification_columns.unwrap_or(scored)],
                 data: HostKernelData::Raw {
                     dtype: DataType::Float32,
                     bytes: predictions

@@ -15387,19 +15387,13 @@ fn check_svm_classifier(
                 .collect::<Vec<_>>(),
         )?;
         let offsets = [0.0f32, 1.0, -1.0, 0.0, 0.0, 0.0];
-        let graph = graph_for(
-            x.dtype,
-            1,
-            2,
-            &labels,
-            6,
-            vec![
-                ("coefficients", Attribute::Floats(vec![1.0; 9])),
-                ("support_vectors", Attribute::Floats(vec![1.0, 2.0, -2.0])),
-                ("vectors_per_class", Attribute::Ints(vec![1, 0, 1, 1])),
-                ("rho", Attribute::Floats(offsets.to_vec())),
-            ],
-        );
+        let mut attributes = vec![
+            ("coefficients", Attribute::Floats(vec![1.0; 9])),
+            ("support_vectors", Attribute::Floats(vec![1.0, 2.0, -2.0])),
+            ("vectors_per_class", Attribute::Ints(vec![1, 0, 1, 1])),
+            ("rho", Attribute::Floats(offsets.to_vec())),
+        ];
+        let graph = graph_for(x.dtype, 1, 2, &labels, 6, attributes.clone());
         let actual = build(graph)?.run(&[("x", &x)])?;
         let mut expected_scores = Vec::new();
         let mut expected_labels = Vec::new();
@@ -15426,6 +15420,14 @@ fn check_svm_classifier(
         assert_eq!(actual[1].to_vec_f32(), expected_scores);
         println!(
             "PASS: strict four-class SVMClassifier pairwise score order, empty support range and vote labels"
+        );
+        attributes.extend([
+            ("prob_a", Attribute::Floats(vec![1.0; 6])),
+            ("prob_b", Attribute::Floats(vec![0.0; 6])),
+        ]);
+        anyhow::ensure!(
+            build(graph_for(x.dtype, 1, 2, &labels, 4, attributes)).is_err(),
+            "Drift must not claim multiclass SVM calibration through its binary-only shader"
         );
     }
     Ok(())
@@ -19458,6 +19460,12 @@ fn strict_ml_linear_score_transforms() -> anyhow::Result<()> {
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_svm_regression() -> anyhow::Result<()> {
     check_svm_regressor(strict_test_builder_with_ml_conversion(true)?)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_svm_classification() -> anyhow::Result<()> {
+    check_svm_classifier(strict_test_builder_with_ml_conversion(true)?)
 }
 
 #[test]

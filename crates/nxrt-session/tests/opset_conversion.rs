@@ -715,6 +715,162 @@ fn strict_ml_direct_one_class_svm_uses_double_margin_without_transform() {
 }
 
 #[test]
+fn strict_ml_svm_classifier_runs_direct_and_binary_support_models() {
+    let labels = [i64::MIN + 7, i64::MAX - 3];
+    let build = |rows, attributes: Vec<(&str, Attribute)>| {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([rows, 1]));
+        let y = graph.create_named_value("y", DataType::Int64, static_shape([rows]));
+        let z = graph.create_named_value("z", DataType::Float32, static_shape([rows, 2]));
+        graph.add_input(x);
+        graph.add_output(y);
+        graph.add_output(z);
+        let mut node = Node::new(NodeId(0), "SVMClassifier", vec![Some(x)], vec![y, z]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes
+            .insert("classlabels_ints".into(), Attribute::Ints(labels.to_vec()));
+        node.attributes
+            .insert("rho".into(), Attribute::Floats(vec![0.0]));
+        for (name, value) in attributes {
+            node.attributes.insert(name.into(), value);
+        }
+        graph.insert_node(node);
+        let session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        session
+    };
+
+    let mut direct = build(2, vec![("coefficients", Attribute::Floats(vec![1.0, 0.0]))]);
+    let input = Tensor::from_f32(&[2, 1], &[0.25, 0.5]).unwrap();
+    let output = direct.run(&[("x", &input)]).unwrap();
+    assert_eq!(output[0].to_vec_i64(), labels);
+    assert_eq!(output[1].to_vec_f32(), [0.25, 0., 0.5, 0.]);
+    let mut direct_with_probability_attributes = build(
+        2,
+        vec![
+            ("coefficients", Attribute::Floats(vec![1.0, 0.0])),
+            ("prob_a", Attribute::Floats(vec![1.0])),
+            ("prob_b", Attribute::Floats(vec![0.0])),
+        ],
+    );
+    let output = direct_with_probability_attributes
+        .run(&[("x", &input)])
+        .unwrap();
+    assert_eq!(output[0].to_vec_i64(), [labels[0]; 2]);
+    assert_eq!(output[1].to_vec_f32(), [0.25, 0., 0.5, 0.]);
+
+    for calibrated in [false, true] {
+        let mut attributes = vec![
+            ("coefficients", Attribute::Floats(vec![1.0, -1.0])),
+            ("vectors_per_class", Attribute::Ints(vec![1, 1])),
+            ("support_vectors", Attribute::Floats(vec![1.0, -1.0])),
+        ];
+        if calibrated {
+            attributes.extend([
+                ("prob_a", Attribute::Floats(vec![1.0])),
+                ("prob_b", Attribute::Floats(vec![0.0])),
+            ]);
+        }
+        let mut session = build(3, attributes);
+        let input = Tensor::from_f32(&[3, 1], &[-1.0, 0.0, 1.0]).unwrap();
+        let output = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(output[0].to_vec_i64(), [labels[1], labels[1], labels[0]]);
+        let scores = output[1].to_vec_f32();
+        if calibrated {
+            for (pair, margin) in scores.chunks_exact(2).zip([-2.0f32, 0.0, 2.0]) {
+                let probability = 1.0 / (1.0 + margin.exp());
+                assert!((pair[0] - probability).abs() < 0.004, "{scores:?}");
+                assert!((pair[0] + pair[1] - 1.0).abs() < 1e-6, "{scores:?}");
+            }
+        } else {
+            assert_eq!(scores, [2., -2., 0., 0., -2., 2.]);
+        }
+    }
+}
+
+#[test]
+fn strict_ml_svm_classifier_preserves_pair_order_and_multiclass_probability_width() {
+    let probabilities = [0.1f32, 0.4, 0.3, 0.2];
+    for calibrated in [false, true] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = graph.create_named_value("x", DataType::Int64, static_shape([2, 1]));
+        let y = graph.create_named_value("y", DataType::String, static_shape([2]));
+        let columns = if calibrated { 4 } else { 6 };
+        let z = graph.create_named_value("z", DataType::Float32, static_shape([2, columns]));
+        graph.add_input(x);
+        graph.add_output(y);
+        graph.add_output(z);
+        let mut node = Node::new(NodeId(0), "SVMClassifier", vec![Some(x)], vec![y, z]);
+        node.set_domain("ai.onnx.ml");
+        for (name, value) in [
+            (
+                "classlabels_strings",
+                Attribute::Strings(
+                    ["alpha", "beta", "gamma", "delta"]
+                        .map(|v| v.as_bytes().to_vec())
+                        .to_vec(),
+                ),
+            ),
+            (
+                "coefficients",
+                Attribute::Floats((1..=9).map(|v| v as f32).collect()),
+            ),
+            ("rho", Attribute::Floats(vec![0.0; 6])),
+            ("support_vectors", Attribute::Floats(vec![1.0, 2.0, -2.0])),
+            ("vectors_per_class", Attribute::Ints(vec![1, 0, 1, 1])),
+        ] {
+            node.attributes.insert(name.into(), value);
+        }
+        if calibrated {
+            let biases = probabilities
+                .iter()
+                .enumerate()
+                .flat_map(|(i, &p_i)| {
+                    probabilities[i + 1..]
+                        .iter()
+                        .map(move |&p_j| (p_j / p_i).ln())
+                })
+                .collect();
+            node.attributes
+                .insert("prob_a".into(), Attribute::Floats(vec![0.0; 6]));
+            node.attributes
+                .insert("prob_b".into(), Attribute::Floats(biases));
+        }
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let x = Tensor::from_i64(&[2, 1], &[1, -1]).unwrap();
+        let output = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(output[0].as_strings().unwrap(), ["alpha", "gamma"]);
+        assert_eq!(output[1].shape, [2, columns]);
+        let scores = output[1].to_vec_f32();
+        if calibrated {
+            for row in scores.chunks_exact(4) {
+                assert!((row.iter().sum::<f32>() - 1.0).abs() < 1e-6, "{row:?}");
+                for (&actual, expected) in row.iter().zip(probabilities) {
+                    assert!((actual - expected).abs() < 0.004, "{row:?}");
+                }
+            }
+        } else {
+            assert_eq!(
+                scores,
+                [1., 8., 1., 10., -12., -2., -1., -8., -1., -10., 12., 2.]
+            );
+        }
+    }
+}
+
+#[test]
 fn strict_ml_upgrade_executes_native_preprocessing() {
     let f64_bytes = |data: &[f64]| {
         data.iter()

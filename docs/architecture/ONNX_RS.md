@@ -1089,6 +1089,14 @@ kernels. Float64 features retain double precision through the margin. A
 one-class model emits `1` for positive margins and `-1` otherwise, without
 applying the score transform. Like the linear operators, it keeps its
 opset-1 schema under ML import 5.
+Native CPU `SVMClassifier` supports Int64 and String labels, direct linear
+models, binary and multiclass support-vector voting, and pairwise probability
+calibration. Votes determine the label before probability calibration and
+score transforms. Without calibration, multiclass output is ordered by
+class pairs; with calibration, it has one column per class. Drift accepts
+Int64 labels and binary calibration but declines multiclass calibration.
+CPU rejects uncalibrated one-margin `PROBIT` rather than returning an
+undefined binary score pair.
 Drift supports numerical label tables with 32-bit or 64-bit keys and values. CUDA and ROCm use the same
 device-side lookup for 16-, 32-, and 64-bit numeric tables. QNN can lower a
 static INT32-to-INT32 table of at most 32 distinct keys into comparisons and

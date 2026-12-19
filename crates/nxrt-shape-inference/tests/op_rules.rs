@@ -1734,7 +1734,7 @@ fn linear_classifier_infers_exact_label_type_and_class_count() {
 }
 
 #[test]
-fn svm_classifier_shapes_include_full_pair_count() {
+fn svm_classifier_shapes_distinguish_margins_from_probabilities() {
     let mut model = with_domain(node("SVMClassifier", 1, 2), "ai.onnx.ml");
     for (name, value) in [
         ("classlabels_ints", Attribute::Ints(vec![1, 7, 12, 40])),
@@ -1750,6 +1750,28 @@ fn svm_classifier_shapes_include_full_pair_count() {
     assert_eq!(out_shape(&output), vec![sym(77)]);
     assert_eq!(out_dtype(&output[1..]), DataType::Float32);
     assert_eq!(out_shape(&output[1..]), vec![sym(77), c(6)]);
+    let calibrated = with_attr(
+        with_attr(model, "prob_a", Attribute::Floats(vec![1.0; 6])),
+        "prob_b",
+        Attribute::Floats(vec![0.0; 6]),
+    );
+    let output = run(
+        &calibrated,
+        vec![tin(DataType::Int64, vec![sym(77), c(2)])],
+        18,
+    );
+    assert_eq!(out_shape(&output[1..]), vec![sym(77), c(4)]);
+    let malformed = with_attr(calibrated, "prob_a", Attribute::Floats(vec![1.0; 4]));
+    assert_invalid(
+        try_run(
+            &malformed,
+            vec![tin(DataType::Int64, vec![sym(77), c(2)])],
+            18,
+        )
+        .unwrap_err(),
+        "SVMClassifier",
+        "6 entries in each of prob_a and prob_b",
+    );
 }
 
 #[test]

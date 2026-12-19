@@ -9,6 +9,12 @@ use crate::{
 
 pub const OP: &str = "SVMClassifier";
 
+#[derive(Clone, Copy)]
+pub struct Calibration<'a> {
+    pub a: &'a [f32],
+    pub b: &'a [f32],
+}
+
 pub struct Attributes<'a> {
     pub labels: Labels<'a>,
     pub coefficients: &'a [f32],
@@ -19,12 +25,16 @@ pub struct Attributes<'a> {
     pub features: usize,
     pub kind: KernelKind,
     pub parameters: [f32; 3],
-    pub probability: Option<[f32; 2]>,
+    pub probability: Option<Calibration<'a>>,
     pub transform: Transform,
     pub score_count: usize,
 }
 
 impl<'a> Attributes<'a> {
+    pub fn classes(&self) -> usize {
+        self.labels.count()
+    }
+
     pub fn parse(node: &'a Node) -> Result<Self, String> {
         if node.domain != "ai.onnx.ml"
             || node.op_type != OP
@@ -81,15 +91,21 @@ impl<'a> Attributes<'a> {
                 sum.checked_add(usize::try_from(count).ok()?)
             })
             .ok_or("vectors_per_class contains a negative count or overflows")?;
-        let probability =
-            match (prob_a, prob_b) {
-                (None, None) | (Some([]), Some([])) => None,
-                (Some(&[a]), Some(&[b])) if classes == 2 => Some([a, b]),
-                _ => return Err(
-                    "probability calibration requires a binary model and one prob_a/prob_b pair"
-                        .into(),
-                ),
-            };
+        let pairs = classes
+            .checked_mul(classes - 1)
+            .and_then(|n| n.checked_div(2))
+            .ok_or("pairwise class count overflows host indices")?;
+        let probability = match (prob_a.unwrap_or_default(), prob_b.unwrap_or_default()) {
+            ([], []) => None,
+            (a, b) if (supports > 0 || classes == 2) && a.len() == pairs && b.len() == pairs => {
+                Some(Calibration { a, b })
+            }
+            _ => {
+                return Err(format!(
+                    "supply {pairs} entries in each of prob_a and prob_b; multiclass calibration requires support vectors"
+                ));
+            }
+        };
         let parameters = if matches!(kind, KernelKind::Linear) || supports == 0 {
             [0.0; 3]
         } else {
@@ -103,10 +119,6 @@ impl<'a> Attributes<'a> {
             }
             (coefficients.len() / classes, &[][..], classes)
         } else {
-            let pairs = classes
-                .checked_mul(classes - 1)
-                .and_then(|n| n.checked_div(2))
-                .ok_or("pairwise class count overflows host indices")?;
             let vectors =
                 vectors.ok_or("support_vectors must be supplied for the support-vector model")?;
             if counts.len() != classes
@@ -124,7 +136,11 @@ impl<'a> Attributes<'a> {
             (
                 vectors.len() / supports,
                 vectors,
-                if classes == 2 { 2 } else { pairs },
+                if probability.is_some() || classes == 2 {
+                    classes
+                } else {
+                    pairs
+                },
             )
         };
         Ok(Self {
