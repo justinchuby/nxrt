@@ -6,6 +6,7 @@
 //! quantized projections are fused internally inside [`qdq_fusion`].
 
 pub mod attention;
+mod checked_indices;
 mod group_normalization;
 mod ml_feature_extractor;
 mod ml_feature_vectorizer;
@@ -136,6 +137,7 @@ impl LoweredTensor {
 pub enum RuntimeCheck {
     OneHotUnknown,
     FeatureIndexOutOfBounds { features: u32 },
+    GatherIndexOutOfBounds { extent: u32 },
 }
 
 impl RuntimeCheck {
@@ -147,6 +149,9 @@ impl RuntimeCheck {
             Self::OneHotUnknown => format!("v1_one_hot_v{}", node.0),
             Self::FeatureIndexOutOfBounds { features } => {
                 format!("v1_feature_index_v{}_{features}", node.0)
+            }
+            Self::GatherIndexOutOfBounds { extent } => {
+                format!("v1_gather_index_v{}_{extent}", node.0)
             }
         };
         format!("{graph}{}{tag}", Self::PREFIX)
@@ -165,12 +170,16 @@ impl RuntimeCheck {
         {
             return Ok(Some(Self::OneHotUnknown));
         }
-        if let Some((id, width)) = tag
-            .strip_prefix("v1_feature_index_v")
-            .and_then(|suffix| suffix.split_once('_'))
-            && let (Ok(_), Ok(features @ 1..)) = (id.parse::<u32>(), width.parse::<u32>())
-        {
+        let indexed = |kind| {
+            let (id, extent) = tag.strip_prefix(kind)?.split_once('_')?;
+            id.parse::<u32>().ok()?;
+            extent.parse::<u32>().ok().filter(|&extent| extent != 0)
+        };
+        if let Some(features) = indexed("v1_feature_index_v") {
             return Ok(Some(Self::FeatureIndexOutOfBounds { features }));
+        }
+        if let Some(extent) = indexed("v1_gather_index_v") {
+            return Ok(Some(Self::GatherIndexOutOfBounds { extent }));
         }
         Err(QnnError::InvalidConfig {
             field: "graph.validation_output",
@@ -1453,6 +1462,7 @@ pub fn lower_standard_node(
             let y = make_tensor(req_output(0)?)?;
             let axis = node.attr("axis").and_then(Attribute::as_int).unwrap_or(0);
             let norm_axis = normalize_axis(axis, data.dims().len(), &node_name)?;
+            let mut index_ops = Vec::new();
             if indices.data_type() == QNN_DATATYPE_INT_64 && graph.is_constant_initializer(index_id)
             {
                 let invalid_indices = |reason| QnnError::UnsupportedOp {
@@ -1502,8 +1512,16 @@ pub fn lower_standard_node(
                     quant: QuantEncoding::None,
                     bytes: normalized,
                 };
+            } else if indices.data_type() == QNN_DATATYPE_INT_64 && backend == QnnBackendKind::Gpu {
+                (indices, index_ops) = checked_indices::lower(
+                    backend,
+                    node,
+                    indices,
+                    data.dims()[norm_axis as usize],
+                    checked_indices::IndexContract::Gather,
+                )?;
             }
-            single_op(
+            let mut unit = single_op(
                 "Gather",
                 vec![QnnParamSpec::ScalarI32 {
                     name: "axis",
@@ -1511,7 +1529,12 @@ pub fn lower_standard_node(
                 }],
                 vec![data, indices],
                 vec![y],
-            )
+            )?;
+            if !index_ops.is_empty() {
+                index_ops.append(&mut unit.ops);
+                unit.ops = index_ops;
+            }
+            Ok(unit)
         }
         "Reshape" | "Unsqueeze" | "Squeeze" => {
             let x = make_tensor(req_input(0)?)?;

@@ -1034,7 +1034,9 @@ unsafe extern "C" fn mock_graph_execute(
                         }
                     })
                     .collect();
-                int_values.insert(op.output_names[0].clone(), out);
+                let output = &op.output_names[0];
+                int_values.insert(output.clone(), out);
+                shapes.insert(output.clone(), g.tensors[output].dims.clone());
             }
             "ElementWiseEqual"
             | "ElementWiseNotEqual"
@@ -1241,6 +1243,30 @@ unsafe extern "C" fn mock_graph_execute(
                     .unwrap_or_else(|| vec![m as u32, n as u32]);
                 values.insert(op.output_names[0].clone(), out);
                 shapes.insert(op.output_names[0].clone(), out_dims);
+            }
+            "ElementWiseAdd"
+                if op
+                    .input_names
+                    .iter()
+                    .all(|name| int_values.contains_key(name))
+                    && g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_INT_32 =>
+            {
+                let left = &op.input_names[0];
+                let right = &op.input_names[1];
+                let output = &op.output_names[0];
+                let dims = &g.tensors[output].dims;
+                let Some(count) = mock_numel(dims) else {
+                    return MOCK_ERR_INVALID_ARG;
+                };
+                let out = (0..count)
+                    .map(|i| {
+                        let a = int_values[left][broadcast_offset(i, &shapes[left], dims)] as i32;
+                        let b = int_values[right][broadcast_offset(i, &shapes[right], dims)] as i32;
+                        i64::from(a.wrapping_add(b))
+                    })
+                    .collect();
+                int_values.insert(output.clone(), out);
+                shapes.insert(output.clone(), dims.clone());
             }
             "ElementWiseAdd"
             | "ElementWiseSubtract"
@@ -3294,13 +3320,98 @@ mod tests {
 
         graph.add_input(indices);
         let unit = lower(&graph).unwrap();
-        assert!(matches!(
-            unit.ops[0].inputs[1],
-            LoweredTensor::OnnxValue {
-                data_type: QNN_DATATYPE_INT_64,
-                ..
-            }
-        ));
+        assert!(unit.ops.iter().flat_map(|op| &op.inputs).any(|tensor| {
+            matches!(tensor, LoweredTensor::OnnxValue { value_id, data_type: QNN_DATATYPE_INT_64, .. } if *value_id == indices)
+        }));
+        assert_eq!(
+            unit.ops.last().unwrap().inputs[1].data_type(),
+            QNN_DATATYPE_INT_32
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn gather_validates_runtime_int64_indices_and_wraps_negatives_on_adreno() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 11);
+        let data = add_val(&mut graph, "data", DataType::Int32, &[2, 3]);
+        let index = add_val(&mut graph, "indices", DataType::Int64, &[2, 2]);
+        let output = add_val(&mut graph, "output", DataType::Int32, &[2, 2, 2]);
+        graph.set_inputs(vec![data, index]);
+        graph.set_outputs(vec![output]);
+        let mut node = Node::new(
+            NodeId(0),
+            "Gather",
+            vec![Some(data), Some(index)],
+            vec![output],
+        );
+        node.attributes.insert("axis".into(), Attribute::Int(-1));
+        graph.insert_node(node);
+        let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                QnnSharedContext::new(runtime).unwrap(),
+                None,
+            )))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import(""), Some(29));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(QnnBackendKind::Gpu)
+        );
+        let data = Tensor::from_raw(
+            DataType::Int32,
+            vec![2, 3],
+            &[16_777_217, 1, i32::MIN, 2, 3, i32::MAX]
+                .map(i32::to_le_bytes)
+                .concat(),
+        )
+        .unwrap();
+        let index = |values: [i64; 4]| {
+            Tensor::from_raw(
+                DataType::Int64,
+                vec![2, 2],
+                &values.map(i64::to_le_bytes).concat(),
+            )
+            .unwrap()
+        };
+        for invalid in [-4, 3, i64::MIN, i64::MAX, 1_i64 << 32] {
+            let indices = index([-3, invalid, -1, 2]);
+            let err = session
+                .run(&[("data", &data), ("indices", &indices)])
+                .unwrap_err();
+            assert!(err.to_string().contains("outside -3..3"), "{err}");
+        }
+        let indices = index([-3, 0, -1, 2]);
+        let out = session
+            .run(&[("data", &data), ("indices", &indices)])
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].shape, [2, 2, 2]);
+        assert_eq!(
+            out[0].as_bytes(),
+            [
+                16_777_217,
+                16_777_217,
+                i32::MIN,
+                i32::MIN,
+                2,
+                2,
+                i32::MAX,
+                i32::MAX
+            ]
+            .map(i32::to_le_bytes)
+            .concat()
+        );
+        assert_eq!(telemetry.lock().unwrap().graphs_executed, 6);
     }
 
     #[test]

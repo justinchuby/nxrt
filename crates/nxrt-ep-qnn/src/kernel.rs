@@ -354,6 +354,9 @@ impl QnnCompiledGraphKernel {
                 RuntimeCheck::FeatureIndexOutOfBounds { features } if flag == 1.0 => format!(
                     "ArrayFeatureExtractor received an index outside 0..{features}; supply nonnegative indices less than the trailing feature width"
                 ),
+                RuntimeCheck::GatherIndexOutOfBounds { extent } if flag == 1.0 => format!(
+                    "Gather received an index outside -{extent}..{extent}; supply indices within the selected axis, allowing negative wraparound"
+                ),
                 _ => format!(
                     "backend returned invalid flag {flag:?}; check the QAIRT runtime and recompile the model"
                 ),

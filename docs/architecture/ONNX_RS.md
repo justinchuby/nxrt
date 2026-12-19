@@ -1114,6 +1114,9 @@ a safe in-range value before narrowing to Int32, and reports invalid indices
 via a device status scalar. QNN accepts Int32 data on both backends and
 Float32/Int64 on Adreno in user-provided precision mode, subject to backend
 validation of the comparison, Cast, and Gather operations.
+Standard ONNX `Gather` on Adreno uses the same device check for runtime Int64
+indices, but accepts negative indices within the axis extent and wraps them
+before the Gather. `ArrayFeatureExtractor` does not wrap negative indices.
 CUDA and ROCm execute `FeatureVectorizer` on Float32, Float64, Int32, and
 Int64 inputs. As on CPU, each declared `inputdimensions` block is truncated or
 zero-padded independently before concatenation into a Float32 result.

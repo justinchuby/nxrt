@@ -353,6 +353,66 @@ fn ml_array_feature_extractor_runs_exact_gather_without_host_fallback() {
 
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn gather_preserves_negative_runtime_int64_indices_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 11);
+    let x = add_val(&mut graph, "x", DataType::Int32, &[3]);
+    let indices = add_val(&mut graph, "indices", DataType::Int64, &[2]);
+    let y = add_val(&mut graph, "y", DataType::Int32, &[2]);
+    graph.set_inputs(vec![x, indices]);
+    graph.set_outputs(vec![y]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Gather",
+        vec![Some(x), Some(indices)],
+        vec![y],
+    ));
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import(""), Some(29));
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        compiled_qnn_backend(session.graph().nodes().values().next().unwrap()),
+        Some(backend)
+    );
+    let x = Tensor::from_raw(
+        DataType::Int32,
+        vec![3],
+        &[16_777_217, 1, i32::MIN].map(i32::to_le_bytes).concat(),
+    )
+    .unwrap();
+    let indices = |keys: [i64; 2]| {
+        Tensor::from_raw(
+            DataType::Int64,
+            vec![2],
+            &keys.map(i64::to_le_bytes).concat(),
+        )
+        .unwrap()
+    };
+    let invalid = indices([-3, 1_i64 << 32]);
+    let err = session
+        .run(&[("x", &x), ("indices", &invalid)])
+        .unwrap_err();
+    assert!(err.to_string().contains("outside -3..3"), "{err}");
+    let valid = indices([-3, -1]);
+    let output = session.run(&[("x", &x), ("indices", &valid)]).unwrap();
+    assert_eq!(
+        output[0].as_bytes(),
+        [16_777_217, i32::MIN].map(i32::to_le_bytes).concat()
+    );
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
 fn group_norm_converts_float16_and_expands_affine_on_adreno() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::{InferenceSession, Tensor};
