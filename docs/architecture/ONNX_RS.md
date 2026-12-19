@@ -1099,8 +1099,9 @@ selects labels from the exact untransformed scores. Float64 classifier
 transformed values cannot overlap with Float32 rounding and an eight-ULP
 allowance on `Log` and `Sqrt`. Ambiguous layouts or finer grids remain at the
 source opset.
-Strict Metal fixtures and the QNN mock cover exact label selection for
-this multiclass conversion, including ties and Int64 labels.
+Native CPU, strict Metal, and the QNN mock cover exact label selection for
+this multiclass conversion, including ties and Int64 labels. Strict CUDA
+and ROCm fixtures require their corresponding GPU and plugin.
 Generated numeric constants are inline initializers in model graphs; within a
 `FunctionProto` body they become `Constant` nodes because ONNX functions have
 no initializer table.

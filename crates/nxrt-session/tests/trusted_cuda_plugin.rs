@@ -2,6 +2,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+use nxrt_ep_api::abi::PluginPartitionArtifact;
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{DataType, DeviceType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
 use nxrt_session::{
@@ -9,6 +10,46 @@ use nxrt_session::{
     plugin_interop::PluginDeviceFactory, plugin_interop::PluginDeviceGeometry,
     plugin_interop::StrictDevicePluginSpec,
 };
+
+#[path = "support/legacy_ml_classifier.rs"]
+mod legacy_ml_classifier;
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn ml_fp64_legacy_classifier_runs_exact_label_selection_on_cuda()
+-> Result<(), Box<dyn std::error::Error>> {
+    let library = cuda_plugin_path()?;
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    // SAFETY: the runner supplies a trusted CUDA plugin with synchronous readback.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            library,
+            None,
+            "cuda_ep",
+            DeviceType::Cuda,
+            Default::default(),
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Static,
+        )
+    }?;
+    let plugin = Arc::new(PluginExecutionProvider::new(spec, cpu)?);
+    legacy_ml_classifier::check_converted_classifier(|graph| {
+        let session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(plugin.clone())
+            .option("opset_conversion", "strict")
+            .build()?;
+        for node in session.graph().nodes().values() {
+            let artifact = node
+                .runtime_artifact::<PluginPartitionArtifact>()
+                .expect("all converted operators must run on CUDA");
+            assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+        }
+        Ok(session)
+    })
+}
 
 fn cuda_plugin_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
     Ok(std::env::var_os("NXRT_CUDA_PLUGIN_PATH")
