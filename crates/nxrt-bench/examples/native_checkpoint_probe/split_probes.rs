@@ -1,7 +1,9 @@
 //! Use measured primary work to prioritize independent prefill handoffs.
 //! A proposal still has to pass normal calibration and replay.
 use super::*;
-use nxrt_scheduler::fleet::workload::{JointSearch, phase_cost_ms, weighted_mean};
+use nxrt_scheduler::fleet::workload::{
+    JointSearch, SlotCurve, phase_cost_ms, priced_slot_trials, weighted_mean,
+};
 use std::num::NonZeroU32;
 
 fn eligible<'a>(config: &'a Config, search: &'a DriftSearch) -> impl Iterator<Item = usize> + 'a {
@@ -174,25 +176,18 @@ pub(super) fn retry(
 // banks are funded even if it uses both owners' original tile widths.
 fn pipeline_trials(
     placement: &Placement,
-    prices: &[(usize, f64)],
-    capacity: impl Fn(usize) -> usize,
+    offers: Vec<(usize, SlotCurve)>,
     spare: usize,
     probes: NonZeroUsize,
 ) -> Vec<Placement> {
-    use nxrt_scheduler::fleet::workload::{SlotDemand, slot_trials};
-    let demands: Vec<_> = prices
-        .iter()
-        .map(|&(i, cost_ms)| SlotDemand {
-            capacity: capacity(i),
-            weight: NonZeroU64::new((cost_ms * 1e6) as u64).unwrap_or(NonZeroU64::MIN),
-        })
-        .collect();
-    slot_trials(&demands, spare, probes)
+    let (owners, curves): (Vec<_>, Vec<_>) = offers.into_iter().unzip();
+    priced_slot_trials(&curves, spare, probes)
+        .into_iter()
         .map(|grants| Placement {
-            pipelines: prices
+            pipelines: owners
                 .iter()
                 .zip(grants)
-                .filter_map(|(&(i, _), n)| Some((i, NonZeroUsize::new(n)?)))
+                .filter_map(|(&i, n)| Some((i, NonZeroUsize::new(n)?)))
                 .collect(),
             ..placement.clone()
         })
@@ -208,11 +203,26 @@ fn joint_grants_follow_local_prices_and_respect_new_admission() {
         ..Default::default()
     };
     let trials = |prices: &[(usize, f64)], spare| {
-        pipeline_trials(&joint, prices, |i| [2, 0, 8][i], spare, nz(2))
+        let offers = prices
+            .iter()
+            .map(|&(i, price)| {
+                (
+                    i,
+                    SlotCurve {
+                        duration_ns: 100,
+                        cost_ns: (price * 100.) as u64,
+                        setup_ns: 0,
+                        saved_ns: vec![10; [2, 0, 8][i]],
+                    },
+                )
+            })
+            .collect();
+        pipeline_trials(&joint, offers, spare, nz(2))
     };
     let p = trials(&[(0, 1.), (2, 3.)], 4);
     assert_eq!(p.len(), 2);
-    assert_eq!(p[1].pipelines, [(0, nz(1)), (2, nz(3))]);
+    assert_eq!(p[0].pipelines, [(0, nz(1)), (2, nz(3))]);
+    assert_eq!(p[1].pipelines, [(2, nz(4))]);
     assert_eq!(p[1].whole, [1]);
     assert_eq!(p[1].decode_only, [2, 0]);
     let p = trials(&[(0, 5.), (2, 1.)], 4);
@@ -379,16 +389,39 @@ impl<'a> Samples<'a> {
                 .ane_max_regions
                 .map_or(0, NonZeroUsize::get)
                 .saturating_sub(resident);
-            let trials = pipeline_trials(
-                placement,
-                &ranking,
-                |i| ready[i].counters.pipeline_candidates(),
-                spare,
-                self.limit,
-            );
+            let offers = ranking
+                .iter()
+                .zip(&durations)
+                .map(|(&(i, cost), &(_, duration))| {
+                    let model = &config.models[i];
+                    let setup_ns = if self.search.amortize_setup {
+                        (model.setup_us(config) as f64 * 1000.
+                            / model.expected_requests.get() as f64) as u64
+                    } else {
+                        0
+                    };
+                    let saved_ns = ready[i]
+                        .counters
+                        .pipeline_savings_us()
+                        .into_iter()
+                        .map(|us| (us * 1000.) as u64)
+                        .collect();
+                    (
+                        i,
+                        SlotCurve {
+                            duration_ns: (duration * 1e6) as u64,
+                            cost_ns: (cost * 1e6) as u64,
+                            setup_ns,
+                            saved_ns,
+                        },
+                    )
+                })
+                .collect();
+            let trials = pipeline_trials(placement, offers, spare, self.limit);
             println!(
                 "{}",
-                json!({"split_prefill_cost_ms":ranking, "spare_slots":spare, "pipeline_trials":trials.len()})
+                json!({"split_prefill_cost_ms":ranking, "spare_slots":spare, "pipeline_trials":trials.len(),
+                       "pipeline_grants":trials.iter().map(|t| &t.pipelines).collect::<Vec<_>>()})
             );
             return Ok(trials);
         }

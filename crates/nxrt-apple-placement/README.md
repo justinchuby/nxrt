@@ -145,10 +145,12 @@ plan["drift_search"].update(
 
 The whole Drift reference and each ordinary split remain candidates.
 After each split runs, the provider reports how many distinct admitted
-banks could overlap adjacent tiles. The search spreads trials up to the
-smaller of this count and the remaining fleet slots. For example, 22
-eligible banks and 30 free slots yield trials with 11 and 22 extra
-programs. A single engine or zero spare slots adds no trials. Each trial
+banks could overlap adjacent tiles. Only the consecutive eligible ranks
+starting from the first bank can be funded without wasting a slot. The
+search spreads trials up to the smaller of this count and the remaining
+fleet slots. For example, 22 profitable banks and 30 free slots yield
+trials with 11 and 22 extra programs for two probes on one model. A
+single engine or zero spare slots adds no trials. Each trial
 uses a fresh pool and pays the configured setup cost per extra program.
 The same immutable weights fund both stages.
 
@@ -213,14 +215,23 @@ trials per joint combination. Two independent splits, one joint split
 and two pipeline probes per split require ten slots in `max_candidates`
 including the whole reference, assuming one variant per model.
 
-Each joint split runs first without extra programs. The scheduler divides
-the remaining slots in proportion to each owner's measured prefill cost,
-including the configured latency targets and arrival weights. Each share
-is capped by the owner's eligible banks in that joint run. Unused slots
-go to the remaining owners. Inspect `split_prefill_cost_ms`, `spare_slots`
-and `pipeline_trials`. The search remeasures the resulting allocations
-and retains the baseline as a candidate. Grants are local to the exact
-combination that was measured.
+Each joint split runs first without extra programs. For each owner the
+scheduler scales the estimated time saved per extra program by measured
+prefill cost divided by duration. This includes the configured latency
+targets and arrival weights. It caps total savings at the measured phase,
+limits each estimate to the preceding one in grant order and deducts the
+per-program setup floor divided by expected requests when setup pricing
+is enabled. The largest positive gains across all owners get the slots.
+
+With at least two probes the search also tests a full-budget allocation
+proportional to measured prefill costs, capped by eligible banks. Spare
+probes sample smaller proportional grants. If no estimated gain survives,
+only proportional trials run. Identical proposals run once. Inspect
+`split_prefill_cost_ms`, `spare_slots`, `pipeline_trials` and
+`pipeline_grants` (model index and additional program count per trial).
+The search measures each proposal under contention and retains the joint
+baseline and whole Drift reference. Grants apply only to the measured
+combination.
 
 Set `drift_search.split_retries` to a positive count to retry a shortlisted
 split when its own predictions differ from whole Drift or ANE denies a

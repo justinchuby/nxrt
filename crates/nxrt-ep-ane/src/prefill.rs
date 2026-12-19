@@ -262,7 +262,7 @@ pub struct Counters {
     padding_rows: AtomicUsize,
     pipeline_pairs: AtomicUsize,
     pipeline_timing: Mutex<PipelineTiming>,
-    pipeline_candidates: AtomicUsize,
+    pipeline_candidates: Mutex<std::collections::BTreeMap<usize, f64>>,
     parallel_projection_pairs: AtomicUsize,
     parallel_attention_pairs: AtomicUsize,
     attention_calls: AtomicUsize,
@@ -277,7 +277,23 @@ impl Counters {
     /// binding, before granting extra programs. Includes only admitted
     /// banks on multi-engine hosts.
     pub fn pipeline_candidates(&self) -> usize {
-        self.pipeline_candidates.load(Ordering::Relaxed)
+        self.pipeline_candidates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+    /// Estimated incremental microseconds in the order a pool will grant
+    /// programs. Stop at the first missing rank. A runtime-ineligible bank
+    /// cannot be skipped by increasing a prefix limit by one.
+    pub fn pipeline_savings_us(&self) -> Vec<f64> {
+        self.pipeline_candidates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .enumerate()
+            .take_while(|(i, (rank, _))| *i == **rank)
+            .map(|(_, (_, gain))| *gain)
+            .collect()
     }
     /// Successful paired submissions since timing was enabled. Excludes
     /// the unpaired first producer and last consumer of each bank.
@@ -2369,12 +2385,17 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         PoolMode::Serial
                     } else if let Some(rank) = rank
                         && (self.admission.is_some() || self.pool.is_some())
-                        && self.profile.pipeline_fits(&region)
+                        && let gain = self.profile.pipeline_saved_us(&region)
+                        && gain > 0.
                     {
                         if self.admission.is_some() {
                             self.counters
                                 .pipeline_candidates
-                                .fetch_add(1, Ordering::Relaxed);
+                                .lock()
+                                .map_err(|_| {
+                                    error("ANE pipeline estimates poisoned. Reload the session")
+                                })?
+                                .insert(rank, gain);
                         }
                         PoolMode::Pipeline { rank }
                     } else {
@@ -2589,6 +2610,25 @@ mod tests {
             ],
         )
     }
+    #[test]
+    fn pipeline_savings_follow_grant_order_and_stop_at_unbound_ranks() {
+        let counters = Counters::default();
+        let record = |rank, gain| {
+            counters
+                .pipeline_candidates
+                .lock()
+                .unwrap()
+                .insert(rank, gain);
+        };
+        record(2, 3.);
+        assert!(counters.pipeline_savings_us().is_empty());
+        record(0, 5.);
+        assert_eq!(counters.pipeline_savings_us(), [5.]);
+        assert_eq!(counters.pipeline_candidates(), 2);
+        record(1, 4.);
+        assert_eq!(counters.pipeline_savings_us(), [5., 4., 3.]);
+    }
+
     #[test]
     fn static_and_admitted_banks_rank_incremental_savings_before_binding() -> Result<()> {
         use nxrt_ir::{TensorData, WeightRef, static_shape};
