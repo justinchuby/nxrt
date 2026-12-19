@@ -289,6 +289,9 @@ pub fn read_initializer_bytes<'a>(
     resolver: Option<&'a dyn InitializerResolver>,
 ) -> Option<&'a [u8]> {
     let weight = graph.initializers().get(&value_id)?;
+    if !graph.is_constant_initializer(value_id) {
+        return None;
+    }
     match weight {
         WeightRef::Inline(td) => Some(&td.data),
         WeightRef::External { .. } => resolver?.bytes(weight),
@@ -313,7 +316,6 @@ fn broadcast_scalar_constant(
     } = &tensor
         && output_rank != 0
         && dims.is_empty()
-        && graph.is_constant_initializer(*value_id)
         && let Some(bytes) = read_initializer_bytes(graph, *value_id, resolver)
     {
         return LoweredTensor::StaticConstant {
@@ -857,27 +859,32 @@ pub fn lower_graph_candidates(
     graph: &Graph,
     resolver: Option<&dyn InitializerResolver>,
 ) -> HashMap<NodeId, Result<LoweredUnit>> {
+    let captures = graph.captured_inputs_by_node();
+    let topo = graph
+        .topological_order_with_captured_inputs(&captures)
+        .unwrap_or_else(|_| graph.nodes().keys().collect());
+    lower_graph_candidates_in_order(runtime, graph, resolver, &topo, &captures)
+}
+
+pub(crate) fn lower_graph_candidates_in_order(
+    runtime: &QnnRuntime,
+    graph: &Graph,
+    resolver: Option<&dyn InitializerResolver>,
+    topo: &[NodeId],
+    captures: &HashMap<NodeId, Vec<ValueId>>,
+) -> HashMap<NodeId, Result<LoweredUnit>> {
     let mut results: HashMap<NodeId, Result<LoweredUnit>> = HashMap::new();
     let mut claimed_by_fusion: HashSet<NodeId> = HashSet::new();
-
-    let topo = match graph.topological_order() {
-        Ok(order) => order,
-        Err(_) => graph.nodes().keys().collect(),
-    };
 
     // Build ONE shared `MatchSession` for this immutable graph revision
     // (`.github/skills/onnx-ir-rewriter/SKILL.md` §2).
     if let Ok(session) = nxrt_ir::pattern::MatchSession::new(graph) {
         let qdq_map = qdq_fusion::analyze_qdq_value_encodings(graph, &session, resolver);
-        let captured: HashSet<ValueId> = graph
-            .captured_inputs_by_node()
-            .into_values()
-            .flatten()
-            .collect();
+        let captured: HashSet<ValueId> = captures.values().flatten().copied().collect();
 
         // Pass 1A: EP-internal standard ONNX opset 21 QDQ MatMul fusion (`AffineMatMul` +
         // declarative `WEIGHT_QDQ_MATMUL_PATTERN` / `WEIGHT_QDQ_TRANSPOSE_MATMUL_PATTERN`).
-        for &node_id in &topo {
+        for &node_id in topo {
             let node = graph.node(node_id);
             if node.is_default_domain()
                 && node.op_type == "MatMul"
@@ -909,7 +916,7 @@ pub fn lower_graph_candidates(
         // Pass 1B: Collapse closed `DQ -> Op -> Q` residual chains anchored at trailing
         // `QuantizeLinear` (and multi-output `DQ -> Split -> [Q, ...]`) so fixed-point
         // residuals, norms, biases, RoPE, and GQA stay quantized without FP16/FP32 round-trips.
-        for &node_id in &topo {
+        for &node_id in topo {
             if claimed_by_fusion.contains(&node_id) || results.contains_key(&node_id) {
                 continue;
             }
@@ -974,7 +981,7 @@ pub fn lower_graph_candidates(
 
     // Pass 2: Standard single-op or multi-op lowering (e.g. Silu, Gemm, opset 23 Attention)
     // for all remaining unclaimed nodes.
-    for &node_id in &topo {
+    for &node_id in topo {
         if claimed_by_fusion.contains(&node_id) || results.contains_key(&node_id) {
             continue;
         }
