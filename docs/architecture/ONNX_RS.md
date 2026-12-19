@@ -1274,6 +1274,8 @@ membership sets, or scores. Drift uses the same program for Float64 trees
 with `NONE`, comparing packed binary64 features and accumulating scores in
 binary64. The Metal fixture covers membership, missing values, signed-zero
 ties, and Float64-only threshold distinctions without Host fallback.
+Drift also supports the final Float64-to-Float32 `Cast` for a converted legacy
+`SUM` regressor without base values, rounding directly from packed binary64.
 ROCm has device-side Float64 `Div` and `Add` plus the final Float64-to-Float32
 `Cast` used by converted legacy regressors. The Float64 average-with-base
 regression is an opt-in trusted ROCm plugin hardware test.

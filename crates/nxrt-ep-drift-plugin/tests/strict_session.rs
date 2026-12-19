@@ -20374,6 +20374,97 @@ fn strict_ml_tree_float64_preserves_wide_comparison_membership_and_root_order() 
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_legacy_float64_sum_casts_once_on_metal() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let threshold = 1.0f64.next_up();
+    let above_midpoint = (1.0 + 2.0f64.powi(-24)).next_up();
+    let negative_subnormal = -f64::from(f32::from_bits(1));
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let batch = Dim::Symbolic(graph.intern_symbol("rows"));
+    let x = graph.create_named_value("x", DataType::Float64, vec![batch, Dim::Static(1)]);
+    let y = graph.create_named_value("y", DataType::Float32, vec![batch, Dim::Static(1)]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0, 0, 0]),
+        ("nodes_nodeids", vec![0, 1, 2]),
+        ("nodes_featureids", vec![0, 0, 0]),
+        ("nodes_truenodeids", vec![1, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0]),
+        ("target_treeids", vec![0, 0]),
+        ("target_nodeids", vec![1, 2]),
+        ("target_ids", vec![0, 0]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    for (name, values) in [
+        ("nodes_values_as_tensor", &[threshold, 0.0, 0.0][..]),
+        (
+            "target_weights_as_tensor",
+            &[above_midpoint, negative_subnormal][..],
+        ),
+    ] {
+        tree.attributes.insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![values.len()],
+                values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            )),
+        );
+    }
+    tree.attributes.extend([
+        ("n_targets".into(), Attribute::Int(1)),
+        (
+            "nodes_modes".into(),
+            Attribute::Strings(
+                ["BRANCH_LEQ", "LEAF", "LEAF"]
+                    .map(|s| s.as_bytes().to_vec())
+                    .into(),
+            ),
+        ),
+    ]);
+    graph.insert_node(tree);
+    let mut session = build(graph)?;
+    assert_eq!(session.graph().opset_import(""), Some(29));
+    for cases in [
+        &[threshold, threshold.next_up(), f64::NAN][..],
+        &[threshold.next_up()][..],
+    ] {
+        let input = Tensor::from_raw(
+            DataType::Float64,
+            vec![cases.len(), 1],
+            &cases
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )?;
+        let output = session.run(&[("x", &input)])?;
+        assert_eq!(output[0].dtype, DataType::Float32);
+        assert_eq!(output[0].shape, [cases.len(), 1]);
+        let expected = cases
+            .iter()
+            .flat_map(|&x| {
+                if x.is_nan() || x <= threshold {
+                    1.0f32.next_up()
+                } else {
+                    -f32::from_bits(1)
+                }
+                .to_le_bytes()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(output[0].as_bytes(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_prescales_only_exact_average_votes() -> anyhow::Result<()> {
     let build = strict_test_builder_with_ml_conversion(true)?;
     let mut graph = Graph::new();
