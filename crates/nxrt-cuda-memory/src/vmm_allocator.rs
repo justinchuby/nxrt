@@ -532,9 +532,9 @@ impl Spans {
             .any(|record| record.unproven_granules.is_some())
     }
 
-    fn check_raw_access(&self) -> Result<(), MemoryError> {
+    fn with_raw_access<R>(&self, edit: impl FnOnce() -> R) -> Result<R, MemoryError> {
         if self.failed_commits.is_empty() {
-            return Ok(());
+            return Ok(edit());
         }
         Err(invalid(
             0,
@@ -1550,14 +1550,13 @@ impl CudaVmmAllocator {
     /// The closure receives `(&mut CudaReservation, &CudaVirtualBacking)`.
     /// It **must not** attempt to re-lock this allocator (would deadlock).
     ///
-    /// # Panics
     /// A reservation retaining a failed commit cannot be exposed to a raw
     /// edit: the callback could replace it and split ownership from its lease.
     /// Recover its exact residuals or recreate the arena before using raw
     /// reservation access again.
     ///
     /// [`CudaReservation`]: nxrt_virtual_memory::ReservationBacking::Reservation
-    pub fn with_reservation_mut<R, F>(&self, f: F) -> R
+    pub fn with_reservation_mut<R, F>(&self, f: F) -> Result<R, MemoryError>
     where
         F: FnOnce(
             &mut <CudaVirtualBacking as nxrt_virtual_memory::ReservationBacking>::Reservation,
@@ -1566,11 +1565,10 @@ impl CudaVmmAllocator {
     {
         let _section = crate::capture_gate::synchronizing_section();
         let mut arena = self.lock();
-        if let Err(error) = arena.spans.check_raw_access() {
-            drop(arena);
-            panic!("{error}");
-        }
-        f(&mut arena.reservation, &self.backing)
+        let Arena {
+            spans, reservation, ..
+        } = &mut *arena;
+        spans.with_raw_access(|| f(reservation, &self.backing))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Arena> {
@@ -3614,10 +3612,9 @@ mod tests {
         ) else {
             panic!("fixture must start with a mapped residual");
         };
-        assert!(
-            spans.check_raw_access().is_err(),
-            "raw edits must not be admitted"
-        );
+        let mut edits = 0;
+        assert!(spans.with_raw_access(|| edits += 1).is_err());
+        assert_eq!(edits, 0, "the refused mutation must not run");
         assert_eq!(driver.mapped(), [block]);
         assert_eq!(spans.committed, granule);
         spans
@@ -3626,8 +3623,9 @@ mod tests {
             })
             .unwrap();
         spans
-            .check_raw_access()
+            .with_raw_access(|| edits += 1)
             .expect("exact recovery permits raw access again");
+        assert_eq!(edits, 1);
     }
 
     #[test]

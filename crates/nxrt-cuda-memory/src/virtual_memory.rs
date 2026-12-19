@@ -2435,6 +2435,13 @@ pub fn trim_physical_handle_pools(
     if bytes_to_release == 0 {
         return Ok(0);
     }
+    let _section = crate::capture_gate::try_synchronizing_outside_capture().ok_or_else(|| {
+        VirtualMemoryError::Os {
+            operation: "trimming pooled CUDA physical memory",
+            reason: "CUDA graph capture is active or waiting; retry the resource limit change after capture".into(),
+            code: 0,
+        }
+    })?;
     let registry = PHYSICAL_POOLS.get_or_init(|| Mutex::new(HashMap::new()));
     let pools = {
         let mut registry = registry
@@ -2532,11 +2539,7 @@ impl Drop for PhysicalHandlePool {
             drop(state.lease.take());
             return;
         }
-        let _operation = self
-            .authority_gate
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (handles, mut retained_handles, mut lease) = {
+        let (handles, retained_handles, lease) = {
             let state = self
                 .state
                 .get_mut()
@@ -2547,71 +2550,104 @@ impl Drop for PhysicalHandlePool {
                 state.lease.take(),
             )
         };
-        if let Err(error) = self.context.bind_to_thread() {
-            let retained = handles.len() + retained_handles.len();
-            note_teardown_bind_failure(0, retained);
-            retained_handles.extend(handles);
-            if !retained_handles.is_empty() {
-                Box::leak(retained_handles.into_boxed_slice());
-            }
-            if let Some(lease) = lease.take() {
-                Box::leak(Box::new(lease));
-            }
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "cuda_ep: WARNING: physical handle pool could not bind its owning CUDA context \
-                 during teardown: {error}; retaining {retained} handle(s) ({} B) without issuing \
-                 cuMemRelease",
-                retained.saturating_mul(self.granularity)
-            );
+        if handles.is_empty()
+            && retained_handles.is_empty()
+            && self.counters.total_owned_bytes.load(Ordering::Acquire) == 0
+        {
             return;
         }
-        let mut release_failed = false;
-        for handle in handles {
-            if unsafe { cu::cuMemRelease(handle) } == cu::CUresult::CUDA_SUCCESS {
-                self.counters.releases.fetch_add(1, Ordering::Relaxed);
-                self.counters
-                    .pooled_unmapped_bytes
-                    .fetch_sub(self.granularity as u64, Ordering::AcqRel);
-                self.counters
-                    .total_owned_bytes
-                    .fetch_sub(self.granularity as u64, Ordering::AcqRel);
-                if let Some(lease) = lease.as_mut() {
-                    lease.shrink(self.granularity as u64);
-                }
-            } else {
-                release_failed = true;
-                retained_handles.push(handle);
-            }
-        }
-        // Quarantined handles are deliberately not retried. The driver already
-        // refused them once, and a second refusal at teardown would only turn a
-        // recorded fault into a silent one.
-        let quarantined = retained_handles.len();
-        let ownership_remains = self.counters.total_owned_bytes.load(Ordering::Acquire) > 0;
-        if release_failed || ownership_remains || quarantined > 0 {
-            // A failed driver release means physical ownership is uncertain.
-            // A non-zero owned gauge can also mean a reservation could not
-            // unmap during its Drop. Leaking the remaining lease is
-            // conservative; dropping it would advertise memory as free while
-            // the driver may still own it.
-            if let Some(lease) = lease {
-                std::mem::forget(lease);
-            }
-            // Preserve the exact residual handle identities until process
-            // teardown. Dropping these integers would turn owned quarantine into
-            // an unowned leak that cannot be reconciled against the CUDA context.
+        // The last Arc owns these handles exclusively. No pool operation can
+        // reach them; disposal only decreases the standing authority charge.
+        // Do not wait on the authority writer or an active/pending capture
+        // from the caller of Drop (which might hold the writer itself).
+        let context = Arc::clone(&self.context);
+        let counters = Arc::clone(&self.counters);
+        let granularity = self.granularity;
+        crate::capture_gate::defer_for_pending_capture(move || {
+            dispose_final_pool_handles(
+                context,
+                counters,
+                granularity,
+                handles,
+                retained_handles,
+                lease,
+            );
+        });
+    }
+}
+
+fn dispose_final_pool_handles(
+    context: Arc<CudaContext>,
+    counters: Arc<PoolCounters>,
+    granularity: usize,
+    handles: Vec<cu::CUmemGenericAllocationHandle>,
+    mut retained_handles: Vec<cu::CUmemGenericAllocationHandle>,
+    mut lease: Option<MemoryLease>,
+) {
+    if let Err(error) = context.bind_to_thread() {
+        let retained = handles.len() + retained_handles.len();
+        note_teardown_bind_failure(0, retained);
+        retained_handles.extend(handles);
+        if !retained_handles.is_empty() {
             Box::leak(retained_handles.into_boxed_slice());
         }
-        if quarantined > 0 {
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "cuda_ep: WARNING: physical handle pool closing with {quarantined} quarantined \
+        if let Some(lease) = lease.take() {
+            Box::leak(Box::new(lease));
+        }
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "cuda_ep: WARNING: physical handle pool could not bind its owning CUDA context \
+                 during teardown: {error}; retaining {retained} handle(s) ({} B) without issuing \
+                 cuMemRelease",
+            retained.saturating_mul(granularity)
+        );
+        return;
+    }
+    let mut release_failed = false;
+    for handle in handles {
+        if unsafe { cu::cuMemRelease(handle) } == cu::CUresult::CUDA_SUCCESS {
+            counters.releases.fetch_add(1, Ordering::Relaxed);
+            counters
+                .pooled_unmapped_bytes
+                .fetch_sub(granularity as u64, Ordering::AcqRel);
+            counters
+                .total_owned_bytes
+                .fetch_sub(granularity as u64, Ordering::AcqRel);
+            if let Some(lease) = lease.as_mut() {
+                lease.shrink(granularity as u64);
+            }
+        } else {
+            release_failed = true;
+            retained_handles.push(handle);
+        }
+    }
+    // Quarantined handles are deliberately not retried. The driver already
+    // refused them once, and a second refusal at teardown would only turn a
+    // recorded fault into a silent one.
+    let quarantined = retained_handles.len();
+    let ownership_remains = counters.total_owned_bytes.load(Ordering::Acquire) > 0;
+    if release_failed || ownership_remains || quarantined > 0 {
+        // A failed driver release means physical ownership is uncertain.
+        // A non-zero owned gauge can also mean a reservation could not
+        // unmap during its Drop. Leaking the remaining lease is
+        // conservative; dropping it would advertise memory as free while
+        // the driver may still own it.
+        if let Some(lease) = lease {
+            std::mem::forget(lease);
+        }
+        // Preserve the exact residual handle identities until process
+        // teardown. Dropping these integers would turn owned quarantine into
+        // an unowned leak that cannot be reconciled against the CUDA context.
+        Box::leak(retained_handles.into_boxed_slice());
+    }
+    if quarantined > 0 {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "cuda_ep: WARNING: physical handle pool closing with {quarantined} quarantined \
                  handle(s) ({} B) whose release the driver refused; their lease is retained until \
                  CUDA context teardown",
-                quarantined.saturating_mul(self.granularity),
-            );
-        }
+            quarantined.saturating_mul(granularity),
+        );
     }
 }
 
