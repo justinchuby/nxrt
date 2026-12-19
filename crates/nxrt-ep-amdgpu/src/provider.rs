@@ -57,6 +57,7 @@ pub struct AmdGpuExecutionProvider {
     q5_four_rows_module: OnceLock<Option<Arc<HipKernel>>>,
     q4_k_module: OnceLock<Result<Arc<HipKernel>>>,
     q6_k_module: OnceLock<Result<Arc<HipKernel>>>,
+    q6_four_rows_module: OnceLock<Option<Arc<HipKernel>>>,
     packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     cache_attention_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -105,6 +106,7 @@ impl AmdGpuExecutionProvider {
             q5_four_rows_module: OnceLock::new(),
             q4_k_module: OnceLock::new(),
             q6_k_module: OnceLock::new(),
+            q6_four_rows_module: OnceLock::new(),
             packed_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
             cache_attention_module: OnceLock::new(),
@@ -189,24 +191,34 @@ impl AmdGpuExecutionProvider {
         }).clone()
     }
 
-    fn q5_four_rows_kernel(&self) -> Option<Arc<HipKernel>> {
-        self.q5_four_rows_module
+    fn packed_four_rows_kernel(&self, encoding: Encoding) -> Option<Arc<HipKernel>> {
+        let (module, source, entry) = match encoding {
+            Encoding::Q5 => (
+                &self.q5_four_rows_module,
+                crate::packed_projection::Q5_FOUR_ROWS_SOURCE,
+                c"packed_projection_four_rows",
+            ),
+            Encoding::Q6K => (
+                &self.q6_four_rows_module,
+                crate::packed_projection::Q6_FOUR_ROWS_SOURCE,
+                c"packed_projection_four_rows_q6",
+            ),
+            Encoding::Q8 | Encoding::Q4K => return None,
+        };
+        module
             .get_or_init(|| {
                 match self.hip.wave_width() {
                     Ok(64) => {}
                     Ok(_) => return None,
                     Err(error) => {
-                        tracing::warn!(%error, "AMD Q5_0 projection is using the stock kernel because HIP wave width could not be queried");
+                        tracing::warn!(?entry, %error, "AMD packed projection is using the stock kernel because HIP wave width could not be queried");
                         return None;
                     }
                 }
-                match self.compile_hip_kernel(
-                    crate::packed_projection::Q5_FOUR_ROWS_SOURCE,
-                    c"packed_projection_four_rows",
-                ) {
+                match self.compile_hip_kernel(source, entry) {
                     Ok(kernel) => Some(kernel),
                     Err(error) => {
-                        tracing::warn!(%error, "AMD Q5_0 projection is using the stock kernel because the optional gfx942 four-row module is unavailable");
+                        tracing::warn!(?entry, %error, "AMD packed projection is using the stock kernel because the optional gfx942 four-row module is unavailable");
                         None
                     }
                 }
@@ -955,7 +967,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                         self.hip_kernel(module, source, c"packed_projection")?,
                         self.device,
                         shapes,
-                        || self.q5_four_rows_kernel(),
+                        || self.packed_four_rows_kernel(geometry.encoding),
                     )?))
                 }
                 PackedGeometry::GetRows(geometry) => Ok(Box::new(GetRows::new(

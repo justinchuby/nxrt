@@ -11,6 +11,7 @@ Follow the repository [`RULES.md`](../../RULES.md).
 - The strict adapter may select a closed FP16 cache round-trip Attention region. Its arithmetic retains the same current K/V half rounding and causal reduction; public FP16 present ports remain distinct and retain their original logical extents.
 - The FP16 cache kernel may use wave-local reduction for a single query with full 64-element key and value heads on a queried wave64 device and compatible compiled permutation ISA. Prefill and other widths retain the general launch.
 - Dense FP32 Q5_0 projections on qualified gfx942 wave64 hardware can reuse decoded weights across four complete prompt rows for large prefill shapes. Keep original packed bytes, FP32 accumulation order, and the stock path for short prompts, incomplete tiles, and other dtypes/formats/devices.
+- Dense FP32 Q6_K projections can use the same tiling on qualified gfx942 wave64 hardware for large prefills with deep, narrow projections; preserve canonical Q6_K block decoding and the stock path elsewhere.
 - The EP may select graph regions and rewrite, fuse, lower, or compile them in its claim/compile path rather than interpret them op by op. Reuse shared IR/optimizer mechanisms for common patterns; keep provider-specific optimizations out of the generic runtime.
 - Where applicable, the EP chooses physical KV layout and storage and schedules updates internally. Preserve observable ONNX semantics and declared state, device, and ABI contracts: physical capacity must not change logical KV extents or token visibility under masking.
 
