@@ -3239,6 +3239,7 @@ name = "nxrt-mobius"
 version = "0.1.0-dev.8"
 dependencies = [
  "half",
+ "nxrt-ep-ane",
  "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-qnn",

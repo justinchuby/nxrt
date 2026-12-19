@@ -2206,3 +2206,101 @@ fn dual_modality_dynamic_feature_splice_preserves_order_and_decode_zero_copy() {
     assert_eq!(out_dec[1].to_vec_i64(), vec![8]);
     assert_eq!(out_dec[2].to_vec_i64(), vec![9]);
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "set NXRT_ANE_MMPROJ to original vision GGUF paths separated by colons"]
+fn original_vision_ane_matches_native_cpu() {
+    use nxrt_ep_ane::prefill::{MixedPrecisionProvider, Profile};
+    use std::{num::NonZeroUsize, time::Instant};
+    let paths = std::env::var_os("NXRT_ANE_MMPROJ").expect("provide vision GGUF paths");
+    for path in std::env::split_paths(&paths) {
+        let path = path.canonicalize().unwrap();
+        let policy = Arc::new(Mapping);
+        let source = OpenedWeightSource::open_confined(
+            path.parent().unwrap(),
+            path.file_name().unwrap(),
+            "vision.gguf",
+        )
+        .unwrap()
+        .admit_and_map(policy.clone(), || Ok(()))
+        .unwrap();
+        let built = clip::build(
+            &source.gguf_index().unwrap(),
+            original_omni_vision_options(),
+        )
+        .unwrap();
+        let size = built.image.image_size;
+        let pixels: Vec<_> = (0..3 * size * size)
+            .map(|i| (i % 13) as f32 * 0.05 - 0.3)
+            .collect();
+        let input = Tensor::from_f32(&[1, 3, size, size], &pixels).unwrap();
+        let builder = || {
+            InferenceSession::builder()
+                .model_graph_with_keyed_weights(
+                    built.model.artifact.graph.clone(),
+                    vec![KeyedWeightFile::gguf_source(source.clone())],
+                )
+                .external_weight_mapping_admission(policy.clone())
+        };
+        let reference = builder()
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap()
+            .run(&[("pixel_values", &input)])
+            .unwrap();
+        let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
+        let ep = MixedPrecisionProvider::new(
+            cpu,
+            Profile {
+                tile_rows: NonZeroUsize::new(768).unwrap(),
+                exact_prefill: None,
+                min_rows: NonZeroUsize::new(2).unwrap(),
+                linear_prefill: true,
+                host_gflops: 500.,
+                host_multi_gflops: 1000.,
+                host_gemv_gflops: 60.,
+                ane_gflops: 5000.,
+                ane_gemv_gflops: 250.,
+                dispatch_us: 160.,
+                staging_gb_s: 20.,
+                max_program_bytes: 128 << 20,
+            },
+        )
+        .unwrap();
+        let counters = ep.counters();
+        let mut session = builder().execution_provider(Arc::new(ep)).build().unwrap();
+        let expected = reference[0].to_vec_f32();
+        for run in 0..4 {
+            let start = Instant::now();
+            let out = session.run(&[("pixel_values", &input)]).unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(out[0].shape, reference[0].shape);
+            let actual = out[0].to_vec_f32();
+            let dot = |a: &[f32], b: &[f32]| {
+                a.iter()
+                    .zip(b)
+                    .map(|(&x, &y)| f64::from(x) * f64::from(y))
+                    .sum::<f64>()
+            };
+            let cosine = dot(&actual, &expected)
+                / (dot(&actual, &actual) * dot(&expected, &expected)).sqrt();
+            let relative = ((dot(&actual, &actual) + dot(&expected, &expected)
+                - 2. * dot(&actual, &expected))
+                / dot(&expected, &expected))
+            .max(0.)
+            .sqrt();
+            eprintln!(
+                "{size}px run {run} {elapsed:?} cosine={cosine} relative_l2={relative} cumulative programs/calls/rows={:?} attention={} staged_bytes={}",
+                counters.snapshot(),
+                counters.attention_calls(),
+                counters.staged_bytes()
+            );
+            assert!(
+                cosine > 0.998 && relative < 0.05,
+                "{path:?} run {run}: cosine {cosine} relative L2 {relative}"
+            );
+            assert!(counters.snapshot().1 > 0, "no ANE work on {path:?}");
+        }
+    }
+}

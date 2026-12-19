@@ -4,6 +4,8 @@ use nxrt_ir::{ValueId, WeightRef, as_static_shape};
 use std::collections::HashMap;
 
 mod group_normalization;
+mod transformer;
+pub(super) use transformer::{Activation, Mask, attention};
 mod tree;
 
 pub(super) struct Plan {
@@ -320,7 +322,11 @@ pub(super) fn op(
     // The FP16 schemas lowered below do not change between their most recent
     // revisions and opset 29. Do not equate the model import with a new schema.
     let compatible = (7..13).contains(&version) && stable_since_seven(n);
-    if !n.is_default_domain() || !(compatible || (13..=29).contains(&version)) {
+    if !n.is_default_domain()
+        || !n.overload.is_empty()
+        || n.has_runtime_artifact()
+        || !(compatible || (13..=29).contains(&version))
+    {
         return Err(unsupported());
     }
     let only = |names: &[&str]| n.attributes.keys().all(|s| names.contains(&s.as_str()));
@@ -329,6 +335,38 @@ pub(super) fn op(
             .map_or(Ok(-1), |a| a.as_int().ok_or_else(unsupported))
     };
     match (n.op_type.as_str(), args) {
+        ("Gelu", [x]) if version >= 20 && only(&["approximate"]) => {
+            let mode = match n.attr("approximate").map(|a| a.as_str()) {
+                None | Some(Some("none")) => Activation::Gelu,
+                Some(Some("tanh")) => Activation::GeluTanh,
+                _ => return Err(unsupported()),
+            };
+            mode.apply(b, x)
+        }
+        ("Attention", [q, k, v]) if version >= 23 && only(&["is_causal", "scale"]) => {
+            let causal = match n.attr("is_causal").map(|a| a.as_int()) {
+                None | Some(Some(0)) => false,
+                Some(Some(1)) => true,
+                _ => return Err(unsupported()),
+            };
+            let scale = n
+                .attr("scale")
+                .map(|a| a.as_float().ok_or_else(unsupported))
+                .transpose()?;
+            return attention(
+                b,
+                q,
+                k,
+                v,
+                scale,
+                if causal {
+                    transformer::Mask::Causal
+                } else {
+                    transformer::Mask::None
+                },
+            );
+        }
+        ("Tanh", [x]) if only(&[]) => b.tanh(x),
         ("GroupNormalization", _) => return group_normalization::lower(b, n, version, args),
         ("Conv", [x, w, rest @ ..]) if rest.len() <= 1 => {
             return convolution(b, n, x, w, rest.first(), materialize);
@@ -388,7 +426,7 @@ pub(super) fn op(
                 && only(&["alpha"])
                 && n.attr("alpha").is_none_or(|a| a.as_float() == Some(1.0)) =>
         {
-            b.sigmoid(x).and_then(|gate| b.multiplication(x, &gate))
+            Activation::Silu.apply(b, x)
         }
         ("Softmax", [x]) if only(&["axis"]) => b.soft_max(x, axis()?),
         ("Transpose", [x]) if only(&["perm"]) => {

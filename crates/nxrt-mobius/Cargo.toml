@@ -22,6 +22,9 @@ thiserror = { workspace = true }
 [features]
 opset-e2e-cuda = ["nxrt-session/cuda"]
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
+nxrt-ep-ane = { path = "../nxrt-ep-ane" }
+
 [dev-dependencies]
 onnx-std = { workspace = true }
 nxrt-ep-api = { workspace = true }

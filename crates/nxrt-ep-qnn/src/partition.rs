@@ -13,8 +13,8 @@ use crate::ffi::{
 };
 use crate::kernel::QnnCompiledGraphKernel;
 use crate::lowering::{
-    LoweredTensor, LoweredUnit, OwnedQnnOpConfig, lower_graph_candidates, onnx_to_qnn_dtype,
-    read_initializer_bytes, require_static_dims,
+    LoweredTensor, LoweredUnit, OwnedQnnOpConfig, lower_graph_candidates_in_order,
+    onnx_to_qnn_dtype, read_initializer_bytes, require_static_dims,
 };
 use crate::shared_context::{IoTensorSpec, OwnedQnnTensor, QnnSharedContext, QuantEncoding};
 
@@ -29,7 +29,7 @@ pub struct QnnPartition {
     pub node_ids: Vec<NodeId>,
     /// Ordered lowered units inside this partition.
     pub units: Vec<LoweredUnit>,
-    /// Runtime (non-initializer) boundary input `ValueId`s in deterministic order.
+    /// Runtime boundary input `ValueId`s in deterministic order.
     pub input_values: Vec<ValueId>,
     /// Boundary output `ValueId`s (consumed outside the partition or graph outputs).
     pub output_values: Vec<ValueId>,
@@ -46,9 +46,9 @@ pub fn partition_graph(
     allow_partial: bool,
 ) -> Result<Vec<QnnPartition>> {
     let runtime = shared_context.runtime();
-    let mut candidates = lower_graph_candidates(runtime, graph, resolver);
+    let captures = graph.captured_inputs_by_node();
     let topo = graph
-        .topological_order()
+        .topological_order_with_captured_inputs(&captures)
         .map_err(|err| QnnError::InvalidConfig {
             field: "graph",
             reason: format!("graph is not a valid DAG: {err}"),
@@ -58,6 +58,8 @@ pub fn partition_graph(
         .copied()
         .filter(|&id| is_executor_map(graph.node(id)))
         .collect();
+    let mut candidates =
+        lower_graph_candidates_in_order(runtime, graph, resolver, &topo, &captures);
 
     // Map each consumed ONNX node -> its owning unit index.
     let mut accepted_units: Vec<LoweredUnit> = Vec::new();
@@ -124,6 +126,7 @@ pub fn partition_graph(
         return Ok(Vec::new());
     }
 
+    let boundary = BoundaryIndex::new(graph, &captures);
     let mut remaining: Vec<usize> = accepted_units
         .iter()
         .map(|unit| unit.consumed_nodes.len())
@@ -143,7 +146,7 @@ pub fn partition_graph(
                 ordered_units.push(units[uid].take().expect("emit each lowered unit once"));
             }
         }
-        let partition = build_partition(graph, topo, ordered_units);
+        let partition = build_partition(graph, &boundary, topo, ordered_units);
         return Ok(vec![partition]);
     }
 
@@ -159,6 +162,7 @@ pub fn partition_graph(
         let node = graph.node(nid);
         let max_pred_epoch = node
             .input_values()
+            .chain(captures.get(&nid).into_iter().flatten().copied())
             .filter_map(|vid| graph.value(vid).producer())
             .filter_map(|pid| node_epoch.get(&pid).copied())
             .max()
@@ -218,18 +222,50 @@ pub fn partition_graph(
         .into_iter()
         .map(|ep| {
             let (node_ids, units) = by_epoch.remove(&ep).unwrap();
-            build_partition(graph, node_ids, units)
+            build_partition(graph, &boundary, node_ids, units)
         })
         .collect();
     Ok(partitions)
 }
 
-fn build_partition(graph: &Graph, node_ids: Vec<NodeId>, units: Vec<LoweredUnit>) -> QnnPartition {
+struct BoundaryIndex {
+    input_order: HashMap<ValueId, usize>,
+    output_order: HashMap<ValueId, usize>,
+    capture_consumers: HashMap<ValueId, Vec<NodeId>>,
+}
+
+impl BoundaryIndex {
+    fn new(graph: &Graph, captures: &HashMap<NodeId, Vec<ValueId>>) -> Self {
+        let order = |values: &[ValueId]| {
+            let mut ranks = HashMap::with_capacity(values.len());
+            for (position, &value) in values.iter().enumerate() {
+                ranks.entry(value).or_insert(position);
+            }
+            ranks
+        };
+        let mut capture_consumers: HashMap<ValueId, Vec<NodeId>> = HashMap::new();
+        for (&owner, values) in captures {
+            for &value in values {
+                capture_consumers.entry(value).or_default().push(owner);
+            }
+        }
+        Self {
+            input_order: order(graph.inputs()),
+            output_order: order(graph.outputs()),
+            capture_consumers,
+        }
+    }
+}
+
+fn build_partition(
+    graph: &Graph,
+    boundary: &BoundaryIndex,
+    node_ids: Vec<NodeId>,
+    units: Vec<LoweredUnit>,
+) -> QnnPartition {
     let member_set: HashSet<NodeId> = node_ids.iter().copied().collect();
-    let graph_outputs: HashSet<ValueId> = graph.outputs().iter().copied().collect();
 
     let mut input_values = Vec::new();
-    let mut seen_inputs = HashSet::new();
     let mut output_values = Vec::new();
     let mut seen_outputs = HashSet::new();
 
@@ -254,62 +290,49 @@ fn build_partition(graph: &Graph, node_ids: Vec<NodeId>, units: Vec<LoweredUnit>
         }
     }
 
-    for &gin in graph.inputs() {
-        if referenced_onnx_inputs.contains(&gin)
-            && !produced_inside.contains(&gin)
-            && !graph.initializers().contains_key(&gin)
-            && seen_inputs.insert(gin)
-        {
-            input_values.push(gin);
-        }
-    }
     for &nid in &node_ids {
         for vid in graph.node(nid).input_values() {
-            if referenced_onnx_inputs.contains(&vid)
+            if referenced_onnx_inputs.remove(&vid)
                 && !produced_inside.contains(&vid)
-                && !graph.initializers().contains_key(&vid)
-                && seen_inputs.insert(vid)
+                && !graph.is_constant_initializer(vid)
             {
                 input_values.push(vid);
             }
         }
     }
 
-    // Collect lexical captures by nodes outside this partition so captured values are
-    // exported across the partition boundary instead of being dropped.
-    let externally_captured: HashSet<ValueId> = graph
-        .captured_inputs_by_node()
-        .into_iter()
-        .filter(|(nid, _)| !member_set.contains(nid))
-        .flat_map(|(_, vids)| vids)
-        .collect();
-
-    // Collect boundary outputs (preserving graph output order first when possible).
-    let is_boundary_output = |vid: ValueId| -> bool {
-        if !produced_inside.contains(&vid) {
-            return false;
-        }
-        if graph_outputs.contains(&vid) || externally_captured.contains(&vid) {
-            return true;
-        }
-        graph
-            .consumers(vid)
-            .iter()
-            .any(|cid| !member_set.contains(cid))
-    };
-
-    for &gout in graph.outputs() {
-        if is_boundary_output(gout) && seen_outputs.insert(gout) {
-            output_values.push(gout);
+    // A lowered unit can read a graph input via a fused-away adapter.
+    for &vid in &referenced_onnx_inputs {
+        if boundary.input_order.contains_key(&vid)
+            && !produced_inside.contains(&vid)
+            && !graph.is_constant_initializer(vid)
+        {
+            input_values.push(vid);
         }
     }
+    input_values.sort_by_key(|vid| boundary.input_order.get(vid).copied().unwrap_or(usize::MAX));
+
     for &nid in &node_ids {
         for vid in graph.node(nid).output_values() {
-            if is_boundary_output(vid) && seen_outputs.insert(vid) {
+            if (boundary.output_order.contains_key(&vid)
+                || graph
+                    .consumers(vid)
+                    .iter()
+                    .chain(boundary.capture_consumers.get(&vid).into_iter().flatten())
+                    .any(|cid| !member_set.contains(cid)))
+                && seen_outputs.insert(vid)
+            {
                 output_values.push(vid);
             }
         }
     }
+    output_values.sort_by_key(|vid| {
+        boundary
+            .output_order
+            .get(vid)
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
 
     QnnPartition {
         node_ids,
@@ -360,8 +383,6 @@ pub fn compile_partition(
         entry: "graphFinalize",
     })?;
 
-    let graph_handle: Qnn_GraphHandle_t = shared_context.create_graph(&graph_name)?;
-
     let boundary_inputs: HashSet<ValueId> = partition.input_values.iter().copied().collect();
     let boundary_outputs: HashSet<ValueId> = partition.output_values.iter().copied().collect();
 
@@ -369,7 +390,7 @@ pub fn compile_partition(
     // values keep their fixed-point QNN dtype + encoding). Reject partitions where two
     // consumers require incompatible `(data_type, QuantEncoding)` descriptors for the same
     // ONNX value instead of silently substituting the first encoding.
-    let mut onnx_value_specs: HashMap<ValueId, (Qnn_DataType_t, Vec<u32>, QuantEncoding)> =
+    let mut onnx_value_specs: HashMap<ValueId, (Qnn_DataType_t, &[u32], &QuantEncoding)> =
         HashMap::new();
     for unit in &partition.units {
         for op in &unit.ops {
@@ -382,7 +403,10 @@ pub fn compile_partition(
                 } = t
                 {
                     if let Some((prev_dt, prev_dims, prev_quant)) = onnx_value_specs.get(value_id) {
-                        if *prev_dt != *data_type || prev_dims != dims || *prev_quant != *quant {
+                        if *prev_dt != *data_type
+                            || *prev_dims != dims.as_slice()
+                            || *prev_quant != quant
+                        {
                             return Err(QnnError::UnsupportedOp {
                                 backend,
                                 node: op.name.clone(),
@@ -395,14 +419,14 @@ pub fn compile_partition(
                             });
                         }
                     } else {
-                        onnx_value_specs
-                            .insert(*value_id, (*data_type, dims.clone(), quant.clone()));
+                        onnx_value_specs.insert(*value_id, (*data_type, dims, quant));
                     }
                 }
             }
         }
     }
 
+    let graph_handle: Qnn_GraphHandle_t = shared_context.create_graph(&graph_name)?;
     let mut onnx_tensors: HashMap<ValueId, CreatedTensorRef> = HashMap::new();
     let mut internal_tensors: HashMap<String, CreatedTensorRef> = HashMap::new();
     let mut graph_local_weights: HashMap<crate::shared_context::WeightId, CreatedTensorRef> =
@@ -423,7 +447,7 @@ pub fn compile_partition(
             .clone()
             .unwrap_or_else(|| format!("in_{slot}_v{}", vid.0));
         let (qnn_dt, dims, quant) = match onnx_value_specs.get(&vid) {
-            Some(spec) => spec.clone(),
+            Some(&(data_type, dims, quant)) => (data_type, dims.to_vec(), quant.clone()),
             None => (
                 onnx_to_qnn_dtype(val.dtype()).ok_or_else(|| QnnError::InvalidConfig {
                     field: "input.dtype",
@@ -485,7 +509,7 @@ pub fn compile_partition(
             .clone()
             .unwrap_or_else(|| format!("out_{slot}_v{}", vid.0));
         let (qnn_dt, dims, quant) = match onnx_value_specs.get(&vid) {
-            Some(spec) => spec.clone(),
+            Some(&(data_type, dims, quant)) => (data_type, dims.to_vec(), quant.clone()),
             None => (
                 onnx_to_qnn_dtype(val.dtype()).ok_or_else(|| QnnError::InvalidConfig {
                     field: "output.dtype",
@@ -881,5 +905,155 @@ pub fn compile_partition(
             io_inputs,
             io_outputs,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{QnnConfig, mock::mock_runtime};
+    use nxrt_ir::{DataType, Node, TensorData, WeightRef, static_shape};
+
+    fn f32_value(graph: &mut Graph, name: &str) -> ValueId {
+        graph.create_named_value(name, DataType::Float32, static_shape([2]))
+    }
+
+    #[test]
+    fn boundary_planning_splits_at_lexical_fallback_and_keeps_output_order() {
+        let mut graph = Graph::new();
+        graph.ensure_opset_import("", 21);
+        let x = f32_value(&mut graph, "x");
+        let y = f32_value(&mut graph, "y");
+        let capture = f32_value(&mut graph, "capture");
+        let visible = f32_value(&mut graph, "visible");
+        let control = graph.create_named_value("control", DataType::Bool, static_shape([]));
+        let cpu_value = f32_value(&mut graph, "cpu_value");
+        let joined = f32_value(&mut graph, "joined");
+        let last = f32_value(&mut graph, "last");
+        let fallback = graph.insert_node(Node::new(
+            NodeId(0),
+            "If",
+            vec![Some(control)],
+            vec![cpu_value],
+        ));
+        let first = graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(x), Some(cpu_value)],
+            vec![capture],
+        ));
+        let export = graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(capture), Some(y)],
+            vec![visible],
+        ));
+        let owner = graph.insert_node(Node::new(
+            NodeId(0),
+            "If",
+            vec![Some(control)],
+            vec![joined],
+        ));
+        let tail = graph.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(joined), Some(x)],
+            vec![last],
+        ));
+        for (node, captured_name) in [(fallback, "x"), (owner, "capture")] {
+            let mut branch = Graph::new();
+            let captured = f32_value(&mut branch, captured_name);
+            let branch_out = f32_value(&mut branch, "branch_out");
+            branch.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(captured)],
+                vec![branch_out],
+            ));
+            branch.set_outputs(vec![branch_out]);
+            graph.set_subgraph(node, "then_branch", branch.clone());
+            graph.set_subgraph(node, "else_branch", branch);
+        }
+        graph.set_inputs(vec![y, x, control]);
+        graph.set_outputs(vec![last, visible]);
+
+        let (runtime, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let context = QnnSharedContext::new(runtime).unwrap();
+        let parts = partition_graph(&context, &graph, None, true).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].node_ids, [first, export]);
+        assert_eq!(parts[0].input_values, [y, x, cpu_value]);
+        assert_eq!(parts[0].output_values, [visible, capture]);
+        assert_eq!(parts[1].node_ids, [tail]);
+        assert_eq!(parts[1].input_values, [x, joined]);
+        assert_eq!(parts[1].output_values, [last]);
+    }
+
+    #[test]
+    fn boundary_planning_distinguishes_caller_default_from_legacy_weight() {
+        let mut graph = Graph::new();
+        graph.ensure_opset_import("", 21);
+        let x = f32_value(&mut graph, "x");
+        let w = f32_value(&mut graph, "weight");
+        let y = f32_value(&mut graph, "y");
+        graph.set_initializer(
+            w,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![2],
+                [1.0_f32, 2.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            ))),
+        );
+        graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(w)], vec![y]));
+        graph.set_inputs(vec![w, x]);
+        graph.set_outputs(vec![y]);
+        for (version, expected_ports, static_weights) in [(3, vec![x], 1), (9, vec![w, x], 0)] {
+            graph.ir_version = Some(version);
+            let (runtime, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+            let context = QnnSharedContext::new(runtime).unwrap();
+            let parts = partition_graph(&context, &graph, None, false).unwrap();
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].input_values, expected_ports);
+            let kernel =
+                compile_partition(&context, &graph, None, &parts[0], "defaults".into()).unwrap();
+            assert_eq!(kernel.input_specs().len(), expected_ports.len());
+            assert_eq!(context.stats().unique_weights, static_weights);
+        }
+    }
+
+    #[test]
+    fn boundary_planning_rejects_conflicting_encodings_before_driver_graph_create() {
+        let mut graph = Graph::new();
+        graph.ensure_opset_import("", 21);
+        let x = f32_value(&mut graph, "x");
+        let y = f32_value(&mut graph, "y");
+        graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(x)], vec![y]));
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let (runtime, telemetry) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let context = QnnSharedContext::new(runtime).unwrap();
+        let mut valid = partition_graph(&context, &graph, None, false)
+            .unwrap()
+            .remove(0);
+        let original = valid.units[0].ops[0].inputs[0].clone();
+        let mut conflict = original.clone();
+        let LoweredTensor::OnnxValue { quant, .. } = &mut conflict else {
+            unreachable!()
+        };
+        *quant = QuantEncoding::ScaleOffset {
+            scale: 0.5,
+            offset: 0,
+        };
+        valid.units[0].ops[0].inputs.push(conflict);
+        let err =
+            compile_partition(&context, &graph, None, &valid, "preflight".into()).unwrap_err();
+        assert!(err.to_string().contains("conflicting QNN tensor encodings"));
+        assert_eq!(telemetry.lock().unwrap().htp_opt_level_seen, None);
+        valid.units[0].ops[0].inputs = vec![original];
+        compile_partition(&context, &graph, None, &valid, "preflight".into()).unwrap();
+        assert!(telemetry.lock().unwrap().htp_opt_level_seen.is_some());
     }
 }

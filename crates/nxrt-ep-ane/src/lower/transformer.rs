@@ -1,0 +1,157 @@
+//! Keep attention scores and pointwise projection epilogues inside one MIL program.
+use super::*;
+
+#[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
+pub(crate) enum Activation {
+    Gelu,
+    GeluTanh,
+    Silu,
+}
+
+impl Activation {
+    pub(crate) fn apply(
+        self,
+        b: &Builder,
+        x: &Tensor,
+    ) -> std::result::Result<Tensor, ane::GraphError> {
+        match self {
+            // The built-in GELU showed ~0.006 absolute error on small inputs.
+            // Keep the requested formula inside the projection.
+            Self::Gelu | Self::GeluTanh => {
+                let gate = if self == Self::Gelu {
+                    let u =
+                        b.multiplication(x, &b.constant(&[std::f32::consts::FRAC_1_SQRT_2], [1])?)?;
+                    b.erf(&u)?
+                } else {
+                    let x2 = b.multiplication(x, x)?;
+                    let z = b.multiplication(&x2, &b.constant(&[0.044715], [1])?)?;
+                    let z = b.addition(&z, &b.constant(&[1.], [1])?)?;
+                    b.scaled_tanh(
+                        &b.multiplication(x, &z)?,
+                        1.,
+                        (2. / std::f32::consts::PI).sqrt(),
+                    )?
+                };
+                let gate = b.addition(&gate, &b.constant(&[1.], [1])?)?;
+                b.multiplication(&b.multiplication(x, &b.constant(&[0.5], [1])?)?, &gate)
+            }
+            Self::Silu => {
+                let half = b.constant(&[0.5], [1])?;
+                let gate = b.addition(&b.scaled_tanh(x, 0.5, 0.5)?, &half)?;
+                b.multiplication(x, &gate)
+            }
+        }
+    }
+}
+
+pub(crate) enum Mask<'a> {
+    None,
+    Causal,
+    // Numeric visibility, one for an allowed key. The caller checks that
+    // every query has a visible key before dispatching this specialization.
+    Visible(&'a Tensor),
+}
+
+pub(crate) fn attention(
+    b: &Builder,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: Option<f32>,
+    mask: Mask<'_>,
+) -> Result<Tensor> {
+    let invalid = || {
+        error(
+            "ANE Attention needs nonempty [batch, heads, sequence, width] Q/K/V, matching batch and KV geometry, integral head groups and a finite positive FP16 scale. Use the host path for other layouts",
+        )
+    };
+    let ([batch, h, s, d], [kb, kh, t, kd], [vb, vh, vt, vd]) = (q.shape(), k.shape(), v.shape())
+    else {
+        return Err(invalid());
+    };
+    let (batch, h, s, d, kh, t, vd) = (*batch, *h, *s, *d, *kh, *t, *vd);
+    let scale = scale.unwrap_or_else(|| 1. / (d as f32).sqrt());
+    if batch != *kb
+        || batch != *vb
+        || d != *kd
+        || kh != *vh
+        || t != *vt
+        || kh == 0
+        || !h.is_multiple_of(kh)
+        || !(0.0..=65504.).contains(&scale)
+        || half::f16::from_f32(scale) == half::f16::ZERO
+        || [batch, h, s, d, kh, t, vd].contains(&0)
+    {
+        return Err(invalid());
+    }
+    let rows = s
+        .checked_mul(h / kh)
+        .filter(|&x| x <= i32::MAX as usize)
+        .ok_or_else(invalid)?;
+    let build = || -> std::result::Result<_, ane::GraphError> {
+        // Fold query groups into rows. KV is never expanded or tiled across heads.
+        let q = b.reshape(q, [batch, kh, rows, d])?;
+        // Split the scale to limit score overflow. A power-of-two factor
+        // preserves the query mantissa and rounds only the key multiplier.
+        let q_scale = 2f32.powi((0.5 * scale.log2()).round() as i32);
+        let q = b.multiplication(&q, &b.constant(&[q_scale], [1])?)?;
+        let k = b.multiplication(k, &b.constant(&[scale / q_scale], [1])?)?;
+        let scores = b.matrix_multiplication(&q, &k, false, true)?;
+        let scores = b.reshape(&scores, [batch, h, s, t])?;
+        let scores = match mask {
+            Mask::None => scores,
+            Mask::Causal => {
+                let positions: Vec<_> = (0..s).map(|i| i as f32).collect();
+                let x = b.constant(&positions, [s, 1])?;
+                let y = b.constant(&positions, [1, t])?;
+                b.select(
+                    &b.greater_than_or_equal_to(&x, &y)?,
+                    &scores,
+                    &b.constant(&[f32::NEG_INFINITY], [1])?,
+                )?
+            }
+            Mask::Visible(m) => b.select(
+                &b.greater_than(m, &b.constant(&[0.], [1])?)?,
+                &scores,
+                &b.constant(&[f32::NEG_INFINITY], [1])?,
+            )?,
+        };
+        let weights = b.soft_max(&scores, -1)?;
+        let weights = b.reshape(&weights, [batch, kh, rows, t])?;
+        let out = b.matrix_multiplication(&weights, v, false, false)?;
+        b.reshape(&out, [batch, h, s, vd])
+    };
+    // Square, cache-free causal attention has the same diagonal on all
+    // supported revisions. Integer positions must remain distinct in half.
+    if matches!(mask, Mask::Causal) && (s != t || s > 2049) {
+        return Err(error(
+            "causal ANE Attention requires equal query and key lengths up to 2049. Use host attention for offset masks or longer sequences",
+        ));
+    }
+    build().map_err(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ir::{Attribute, NodeId};
+    #[test]
+    fn decline_invalid_attention_and_gelu_signatures() {
+        let b = Builder::new();
+        let q = b.placeholder([1, 4, 16, 32], Float16).unwrap();
+        let k = b.placeholder([1, 3, 16, 32], Float16).unwrap();
+        let mut a = Node::new(NodeId(0), "Attention", vec![], vec![]);
+        assert!(op(&b, &a, 22, &[q, q, q], false).is_err());
+        assert!(op(&b, &a, 23, &[q, k, k], false).is_err());
+        assert!(op(&b, &a, 23, &[q, q, q, q], false).is_err());
+        assert!(op(&b, &a, 23, &[q, q, q], false).is_ok());
+        a.attributes.insert("softcap".into(), Attribute::Float(1.));
+        assert!(op(&b, &a, 23, &[q, q, q], false).is_err());
+        let mut g = Node::new(NodeId(1), "Gelu", vec![], vec![]);
+        assert!(op(&b, &g, 19, &[q], false).is_err());
+        assert!(op(&b, &g, 20, &[q], false).is_ok());
+        g.attributes
+            .insert("approximate".into(), Attribute::String(b"approx".to_vec()));
+        assert!(op(&b, &g, 20, &[q], false).is_err());
+    }
+}

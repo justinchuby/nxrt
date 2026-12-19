@@ -73,6 +73,7 @@ pub struct AmdGpuExecutionProvider {
     tree_double_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_half_module: OnceLock<Result<Arc<HipKernel>>>,
     pointwise_module: OnceLock<Result<Arc<HipKernel>>>,
+    pointwise_math_module: OnceLock<Result<Arc<HipKernel>>>,
     softmax_module: OnceLock<Result<Arc<HipKernel>>>,
     argmax_module: OnceLock<Result<Arc<HipKernel>>>,
 }
@@ -117,6 +118,7 @@ impl AmdGpuExecutionProvider {
             tree_double_module: OnceLock::new(),
             tree_half_module: OnceLock::new(),
             pointwise_module: OnceLock::new(),
+            pointwise_math_module: OnceLock::new(),
             softmax_module: OnceLock::new(),
             argmax_module: OnceLock::new(),
         })
@@ -740,13 +742,15 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             )?));
         }
         if pointwise::matches(node) {
+            let op = pointwise::Op::parse(node, opset)?;
+            let module = op.module();
+            let cache = match module {
+                pointwise::Module::Arithmetic => &self.pointwise_module,
+                pointwise::Module::DeviceMath => &self.pointwise_math_module,
+            };
             return Ok(Box::new(pointwise::Pointwise {
-                op: pointwise::Op::parse(node, opset)?,
-                kernel: self.hip_kernel(
-                    &self.pointwise_module,
-                    &pointwise::SOURCE,
-                    c"pointwise",
-                )?,
+                op,
+                kernel: self.hip_kernel(cache, module.source(), module.entrypoint())?,
                 device: self.device,
             }));
         }

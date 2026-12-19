@@ -216,6 +216,9 @@ impl Profile {
 
 impl Region {
     pub(super) fn from_graph(g: &Graph, node: &Node, rows: usize) -> Option<Self> {
+        if let Some(pair) = node.runtime_artifact::<chain::Pair>() {
+            return (rows == pair.region.rows).then(|| pair.region.clone());
+        }
         let depth = if node.op_type == nxrt_ir::packed_matmul::HALF_OP {
             Self::half_shape(node)?[1]
         } else {
@@ -791,6 +794,90 @@ mod tests {
     }
 
     #[test]
+    fn projection_pair_requires_private_static_activated_input() {
+        let profile = Profile {
+            linear_prefill: true,
+            host_gflops: 50.,
+            ..super::super::tests::profile()
+        };
+        for (visible, activated, budget) in [
+            (true, true, true),
+            (false, false, true),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            let (mut g, up) = linear_graph();
+            bind_linear(&mut g, up);
+            g.add_input(g.node(up).inputs()[0].unwrap());
+            let mid = g.node(up).outputs()[0].unwrap();
+            if visible {
+                g.add_output(mid);
+            }
+            if activated {
+                g.node_mut(up)
+                    .attributes_mut()
+                    .insert("epilogue".into(), Attribute::String(b"gelu_erf".to_vec()));
+            }
+            let (other, down) = half_graph();
+            let mut node = other.node(down).clone();
+            let w = g.create_named_value(
+                "down",
+                DataType::Float16,
+                nxrt_ir::static_shape([512, 1024]),
+            );
+            let y = g.create_named_value("z", DataType::Float32, nxrt_ir::static_shape([128, 512]));
+            node.set_inputs(vec![Some(mid), Some(w)]);
+            node.set_outputs(vec![Some(y)]);
+            let down = g.insert_node(node);
+            bind_half(&mut g, down);
+            g.add_output(y);
+            let mut p = profile;
+            if !budget {
+                p.max_program_bytes = 2 * 1024 * 1024;
+            }
+            chain::Fuse(p)
+                .run(&mut g, &nxrt_ir::graph_rewrite::PassContext::new())
+                .unwrap();
+            if visible || !activated || !budget {
+                assert_eq!(g.num_nodes(), 2);
+            } else {
+                assert_eq!(g.num_nodes(), 1);
+                assert!(g.owns_required_runtime_artifact(g.node(up)));
+                let region = Region::from_graph(&g, g.node(up), 128).unwrap();
+                assert_eq!(
+                    (region.k, region.n, region.parameters()),
+                    (1024, 512, 1024 * 1536)
+                );
+                assert!(Region::from_graph(&g, g.node(up), 127).is_none());
+                assert_eq!(g.node(up).outputs(), [Some(y)]);
+            }
+        }
+    }
+
+    #[test]
+    fn packed_epilogues_are_distinct_programs() {
+        use crate::lower::Activation;
+        let (mut g, id) = linear_graph();
+        bind_linear(&mut g, id);
+        let mut n = g.node(id).clone();
+        for (name, expected) in [
+            ("gelu_tanh", Activation::GeluTanh),
+            ("gelu_erf", Activation::Gelu),
+            ("silu", Activation::Silu),
+        ] {
+            n.attributes.insert(
+                "epilogue".into(),
+                Attribute::String(name.as_bytes().to_vec()),
+            );
+            let r = Region::from_graph(&g, &n, 128).unwrap();
+            assert!(matches!(r.op, Operation::Activated{activation,..} if activation==expected));
+        }
+        n.attributes
+            .insert("epilogue".into(), Attribute::String(b"unknown".to_vec()));
+        assert!(Region::from_graph(&g, &n, 128).is_none());
+    }
+
+    #[test]
     fn biased_linear_prefill_preserves_bias_and_declines_other_arithmetic() -> Result<()> {
         let (mut g, id) = linear_graph();
         bind_linear(&mut g, id);
@@ -820,7 +907,11 @@ mod tests {
         );
         op.attributes
             .insert("epilogue".into(), Attribute::String(b"gelu_tanh".to_vec()));
-        assert!(Region::from_graph(&g, &op, 128).is_none());
+        assert!(!p.candidate(&g, &op), "runtime bias cannot be captured");
+        assert!(matches!(
+            Region::from_graph(&g, &op, 128).unwrap().op,
+            Operation::Activated { bias: true, .. }
+        ));
         op.attributes.remove("epilogue");
         op.attributes
             .insert("block_layout_version".into(), Attribute::Int(2));

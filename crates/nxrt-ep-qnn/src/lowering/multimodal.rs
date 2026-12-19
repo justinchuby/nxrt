@@ -248,35 +248,54 @@ fn transpose_raw_bytes(
     if perm.len() != rank || elem_bytes == 0 {
         return None;
     }
-    let total_elems: usize = src_dims.iter().map(|&d| d as usize).product();
-    if src.len() != total_elems.checked_mul(elem_bytes)? {
-        return None;
-    }
-    let dst_dims: Vec<u32> = perm.iter().map(|&p| src_dims[p]).collect();
-    let mut src_strides = vec![1usize; rank];
-    for i in (0..rank.saturating_sub(1)).rev() {
-        src_strides[i] = src_strides[i + 1] * src_dims[i + 1] as usize;
-    }
-    let mut dst_strides = vec![1usize; rank];
-    for i in (0..rank.saturating_sub(1)).rev() {
-        dst_strides[i] = dst_strides[i + 1] * dst_dims[i + 1] as usize;
+    let mut seen = vec![false; rank];
+    let dst_dims: Vec<u32> = perm
+        .iter()
+        .map(|&p| {
+            let used = seen.get_mut(p)?;
+            (!std::mem::replace(used, true)).then(|| src_dims[p])
+        })
+        .collect::<Option<_>>()?;
+    if src_dims.contains(&0) {
+        return src.is_empty().then_some((dst_dims, Vec::new()));
     }
 
-    let mut dst = vec![0u8; src.len()];
-    let mut coords = vec![0usize; rank];
-    for dst_idx in 0..total_elems {
-        let mut rem = dst_idx;
-        for d in 0..rank {
-            coords[d] = rem / dst_strides[d];
-            rem %= dst_strides[d];
+    let mut src_strides = vec![0; rank];
+    let mut total_bytes = elem_bytes;
+    for (axis, &dim) in src_dims.iter().enumerate().rev() {
+        src_strides[axis] = total_bytes;
+        total_bytes = total_bytes.checked_mul(dim as usize)?;
+    }
+    if src.len() != total_bytes {
+        return None;
+    }
+
+    // Copy the longest contiguous suffix as a single byte run.
+    let mut run_bytes = elem_bytes;
+    let mut outer_rank = rank;
+    for axis in (0..rank).rev() {
+        if dst_dims[axis] != 1 && src_strides[perm[axis]] != run_bytes {
+            break;
         }
-        let mut src_idx = 0usize;
-        for d in 0..rank {
-            src_idx += coords[d] * src_strides[perm[d]];
+        run_bytes *= dst_dims[axis] as usize;
+        outer_rank = axis;
+    }
+
+    let mut dst = Vec::with_capacity(total_bytes);
+    let mut coords = vec![0usize; outer_rank];
+    let mut offset = 0;
+    for _ in 0..total_bytes / run_bytes {
+        dst.extend_from_slice(&src[offset..offset + run_bytes]);
+        for axis in (0..outer_rank).rev() {
+            let step = src_strides[perm[axis]];
+            if coords[axis] + 1 < dst_dims[axis] as usize {
+                coords[axis] += 1;
+                offset += step;
+                break;
+            }
+            offset -= coords[axis] * step;
+            coords[axis] = 0;
         }
-        let s_off = src_idx * elem_bytes;
-        let d_off = dst_idx * elem_bytes;
-        dst[d_off..d_off + elem_bytes].copy_from_slice(&src[s_off..s_off + elem_bytes]);
     }
     Some((dst_dims, dst))
 }
@@ -1987,4 +2006,45 @@ fn lower_constant_of_shape(
             outputs: vec![y],
         }],
     })
+}
+
+#[cfg(test)]
+mod transpose_tests {
+    use super::transpose_raw_bytes;
+
+    #[test]
+    fn weight_transpose_keeps_coefficient_bytes_in_conv_layout() {
+        let src: Vec<_> = (0..48_u16).flat_map(u16::to_le_bytes).collect();
+        let (shape, actual) = transpose_raw_bytes(&src, &[2, 3, 2, 4], &[2, 3, 1, 0], 2).unwrap();
+        let mut expected = Vec::new();
+        for h in 0..2 {
+            for w in 0..4 {
+                for input in 0..3 {
+                    for output in 0..2_u16 {
+                        expected.extend(((output * 3 + input) * 8 + h * 4 + w).to_le_bytes());
+                    }
+                }
+            }
+        }
+        assert_eq!(shape, [2, 4, 3, 2]);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn weight_transpose_copies_contiguous_runs_and_rejects_invalid_layout() {
+        let src: Vec<_> = (0..24).collect();
+        let (_, actual) = transpose_raw_bytes(&src, &[2, 3, 4, 1], &[1, 0, 3, 2], 1).unwrap();
+        let expected: Vec<_> = [0, 12, 4, 16, 8, 20]
+            .into_iter()
+            .flat_map(|offset| src[offset..offset + 4].iter().copied())
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            transpose_raw_bytes(&[], &[2, 0], &[1, 0], 1),
+            Some((vec![0, 2], vec![]))
+        );
+        assert!(transpose_raw_bytes(&src, &[2, 3, 4], &[0, 0, 2], 1).is_none());
+        assert!(transpose_raw_bytes(&src, &[2, 3, 4], &[0, 1, 3], 1).is_none());
+        assert!(transpose_raw_bytes(&src, &[u32::MAX; 3], &[0, 1, 2], 2).is_none());
+    }
 }
