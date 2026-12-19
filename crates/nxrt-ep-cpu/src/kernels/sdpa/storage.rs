@@ -807,14 +807,7 @@ fn run_group(
         for tile in (lo..hi).step_by(key_tile) {
             let width = key_tile.min(hi - tile);
             let keys = &mut keys[..width * head_size];
-            for token in 0..width {
-                t.k.read_row(
-                    batch,
-                    kv_head,
-                    tile + token,
-                    &mut keys[token * head_size..(token + 1) * head_size],
-                );
-            }
+            t.k.read_rows(batch, kv_head, tile, keys);
             round_compute(keys, t.compute_precision);
             if operand_scale != 1.0 {
                 for value in keys.iter_mut() {
@@ -928,20 +921,14 @@ fn run_group(
         for tile in (lo..hi).step_by(value_tile) {
             let width = value_tile.min(hi - tile);
             let values = &mut values[..width * v_head_size];
-            for token in 0..width {
-                t.v.read_row(
-                    batch,
-                    kv_head,
-                    tile + token,
-                    &mut values[token * v_head_size..(token + 1) * v_head_size],
-                );
-            }
+            t.v.read_rows(batch, kv_head, tile, values);
             round_compute(values, t.compute_precision);
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             if blas && (1..=i32::MAX as usize).contains(&v_head_size)
                 // The portable path skips zero probabilities, including for
                 // masked NaNs and infinities. BLAS would multiply them by zero.
-                && values.iter().all(|x| x.is_finite())
+                // Reduce the entire stripe so the compiler can vectorize the check.
+                && values.iter().fold(true, |finite, x| finite & x.is_finite())
             {
                 use super::apple_blas::*;
                 let base = (first - range.start) * v_head_size;

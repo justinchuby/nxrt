@@ -290,13 +290,13 @@ fn cast_to(
         return widen_float6(input, output);
     }
 
-    // Fast path first: both views row-major contiguous and non-overlapping.
+    // Stream disjoint contiguous runs straight into a dense output.
     // The generic path below costs an `elem_offset` dot product, a `next_index`
     // carry chain, a 16-byte `Num` pushed to a heap `Vec`, a per-element
     // `DataType` match and a per-element `Vec<u8>` extend -- about 9 ns per
     // element, which made `Cast` two orders of magnitude slower than ORT and
-    // dominated every mixed-precision graph. See `cast_contiguous`.
-    if cast_contiguous(input, output, to)? {
+    // dominated every mixed-precision graph. See `cast_dense_output`.
+    if cast_dense_output(input, output, to)? {
         return Ok(());
     }
 
@@ -893,7 +893,7 @@ fn encode_run<D: EncodeLane>(stage: &[Num], dst: &mut [MaybeUninit<u8>], n: usiz
     }
 }
 
-/// Contiguous, non-aliasing `Cast`. Returns `Ok(false)` when the layout or
+/// Dense-output, non-aliasing `Cast`. Returns `Ok(false)` when the layout or
 /// dtype pair is not eligible so the caller runs the generic strided path.
 ///
 /// Staging through a fixed-size `Num` batch keeps this at 13 + 13 = 26
@@ -902,8 +902,8 @@ fn encode_run<D: EncodeLane>(stage: &[Num], dst: &mut [MaybeUninit<u8>], n: usiz
 /// `DataType` match once per batch rather than once per element. The small
 /// float-to-float family bypasses staging with fused loops. The remaining
 /// staging buffer is 16 KiB and L1-resident.
-fn cast_contiguous(input: &TensorView, output: &mut TensorMut, to: DataType) -> Result<bool> {
-    if !input.is_contiguous() || !output.is_contiguous() {
+fn cast_dense_output(input: &TensorView, output: &mut TensorMut, to: DataType) -> Result<bool> {
+    if !output.is_contiguous() {
         return Ok(false);
     }
     let (Ok(src_esize), Ok(dst_esize)) = (elem_size(input.dtype), elem_size(to)) else {
@@ -965,18 +965,57 @@ fn cast_contiguous(input: &TensorView, output: &mut TensorMut, to: DataType) -> 
         return Ok(false);
     }
 
-    // SAFETY: both views are validated, host-accessible, row-major contiguous,
-    // and proven disjoint by `view_may_overlap_output` with byte counts `<= isize::MAX`.
-    // Using `&mut [MaybeUninit<u8>]` for `dst` keeps uninitialized `HostAllocator`
-    // outputs sound.
-    let src = unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), src_bytes) };
+    // A permutation of the outer axes (e.g. sequence and heads) still
+    // exposes contiguous inner runs. Only form slices of initialized
+    // runs, never a slice spanning gaps between them.
+    let mut width = 1;
+    let mut outer = input.shape.len();
+    while outer > 0 {
+        let axis = outer - 1;
+        let dim = input.shape[axis];
+        if dim > 1 && input.strides[axis] != width as i64 {
+            break;
+        }
+        width *= dim;
+        outer -= 1;
+    }
+    if width == 1 && outer != 0 {
+        return Ok(false);
+    }
+    // SAFETY: validated dense host destination, disjoint from the whole
+    // source span. Its bytes need not be initialized yet.
     let dst = unsafe {
         std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<u8>>(), dst_bytes)
     };
+    let origin = input.data_ptr::<u8>();
+    for (mut row, run) in dst.chunks_exact_mut(width * dst_esize).enumerate() {
+        let mut offset = 0isize;
+        for axis in (0..outer).rev() {
+            let dim = input.shape[axis];
+            offset += (row % dim) as isize * input.strides[axis] as isize;
+            row /= dim;
+        }
+        // SAFETY: row is a logical index in the validated outer shape.
+        // The suffix above has unit element stride and fits the view.
+        let src = unsafe {
+            std::slice::from_raw_parts(
+                origin.offset(offset * src_esize as isize),
+                width * src_esize,
+            )
+        };
+        cast_run(input.dtype, to, src, run);
+    }
+    Ok(true)
+}
 
+fn cast_run(from: DataType, to: DataType, src: &[u8], dst: &mut [MaybeUninit<u8>]) {
+    let src_esize = from.byte_size();
+    let dst_esize = to.byte_size();
+    let n = src.len() / src_esize;
+    assert_eq!(dst.len(), n * dst_esize);
     // Same-dtype fixed-width integer Cast is a direct byte copy (Bool still
     // normalizes arbitrary nonzero bytes to 1, and floats may quiet sNaNs).
-    if input.dtype == to
+    if from == to
         && matches!(
             to,
             DataType::Int8
@@ -990,19 +1029,19 @@ fn cast_contiguous(input: &TensorView, output: &mut TensorMut, to: DataType) -> 
         )
     {
         copy_to_uninit(dst, src);
-        return Ok(true);
+        return;
     }
 
     // The SIMD helpers require element alignment on both pointers; unaligned
     // floating-point views use the byte-based fused loop below.
     if (src.as_ptr() as usize).is_multiple_of(src_esize)
         && (dst.as_ptr() as usize).is_multiple_of(dst_esize)
-        && cast_contiguous_simd(input.dtype, to, src, dst, n)
+        && cast_contiguous_simd(from, to, src, dst, n)
     {
-        return Ok(true);
+        return;
     }
-    if cast_contiguous_float(input.dtype, to, src, dst) {
-        return Ok(true);
+    if cast_contiguous_float(from, to, src, dst) {
+        return;
     }
 
     let mut stage = [Num::I(0); CAST_STAGE_CHUNK];
@@ -1012,7 +1051,7 @@ fn cast_contiguous(input: &TensorView, output: &mut TensorMut, to: DataType) -> 
         // Both unwraps are guarded by the eligibility check above; the dtype
         // pair is invariant for the whole call.
         with_lane!(
-            input.dtype,
+            from,
             S,
             decode_run::<S>(
                 &src[done * src_esize..(done + len) * src_esize],
@@ -1033,7 +1072,6 @@ fn cast_contiguous(input: &TensorView, output: &mut TensorMut, to: DataType) -> 
         .expect("target lane eligibility is checked before the staging loop");
         done += len;
     }
-    Ok(true)
 }
 
 /// Fuse the exact existing decode/encode semantics for the small floating-point
@@ -1958,7 +1996,7 @@ mod tests {
 
 /// Bit-exactness of the contiguous fast path against the generic strided path.
 ///
-/// `cast_contiguous` (and its SIMD arms) must be a pure optimisation: for every
+/// `cast_dense_output` (and its SIMD arms) must be a pure optimisation: for every
 /// input bit pattern it has to produce byte-for-byte what `read_src` +
 /// `write_num` produced before it existed. NaN payloads, signed zeros,
 /// subnormals and float->int saturation all round-trip through raw bytes here,
@@ -2352,6 +2390,55 @@ mod contiguous_fast_path_tests {
             let init: Vec<u8> = actual.iter().map(|b| unsafe { b.assume_init() }).collect();
             assert_eq!(init, expected, "float64 -> {to:?}");
         }
+    }
+
+    #[test]
+    fn dense_output_cast_streams_permuted_broadcast_and_reversed_rows() {
+        let values: Vec<_> = (0..2 * 3 * 17)
+            .map(|i| match i % 13 {
+                0 => f32::from_bits(0x7f80_0001),
+                1 => -0.,
+                2 => f32::INFINITY,
+                _ => (i as f32 - 51.) / 17.,
+            })
+            .collect();
+        let input = Owned::f32(&[2, 3, 17], &values);
+        for (strides, offset) in [([17, 51, 1], 0), ([17, -51, 1], 51), ([0, 51, 1], 0)] {
+            let mut view = input.view().with_byte_offset(offset * 4);
+            view.shape = &[3, 2, 17];
+            view.strides = &strides;
+            let dense = super::super::to_dense_bytes(&view).unwrap();
+            for to in [
+                DataType::Float16,
+                DataType::BFloat16,
+                DataType::Float32,
+                DataType::Int32,
+                DataType::Bool,
+            ] {
+                let mut out = Owned::zeros(to, view.shape);
+                assert!(cast_dense_output(&view, &mut out.view_mut(), to).unwrap());
+                assert_eq!(
+                    out.bytes,
+                    reference_bytes(DataType::Float32, to, &dense),
+                    "{strides:?} {to:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_cast_runs_require_a_snapshot() {
+        use nxrt_ep_api::{DeviceId, DevicePtrMut};
+        let mut input = Owned::f32(&[2, 2, 4], &[1.; 16]).with_view(&[2, 2, 4], &[4, 8, 1]);
+        let dst = DevicePtrMut(input.bytes.as_mut_ptr().cast());
+        let mut out = TensorMut::new(
+            dst,
+            DataType::Float16,
+            &[2, 2, 4],
+            &[8, 4, 1],
+            DeviceId::cpu(),
+        );
+        assert!(!cast_dense_output(&input.view(), &mut out, DataType::Float16).unwrap());
     }
 
     /// A non-row-major input must still go through the generic strided walk and
