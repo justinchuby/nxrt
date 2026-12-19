@@ -1,5 +1,5 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
-//! Run a single-input, static FP16 or batch-one FP32 ONNX graph with no fallback or plugin ABI.
+//! Run a static FP16 or specialized FP32 ONNX graph with no fallback or plugin ABI.
 use nxrt_ep_ane::AneExecutionProvider;
 use nxrt_ep_api::{DevicePtr, DevicePtrMut, ExecutionProvider, TensorMut, TensorView};
 use nxrt_ir::{DataType::Float32, DeviceId, compute_contiguous_strides};
@@ -14,8 +14,18 @@ fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
         limits.proto_items = items.parse()?;
     }
     use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
-    let mut g = nxrt_loader::load_model(&path, &limits)?;
-    // A single-feed probe may explicitly bind every optional initializer
+    let (mut g, weights) = nxrt_loader::load_model_with_weights(&path, &limits)?;
+    // Retain mapped backing for external data, without copying parameter payloads.
+    for (_, weight) in g.initializers_mut() {
+        if let nxrt_ir::WeightRef::External { dtype, dims, .. } = weight {
+            let mut t = nxrt_ir::TensorData::from_raw(*dtype, dims.clone(), vec![]);
+            t.data = weights
+                .retained_bytes(weight)
+                .ok_or("unavailable external tensor data")?;
+            *weight = nxrt_ir::WeightRef::Inline(t.into());
+        }
+    }
+    // This probe may explicitly bind every optional initializer
     // to its model default. Production sessions retain override semantics.
     if std::env::var("NXRT_ANE_USE_DEFAULTS").as_deref() == Ok("1") {
         let overrides = g
@@ -24,26 +34,31 @@ fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
         g.retain_inputs(|v| !overrides.contains(&v));
     }
     if let Ok(shape) = std::env::var("NXRT_ANE_INPUT_SHAPE") {
-        let &[x] = g.inputs() else {
-            return Err("expected one runtime input for the shape override".into());
-        };
-        let extents = shape
-            .split(',')
-            .map(str::parse::<usize>)
-            .collect::<Result<Vec<_>, _>>()?;
-        let dims = g
-            .value(x)
-            .tensor_shape()
-            .ok_or("expected known input rank")?;
-        if dims.len() != extents.len() || extents.contains(&0) {
-            return Err("supply one positive extent per input dimension".into());
+        let shapes = shape.split(';').collect::<Vec<_>>();
+        if shapes.len() != g.inputs().len() {
+            return Err("supply one semicolon-separated shape per graph input".into());
         }
-        let port = g.value(x).name.as_deref().ok_or("expected a named input")?;
-        let overrides = extents
-            .into_iter()
-            .enumerate()
-            .map(|(i, n)| (port.to_owned(), i, n))
-            .collect::<Vec<_>>();
+        let mut overrides = vec![];
+        for (&x, shape) in g.inputs().iter().zip(shapes) {
+            let extents = shape
+                .split(',')
+                .map(str::parse::<usize>)
+                .collect::<Result<Vec<_>, _>>()?;
+            let dims = g
+                .value(x)
+                .tensor_shape()
+                .ok_or("expected known input rank")?;
+            if dims.len() != extents.len() || extents.contains(&0) {
+                return Err("supply one positive extent per input dimension".into());
+            }
+            let port = g.value(x).name.as_deref().ok_or("expected a named input")?;
+            overrides.extend(
+                extents
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, n)| (port.to_owned(), i, n)),
+            );
+        }
         nxrt_session::apply_dimension_overrides(&mut g, &overrides)?;
     }
     // This direct kernel probe bypasses session preparation. Use the same
@@ -71,10 +86,12 @@ fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
     println!("standard opset {:?}", g.opset_import(""));
     let ep = AneExecutionProvider;
     let start = Instant::now();
-    let &[id] = g.inputs() else {
-        return Err("expected a single input".into());
-    };
-    let dtype = g.value(id).dtype();
+    if g.inputs().is_empty() {
+        return Err("expected graph inputs".into());
+    }
+    let dtype = g
+        .value(*g.outputs().first().ok_or("expected graph outputs")?)
+        .dtype();
     let kernel = if dtype == Float32 {
         ep.compile_fp32_with_fp16_compute(&g)?
     } else {
@@ -94,16 +111,25 @@ fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
             .map(|d| d.as_static().unwrap_or(1))
             .collect::<Vec<_>>();
         let strides = compute_contiguous_strides(&dims).unwrap();
-        let len = dims.iter().product::<usize>() * dtype.byte_size();
+        let len = dims.iter().product::<usize>() * g.value(v).dtype().byte_size();
         (dims, strides, len)
     };
-    let (dims, strides, len) = layout(&id);
     let dir = std::path::PathBuf::from(std::env::var("NXRT_ANE_IO")?);
-    let data = fs::read(dir.join("input"))?;
-    assert!(
-        !data.is_empty() && data.len().is_multiple_of(len),
-        "expected complete {len}-byte input records"
-    );
+    let mut feeds = vec![];
+    for (i, v) in g.inputs().iter().enumerate() {
+        let (dims, strides, len) = layout(v);
+        let path = if i == 0 {
+            dir.join("input")
+        } else {
+            dir.join(format!("input{i}"))
+        };
+        let data = fs::read(path)?;
+        assert!(
+            !data.is_empty() && data.len().is_multiple_of(len),
+            "expected complete {len}-byte records for input {i}"
+        );
+        feeds.push((dims, strides, len, data, g.value(*v).dtype()));
+    }
     let layouts = g.outputs().iter().map(layout).collect::<Vec<_>>();
     let mut buffers = layouts
         .iter()
@@ -113,20 +139,27 @@ fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
         .map(|i| fs::File::create_new(dir.join(format!("output{i}"))))
         .collect::<std::io::Result<Vec<_>>>()?;
     let mut times = Vec::new();
-    let records = data.len() / len;
-    for (i, record) in data
-        .chunks_exact(len)
-        .cycle()
-        .take(records.max(111))
-        .enumerate()
+    let records = feeds[0].3.len() / feeds[0].2;
+    if feeds
+        .iter()
+        .any(|(_, _, len, data, _)| data.len() / len != records)
     {
-        let input = TensorView::new(
-            DevicePtr(record.as_ptr().cast()),
-            dtype,
-            &dims,
-            &strides,
-            DeviceId::cpu(),
-        );
+        return Err("input record counts must agree".into());
+    }
+    for i in 0..records.max(111) {
+        let inputs = feeds
+            .iter()
+            .map(|(dims, strides, len, data, kind)| {
+                let offset = (i % records) * len;
+                TensorView::new(
+                    DevicePtr(data[offset..].as_ptr().cast()),
+                    *kind,
+                    dims,
+                    strides,
+                    DeviceId::cpu(),
+                )
+            })
+            .collect::<Vec<_>>();
         let mut outputs = layouts
             .iter()
             .zip(&mut buffers)
@@ -142,7 +175,7 @@ fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
             .collect::<Vec<_>>();
 
         let start = Instant::now();
-        kernel.execute(std::slice::from_ref(&input), &mut outputs)?;
+        kernel.execute(&inputs, &mut outputs)?;
         if (10..111).contains(&i) {
             times.push(start.elapsed());
         }

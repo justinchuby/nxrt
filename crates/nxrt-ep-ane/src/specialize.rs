@@ -179,43 +179,10 @@ impl Compiler<'_> {
         let op = n.op_type.as_str();
         match op {
             "Resize" => vision::resize(g, b, n, &x, &target),
+            "Cast" if casts_to_fp32(n) => Ok(x),
             "Identity" if n.inputs().len() == 1 && n.attributes.is_empty() => Ok(x),
-            "InstanceNormalization"
-                if n.inputs().len() == 3 && n.attributes.keys().all(|k| k == "epsilon") =>
-            {
-                let eps = n
-                    .attr("epsilon")
-                    .map_or(Some(1e-5), |a| a.as_float())
-                    .filter(|&v| f16::from_f32(v) > f16::ZERO && f16::from_f32(v).is_finite())
-                    .ok_or("expected a positive finite InstanceNormalization epsilon")?;
-                let [_, channels, spatial @ ..] = x.shape() else {
-                    return Err("expected batch and channels".into());
-                };
-                if spatial.is_empty() || x.shape() != dims(g, id)? {
-                    return Err("expected spatial axes".into());
-                }
-                let normalized = b.layer_norm(
-                    &x,
-                    if spatial.len() == 1 { &[-1] } else { &[-2, -1] },
-                    None,
-                    None,
-                    eps,
-                )?;
-                let mut affine = vec![1; x.shape().len()];
-                affine[1] = *channels;
-                let parameter = |i| -> Result<Tensor> {
-                    let v = input(n, i)?;
-                    if dims(g, v)? != [*channels] {
-                        return Err(
-                            "InstanceNormalization needs one affine value per channel".into()
-                        );
-                    }
-                    embed(b, &affine, floats(g, v)?.iter().copied())
-                };
-                Ok(b.addition(
-                    &b.multiplication(&normalized, &parameter(1)?)?,
-                    &parameter(2)?,
-                )?)
+            "InstanceNormalization" if x.shape() == dims(g, id)? => {
+                vision::instance_norm(g, b, n, &x)
             }
             "BatchNormalization" => vision::batch_norm(g, b, n, &x),
             "Sin" if n.inputs().len() == 1 && n.attributes.is_empty() => Ok(b.sin(&x)?),
@@ -427,11 +394,62 @@ impl Compiler<'_> {
 pub(super) fn plan(g: &Graph) -> nxrt_ep_api::Result<lower::Plan> {
     build(g).map_err(error)
 }
+fn casts_to_fp32(n: &Node) -> bool {
+    n.inputs().len() == 1
+        && n.attributes.len() == 1
+        && n.attr("to").and_then(|a| a.as_int()) == Some(DataType::Float32.to_onnx().into())
+}
+fn promoted_inputs(g: &Graph, order: &[nxrt_ir::NodeId]) -> Result<HashSet<ValueId>> {
+    // A singleton INT64 can be cast once while writing the input surface
+    // when every use up to the explicit FP32 cast only rearranges or
+    // replicates that value. Never use floating point for integer math.
+    let mut promoted = HashSet::new();
+    for &v in g.inputs() {
+        if g.value(v).dtype() == DataType::Int64 && dims(g, v)? == [1] {
+            promoted.insert(v);
+        }
+    }
+    if promoted.is_empty() {
+        return Ok(promoted);
+    }
+    for &node in order {
+        let n = g.node(node);
+        for (slot, value) in n.inputs().iter().enumerate() {
+            if !value.is_some_and(|v| promoted.contains(&v)) {
+                continue;
+            }
+            let &[Some(out)] = n.outputs() else {
+                return Err("singleton promotion requires a single output".into());
+            };
+            match (slot, n.op_type.as_str(), g.value(out).dtype()) {
+                (0, "Cast", DataType::Float32) if casts_to_fp32(n) => {}
+                (0, "Expand" | "Unsqueeze" | "Reshape", DataType::Int64)
+                    if n.inputs().len() == 2 && n.attributes.is_empty() =>
+                {
+                    promoted.insert(out);
+                }
+                _ => {
+                    return Err(format!(
+                        "INT64 feed reaches {} input {slot} at {node:?} before a Cast to FP32",
+                        n.op_type
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    if g.outputs().iter().any(|v| promoted.contains(v)) {
+        return Err("cannot expose a promoted INT64 output".into());
+    }
+    Ok(promoted)
+}
+
 fn build(g: &Graph) -> Result<lower::Plan> {
     if g.inputs().is_empty() || g.outputs().is_empty() {
         return Err("provide a graph with runtime inputs and computed outputs".into());
     }
     let order = g.topological_order()?;
+    let promoted = promoted_inputs(g, &order)?;
     let mut live: HashSet<_> = g.outputs().iter().copied().collect();
     let mut regions = HashMap::new();
     for &id in order.iter().rev() {
@@ -442,9 +460,9 @@ fn build(g: &Graph) -> Result<lower::Plan> {
             || n.has_runtime_artifact()
             || !vision::supported_opset(g, n)
             || n.outputs().is_empty()
-            || n.outputs()
-                .iter()
-                .any(|o| o.is_none_or(|v| g.value(v).dtype() != DataType::Float32))
+            || n.outputs().iter().any(|o| {
+                o.is_none_or(|v| g.value(v).dtype() != DataType::Float32 && !promoted.contains(&v))
+            })
             || (!matches!(n.op_type.as_str(), "Resize" | "Slice" | "Clip")
                 && n.inputs().iter().any(Option::is_none))
         {
@@ -494,8 +512,10 @@ fn build(g: &Graph) -> Result<lower::Plan> {
     };
     let mut inputs = HashMap::new();
     for (slot, &id) in g.inputs().iter().enumerate() {
-        if g.value(id).dtype() != DataType::Float32 {
-            return Err("expected FP32 runtime inputs".into());
+        if g.value(id).dtype() != DataType::Float32 && !promoted.contains(&id) {
+            return Err(
+                "expected FP32 runtime inputs or singleton INT64 inputs cast to FP32".into(),
+            );
         }
         let t = match dims(g, id)?[..] {
             [1, n] if n > 16384 && n % 128 == 0 => {

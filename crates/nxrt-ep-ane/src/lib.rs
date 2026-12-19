@@ -98,7 +98,8 @@ impl ExecutionProvider for AneExecutionProvider {
 }
 
 impl AneExecutionProvider {
-    /// Explicit FP16 compute with FP32 model ports. Specializes a symbolic
+    /// Explicit FP16 compute with FP32 ports and optional singleton INT64
+    /// feeds whose values are explicitly cast to FP32. Specializes a symbolic
     /// leading batch to one and validates that contract on every invocation.
     pub fn compile_fp32_with_fp16_compute(&self, g: &Graph) -> Result<Box<dyn Kernel>> {
         probe()?;
@@ -133,6 +134,7 @@ fn compile(g: &Graph, plan: lower::Plan, dtype: DataType) -> Result<Box<dyn Kern
             .and_then(|s| Ok(s.allocate()?))
             .map_err(|e| error(format!("input {index} IOSurface {:?}: {e}", tensor.shape())))?;
         feeds.push(Feed {
+            dtype: g.value(g.inputs()[index]).dtype(),
             index,
             shape: if dtype == DataType::Float32 {
                 specialize::dims(g, g.inputs()[index])?
@@ -163,6 +165,7 @@ fn compile(g: &Graph, plan: lower::Plan, dtype: DataType) -> Result<Box<dyn Kern
 }
 
 struct Feed {
+    dtype: DataType,
     shape: Vec<usize>,
     index: usize,
     buffer: ane::TensorData,
@@ -214,10 +217,10 @@ impl Kernel for Partition {
             let i = feed.index;
             let buf = &feed.buffer;
             let v = &inputs[i];
-            if v.is_absent() || v.dtype != self.dtype || v.shape != feed.shape {
+            if v.is_absent() || v.dtype != feed.dtype || v.shape != feed.shape {
                 return Err(error(format!(
                     "expected {:?} input {i} {:?}, got {:?} {:?}",
-                    self.dtype, feed.shape, v.dtype, v.shape
+                    feed.dtype, feed.shape, v.dtype, v.shape
                 )));
             }
             if feed.resident.as_ref().is_some_and(std::cell::Cell::get) {
@@ -232,6 +235,18 @@ impl Kernel for Partition {
             } else {
                 dense = host::to_dense_bytes(v)?;
                 &dense
+            };
+            let converted;
+            let bytes = if feed.dtype == DataType::Int64 {
+                let value = i64::from_ne_bytes(
+                    bytes
+                        .try_into()
+                        .map_err(|_| error(format!("input {i} requires a single INT64 value")))?,
+                );
+                converted = (value as f32).to_ne_bytes();
+                &converted[..]
+            } else {
+                bytes
             };
             buf.write_bytes(bytes)
                 .map_err(|e| error(format!("writing input {i} to IOSurface: {e}")))?;
