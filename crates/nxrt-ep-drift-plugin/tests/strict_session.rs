@@ -14050,6 +14050,13 @@ fn check_ml_preprocess(
         [f64::NAN, 1.0, 2.0, -3.0],
         [f64::INFINITY, -1.0, 0.0, f64::NEG_INFINITY],
         [denormal, 2.0 * denormal, 3.0 * denormal, -denormal],
+        [
+            2.0f64.powi(-537),
+            2.0f64.powi(-538),
+            -2.0f64.powi(-537),
+            0.0,
+        ],
+        [2.0f64.powi(512), -1.0, 0.0, 1.0],
         [-0.0, 0.0, -0.0, 0.0],
     ];
     let bytes: Vec<_> = norm_inputs
@@ -14059,7 +14066,7 @@ fn check_ml_preprocess(
         .collect();
     let norm_shape = [norm_inputs.len(), 4];
     let input = Tensor::from_raw(DataType::Float64, norm_shape.to_vec(), &bytes)?;
-    for kind in ["MAX", "L1"] {
+    for kind in ["MAX", "L1", "L2"] {
         let output = session(
             "Normalizer",
             DataType::Float64,
@@ -14082,8 +14089,10 @@ fn check_ml_preprocess(
                         a.max(b)
                     }
                 })
-            } else {
+            } else if kind == "L1" {
                 values.into_iter().fold(0.0, |sum, x| sum + x.abs())
+            } else {
+                values.into_iter().fold(0.0, |sum, x| sum + x * x).sqrt()
             };
             for (column, (value, &got)) in values.into_iter().zip(actual).enumerate() {
                 let expected = (if norm == 0.0 { value } else { value / norm }) as f32;

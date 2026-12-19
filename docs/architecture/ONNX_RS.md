@@ -1087,9 +1087,9 @@ and Drift share their attribute and feature-width validation. On little-endian
 systems Drift also handles Float64 `Binarizer` and `Imputer` using two-word
 comparisons, without narrowing features or rewriting untouched values.
 Float64 `Scaler` on Drift uses binary64 subtraction and multiplication
-before the Float32 output cast. Drift also keeps `Normalizer` MAX and L1
-norms and quotients in binary64, for widths up to 65,536. It does not claim
-Float64 L2 normalization.
+before the Float32 output cast. Drift also keeps `Normalizer` MAX, L1, and
+L2 norms and quotients in binary64, for widths up to 65,536. L2 rounds each
+square and each addition in input order before computing the binary64 square root.
 CUDA and ROCm share the device kernels, including
 exact integer threshold comparisons and bit-preserving imputation.
 QNN lowers static Int32 `Binarizer` and `Imputer` on HTP and Adreno. In

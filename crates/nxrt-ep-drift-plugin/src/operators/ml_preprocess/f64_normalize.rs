@@ -1,4 +1,4 @@
-//! Float64 MAX and ordered L1 norms over raw device words.
+//! Float64 norms over raw device words.
 
 use nxrt_ep_api::Result;
 use nxrt_ep_ops::ml_preprocess::Norm;
@@ -9,6 +9,9 @@ use crate::region::{
 };
 
 const DIVIDE_BINARY64: &str = include_str!("../../region/divide_binary64_to_binary32.ucl");
+const SQUARE_BINARY64: &str = include_str!("../../region/square_binary64.ucl");
+// The L2 sum supplies a nonnegative value or NaN.
+const SQRT_BINARY64: &str = include_str!("../../region/sqrt_binary64.ucl");
 
 pub(super) fn emit(
     builder: &mut Builder<'_>,
@@ -19,8 +22,25 @@ pub(super) fn emit(
 ) -> Result<Value> {
     let reduction = match kind {
         Norm::Max => MAX.into(),
-        Norm::L1 => [L1_START, ADD_BINARY64, L1_END].concat(),
-        Norm::L2 => unreachable!("Float64 L2 does not have a software normalization path"),
+        Norm::L1 => [
+            SUM_START,
+            "words.y &= 0x7fffffff;\n",
+            TERM_END,
+            ADD_BINARY64,
+            SUM_END,
+            NORM_WRITE,
+        ]
+        .concat(),
+        Norm::L2 => [
+            SUM_START,
+            SQUARE_BINARY64,
+            TERM_END,
+            ADD_BINARY64,
+            SUM_END,
+            SQRT_BINARY64,
+            NORM_WRITE,
+        ]
+        .concat(),
     }
     .replace("FEATURE_COUNT", &features.to_string());
     let norm =
@@ -78,20 +98,30 @@ MAIN_FUNCTION($0) {
 }
 "#;
 
-const L1_START: &str = r#"
+const SUM_START: &str = r#"
 MAIN_FUNCTION($0) {
   int row = ucl::GetGlobalId<0>();
   if (row >= args.output.Width()) return;
   int4 a_words = ucl::Init<int4>(0);
   for (int channel = 0; channel < FEATURE_COUNT; ++channel) {
-    int4 b_words = args.source.Read(row * FEATURE_COUNT + channel, 0, 0);
-    b_words.y = b_words.y & 0x7fffffff;
+    int4 b_words;
+    {
+      int4 words = args.source.Read(row * FEATURE_COUNT + channel, 0, 0);
 "#;
 
-const L1_END: &str = r#"
+const TERM_END: &str = r#"
+      b_words = words;
+    }
+"#;
+
+const SUM_END: &str = r#"
     a_words = words;
   }
-  args.output.Write(a_words, row, 0, 0);
+  int4 words = a_words;
+"#;
+
+const NORM_WRITE: &str = r#"
+  args.output.Write(words, row, 0, 0);
 }
 "#;
 

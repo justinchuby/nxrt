@@ -56,23 +56,12 @@ fn geometry(
         DataType::Float32 => 0,
         DataType::Int32 => 1,
         DataType::Int64 if cfg!(target_endian = "little") => 2,
-        DataType::Float64
-            if cfg!(target_endian = "little")
-                && matches!(
-                    operation,
-                    Operation::Binarizer(_)
-                        | Operation::Imputer(_)
-                        | Operation::Scaler { .. }
-                        | Operation::Normalizer(Norm::Max | Norm::L1)
-                ) =>
-        {
-            3
-        }
+        DataType::Float64 if cfg!(target_endian = "little") => 3,
         _ => {
             return Err(failure(
                 op,
                 format_args!(
-                    "expected FP32 or INT32, little-endian INT64, or little-endian FP64 for Binarizer/Imputer/Scaler and MAX/L1 Normalizer, got {dtype:?}"
+                    "expected FP32, INT32, or little-endian FP64/INT64 input, got {dtype:?}"
                 ),
             ));
         }

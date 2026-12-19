@@ -1,0 +1,57 @@
+    {
+      uint magnitude_lo = ucl::Reinterpret<int, uint>(words.x);
+      uint magnitude_hi = ucl::Reinterpret<int, uint>(words.y) & 0x7fffffffu;
+      if ((magnitude_hi | magnitude_lo) != 0u && magnitude_hi < 0x7ff00000u) {
+        int exponent = ucl::Convert<int>(magnitude_hi >> 20u) - 1023;
+        magnitude_hi &= 0x000fffffu;
+        if (exponent == -1023) {
+          exponent = -1022;
+          while (magnitude_hi < 0x00100000u) {
+            magnitude_hi = (magnitude_hi << 1u) | (magnitude_lo >> 31u);
+            magnitude_lo <<= 1u;
+            exponent -= 1;
+          }
+        } else {
+          magnitude_hi |= 0x00100000u;
+        }
+        if ((exponent & 1) != 0) {
+          magnitude_hi = (magnitude_hi << 1u) | (magnitude_lo >> 31u);
+          magnitude_lo <<= 1u;
+          exponent -= 1;
+        }
+        exponent /= 2;
+        // Integer square root of the significand shifted left by 52.
+        // Consume two radicand bits per step and keep the exact remainder.
+        uint root_hi = 0u;
+        uint root_lo = 0u;
+        uint rem_hi = 0u;
+        uint rem_lo = 0u;
+        for (int bit = 52; bit >= -52; bit -= 2) {
+          uint pair = 0u;
+          if (bit >= 32) pair = (magnitude_hi >> ucl::Convert<uint>(bit - 32)) & 3u;
+          else if (bit >= 0) pair = (magnitude_lo >> ucl::Convert<uint>(bit)) & 3u;
+          rem_hi = (rem_hi << 2u) | (rem_lo >> 30u);
+          rem_lo = (rem_lo << 2u) | pair;
+          uint trial_hi = (root_hi << 2u) | (root_lo >> 30u);
+          uint trial_lo = (root_lo << 2u) | 1u;
+          bool take = rem_hi > trial_hi || (rem_hi == trial_hi && rem_lo >= trial_lo);
+          if (take) {
+            rem_hi -= trial_hi + (rem_lo < trial_lo ? 1u : 0u);
+            rem_lo -= trial_lo;
+          }
+          root_hi = (root_hi << 1u) | (root_lo >> 31u);
+          root_lo = (root_lo << 1u) | (take ? 1u : 0u);
+        }
+        // (root + 0.5)^2 = root^2 + root + 0.25, so no integer remainder is a tie.
+        if (rem_hi > root_hi || (rem_hi == root_hi && rem_lo > root_lo)) {
+          root_lo += 1u;
+          if (root_lo == 0u) root_hi += 1u;
+        }
+        if (root_hi >= 0x00200000u) {
+          root_hi = 0x00100000u;
+          exponent += 1;
+        }
+        words.x = ucl::Reinterpret<uint, int>(root_lo);
+        words.y = ucl::Reinterpret<uint, int>((ucl::Convert<uint>(exponent + 1023) << 20u) | (root_hi & 0x000fffffu));
+      }
+    }
