@@ -2013,6 +2013,92 @@ fn hamming_window_conversion_keeps_legacy_coefficients_bit_exact() {
 }
 
 #[test]
+fn strict_group_norm_upgrade_retains_double_stash_and_affine() {
+    let make_graph = |opset, affine_width| {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", opset);
+        let x = graph.create_named_value("x", DataType::Float64, static_shape([1, 2, 2]));
+        let scale =
+            graph.create_named_value("scale", DataType::Float64, static_shape([affine_width]));
+        let bias =
+            graph.create_named_value("bias", DataType::Float64, static_shape([affine_width]));
+        let y = graph.create_named_value("y", DataType::Float64, static_shape([1, 2, 2]));
+        graph.set_inputs(vec![x, scale, bias]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(
+            NodeId(0),
+            "GroupNormalization",
+            vec![Some(x), Some(scale), Some(bias)],
+            vec![y],
+        );
+        node.attributes
+            .insert("num_groups".into(), Attribute::Int(1));
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(0.75));
+        graph.insert_node(node);
+        graph
+    };
+    let double = |shape, values: &[f64]| {
+        let bytes: Vec<_> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+        Tensor::from_raw(DataType::Float64, shape, &bytes).unwrap()
+    };
+    let x = double(
+        vec![1, 2, 2],
+        &[16_777_216.0, 16_777_217.0, 16_777_216.0, 16_777_217.0],
+    );
+    let scale = double(vec![1], &[2.0]);
+    let bias = double(vec![1], &[-0.25]);
+    let feeds = [("x", &x), ("scale", &scale), ("bias", &bias)];
+    let mut baseline = InferenceSession::builder()
+        .model_graph(make_graph(18, 1), Default::default())
+        .option("opset_conversion", "off")
+        .build()
+        .unwrap();
+    let mut upgraded = InferenceSession::builder()
+        .model_graph(make_graph(18, 1), Default::default())
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(upgraded.graph().opset_import(""), Some(29));
+    let node = upgraded
+        .graph()
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "GroupNormalization")
+        .unwrap();
+    assert_eq!(
+        node.attr("stash_type").and_then(Attribute::as_int),
+        Some(11)
+    );
+    let upgraded = upgraded.run(&feeds).unwrap();
+    assert_eq!(
+        upgraded[0].as_bytes(),
+        [-1.25f64, 0.75, -1.25, 0.75].map(f64::to_le_bytes).concat(),
+    );
+    assert_eq!(
+        upgraded[0].as_bytes(),
+        baseline.run(&feeds).unwrap()[0].as_bytes()
+    );
+
+    let mut default_stash = InferenceSession::builder()
+        .model_graph(make_graph(29, 2), Default::default())
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    let scale = double(vec![2], &[2.0, 3.0]);
+    let bias = double(vec![2], &[-0.25, 16_777_217.0]);
+    let output = default_stash
+        .run(&[("x", &x), ("scale", &scale), ("bias", &bias)])
+        .unwrap();
+    assert_eq!(
+        output[0].as_bytes(),
+        [-0.25f64, -0.25, 16_777_217.0, 16_777_217.0]
+            .map(f64::to_le_bytes)
+            .concat(),
+    );
+}
+
+#[test]
 fn auto_retains_fp16_group_norm_when_rewrite_is_not_claimed() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 18);

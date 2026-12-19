@@ -2,8 +2,8 @@
 //!
 //! All kernels accept f32/f64/f16/bf16 storage. f64 computes and accumulates in
 //! f64, while f32/f16/bf16 compute and accumulate in f32. GroupNormalization
-//! keeps the schema-version distinction: opset 18 affine parameters are
-//! per-group, while opset 21 parameters are per-channel.
+//! keeps per-group affine parameters for opset 18 and per-channel parameters
+//! for opset 21, with explicit stage-one precision for Float64 tensors.
 
 use std::mem::MaybeUninit;
 
@@ -499,6 +499,35 @@ enum GroupAffine {
     PerChannel,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupStash {
+    Legacy,
+    Float,
+    Double,
+}
+
+impl GroupStash {
+    fn read(node: &Node, opset: u64) -> std::result::Result<Self, String> {
+        match nxrt_ep_ops::group_normalization::declared_stash_type(node, opset)? {
+            None => Ok(Self::Legacy),
+            Some(1) => Ok(Self::Float),
+            Some(11) => Ok(Self::Double),
+            Some(stash) => Err(format!(
+                "GroupNormalization stash_type={stash} is not implemented on CPU; use FLOAT (1), DOUBLE (11) with Float64 tensors, or a provider preserving the requested precision"
+            )),
+        }
+    }
+
+    fn check_input(self, dtype: Option<DataType>) -> std::result::Result<(), String> {
+        if self == Self::Double && dtype != Some(DataType::Float64) {
+            return Err(format!(
+                "CPU GroupNormalization stash_type=11 requires Float64 tensors, got input dtype {dtype:?}; choose a provider supporting DOUBLE statistics for that input"
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub struct GroupNormFactory {
     pub since_version: u64,
 }
@@ -509,15 +538,15 @@ impl KernelFactory for GroupNormFactory {
         node: &Node,
         opset: u64,
         _shapes: &[Shape],
-        _dtypes: &[DataType],
+        dtypes: &[DataType],
     ) -> Option<String> {
-        nxrt_ep_ops::group_normalization::unsupported_stash(node, opset)
+        GroupStash::read(node, opset)
+            .and_then(|stash| stash.check_input(dtypes.first().copied()))
+            .err()
     }
 
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        if let Some(reason) = nxrt_ep_ops::group_normalization::unsupported_stash(node, self.since_version) {
-            return Err(EpError::KernelFailed(reason));
-        }
+        let stash = GroupStash::read(node, self.since_version).map_err(EpError::KernelFailed)?;
         let num_groups = node
             .attr("num_groups")
             .and_then(|a| a.as_int())
@@ -533,6 +562,7 @@ impl KernelFactory for GroupNormFactory {
         }
         Ok(Box::new(GroupNormKernel {
             num_groups: num_groups as usize,
+            stash,
             epsilon: node
                 .attr("epsilon")
                 .and_then(|a| a.as_float())
@@ -548,6 +578,7 @@ impl KernelFactory for GroupNormFactory {
 
 pub struct GroupNormKernel {
     num_groups: usize,
+    stash: GroupStash,
     epsilon: f32,
     affine: GroupAffine,
 }
@@ -555,13 +586,17 @@ pub struct GroupNormKernel {
 impl Kernel for GroupNormKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("GroupNormalization", inputs, outputs, 3, 3, 1)?;
+        self.stash.check_input(Some(inputs[0].dtype)).map_err(EpError::KernelFailed)?;
         match inputs[0].dtype {
             DataType::Float32 | DataType::Float16 | DataType::BFloat16 => {
                 group_norm_f32_domain(inputs, outputs, self.num_groups, self.epsilon, self.affine)
             }
-            _ => dispatch_float!(inputs[0].dtype, "GroupNormalization", T =>
-                group_norm_typed::<T>(inputs, outputs, self.num_groups, self.epsilon, self.affine)
+            DataType::Float64 => group_norm_f64(
+                inputs, outputs, self.num_groups, self.epsilon, self.affine, self.stash,
             ),
+            dtype => Err(EpError::KernelFailed(format!(
+                "GroupNormalization requires Float16, BFloat16, Float32, or Float64 input, got {dtype:?}"
+            ))),
         }
     }
 
@@ -692,16 +727,14 @@ fn group_norm_f32_domain(
     Ok(())
 }
 
-fn group_norm_typed<T: NumericElem>(
+fn group_norm_f64(
     inputs: &[TensorView],
     outputs: &mut [TensorMut],
     num_groups: usize,
     epsilon: f32,
     affine: GroupAffine,
-) -> Result<()>
-where
-    T::Acc: NormAcc,
-{
+    stash: GroupStash,
+) -> Result<()> {
     let shape = inputs[0].shape;
     if shape.len() < 3 {
         return Err(EpError::KernelFailed(
@@ -709,6 +742,7 @@ where
         ));
     }
     require_x_output_shape("GroupNormalization", &inputs[0], &outputs[0])?;
+    require_matching_output_dtype("GroupNormalization", &inputs[0], &outputs[0])?;
     let channels = shape[1];
     if channels == 0 || !channels.is_multiple_of(num_groups) {
         return Err(EpError::KernelFailed(format!(
@@ -725,40 +759,47 @@ where
         GroupAffine::PerGroup => num_groups,
         GroupAffine::PerChannel => channels,
     };
-    let scale = parameter::<T>("GroupNormalization", &inputs[1])?;
-    let bias = parameter::<T>("GroupNormalization", &inputs[2])?;
+    let scale = parameter::<f64>("GroupNormalization", &inputs[1])?;
+    let bias = parameter::<f64>("GroupNormalization", &inputs[2])?;
     require_channel_vector("GroupNormalization", "scale", inputs[1].shape, affine_len)?;
     require_channel_vector("GroupNormalization", "bias", inputs[2].shape, affine_len)?;
 
-    let x = parameter::<T>("GroupNormalization", &inputs[0])?;
+    let x = parameter::<f64>("GroupNormalization", &inputs[0])?;
     let channels_per_group = channels / num_groups;
     let group_size = channels_per_group.checked_mul(spatial).ok_or_else(|| {
         EpError::KernelFailed(format!(
             "GroupNormalization: group size {channels_per_group} * {spatial} overflows usize; reduce dimensions"
         ))
     })?;
-    let groups_per_instance = num_groups;
-    let epsilon = <T::Acc as NormAcc>::from_f32(epsilon);
-    let one = <T::Acc as NormAcc>::from_f32(1.0);
-    let mut y = vec![T::Acc::default(); x.len()];
-    for (flat_group, slice) in x.chunks_exact(group_size).enumerate() {
-        let group = flat_group % groups_per_instance;
-        let mean = slice
-            .iter()
-            .copied()
-            .fold(T::Acc::default(), ComputeDomain::c_add)
-            .c_div_usize(group_size);
-        let variance = slice
-            .iter()
-            .map(|&value| {
-                let centered = value.c_sub(mean);
-                centered.c_mul(centered)
-            })
-            .fold(T::Acc::default(), ComputeDomain::c_add)
-            .c_div_usize(group_size);
-        let inv_std = one.c_div(variance.c_add(epsilon).sqrt());
-        let base = flat_group * group_size;
-        for ch in 0..channels_per_group {
+    let mut y = vec![0.0; x.len()];
+    let mut narrow = Vec::new();
+    for (flat_group, (slice, dst)) in x.chunks_exact(group_size)
+        .zip(y.chunks_exact_mut(group_size))
+        .enumerate()
+    {
+        let group = flat_group % num_groups;
+        if stash == GroupStash::Float {
+            narrow.clear();
+            narrow.extend(slice.iter().map(|&x| x as f32));
+            let count = group_size as f32;
+            let mean = simd_row::row_mean(&narrow, count);
+            let std = (simd_row::row_variance(&narrow, mean, count) + epsilon).sqrt();
+            for (dst, &x) in dst.iter_mut().zip(&narrow) {
+                *dst = f64::from((x - mean) / std);
+            }
+        } else {
+            let count = group_size as f64;
+            let mean = slice.iter().copied().fold(0.0, ComputeDomain::c_add) / count;
+            let variance = slice.iter().map(|&x| {
+                let centered = x - mean;
+                centered * centered
+            }).fold(0.0, ComputeDomain::c_add) / count;
+            let inv_std = 1.0 / (variance + f64::from(epsilon)).sqrt();
+            for (dst, &x) in dst.iter_mut().zip(slice) {
+                *dst = (x - mean) * inv_std;
+            }
+        }
+        for (ch, values) in dst.chunks_exact_mut(spatial).enumerate() {
             let channel = group * channels_per_group + ch;
             let affine_index = match affine {
                 GroupAffine::PerGroup => group,
@@ -766,13 +807,12 @@ where
             };
             let s = scale[affine_index];
             let b = bias[affine_index];
-            let ch_off = ch * spatial;
-            for (offset, &value) in slice[ch_off..ch_off + spatial].iter().enumerate() {
-                y[base + ch_off + offset] = value.c_sub(mean).c_mul(inv_std).c_mul(s).c_add(b);
+            for value in values {
+                *value = *value * s + b;
             }
         }
     }
-    write_output::<T>(&mut outputs[0], y)
+    write_output::<f64>(&mut outputs[0], y)
 }
 
 pub struct PReluFactory;
@@ -1400,13 +1440,19 @@ mod tests {
     }
 
     #[test]
-    fn group_normalization_claim_rejects_non_float_stash_at_21() {
+    fn group_normalization_claim_enforces_supported_stash_for_input_dtype() {
         let mut node = Node::new(NodeId(0), "GroupNormalization", vec![], vec![]);
         node.attributes.insert("num_groups".into(), Attribute::Int(2));
         node.attributes.insert("stash_type".into(), Attribute::Int(10));
         let factory = GroupNormFactory { since_version: 21 };
         assert!(factory.unsupported_reason(&node, 21, &[], &[]).unwrap().contains("stash_type=10"));
         assert!(GroupNormFactory { since_version: 18 }.unsupported_reason(&node, 18, &[], &[]).is_none());
+        node.attributes.insert("stash_type".into(), Attribute::Int(11));
+        assert!(factory.unsupported_reason(&node, 29, &[], &[DataType::Float64; 3]).is_none());
+        assert!(
+            factory.unsupported_reason(&node, 29, &[], &[DataType::Float32; 3])
+                .unwrap().contains("requires Float64")
+        );
     }
 
     #[test]

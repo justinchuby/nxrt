@@ -965,7 +965,12 @@ deprecated `Upsample`/`Scatter`, recurrent defaults, `GridSample` mode names,
 `MeanVarianceNormalization`. Decompositions remain convertible through later
 revisions; their helper nodes use the target import and preserve original output
 identities. The converter runs permissive shape inference before adapters so
-rank/type-dependent rewrites can use inferred facts. Scan opset 8 is rejected
+rank/type-dependent rewrites can use inferred facts. For Float64
+`GroupNormalization`, CPU executes the converted model with `stash_type=11`
+and preserves its original precision. The default `stash_type=1` instead
+normalizes in Float32, then applies scale and bias in Float64. CPU does not
+yet claim Float16 or BFloat16 stashes.
+Scan opset 8 is rejected
 because its batch/time ABI differs from opset 9; retain the source or rewrite
 the body explicitly. Legacy Cast string `to` names are translated to the
 integer tensor enum. BatchNormalization and Dropout at opset 6 require
