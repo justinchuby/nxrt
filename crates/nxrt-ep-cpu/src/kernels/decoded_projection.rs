@@ -307,7 +307,7 @@ pub(super) fn linear_decoded_grouped_into<const FEATURE_TILE: usize, D>(
     bias: Option<&[f32]>,
     output: &mut [f32],
     make_decoder: impl Fn() -> D + Sync,
-    project: impl Fn(&[f32], &[f32], &mut [f32], usize, usize, usize) -> Result<()> + Sync,
+    project: impl Fn(&[f32], &mut [f32], &mut [f32], usize, usize, usize) -> Result<()> + Sync,
     dispatch: impl FnOnce(&mut [f32], usize, &DecodedShard<'_>) -> Result<()>,
 ) -> Result<()>
 where
@@ -455,7 +455,7 @@ fn project_shard<const FEATURE_TILE: usize, D>(
     columns: &mut [f32],
     weight_rows: &mut [f32],
     make_decoder: &(impl Fn() -> D + Sync),
-    project: &(impl Fn(&[f32], &[f32], &mut [f32], usize, usize, usize) -> Result<()> + Sync),
+    project: &(impl Fn(&[f32], &mut [f32], &mut [f32], usize, usize, usize) -> Result<()> + Sync),
 ) -> Result<()>
 where
     D: FnMut(usize, &mut [f32]) -> Result<()>,
@@ -473,7 +473,7 @@ where
         }
         project(
             input,
-            &weight_rows[..count * in_features],
+            &mut weight_rows[..count * in_features],
             outputs,
             rows,
             in_features,
@@ -649,7 +649,7 @@ impl DecodedProjectionPlan {
         column_major: &mut [f32],
         decoded: &mut [f32],
         make_decoder: impl Fn() -> D + Sync,
-        project: impl Fn(&[f32], &[f32], &mut [f32], usize, usize, usize) -> Result<()> + Sync,
+        project: impl Fn(&[f32], &mut [f32], &mut [f32], usize, usize, usize) -> Result<()> + Sync,
     ) -> Result<()>
     where
         D: FnMut(usize, &mut [f32]) -> Result<()>,
