@@ -158,6 +158,19 @@ appears as `ane_prefill_pipelines` in the exported model assignment.
 Retries and prefix cuts do not inherit these grants. Joint trials
 measure their own demand after shared admission.
 
+To profile a deployed plan, set `RUST_LOG=nxrt_apple_placement=debug`
+and shut down the server cleanly after a representative run. The
+`ANE paired host calls` record sums nanoseconds over successful pairs,
+excluding the first unpaired producer and last unpaired consumer.
+Divide by `pairs` for means. `worker_start_ns` measures dispatch to worker
+start and can overlap caller submission (`submit_ns`) and input preparation
+(`staging_ns`). `producer_ns` and `consumer_ns` measure synchronous calls.
+`overlap_ns` is their intersection, including driver waits. `drain_ns`
+covers the time from the later return until both branches have joined.
+Use `wall_ns` for paired calls only. Compare complete requests against
+serial execution before selecting a route. Host timing cannot establish
+physical engine residency.
+
 ### Bounded joint prefill search
 
 To test shared use after measuring independent handoffs, add a positive

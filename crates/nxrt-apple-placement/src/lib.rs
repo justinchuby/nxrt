@@ -152,6 +152,9 @@ impl HostPlacement for ApplePlacement {
             ep
         };
         let counters = ep.counters();
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            counters.enable_timing();
+        }
         Ok((
             Arc::new(ep),
             Box::new(PlacementRun {
@@ -289,6 +292,11 @@ impl HostPlacementRun for PlacementRun {
 
 impl Drop for PlacementRun {
     fn drop(&mut self) {
+        if let Some(timing) = self.counters.pipeline_timing()
+            && timing.pairs > 0
+        {
+            tracing::debug!(?timing, "ANE paired host calls");
+        }
         let (compiled, calls, rows) = self.counters.snapshot();
         let (surface_bytes, reused_surface_bytes) = self.counters.surface_bytes();
         for decision in self.counters.projection_decisions() {

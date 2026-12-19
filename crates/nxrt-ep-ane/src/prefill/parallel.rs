@@ -1,6 +1,8 @@
 //! Bounded intra-request dispatch. Each job owns its bindings, the caller
 //! holds the surface lease until both independently loaded programs finish.
 use super::*;
+use std::time::Instant;
+pub(super) type Interval = std::ops::Range<Instant>;
 
 pub(super) trait Dispatch: Send + Sync {
     fn run(&self) -> Result<()>;
@@ -115,20 +117,22 @@ impl LocalCache {
 // the worker lock from send through receive ties each completion to its
 // request and avoids reentering a host thread pool under the bank lock.
 pub(super) struct Worker {
-    submit: std::sync::mpsc::SyncSender<Arc<dyn Dispatch>>,
-    done: std::sync::mpsc::Receiver<Result<()>>,
+    submit: std::sync::mpsc::SyncSender<(Arc<dyn Dispatch>, bool)>,
+    done: std::sync::mpsc::Receiver<Result<Option<Interval>>>,
 }
 
 impl Worker {
     pub(super) fn new() -> Result<Self> {
         use std::sync::mpsc::sync_channel;
-        let (submit, jobs) = sync_channel::<Arc<dyn Dispatch>>(0);
+        let (submit, jobs) = sync_channel::<(Arc<dyn Dispatch>, bool)>(0);
         let (complete, done) = sync_channel(1);
         std::thread::Builder::new()
             .name("ane-prefill".into())
             .spawn(move || {
-                while let Ok(bank) = jobs.recv() {
-                    if complete.send(bank.run()).is_err() {
+                while let Ok((bank, timed)) = jobs.recv() {
+                    let start = timed.then(Instant::now);
+                    let result = bank.run().map(|()| start.map(|s| s..Instant::now()));
+                    if complete.send(result).is_err() {
                         break;
                     }
                 }
@@ -146,14 +150,25 @@ impl Worker {
         first: &Arc<T>,
         other: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        self.join_with(first, false, other).map(|_| ())
+    }
+
+    pub(super) fn join_with<T: Dispatch + 'static, R>(
+        &mut self,
+        first: &Arc<T>,
+        timed: bool,
+        other: impl FnOnce() -> Result<R>,
+    ) -> Result<(R, Option<Interval>)> {
         let stopped = || {
             error("ANE prefill worker stopped. Reload the session or use with_serial_execution()")
         };
-        self.submit.send(first.clone()).map_err(|_| stopped())?;
+        self.submit
+            .send((first.clone(), timed))
+            .map_err(|_| stopped())?;
         let result = other();
         // Always drain before either surface can be reused, even on errors.
-        self.done.recv().map_err(|_| stopped())??;
-        result
+        let interval = self.done.recv().map_err(|_| stopped())??;
+        result.map(|value| (value, interval))
     }
 }
 
