@@ -6,7 +6,7 @@ use nxrt_ir::{DataType, Graph, Node};
 use super::{LoweredQnnOp, LoweredTensor, LoweredUnit, require_static_dims};
 use crate::config::QnnBackendKind;
 use crate::error::{QnnError, Result};
-use crate::ffi::{QNN_DATATYPE_BOOL_8, QNN_DATATYPE_INT_32};
+use crate::ffi::{QNN_DATATYPE_BOOL_8, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64};
 use crate::shared_context::QuantEncoding;
 
 pub(super) fn lower(backend: QnnBackendKind, graph: &Graph, node: &Node) -> Result<LoweredUnit> {
@@ -28,16 +28,20 @@ pub(super) fn lower(backend: QnnBackendKind, graph: &Graph, node: &Node) -> Resu
     let ([Some(input)], [Some(output)]) = (node.inputs(), node.outputs()) else {
         return Err(unsupported("bind one numeric input and output".into()));
     };
-    if [
-        table.key_dtype,
-        table.output_dtype,
-        graph.value(*input).dtype(),
-        graph.value(*output).dtype(),
-    ] != [DataType::Int32; 4]
+    let supported_integer = |dtype| match dtype {
+        DataType::Int32 => Ok(QNN_DATATYPE_INT_32),
+        DataType::Int64 if backend == QnnBackendKind::Gpu => Ok(QNN_DATATYPE_INT_64),
+        _ => Err(unsupported(format!(
+            "QNN LabelEncoder supports Int32 keys and values, and Int64 on Adreno; use another provider supporting {dtype:?}"
+        ))),
+    };
+    let key_type = supported_integer(table.key_dtype)?;
+    let value_type = supported_integer(table.output_dtype)?;
+    if graph.value(*input).dtype() != table.key_dtype
+        || graph.value(*output).dtype() != table.output_dtype
     {
         return Err(unsupported(
-            "QNN lookup requires INT32 input, keys, values and output; select a provider supporting other lookup dtypes"
-                .into(),
+            "bind input and output types that match their LabelEncoder key and value tables".into(),
         ));
     }
     // Each entry expands into two QNN operations. Bound this path to small
@@ -54,17 +58,35 @@ pub(super) fn lower(backend: QnnBackendKind, graph: &Graph, node: &Node) -> Resu
     {
         return Err(unsupported("requires equal nonempty static input/output shapes; specialize the graph or use a dynamic provider".into()));
     }
+    let width = table
+        .key_dtype
+        .byte_size()
+        .max(table.output_dtype.byte_size()) as u32;
+    if dims
+        .iter()
+        .try_fold(width, |n, &dim| n.checked_mul(dim))
+        .is_none()
+    {
+        return Err(unsupported(
+            "reduce the input shape to fit QNN's 32-bit lookup buffers".into(),
+        ));
+    }
     let name = |suffix: &str| format!("qnn_{}_label_{suffix}", node.id().0);
-    let constant = |suffix: &str, value: u64| LoweredTensor::StaticConstant {
+    let constant = |suffix: &str, value: u64, data_type| LoweredTensor::StaticConstant {
         name: name(suffix),
-        data_type: QNN_DATATYPE_INT_32,
+        data_type,
         dims: vec![1; dims.len()],
         quant: QuantEncoding::None,
-        bytes: (value as u32).to_le_bytes().to_vec(),
+        bytes: value.to_le_bytes()[..if data_type == QNN_DATATYPE_INT_64 {
+            8
+        } else {
+            4
+        }]
+            .to_vec(),
     };
     let input = LoweredTensor::OnnxValue {
         value_id: *input,
-        data_type: QNN_DATATYPE_INT_32,
+        data_type: key_type,
         dims: dims.clone(),
         quant: QuantEncoding::None,
     };
@@ -74,18 +96,24 @@ pub(super) fn lower(backend: QnnBackendKind, graph: &Graph, node: &Node) -> Resu
         dims: dims.clone(),
         quant: QuantEncoding::None,
     };
-    let mut previous = constant("default", table.fallback);
-    let mut ops = Vec::with_capacity(table.rows.len() * 2);
+    let wide_values = value_type == QNN_DATATYPE_INT_64;
+    let output = LoweredTensor::OnnxValue {
+        value_id: *output,
+        data_type: value_type,
+        dims: dims.clone(),
+        quant: QuantEncoding::None,
+    };
+    let mut previous = constant(
+        "default",
+        if wide_values { 0 } else { table.fallback },
+        QNN_DATATYPE_INT_32,
+    );
+    let mut ops = Vec::with_capacity(table.rows.len() * 2 + usize::from(wide_values));
     let last = table.rows.len() - 1;
-    for (i, (key, value)) in table.rows.into_iter().enumerate() {
+    for (i, &(key, value)) in table.rows.iter().enumerate() {
         let equal = internal(&format!("mask_{i}"), QNN_DATATYPE_BOOL_8);
-        let selected = if i == last {
-            LoweredTensor::OnnxValue {
-                value_id: *output,
-                data_type: QNN_DATATYPE_INT_32,
-                dims: dims.clone(),
-                quant: QuantEncoding::None,
-            }
+        let selected = if i == last && !wide_values {
+            output.clone()
         } else {
             internal(&format!("result_{i}"), QNN_DATATYPE_INT_32)
         };
@@ -93,17 +121,48 @@ pub(super) fn lower(backend: QnnBackendKind, graph: &Graph, node: &Node) -> Resu
             name: name(&format!("equal_{i}")),
             qnn_op_type: "ElementWiseEqual",
             params: Vec::new(),
-            inputs: vec![input.clone(), constant(&format!("key_{i}"), key)],
+            inputs: vec![input.clone(), constant(&format!("key_{i}"), key, key_type)],
             outputs: vec![equal.clone()],
         });
         ops.push(LoweredQnnOp {
             name: name(&format!("select_{i}")),
             qnn_op_type: "ElementWiseSelect",
             params: Vec::new(),
-            inputs: vec![equal, constant(&format!("value_{i}"), value), previous],
+            inputs: vec![
+                equal,
+                constant(
+                    &format!("value_{i}"),
+                    if wide_values { i as u64 + 1 } else { value },
+                    QNN_DATATYPE_INT_32,
+                ),
+                previous,
+            ],
             outputs: vec![selected.clone()],
         });
         previous = selected;
+    }
+    if wide_values {
+        // Select an Int32 row number rather than requiring a wide ElementWiseSelect.
+        let values = LoweredTensor::StaticConstant {
+            name: name("values"),
+            data_type: value_type,
+            dims: vec![table.rows.len() as u32 + 1],
+            quant: QuantEncoding::None,
+            bytes: std::iter::once(table.fallback)
+                .chain(table.rows.iter().map(|&(_, value)| value))
+                .flat_map(u64::to_le_bytes)
+                .collect(),
+        };
+        ops.push(LoweredQnnOp {
+            name: name("gather_values"),
+            qnn_op_type: "Gather",
+            params: vec![super::QnnParamSpec::ScalarI32 {
+                name: "axis",
+                value: 0,
+            }],
+            inputs: vec![values, previous],
+            outputs: vec![output],
+        });
     }
     Ok(LoweredUnit {
         consumed_nodes: vec![node.id()],

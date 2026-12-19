@@ -643,6 +643,64 @@ fn ml_svm_rbf_converts_and_runs_without_host_fallback_on_adreno() {
 }
 
 #[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_label_encoder_converts_exact_int64_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 2);
+    let x = add_val(&mut graph, "x", DataType::Int64, &[2, 2]);
+    let y = add_val(&mut graph, "y", DataType::Int64, &[2, 2]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes.insert(
+        "keys_int64s".into(),
+        Attribute::Ints(vec![0, 1 << 32, i64::MAX]),
+    );
+    node.attributes.insert(
+        "values_int64s".into(),
+        Attribute::Ints(vec![i64::MAX, i64::MAX - 1, i64::MIN + 7]),
+    );
+    node.attributes
+        .insert("default_int64".into(), Attribute::Int(i64::MIN));
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let nodes = session.graph().nodes();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        compiled_qnn_backend(nodes.values().next().unwrap()),
+        Some(backend)
+    );
+    let x = Tensor::from_raw(
+        DataType::Int64,
+        vec![2, 2],
+        &[0, 1 << 32, i64::MAX, -(1 << 32)]
+            .map(i64::to_le_bytes)
+            .concat(),
+    )
+    .unwrap();
+    let output = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(
+        output[0].as_bytes(),
+        [i64::MAX, i64::MAX - 1, i64::MIN + 7, i64::MIN]
+            .map(i64::to_le_bytes)
+            .concat()
+    );
+}
+
+#[test]
 #[ignore = "requires Qualcomm QAIRT libraries and both HTP and Adreno GPU hardware"]
 fn ml_label_encoder_converts_and_runs_exact_int32_without_host_fallback() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};

@@ -1191,10 +1191,11 @@ responses, votes, and calibration must fit a 16 KiB shared row workspace.
 These paths reject uncalibrated one-margin `PROBIT` rather than returning an
 undefined binary score pair.
 Drift supports numerical label tables with 32-bit or 64-bit keys and values. CUDA and ROCm use the same
-device-side lookup for 16-, 32-, and 64-bit numeric tables. QNN can lower a
-static INT32-to-INT32 table of at most 32 distinct keys into comparisons and
-selections, subject to the backend's operation validation. Other lookup types
-are not claimed by QNN. These execution capabilities are independent of the
+device-side lookup for 16-, 32-, and 64-bit numeric tables. QNN lowers static
+tables of up to 32 distinct keys: Int32 on both backends, and Int64 keys and
+values on Adreno, subject to backend validation. Wide values are gathered
+from an Int64 table using Int32 row indices. Other lookup types are not
+claimed by QNN. These execution capabilities are independent of the
 ability to convert the ML opset import.
 ANE lowers bounded, static FP16 `TreeEnsemble-5` forests with multiple trees
 and targets for `SUM`, `MIN`, and `MAX`. It merges roots in their declared

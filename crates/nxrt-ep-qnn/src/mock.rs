@@ -3519,6 +3519,149 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_label_encoder_preserves_wide_integer_keys_and_values_on_adreno() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let wide_keys = [i64::MAX, 0, 1 << 32, i64::MIN];
+        let wide_inputs = [i64::MAX, 0, 1 << 32, i64::MIN, i64::MAX - 1, -(1 << 32)];
+        let wide_values = [i64::MIN + 7, i64::MAX, i64::MAX - 1, -(1 << 60) + 1];
+        let narrow_values = [-17, 0, 16_777_217, i64::from(i32::MIN)];
+        let encode = |dtype: DataType, values: &[i64]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes().into_iter().take(dtype.byte_size()))
+                .collect()
+        };
+        for (opset, key_dtype, value_dtype, keys, values, input, default, expected) in [
+            (
+                2,
+                DataType::Int64,
+                DataType::Int64,
+                wide_keys,
+                wide_values,
+                wide_inputs,
+                i64::MIN,
+                [
+                    wide_values[0],
+                    wide_values[1],
+                    wide_values[2],
+                    wide_values[3],
+                    i64::MIN,
+                    i64::MIN,
+                ],
+            ),
+            (
+                4,
+                DataType::Int32,
+                DataType::Int64,
+                [-1, 0, 1, 16_777_217],
+                wide_values,
+                [-1, 0, 16_777_216, 1, 16_777_217, i64::from(i32::MAX)],
+                i64::MIN,
+                [
+                    wide_values[0],
+                    wide_values[1],
+                    i64::MIN,
+                    wide_values[2],
+                    wide_values[3],
+                    i64::MIN,
+                ],
+            ),
+            (
+                4,
+                DataType::Int64,
+                DataType::Int32,
+                wide_keys,
+                narrow_values,
+                wide_inputs,
+                -91,
+                [
+                    narrow_values[0],
+                    narrow_values[1],
+                    narrow_values[2],
+                    narrow_values[3],
+                    -91,
+                    -91,
+                ],
+            ),
+        ] {
+            let mut graph = Graph::new();
+            graph.set_opset_import("ai.onnx.ml", opset);
+            let x = add_val(&mut graph, "x", key_dtype, &[2, 3]);
+            let y = add_val(&mut graph, "y", value_dtype, &[2, 3]);
+            graph.set_inputs(vec![x]);
+            graph.set_outputs(vec![y]);
+            let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+            node.set_domain("ai.onnx.ml");
+            if opset == 2 {
+                node.attributes
+                    .insert("keys_int64s".into(), Attribute::Ints(keys.to_vec()));
+                node.attributes
+                    .insert("values_int64s".into(), Attribute::Ints(values.to_vec()));
+                node.attributes
+                    .insert("default_int64".into(), Attribute::Int(default));
+            } else {
+                for (attr, dtype, values) in [
+                    ("keys_tensor", key_dtype, &keys[..]),
+                    ("values_tensor", value_dtype, &values[..]),
+                    (
+                        "default_tensor",
+                        value_dtype,
+                        std::slice::from_ref(&default),
+                    ),
+                ] {
+                    node.attributes.insert(
+                        attr.into(),
+                        Attribute::Tensor(TensorData::from_raw(
+                            dtype,
+                            vec![values.len()],
+                            encode(dtype, values),
+                        )),
+                    );
+                }
+            }
+            graph.insert_node(node);
+            let (htp, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+            let mut candidate = graph.clone();
+            candidate.set_opset_import("ai.onnx.ml", 5);
+            let declined = crate::lowering::lower_graph_candidates(&htp, &candidate, None)
+                .into_values()
+                .next()
+                .unwrap();
+            assert!(
+                declined
+                    .expect_err("HTP must not narrow Int64")
+                    .to_string()
+                    .contains("Int64 on Adreno")
+            );
+
+            let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            let nodes = session.graph().nodes();
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(
+                crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+                Some(QnnBackendKind::Gpu)
+            );
+            let x = Tensor::from_raw(key_dtype, vec![2, 3], &encode(key_dtype, &input)).unwrap();
+            let output = session.run(&[("x", &x)]).unwrap();
+            assert_eq!(output[0].dtype, value_dtype);
+            assert_eq!(output[0].as_bytes(), encode(value_dtype, &expected));
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
     fn ml_label_encoder_converts_and_executes_exact_int32_on_qnn() {
         use nxrt_session::{InferenceSession, Tensor};
 
