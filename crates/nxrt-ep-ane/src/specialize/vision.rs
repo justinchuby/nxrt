@@ -20,8 +20,8 @@ pub(super) fn supported_opset(g: &Graph, n: &Node) -> bool {
 }
 
 pub(super) fn batch_norm(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
-    let [_, channels, _, _] = x.shape()[..] else {
-        return Err("BatchNormalization requires NCHW".into());
+    let [_, channels, ..] = x.shape()[..] else {
+        return Err("BatchNormalization requires a channel axis after batch".into());
     };
     let version = g
         .effective_opset(n)
@@ -46,10 +46,22 @@ pub(super) fn batch_norm(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result
         if dims(g, id)? != [channels] {
             return Err("expected one normalization parameter per channel".into());
         }
-        floats(g, id)
+        let source = if let Ok(alias) = producer(g, id, "Identity")
+            && alias.inputs().len() == 1
+            && alias.attributes.is_empty()
+        {
+            input(alias, 0)?
+        } else {
+            id
+        };
+        if dims(g, source)? != [channels] {
+            return Err("inconsistent channel parameter shape".into());
+        }
+        floats(g, source)
     };
     let (scale, offset, mean, var) = (channel(1)?, channel(2)?, channel(3)?, channel(4)?);
-    let shape = [1, channels, 1, 1];
+    let mut shape = vec![1; x.shape().len()];
+    shape[1] = channels;
     let gain = |i: usize| scale[i] / (var[i] + epsilon).sqrt();
     let mul = embed(b, &shape, (0..channels).map(gain))?;
     let add = embed(

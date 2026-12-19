@@ -36,6 +36,11 @@ pub(super) enum Region {
         heads: usize,
         depth: usize,
     },
+    PermuteView {
+        source: ValueId,
+        extents: Vec<usize>,
+        order: Vec<usize>,
+    },
     Mean(ValueId, Vec<i64>),
 }
 impl Region {
@@ -44,6 +49,7 @@ impl Region {
             Self::Framed { signal, .. } | Self::Spectrum { signal, .. } => signal,
             Self::SpatialMax { source, .. }
             | Self::ProjectionSlice { source, .. }
+            | Self::PermuteView { source, .. }
             | Self::Sigmoid(source)
             | Self::Mean(source, _)
             | Self::Normalize(source, _)
@@ -54,6 +60,39 @@ impl Region {
         let id = input(n, 0)?;
         let prev = |v, op| producer(g, v, op);
         match n.op_type.as_str() {
+            "Reshape"
+                if let Ok(tr) = prev(id, "Transpose")
+                    && let Ok(view) = prev(input(tr, 0)?, "Reshape")
+                    && dims(g, id)?.len() > 4 =>
+            {
+                let source = input(view, 0)?;
+                let extents = dims(g, input(tr, 0)?)?;
+                let raw = tr
+                    .attr("perm")
+                    .and_then(|a| a.as_ints())
+                    .ok_or("expected explicit permutation for high-rank layout")?;
+                let order = raw
+                    .iter()
+                    .map(|&i| usize::try_from(i))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let mut sorted = order.clone();
+                sorted.sort_unstable();
+                if tr.inputs().len() != 1
+                    || tr.attributes.len() != 1
+                    || [n, view].iter().any(|r| {
+                        r.inputs().len() != 2 || r.attributes.keys().any(|k| k != "allowzero")
+                    })
+                    || !sorted.into_iter().eq(0..extents.len())
+                    || !order.iter().map(|&i| extents[i]).eq(dims(g, id)?)
+                {
+                    return Err("invalid high-rank reshape and transpose geometry".into());
+                }
+                Ok(Some(Self::PermuteView {
+                    source,
+                    extents,
+                    order,
+                }))
+            }
             // Eliminate a transient rank-five packed projection layout.
             // Each singleton section is a contiguous channel slice in the
             // original B,T,C tensor, independent of the number of banks.
@@ -360,6 +399,9 @@ impl Compiler<'_> {
         let g = self.g;
         let shape = dims(g, out)?;
         match r {
+            Region::PermuteView { extents, order, .. } => {
+                movement::permute_view(b, x, &extents, &order, &shape)
+            }
             Region::ProjectionSlice {
                 index,
                 heads,

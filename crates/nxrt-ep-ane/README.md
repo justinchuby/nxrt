@@ -86,7 +86,7 @@ the interval [0, 6] to ReLU6. The one-sided DFT region reads the
 axis input at opset 20 and later. The convolutional subset also
 accepts selected opset 7–17 signatures. It supports spatial inference
 BatchNormalization with four immutable channel vectors, padded MaxPool,
-GlobalAveragePool, axis-one Flatten and unit-coefficient Gemm with
+GlobalAveragePool, static Flatten and unit-coefficient Gemm with
 transposed immutable weights and optional channel bias. Single-output
 inference Dropout supports the legacy ratio attribute at opsets 7–11
 and an optional immutable scalar ratio input at opset 12 and later.
@@ -96,7 +96,12 @@ For static FP32 graphs the compiler can slice contiguous packed projection
 banks before a rank-five head reshape, transpose, singleton split and
 squeeze. It validates the complete layout and leaves any other live
 consumers intact. Rank-preserving Expand and scalar INT64 Gather require
-immutable metadata. Conv and window pooling resolve SAME_UPPER, SAME_LOWER
+immutable metadata. Static INT64 Slice supports signed strides and explicit
+Split sizes can be uneven. Reshape–Transpose–Reshape can use higher-rank
+intermediate views when the endpoints fit MIL, via rank-four block swaps.
+The compiler embeds immutable matrix lookups with rank-two indices along
+the last axis. InstanceNormalization supports one or two spatial axes and
+immutable channel parameters. Conv and window pooling resolve SAME_UPPER, SAME_LOWER
 and VALID padding before MIL lowering. Resize accepts static NCHW sizes or
 exact integer spatial expansion. Supported modes include bilinear half-pixel,
 align-corners and asymmetric sampling, and nearest integer expansion with
