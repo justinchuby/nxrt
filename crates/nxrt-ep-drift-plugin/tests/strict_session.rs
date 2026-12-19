@@ -11680,6 +11680,8 @@ fn check_top_k_payloads(path: &std::path::Path, device: &str) -> anyhow::Result<
             InferenceSession::builder()
                 .model_bytes(encode_model(&Model::new(&graph))?)
                 .execution_provider(provider.clone())
+                // Keep TopK's authored dtype and attribute admission boundaries.
+                .option("opset_conversion", "none")
                 .build()?,
         )
     };
@@ -22418,6 +22420,8 @@ fn strict_session() -> anyhow::Result<()> {
         InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
             .execution_provider(provider.clone())
+            // Exercise the fixture's authored schema, not its conversion to opset 29.
+            .option("opset_conversion", "none")
             .build()
             .map_err(anyhow::Error::from)
     };
