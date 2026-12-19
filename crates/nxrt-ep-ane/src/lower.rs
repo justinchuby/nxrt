@@ -213,6 +213,14 @@ fn convolution(
     .map_err(error)
 }
 
+/// Core signatures whose accepted attributes have the same semantics since opset 7.
+pub(super) fn stable_since_seven(n: &Node) -> bool {
+    matches!(
+        n.op_type.as_str(),
+        "Conv" | "MaxPool" | "AveragePool" | "Concat" | "Add" | "Relu"
+    )
+}
+
 pub(super) fn op(
     b: &Builder,
     n: &Node,
@@ -226,7 +234,8 @@ pub(super) fn op(
             n.attributes.keys()
         ))
     };
-    if !n.domain().is_empty() || !(13..=25).contains(&version) {
+    let compatible = (7..13).contains(&version) && stable_since_seven(n);
+    if !n.domain().is_empty() || !(compatible || (13..=25).contains(&version)) {
         return Err(unsupported());
     }
     let only = |names: &[&str]| n.attributes.keys().all(|s| names.contains(&s.as_str()));
@@ -240,9 +249,26 @@ pub(super) fn op(
         }
         ("AveragePool" | "MaxPool", [x]) if x.shape().len() == 4 => {
             let spec = nxrt_ir::pooling::Window2d::parse(n).map_err(error)?;
-            if spec.pads != [0; 4] {
-                return Err(unsupported());
-            }
+            let padded;
+            let x = if spec.pads == [0; 4] {
+                x
+            } else {
+                // Replication cannot change a maximum when every window
+                // intersects the input, even if all activations are negative.
+                let [t, l, h, r] = spec.pads;
+                if !spec.max || t.max(h) >= spec.kernel[0] || l.max(r) >= spec.kernel[1] {
+                    return Err(unsupported());
+                }
+                padded = b
+                    .pad(
+                        x,
+                        [t, h, l, r].map(|p| p as usize),
+                        ane::PadFillMode::Replicate,
+                        0.,
+                    )
+                    .map_err(error)?;
+                &padded
+            };
             let d = ane::Pooling2dDescriptor::new(
                 spec.kernel.map(|v| v as usize),
                 spec.strides.map(|v| v as usize),

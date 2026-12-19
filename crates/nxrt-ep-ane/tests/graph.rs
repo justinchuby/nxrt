@@ -9,7 +9,11 @@ use std::{fs, io::Write, time::Instant};
 #[ignore = "requires Apple Silicon and NXRT_ANE_MODEL and NXRT_ANE_IO directory with raw input"]
 fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::var("NXRT_ANE_MODEL")?;
-    let g = nxrt_loader::load_model(&path, &Default::default())?;
+    let mut limits = nxrt_loader::OnnxLoadLimits::default();
+    if let Ok(items) = std::env::var("NXRT_ANE_PROTO_ITEMS") {
+        limits.proto_items = items.parse()?;
+    }
+    let g = nxrt_loader::load_model(&path, &limits)?;
     let ep = AneExecutionProvider;
     let start = Instant::now();
     let &[id] = g.inputs() else {
