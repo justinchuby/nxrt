@@ -20374,7 +20374,7 @@ fn strict_ml_tree_float64_preserves_wide_comparison_membership_and_root_order() 
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
-fn strict_ml_tree_legacy_float64_sum_casts_once_on_metal() -> anyhow::Result<()> {
+fn strict_ml_tree_legacy_float64_scoring_casts_once_on_metal() -> anyhow::Result<()> {
     let build = strict_test_builder_with_ml_conversion(true)?;
     let threshold = 1.0f64.next_up();
     let above_midpoint = (1.0 + 2.0f64.powi(-24)).next_up();
@@ -20390,23 +20390,23 @@ fn strict_ml_tree_legacy_float64_sum_casts_once_on_metal() -> anyhow::Result<()>
     let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
     tree.set_domain("ai.onnx.ml");
     for (name, data) in [
-        ("nodes_treeids", vec![0, 0, 0]),
-        ("nodes_nodeids", vec![0, 1, 2]),
-        ("nodes_featureids", vec![0, 0, 0]),
-        ("nodes_truenodeids", vec![1, 0, 0]),
-        ("nodes_falsenodeids", vec![2, 0, 0]),
-        ("nodes_missing_value_tracks_true", vec![1, 0, 0]),
-        ("target_treeids", vec![0, 0]),
-        ("target_nodeids", vec![1, 2]),
-        ("target_ids", vec![0, 0]),
+        ("nodes_treeids", vec![0, 0, 0, 1]),
+        ("nodes_nodeids", vec![0, 1, 2, 0]),
+        ("nodes_featureids", vec![0, 0, 0, 0]),
+        ("nodes_truenodeids", vec![1, 0, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0, 0]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0, 0]),
+        ("target_treeids", vec![0, 0, 1]),
+        ("target_nodeids", vec![1, 2, 0]),
+        ("target_ids", vec![0, 0, 0]),
     ] {
         tree.attributes.insert(name.into(), Attribute::Ints(data));
     }
     for (name, values) in [
-        ("nodes_values_as_tensor", &[threshold, 0.0, 0.0][..]),
+        ("nodes_values_as_tensor", &[threshold, 0.0, 0.0, 0.0][..]),
         (
             "target_weights_as_tensor",
-            &[above_midpoint, negative_subnormal][..],
+            &[above_midpoint, negative_subnormal, 0.0][..],
         ),
     ] {
         tree.attributes.insert(
@@ -20423,42 +20423,128 @@ fn strict_ml_tree_legacy_float64_sum_casts_once_on_metal() -> anyhow::Result<()>
         (
             "nodes_modes".into(),
             Attribute::Strings(
-                ["BRANCH_LEQ", "LEAF", "LEAF"]
+                ["BRANCH_LEQ", "LEAF", "LEAF", "LEAF"]
                     .map(|s| s.as_bytes().to_vec())
                     .into(),
             ),
         ),
     ]);
-    graph.insert_node(tree);
-    let mut session = build(graph)?;
-    assert_eq!(session.graph().opset_import(""), Some(29));
-    for cases in [
-        &[threshold, threshold.next_up(), f64::NAN][..],
-        &[threshold.next_up()][..],
-    ] {
-        let input = Tensor::from_raw(
-            DataType::Float64,
-            vec![cases.len(), 1],
-            &cases
+    let tree = graph.insert_node(tree);
+    for (aggregate, base) in [("SUM", None), ("AVERAGE", Some(0.125f64.next_down()))] {
+        let mut graph = graph.clone();
+        let mut node = graph.node_mut(tree);
+        node.attributes_mut().insert(
+            "aggregate_function".into(),
+            Attribute::String(aggregate.into()),
+        );
+        if let Some(base) = base {
+            node.attributes_mut().insert(
+                "base_values_as_tensor".into(),
+                Attribute::Tensor(TensorData::from_raw(
+                    DataType::Float64,
+                    vec![1],
+                    base.to_le_bytes().to_vec(),
+                )),
+            );
+        }
+        let mut session = build(graph)?;
+        assert_eq!(session.graph().opset_import(""), Some(29));
+        for cases in [
+            &[threshold, threshold.next_up(), f64::NAN][..],
+            &[threshold.next_up()][..],
+        ] {
+            let input = Tensor::from_raw(
+                DataType::Float64,
+                vec![cases.len(), 1],
+                &cases
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )?;
+            let output = session.run(&[("x", &input)])?;
+            assert_eq!(output[0].dtype, DataType::Float32);
+            assert_eq!(output[0].shape, [cases.len(), 1]);
+            let expected = cases
                 .iter()
-                .flat_map(|x| x.to_le_bytes())
-                .collect::<Vec<_>>(),
-        )?;
-        let output = session.run(&[("x", &input)])?;
-        assert_eq!(output[0].dtype, DataType::Float32);
-        assert_eq!(output[0].shape, [cases.len(), 1]);
-        let expected = cases
-            .iter()
-            .flat_map(|&x| {
-                if x.is_nan() || x <= threshold {
-                    1.0f32.next_up()
-                } else {
-                    -f32::from_bits(1)
-                }
-                .to_le_bytes()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(output[0].as_bytes(), expected);
+                .flat_map(|&x| {
+                    let vote = if x.is_nan() || x <= threshold {
+                        above_midpoint
+                    } else {
+                        negative_subnormal
+                    };
+                    (base.map_or(vote, |base| vote / 2.0 + base) as f32).to_le_bytes()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(output[0].as_bytes(), expected, "{aggregate}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_float64_add_and_div_preserve_broadcast_and_ieee_rounding() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    let mut operands = vec![
+        0.0f64,
+        -0.0,
+        1.0,
+        2.0,
+        -2.0,
+        3.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        f64::from_bits(1),
+        f64::from_bits(3),
+        f64::from_bits(5),
+        f64::from_bits(0x000f_ffff_ffff_ffff),
+    ];
+    let mut state = 0x5afe_1234_9876_0bd5u64;
+    for _ in 0..50 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        operands.push(f64::from_bits(state));
+    }
+    let size = operands.len();
+    let raw = operands
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .collect::<Vec<_>>();
+    for op in ["Add", "Div"] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let lhs = graph.create_named_value("lhs", DataType::Float64, static_shape([size, 1]));
+        let rhs = graph.create_named_value("rhs", DataType::Float64, static_shape([1, size]));
+        let out = graph.create_named_value("out", DataType::Float64, static_shape([size, size]));
+        graph.set_inputs(vec![lhs, rhs]);
+        graph.set_outputs(vec![out]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            op,
+            vec![Some(lhs), Some(rhs)],
+            vec![out],
+        ));
+        let lhs = Tensor::from_raw(DataType::Float64, vec![size, 1], &raw)?;
+        let rhs = Tensor::from_raw(DataType::Float64, vec![1, size], &raw)?;
+        let mut session = build(graph)?;
+        assert!(session.execution_provider_fallback_report().is_none());
+        let output = session.run(&[("lhs", &lhs), ("rhs", &rhs)])?;
+        assert_eq!(output[0].shape, [size, size]);
+        assert_eq!(output[0].dtype, DataType::Float64);
+        for (i, bits) in output[0].as_bytes().chunks_exact(8).enumerate() {
+            let a = operands[i / size];
+            let b = operands[i % size];
+            let expected = if op == "Add" { a + b } else { a / b };
+            let got = f64::from_le_bytes(bits.try_into()?);
+            assert!(
+                got.to_bits() == expected.to_bits() || (got.is_nan() && expected.is_nan()),
+                "{op}({a:?}, {b:?}) = {got:?}, expected {expected:?}"
+            );
+        }
     }
     Ok(())
 }

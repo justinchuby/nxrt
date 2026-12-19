@@ -5,10 +5,9 @@ use nxrt_ep_ops::ml_preprocess::Norm;
 
 use crate::region::{
     builder::{Builder, Value},
-    word_cast_shader::{ADD_BINARY64, F64_WORDS_TO_F32_BITS, MULTIPLY_BINARY64},
+    word_cast_shader::{ADD_BINARY64, DIVIDE_BINARY64, F64_WORDS_TO_F32_BITS, MULTIPLY_BINARY64},
 };
 
-const DIVIDE_BINARY64: &str = include_str!("../../region/divide_binary64_to_binary32.ucl");
 // The L2 sum supplies a nonnegative value or NaN.
 const SQRT_BINARY64: &str = include_str!("../../region/sqrt_binary64.ucl");
 
@@ -48,6 +47,7 @@ pub(super) fn emit(
     let divide = [
         DIVIDE_START,
         DIVIDE_BINARY64,
+        "    }\n",
         F64_WORDS_TO_F32_BITS,
         DIVIDE_END,
     ]
@@ -131,12 +131,13 @@ MAIN_FUNCTION($0) {
   int slice = ucl::GetGlobalId<2>();
   if (row >= args.output.Width() || slice >= args.output.Slices()) return;
   int features = args.output.Channels();
-  int4 norm = args.norms.Read(row, 0, 0);
+  int4 divisor = args.norms.Read(row, 0, 0);
   float4 result = ucl::Init<float4>(0.0f);
   for (int lane = 0; lane < 4; ++lane) {
     int feature = 4 * slice + lane;
     if (feature >= features) continue;
     int4 words = args.source.Read(row * features + feature, 0, 0);
+    if ((divisor.x | (divisor.y & 0x7fffffff)) != 0) {
 "#;
 
 const DIVIDE_END: &str = r#"

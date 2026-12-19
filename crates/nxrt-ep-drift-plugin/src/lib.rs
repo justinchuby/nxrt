@@ -2053,13 +2053,14 @@ impl ExecutionProvider for DriftProvider {
         {
             return contiguous_matmul();
         }
-        let dynamic_support = if bitwise::integer_arithmetic(node, opset).is_some()
-            && dtypes == [DataType::Int64; 2]
+        let dynamic_support = if let [left, right] = dtypes
+            && left == right
+            && bitwise::word_arithmetic(node, opset)
+                .is_some_and(|operation| operation.paired_opcode(*left).is_some())
         {
             Some((
-                shapes.iter().all(|shape| shape.len() <= 4)
-                    && elementwise::supports(2, shapes, &[DataType::Float32; 2]),
-                "ML Drift INT64 arithmetic needs compatible broadcast shapes of rank at most four",
+                bitwise::supports_paired_shapes(shapes),
+                "ML Drift paired-word arithmetic needs compatible broadcast shapes of rank at most four within the GPU word capacity",
             ))
         } else if bitwise::Bitwise::opcode(node, opset).is_some()
             && shapes.iter().flatten().any(|dim| dim.as_static().is_none())
@@ -2068,7 +2069,7 @@ impl ExecutionProvider for DriftProvider {
                 bitwise::Bitwise::supports_shapes(node, opset, shapes, dtypes),
                 "ML Drift bitwise and Mod need supported dtypes and compatible rank at most four",
             ))
-        } else if bitwise::integer_arithmetic(node, opset).is_some()
+        } else if bitwise::word_arithmetic(node, opset).is_some()
             && dtypes == [DataType::Float32; 2]
         {
             Some((
@@ -2434,7 +2435,7 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
-        if let Some(arithmetic) = bitwise::integer_arithmetic(node, opset) {
+        if let Some(arithmetic) = bitwise::word_arithmetic(node, opset) {
             return Ok(elementwise::prepare_word_arithmetic(
                 Arc::clone(&self.backend),
                 node.op_type.clone(),

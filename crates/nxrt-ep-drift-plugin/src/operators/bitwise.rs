@@ -9,19 +9,49 @@ use nxrt_ir::{DataType, Node, Shape};
 
 use super::{
     Backend, DeviceGraph, diagnostic,
-    select_shader::{self, Operation, Words},
+    select_shader::{self, F64_ADD, F64_DIV, Operation, Words},
     select_shape,
 };
 
 #[derive(Clone, Copy)]
 pub(super) struct WordArithmetic {
-    pub(super) integer: u32,
+    integer: u32,
     pub(super) float: u32,
     host: SignedBinary,
 }
 
-/// Arithmetic and ordering on signed 64-bit index tensors carried as paired words.
-pub(super) fn integer_arithmetic(node: &Node, opset: u64) -> Option<WordArithmetic> {
+impl WordArithmetic {
+    pub(super) fn paired_opcode(self, dtype: DataType) -> Option<u32> {
+        match (dtype, self.host) {
+            (DataType::Int64, _) => Some(self.integer),
+            (DataType::Float64, SignedBinary::Add) => Some(F64_ADD),
+            (DataType::Float64, SignedBinary::Div) => Some(F64_DIV),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn supports_paired_shapes(shapes: &[Shape]) -> bool {
+    if shapes.iter().any(|shape| shape.len() > 4)
+        || !super::elementwise::supports(2, shapes, &[DataType::Float32; 2])
+    {
+        return false;
+    }
+    let extents = shapes
+        .iter()
+        .map(|shape| {
+            shape
+                .iter()
+                .map(|dim| dim.as_static().unwrap_or(1))
+                .collect()
+        })
+        .collect::<Vec<Vec<usize>>>();
+    extents.iter().any(|shape| shape.contains(&0))
+        || Bitwise::arithmetic(0, &extents).is_some_and(|spec| spec.words_fit())
+}
+
+/// Arithmetic and ordering on tensors carried as paired words.
+pub(super) fn word_arithmetic(node: &Node, opset: u64) -> Option<WordArithmetic> {
     if !cfg!(target_endian = "little")
         || !node.is_default_domain()
         || !node.attributes.is_empty()
@@ -50,74 +80,93 @@ pub(super) fn prepare_arithmetic(
     arithmetic: WordArithmetic,
     backend: Arc<Backend>,
 ) -> Box<dyn Kernel> {
-    Box::new(IntegerArithmetic {
-        code: arithmetic.integer,
+    Box::new(PairedArithmetic {
+        arithmetic,
         backend,
-        host: arithmetic.host,
         compiled: Mutex::new(None),
     })
 }
 
-struct IntegerArithmetic {
-    code: u32,
+struct PairedArithmetic {
+    arithmetic: WordArithmetic,
     backend: Arc<Backend>,
-    host: SignedBinary,
     compiled: Mutex<Option<BitwiseKernel>>,
 }
 
-impl Kernel for IntegerArithmetic {
+impl Kernel for PairedArithmetic {
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
         let ([left, right], [output]) = (inputs, &mut *outputs) else {
             return Err(EpError::KernelFailed(
-                "ML Drift INT64 arithmetic needs two inputs and one output".into(),
+                "ML Drift paired arithmetic needs two inputs and one output".into(),
             ));
         };
+        let dtype = left.dtype;
+        let code = self.arithmetic.paired_opcode(dtype).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift paired arithmetic does not support {dtype:?} for this operator"
+            ))
+        })?;
         // Metadata results already reside on Host. Use the portable scalar
         // contract rather than sending small results through a shader.
         const MAX_HOST_INT64_ELEMENTS: usize = 64;
-        if output.dtype == DataType::Int64
+        if dtype == DataType::Int64
+            && output.dtype == DataType::Int64
             && output
                 .checked_numel()
                 .is_some_and(|elements| (1..=MAX_HOST_INT64_ELEMENTS).contains(&elements))
         {
-            return self.host.execute_host(left, right, output);
+            return self.arithmetic.host.execute_host(left, right, output);
         }
         let expected = nxrt_ir::broadcast_shapes(left.shape, right.shape).map_err(|error| {
-            EpError::KernelFailed(format!("ML Drift INT64 arithmetic: {error}"))
+            EpError::KernelFailed(format!("ML Drift {dtype:?} arithmetic: {error}"))
         })?;
         if inputs
             .iter()
-            .any(|input| input.is_absent() || input.dtype != DataType::Int64)
+            .any(|input| input.is_absent() || input.dtype != dtype)
             || output.is_absent()
-            || output.dtype != DataType::Int64
+            || output.dtype != dtype
             || output.shape != expected
         {
             return Err(EpError::KernelFailed(format!(
-                "ML Drift INT64 arithmetic requires INT64 inputs and output shape {expected:?}"
+                "ML Drift {dtype:?} arithmetic requires matching input and output types and output shape {expected:?}"
             )));
         }
         if expected.contains(&0) {
             return Ok(());
         }
+        if dtype == DataType::Float64 {
+            output.validate()?;
+            for input in inputs {
+                input.validate()?;
+                super::cast::validate_disjoint_buffers(
+                    "Float64 arithmetic",
+                    input.data_ptr::<u8>(),
+                    input.byte_size(),
+                    output.data_ptr_mut::<u8>(),
+                    output.byte_size(),
+                )?;
+            }
+        }
         let mut compiled = self.compiled.lock().map_err(|_| {
-            EpError::KernelFailed(
-                "ML Drift INT64 arithmetic specialization lock is poisoned".into(),
-            )
+            EpError::KernelFailed(format!(
+                "ML Drift {dtype:?} arithmetic specialization lock is poisoned"
+            ))
         })?;
         if let Some(kernel) = compiled.as_ref().filter(|kernel| {
-            kernel
-                .spec
-                .input_shapes
-                .iter()
-                .map(Vec::as_slice)
-                .eq([left.shape, right.shape])
+            kernel.spec.code == code
+                && kernel
+                    .spec
+                    .input_shapes
+                    .iter()
+                    .map(Vec::as_slice)
+                    .eq([left.shape, right.shape])
         }) {
             return kernel.execute(inputs, outputs);
         }
         let shapes = [left.shape.to_vec(), right.shape.to_vec()];
-        let spec = Bitwise::arithmetic(self.code, &shapes).ok_or_else(|| {
+        let spec = Bitwise::arithmetic(code, &shapes).filter(Bitwise::words_fit).ok_or_else(|| {
             EpError::KernelFailed(format!(
-                "ML Drift INT64 arithmetic cannot bind shapes {shapes:?}"
+                "ML Drift {dtype:?} arithmetic cannot bind shapes {shapes:?}; use broadcastable rank at most four within the GPU word capacity"
             ))
         })?;
         compiled
@@ -275,6 +324,9 @@ impl Bitwise {
     fn wire_width(&self, dtype: DataType) -> Option<usize> {
         if (25..=30).contains(&self.code) {
             return (dtype == DataType::Int64).then_some(8);
+        }
+        if matches!(self.code, F64_ADD | F64_DIV) {
+            return (dtype == DataType::Float64).then_some(8);
         }
         if dtype == DataType::Float32 {
             use nxrt_ir::modulo::ModMode;
