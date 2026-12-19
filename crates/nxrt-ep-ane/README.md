@@ -770,7 +770,7 @@ Fixed-capacity state keeps the decode graph stable. Size the context for
 the workload because state replacement and attention can touch unused slots.
 The dynamic graph remains the default.
 
-The engine ranks regions in the optimized graph by estimated warm savings
+The host-only placement adapter ranks regions by estimated warm savings
 with `--ane-prompt-rows` (128) and `--ane-decode-steps` (32). The loader
 reserves selected FP16 bytes against shared Host capacity once per model,
 up to `--ane-weight-bytes` (2147483648). If no profitable bank fits,
@@ -2541,6 +2541,14 @@ target/release/nxrt serve target/ane-eval/qwen.gguf \
   --drift-metal "$PWD/target/release/libnxrt_ep_drift_plugin.dylib" \
   --ane prefill --ane-prefill-min-tokens 2 --calibrate-prefill
 ```
+
+In this mode omit `--ane-prompt-rows`. On specialization the ANE EP prices
+each projection at its actual row count against CPU and eligible packed
+Drift kernels. It ranks positive savings per FP16 weight byte and charges
+the shared model budget before binding programs. Later shapes can use
+remaining capacity. Previously funded banks stay resident even when a
+different lane wins for a new shape. A small budget can leave every
+projection on the fallback. No deployment file is required.
 
 Both executors use the same imported graph source, external mapping
 admission and memory governor. Only fresh, unpadded prompts meeting the

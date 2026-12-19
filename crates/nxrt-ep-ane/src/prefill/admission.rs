@@ -1,6 +1,5 @@
-//! Per-session handoff from a global resident-weight planner. Selection is
-//! frozen before the first specialization so an executor never caches a
-//! transient placement while other models are still being admitted.
+//! Resident weights are either explicitly assigned or funded by the EP
+//! at concrete shape specialization. Cached kernels retain their grants.
 use super::tiles::best_width;
 use super::*;
 use nxrt_ir::NodeId;
@@ -345,11 +344,12 @@ impl Profile {
     }
 }
 
-/// Supply a fresh handle to one provider. The caller decides which offers
-/// to accept after model optimization, before requesting the first forward.
+/// One handle per provider, optionally sharing a runtime budget with peers
+/// that also share the same immutable program pool.
 #[derive(Default)]
 pub struct Admission {
     selected: OnceLock<HashMap<NodeId, Slot>>,
+    pub(super) runtime: Option<Arc<RuntimeBudget>>,
 }
 #[derive(Clone, Copy)]
 struct PipelineOffer {
@@ -387,7 +387,19 @@ impl Slot {
 }
 
 impl Admission {
+    pub fn runtime(budget: Arc<RuntimeBudget>) -> Self {
+        Self {
+            runtime: Some(budget),
+            selected: OnceLock::new(),
+        }
+    }
+
     pub fn commit<'a>(&self, selected: impl IntoIterator<Item = &'a RegionEstimate>) -> Result<()> {
+        if self.runtime.is_some() {
+            return Err(error(
+                "runtime ANE budget already configured. Omit fixed region assignments",
+            ));
+        }
         let mut slots = HashMap::new();
         let mut candidates = Vec::new();
         for region in selected {
@@ -1094,6 +1106,61 @@ mod tests {
         assert_eq!(offers[0].decode_saved_us, 0.);
         p.max_program_bytes = offers[0].weight_bytes.get() - 1;
         assert!(p.estimate_regions(&g, rows)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_prices_real_rows_and_charges_shared_banks_once() -> Result<()> {
+        let (mut g, id) = linear_graph();
+        bind_linear(&mut g, id);
+        let p = Profile {
+            min_rows: NonZeroUsize::new(2).unwrap(),
+            linear_prefill: true,
+            ..super::super::tests::profile()
+        };
+        let hits = Arc::new(AtomicUsize::new(0));
+        let calls = hits.clone();
+        let budget = RuntimeBudget::default();
+        let cap = std::num::NonZeroU64::new(2 << 20).unwrap();
+        budget.initialize(cap, move |bytes| {
+            assert_eq!(bytes, cap.get());
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err("grant denied".into());
+            }
+            Ok(())
+        });
+        budget.initialize(cap, |_| panic!("sibling changed the primary grant"));
+        let allows = |rows, peer: Option<&packed::Prefill>| {
+            let n = g.node(id);
+            budget.allows(&g, n, &Region::from_graph(&g, n, rows).unwrap(), p, peer)
+        };
+        let fast = packed::Prefill {
+            target: PackedTarget {
+                provider: Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+                host_gb_s: 40.,
+                device_gb_s: 200.,
+                dispatch_us: 1.,
+                staging_gb_s: 200.,
+            },
+            gflops: 10000.,
+            formats: &[Format::Q4_0],
+        };
+        assert!(!allows(2, None)?);
+        assert!(!allows(128, Some(&fast))?);
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        assert!(allows(128, None).is_err());
+        std::thread::scope(|s| {
+            for rows in [128, 256, 128, 384] {
+                let f = &allows;
+                s.spawn(move || assert!(f(rows, None).unwrap()));
+            }
+        });
+        assert!(!allows(128, Some(&fast))?);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        let small = RuntimeBudget::default();
+        small.initialize(std::num::NonZeroU64::MIN, |_| panic!("over budget"));
+        let n = g.node(id);
+        assert!(!small.allows(&g, n, &Region::from_graph(&g, n, 128).unwrap(), p, None)?);
         Ok(())
     }
 
