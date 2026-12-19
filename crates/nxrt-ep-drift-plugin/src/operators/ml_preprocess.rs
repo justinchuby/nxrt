@@ -14,6 +14,9 @@ use super::{
     word_buffer::with_word_buffers,
 };
 
+#[path = "ml_preprocess/f64_normalize.rs"]
+mod f64_normalize;
+
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     ml_preprocess::matches(node, opset)
 }
@@ -57,7 +60,10 @@ fn geometry(
             if cfg!(target_endian = "little")
                 && matches!(
                     operation,
-                    Operation::Binarizer(_) | Operation::Imputer(_) | Operation::Scaler { .. }
+                    Operation::Binarizer(_)
+                        | Operation::Imputer(_)
+                        | Operation::Scaler { .. }
+                        | Operation::Normalizer(Norm::Max | Norm::L1)
                 ) =>
         {
             3
@@ -66,13 +72,26 @@ fn geometry(
             return Err(failure(
                 op,
                 format_args!(
-                    "expected FP32 or INT32, little-endian INT64, or little-endian FP64 for Binarizer/Imputer/Scaler, got {dtype:?}"
+                    "expected FP32 or INT32, little-endian INT64, or little-endian FP64 for Binarizer/Imputer/Scaler and MAX/L1 Normalizer, got {dtype:?}"
                 ),
             ));
         }
     };
     let features = shape.last().copied().unwrap_or(1);
     operation.validate(dtype, shape.len(), Some(features))?;
+    // Binary64 norms visit a row in input order without partitioning its sum.
+    const MAX_SOFTWARE_NORM_WIDTH: usize = 65_536;
+    if dtype_code == 3
+        && matches!(operation, Operation::Normalizer(_))
+        && features > MAX_SOFTWARE_NORM_WIDTH
+    {
+        return Err(failure(
+            op,
+            format_args!(
+                "FP64 normalization width {features} exceeds the {MAX_SOFTWARE_NORM_WIDTH}-feature Metal limit; use a provider with wider native normalization"
+            ),
+        ));
+    }
     let mut descriptor = [0; 9];
     descriptor[1] = dtype_code;
     descriptor[0] = match operation {
@@ -506,6 +525,10 @@ fn compile(
                 let centered = builder.elementwise(Binary::Sub, input, offset, matrix)?;
                 builder.elementwise(Binary::Mul, centered, scale, matrix)?
             }
+        }
+        Operation::Normalizer(norm) if storage == 3 => {
+            let input = builder.word_input(wire)?;
+            f64_normalize::emit(&mut builder, input, rows, features, norm)?
         }
         Operation::Normalizer(norm) => {
             let input = feature_input(&mut builder, rows, features, storage)?;

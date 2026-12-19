@@ -1,0 +1,89 @@
+      {
+        uint numerator_lo = ucl::Reinterpret<int, uint>(words.x);
+        uint numerator_hi = ucl::Reinterpret<int, uint>(words.y);
+        uint denominator_lo = ucl::Reinterpret<int, uint>(norm.x);
+        uint denominator_hi = ucl::Reinterpret<int, uint>(norm.y);
+        uint numerator_mag = numerator_hi & 0x7fffffffu;
+        uint denominator_mag = denominator_hi & 0x7fffffffu;
+        // Normalizer defines a zero norm as a pass-through, including -0.
+        if ((denominator_mag | denominator_lo) != 0u) {
+          bool numerator_zero = (numerator_mag | numerator_lo) == 0u;
+          bool numerator_inf = numerator_mag == 0x7ff00000u && numerator_lo == 0u;
+          bool denominator_inf = denominator_mag == 0x7ff00000u && denominator_lo == 0u;
+          bool numerator_nan = numerator_mag >= 0x7ff00000u && !numerator_inf;
+          bool denominator_nan = denominator_mag >= 0x7ff00000u && !denominator_inf;
+          uint quotient_hi = (numerator_hi ^ denominator_hi) & 0x80000000u;
+          uint quotient_lo = 0u;
+          if (numerator_nan || denominator_nan || (numerator_inf && denominator_inf)) {
+            quotient_hi |= 0x7ff80000u;
+          } else if (numerator_inf) {
+            quotient_hi |= 0x7ff00000u;
+          } else if (!numerator_zero && !denominator_inf) {
+            int numerator_exp = ucl::Convert<int>(numerator_mag >> 20u) - 1023;
+            int denominator_exp = ucl::Convert<int>(denominator_mag >> 20u) - 1023;
+            numerator_hi = numerator_mag & 0x000fffffu;
+            denominator_hi = denominator_mag & 0x000fffffu;
+            if (numerator_exp == -1023) {
+              numerator_exp = -1022;
+              while (numerator_hi < 0x00100000u) {
+                numerator_hi = (numerator_hi << 1u) | (numerator_lo >> 31u);
+                numerator_lo <<= 1u;
+                numerator_exp -= 1;
+              }
+            } else {
+              numerator_hi |= 0x00100000u;
+            }
+            if (denominator_exp == -1023) {
+              denominator_exp = -1022;
+              while (denominator_hi < 0x00100000u) {
+                denominator_hi = (denominator_hi << 1u) | (denominator_lo >> 31u);
+                denominator_lo <<= 1u;
+                denominator_exp -= 1;
+              }
+            } else {
+              denominator_hi |= 0x00100000u;
+            }
+            int exponent = numerator_exp - denominator_exp;
+            if (numerator_hi < denominator_hi ||
+                (numerator_hi == denominator_hi && numerator_lo < denominator_lo)) {
+              numerator_hi = (numerator_hi << 1u) | (numerator_lo >> 31u);
+              numerator_lo <<= 1u;
+              exponent -= 1;
+            }
+            if (exponent > 127) {
+              quotient_hi |= 0x7ff00000u;
+            } else if (exponent >= -150) {
+              uint rem_lo = numerator_lo - denominator_lo;
+              uint rem_hi = numerator_hi - denominator_hi - (numerator_lo < denominator_lo ? 1u : 0u);
+              uint lo = 1u;
+              uint hi = 0u;
+              // The leading bit is known; emit 52 fraction bits and one guard bit.
+              for (int bit = 0; bit < 53; ++bit) {
+                rem_hi = (rem_hi << 1u) | (rem_lo >> 31u);
+                rem_lo <<= 1u;
+                bool take = rem_hi > denominator_hi ||
+                            (rem_hi == denominator_hi && rem_lo >= denominator_lo);
+                if (take) {
+                  rem_hi -= denominator_hi + (rem_lo < denominator_lo ? 1u : 0u);
+                  rem_lo -= denominator_lo;
+                }
+                if (bit < 52) {
+                  hi = (hi << 1u) | (lo >> 31u);
+                  lo = (lo << 1u) | (take ? 1u : 0u);
+                } else if (take && ((rem_hi | rem_lo) != 0u || (lo & 1u) != 0u)) {
+                  lo += 1u;
+                  if (lo == 0u) hi += 1u;
+                }
+              }
+              if (hi >= 0x00200000u) {
+                exponent += 1;
+                hi = 0x00100000u;
+              }
+              quotient_hi |= (ucl::Convert<uint>(exponent + 1023) << 20u) | (hi & 0x000fffffu);
+              quotient_lo = lo;
+            }
+          }
+          words.x = ucl::Reinterpret<uint, int>(quotient_lo);
+          words.y = ucl::Reinterpret<uint, int>(quotient_hi);
+        }
+      }

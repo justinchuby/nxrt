@@ -14042,6 +14042,59 @@ fn check_ml_preprocess(
         }
     }
 
+    let denormal = f64::from_bits(1);
+    let norm_inputs = [
+        [-16_777_216.0, -16_777_217.0, -16_777_218.0, -16_777_219.0],
+        [f64::NEG_INFINITY, f64::MAX, 0.0, -denormal],
+        [-0.0, 0.0, -1.0, f64::NEG_INFINITY],
+        [f64::NAN, 1.0, 2.0, -3.0],
+        [f64::INFINITY, -1.0, 0.0, f64::NEG_INFINITY],
+        [denormal, 2.0 * denormal, 3.0 * denormal, -denormal],
+        [-0.0, 0.0, -0.0, 0.0],
+    ];
+    let bytes: Vec<_> = norm_inputs
+        .iter()
+        .flatten()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+    let norm_shape = [norm_inputs.len(), 4];
+    let input = Tensor::from_raw(DataType::Float64, norm_shape.to_vec(), &bytes)?;
+    for kind in ["MAX", "L1"] {
+        let output = session(
+            "Normalizer",
+            DataType::Float64,
+            DataType::Float32,
+            &norm_shape,
+            vec![("norm", Attribute::String(kind.into()))],
+        )?
+        .run(&[("x", &input)])?;
+        assert_eq!(output[0].shape, norm_shape);
+        for (row, (values, actual)) in norm_inputs
+            .into_iter()
+            .zip(output[0].to_vec_f32().chunks_exact(4))
+            .enumerate()
+        {
+            let norm = if kind == "MAX" {
+                values.into_iter().fold(f64::NEG_INFINITY, |a, b| {
+                    if a.is_nan() || b.is_nan() {
+                        f64::NAN
+                    } else {
+                        a.max(b)
+                    }
+                })
+            } else {
+                values.into_iter().fold(0.0, |sum, x| sum + x.abs())
+            };
+            for (column, (value, &got)) in values.into_iter().zip(actual).enumerate() {
+                let expected = (if norm == 0.0 { value } else { value / norm }) as f32;
+                anyhow::ensure!(
+                    got.to_bits() == expected.to_bits() || (got.is_nan() && expected.is_nan()),
+                    "strict FP64 {kind} Normalizer at [{row}, {column}]: got {got:?}, expected {expected:?}"
+                );
+            }
+        }
+    }
+
     let normal = Tensor::from_f32(&[2, 3], &[-6., -3., -2., -10., 0., -5.])?;
     let output = session("Normalizer", f32, f32, &[2, 3], vec![])?.run(&[("x", &normal)])?;
     anyhow::ensure!(
