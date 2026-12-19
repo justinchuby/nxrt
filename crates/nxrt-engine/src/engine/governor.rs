@@ -1485,6 +1485,7 @@ pub(crate) fn governor_kv_config(
             .and_then(|value| value.checked_mul(head_dim))
             .context("KV page value count overflowed Resource Governor accounting")?;
         let layer_bytes = match config.kv_cache_dtype {
+            KvDType::F16 => values.checked_mul(2),
             KvDType::F32 => values.checked_mul(4),
             KvDType::Int8 | KvDType::Fp8E4M3Fn | KvDType::Fp8E5M2 => {
                 let scales = 2_u64
@@ -2254,7 +2255,7 @@ mod tests {
 
     #[test]
     fn native_kv_accounting_uses_graph_storage_width() {
-        let config = EngineConfig::default();
+        let mut config = EngineConfig::default();
         let kv_model = KvModelInfo {
             tensor_config: nxrt_kv::PageTensorConfig {
                 num_layers: 1,
@@ -2296,7 +2297,20 @@ mod tests {
         let host_mirror = governor_kv_config(Some(&kv_model), &config).unwrap();
 
         assert_eq!(native.bytes_per_token(), Some(32));
-        assert_eq!(host_mirror.bytes_per_token(), Some(64));
+        assert_eq!(host_mirror.bytes_per_token(), Some(32));
+        config.kv_cache_dtype = KvDType::F32;
+        assert_eq!(
+            governor_kv_config(Some(&kv_model), &config)
+                .unwrap()
+                .bytes_per_token(),
+            Some(64)
+        );
+        assert_eq!(
+            governor_native_kv_config(Some(&kv_model), &config)
+                .unwrap()
+                .bytes_per_token(),
+            Some(32)
+        );
     }
 
     fn native_kv_model_with_specs(specs: Vec<crate::kv_sizing::KvTensorSpec>) -> KvModelInfo {

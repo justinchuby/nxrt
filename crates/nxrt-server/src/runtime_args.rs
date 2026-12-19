@@ -130,9 +130,8 @@ pub struct EngineArgs {
     /// Explicit semantic JSON source used by the selected GGUF frontend. May be repeated by role.
     #[arg(long, value_name = "ROLE=PATH", value_parser = parse_gguf_source_config)]
     pub gguf_source_config: Vec<(String, std::path::PathBuf)>,
-    /// Attention KV storage dtype in the graph built from a bare GGUF: f32 (default), f16 or bf16.
-    /// Distinct from --kv-cache-dtype (paged mirror codec), which must stay f32 for bare GGUF.
-    /// KV cache storage dtype for bare GGUF import (`f32`, `f16`, `bf16`, `f8`/`fp8`).
+    /// Attention KV storage in bare GGUF graphs. Defaults to f16.
+    /// --kv-cache-dtype independently controls the paged mirror.
     #[arg(long, value_name = "f32|f16|bf16|fp8", env = "ONNX_GENAI_GGUF_KV_STORAGE", value_parser = parse_gguf_kv_storage)]
     pub gguf_kv_storage: Option<ImportedKvStorage>,
     /// Original GGUF multimodal companion for the selected decoder.
@@ -327,8 +326,8 @@ pub fn parse_gguf_kv_storage(input: &str) -> Result<ImportedKvStorage, String> {
         _ => Err(format!(
             "What: {input:?} is not a bare-GGUF graph KV storage dtype. \
              Why: the imported attention cache supports only f32, f16, bf16, or fp8 (float8e4m3fn) storage. \
-             How: pass --gguf-kv-storage f32 (default), f16, bf16, or fp8; quantized codecs such as int8 \
-             belong to --kv-cache-dtype, which bare GGUF requires to stay f32."
+             How: pass --gguf-kv-storage f32, f16 (default), bf16, or fp8; quantized codecs such as int8 \
+             require a non-GGUF model with --kv-cache-dtype."
         )),
     }
 }
@@ -363,6 +362,11 @@ impl EngineArgs {
         )?;
         #[cfg(feature = "native-backend")]
         {
+            // The windowed worker currently accepts only F32 append state.
+            // Keep explicit requests below so incompatible choices fail visibly.
+            if self.gguf_windowed_image_max_peak_kv_bytes.is_some() {
+                config.gguf_import.kv_storage = ImportedKvStorage::Float32;
+            }
             config.gguf_import.windowed_image_max_peak_kv_bytes =
                 self.gguf_windowed_image_max_peak_kv_bytes;
         }
@@ -1222,17 +1226,33 @@ mod model_config_cli_tests {
     }
 
     #[test]
-    fn gguf_kv_storage_selects_graph_storage_and_defaults_to_f32() {
+    fn gguf_kv_storage_selects_graph_storage_and_defaults_to_f16() {
         let parse = |arguments: &[&str]| {
             let matches = EngineArgs::augment_args(clap::Command::new("nxrt"))
                 .try_get_matches_from(arguments)?;
             <EngineArgs as clap::FromArgMatches>::from_arg_matches(&matches)
         };
+        #[cfg(feature = "native-backend")]
+        {
+            let mut args = EngineArgs {
+                gguf_windowed_image_max_peak_kv_bytes: std::num::NonZeroUsize::new(1024),
+                ..Default::default()
+            };
+            assert_eq!(
+                args.to_config().unwrap().gguf_import.kv_storage,
+                ImportedKvStorage::Float32
+            );
+            args.gguf_kv_storage = Some(ImportedKvStorage::Float16);
+            assert_eq!(
+                args.to_config().unwrap().gguf_import.kv_storage,
+                ImportedKvStorage::Float16
+            );
+        }
         let default = EngineArgs::default().to_config().unwrap();
-        assert_eq!(default.gguf_import.kv_storage, ImportedKvStorage::Float32);
+        assert_eq!(default.gguf_import.kv_storage, ImportedKvStorage::Float16);
         assert_eq!(
             default.kv_cache_dtype,
-            nxrt_engine::KvDType::F32,
+            nxrt_engine::KvDType::F16,
             "the paged mirror codec is a separate setting"
         );
         for (value, expected) in [
@@ -1247,7 +1267,7 @@ mod model_config_cli_tests {
                 .to_config()
                 .unwrap();
             assert_eq!(config.gguf_import.kv_storage, expected, "{value}");
-            assert_eq!(config.kv_cache_dtype, nxrt_engine::KvDType::F32);
+            assert_eq!(config.kv_cache_dtype, nxrt_engine::KvDType::F16);
         }
         for bad in ["int8", "float16", "q8_0"] {
             let error = parse(&["nxrt", "--gguf-kv-storage", bad])

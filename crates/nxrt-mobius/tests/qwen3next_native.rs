@@ -376,6 +376,8 @@ fn check(merged: bool, fused_experts: bool, kernel: usize) {
     }
     let mut half = options(false);
     half.cache_dtype = DataType::Float16;
+    assert!(gguf::inspect_headers(&index, half, None).is_ok());
+    half.cache_dtype = DataType::Int8;
     assert!(gguf::inspect_headers(&index, half, None).is_err());
     assert!(gguf::inspect_headers(&index, options(false), None).is_ok());
     assert_eq!(

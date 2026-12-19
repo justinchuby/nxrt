@@ -607,5 +607,6 @@ pub(crate) fn resolve(
         output,
         layers,
         tensors,
-    })
+    })?
+    .with_cache_dtype(options.cache_dtype)
 }

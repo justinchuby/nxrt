@@ -15,7 +15,6 @@ use crate::{
     },
     nn::{Activation, Routing, SelectedNormalization},
 };
-use nxrt_ir::DataType;
 use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 fn bad(field: &str, why: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!(
@@ -83,12 +82,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
             "the original decoder must be causal",
         ));
     }
-    if options.cache_dtype != DataType::Float32 {
-        return Err(bad(
-            "cache_dtype",
-            "the current sequential envelope declares F32 KV state; select Float32 instead of silently changing state arithmetic",
-        ));
-    }
+
     let count = scalar(index, "qwen2moe.block_count")?;
     if count == 0 || count > options.max_layers || index.tensors.len() > options.max_tensors {
         return Err(bad(

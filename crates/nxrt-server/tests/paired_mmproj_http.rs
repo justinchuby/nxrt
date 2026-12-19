@@ -85,6 +85,7 @@ fn windowed_image_app(peak_kv_bytes: usize) -> (tempfile::TempDir, axum::Router)
                 native_device: Some(NativeDecodeDevice::Cpu),
                 context_limit: NonZeroUsize::new(32),
                 gguf_import: nxrt_engine::GgufImportPolicy {
+                    kv_storage: nxrt_engine::ImportedKvStorage::Float32,
                     windowed_image_max_peak_kv_bytes: NonZeroUsize::new(peak_kv_bytes),
                     ..Default::default()
                 },

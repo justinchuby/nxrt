@@ -417,14 +417,14 @@ pub struct ServeArgs {
     pub max_loaded_memory: Option<nxrt_engine::ResourceLimit>,
 
     /// Storage dtype for the host-side paged KV cache mirror.
-    /// Accepted values: f32, int8, fp8_e4m3fn, fp8_e5m2.
-    /// Falls back to ONNX_GENAI_KV_CACHE_DTYPE. Defaults to f32 (no quantisation).
-    /// Bare GGUF requires f32 here; select its graph KV storage with --gguf-kv-storage.
+    /// Accepted values: f16, f32, int8, fp8_e4m3fn, fp8_e5m2.
+    /// Falls back to ONNX_GENAI_KV_CACHE_DTYPE. Defaults to f16.
+    /// Bare GGUF accepts f16 or f32 here. Select its graph KV storage with --gguf-kv-storage.
     #[arg(
         long,
         env = "ONNX_GENAI_KV_CACHE_DTYPE",
         value_parser = parse_kv_cache_dtype,
-        default_value = "f32"
+        default_value = "f16"
     )]
     pub kv_cache_dtype: KvDType,
 
