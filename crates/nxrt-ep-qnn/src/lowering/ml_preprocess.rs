@@ -8,7 +8,10 @@ use nxrt_ir::{DataType, Graph, Node};
 use super::{LoweredQnnOp, LoweredTensor, LoweredUnit, QnnParamSpec, require_static_dims};
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
-use crate::ffi::{QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32, Qnn_DataType_t};
+use crate::ffi::{
+    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64,
+    Qnn_DataType_t,
+};
 use crate::runtime::QnnRuntime;
 use crate::shared_context::QuantEncoding;
 
@@ -27,6 +30,11 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     };
     let dtype = graph.value(*input).dtype();
     let output_dtype = op.output_dtype(dtype);
+    if dtype == DataType::Int64 && backend != QnnBackendKind::Gpu {
+        return Err(unsupported(
+            "Int64 preprocessing requires Adreno; choose that backend or another provider with Int64 tensor support".into(),
+        ));
+    }
     if output_dtype == DataType::Float32
         && (backend != QnnBackendKind::Gpu
             || runtime.config().gpu.precision != GpuPrecision::UserProvided)
@@ -57,6 +65,16 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     }
     op.validate(dtype, dims.len(), dims.last().map(|&n| n as usize))
         .map_err(|error| unsupported(error.to_string()))?;
+    let element_bytes = dtype.byte_size().max(output_dtype.byte_size()) as u32;
+    if dims
+        .iter()
+        .try_fold(element_bytes, |bytes, &dim| bytes.checked_mul(dim))
+        .is_none()
+    {
+        return Err(unsupported(
+            "reduce the input shape to fit QNN's 32-bit preprocessing buffer sizes".into(),
+        ));
+    }
 
     let onnx = |value_id, data_type| LoweredTensor::OnnxValue {
         value_id,
@@ -73,16 +91,20 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     };
     match op {
         Operation::Binarizer(threshold) => {
-            let (condition, zero, one) = if dtype == DataType::Int32 {
+            let (condition, zero, one) = if matches!(dtype, DataType::Int32 | DataType::Int64) {
                 let condition = match integer_threshold(threshold, dtype) {
                     IntegerThreshold::Always => lower.compare("ElementWiseEqual", x.clone(), x),
                     IntegerThreshold::Never => lower.compare("ElementWiseNotEqual", x.clone(), x),
                     IntegerThreshold::GreaterThan(bound) => {
-                        let bound = lower.ints("threshold", &[bound]);
+                        let bound = lower.ints("threshold", dtype, &[bound]);
                         lower.compare("ElementWiseGreater", x, bound)
                     }
                 };
-                (condition, lower.ints("zero", &[0]), lower.ints("one", &[1]))
+                (
+                    condition,
+                    lower.ints("zero", dtype, &[0]),
+                    lower.ints("one", dtype, &[1]),
+                )
             } else {
                 let threshold = lower.floats("threshold", &[threshold]);
                 (
@@ -112,10 +134,10 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
                     )
                 }
                 Imputation::Integer { sentinel, values } => {
-                    let sentinel = lower.ints("sentinel", &[sentinel]);
+                    let sentinel = lower.ints("sentinel", dtype, &[sentinel]);
                     (
                         lower.compare("ElementWiseEqual", x.clone(), sentinel),
-                        lower.ints("replacement", &values),
+                        lower.ints("replacement", dtype, &values),
                     )
                 }
             };
@@ -204,6 +226,7 @@ fn raw_dtype(dtype: DataType) -> Option<Qnn_DataType_t> {
     match dtype {
         DataType::Float32 => Some(QNN_DATATYPE_FLOAT_32),
         DataType::Int32 => Some(QNN_DATATYPE_INT_32),
+        DataType::Int64 => Some(QNN_DATATYPE_INT_64),
         _ => None,
     }
 }
@@ -215,15 +238,15 @@ struct Stages<'a> {
 }
 
 impl Stages<'_> {
-    fn constant(
+    fn constant<const N: usize>(
         &self,
         name: &str,
         data_type: Qnn_DataType_t,
-        values: impl IntoIterator<Item = [u8; 4]>,
+        values: impl IntoIterator<Item = [u8; N]>,
     ) -> LoweredTensor {
         let bytes: Vec<_> = values.into_iter().flatten().collect();
         let mut dims = vec![1; self.dims.len()];
-        *dims.last_mut().expect("nonempty rank checked at admission") = (bytes.len() / 4) as u32;
+        *dims.last_mut().expect("nonempty rank checked at admission") = (bytes.len() / N) as u32;
         LoweredTensor::StaticConstant {
             name: format!("qnn_{}_ml_{name}", self.node.id().0),
             data_type,
@@ -241,12 +264,20 @@ impl Stages<'_> {
         )
     }
 
-    fn ints(&self, name: &str, values: &[i64]) -> LoweredTensor {
-        self.constant(
-            name,
-            QNN_DATATYPE_INT_32,
-            values.iter().map(|&x| (x as i32).to_le_bytes()),
-        )
+    fn ints(&self, name: &str, dtype: DataType, values: &[i64]) -> LoweredTensor {
+        if dtype == DataType::Int64 {
+            self.constant(
+                name,
+                QNN_DATATYPE_INT_64,
+                values.iter().map(|x| x.to_le_bytes()),
+            )
+        } else {
+            self.constant(
+                name,
+                QNN_DATATYPE_INT_32,
+                values.iter().map(|&x| (x as i32).to_le_bytes()),
+            )
+        }
     }
 
     fn emit(

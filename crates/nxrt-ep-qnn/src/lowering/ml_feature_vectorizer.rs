@@ -6,7 +6,9 @@ use nxrt_ir::{DataType, Graph, Node};
 use super::{LoweredTensor, LoweredUnit, QnnParamSpec, ml_scores::ScoreOps, require_static_dims};
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
-use crate::ffi::{QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32, QNN_OP_PAD_SCHEME_CONSTANT};
+use crate::ffi::{
+    QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64, QNN_OP_PAD_SCHEME_CONSTANT,
+};
 use crate::runtime::QnnRuntime;
 use crate::shared_context::QuantEncoding;
 
@@ -41,9 +43,10 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     let data_type = match dtypes[0] {
         DataType::Float32 => QNN_DATATYPE_FLOAT_32,
         DataType::Int32 => QNN_DATATYPE_INT_32,
+        DataType::Int64 => QNN_DATATYPE_INT_64,
         dtype => {
             return Err(unsupported(format!(
-                "Adreno FeatureVectorizer requires Float32 or Int32 input, got {dtype:?}"
+                "Adreno FeatureVectorizer requires Float32, Int32, or Int64 input, got {dtype:?}; choose a provider supporting that input dtype"
             )));
         }
     };
@@ -63,6 +66,21 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         return Err(unsupported(format!(
             "bind a nonempty Float32 [{rows}, {total}] output with matching input rows"
         )));
+    }
+    let input_bytes = dtypes[0].byte_size() as u32;
+    if rows
+        .checked_mul(total)
+        .and_then(|n| n.checked_mul(4))
+        .is_none()
+        || dims.iter().any(|dims| {
+            dims.iter()
+                .try_fold(input_bytes, |bytes, &dim| bytes.checked_mul(dim))
+                .is_none()
+        })
+    {
+        return Err(unsupported(
+            "reduce the batch or feature widths to fit QNN's 32-bit feature buffers".into(),
+        ));
     }
     let mut lower = ScoreOps::new(
         node,
@@ -89,7 +107,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             dims,
             quant: QuantEncoding::None,
         };
-        if data_type == QNN_DATATYPE_INT_32 {
+        if data_type != QNN_DATATYPE_FLOAT_32 {
             let cast = lower.internal_shaped(QNN_DATATYPE_FLOAT_32, input.dims().to_vec());
             lower.emit("Cast", vec![input], cast.clone(), Vec::new());
             input = cast;

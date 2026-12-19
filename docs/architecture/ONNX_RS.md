@@ -1092,10 +1092,11 @@ L2 norms and quotients in binary64, for widths up to 65,536. L2 rounds each
 square and each addition in input order before computing the binary64 square root.
 CUDA and ROCm share the device kernels, including
 exact integer threshold comparisons and bit-preserving imputation.
-QNN lowers static Int32 `Binarizer` and `Imputer` on HTP and Adreno. In
-user-provided precision mode, Adreno also lowers Float32 preprocessing and
-Int32 `Normalizer` and `Scaler` with a Float32 cast. ANE's current Float16
-graph ABI does not admit these ML schemas' input types.
+QNN lowers static Int32 `Binarizer` and `Imputer` on HTP and Adreno and
+Int64 on Adreno, subject to backend validation of wide comparisons and
+selection. In user-provided precision mode, Adreno also lowers Float32
+preprocessing and Int32/Int64 `Normalizer` and `Scaler` with a Float32 cast.
+ANE's current Float16 graph ABI does not admit these ML schemas' input types.
 CPU and Drift also execute ML opset-1 `ArrayFeatureExtractor` (last-axis,
 zero-based selection) and `FeatureVectorizer` (declared-width concatenation,
 truncation, and zero padding). CPU supports managed string feature extraction
@@ -1114,8 +1115,9 @@ Dynamic indices need a provider that can report bounds errors at runtime.
 CUDA and ROCm execute `FeatureVectorizer` on Float32, Float64, Int32, and
 Int64 inputs. As on CPU, each declared `inputdimensions` block is truncated or
 zero-padded independently before concatenation into a Float32 result.
-QNN lowers nonempty static Float32 or Int32 blocks on Adreno in user-provided
-precision mode, preserving the Float32 output without implicit FP16 conversion.
+QNN lowers nonempty static Float32, Int32, or Int64 blocks on Adreno in
+user-provided precision mode, casting integers directly to Float32 without
+implicit FP16 conversion, subject to backend validation of the Cast dtype.
 Native CPU also executes ML opset-1 `CategoryMapper` in both Int64/String
 directions and `OneHotEncoder` on String, Int32, Int64, Float32, and Float64
 inputs. Numeric `OneHotEncoder` truncates in-range floats to Int64 category

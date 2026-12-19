@@ -142,58 +142,67 @@ fn ml_feature_vectorizer_converts_and_runs_without_host_fallback_on_adreno() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::{InferenceSession, Tensor};
 
-    let mut graph = Graph::new();
-    graph.set_opset_import("ai.onnx.ml", 1);
-    let a = add_val(&mut graph, "a", DataType::Int32, &[2, 3]);
-    let b = add_val(&mut graph, "b", DataType::Int32, &[2, 1]);
-    let y = add_val(&mut graph, "y", DataType::Float32, &[2, 5]);
-    graph.set_inputs(vec![a, b]);
-    graph.set_outputs(vec![y]);
-    let mut node = Node::new(
-        NodeId(0),
-        "FeatureVectorizer",
-        vec![Some(a), Some(b)],
-        vec![y],
-    );
-    node.set_domain("ai.onnx.ml");
-    node.attributes
-        .insert("inputdimensions".into(), Attribute::Ints(vec![2, 3]));
-    graph.insert_node(node);
-    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
-    let backend = config.backend;
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
-        .build()
-        .unwrap();
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
-    let nodes = session.graph().nodes();
-    assert_eq!(nodes.len(), 1);
-    assert_eq!(
-        compiled_qnn_backend(nodes.values().next().unwrap()),
-        Some(backend)
-    );
-    let a = Tensor::from_raw(
-        DataType::Int32,
-        vec![2, 3],
-        &[16_777_217i32, -2, 99, 4, 5, 98]
-            .map(i32::to_le_bytes)
-            .concat(),
-    )
-    .unwrap();
-    let b = Tensor::from_raw(
-        DataType::Int32,
-        vec![2, 1],
-        &[7i32, 8].map(i32::to_le_bytes).concat(),
-    )
-    .unwrap();
-    let output = session.run(&[("a", &a), ("b", &b)]).unwrap();
-    assert_eq!(output[0].shape, [2, 5]);
-    assert_eq!(
-        output[0].to_vec_f32(),
-        [16_777_216., -2., 7., 0., 0., 4., 5., 8., 0., 0.]
-    );
+    let midpoint = (1_i64 << 60) + (1_i64 << 36);
+    for (dtype, a_bytes, b_bytes, first) in [
+        (
+            DataType::Int32,
+            [16_777_217i32, -2, 99, 4, 5, 98]
+                .map(i32::to_le_bytes)
+                .concat(),
+            [7i32, 8].map(i32::to_le_bytes).concat(),
+            16_777_216.0,
+        ),
+        (
+            DataType::Int64,
+            [midpoint + 1, -2, 99, 4, 5, 98]
+                .map(i64::to_le_bytes)
+                .concat(),
+            [7i64, 8].map(i64::to_le_bytes).concat(),
+            ((1_i64 << 60) + (1_i64 << 37)) as f32,
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let a = add_val(&mut graph, "a", dtype, &[2, 3]);
+        let b = add_val(&mut graph, "b", dtype, &[2, 1]);
+        let y = add_val(&mut graph, "y", DataType::Float32, &[2, 5]);
+        graph.set_inputs(vec![a, b]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(
+            NodeId(0),
+            "FeatureVectorizer",
+            vec![Some(a), Some(b)],
+            vec![y],
+        );
+        node.set_domain("ai.onnx.ml");
+        node.attributes
+            .insert("inputdimensions".into(), Attribute::Ints(vec![2, 3]));
+        graph.insert_node(node);
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        assert!(session.execution_provider_fallback_report().is_none());
+        let a = Tensor::from_raw(dtype, vec![2, 3], &a_bytes).unwrap();
+        let b = Tensor::from_raw(dtype, vec![2, 1], &b_bytes).unwrap();
+        let output = session.run(&[("a", &a), ("b", &b)]).unwrap();
+        assert_eq!(output[0].shape, [2, 5]);
+        assert_eq!(
+            output[0].to_vec_f32(),
+            [first, -2., 7., 0., 0., 4., 5., 8., 0., 0.]
+        );
+    }
 }
 
 #[test]
@@ -533,6 +542,71 @@ fn ml_svm_direct_classifier_converts_and_keeps_raw_label_threshold_on_adreno() {
         .zip([0.25f32, 0.25, 0.5, 0.25])
     {
         assert!((actual - 1.0 / (1.0 + (-raw).exp())).abs() < 1e-5);
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_int64_preprocessing_runs_without_narrowing_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let wide = 1_i64 << 40;
+    for (op, attrs, expected) in [
+        (
+            "Binarizer",
+            vec![("threshold", Attribute::Float(wide as f32))],
+            [1_i64, 0, 1, 1],
+        ),
+        (
+            "Imputer",
+            vec![
+                ("replaced_value_int64", Attribute::Int(wide + 1)),
+                (
+                    "imputed_value_int64s",
+                    Attribute::Ints(vec![i64::MAX, i64::MIN]),
+                ),
+            ],
+            [i64::MAX, wide, wide + 2, i64::MIN],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = add_val(&mut graph, "x", DataType::Int64, &[2, 2]);
+        let y = add_val(&mut graph, "y", DataType::Int64, &[2, 2]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes
+            .extend(attrs.into_iter().map(|(name, attr)| (name.into(), attr)));
+        graph.insert_node(node);
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        assert!(session.execution_provider_fallback_report().is_none());
+        let input = [wide + 1, wide, wide + 2, wide + 1]
+            .map(i64::to_le_bytes)
+            .concat();
+        let x = Tensor::from_raw(DataType::Int64, vec![2, 2], &input).unwrap();
+        let output = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(
+            output[0].as_bytes(),
+            expected.map(i64::to_le_bytes).concat(),
+            "{op}"
+        );
     }
 }
 

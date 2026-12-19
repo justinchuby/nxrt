@@ -2347,6 +2347,9 @@ mod tests {
                 .flat_map(f32::to_le_bytes)
                 .collect::<Vec<_>>()
         };
+        let wide_ints = |data: [i64; 4]| data.map(i64::to_le_bytes).concat();
+        let wide = 1_i64 << 40;
+        let unit = 1_i64 << 32;
         for (config, op, dtype, output_dtype, attributes, input, expected) in [
             (
                 QnnConfig::htp(),
@@ -2368,6 +2371,39 @@ mod tests {
                 ],
                 ints([16_777_217, 16_777_216, 0, 16_777_217]),
                 ints([-2, 16_777_216, 0, 5]),
+            ),
+            (
+                QnnConfig::gpu(),
+                "Binarizer",
+                DataType::Int64,
+                DataType::Int64,
+                vec![("threshold", Attribute::Float(wide as f32))],
+                wide_ints([wide, wide + 1, i64::MIN, i64::MAX]),
+                wide_ints([0, 1, 0, 1]),
+            ),
+            (
+                QnnConfig::gpu(),
+                "Binarizer",
+                DataType::Int64,
+                DataType::Int64,
+                vec![("threshold", Attribute::Float(i64::MAX as f32))],
+                wide_ints([wide, wide + 1, i64::MIN, i64::MAX]),
+                wide_ints([0, 0, 0, 0]),
+            ),
+            (
+                QnnConfig::gpu(),
+                "Imputer",
+                DataType::Int64,
+                DataType::Int64,
+                vec![
+                    ("replaced_value_int64", Attribute::Int(wide + 1)),
+                    (
+                        "imputed_value_int64s",
+                        Attribute::Ints(vec![i64::MAX, i64::MIN]),
+                    ),
+                ],
+                wide_ints([wide + 1, wide, wide + 2, wide + 1]),
+                wide_ints([i64::MAX, wide, wide + 2, i64::MIN]),
             ),
             (
                 QnnConfig::gpu(),
@@ -2395,11 +2431,32 @@ mod tests {
             ),
             (
                 QnnConfig::gpu(),
+                "Scaler",
+                DataType::Int64,
+                DataType::Float32,
+                vec![
+                    ("offset", Attribute::Floats(vec![wide as f32])),
+                    ("scale", Attribute::Floats(vec![2.0_f32.powi(-17)])),
+                ],
+                wide_ints([wide + 1, wide + (1 << 17), -wide, 0]),
+                floats([0.0, 1.0, -16_777_216.0, -8_388_608.0]),
+            ),
+            (
+                QnnConfig::gpu(),
                 "Normalizer",
                 DataType::Int32,
                 DataType::Float32,
                 vec![("norm", Attribute::String(b"L2".to_vec()))],
                 ints([3, -4, 0, 0]),
+                floats([0.6, -0.8, 0.0, 0.0]),
+            ),
+            (
+                QnnConfig::gpu(),
+                "Normalizer",
+                DataType::Int64,
+                DataType::Float32,
+                vec![("norm", Attribute::String(b"L2".to_vec()))],
+                wide_ints([3 * unit, -4 * unit, 0, 0]),
                 floats([0.6, -0.8, 0.0, 0.0]),
             ),
         ] {
@@ -2414,24 +2471,32 @@ mod tests {
             node.attributes
                 .extend(attributes.into_iter().map(|(key, attr)| (key.into(), attr)));
             graph.insert_node(node);
-            if op == "Scaler" {
-                for narrower in [
+            let unsupported = if matches!(op, "Scaler" | "Normalizer") {
+                vec![
                     QnnConfig::htp(),
                     QnnConfig::gpu().with_gpu(|gpu| gpu.precision = GpuPrecision::Float16),
-                ] {
-                    let (runtime, _) = mock_runtime(narrower, false, false, false);
-                    let provider = QnnExecutionProvider::with_shared_context(
-                        QnnSharedContext::new(runtime).unwrap(),
-                        None,
-                    );
-                    InferenceSession::builder()
-                        .model_graph(graph.clone(), Default::default())
-                        .execution_provider(Arc::new(provider))
-                        .option("opset_conversion", "strict")
-                        .build()
-                        .err()
-                        .expect("Scaler must not silently narrow its Float32 arithmetic");
-                }
+                ]
+            } else if dtype == DataType::Int64 {
+                vec![QnnConfig::htp()]
+            } else {
+                vec![]
+            };
+            for other in unsupported {
+                let backend = other.backend;
+                let (runtime, _) = mock_runtime(other, false, false, false);
+                let provider = QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                );
+                let unsupported = InferenceSession::builder()
+                    .model_graph(graph.clone(), Default::default())
+                    .execution_provider(Arc::new(provider))
+                    .option("opset_conversion", "strict")
+                    .build();
+                assert!(
+                    unsupported.is_err(),
+                    "{op} {dtype:?} must fail on {backend:?}"
+                );
             }
             let backend = config.backend;
             let (runtime, telemetry) = mock_runtime(config, false, false, false);
@@ -2445,6 +2510,7 @@ mod tests {
                 .build()
                 .unwrap();
             assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            assert!(session.execution_provider_fallback_report().is_none());
             let partition = session.graph().nodes().values().next().unwrap();
             assert_eq!(crate::compiled_qnn_backend(partition), Some(backend));
             let input = Tensor::from_raw(dtype, vec![2, 2], &input).unwrap();
@@ -2748,6 +2814,24 @@ mod tests {
                 0.,
                 12.,
                 13.,
+            ]
+        );
+        let wide_graph = make_graph(DataType::Int64, &[&[1, 3], &[1, 1]], &[2, 2], &[1, 4]);
+        let midpoint = (1_i64 << 60) + (1_i64 << 36);
+        let wide_tensor = |shape, values: &[i64]| {
+            let bytes: Vec<_> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+            Tensor::from_raw(DataType::Int64, shape, &bytes).unwrap()
+        };
+        let a = wide_tensor(vec![1, 3], &[midpoint + 1, midpoint, 999]);
+        let b = wide_tensor(vec![1, 1], &[i64::MIN + 1]);
+        let output = run(wide_graph, &[("x0", &a), ("x1", &b)]);
+        assert_eq!(
+            output[0].to_vec_f32(),
+            [
+                ((1_i64 << 60) + (1_i64 << 37)) as f32,
+                (1_i64 << 60) as f32,
+                i64::MIN as f32,
+                0.0,
             ]
         );
         for config in [
