@@ -45,7 +45,10 @@ impl OptimizationPass for CudaStorageAttentionFusion {
             else {
                 continue;
             };
-            if region.has_present_observers(graph, &session) {
+            // A KV-shared layer may consume the stored present directly. It
+            // reads the same bound capacity buffer after lowering, and the
+            // executor keys such consumers on that physical extent.
+            if region.has_present_shape_observers() {
                 continue;
             }
             let node = region.replacement();

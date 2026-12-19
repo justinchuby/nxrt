@@ -2417,14 +2417,19 @@ pub struct StorageAttentionFactory {
 fn logical_storage_opset(node: &Node) -> std::result::Result<u32, String> {
     let metadata = nxrt_ir::storage_attention::Metadata::from_node(node)?;
     let has_input = |index: usize| node.inputs().get(index).is_some_and(Option::is_some);
+    let outputs = std_attention_output_slots(node).map_err(|error| error.to_string())?;
+    // Either an in-op cache (paired past -> present) or an external cache
+    // read in place through `nonpad_kv_seqlen` (a KV-shared layer).
+    let in_op_cache =
+        [4, 5].into_iter().all(has_input) && !has_input(6) && outputs == [true, true, true, false];
+    let external_cache = ![4, 5].into_iter().any(has_input)
+        && has_input(6)
+        && outputs == [true, false, false, false];
     if metadata.compute != nxrt_ir::storage_attention::KvComputePrecision::Storage
-        || ![4, 5].into_iter().all(has_input)
-        || has_input(6)
-        || std_attention_output_slots(node).map_err(|error| error.to_string())?
-            != [true, true, true, false]
+        || !(in_op_cache || external_cache)
     {
         return Err(
-            "CUDA StorageAttention requires paired past/present K/V without extra outputs or compute rounding; retain the unfused Attention otherwise"
+            "CUDA StorageAttention requires paired past/present K/V, or external K/V with nonpad_kv_seqlen and only Y, without compute rounding; retain the unfused Attention otherwise"
                 .into(),
         );
     }
@@ -2443,7 +2448,7 @@ pub(crate) fn validate_logical_storage_attention(
     nxrt_ir::storage_attention::validate_input_types(node, |index| {
         input_dtypes.get(index).copied()
     })?;
-    if !matches!(input_dtypes, [q, k, v, mask, _, _, ..]
+    if !matches!(input_dtypes, [q, k, v, mask, ..]
         if k == v && is_narrow_kv_storage(*q, *k)
             && matches!(mask, DataType::Undefined | DataType::Bool | DataType::Float32 | DataType::Float16 | DataType::BFloat16))
     {
@@ -2661,7 +2666,7 @@ struct MaskMeta {
 
 impl StandardAttentionKernel {
     fn mask_can_supply_length(&self) -> bool {
-        !self.narrow_kv_storage && self.window.allows_capacity_mask_frontier(self.is_causal)
+        self.window.allows_capacity_mask_frontier(self.is_causal)
     }
 
     /// Launch `build_kv` to gather a K/V input (plus an optional past cache)
@@ -3135,11 +3140,6 @@ impl StandardAttentionKernel {
             };
             (key_cap, value_cap, total_seq, value_total_seq)
         };
-        if self.narrow_kv_storage && (key_cap != total_seq || value_cap != value_total_seq) {
-            return Err(EpError::KernelFailed(
-                "CUDA StorageAttention requires logical present K/V extents; bind dense past plus current rows rather than a fixed-capacity shape".into(),
-            ));
-        }
         if key_cap != value_cap {
             return Err(EpError::KernelFailed(format!(
                 "Attention: key/value physical capacities {key_cap}/{value_cap} differ; use the same per-head sequence capacity for both caches"
@@ -3266,8 +3266,8 @@ impl StandardAttentionKernel {
             && !has_past_value
             && !want_present_key
             && !want_present_value;
-        let capture_workspace_eligible = !self.narrow_kv_storage
-            && (dev_length_eligible || staged_decode_eligible || external_kv_capture_eligible);
+        let capture_workspace_eligible =
+            dev_length_eligible || staged_decode_eligible || external_kv_capture_eligible;
         let mut capture_signature = capture_workspace_eligible.then(|| StdAttnCaptureSignature {
             dtype,
             inputs: inputs
@@ -3481,13 +3481,19 @@ impl StandardAttentionKernel {
         } else {
             0
         };
-        let key_past_cap = if capacity_key { key_cap } else { key_past_seq };
+        // The past sits at the capacity stride only when it is the aliased
+        // present buffer (or frozen at capacity); a separately bound past is dense.
+        let key_past_cap = if capacity_key && (alias_key || kv_frozen) {
+            key_cap
+        } else {
+            key_past_seq
+        };
         let value_write_start = if capacity_value && alias_value {
             value_past_seq
         } else {
             0
         };
-        let value_past_cap = if capacity_value {
+        let value_past_cap = if capacity_value && (alias_value || kv_frozen) {
             value_cap
         } else {
             value_past_seq
@@ -3852,11 +3858,6 @@ impl Kernel for StandardAttentionKernel {
     }
 
     fn capture_support(&self) -> nxrt_ep_api::CaptureSupport {
-        if self.narrow_kv_storage {
-            return nxrt_ep_api::CaptureSupport::unsupported(
-                "CUDA StorageAttention requires logical-length K/V bindings and runs eagerly",
-            );
-        }
         // Eligible once a single-token decode step has been warmed with all
         // scratch borrowed from the persistent caller lane. Uniform controls
         // are launch arguments; device length is regenerated on every replay.
@@ -4185,10 +4186,10 @@ mod alias_tests {
         let past_k = fill(heads * past * kdim, 4);
         let past_v = fill(heads * past * vdim, 5);
 
-        let kernel = StandardAttentionKernel {
+        let kernel = |kv: DataType| StandardAttentionKernel {
             window: AttentionWindow::default(),
             runtime: rt.clone(),
-            narrow_kv_storage: false,
+            narrow_kv_storage: kv != DataType::Float32,
             scale: None,
             is_causal: true,
             q_num_heads: Some(heads),
@@ -4218,7 +4219,19 @@ mod alias_tests {
 
         // `cap == total` + non-aliased is the dense, race-free ground truth.
         // `cap > total` + aliased is the fixed-slot capacity append under test.
-        let run = |alias: bool, cap: usize| -> Vec<f32> {
+        // Float16 K/V is the narrow storage form (Float32 query arithmetic).
+        let encode = |values: &[f32], kv: DataType| -> Vec<u8> {
+            match kv {
+                DataType::Float16 => values
+                    .iter()
+                    .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+                    .collect(),
+                _ => f32_bytes(values),
+            }
+        };
+        let run = |alias: bool, cap: usize, kv: DataType| -> Vec<f32> {
+            let kernel = kernel(kv);
+            let esz = kv.storage_bytes(1);
             let q_sh = [1usize, heads, qlen, kdim];
             let kcur_sh = [1usize, heads, qlen, kdim];
             let vcur_sh = [1usize, heads, qlen, vdim];
@@ -4245,8 +4258,8 @@ mod alias_tests {
             let y_st = compute_contiguous_strides(&y_sh)
                 .expect("fixture shape has representable contiguous strides");
 
-            let key_cap_bytes = heads * cap * kdim * 4;
-            let val_cap_bytes = heads * cap * vdim * 4;
+            let key_cap_bytes = heads * cap * kdim * esz;
+            let val_cap_bytes = heads * cap * vdim * esz;
             // The kernel reads `past` at the *past_cap* per-head stride: the full
             // physical capacity `cap` for the capacity/fixed-slot path (aliased,
             // cap > total), or the dense valid `past` length otherwise. Lay the
@@ -4257,11 +4270,11 @@ mod alias_tests {
             let pcap = if capacity_case { cap } else { past };
             let key_init = cap_strided(&past_k, past, kdim, pcap, 7.5);
             let val_init = cap_strided(&past_v, past, vdim, pcap, -4.25);
-            let key_past_bytes = heads * pcap * kdim * 4;
-            let val_past_bytes = heads * pcap * vdim * 4;
+            let key_past_bytes = heads * pcap * kdim * esz;
+            let val_past_bytes = heads * pcap * vdim * esz;
             let q_bytes = f32_bytes(&q);
-            let kcur_bytes = f32_bytes(&k_cur);
-            let vcur_bytes = f32_bytes(&v_cur);
+            let kcur_bytes = encode(&k_cur, kv);
+            let vcur_bytes = encode(&v_cur, kv);
 
             unsafe {
                 let key_buf = rt.alloc_raw(key_past_bytes.max(key_cap_bytes)).unwrap();
@@ -4269,8 +4282,8 @@ mod alias_tests {
                 let q_buf = rt.alloc_raw(q_bytes.len()).unwrap();
                 let kcur_buf = rt.alloc_raw(kcur_bytes.len()).unwrap();
                 let vcur_buf = rt.alloc_raw(vcur_bytes.len()).unwrap();
-                rt.htod(&f32_bytes(&key_init), key_buf).unwrap();
-                rt.htod(&f32_bytes(&val_init), val_buf).unwrap();
+                rt.htod(&encode(&key_init, kv), key_buf).unwrap();
+                rt.htod(&encode(&val_init, kv), val_buf).unwrap();
                 rt.htod(&q_bytes, q_buf).unwrap();
                 rt.htod(&kcur_bytes, kcur_buf).unwrap();
                 rt.htod(&vcur_bytes, vcur_buf).unwrap();
@@ -4290,28 +4303,16 @@ mod alias_tests {
 
                 let inputs = [
                     TensorView::new(dp(q_buf), DataType::Float32, &q_sh, &q_st, device),
-                    TensorView::new(dp(kcur_buf), DataType::Float32, &kcur_sh, &kcur_st, device),
-                    TensorView::new(dp(vcur_buf), DataType::Float32, &vcur_sh, &vcur_st, device),
+                    TensorView::new(dp(kcur_buf), kv, &kcur_sh, &kcur_st, device),
+                    TensorView::new(dp(vcur_buf), kv, &vcur_sh, &vcur_st, device),
                     TensorView::absent(DataType::Float32),
-                    TensorView::new(dp(key_buf), DataType::Float32, &pastk_sh, &pastk_st, device),
-                    TensorView::new(dp(val_buf), DataType::Float32, &pastv_sh, &pastv_st, device),
+                    TensorView::new(dp(key_buf), kv, &pastk_sh, &pastk_st, device),
+                    TensorView::new(dp(val_buf), kv, &pastv_sh, &pastv_st, device),
                 ];
                 let mut outputs = [
                     TensorMut::new(dpm(y_buf), DataType::Float32, &y_sh, &y_st, device),
-                    TensorMut::new(
-                        dpm(presk_buf),
-                        DataType::Float32,
-                        &presk_sh,
-                        &presk_st,
-                        device,
-                    ),
-                    TensorMut::new(
-                        dpm(presv_buf),
-                        DataType::Float32,
-                        &presv_sh,
-                        &presv_st,
-                        device,
-                    ),
+                    TensorMut::new(dpm(presk_buf), kv, &presk_sh, &presk_st, device),
+                    TensorMut::new(dpm(presv_buf), kv, &presv_sh, &presv_st, device),
                 ];
 
                 execute_prepared(&kernel, &inputs, &mut outputs).unwrap();
@@ -4333,22 +4334,33 @@ mod alias_tests {
             }
         };
 
-        // Dense reference at exactly the valid length (no padding).
-        let reference = run(false, total);
-        // Fixed-slot append into a wider physical capacity with non-zero padding
-        // must reproduce the reference exactly (padding ignored) and be stable.
-        let capacity = run(true, total + 5);
-        assert_eq!(
-            capacity, reference,
-            "capacity/fixed-slot KV append must match the dense reference and \
-             ignore the non-zero physical padding beyond the valid length"
-        );
-        for i in 0..4 {
+        // Float16 is the narrow StorageAttention form, which must take the same
+        // fixed-slot capacity append as Float32.
+        for kv in [DataType::Float32, DataType::Float16] {
+            // Dense reference at exactly the valid length (no padding).
+            let reference = run(false, total, kv);
+            // Fixed-slot append into a wider physical capacity with non-zero
+            // padding must reproduce the reference exactly (padding ignored)
+            // and be stable.
+            let capacity = run(true, total + 5, kv);
             assert_eq!(
-                run(true, total + 5),
-                capacity,
-                "capacity KV append must be deterministic across runs (iteration {i})"
+                run(false, total + 5, kv),
+                reference,
+                "{kv:?} a dense past copied into a wider, separately bound present \
+                 must be read at its own stride"
             );
+            assert_eq!(
+                capacity, reference,
+                "{kv:?} capacity/fixed-slot KV append must match the dense reference and \
+                 ignore the non-zero physical padding beyond the valid length"
+            );
+            for i in 0..4 {
+                assert_eq!(
+                    run(true, total + 5, kv),
+                    capacity,
+                    "{kv:?} capacity KV append must be deterministic across runs (iteration {i})"
+                );
+            }
         }
     }
 
