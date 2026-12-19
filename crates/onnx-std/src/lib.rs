@@ -63,6 +63,7 @@ mod error;
 pub mod json;
 pub mod metadata_hints;
 mod model;
+pub mod pipeline;
 mod proto_serde;
 pub mod schema;
 pub mod shape;

@@ -35,3 +35,35 @@ Remove session-owned automatic upgrades and global fusion. Keep public optimizat
 ## P6 — Retire duplication and verify
 
 Remove obsolete checks and legacy paths only where every supported entry point has equivalent coverage, including eager calls and disabled conversion. Review the final dependency graph and documentation. Run focused tests at each stage, then native suites with ORT unavailable, formatting, lint and platform checks. Compare preparation time, execution, memory and fusion coverage against the source path. Serialize local performance runs through the default tq queue. Report skipped hardware checks separately. Record reviewed merges and remaining limitations here.
+
+## Provider API
+
+Use `onnx_std::pipeline::GraphPipeline` on a validated graph in its owning
+scope. The source stays borrowed until a stage needs a private copy. Select
+versions per domain and apply canonicalization only where the consuming
+compiler accepts padded signatures. A provider can inspect the current graph
+between stages and stop on any error.
+
+```rust
+let converter = onnx_std::VersionConverter::for_runtime();
+let ready = onnx_std::pipeline::GraphPipeline::new(source)
+    .convert(&converter, onnx_std::OpsetDomain::Standard, 29)?
+    .canonicalize(onnx_std::canonical::Canonicalization::ALL)
+    .infer_shapes()?
+    .finish()?;
+let source_region = ready.claim(&matched_node_ids)?;
+```
+
+An explicit `fuse` consumes a closed replacement. Each new node projects to
+the union of its original nodes. A general `pass` accepts an IR optimization
+pass and context, including constant folding. Such a pass can arbitrarily
+recycle arena IDs. Treat its scope as indivisible and use `claim_whole` on
+the selected partition, even if it folded entirely to initializers.
+A source claim is a set of source nodes and SSA input/output IDs. Providers
+must still validate executable support and order ports according to the
+source ABI. Inline subgraphs must be indexed before partition projection.
+
+`upgrade_ir` supports inference graphs from IR 3 through 13. Crossing IR 4
+removes immutable initializer declarations from formal inputs. Modern
+overridable defaults remain inputs. This API operates on private in-memory
+graphs. It does not rewrite serialized model metadata or training graphs.
