@@ -619,8 +619,12 @@ fn half_weight_matmul_plan(graph: &Graph, node: &Node) -> Option<HalfWeightMatMu
     if node.has_runtime_artifact() {
         return None;
     }
-    let [Some(x), Some(rhs)] = node.inputs() else {
-        return None;
+    let (x, rhs) = match node.inputs() {
+        [Some(x), Some(rhs)] => (x, rhs),
+        [Some(x), Some(rhs), None] if node.is_default_domain() && node.op_type == "Gemm" => {
+            (x, rhs)
+        }
+        _ => return None,
     };
     let [Some(output)] = node.outputs() else {
         return None;
@@ -10592,6 +10596,35 @@ mod half_weight_matmul_tests {
         // Default Transpose perm reverses the two axes too.
         let mut graph = graph_with(DataType::BFloat16, matmul_of_transposed_cast(None));
         assert_eq!(lower(&mut graph), vec![OP.to_string()]);
+    }
+
+    #[test]
+    fn gemm_half_weight_fuses_empty_bias_slot_but_not_a_bound_bias() {
+        for has_bias in [false, true] {
+            let mut graph = graph_with(DataType::Float16, |graph, x, weight, y| {
+                let wide = cast_to_f32(graph, weight);
+                let bias = has_bias.then(|| {
+                    let bias =
+                        graph.create_named_value("bias", DataType::Float32, vec![Dim::Static(3)]);
+                    graph.add_input(bias);
+                    bias
+                });
+                let mut node =
+                    Node::new(NodeId(0), "Gemm", vec![Some(x), Some(wide), bias], vec![y]);
+                node.attributes.insert("transB".into(), Attribute::Int(1));
+                graph.insert_node(node);
+            });
+            if has_bias {
+                assert_eq!(lower(&mut graph), ["Cast", "Gemm"]);
+            } else {
+                assert_eq!(lower(&mut graph), [OP]);
+                let node = graph.nodes().values().next().unwrap();
+                let [Some(_), Some(weight)] = node.inputs() else {
+                    panic!("expected activation and stored half weight");
+                };
+                assert!(graph.initializers().contains_key(weight));
+            }
+        }
     }
 
     fn half_mul_mat(dtype: DataType, verified: bool) -> Graph {
