@@ -84,6 +84,8 @@ impl Kernel for Linear {
             ptr_arg(&mut launch.dtype),
             ptr_arg(&mut launch.transform),
             ptr_arg(&mut launch.kernel_kind),
+            ptr_arg(&mut launch.classes),
+            ptr_arg(&mut launch.classifier_policy),
         ];
         // SAFETY: checked views and immutable weights span the synchronous dispatch;
         // the normalization path has one shared score per target.

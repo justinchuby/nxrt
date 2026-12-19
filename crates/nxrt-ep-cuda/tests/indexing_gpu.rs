@@ -32,6 +32,88 @@ use nxrt_loader::Model;
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn svm_classifier_ml5_cuda_preserves_pairwise_votes_and_calibrates_scores() {
+    let ep = common::require_cuda();
+    let labels = [i64::MIN + 23, i64::MAX - 8, (1 << 53) + 1, -777];
+    let expected_p = [0.1f32, 0.4, 0.3, 0.2];
+    for calibrated in [false, true] {
+        let mut attrs = vec![
+            ("classlabels_ints", Attribute::Ints(labels.to_vec())),
+            (
+                "coefficients",
+                Attribute::Floats((1..=9).map(|v| v as f32).collect()),
+            ),
+            ("rho", Attribute::Floats(vec![0.0; 6])),
+            ("support_vectors", Attribute::Floats(vec![1.0, 2.0, -2.0])),
+            ("vectors_per_class", Attribute::Ints(vec![1, 0, 1, 1])),
+        ];
+        let columns = if calibrated {
+            let biases = expected_p
+                .iter()
+                .enumerate()
+                .flat_map(|(i, &p_i)| expected_p[i + 1..].iter().map(move |&p_j| (p_j / p_i).ln()))
+                .collect();
+            attrs.push(("prob_a", Attribute::Floats(vec![0.0; 6])));
+            attrs.push(("prob_b", Attribute::Floats(biases)));
+            4
+        } else {
+            6
+        };
+        let outputs = common::run_cuda(
+            &ep,
+            "SVMClassifier",
+            "ai.onnx.ml",
+            5,
+            &[common::input(DataType::Float32, &[2, 1], &[1.0f32, -1.0])],
+            &[
+                (DataType::Int64, vec![2]),
+                (DataType::Float32, vec![2, columns]),
+            ],
+            &attrs,
+        );
+        assert_eq!(outputs[0], common::raw(&[labels[0], labels[2]]));
+        if calibrated {
+            let scores: Vec<_> = outputs[1]
+                .chunks_exact(4)
+                .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+                .collect();
+            assert_eq!(scores.len(), 8);
+            for row in scores.chunks_exact(4) {
+                assert!((row.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+                for (&actual, expected) in row.iter().zip(expected_p) {
+                    assert!((actual - expected).abs() < 0.004, "{row:?}");
+                }
+            }
+        } else {
+            assert_eq!(
+                outputs[1],
+                common::raw(&[1.0f32, 8., 1., 10., -12., -2., -1., -8., -1., -10., 12., 2.])
+            );
+        }
+    }
+
+    let output = common::run_cuda(
+        &ep,
+        "SVMClassifier",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Float32, &[2, 1], &[0.25f32, 0.5])],
+        &[(DataType::Int64, vec![2]), (DataType::Float32, vec![2, 2])],
+        &[
+            ("classlabels_ints", Attribute::Ints(labels[..2].to_vec())),
+            ("coefficients", Attribute::Floats(vec![1.0, 0.0])),
+            ("rho", Attribute::Floats(vec![0.0])),
+        ],
+    );
+    assert_eq!(output[0], common::raw(&labels[..2]));
+    assert_eq!(output[1], common::raw(&[0.25f32, 0., 0.5, 0.]));
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn svm_regressor_ml5_cuda_keeps_double_rbf_distances_and_one_class_threshold() {
     let ep = common::require_cuda();
     let output = common::run_cuda(

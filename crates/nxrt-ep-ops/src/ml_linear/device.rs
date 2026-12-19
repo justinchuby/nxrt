@@ -3,7 +3,13 @@
 use nxrt_ep_api::{Result, TensorMut, TensorView};
 use nxrt_ir::{DataType, DeviceId, Node, Shape, TensorLayout};
 
-use super::{DTYPES, Layout, ScoreRows, Transform, classifier, invalid, regressor, svm};
+use super::{
+    DTYPES, Layout, ScoreRows, Transform, classifier, invalid, regressor, svm, svm_classifier,
+    validate_svm_classifier_transform,
+};
+
+mod svm_class;
+use svm_class::ClassifierPolicy;
 
 pub const SOURCE: &str = concat!(
     include_str!("cuda_hip_start.h"),
@@ -14,7 +20,7 @@ pub const SOURCE: &str = concat!(
     "\n",
     include_str!("cuda_hip_svm.h"),
     "\n",
-    include_str!("cuda_hip_svm.h"),
+    include_str!("cuda_hip_svm_class.h"),
     "\n",
     include_str!("cuda_hip_dispatch.h"),
 );
@@ -26,7 +32,7 @@ pub fn matches(node: &Node) -> bool {
     node.domain() == regressor::DOMAIN
         && matches!(
             node.op_type.as_str(),
-            regressor::OP | classifier::OP | svm::OP
+            regressor::OP | classifier::OP | svm::OP | svm_classifier::OP
         )
 }
 
@@ -36,6 +42,7 @@ pub struct LinearProgram<'a> {
     biases: Option<&'a [f32]>,
     labels: Option<&'a [i64]>,
     svm: Option<svm::Attributes<'a>>,
+    svm_classifier: Option<svm_classifier::Attributes<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -45,6 +52,8 @@ pub struct LinearGeometry {
     supports: u64,
     kernel_kind: u32,
     one_class: bool,
+    classes: u64,
+    classifier_policy: ClassifierPolicy,
 }
 
 pub struct LinearDispatch {
@@ -56,6 +65,8 @@ pub struct LinearDispatch {
     pub dtype: u32,
     pub transform: u32,
     pub kernel_kind: u32,
+    pub classes: u64,
+    pub classifier_policy: u32,
     pub blocks: u32,
     pub shared_bytes: u32,
 }
@@ -86,6 +97,33 @@ impl<'a> LinearProgram<'a> {
                 biases: attrs.intercepts,
                 labels: Some(labels),
                 svm: None,
+                svm_classifier: None,
+            })
+        } else if op == svm_classifier::OP {
+            let attrs =
+                svm_classifier::Attributes::parse(node).map_err(|detail| invalid(op, detail))?;
+            validate_svm_classifier_transform(&attrs)?;
+            let classifier::Labels::Ints(labels) = attrs.labels else {
+                return Err(invalid(
+                    op,
+                    "device execution requires Int64 labels; select a provider supporting managed strings for string labels",
+                ));
+            };
+            Ok(Self {
+                layout: Layout {
+                    op: svm_classifier::OP,
+                    scored: ScoreRows::Fixed {
+                        features: attrs.features,
+                        count: attrs.score_count,
+                    },
+                    classification_columns: Some(attrs.score_count),
+                    transform: attrs.transform,
+                },
+                weights: attrs.coefficients,
+                biases: None,
+                labels: Some(labels),
+                svm: None,
+                svm_classifier: Some(attrs),
             })
         } else if op == svm::OP {
             let attrs = svm::Attributes::parse(node).map_err(|detail| invalid(op, detail))?;
@@ -103,6 +141,7 @@ impl<'a> LinearProgram<'a> {
                 biases: None,
                 labels: None,
                 svm: Some(attrs),
+                svm_classifier: None,
             })
         } else {
             let attrs = regressor::Attributes::parse(node).map_err(|detail| invalid(op, detail))?;
@@ -120,6 +159,7 @@ impl<'a> LinearProgram<'a> {
                 biases: attrs.intercepts,
                 labels: None,
                 svm: None,
+                svm_classifier: None,
             })
         }
     }
@@ -138,7 +178,13 @@ impl<'a> LinearProgram<'a> {
             Transform::Softmax | Transform::SoftmaxZero
         );
         let one_class = self.svm.as_ref().is_some_and(|model| model.one_class);
-        let shared_bytes = if normalizes && !one_class && (self.labels.is_none() || scored > 1) {
+        let pairwise = self
+            .svm_classifier
+            .as_ref()
+            .filter(|attrs| attrs.supports > 0);
+        let shared_bytes = if let Some(pairwise) = pairwise {
+            svm_class::shared_bytes(pairwise)?
+        } else if normalizes && !one_class && (self.labels.is_none() || scored > 1) {
             scored.checked_mul(size_of::<f64>())
                 .filter(|&bytes| bytes <= SCORE_WORKSPACE_BYTES)
                 .ok_or_else(|| invalid(self.layout.op, format_args!(
@@ -150,13 +196,27 @@ impl<'a> LinearProgram<'a> {
         Ok(LinearGeometry {
             layout: self.layout,
             shared_bytes,
-            supports: self.svm.as_ref().map_or(0, |model| model.supports as u64),
-            kernel_kind: self.svm.as_ref().map_or(0, |model| model.kind as u32),
+            supports: pairwise.map_or_else(
+                || self.svm.as_ref().map_or(0, |model| model.supports as u64),
+                |model| model.supports as u64,
+            ),
+            kernel_kind: pairwise.map_or_else(
+                || self.svm.as_ref().map_or(0, |model| model.kind as u32),
+                |model| model.kind as u32,
+            ),
             one_class,
+            classes: self.labels.map_or(0, |labels| labels.len() as u64),
+            classifier_policy: self
+                .svm_classifier
+                .as_ref()
+                .map_or(ClassifierPolicy::Argmax, svm_class::policy),
         })
     }
 
     pub fn parameter_bytes(&self) -> Result<Vec<u8>> {
+        if let Some(attrs) = &self.svm_classifier {
+            return svm_class::parameters(attrs);
+        }
         let bytes = self
             .weights
             .len()
@@ -354,6 +414,8 @@ impl LinearGeometry {
                 self.layout.transform as u32
             },
             kernel_kind: self.kernel_kind,
+            classes: self.classes,
+            classifier_policy: self.classifier_policy as u32,
             blocks,
             shared_bytes,
         })

@@ -140,6 +140,76 @@ fn standard_opset_conversion_routes_legacy_matmul_to_the_rocm_plugin()
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_opset_conversion_routes_calibrated_svm_classification_to_the_rocm_plugin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Int32, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Int64, static_shape([2]));
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([2, 5]));
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.add_output(z);
+    let labels = [i64::MIN + 7, (1 << 53) + 1, -17, 0, i64::MAX - 3];
+    let probabilities = [0.10f32, 0.20, 0.30, 0.25, 0.15];
+    let offsets = probabilities
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &p_i)| {
+            probabilities[i + 1..]
+                .iter()
+                .map(move |&p_j| (p_j / p_i).ln())
+        })
+        .collect();
+    let mut node = Node::new(NodeId(0), "SVMClassifier", vec![Some(x)], vec![y, z]);
+    node.set_domain("ai.onnx.ml");
+    for (name, value) in [
+        ("classlabels_ints", Attribute::Ints(labels.to_vec())),
+        ("coefficients", Attribute::Floats(vec![1.0; 4])),
+        ("support_vectors", Attribute::Floats(vec![1.0])),
+        ("vectors_per_class", Attribute::Ints(vec![1, 0, 0, 0, 0])),
+        ("rho", Attribute::Floats(vec![0.0; 10])),
+        ("prob_a", Attribute::Floats(vec![0.0; 10])),
+        ("prob_b", Attribute::Floats(offsets)),
+    ] {
+        node.attributes.insert(name.into(), value);
+    }
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("compiled ROCm partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let bytes = [1i32, -1].map(i32::to_le_bytes).concat();
+    let x = Tensor::from_raw(DataType::Int32, vec![2, 1], &bytes)?;
+    let output = session.run(&[("x", &x)])?;
+    assert_eq!(output[0].to_vec_i64(), [labels[0], labels[4]]);
+    assert_eq!(output[1].shape, [2, 5]);
+    let scores = output[1].to_vec_f32();
+    for row in scores.chunks_exact(5) {
+        for (&actual, expected) in row.iter().zip(probabilities) {
+            assert!((actual - expected).abs() < 0.004, "{row:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn ml_opset_conversion_routes_svm_regression_to_the_rocm_plugin()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = Graph::new();

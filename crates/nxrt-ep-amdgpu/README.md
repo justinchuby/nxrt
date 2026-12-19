@@ -52,6 +52,9 @@ transforms support up to 2048 targets within a 16 KiB shared row workspace.
 projection, exact Int64 labels, and the same normalization workspace limit.
 `ai.onnx.ml::SVMRegressor` supports direct linear projection and `LINEAR`,
 `POLY`, `RBF`, or `SIGMOID` support-vector kernels, including one-class outputs.
+`ai.onnx.ml::SVMClassifier` supports Int64 labels and direct or pairwise
+support-vector classifiers. Voting and optional probability calibration stay
+on-device within a 16 KiB shared workspace per row.
 The strict dynamic AMD Device plugin can fuse a closed opset-29 rotary phase
 into one HIP dispatch when both cosine and sine are used. It accepts rank-2
 INT64 positions with symbolic batch/sequence and a dense FP32 frequency

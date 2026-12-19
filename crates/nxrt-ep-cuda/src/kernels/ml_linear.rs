@@ -107,7 +107,9 @@ impl Kernel for Linear {
             .arg(&launch.supports)
             .arg(&launch.dtype)
             .arg(&launch.transform)
-            .arg(&launch.kernel_kind);
+            .arg(&launch.kernel_kind)
+            .arg(&launch.classes)
+            .arg(&launch.classifier_policy);
         // SAFETY: validated views and the immutable table are live until stream
         // completion, and shared bytes cover the normalization row when used.
         unsafe {

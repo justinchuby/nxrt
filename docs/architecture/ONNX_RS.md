@@ -1114,8 +1114,11 @@ calibration. Votes determine the label before probability calibration and
 score transforms. Without calibration, multiclass output is ordered by
 class pairs; with calibration, it has one column per class. Drift accepts
 Int64 labels and calibrates up to 21 classes on-device within its 2 KiB
-per-row private array budget. CPU and Drift reject uncalibrated one-margin
-`PROBIT` rather than returning an undefined binary score pair.
+per-row private array budget. CUDA and ROCm also support numeric labels,
+direct classifiers, pairwise voting, and probability calibration; support
+responses, votes, and calibration must fit a 16 KiB shared row workspace.
+These paths reject uncalibrated one-margin `PROBIT` rather than returning an
+undefined binary score pair.
 Drift supports numerical label tables with 32-bit or 64-bit keys and values. CUDA and ROCm use the same
 device-side lookup for 16-, 32-, and 64-bit numeric tables. QNN can lower a
 static INT32-to-INT32 table of at most 32 distinct keys into comparisons and

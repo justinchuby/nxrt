@@ -45,13 +45,101 @@ __device__ double nxrt_linear_post(double score, unsigned int transform) {
   return score;
 }
 
+__device__ void nxrt_linear_normalize(double* scores, unsigned long long count, bool zero_mask, double cutoff) {
+  double maximum = -NXRT_SCORE_INF;
+  for (auto target = 0ull; target < count; ++target) {
+    const auto score = scores[target];
+    const bool masked = zero_mask && score >= -cutoff && score <= cutoff;
+    if (!masked && score > maximum) maximum = score;
+  }
+  nxrt_score_softmax(scores, count, maximum, zero_mask, cutoff);
+}
+
+__device__ void nxrt_svm_classify(
+    const void* input, float* output, const float* weights, long long* label_output,
+    const long long* labels, unsigned long long rows, unsigned long long features,
+    unsigned long long columns, unsigned long long supports, unsigned long long classes,
+    unsigned int dtype, unsigned int transform, unsigned int kernel_kind,
+    bool calibrated, double* raw) {
+  const auto pairs = classes * (classes - 1) / 2;
+  const auto raw_count = pairs > classes ? pairs : classes;
+  auto* responses = (float*)(raw + raw_count);
+  auto* votes = (unsigned int*)(responses + supports);
+  auto* q = (float*)(votes + classes);
+  const auto* rho = weights + (classes - 1) * supports;
+  const auto* vectors = rho + pairs;
+  const auto* ranges = (const unsigned int*)(vectors + supports * features);
+  const auto* parameters = (const float*)(ranges + classes + 1);
+  const auto* calibration = parameters + 3;
+  for (auto row = (unsigned long long)blockIdx.x; row < rows; row += gridDim.x) {
+    for (auto k = (unsigned long long)threadIdx.x; k < supports; k += blockDim.x) {
+      responses[k] = nxrt_svm_response<float>(
+          input, vectors + k * features, row * features, features, dtype, kernel_kind, parameters);
+    }
+    __syncthreads();
+    for (auto first = (unsigned long long)threadIdx.x; first + 1 < classes; first += blockDim.x) {
+      auto pair = first * (2 * classes - first - 1) / 2;
+      for (auto second = first + 1; second < classes; ++second, ++pair) {
+        double sum = 0.0;
+        for (auto k = ranges[first]; k < ranges[first + 1]; ++k) {
+          sum += (double)(weights[(second - 1) * supports + k] * responses[k]);
+        }
+        for (auto k = ranges[second]; k < ranges[second + 1]; ++k) {
+          sum += (double)(weights[first * supports + k] * responses[k]);
+        }
+        raw[pair] = sum + (double)rho[pair];
+      }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      for (auto i = 0ull; i < classes; ++i) votes[i] = 0;
+      auto pair = 0ull;
+      for (auto first = 0ull; first < classes; ++first) {
+        for (auto second = first + 1; second < classes; ++second, ++pair) {
+          ++votes[raw[pair] > 0.0 ? first : second];
+          raw[pair] = (double)(float)raw[pair];
+        }
+      }
+      auto winner = 0ull;
+      for (auto i = 1ull; i < classes; ++i) if (votes[i] > votes[winner]) winner = i;
+      label_output[row] = labels[winner];
+      if (calibrated) {
+        auto* qp = q + classes * classes;
+        nxrt_svm_calibrate(raw, classes, calibration, q, qp, qp + classes);
+      }
+      if (!calibrated && classes == 2) {
+        const auto margin = raw[0];
+        raw[0] = transform == 0u ? -margin
+            : transform == 1u ? nxrt_linear_post(-margin, transform) : 1.0 - margin;
+        raw[1] = transform == 1u ? nxrt_linear_post(margin, transform) : margin;
+      } else if (transform == 2u || transform == 3u) {
+        nxrt_linear_normalize(raw, columns, transform == 3u, (double)1.0e-7f);
+      } else if (transform != 0u) {
+        for (auto i = 0ull; i < columns; ++i) raw[i] = nxrt_linear_post(raw[i], transform);
+      }
+    }
+    __syncthreads();
+    for (auto i = (unsigned long long)threadIdx.x; i < columns; i += blockDim.x) {
+      output[row * columns + i] = (float)raw[i];
+    }
+    __syncthreads();
+  }
+}
+
 extern "C" __global__ void ml_linear(
     const void* input, float* output, const float* weights,
     long long* label_output, const long long* labels,
     unsigned long long rows, unsigned long long features, unsigned long long scored,
     unsigned long long columns, unsigned long long supports, unsigned int dtype,
-    unsigned int transform, unsigned int kernel_kind) {
+    unsigned int transform, unsigned int kernel_kind, unsigned long long classes,
+    unsigned int classifier_policy) {
   const bool classify = label_output != nullptr;
+  extern __shared__ double scores[];
+  if (classify && supports > 0) {
+    nxrt_svm_classify(input, output, weights, label_output, labels, rows, features, columns,
+                      supports, classes, dtype, transform, kernel_kind, classifier_policy == 3u, scores);
+    return;
+  }
   const bool normalize = transform == 2u || transform == 3u;
   const auto stride = (unsigned long long)gridDim.x * blockDim.x;
   const auto start = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -74,7 +162,6 @@ extern "C" __global__ void ml_linear(
     }
     return;
   }
-  extern __shared__ double scores[];
   const bool zero_mask = transform == 3u;
   const double cutoff = !classify && dtype == 11 ? 1.0e-7 : (double)1.0e-7f;
   for (auto row = (unsigned long long)blockIdx.x; row < rows; row += gridDim.x) {
@@ -94,16 +181,13 @@ extern "C" __global__ void ml_linear(
           const auto score = normalize ? scores[target] : (double)out[target];
           if (score > best) { best = score; winner = target; }
         }
+        if ((classifier_policy == 1u && best >= 0.5) || (classifier_policy == 2u && best > 0.0)) {
+          winner = 1;
+        }
         label_output[row] = labels[winner];
       }
       if (normalize) {
-        double maximum = -NXRT_SCORE_INF;
-        for (unsigned long long target = 0; target < scored; ++target) {
-          const auto score = scores[target];
-          const bool masked = zero_mask && score >= -cutoff && score <= cutoff;
-          if (!masked && score > maximum) maximum = score;
-        }
-        nxrt_score_softmax(scores, scored, maximum, zero_mask, cutoff);
+        nxrt_linear_normalize(scores, scored, zero_mask, cutoff);
       }
     }
     __syncthreads();
