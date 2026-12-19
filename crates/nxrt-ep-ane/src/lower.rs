@@ -427,7 +427,7 @@ mod tests {
         let x = b.placeholder([1, 16], Float16).unwrap();
         for kind in ["Sigmoid", "Swish"] {
             let mut n = Node::new(NodeId(0), kind, vec![None], vec![]);
-            let result = op(&b, &n, 29, &[x]).unwrap();
+            let result = op(&b, &n, 29, &[x], true).unwrap();
             assert_eq!(result.shape(), x.shape());
             assert_eq!(
                 b.program(&[result], &[Float16])
@@ -437,9 +437,9 @@ mod tests {
                 1
             );
             if kind == "Swish" {
-                assert!(op(&b, &n, 23, &[x]).is_err());
+                assert!(op(&b, &n, 23, &[x], true).is_err());
                 n.attributes.insert("alpha".into(), Attribute::Float(2.0));
-                assert!(op(&b, &n, 29, &[x]).is_err());
+                assert!(op(&b, &n, 29, &[x], true).is_err());
             }
         }
     }
@@ -493,10 +493,11 @@ mod tests {
                 .attributes_mut()
                 .insert("post_transform".into(), Attribute::Int(transform));
             let p = plan(&g, true).unwrap();
-            assert_eq!(p.output.shape(), [3, 1]);
+            assert_eq!(p.outputs.len(), 1);
+            assert_eq!(p.outputs[0].shape(), [3, 1]);
             assert_eq!(
                 p.graph
-                    .program(&[p.output], &[Float16])
+                    .program(&p.outputs, &[Float16])
                     .unwrap()
                     .feed_tensors()
                     .len(),
