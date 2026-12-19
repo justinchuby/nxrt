@@ -96,8 +96,9 @@ impl Profile {
                 let rows = executed_rows(r.rows, tile, false) as f64;
                 let saved = 2. * rows * smaller as f64 * (2. * r.k as f64 + r.n as f64)
                     / (self.ane_gflops * 1000.);
-                // Second input traversal plus reading both partials and
-                // updating one output in place before normal publication.
+                // Conservative across shared consumers. Post RMS needs two
+                // reads and an in-place update. Direct publication saves
+                // the update and subsequent reread.
                 let traffic = 4. * (rows * r.k as f64 + 3. * r.rows as f64 * r.n as f64)
                     / (self.staging_gb_s * 1000.);
                 return saved - r.rows.div_ceil(tile) as f64 * self.dispatch_us - traffic;
@@ -613,7 +614,22 @@ mod tests {
                     }
                     p.run()?;
                     let result = p.outputs[0].as_f32_slice().map_err(error)?;
-                    output.extend_from_slice(&result);
+                    if matches!(p.path, Path::Contraction(..)) {
+                        let right = p.outputs[1].as_f32_slice().map_err(error)?;
+                        let start = output.len();
+                        output.resize(start + result.len(), 0f32);
+                        let shape = [output.len()];
+                        let mut y = TensorMut::new(
+                            ep::DevicePtrMut(output.as_mut_ptr().cast()),
+                            DataType::Float32,
+                            &shape,
+                            &[1],
+                            DeviceId::cpu(),
+                        );
+                        residual::contract(&mut y, start, &result, &right, None)?;
+                    } else {
+                        output.extend_from_slice(&result);
+                    }
                 }
                 Ok(output)
             };

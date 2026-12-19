@@ -241,6 +241,95 @@ pub(super) fn skip<'a>(x: &'a TensorView<'_>, y: &TensorMut<'_>) -> Result<&'a [
     Ok(values)
 }
 
+// Wide SwiGLU slices end at an aligned F32 row boundary. Round the sum
+// to the MIL FP16 boundary before the F32 residual, including at ties.
+#[inline]
+fn rounded_sum(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: both loads and the store cover exactly four lanes. The
+        // conversion pair needs only baseline AArch64 Advanced SIMD.
+        unsafe {
+            let mut sum = vaddq_f32(vld1q_f32(a.as_ptr()), vld1q_f32(b.as_ptr()));
+            std::arch::asm!(
+                "fcvtn {v:v}.4h, {v:v}.4s",
+                "fcvtl {v:v}.4s, {v:v}.4h",
+                v = inout(vreg) sum,
+                options(nostack, nomem, preserves_flags),
+            );
+            let mut out = [0.; 4];
+            vst1q_f32(out.as_mut_ptr(), sum);
+            out
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    std::array::from_fn(|i| f16::from_f32(a[i] + b[i]).to_f32())
+}
+
+pub(super) fn reduce_in_place(left: &mut [f32], right: &[f32]) -> Result<()> {
+    if left.len() != right.len() || !left.len().is_multiple_of(4) {
+        return Err(error(
+            "invalid ANE contraction surfaces. Check matching aligned widths",
+        ));
+    }
+    for (a, &b) in left
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(right.as_chunks::<4>().0)
+    {
+        *a = rounded_sum(*a, b);
+    }
+    Ok(())
+}
+
+pub(super) fn contract(
+    y: &mut TensorMut<'_>,
+    start: usize,
+    left: &[f32],
+    right: &[f32],
+    skip: Option<&[f32]>,
+) -> Result<()> {
+    host::validate_host_output("ANE contraction", y)?;
+    if !y.is_contiguous()
+        || y.dtype != DataType::Float32
+        || left.len() != right.len()
+        || !left.len().is_multiple_of(4)
+        || start
+            .checked_add(left.len())
+            .is_none_or(|end| end > y.numel())
+        || skip.is_some_and(|s| s.len() != y.numel())
+    {
+        return Err(error(
+            "invalid ANE contraction tile. Check aligned partial widths and dense F32 output and residual extents",
+        ));
+    }
+    let dst = y.data_ptr_mut::<f32>();
+    let skip = skip.map(|s| &s[start..start + left.len()]);
+    for (i, (&a, &b)) in left
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(right.as_chunks::<4>().0)
+        .enumerate()
+    {
+        let sum = rounded_sum(a, b);
+        let values = match skip {
+            Some(s) => std::array::from_fn(|j| s[4 * i + j] + sum[j]),
+            None => sum,
+        };
+        // SAFETY: the validated tile fits the exclusive host output and
+        // never aliases the surfaces or skip. Byte offsets may be unaligned.
+        unsafe {
+            dst.add(start + 4 * i)
+                .cast::<[f32; 4]>()
+                .write_unaligned(values)
+        };
+    }
+    Ok(())
+}
+
 // The host branch already initialized y. On ANE, read the tile directly
 // from the surface instead. Neither branch may alias the skip input.
 pub(super) fn add(
@@ -687,6 +776,55 @@ mod tests {
             ep::resources::KernelExecutionContext::new(resolved.view(), None),
         )?;
         assert_eq!(y, [192.; 32]);
+        Ok(())
+    }
+
+    #[test]
+    fn contraction_rounds_before_the_skip_and_preserves_tile_guards() -> Result<()> {
+        let a = [1., -1., 1. / 16384., -0., 65504., -2., 3., 4.];
+        let b = [
+            1. / 2048.,
+            -3. / 2048.,
+            -1. / 16777216.,
+            -0.,
+            32.,
+            2.,
+            0.,
+            0.,
+        ];
+        let mut skip = [0.25; 12];
+        skip[4] = -1.;
+        #[repr(align(4))]
+        struct Storage([u8; 50]);
+        let mut storage = Storage([0x55; 50]);
+        let buf = &mut storage.0;
+        let mut y = TensorMut::new(
+            ep::DevicePtrMut(buf[1..].as_mut_ptr().cast()),
+            DataType::Float32,
+            &[12],
+            &[1],
+            DeviceId::cpu(),
+        );
+        assert!(contract(&mut y, 5, &a, &b, None).is_err());
+        assert!(contract(&mut y, 0, &a, &b[..4], None).is_err());
+        assert!(contract(&mut y, 0, &a, &b, Some(&skip[..8])).is_err());
+        assert!(contract(&mut y, 0, &a[..3], &b[..3], None).is_err());
+        let mut reduced = a;
+        assert!(reduce_in_place(&mut reduced, &b[..4]).is_err());
+        reduce_in_place(&mut reduced, &b)?;
+        for residual in [None, Some(&skip[..])] {
+            contract(&mut y, 4, &a, &b, residual)?;
+            assert_eq!(buf[..17], [0x55; 17]);
+            assert_eq!(buf[49], 0x55);
+            for i in 0..8 {
+                let sum = f16::from_f32(a[i] + b[i]).to_f32();
+                assert_eq!(reduced[i].to_bits(), sum.to_bits());
+                let expected = residual.map_or(sum, |s| s[4 + i] + sum);
+                let offset = 17 + 4 * i;
+                let got = f32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap());
+                assert_eq!(got.to_bits(), expected.to_bits());
+            }
+        }
         Ok(())
     }
 
