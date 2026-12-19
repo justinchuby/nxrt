@@ -57,6 +57,8 @@ pub enum MappedPoolRelease {
     Cached,
     /// Both mapping and physical ownership have ended.
     Disposed,
+    /// Unmapping is proven, but the handle is still owned and not reusable.
+    RetainedUnmapped,
     /// No terminal release is known. Keep this generation and its charge.
     Unproven,
 }
@@ -537,6 +539,11 @@ impl RegisteredMappedPool {
             physical
                 .owners
                 .insert(owner, Owner::ReleaseUnproven(mapped));
+            return Ok(Some(owner));
+        }
+        if release == MappedPoolRelease::RetainedUnmapped {
+            self.allowance.unmap(mapped);
+            physical.owners.insert(owner, Owner::ReleaseUnproven(0));
             return Ok(Some(owner));
         }
         let cached = (release == MappedPoolRelease::Cached)

@@ -107,6 +107,25 @@ impl CudaHostFundedColdPool {
         holder: &RegisteredMemoryHolder,
         enable_lending: bool,
     ) -> Result<Self> {
+        unsafe { Self::open_granules(path, manager, authority, holder, enable_lending, 1) }
+    }
+
+    /// # Safety
+    /// Same trusted plugin requirement as [`Self::open`].
+    pub unsafe fn open_granules(
+        path: &Path,
+        manager: &ProcessMemoryManager,
+        authority: &RegisteredMemoryAuthority,
+        holder: &RegisteredMemoryHolder,
+        enable_lending: bool,
+        granules: usize,
+    ) -> Result<Self> {
+        if !(1..=nxrt_memory_governor::MAX_MAPPED_BATCH_GRANULES).contains(&granules) {
+            return Err(failure(
+                "create CUDA pool",
+                "invalid bounded reservation granule count",
+            ));
+        }
         if !enable_lending {
             return Err(failure(
                 "create CUDA pool",
@@ -147,6 +166,7 @@ impl CudaHostFundedColdPool {
                 )
             })?;
         let mut bootstrap = CudaColdPoolBootstrapV1::query();
+        bootstrap.granules = granules;
         let status = unsafe { create(device.index, authority_stamp, &mut bootstrap) };
         let factory = NonNull::new(bootstrap.factory).map(|handle| {
             Arc::new(Factory {
@@ -170,6 +190,7 @@ impl CudaHostFundedColdPool {
             || bootstrap.request.allocation_generation == 0
             || bootstrap.request.offset != 0
             || bootstrap.request.bytes == 0
+            || bootstrap.granules != granules
         {
             return Err(failure(
                 "reserve CUDA pool",
@@ -232,6 +253,14 @@ impl CudaHostFundedColdPool {
 
     pub fn checkout(&self, request: NativeMappedRequestV1) -> Result<NativeMappedResult> {
         self.checkout.checkout(request)
+    }
+
+    pub fn checkout_batch(&self, request: &[NativeBatchGranuleV1]) -> Result<NativeBatchResult> {
+        self.checkout.checkout_batch(request)
+    }
+
+    pub fn mapped_bytes(&self) -> u64 {
+        self.checkout.0.pool.mapped_bytes()
     }
 }
 

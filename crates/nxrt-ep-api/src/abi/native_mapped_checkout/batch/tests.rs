@@ -30,6 +30,7 @@ struct State {
     claimed: u64,
     runs: usize,
     release_pending: bool,
+    release_retained_unmapped: bool,
     stale_claim: bool,
     foreign_owner: bool,
     bad_budget: bool,
@@ -166,7 +167,7 @@ unsafe extern "C" fn run(
 
 unsafe extern "C" fn cache(_: *mut c_void, owner: u64, replacement: *mut u64) -> i32 {
     if owner != 1 {
-        return -1;
+        return BATCH_CACHE_REFUSED_UNCHANGED;
     }
     unsafe { replacement.write(2) };
     0
@@ -174,7 +175,10 @@ unsafe extern "C" fn cache(_: *mut c_void, owner: u64, replacement: *mut u64) ->
 
 unsafe extern "C" fn dispose(context: *mut c_void, _: u64) -> i32 {
     let fake = unsafe { &*context.cast::<Fake>() };
-    if fake.lock().release_pending {
+    let state = fake.lock();
+    if state.release_retained_unmapped {
+        BATCH_RELEASE_RETAINED_UNMAPPED
+    } else if state.release_pending {
         OWNER_RELEASE_PENDING
     } else {
         0
@@ -273,6 +277,7 @@ fn setup(step: Step) -> (Arc<Fake>, Arc<RegisteredMappedPool>, NativeMappedCheck
             claimed: 0,
             runs: 0,
             release_pending: false,
+            release_retained_unmapped: false,
             stale_claim: false,
             foreign_owner: false,
             bad_budget: false,
@@ -330,6 +335,7 @@ fn native_batch_mixes_cached_and_new_handles_and_rejects_unenrolled_plans() {
         (16, 16)
     );
     assert!(cached.try_dispose().is_err());
+    assert!(mixed.owners[0].as_mut().unwrap().try_cache().is_err());
     fake.lock().step = Step::First;
     assert!(transport.checkout_batch(&[granule(0)]).is_err());
     assert_eq!(
@@ -384,6 +390,24 @@ fn native_batch_never_publishes_partial_rollback_and_keeps_delayed_disposal_char
     assert!(residual.try_dispose().unwrap());
     assert!(residual.try_dispose().is_err());
     assert_eq!(fake.ledger.used(Tier::Device), 0);
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "unproved physical disposal intentionally retains the pool"
+)]
+fn native_batch_dispose_accounts_for_proven_unmapping_without_refunding_the_handle() {
+    let (fake, pool, transport) = setup(Step::First);
+    let mut first = transport.checkout_batch(&[granule(0)]).unwrap();
+    let owner = first.owners[0].as_mut().unwrap();
+    fake.lock().release_retained_unmapped = true;
+    assert!(owner.try_dispose().is_err());
+    assert!(owner.try_dispose().is_err());
+    assert_eq!(
+        (fake.ledger.used(Tier::Device), pool.mapped_bytes()),
+        (8, 0)
+    );
 }
 
 #[test]

@@ -10,6 +10,7 @@ use nxrt_memory_governor::{
 use std::{ffi::c_void, mem::size_of, sync::Arc};
 mod batch;
 pub use batch::{
+    BATCH_CACHE_REFUSED_UNCHANGED, BATCH_RELEASE_RETAINED_UNMAPPED, MAX_MAPPED_BATCH_GRANULES,
     NativeBatchCompletionV1, NativeBatchGranuleV1, NativeBatchItemV1, NativeBatchOwner,
     NativeBatchResult, NativeBatchSnapshotV1, NativeBatchV1,
 };
@@ -63,6 +64,8 @@ pub struct CudaColdPoolBootstrapV1 {
     pub factory: *mut c_void,
     pub scope: NativeMappedScopeV1,
     pub request: NativeMappedRequestV1,
+    /// Requested and accepted virtual extent in physical granules.
+    pub granules: usize,
 }
 
 impl CudaColdPoolBootstrapV1 {
@@ -73,6 +76,7 @@ impl CudaColdPoolBootstrapV1 {
             factory: std::ptr::null_mut(),
             scope: NativeMappedScopeV1::default(),
             request: NativeMappedRequestV1::default(),
+            granules: 1,
         }
     }
 }

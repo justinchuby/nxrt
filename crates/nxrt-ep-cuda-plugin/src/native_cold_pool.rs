@@ -2,6 +2,7 @@
 //! but only a funded checkout callback can acquire its physical granule.
 
 use nxrt_cuda_memory::virtual_memory::{ColdPoolOutcome, NativeColdCudaPool};
+mod batch;
 use nxrt_ep_api::abi::native_mapped_checkout::{
     CHECKOUT_APPLIED, CHECKOUT_RETAINED, CHECKOUT_ROLLED_BACK, CHECKOUT_UNKNOWN,
     CHECKOUT_UNSUPPORTED, CudaColdPoolBootstrapV1, NATIVE_MAPPED_CHECKOUT_V1_VERSION,
@@ -22,6 +23,7 @@ use std::{
 struct Factory {
     scope: NativeMappedScopeV1,
     request: NativeMappedRequestV1,
+    granules: usize,
     state: Mutex<State>,
 }
 
@@ -32,6 +34,7 @@ struct State {
     pin: u64,
     consumed: bool,
     owner: u64,
+    batch: batch::Batch,
 }
 
 impl State {
@@ -87,8 +90,9 @@ pub unsafe extern "C" fn nxrt_ep_create_cuda_cold_pool_v1(
         {
             return CHECKOUT_UNSUPPORTED;
         }
+        let granules = unsafe { std::ptr::addr_of!((*out).granules).read() };
         unsafe { out.write(CudaColdPoolBootstrapV1::query()) };
-        if authority_generation == 0 {
+        if authority_generation == 0 || !(1..=batch::MAX).contains(&granules) {
             return REJECTED;
         }
         let (
@@ -109,7 +113,7 @@ pub unsafe extern "C" fn nxrt_ep_create_cuda_cold_pool_v1(
         };
         // The Native bootstrap contract pins this image until deferred
         // teardown; see the host-side NativeCodePin.
-        let pool = match unsafe { NativeColdCudaPool::reserve(ordinal) } {
+        let pool = match unsafe { NativeColdCudaPool::reserve_granules(ordinal, granules) } {
             Ok(pool) => pool,
             Err(error) => {
                 let _ = writeln!(
@@ -134,6 +138,7 @@ pub unsafe extern "C" fn nxrt_ep_create_cuda_cold_pool_v1(
         let factory = Arc::new(Factory {
             scope,
             request,
+            granules,
             state: Mutex::new(State {
                 pool: Some(pool),
                 enrolled: false,
@@ -141,6 +146,7 @@ pub unsafe extern "C" fn nxrt_ep_create_cuda_cold_pool_v1(
                 pin: 0,
                 consumed: false,
                 owner: 0,
+                batch: batch::Batch::default(),
             }),
         });
         let handle = Arc::as_ptr(&factory).cast_mut().cast::<c_void>();
@@ -153,6 +159,7 @@ pub unsafe extern "C" fn nxrt_ep_create_cuda_cold_pool_v1(
                 factory: handle,
                 scope,
                 request,
+                granules,
                 ..CudaColdPoolBootstrapV1::query()
             })
         };
@@ -246,6 +253,11 @@ pub unsafe extern "C" fn nxrt_ep_query_native_mapped_checkout_v1(
                 run: Some(run),
                 unpin: Some(unpin),
                 dispose: Some(dispose),
+                batch: if factory.granules > 1 {
+                    batch::api()
+                } else {
+                    Default::default()
+                },
                 ..NativeMappedCheckoutApiV1::query()
             })
         };
@@ -262,6 +274,9 @@ unsafe extern "C" fn snapshot(
         let (Some(factory), Some(request)) = (lookup(context), unsafe { request.as_ref() }) else {
             return REJECTED;
         };
+        if factory.granules != 1 {
+            return REJECTED;
+        }
         if out.is_null() || !out.is_aligned() {
             return REJECTED;
         }
@@ -311,6 +326,9 @@ unsafe extern "C" fn claim(
             return REJECTED;
         }
         unsafe { out.write(0) };
+        if factory.granules != 1 {
+            return REJECTED;
+        }
         let Ok(mut state) = factory.state.lock() else {
             return REJECTED;
         };
@@ -345,7 +363,7 @@ unsafe extern "C" fn run(
         let Some(factory) = lookup(context) else {
             return REJECTED;
         };
-        if out.is_null() || !out.is_aligned() {
+        if factory.granules != 1 || out.is_null() || !out.is_aligned() {
             return REJECTED;
         }
         let mut pool = {
@@ -413,6 +431,7 @@ unsafe extern "C" fn unpin(context: *mut c_void, pin: u64) {
         };
         if state.pin == pin {
             state.pin = 0;
+            state.batch.plan = None;
         }
         0
     });
@@ -423,6 +442,9 @@ unsafe extern "C" fn dispose(context: *mut c_void, owner: u64) -> i32 {
         let Some(factory) = lookup(context) else {
             return REJECTED;
         };
+        if factory.granules > 1 {
+            return batch::settle(&factory, owner, None);
+        }
         let mut pool = {
             let Ok(mut state) = factory.state.lock() else {
                 return REJECTED;
@@ -461,6 +483,7 @@ mod tests {
             pin: 0,
             consumed: false,
             owner: 0,
+            batch: batch::Batch::default(),
         };
         let nonce = state.snapshot_nonce().unwrap();
         assert_eq!(state.snapshot_nonce(), Some(nonce));

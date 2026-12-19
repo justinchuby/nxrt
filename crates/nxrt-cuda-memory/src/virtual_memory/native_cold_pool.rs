@@ -4,6 +4,9 @@
 use super::*;
 use crate::release::block_bytes;
 
+mod batch;
+pub use batch::{ColdBatchInput, ColdBatchOutcome, ColdHandle, ColdRelease};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Empty,
@@ -44,6 +47,15 @@ impl NativeColdCudaPool {
     /// For dynamically loaded code, the caller must keep this image
     /// resident through deferred cleanup, which can run after capture.
     pub unsafe fn reserve(ordinal: u32) -> Result<Self, VirtualMemoryError> {
+        unsafe { Self::reserve_granules(ordinal, 1) }
+    }
+
+    /// # Safety
+    /// Same code residency requirement as [`Self::reserve`].
+    pub unsafe fn reserve_granules(ordinal: u32, count: usize) -> Result<Self, VirtualMemoryError> {
+        if !(1..=nxrt_memory_governor::MAX_MAPPED_BATCH_GRANULES).contains(&count) {
+            return Err(bootstrap_error("invalid bounded CUDA granule count".into()));
+        }
         let _section =
             crate::capture_gate::try_synchronizing_outside_capture().ok_or_else(|| {
                 bootstrap_error("retry the cold reservation after CUDA graph capture".into())
@@ -83,7 +95,10 @@ impl NativeColdCudaPool {
             context_terminated: AtomicBool::new(false),
         });
         let backing = CudaVirtualBacking::with_physical_pool(pool);
-        let reservation = backing.reserve(granularity)?;
+        let bytes = granularity
+            .checked_mul(count)
+            .ok_or_else(|| bootstrap_error("bounded CUDA reservation size overflow".into()))?;
+        let reservation = backing.reserve(bytes)?;
         Ok(Self {
             backing: Some(ColdBacking {
                 backing,
@@ -103,6 +118,10 @@ impl NativeColdCudaPool {
 
     pub fn is_empty(&self) -> bool {
         self.state == State::Empty
+    }
+
+    pub fn accepts_batch(&self) -> bool {
+        self.state != State::Unknown
     }
 
     /// # Safety

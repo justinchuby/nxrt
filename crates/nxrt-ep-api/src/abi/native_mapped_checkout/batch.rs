@@ -1,5 +1,9 @@
 use super::*;
-use nxrt_memory_governor::{MAX_MAPPED_BATCH_GRANULES, MappedBatchItem, MappedBatchOutcome};
+pub use nxrt_memory_governor::MAX_MAPPED_BATCH_GRANULES;
+pub const BATCH_RELEASE_RETAINED_UNMAPPED: i32 = 2;
+/// Cache return was rejected without changing the original owner.
+pub const BATCH_CACHE_REFUSED_UNCHANGED: i32 = 3;
+use nxrt_memory_governor::{MappedBatchItem, MappedBatchOutcome};
 use std::{
     collections::{HashMap, HashSet},
     sync::atomic::Ordering,
@@ -27,7 +31,7 @@ pub struct NativeBatchGranuleV1 {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NativeBatchItemV1 {
     pub granule: NativeBatchGranuleV1,
     /// Current provider owner generation, zero for a new purchase.
@@ -43,7 +47,7 @@ impl NativeBatchItemV1 {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NativeBatchSnapshotV1 {
     pub scope: NativeMappedScopeV1,
     /// Monotonically increasing within the enrolled scope. Rejected
@@ -126,6 +130,7 @@ enum State {
     Cached,
     Retained,
     CachePending,
+    Blocked,
 }
 
 struct BatchOwner {
@@ -400,8 +405,22 @@ impl NativeMappedCheckout {
             unsafe { binding.pool.release(id, MappedPoolRelease::Unproven) }.map_err(host_error)?;
             return Ok(None);
         }
+        if cache && status == BATCH_CACHE_REFUSED_UNCHANGED {
+            owners.live.insert(receipt, owner);
+            return Err(failure(
+                "cache batch owner",
+                "pool cannot cache this mapping; dispose its original owner instead",
+            ));
+        }
         if status != 0 {
-            unsafe { binding.pool.release(id, MappedPoolRelease::Unproven) }.map_err(host_error)?;
+            let disposition = if !cache && status == BATCH_RELEASE_RETAINED_UNMAPPED {
+                MappedPoolRelease::RetainedUnmapped
+            } else {
+                MappedPoolRelease::Unproven
+            };
+            unsafe { binding.pool.release(id, disposition) }.map_err(host_error)?;
+            owner.state = State::Blocked;
+            owners.live.insert(receipt, owner);
             return Err(status_error("release batch owner", status));
         }
         if cache && new_receipt <= owners.last_receipt {
@@ -439,11 +458,12 @@ impl NativeMappedCheckout {
 impl Binding {
     fn resolve_batch(&self, entries: &[NativeBatchItemV1]) -> Result<Vec<MappedBatchItem>> {
         let owners = self.batch_owners.lock().unwrap_or_else(|p| p.into_inner());
-        if owners
-            .live
-            .values()
-            .any(|owner| matches!(owner.state, State::Retained | State::CachePending))
-        {
+        if owners.live.values().any(|owner| {
+            matches!(
+                owner.state,
+                State::Retained | State::CachePending | State::Blocked
+            )
+        }) {
             return Err(failure(
                 "resolve batch",
                 "settle retained or pending pool ownership before admitting more mappings",

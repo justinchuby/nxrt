@@ -77,7 +77,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 mod native_cold_pool;
-pub use native_cold_pool::{ColdPoolOutcome, NativeColdCudaPool};
+pub use native_cold_pool::{
+    ColdBatchInput, ColdBatchOutcome, ColdHandle, ColdPoolOutcome, ColdRelease, NativeColdCudaPool,
+};
 
 use cudarc::driver::sys as cu;
 use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
@@ -2197,14 +2199,29 @@ impl PhysicalHandlePool {
         })
     }
 
+    fn cache_unmapped_cold(&self, handle: cu::CUmemGenericAllocationHandle, was_mapped: bool) {
+        if was_mapped {
+            self.note_unmapped();
+        }
+        self.lock().available.push(handle);
+        self.counters
+            .pooled_unmapped_bytes
+            .fetch_add(self.granularity as u64, Ordering::AcqRel);
+    }
+
     // True means disposal could not be proved; this pool still owns the handle.
     fn rollback_checkout(&self, checkout: CheckedOutHandle, was_mapped: bool) -> bool {
         if !checkout.created {
+            if self.host_funded_cold {
+                self.cache_unmapped_cold(checkout.handle, was_mapped);
+                return false;
+            }
             return matches!(
                 self.return_after_unmap(checkout.handle, was_mapped),
                 HandleDisposition::Quarantined(_)
             );
         }
+
         if was_mapped {
             self.counters
                 .mapped_bytes

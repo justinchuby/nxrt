@@ -413,12 +413,11 @@ fn dynamic_cuda_cold_pool_enrollment_spends_once_and_closes_without_v1_fallback(
         "a live scope cannot buy or remap a second granule"
     );
     assert_eq!(ledger.used(Tier::Device), granule);
-
     drop(pool);
     assert_eq!(
         ledger.used(Tier::Device),
         granule,
-        "the owner pins the real plugin/context after its facade drops"
+        "owner pins the real plugin/context"
     );
     assert!(owner.try_dispose().unwrap());
     assert_eq!(ledger.used(Tier::Device), 0);
@@ -427,8 +426,114 @@ fn dynamic_cuda_cold_pool_enrollment_spends_once_and_closes_without_v1_fallback(
     assert!(closed.external_capacities.is_empty());
     assert!(closed.mechanism_snapshots.is_empty());
     println!(
-        "Native CUDA cold pool: stale, foreign enrollment and pressured checkout refused; \
-         one grant mapped and charged {granule} B; close left 0 physical bytes and no registration"
+        "Native CUDA cold pool: stale, foreign enrollment and pressured checkout refused; one grant mapped and charged {granule} B; close left 0 physical bytes and no registration"
+    );
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and the separately built CUDA-enabled cdylib; set ONNX_GENAI_CUDA_EP_LIB"]
+fn dynamic_cuda_batch_mixes_cached_and_fresh_granules_under_one_lease() {
+    use super::NativeBatchGranuleV1;
+    let path = std::path::PathBuf::from(
+        std::env::var_os("ONNX_GENAI_CUDA_EP_LIB").expect("CUDA plugin path"),
+    );
+    let device = DeviceKey::device(0);
+    let limit = 64 << 20;
+    let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        device_bytes: limit,
+        ..ProcessMemoryLimits::UNLIMITED
+    })
+    .unwrap();
+    let ledger = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        device, limit, 0, 0,
+    )));
+    let authority = manager
+        .register_authority(
+            device,
+            "Device batch authority",
+            Arc::new(()),
+            ledger.clone(),
+        )
+        .unwrap();
+    manager
+        .delegate_authority_capacity(&authority, Tier::Device, limit)
+        .unwrap();
+    let holder = manager
+        .register_holder(&authority, "Native CUDA batch", None)
+        .unwrap();
+    let pool = unsafe {
+        CudaHostFundedColdPool::open_granules(&path, &manager, &authority, &holder, true, 3)
+    }
+    .unwrap();
+    let request = pool.request();
+    let bytes = request.bytes;
+    ledger.ledger().set_limit(Tier::Device, 2 * bytes);
+    let granule = |index| NativeBatchGranuleV1 {
+        allocation: request.allocation,
+        generation: request.allocation_generation,
+        offset: index * bytes,
+    };
+    assert!(pool.checkout(request).is_err());
+    assert!(
+        pool.checkout_batch(&[NativeBatchGranuleV1 {
+            generation: request.allocation_generation + 1,
+            ..granule(0)
+        }])
+        .is_err()
+    );
+    assert_eq!(ledger.used(Tier::Device), 0);
+    let mut first = pool.checkout_batch(&[granule(0)]).unwrap();
+    assert!(first.published);
+    let mut cached = first.owners[0]
+        .as_mut()
+        .unwrap()
+        .try_cache()
+        .unwrap()
+        .unwrap();
+    assert_eq!((ledger.used(Tier::Device), pool.mapped_bytes()), (bytes, 0));
+
+    let pressure = ledger
+        .reserve(Tier::Device, bytes, MemoryRole::Weights, HolderId::new(91))
+        .unwrap();
+    assert!(pool.checkout_batch(&[granule(0), granule(1)]).is_err());
+    assert_eq!(
+        (ledger.used(Tier::Device), pool.mapped_bytes()),
+        (2 * bytes, 0)
+    );
+    drop(pressure);
+    let mut mixed = pool.checkout_batch(&[granule(0), granule(1)]).unwrap();
+    assert!(mixed.published);
+    assert_eq!(
+        (ledger.used(Tier::Device), pool.mapped_bytes()),
+        (2 * bytes, 2 * bytes)
+    );
+    let accounting = manager.snapshot().unwrap();
+    assert_eq!(accounting.external_capacities.len(), 1);
+    assert_eq!(accounting.external_capacities[0].bytes, 2 * bytes);
+    assert!(cached.try_dispose().is_err());
+    let unchanged = pool.checkout_batch(&[granule(1)]).unwrap();
+    assert!(unchanged.published);
+    assert!(unchanged.owners[0].is_none());
+    assert!(pool.checkout_batch(&[granule(2)]).is_err());
+    assert!(mixed.owners[0].as_mut().unwrap().try_dispose().unwrap());
+    let mut regrowth = pool.checkout_batch(&[granule(1), granule(2)]).unwrap();
+    assert!(regrowth.published);
+    assert!(regrowth.owners[0].is_none());
+    assert_eq!(
+        (ledger.used(Tier::Device), pool.mapped_bytes()),
+        (2 * bytes, 2 * bytes)
+    );
+    drop(pool);
+    assert!(mixed.owners[1].as_mut().unwrap().try_dispose().unwrap());
+    assert!(regrowth.owners[1].as_mut().unwrap().try_dispose().unwrap());
+    assert_eq!(ledger.used(Tier::Device), 0);
+    drop((first, cached, mixed, regrowth));
+    let closed = manager.snapshot().unwrap();
+    assert!(closed.external_capacities.is_empty());
+    assert!(closed.mechanism_snapshots.is_empty());
+    println!(
+        "Native CUDA batch: mixed cache/new and same-scope regrowth mapped {} B on one standing lease; close left zero physical bytes and no registration",
+        2 * bytes
     );
 }
 
