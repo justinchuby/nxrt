@@ -66,7 +66,7 @@ struct DriftSearch {
     split_probes: Option<NonZeroUsize>,
     /// Additional measured trials combining qualified independent splits.
     joint_split_probes: Option<NonZeroUsize>,
-    /// Additional smaller admissions per shortlisted split on prediction mismatch.
+    /// Smaller admissions per full split on program pressure or prediction mismatch.
     split_retries: Option<NonZeroUsize>,
     /// Additional measured FFN grants per shortlisted split and tile width.
     split_pipeline_probes: Option<NonZeroUsize>,
@@ -2748,27 +2748,24 @@ fn rejected_candidate(
     {
         return Err(err);
     }
-    let owner = if err.is::<ProgramPressure>() {
+    let mismatch = if err.is::<ProgramPressure>() {
         println!(
             "{}",
             json!({"candidate":drift,"rejected":"ane_program_capacity","reason":format!("{err:#}")})
         );
-        // Only single-owner trials have reserved smaller admissions.
-        let [i] = drift.decode_only.as_slice() else {
-            return Ok(None);
-        };
-        *i
+        // Program pressure applies to the combined admission.
+        None
     } else if let Some(mismatch) = err.downcast_ref::<PredictionMismatch>() {
         println!(
             "{}",
             json!({"candidate":drift,"rejected":"prediction_mismatch",
             "model":mismatch.model,"step":mismatch.step,"reason":err.to_string()})
         );
-        mismatch.model
+        Some(mismatch.model)
     } else {
         return Err(err);
     };
-    Ok(split_probes::retry(config, drift, owner, smaller))
+    Ok(split_probes::retry(config, drift, mismatch, smaller))
 }
 
 fn run_budget(config: Config) -> anyhow::Result<()> {
@@ -3879,6 +3876,15 @@ mod tests {
                 "whole_reference":true,"include_split":true,"require_drift_decode":true,
                 "split_probes":2,"split_retries":1,"joint_split_probes":1,"max_candidates":6}
         }))?;
+        // One reference plus two singles and one pair, each with a retry.
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("max_candidates")
+        );
+        config.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(7).unwrap();
         let whole = config.placements()?.remove(0);
         let single = Placement {
             whole: vec![0],
@@ -3896,7 +3902,15 @@ mod tests {
         };
         let smaller = NonZeroUsize::new(3);
         assert!(rejected_candidate(&config, &whole, smaller, pressure()).is_err());
-        assert!(rejected_candidate(&config, &joint, smaller, pressure())?.is_none());
+        let reduced = rejected_candidate(&config, &joint, smaller, pressure())?.unwrap();
+        assert_eq!(reduced.decode_only, joint.decode_only);
+        assert_eq!(config.for_candidate(&reduced).ane_max_regions, smaller);
+        assert!(split_probes::Samples::new(&config, &reduced).is_none());
+        assert!(
+            rejected_candidate(&config, &reduced, NonZeroUsize::MIN.into(), pressure())?.is_none()
+        );
+        assert!(split_probes::retry(&config, &joint, Some(0), smaller).is_some());
+        assert!(split_probes::retry(&config, &joint, Some(1), smaller).is_some());
         let retry = rejected_candidate(&config, &single, smaller, pressure())?.unwrap();
         assert_eq!(config.for_candidate(&retry).ane_max_regions, smaller);
         assert!(
@@ -4066,7 +4080,7 @@ mod tests {
             |c| residency(c, [offers.as_slice(), &[]].into_iter()).map(|a| a.plan.selected.len());
         assert_eq!(count(&config)?, 3);
         assert_eq!(count(&applied)?, 2);
-        assert!(split_probes::retry(&applied, &trial, 0, Some(nz(1))).is_none());
+        assert!(split_probes::retry(&applied, &trial, Some(0), Some(nz(1))).is_none());
         assert!(split_probes::tile_owner(&applied, &trial).is_none());
         assert!(split_probes::Samples::new(&applied, &trial).is_none());
         config.ane_max_regions = None;
@@ -4150,7 +4164,8 @@ mod tests {
             decode_only: vec![0],
             ..Default::default()
         };
-        let retry = |p: &Placement, i, n| split_probes::retry(&config, p, i, NonZeroUsize::new(n));
+        let retry =
+            |p: &Placement, i, n| split_probes::retry(&config, p, Some(i), NonZeroUsize::new(n));
         assert!(retry(&split, 1, 5).is_none());
         assert!(retry(&split, 0, 0).is_none());
         let first = retry(&split, 0, 5).unwrap();
@@ -4431,7 +4446,7 @@ mod tests {
         assert_eq!(cut.tile_rows, split.tile_rows);
         assert!(!config.for_candidate(cut).models[1].ane_decode);
         assert!(propose(&config, cut, &inputs).is_empty());
-        split = split_probes::retry(&config, &split, 1, Some(nz(1))).unwrap();
+        split = split_probes::retry(&config, &split, Some(1), Some(nz(1))).unwrap();
         assert!(propose(&config, &split, &inputs).is_empty());
         split.recovery = None;
         config.models[1].prefill_cuts.push(nz(3));

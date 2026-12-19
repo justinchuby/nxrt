@@ -285,8 +285,10 @@ impl SlotCurve {
 /// The highest positive marginal values maximize additive savings for
 /// interchangeable slots with diminishing returns. Spend a probe on this
 /// allocation when it differs from proportional sharing. Keep the full
-/// proportional control whenever the trial budget permits. The caller
-/// must measure actual contention before accepting any proposal.
+/// proportional control whenever the trial budget permits. For competing
+/// owners also isolate one profitable prefix at a time. This tests whether
+/// running additional work concurrently across owners defeats the predicted
+/// speedup. The caller must measure contention before accepting a proposal.
 pub fn priced_slot_trials(
     owners: &[SlotCurve],
     spare: usize,
@@ -303,30 +305,59 @@ pub fn priced_slot_trials(
         })
         .collect();
     let mut values = Vec::new();
+    let mut isolated = Vec::new();
     for (i, owner) in owners.iter().enumerate() {
-        values.extend(
-            owner
-                .marginal_values()
-                .take(spare)
-                .take_while(|&v| v > 0)
-                .map(|v| (std::cmp::Reverse(v), i)),
-        );
+        let mut gain = 0u128;
+        let start = values.len();
+        for value in owner.marginal_values().take(spare).take_while(|&v| v > 0) {
+            values.push((std::cmp::Reverse(value), i));
+            gain += u128::from(value);
+        }
+        if gain > 0 {
+            isolated.push((std::cmp::Reverse(gain), i, values.len() - start));
+        }
     }
     values.sort_unstable();
     let mut best = vec![0; owners.len()];
     for &(_, i) in values.iter().take(spare) {
         best[i] += 1;
     }
-    let mut trials: Vec<_> = slot_trials(&demands, spare, probes).collect();
+    let mut proportional: Vec<_> = slot_trials(&demands, spare, probes).collect();
+    let Some(full) = proportional.pop() else {
+        return vec![];
+    };
+    let mut trials = Vec::new();
+    if values.is_empty() || full == best || probes.get() > 1 {
+        trials.push(full);
+    }
     if !values.is_empty() && !trials.contains(&best) {
-        if trials.len() == probes.get() {
-            // Preserve the full-budget control and the smaller probes.
-            // With only one trial the priced allocation takes priority.
-            trials.remove(trials.len().saturating_sub(2));
-        }
         trials.push(best);
     }
-    trials
+    let controls = trials.len();
+    if isolated.len() > 1 && controls < probes.get() {
+        // Rank by the full affordable prefix, not just its first slot.
+        // Even one spare slot can have several distinct placements.
+        isolated.sort_unstable();
+        for (_, i, count) in isolated {
+            let mut solo = vec![0; owners.len()];
+            solo[i] = count;
+            // Different owners cannot generate the same nonzero prefix.
+            if !trials[..controls].contains(&solo) {
+                trials.push(solo);
+                if trials.len() == probes.get() {
+                    break;
+                }
+            }
+        }
+    }
+    if trials.len() == probes.get() {
+        return trials;
+    }
+    // Fill the remaining budget with the smaller proportional controls.
+    proportional.retain(|p| !trials.contains(p));
+    proportional.truncate(probes.get() - trials.len());
+    proportional.extend(trials);
+    proportional
 }
 
 /// Bounded forward selection over independently calibrated alternatives.
@@ -418,6 +449,33 @@ mod tests {
             [vec![1, 0]]
         );
         assert_eq!(trials(&[curve(100, 0, &[2, 1])], 2, 2), [vec![1], vec![2]]);
+    }
+
+    #[test]
+    fn isolate_profitable_prefixes_when_shared_work_can_contend() {
+        let curve = |setup_ns, saved_ns: &[u64]| SlotCurve {
+            duration_ns: 100,
+            cost_ns: 100,
+            setup_ns,
+            saved_ns: saved_ns.to_vec(),
+        };
+        let trials = |owners: &[SlotCurve], spare, n| {
+            priced_slot_trials(owners, spare, NonZeroUsize::new(n).unwrap())
+        };
+        // Full and priced coincide. The second owner has higher total
+        // value despite a smaller first gain.
+        let owners = [curve(0, &[20, 1]), curve(0, &[15, 14])];
+        assert_eq!(trials(&owners, 4, 2), [vec![2, 2], vec![0, 2]]);
+        assert_eq!(trials(&owners, 4, 3), [vec![2, 2], vec![0, 2], vec![2, 0]]);
+        // A single scarce slot still has multiple useful placements.
+        assert_eq!(trials(&owners, 1, 3), [vec![1, 0], vec![0, 1]]);
+        let capped = [curve(5, &[30, 4]), curve(2, &[20, 2]), curve(9, &[8])];
+        assert_eq!(
+            trials(&capped, 4, 4),
+            [vec![2, 1, 1], vec![1, 1, 0], vec![1, 0, 0], vec![0, 1, 0],]
+        );
+        assert!(trials(&[], 1, 2).is_empty());
+        assert!(trials(&[curve(0, &[])], 1, 2).is_empty());
     }
 
     #[test]
