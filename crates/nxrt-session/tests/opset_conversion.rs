@@ -828,6 +828,62 @@ fn strict_ml_multiclass_transforms_scores_without_reselecting_the_label() {
 }
 
 #[test]
+fn strict_ml_classifier_probit_converts_only_proven_interior_probabilities() {
+    let mut graph = ml_tree_classifier_graph(
+        Attribute::Ints(vec![100, 300, 500]),
+        vec![0, 2, 2],
+        vec![0.125, 0.25, -0.25],
+    );
+    let id = graph.nodes().values().next().unwrap().id();
+    let mut tree = graph.node_mut(id);
+    tree.attributes_mut().insert(
+        "post_transform".into(),
+        Attribute::String(b"PROBIT".to_vec()),
+    );
+    tree.attributes_mut().insert(
+        "base_values".into(),
+        Attribute::Floats(vec![0.25, 0.5, 0.5]),
+    );
+    let mut session = InferenceSession::builder()
+        .model_graph(graph.clone(), Default::default())
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert_eq!(
+        session
+            .graph()
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "TreeEnsemble")
+            .count(),
+        1
+    );
+    let input = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
+    let output = session.run(&[("x", &input)]).unwrap();
+    assert_eq!(output[0].to_vec_i64(), [500, 300, 500]);
+    let yes = [-0.318_639f32, 0.0, 0.674_49];
+    let no = [-0.674_49f32, 0.0, -0.674_49];
+    let scores = output[1].to_vec_f32();
+    assert_eq!(scores.len(), 9);
+    for (got, want) in scores.into_iter().zip([yes, no, yes].concat()) {
+        assert!((got - want).abs() <= 1.0e-4, "got {got}, want {want}");
+    }
+
+    graph.node_mut(id).attributes_mut().insert(
+        "base_values".into(),
+        Attribute::Floats(vec![0.25, 0.5, 0.75]),
+    );
+    let error = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .option("opset_conversion", "strict")
+        .build()
+        .err()
+        .expect("a possible legacy endpoint cannot be rewritten");
+    assert!(error.to_string().contains("not provably inside"), "{error}");
+}
+
+#[test]
 fn strict_ml_classifier_softmax_zero_masks_exact_zeros_without_reselecting_labels() {
     let input = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
     let first = 1.0 / (1.0 + 5.0f32.exp());

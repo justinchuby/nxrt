@@ -2,8 +2,8 @@
 
 use ane::{Graph as Builder, Tensor};
 use nxrt_ep_api::EpError;
-use nxrt_ep_ops::score_transform::probit_plan::{self, Binary, Unary};
 use nxrt_ep_ops::tree_ensemble::{Branch, Compare, Forest, PostTransform};
+use nxrt_ir::ml_probit::{self, Binary, Unary};
 use nxrt_ir::{DataType, Node};
 use std::collections::HashMap;
 
@@ -147,13 +147,13 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
             b.select(&positive, &one, &otherwise).map_err(error)
         }
         PostTransform::Logistic => b.sigmoid(&score).map_err(error),
-        PostTransform::Probit => probit_plan::lower(&mut ProbitMil(b), &score),
+        PostTransform::Probit => ml_probit::lower(&mut ProbitMil(b), &score),
     }
 }
 
 struct ProbitMil<'a>(&'a Builder);
 
-impl probit_plan::Builder for ProbitMil<'_> {
+impl ml_probit::Builder for ProbitMil<'_> {
     type Value = Tensor;
     type Error = EpError;
 

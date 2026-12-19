@@ -84,6 +84,7 @@ pub mod matmul;
 pub mod matrix_ops;
 pub mod max_roi_pool;
 pub mod max_unpool;
+pub mod ml_probit;
 pub mod modulo;
 pub mod moe;
 mod node;

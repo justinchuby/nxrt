@@ -19666,6 +19666,27 @@ fn strict_ml_tree_classifiers() -> anyhow::Result<()> {
     masked
         .value_mut(score_id)
         .set_tensor_facts(DataType::Float32, static_shape([rows, 3]));
+    let (mut probit, id) = ml_classifier_graph(vec![-10, 5, 8], vec![2, 0], vec![0.25, 0.5]);
+    let mut tree = probit.node_mut(id);
+    tree.attributes_mut().insert(
+        "post_transform".into(),
+        Attribute::String(b"PROBIT".to_vec()),
+    );
+    tree.attributes_mut().insert(
+        "base_values".into(),
+        Attribute::Floats(vec![0.25, 0.5, 0.5]),
+    );
+    let input_id = probit.inputs()[0];
+    let (label_id, score_id) = (probit.outputs()[0], probit.outputs()[1]);
+    probit
+        .value_mut(input_id)
+        .set_tensor_facts(DataType::Float32, static_shape([rows, 1]));
+    probit
+        .value_mut(label_id)
+        .set_tensor_facts(DataType::Int64, static_shape([rows]));
+    probit
+        .value_mut(score_id)
+        .set_tensor_facts(DataType::Float32, static_shape([rows, 3]));
 
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
@@ -19707,6 +19728,23 @@ fn strict_ml_tree_classifiers() -> anyhow::Result<()> {
             [zero_masked(5.0), zero_masked(6.0), zero_masked(5.0)]
                 .concat()
                 .repeat(repeats),
+        ),
+        (
+            probit,
+            &masked_x,
+            [8, -10, 8].repeat(repeats),
+            [
+                -0.674_574_2,
+                0.0,
+                0.674_574_2,
+                0.674_574_2,
+                0.0,
+                0.0,
+                -0.674_574_2,
+                0.0,
+                0.674_574_2,
+            ]
+            .repeat(repeats),
         ),
     ] {
         let mut session = InferenceSession::builder()

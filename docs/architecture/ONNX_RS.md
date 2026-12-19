@@ -1032,11 +1032,13 @@ not the label ranking; they require explicit base values or a guaranteed
 vote for every class. Classifier `SOFTMAX_ZERO` uses `Equal`, `Where`, and
 `Softmax` to exclude exact zeros when the same score-range proof succeeds,
 including any admitted base offsets. It keeps label selection on the
-untransformed scores and does not repeat the tree traversal. Binary classifiers with two explicit
+untransformed scores and does not repeat the tree traversal. Classifier
+`PROBIT` uses the portable arithmetic decomposition when every raw class
+score is provably interior after legacy Float32 rounding. Binary classifiers with two explicit
 labels and only nonnegative votes for class ID 0 expand the single accumulated
 probability `p` to `[1 - p, p]` before choosing a label. Both classifiers
-require a standard import of at least 13. Other binary layouts and the
-`PROBIT` classifier transform are not converted yet.
+require a standard import of at least 13. Other binary layouts and
+classifier score profiles that fail validation are not converted.
 String labels require managed Host storage.
 Legacy INT32 and INT64 feature inputs are cast to Float32 before traversal.
 Classifier conversion preserves the legacy Float32 comparison behavior;

@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 
-use nxrt_ep_ops::score_transform::probit_plan::{self, Binary, Unary};
 use nxrt_ep_ops::score_transform::{SOFTMAX_ZERO_EPSILON, softmax_zero_f16_cutoff};
 use nxrt_ep_ops::tree_ensemble::{Branch, Compare, Forest, PostTransform};
+use nxrt_ir::ml_probit::{self, Binary, Unary};
 use nxrt_ir::{DataType, Graph, Node};
 
 use super::{LoweredQnnOp, LoweredTensor, LoweredUnit, QnnParamSpec, require_static_dims};
@@ -239,7 +239,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         PostTransform::Softmax => builder.emit("Softmax", vec![score], y, softmax_parameters()),
         PostTransform::SoftmaxZero => builder.softmax_zero(score, y),
         PostTransform::Probit => {
-            let result = probit_plan::lower(
+            let result = ml_probit::lower(
                 &mut ProbitQnn {
                     builder: &mut builder,
                     constants: 0,
@@ -310,7 +310,7 @@ impl ProbitQnn<'_, '_> {
     }
 }
 
-impl probit_plan::Builder for ProbitQnn<'_, '_> {
+impl ml_probit::Builder for ProbitQnn<'_, '_> {
     type Value = LoweredTensor;
     type Error = QnnError;
 

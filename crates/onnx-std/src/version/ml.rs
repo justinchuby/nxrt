@@ -1,7 +1,9 @@
 //! Revision history for the ONNX ML domain, independent of the standard opset.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::convert::Infallible;
 
+use nxrt_ir::ml_probit::{self, Binary, Unary};
 use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId};
 
 use super::{
@@ -397,6 +399,7 @@ enum ClassifierTransform {
     Logistic,
     Softmax,
     SoftmaxZero,
+    Probit,
 }
 
 fn tree_attributes(
@@ -649,12 +652,19 @@ fn tree_attributes(
     if let TreeScores::Multiclass {
         classes,
         base,
-        transform: Some(ClassifierTransform::SoftmaxZero),
+        transform: Some(transform),
     } = scores
     {
-        // The guaranteed positive class also makes absent zero scores
-        // irrelevant to the legacy classifier's label selection.
-        validate_score_ranges(&trees, &votes, classes, base, ScoreRangeProof::SoftmaxZero)?;
+        let proof = match transform {
+            ClassifierTransform::SoftmaxZero => Some(ScoreRangeProof::SoftmaxZero),
+            ClassifierTransform::Probit => Some(ScoreRangeProof::Probit),
+            ClassifierTransform::Logistic | ClassifierTransform::Softmax => None,
+        };
+        if let Some(proof) = proof {
+            // A guaranteed positive class excludes absent zero scores from
+            // the legacy classifier's winning-label decision.
+            validate_score_ranges(&trees, &votes, classes, base, proof)?;
+        }
     }
     let finite_max = if precision == TreePrecision::Float64 {
         f64::MAX
@@ -1007,8 +1017,9 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
             Some("LOGISTIC") => Some(ClassifierTransform::Logistic),
             Some("SOFTMAX") => Some(ClassifierTransform::Softmax),
             Some("SOFTMAX_ZERO") => Some(ClassifierTransform::SoftmaxZero),
+            Some("PROBIT") => Some(ClassifierTransform::Probit),
             _ => return Err(
-                "TreeEnsembleClassifier conversion supports NONE, LOGISTIC, SOFTMAX, and proven SOFTMAX_ZERO; retain ML opset 3 for other post-transforms".into()
+                "TreeEnsembleClassifier conversion supports NONE, LOGISTIC, SOFTMAX, and range-proven SOFTMAX_ZERO or PROBIT; retain ML opset 3 for other post-transforms".into()
             ),
         },
     };
@@ -1090,40 +1101,62 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
             vec![logits],
         ));
     }
-    if let Some(transform) = transform {
-        let score_input = if transform == ClassifierTransform::SoftmaxZero {
-            let mask = typed_like(graph, logits, DataType::Bool);
-            let masked_scores = typed_like(graph, logits, DataType::Float32);
-            let zero = initializer(graph, f32_tensor(vec![], vec![0.0]));
-            let excluded = initializer(graph, f32_tensor(vec![], vec![f32::NEG_INFINITY]));
-            replacement_nodes.push(Node::new(
-                NodeId(0),
-                "Equal",
-                vec![Some(logits), Some(zero)],
-                vec![mask],
-            ));
-            replacement_nodes.push(Node::new(
-                NodeId(0),
-                "Where",
-                vec![Some(mask), Some(excluded), Some(logits)],
-                vec![masked_scores],
-            ));
-            masked_scores
-        } else {
-            logits
-        };
-        let kind = match transform {
-            ClassifierTransform::Logistic => "Sigmoid",
-            ClassifierTransform::Softmax | ClassifierTransform::SoftmaxZero => "Softmax",
-        };
-        let mut score_transform =
-            Node::new(NodeId(0), kind, vec![Some(score_input)], vec![*scores]);
-        if kind == "Softmax" {
+    match transform {
+        None => {}
+        Some(ClassifierTransform::Logistic) => replacement_nodes.push(Node::new(
+            NodeId(0),
+            "Sigmoid",
+            vec![Some(logits)],
+            vec![*scores],
+        )),
+        Some(kind @ (ClassifierTransform::Softmax | ClassifierTransform::SoftmaxZero)) => {
+            let score_input = if kind == ClassifierTransform::SoftmaxZero {
+                let mask = typed_like(graph, logits, DataType::Bool);
+                let masked_scores = typed_like(graph, logits, DataType::Float32);
+                let zero = initializer(graph, f32_tensor(vec![], vec![0.0]));
+                let excluded = initializer(graph, f32_tensor(vec![], vec![f32::NEG_INFINITY]));
+                replacement_nodes.push(Node::new(
+                    NodeId(0),
+                    "Equal",
+                    vec![Some(logits), Some(zero)],
+                    vec![mask],
+                ));
+                replacement_nodes.push(Node::new(
+                    NodeId(0),
+                    "Where",
+                    vec![Some(mask), Some(excluded), Some(logits)],
+                    vec![masked_scores],
+                ));
+                masked_scores
+            } else {
+                logits
+            };
+            let mut score_transform =
+                Node::new(NodeId(0), "Softmax", vec![Some(score_input)], vec![*scores]);
             score_transform
                 .attributes
                 .insert("axis".into(), Attribute::Int(1));
+            replacement_nodes.push(score_transform);
         }
-        replacement_nodes.push(score_transform);
+        Some(ClassifierTransform::Probit) => {
+            let mut builder = ProbitOnnx {
+                graph,
+                logits,
+                nodes: &mut replacement_nodes,
+            };
+            let selection =
+                ml_probit::interior(&mut builder, &logits).unwrap_or_else(|never| match never {});
+            replacement_nodes.push(Node::new(
+                NodeId(0),
+                "Where",
+                vec![
+                    Some(selection.condition),
+                    Some(selection.yes),
+                    Some(selection.no),
+                ],
+                vec![*scores],
+            ));
+        }
     }
     let mut argmax = Node::new(NodeId(0), "ArgMax", vec![Some(logits)], vec![indices]);
     argmax.attributes.insert("axis".into(), Attribute::Int(1));
@@ -1171,6 +1204,68 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
         }
     }
     Ok(AdaptResult::Decomposed { replacement_nodes })
+}
+
+struct ProbitOnnx<'a> {
+    graph: &'a mut Graph,
+    logits: ValueId,
+    nodes: &'a mut Vec<Node>,
+}
+
+impl ProbitOnnx<'_> {
+    fn emit(&mut self, kind: &str, inputs: Vec<Option<ValueId>>, dtype: DataType) -> ValueId {
+        let output = typed_like(self.graph, self.logits, dtype);
+        self.nodes
+            .push(Node::new(NodeId(0), kind, inputs, vec![output]));
+        output
+    }
+}
+
+impl ml_probit::Builder for ProbitOnnx<'_> {
+    type Value = ValueId;
+    type Error = Infallible;
+
+    fn constant(&mut self, value: f32) -> Result<ValueId, Infallible> {
+        Ok(initializer(self.graph, f32_tensor(vec![], vec![value])))
+    }
+
+    fn unary(&mut self, op: Unary, input: &ValueId) -> Result<ValueId, Infallible> {
+        let kind = match op {
+            Unary::Log => "Log",
+            Unary::Sqrt => "Sqrt",
+        };
+        Ok(self.emit(kind, vec![Some(*input)], DataType::Float32))
+    }
+
+    fn binary(
+        &mut self,
+        op: Binary,
+        left: &ValueId,
+        right: &ValueId,
+    ) -> Result<ValueId, Infallible> {
+        let (kind, dtype) = match op {
+            Binary::Add => ("Add", DataType::Float32),
+            Binary::Sub => ("Sub", DataType::Float32),
+            Binary::Mul => ("Mul", DataType::Float32),
+            Binary::Div => ("Div", DataType::Float32),
+            Binary::Less => ("Less", DataType::Bool),
+            Binary::Equal => ("Equal", DataType::Bool),
+        };
+        Ok(self.emit(kind, vec![Some(*left), Some(*right)], dtype))
+    }
+
+    fn select(
+        &mut self,
+        condition: &ValueId,
+        yes: &ValueId,
+        no: &ValueId,
+    ) -> Result<ValueId, Infallible> {
+        Ok(self.emit(
+            "Where",
+            vec![Some(*condition), Some(*yes), Some(*no)],
+            DataType::Float32,
+        ))
+    }
 }
 
 struct LabelEncoder {
