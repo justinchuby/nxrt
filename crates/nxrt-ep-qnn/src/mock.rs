@@ -971,6 +971,7 @@ unsafe extern "C" fn mock_graph_execute(
             return;
         }
         let integers = match dtype {
+            QNN_DATATYPE_BOOL_8 => Some(bytes.iter().map(|&byte| i64::from(byte != 0)).collect()),
             QNN_DATATYPE_INT_16 => Some(
                 bytes
                     .chunks_exact(2)
@@ -1124,7 +1125,13 @@ unsafe extern "C" fn mock_graph_execute(
                 let no = &op.input_names[2];
                 let output = &op.output_names[0];
                 let dims = &g.tensors[output].dims;
-                let mask = (int_values[mask].as_slice(), g.tensors[mask].dims.as_slice());
+                let Some(mask_dims) = shapes
+                    .get(mask)
+                    .or_else(|| g.tensors.get(mask).map(|t| &t.dims))
+                else {
+                    return MOCK_ERR_INVALID_ARG;
+                };
+                let mask = (int_values[mask].as_slice(), mask_dims.as_slice());
                 if let (Some(a), Some(b)) = (wide_values.get(yes), wide_values.get(no)) {
                     let out = broadcast_select(mask, (a, &shapes[yes]), (b, &shapes[no]), dims);
                     wide_values.insert(output.clone(), out);
@@ -5862,12 +5869,12 @@ mod tests {
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
     fn ml_legacy_float64_classifier_stays_in_qnn_with_exact_labels() {
         use super::legacy_float64_tree::{
-            CLASSIFIER_TRANSFORMS, check_classifier, legacy_float64_classifier,
+            ClassifierScores, check_classifier, legacy_float64_classifier,
         };
         use nxrt_session::InferenceSession;
 
-        for transform in CLASSIFIER_TRANSFORMS {
-            let (graph, input) = legacy_float64_classifier(transform);
+        for case in ClassifierScores::ALL {
+            let (graph, input) = legacy_float64_classifier(case);
             let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
             let mut session = InferenceSession::builder()
                 .model_graph(graph, Default::default())
@@ -5886,7 +5893,7 @@ mod tests {
                 crate::compiled_qnn_backend(nodes.values().next().unwrap()),
                 Some(QnnBackendKind::Gpu)
             );
-            check_classifier(transform, &session.run(&[("x", &input)]).unwrap());
+            check_classifier(case, &session.run(&[("x", &input)]).unwrap());
             assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
         }
     }

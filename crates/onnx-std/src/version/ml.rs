@@ -482,7 +482,13 @@ enum TreeScores<'a> {
         base: Option<&'a [f32]>,
         transform: Option<ClassifierTransform>,
     },
-    BinaryProbability,
+    Binary(BinaryScores),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BinaryScores {
+    Probability,
+    Logistic,
 }
 
 #[derive(Clone, Copy)]
@@ -509,7 +515,7 @@ fn tree_attributes(
             targets, aggregate, ..
         } => ("target", targets, aggregate),
         TreeScores::Multiclass { classes, .. } => ("class", classes, 1),
-        TreeScores::BinaryProbability => ("class", 1, 1),
+        TreeScores::Binary(_) => ("class", 1, 1),
     };
     let op = node.op_type.as_str();
     let ints = |name| {
@@ -590,16 +596,19 @@ fn tree_attributes(
             "{op} {prefix}_* vectors must have matching lengths"
         ));
     }
-    if matches!(scores, TreeScores::BinaryProbability)
-        && (targets.is_empty()
-            || targets.iter().any(|&target| target != 0)
-            || weights
-                .iter()
-                .any(|&weight| !weight.is_finite() || weight < 0.0))
-    {
-        return Err(format!(
-            "{op} binary probability conversion requires votes only for class ID 0 and finite, nonnegative weights; retain ML opset 3 for other binary score layouts"
-        ));
+    if let TreeScores::Binary(layout) = scores {
+        let valid_weights = weights.iter().all(|&weight| {
+            weight.is_finite() && (layout == BinaryScores::Logistic || weight >= 0.0)
+        });
+        if targets.is_empty() || targets.iter().any(|&target| target != 0) || !valid_weights {
+            let profile = match layout {
+                BinaryScores::Probability => "probability",
+                BinaryScores::Logistic => "LOGISTIC",
+            };
+            return Err(format!(
+                "{op} binary {profile} conversion requires votes only for class ID 0 and finite weights (nonnegative for probability scores); retain ML opset 3 for other binary layouts"
+            ));
+        }
     }
     if targets
         .iter()
@@ -719,7 +728,10 @@ fn tree_attributes(
     } = scores
     {
         if precision == TreePrecision::Float64 {
-            validate_wide_classifier_scores(&trees, &votes, classes, base, transform)?;
+            let bounds = exact_classifier_score_bounds(&trees, &votes, classes, base)?;
+            if let Some(transform) = transform {
+                validate_wide_classifier_label_order(&bounds, transform)?;
+            }
         } else if let Some(base) = base {
             validate_class_base_order(&trees, &votes, base)?;
         } else if matches!(
@@ -729,8 +741,14 @@ fn tree_attributes(
             validate_class_coverage(&trees, &votes, classes)?;
         }
     }
-    if precision == TreePrecision::Float64 && matches!(scores, TreeScores::BinaryProbability) {
-        validate_wide_classifier_scores(&trees, &votes, 1, None, None)?;
+    if let TreeScores::Binary(layout) = scores {
+        match layout {
+            BinaryScores::Probability if precision == TreePrecision::Float64 => {
+                exact_classifier_score_bounds(&trees, &votes, 1, None)?;
+            }
+            BinaryScores::Probability => {}
+            BinaryScores::Logistic => validate_binary_logistic(&trees, &votes)?,
+        }
     }
     if precision == TreePrecision::Float64
         && let TreeScores::Regressor {
@@ -1160,21 +1178,20 @@ impl ExactF32Sum {
     }
 }
 
-fn validate_wide_classifier_scores(
+fn exact_classifier_score_bounds(
     trees: &BTreeMap<i64, Vec<usize>>,
     votes: &[Vec<(i64, f64)>],
     classes: i64,
     base: Option<&[f32]>,
-    transform: Option<ClassifierTransform>,
-) -> Result<(), String> {
+) -> Result<HashMap<i64, ExactF32Sum>, String> {
     if base.is_none() && i64::try_from(guaranteed_targets(trees, votes).len()).ok() != Some(classes)
     {
-        return Err("Float64 classifier conversion needs base values or a guaranteed vote for every class; retain ML opset 3 when absent scores can change the label".into());
+        return Err("classifier conversion needs base values or a guaranteed vote for every class; retain ML opset 3 when absent scores can change the label".into());
     }
     let update = |sums: &mut HashMap<i64, ExactF32Sum>, target, bound, alternatives| {
         let sum = sums.entry(target).or_default();
         *sum = sum.combine(bound, alternatives).ok_or_else(|| {
-            format!("Float64 classifier class {target} can require rounding during Float32 accumulation; retain ML opset 3 to preserve label selection")
+            format!("classifier class {target} can require rounding during Float32 accumulation; retain ML opset 3 to preserve label selection")
         })?;
         Ok::<(), String>(())
     };
@@ -1192,7 +1209,7 @@ fn validate_wide_classifier_scores(
                     // A nonzero dyadic on this grid cannot be flushed to zero.
                     bound.units == 0 || bound.exponent >= -126
                 }).ok_or_else(|| format!(
-                    "Float64 classifier class {target} has a weight outside the exact Float32 normal score grid; retain ML opset 3 to preserve label selection"
+                    "classifier class {target} has a weight outside the exact Float32 normal score grid; retain ML opset 3 to preserve label selection"
                 ))?;
                 update(&mut leaf, target, bound, false)?;
             }
@@ -1209,13 +1226,52 @@ fn validate_wide_classifier_scores(
             let bound = ExactF32Sum::from_vote(f64::from(vote))
                 .filter(|bound| bound.units == 0 || bound.exponent >= -126)
                 .ok_or_else(|| format!(
-                    "Float64 classifier class {target} has a base value outside the exact Float32 normal score grid; retain ML opset 3"
+                    "classifier class {target} has a base value outside the exact Float32 normal score grid; retain ML opset 3"
                 ))?;
             update(&mut forest, target as i64, bound, false)?;
         }
     }
-    if let Some(transform) = transform {
-        validate_wide_classifier_label_order(&forest, transform)?;
+    Ok(forest)
+}
+
+const CLASSIFIER_ROUNDING_MARGIN: f64 = 32.0 * f32::EPSILON as f64;
+
+fn validate_binary_logistic(
+    trees: &BTreeMap<i64, Vec<usize>>,
+    votes: &[Vec<(i64, f64)>],
+) -> Result<(), String> {
+    let bounds = exact_classifier_score_bounds(trees, votes, 1, None)?;
+    // Both evaluators transform [-margin, margin]. ONNX Runtime uses a 0.5
+    // threshold for nonnegative weights, while the reference picks the first
+    // largest transformed score. Bound any positive margin from below by
+    // both the sum of per-tree minima and the smallest positive leaf sum.
+    if votes.iter().flatten().all(|&(_, weight)| weight >= 0.0) {
+        let mut smallest_positive_leaf = f64::INFINITY;
+        let mut lower = 0.0;
+        for rows in trees.values() {
+            let mut smallest_leaf = f64::INFINITY;
+            for &row in rows.iter().filter(|&&row| !votes[row].is_empty()) {
+                let margin = votes[row].iter().map(|&(_, weight)| weight).sum::<f64>();
+                smallest_leaf = smallest_leaf.min(margin);
+                if margin > 0.0 {
+                    smallest_positive_leaf = smallest_positive_leaf.min(margin);
+                }
+            }
+            lower += smallest_leaf;
+        }
+        if lower.max(smallest_positive_leaf) <= 0.5 {
+            return Err("binary LOGISTIC can disagree at the legacy 0.5 label threshold; retain ML opset 3 unless nonnegative votes prove margins are zero or above 0.5".into());
+        }
+    }
+
+    if let Some(bound) = bounds.get(&0).filter(|bound| bound.units != 0) {
+        // The narrowest gap is between the sigmoid of the smallest nonzero
+        // margin and its negation. Saturation at large margins cannot tie them.
+        let step = 2f64.powi(bound.exponent);
+        let separation = -(-step).exp_m1() / (1.0 + (-step).exp());
+        if separation < CLASSIFIER_ROUNDING_MARGIN {
+            return Err("binary LOGISTIC can round opposite margins to a tie and change the legacy label; retain ML opset 3".into());
+        }
     }
     Ok(())
 }
@@ -1248,8 +1304,7 @@ fn validate_wide_classifier_label_order(
     };
     // Leave headroom for Float32 primitive errors, including the final divide
     // or the legacy negative-logistic subtraction.
-    let rounding_margin = 32.0 * f64::from(f32::EPSILON);
-    if separation < rounding_margin {
+    if separation < CLASSIFIER_ROUNDING_MARGIN {
         return Err("Float64 classifier post-transform can round distinct class scores to a tie and change the legacy label; retain ML opset 3".into());
     }
     Ok(())
@@ -1326,10 +1381,11 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
             ),
         },
     };
-    let layout = match class_count {
-        2 if base.is_none() && transform.is_none() => TreeScores::BinaryProbability,
-        2 => return Err("binary probability conversion requires no base values or post-transform; retain ML opset 3 for other binary score layouts".into()),
-        3.. => TreeScores::Multiclass {
+    let layout = match (class_count, base.as_deref(), transform) {
+        (2, None, None) => TreeScores::Binary(BinaryScores::Probability),
+        (2, None, Some(ClassifierTransform::Logistic)) => TreeScores::Binary(BinaryScores::Logistic),
+        (2, _, _) => return Err("binary tree classifier conversion requires no base values and NONE or label-stable LOGISTIC scores; retain ML opset 3 for other binary score layouts".into()),
+        (3.., _, _) => TreeScores::Multiclass {
             classes: class_count,
             base: base.as_deref(),
             transform,
@@ -1362,7 +1418,8 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
     } else {
         *scores
     };
-    let (ensemble_output, complement) = if matches!(layout, TreeScores::BinaryProbability) {
+    let binary_logistic = matches!(layout, TreeScores::Binary(BinaryScores::Logistic));
+    let (ensemble_output, complement) = if matches!(layout, TreeScores::Binary(_)) {
         (matrix(1), Some(matrix(1)))
     } else if base.is_some() {
         (matrix(count), None)
@@ -1386,22 +1443,30 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
         replacement_nodes.push(cast_node(leaf_output, ensemble_output, DataType::Float32));
     }
     if let Some(complement) = complement {
-        // The serialized class-0 votes carry the legacy positive probability.
-        let one = initializer(graph, f32_tensor(vec![], vec![1.0]));
+        // The serialized class-0 votes carry the positive class score.
+        let offset = if binary_logistic { 0.0 } else { 1.0 };
+        let offset = initializer(graph, f32_tensor(vec![], vec![offset]));
         replacement_nodes.push(Node::new(
             NodeId(0),
             "Sub",
-            vec![Some(one), Some(ensemble_output)],
+            vec![Some(offset), Some(ensemble_output)],
             vec![complement],
         ));
-        let mut concat = Node::new(
-            NodeId(0),
-            "Concat",
-            vec![Some(complement), Some(ensemble_output)],
-            vec![*scores],
+        // Broadcast the two score columns without requiring a data-movement kernel.
+        let positive_column = initializer(
+            graph,
+            TensorData::from_raw(DataType::Bool, vec![2], vec![0, 1]),
         );
-        concat.attributes.insert("axis".into(), Attribute::Int(1));
-        replacement_nodes.push(concat);
+        replacement_nodes.push(Node::new(
+            NodeId(0),
+            "Where",
+            vec![
+                Some(positive_column),
+                Some(ensemble_output),
+                Some(complement),
+            ],
+            vec![logits],
+        ));
     }
     if let Some(base) = base {
         let offset = initializer(graph, f32_tensor(vec![count], base));
@@ -1413,6 +1478,14 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
         ));
     }
     match (precision, transform) {
+        (_, Some(ClassifierTransform::Logistic)) if binary_logistic => {
+            RegressorTransform::LegacyLogistic.append(
+                graph,
+                logits,
+                *scores,
+                &mut replacement_nodes,
+            );
+        }
         (TreePrecision::Float64, Some(kind)) => {
             let transform = match kind {
                 ClassifierTransform::Logistic => RegressorTransform::LegacyLogistic,

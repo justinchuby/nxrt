@@ -1099,9 +1099,17 @@ selects labels from the exact untransformed scores. Float64 classifier
 transformed values cannot overlap with Float32 rounding and an eight-ULP
 allowance on `Log` and `Sqrt`. Ambiguous layouts or finer grids remain at the
 source opset.
-Native CPU, strict Metal, and the QNN mock cover exact label selection for
-this multiclass conversion, including ties and Int64 labels. Strict CUDA
-and ROCm fixtures require their corresponding GPU and plugin.
+Binary one-margin `LOGISTIC` also converts without base values when both
+legacy evaluators select the same label. The converter emits complementary
+logits and the legacy Float32 sigmoid; the margins must accumulate exactly
+and leave enough separation between the two sigmoid scores. With nonnegative
+weights, every margin must be zero or provably above 0.5, since the evaluators
+otherwise use different label thresholds.
+Binary score expansion uses broadcast `Where` for both layouts, so it does
+not require `Concat`. Native CPU, strict Metal, and the QNN mock cover exact
+label selection for binary and multiclass conversion, including ties and
+Int64 labels. Strict CUDA and ROCm fixtures require their corresponding
+GPU and plugin.
 Generated numeric constants are inline initializers in model graphs; within a
 `FunctionProto` body they become `Constant` nodes because ONNX functions have
 no initializer table.

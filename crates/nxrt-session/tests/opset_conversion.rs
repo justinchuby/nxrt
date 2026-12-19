@@ -2411,6 +2411,86 @@ fn strict_ml_binary_probability_classifier_preserves_strings_and_both_scores() {
 }
 
 #[test]
+fn strict_ml_binary_tree_logistic_preserves_legacy_margins_and_ties() {
+    let input = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
+    for (weights, labels, expected) in [
+        (
+            [-0.25, 0.0, 0.75],
+            [i64::MAX, i64::MIN, i64::MAX],
+            [[0.562_176_5, 0.437_823_5], [0.320_821_3, 0.679_178_7]],
+        ),
+        (
+            [-0.75, 0.75, 32.0],
+            [i64::MAX, i64::MIN, i64::MAX],
+            [[0.5, 0.5], [0.0, 1.0]],
+        ),
+        (
+            [0.0, 0.0, 0.75],
+            [i64::MAX, i64::MIN, i64::MAX],
+            [[0.5, 0.5], [0.320_821_3, 0.679_178_7]],
+        ),
+    ] {
+        let mut graph = ml_tree_classifier_graph(
+            Attribute::Ints(vec![i64::MAX, i64::MIN]),
+            vec![0; 3],
+            weights.to_vec(),
+        );
+        let tree = graph.nodes().values().next().unwrap().id();
+        graph.node_mut(tree).attributes_mut().insert(
+            "post_transform".into(),
+            Attribute::String("LOGISTIC".into()),
+        );
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .device(nxrt_session::DevicePreference::Cpu)
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let outputs = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(outputs[0].to_vec_i64(), labels);
+        assert_eq!(outputs[1].shape, [3, 2]);
+        let [left, right] = expected;
+        for (got, want) in outputs[1]
+            .to_vec_f32()
+            .into_iter()
+            .zip([left, right, left].into_iter().flatten())
+        {
+            if matches!(want, 0.0 | 0.5 | 1.0) {
+                assert_eq!(got, want);
+            } else {
+                assert!((got - want).abs() <= 1e-6, "{got} != {want}");
+            }
+        }
+    }
+}
+
+#[test]
+fn strict_ml_binary_tree_logistic_rejects_an_ambiguous_label() {
+    let tiny = 2f32.powi(-25);
+    for (weights, reason) in [
+        ([0.0, 0.0, 0.5], "legacy 0.5 label threshold"),
+        ([-tiny, 0.0, tiny], "round opposite margins to a tie"),
+    ] {
+        let mut graph =
+            ml_tree_classifier_graph(Attribute::Ints(vec![17, 91]), vec![0; 3], weights.to_vec());
+        let tree = graph.nodes().values().next().unwrap().id();
+        graph.node_mut(tree).attributes_mut().insert(
+            "post_transform".into(),
+            Attribute::String("LOGISTIC".into()),
+        );
+        let Err(error) = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+        else {
+            panic!("accepted a binary LOGISTIC graph with ambiguous labels");
+        };
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+#[test]
 fn strict_ml_binary_classifier_declines_ambiguous_score_layouts() {
     for (class_ids, weights) in [
         (vec![0, 0, 0], vec![0.25, 0.25, -0.75]),

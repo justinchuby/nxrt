@@ -102,5 +102,48 @@ pub fn check_converted_classifier(
             }
         }
     }
+    graph.value_mut(scores).set_shape(static_shape([3, 2]));
+    let classes = [classes[0], classes[1]];
+    for (transform, weights, rows) in [
+        ("NONE", [0.5f64, 0.75], [[0.5f32, 0.5], [0.25, 0.75]]),
+        (
+            "LOGISTIC",
+            [-0.25, 0.75],
+            [[0.562_176_5, 0.437_823_5], [0.320_821_3, 0.679_178_7]],
+        ),
+    ] {
+        let mut graph = graph.clone();
+        graph.node_mut(tree).attributes_mut().extend([
+            ("class_treeids".into(), Attribute::Ints(vec![0; 2])),
+            ("class_nodeids".into(), Attribute::Ints(vec![1, 2])),
+            ("class_ids".into(), Attribute::Ints(vec![0; 2])),
+            (
+                "classlabels_int64s".into(),
+                Attribute::Ints(classes.to_vec()),
+            ),
+            (
+                "class_weights_as_tensor".into(),
+                Attribute::Tensor(TensorData::from_raw(
+                    DataType::Float64,
+                    vec![2],
+                    weights.map(f64::to_le_bytes).concat(),
+                )),
+            ),
+            ("post_transform".into(), Attribute::String(transform.into())),
+        ]);
+        let mut session = build(graph)?;
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let result = session.run(&[("x", &x)])?;
+        assert_eq!(result[0].to_vec_i64(), [classes[0], classes[1], classes[0]]);
+        assert_eq!(result[1].shape, [3, 2]);
+        let expected = [rows[0], rows[1], rows[0]].into_iter().flatten();
+        for (got, want) in result[1].to_vec_f32().into_iter().zip(expected) {
+            assert!(
+                (got - want).abs() <= 1e-6,
+                "binary {transform}: {got} != {want}"
+            );
+        }
+    }
     Ok(())
 }

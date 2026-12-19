@@ -21831,7 +21831,8 @@ fn strict_ml_tree_legacy_float64_classifier_keeps_thresholds_and_exact_votes() -
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
-fn strict_ml_tree_legacy_float64_binary_probability_keeps_the_half_tie() -> anyhow::Result<()> {
+fn strict_ml_tree_legacy_float64_binary_preserves_probability_and_logistic_scores()
+-> anyhow::Result<()> {
     let build = strict_test_builder_with_ml_conversion(true)?;
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
@@ -21881,15 +21882,37 @@ fn strict_ml_tree_legacy_float64_binary_probability_keeps_the_half_tie() -> anyh
             )),
         ),
     ]);
-    graph.insert_node(tree);
+    let tree = graph.insert_node(tree);
     let x = Tensor::from_raw(
         DataType::Float64,
         vec![2, 1],
         &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
     )?;
-    let result = build(graph)?.run(&[("x", &x)])?;
+    let result = build(graph.clone())?.run(&[("x", &x)])?;
     assert_eq!(result[0].to_vec_i64(), [i64::MAX, i64::MIN + 7]);
     assert_eq!(result[1].to_vec_f32(), [0.5, 0.5, 1.0 - p, p]);
+
+    graph.node_mut(tree).attributes_mut().extend([
+        (
+            "post_transform".into(),
+            Attribute::String("LOGISTIC".into()),
+        ),
+        (
+            "class_weights_as_tensor".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![2],
+                [-0.25, 0.75].map(f64::to_le_bytes).concat(),
+            )),
+        ),
+    ]);
+    let result = build(graph)?.run(&[("x", &x)])?;
+    assert_eq!(result[0].to_vec_i64(), [i64::MAX, i64::MIN + 7]);
+    assert_eq!(result[1].shape, [2, 2]);
+    let expected = [0.562_176_5, 0.437_823_5, 0.320_821_3, 0.679_178_7];
+    for (got, want) in result[1].to_vec_f32().into_iter().zip(expected) {
+        assert!((got - want).abs() <= 1e-6, "{got} != {want}");
+    }
     Ok(())
 }
 

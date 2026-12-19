@@ -628,12 +628,12 @@ mod legacy_float64_tree;
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
 fn ml_legacy_float64_classifier_selects_exact_labels_on_adreno() {
-    use legacy_float64_tree::{CLASSIFIER_TRANSFORMS, check_classifier, legacy_float64_classifier};
+    use legacy_float64_tree::{ClassifierScores, check_classifier, legacy_float64_classifier};
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::InferenceSession;
 
-    for transform in CLASSIFIER_TRANSFORMS {
-        let (graph, input) = legacy_float64_classifier(transform);
+    for case in ClassifierScores::ALL {
+        let (graph, input) = legacy_float64_classifier(case);
         let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
         let backend = config.backend;
         let mut session = InferenceSession::builder()
@@ -650,7 +650,7 @@ fn ml_legacy_float64_classifier_selects_exact_labels_on_adreno() {
             compiled_qnn_backend(nodes.values().next().unwrap()),
             Some(backend)
         );
-        check_classifier(transform, &session.run(&[("x", &input)]).unwrap());
+        check_classifier(case, &session.run(&[("x", &input)]).unwrap());
     }
 }
 

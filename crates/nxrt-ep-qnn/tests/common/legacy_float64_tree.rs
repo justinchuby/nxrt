@@ -184,16 +184,60 @@ pub fn check_scores(scores: LegacyScores, output: &Tensor, expected: &[f32]) {
     }
 }
 
-pub const CLASSIFIER_TRANSFORMS: [&str; 5] =
-    ["NONE", "LOGISTIC", "SOFTMAX", "SOFTMAX_ZERO", "PROBIT"];
+#[derive(Clone, Copy)]
+pub enum ClassifierScores {
+    Binary(&'static str),
+    Multiclass(&'static str),
+}
 
-pub fn legacy_float64_classifier(transform: &str) -> (Graph, Tensor) {
+impl ClassifierScores {
+    pub const ALL: [Self; 7] = [
+        Self::Binary("NONE"),
+        Self::Binary("LOGISTIC"),
+        Self::Multiclass("NONE"),
+        Self::Multiclass("LOGISTIC"),
+        Self::Multiclass("SOFTMAX"),
+        Self::Multiclass("SOFTMAX_ZERO"),
+        Self::Multiclass("PROBIT"),
+    ];
+
+    fn transform(self) -> &'static str {
+        match self {
+            Self::Binary(kind) | Self::Multiclass(kind) => kind,
+        }
+    }
+
+    fn classes(self) -> usize {
+        match self {
+            Self::Binary(_) => 2,
+            Self::Multiclass(_) => 3,
+        }
+    }
+}
+
+pub fn legacy_float64_classifier(case: ClassifierScores) -> (Graph, Tensor) {
+    let classes = case.classes();
+    let transform = case.transform();
+    let (ids, weights, base): (Vec<i64>, &[f64], &[f64]) = match case {
+        ClassifierScores::Binary("LOGISTIC") => (vec![0; 2], &[-0.25, 0.75], &[]),
+        ClassifierScores::Binary(_) => (vec![0; 2], &[0.5, 0.75], &[]),
+        ClassifierScores::Multiclass("PROBIT") => (
+            vec![0, 1, 2, 0, 1, 2],
+            &[0.25, 0.5, 0.25, 0.75, 0.25, 0.75],
+            &[0.0, 0.25, 0.0],
+        ),
+        ClassifierScores::Multiclass(_) => (
+            vec![0, 1, 2, 0, 1, 2],
+            &[0.25, 0.5, 0.25, 0.5, 0.25, 0.5],
+            &[0.125, 0.25, 0.125],
+        ),
+    };
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     graph.set_opset_import("ai.onnx.ml", 3);
     let x = graph.create_named_value("x", DataType::Float64, static_shape([3, 1]));
     let labels = graph.create_named_value("labels", DataType::Int64, static_shape([3]));
-    let scores = graph.create_named_value("scores", DataType::Float32, static_shape([3, 3]));
+    let scores = graph.create_named_value("scores", DataType::Float32, static_shape([3, classes]));
     graph.set_inputs(vec![x]);
     graph.set_outputs(vec![labels, scores]);
     let mut tree = Node::new(
@@ -212,10 +256,16 @@ pub fn legacy_float64_classifier(transform: &str) -> (Graph, Tensor) {
         ("nodes_truenodeids", vec![1, 0, 0]),
         ("nodes_falsenodeids", vec![2, 0, 0]),
         ("nodes_missing_value_tracks_true", vec![1, 0, 0]),
-        ("class_treeids", vec![0; 6]),
-        ("class_nodeids", vec![1, 1, 1, 2, 2, 2]),
-        ("class_ids", vec![0, 1, 2, 0, 1, 2]),
-        ("classlabels_int64s", vec![i64::MAX - 3, i64::MIN + 5, 19]),
+        ("class_treeids", vec![0; ids.len()]),
+        (
+            "class_nodeids",
+            [vec![1; ids.len() / 2], vec![2; ids.len() / 2]].concat(),
+        ),
+        ("class_ids", ids),
+        (
+            "classlabels_int64s",
+            [i64::MAX - 3, i64::MIN + 5, 19][..classes].to_vec(),
+        ),
     ] {
         tree.attributes.insert(name.into(), Attribute::Ints(data));
     }
@@ -228,16 +278,14 @@ pub fn legacy_float64_classifier(transform: &str) -> (Graph, Tensor) {
                 .into(),
         ),
     );
-    let (weights, base) = if transform == "PROBIT" {
-        ([0.25, 0.5, 0.25, 0.75, 0.25, 0.75], [0.0, 0.25, 0.0])
-    } else {
-        ([0.25, 0.5, 0.25, 0.5, 0.25, 0.5], [0.125, 0.25, 0.125])
-    };
     for (name, data) in [
         ("nodes_values_as_tensor", &[threshold, 0.0, 0.0][..]),
-        ("class_weights_as_tensor", &weights[..]),
-        ("base_values_as_tensor", &base[..]),
+        ("class_weights_as_tensor", weights),
+        ("base_values_as_tensor", base),
     ] {
+        if data.is_empty() {
+            continue;
+        }
         tree.attributes.insert(
             name.into(),
             Attribute::Tensor(TensorData::from_raw(
@@ -259,7 +307,31 @@ pub fn legacy_float64_classifier(transform: &str) -> (Graph, Tensor) {
     (graph, x)
 }
 
-pub fn check_classifier(transform: &str, outputs: &[Tensor]) {
+pub fn check_classifier(case: ClassifierScores, outputs: &[Tensor]) {
+    let transform = case.transform();
+    assert_eq!(outputs[1].shape, [3, case.classes()]);
+    let scores = outputs[1].to_vec_f32();
+    if let ClassifierScores::Binary(_) = case {
+        assert_eq!(
+            outputs[0].to_vec_i64(),
+            [i64::MAX - 3, i64::MIN + 5, i64::MAX - 3]
+        );
+        let [left, right] = if transform == "LOGISTIC" {
+            [[0.562_176_5, 0.437_823_5], [0.320_821_3, 0.679_178_7]]
+        } else {
+            [[0.5, 0.5], [0.25, 0.75]]
+        };
+        for (got, want) in scores
+            .into_iter()
+            .zip([left, right, left].into_iter().flatten())
+        {
+            assert!(
+                (got - want).abs() <= 1e-6,
+                "binary {transform}: {got} != {want}"
+            );
+        }
+        return;
+    }
     assert_eq!(
         outputs[0].to_vec_i64(),
         [i64::MIN + 5, i64::MAX - 3, i64::MIN + 5]
@@ -269,8 +341,6 @@ pub fn check_classifier(transform: &str, outputs: &[Tensor]) {
         [0.625, 0.5, 0.625],
         [0.375, 0.75, 0.375],
     ];
-    let scores = outputs[1].to_vec_f32();
-    assert_eq!(outputs[1].shape, [3, 3]);
     if transform == "NONE" {
         assert_eq!(scores, rows.concat());
         return;
