@@ -727,6 +727,9 @@ fn tree_attributes(
             validate_class_coverage(&trees, &votes, classes)?;
         }
     }
+    if precision == TreePrecision::Float64 && matches!(scores, TreeScores::BinaryProbability) {
+        validate_wide_classifier_scores(&trees, &votes, 1, None)?;
+    }
     if precision == TreePrecision::Float64
         && let TreeScores::Regressor {
             targets,
@@ -1103,6 +1106,7 @@ fn validate_wide_extrema(
 
 #[derive(Clone, Copy, Default)]
 struct ExactF32Sum {
+    // An absolute magnitude bound measured in units of 2^exponent.
     units: u64,
     exponent: i32,
 }
@@ -1174,6 +1178,8 @@ fn validate_wide_classifier_scores(
     let mut forest = HashMap::new();
     let mut tree = HashMap::new();
     let mut leaf = HashMap::new();
+    // Bound the sum of absolute votes on any path, on a common dyadic grid.
+    // Every partial sum then fits in Float32 regardless of accumulation order.
     for rows in trees.values() {
         tree.clear();
         for &row in rows {
@@ -1279,8 +1285,8 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
             ),
         },
     };
-    if precision == TreePrecision::Float64 && (class_count < 3 || transform.is_some()) {
-        return Err("Float64 classifier conversion requires at least three classes and post_transform=NONE; retain ML opset 3 for other legacy label or score layouts".into());
+    if precision == TreePrecision::Float64 && transform.is_some() {
+        return Err("Float64 classifier conversion requires post_transform=NONE; retain ML opset 3 for other legacy label or score layouts".into());
     }
     let layout = match class_count {
         2 if base.is_none() && transform.is_none() => TreeScores::BinaryProbability,

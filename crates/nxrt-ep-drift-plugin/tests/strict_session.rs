@@ -21794,6 +21794,70 @@ fn strict_ml_tree_legacy_float64_classifier_keeps_thresholds_and_exact_votes() -
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_legacy_float64_binary_probability_keeps_the_half_tie() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Int64, static_shape([2]));
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([2, 2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y, z]);
+    let mut tree = Node::new(
+        NodeId(0),
+        "TreeEnsembleClassifier",
+        vec![Some(x)],
+        vec![y, z],
+    );
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0; 3]),
+        ("nodes_nodeids", vec![0, 1, 2]),
+        ("nodes_featureids", vec![0; 3]),
+        ("nodes_truenodeids", vec![1, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0]),
+        ("class_treeids", vec![0; 2]),
+        ("class_nodeids", vec![1, 2]),
+        ("class_ids", vec![0; 2]),
+        ("classlabels_int64s", vec![i64::MAX, i64::MIN + 7]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    let p = 0.5f32.next_up();
+    tree.attributes.extend([
+        ("nodes_values".into(), Attribute::Floats(vec![0.0; 3])),
+        (
+            "nodes_modes".into(),
+            Attribute::Strings(
+                ["BRANCH_LEQ", "LEAF", "LEAF"]
+                    .map(|s| s.as_bytes().to_vec())
+                    .into(),
+            ),
+        ),
+        (
+            "class_weights_as_tensor".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![2],
+                [0.5, f64::from(p)].map(f64::to_le_bytes).concat(),
+            )),
+        ),
+    ]);
+    graph.insert_node(tree);
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 1],
+        &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
+    )?;
+    let result = build(graph)?.run(&[("x", &x)])?;
+    assert_eq!(result[0].to_vec_i64(), [i64::MAX, i64::MIN + 7]);
+    assert_eq!(result[1].to_vec_f32(), [0.5, 0.5, 1.0 - p, p]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_classifiers() -> anyhow::Result<()> {
     let (binary, _) = ml_classifier_graph(vec![-10, 5], vec![0, 0], vec![0.5, 0.75]);
     let (mut integer, id) = ml_classifier_graph(vec![-10, 5], vec![0, 0], vec![0.5, 0.75]);

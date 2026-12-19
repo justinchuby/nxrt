@@ -1086,11 +1086,14 @@ or lack a positive active score. `PROBIT` keeps the legacy Float32
 inverse-erf approximation, including cancellation near the center, and
 requires `SUM` without base values and provably interior probabilities after
 the cast. Other supported transforms with base values require a guaranteed
-vote per target. Float64 legacy multiclass classifiers with `NONE` convert
-when every class has a guaranteed vote or a base value, and each partial
-score is provably exact in both Float32 and Float64. They keep Float64
-feature comparisons and cast the exact logits before label selection.
+vote per target. Float64 legacy classifiers with `NONE` convert when every
+class score is backed by a guaranteed vote or an explicit base value, and
+partial scores are provably exact in both Float32 and Float64. This also covers
+the binary one-probability layout without a base value. They keep Float64
+feature comparisons and cast the exact scores before label selection.
 Ambiguous binary or rounded-score profiles remain at the source opset.
+Strict Metal fixtures and the QNN mock cover exact label selection for
+this multiclass conversion, including ties and Int64 labels.
 Generated numeric constants are inline initializers in model graphs; within a
 `FunctionProto` body they become `Constant` nodes because ONNX functions have
 no initializer table.
