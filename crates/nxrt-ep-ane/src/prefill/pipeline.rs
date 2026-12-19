@@ -37,10 +37,6 @@ impl PipelineTiming {
 }
 
 impl Profile {
-    pub(super) fn pipeline_fits(self, r: &Region) -> bool {
-        self.pipeline_saved_us(r) > 0.
-    }
-
     pub(super) fn pipeline_saved_us(self, r: &Region) -> f64 {
         let h = match r.op {
             Operation::Activated {
@@ -375,9 +371,12 @@ mod tests {
                 formats: [Format::Q4_0; 3],
             },
         };
-        assert!(!profile.pipeline_fits(&r), "decode shares the same bank");
+        assert!(
+            profile.pipeline_saved_us(&r) == 0.,
+            "decode shares the same bank"
+        );
         profile.min_rows = NonZeroUsize::new(2).unwrap();
-        assert!(profile.pipeline_fits(&r));
+        assert!(profile.pipeline_saved_us(&r) > 0.);
         let mut cache = LocalCache {
             pending_splits: [nxrt_ir::NodeId(2)].into(),
             ..LocalCache::default()
@@ -403,22 +402,24 @@ mod tests {
                 .is_none()
         );
         assert!(
-            !Profile {
+            Profile {
                 max_program_bytes: 128 * 4096 * 4 - 1,
                 ..profile
             }
-            .pipeline_fits(&r)
+            .pipeline_saved_us(&r)
+                == 0.
         );
         assert!(
-            !Profile {
+            Profile {
                 dispatch_us: 10000.,
                 ..profile
             }
-            .pipeline_fits(&r)
+            .pipeline_saved_us(&r)
+                == 0.
         );
         for rows in [1, 128, 129] {
             r.rows = rows;
-            assert!(!profile.pipeline_fits(&r));
+            assert!(profile.pipeline_saved_us(&r) == 0.);
         }
         // 128 + 96 + 64 hides more work than 128 + 128 + 32
         // at the same total padding and launch count.
@@ -433,19 +434,19 @@ mod tests {
         assert_eq!(counts, [1, 1, 1, 0, 0]);
         assert_eq!(padding, 31);
         assert_eq!(overlap, 224 * r.n as u128);
-        assert!(profile.pipeline_fits(&r));
+        assert!(profile.pipeline_saved_us(&r) > 0.);
         // A narrow tail can overlap the preceding consumer without
         // paying for another full-width tile.
         r.rows = 449;
-        assert!(profile.pipeline_fits(&r));
+        assert!(profile.pipeline_saved_us(&r) > 0.);
         r.rows = 511;
-        assert!(profile.pipeline_fits(&r));
+        assert!(profile.pipeline_saved_us(&r) > 0.);
         r.rows = 512;
         r.op = Operation::SwiGlu {
             hidden: MAX_CHANNELS + 32,
             formats: [Format::Q4_0; 3],
         };
-        assert!(!profile.pipeline_fits(&r));
+        assert!(profile.pipeline_saved_us(&r) == 0.);
         Ok(())
     }
 }
