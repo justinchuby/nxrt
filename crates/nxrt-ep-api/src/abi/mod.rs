@@ -48,7 +48,7 @@ pub use native_spec::{
     PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
 };
 pub use session_options::PluginSessionOptions;
-pub use session_options::STAGED_DEVICE_PARTITIONS;
+pub use session_options::{NATIVE_COMPILE_ONLY, STAGED_DEVICE_PARTITIONS};
 
 /// Native-only factory export. On failure return a host status and leave the
 /// output null; on success return one factory with a `ReleaseEpFactory` export.
@@ -447,6 +447,7 @@ pub struct PluginLibrary {
     execution: PluginExecution,
     empty_device_enumeration: bool,
     governed_device: Option<GovernedDeviceMemory>,
+    native_compile_only: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -511,6 +512,7 @@ impl PluginLibrary {
             execution: PluginExecution::Host,
             empty_device_enumeration: false,
             governed_device: None,
+            native_compile_only: false,
         })
     }
 

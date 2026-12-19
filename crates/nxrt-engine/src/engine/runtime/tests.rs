@@ -289,7 +289,7 @@ fn check_resident_named_turn(growing: bool) -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires NVIDIA CUDA device 0 and a trusted CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
-    use nxrt_session::{plugin_interop::PluginDeviceFactory, plugin_interop::PluginDeviceGeometry};
+    use nxrt_session::plugin_interop::PluginDeviceGeometry;
     let path = std::env::var_os("NXRT_CUDA_PLUGIN_PATH")
         .context("set NXRT_CUDA_PLUGIN_PATH to the separately built CUDA-enabled plugin cdylib")?;
     let library = std::path::PathBuf::from(path)
@@ -301,13 +301,9 @@ fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
     // SAFETY: the runner supplies the trusted CUDA plugin. Its Cast/Concat
     // path checks concrete output geometry and fences work before readback.
     let trusted = unsafe {
-        crate::StrictDevicePluginSpec::new(
+        crate::StrictDevicePluginSpec::configured_cuda(
             library,
-            None,
-            "cuda_ep",
-            nxrt_ir::DeviceType::Cuda,
-            Default::default(),
-            PluginDeviceFactory::Governed(memory),
+            memory,
             PluginDeviceGeometry::Symbolic,
         )?
     };
@@ -319,6 +315,17 @@ fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
         true,
         trusted,
     )?);
+    let session = engine.native_session.as_ref().unwrap().inference_session();
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        session
+            .graph()
+            .nodes()
+            .values()
+            .map(|node| node.op_type.as_str())
+            .collect::<Vec<_>>(),
+        ["NativePluginFused"]
+    );
     exercise_resident_named_turn(&mut engine, true)?;
     assert!(
         authority.used_bytes() >= 5 * size_of::<f32>() as u64,

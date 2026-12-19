@@ -32,6 +32,32 @@ Legacy plugins and C test fixtures that do not export `nxrt_ep_query_extensions_
 2. Registered search roots (`set_cuda_plugin_search_paths`, e.g. installed Python wheel roots).
 3. Sibling of `current_exe()` (covers `target/{debug,release}` and colocated binary distributions).
 
+### Explicit configured CUDA for authored Native decoders
+
+Rust callers can build `nxrt-ep-cuda-plugin` with `--features cuda`, create a
+`GovernedDeviceMemory` for the intended CUDA ordinal, and pass their trusted
+library path and authored geometry to `StrictDevicePluginSpec::configured_cuda`.
+Select that spec through the existing `EngineConfig.native_device =
+Some(NativeDecodeDevice::TrustedDevicePlugin(spec))`. The selected image must
+advertise `CAP_CREATE_CONFIGURED_FACTORY_V1`; neither a legacy factory nor
+CPU/ORT substitutes for this request. The factory uses the supplied authority
+for Device allocations, and the complete named decoder retains its state on
+Device between successful buffered turns.
+
+For this explicit governed selection, the Native host sets an internal
+compile-only marker at `CreateEp`. The plugin still checks every claim against
+its typed registry entries but does not try to build an ORT dispatch registry
+in a host that cannot use one. It declares statelessness only after inspecting
+every compiled kernel for private node state. Use a host and CUDA plugin from
+the same build for this path. External ORT retains its dispatcher registry.
+
+This route is for compatible authored token-input decoders with declared state
+and fixed single-row logits. It does not opt bare GGUF, CUDA graph replay,
+weight offload, or speculative streaming into the strict plugin contract.
+Ordinary `--device cuda`, `NativeDecodeDevice::Cuda` and Session GPU selection
+continue to use the built-in CUDA EP, including its capture and binding APIs.
+The default plugin cutover is deferred.
+
 ### Runtime discovery for the AMD GPU plugin
 
 On Linux, build `nxrt-ep-amdgpu-plugin` and install

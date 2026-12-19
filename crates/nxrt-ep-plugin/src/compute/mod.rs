@@ -232,6 +232,7 @@ pub struct ExportedComputeInfo {
     pub vtable: ort::OrtNodeComputeInfo,
     /// The compiled kernel entries for this subgraph (in topological order).
     pub entries: Vec<CompiledKernelEntry>,
+    pub(crate) semantic_state: crate::semantic_state::Inventory,
     /// Kernels are Send, not Sync. Independent states of the same compiled info
     /// must serialize host execution as well as retaining disjoint workspaces.
     execution: Mutex<()>,
@@ -553,6 +554,7 @@ impl ExportedComputeInfo {
                 ReleaseState: Some(compute_release_state),
             },
             entries,
+            semantic_state: crate::semantic_state::UNDECLARED,
             execution: Mutex::new(()),
             workspace_context,
             routing: None,
@@ -568,6 +570,30 @@ impl ExportedComputeInfo {
             constant_input_slots: Vec::new(),
             uses_state_scratch,
         }
+    }
+
+    pub(crate) fn inventory_node_run_state(&mut self) {
+        self.semantic_state = if self.entries.is_empty() {
+            Err("the compiled plan contains no kernel entries".into())
+        } else {
+            self.entries.iter_mut().enumerate().try_for_each(|(index, entry)| {
+                let mut schema = None;
+                let result = entry.kernel.bind_node_run_state(&mut |owner| {
+                    schema = Some(owner.portable_schema());
+                    owner
+                });
+                result.map_err(|error| {
+                    format!("compiled kernel {index} could not inventory its node state: {error}")
+                })?;
+                if let Some(schema) = schema {
+                    return Err(format!(
+                        "compiled kernel {index} retains node state ({schema}); no portable binding is available across this ABI"
+                    )
+                    .into());
+                }
+                Ok(())
+            })
+        };
     }
 
     /// Record which ORT boundary inputs are session-lifetime constant initializers.

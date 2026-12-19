@@ -86,7 +86,11 @@ impl PluginRuntime {
             .session_options
             .clone()
             .with_ep_prefix(factory_ep_name)
-            .with_staged_marker(library.execution == super::PluginExecution::StagedDevice);
+            .with_native_marker(
+                super::STAGED_DEVICE_PARTITIONS,
+                library.execution == super::PluginExecution::StagedDevice,
+            )
+            .with_native_marker(super::NATIVE_COMPILE_ONLY, library.native_compile_only);
         // SAFETY: the aligned arrays, immutable options and EP out-pointer
         // remain live for this synchronous CreateEp call.
         let mut ep = ptr::null_mut();

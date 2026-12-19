@@ -544,6 +544,34 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
+    fn configured_cuda_selection_does_not_use_a_legacy_factory() -> anyhow::Result<()> {
+        let (_directory, library) = fixture_library()?;
+        let authority =
+            crate::DeviceMemoryAuthority::new(crate::DeviceCompatibilityDomain::Cuda(0), 64 << 20);
+        let memory = nxrt_ep_api::abi::GovernedDeviceMemory::new(0, Arc::new(authority))?;
+        // SAFETY: this repository fixture is trusted. The CUDA-specific
+        // selection must reject its missing configured factory before calling it.
+        let spec = unsafe {
+            crate::StrictDevicePluginSpec::configured_cuda(
+                library,
+                memory,
+                nxrt_session::plugin_interop::PluginDeviceGeometry::Static,
+            )?
+        };
+        let Err(error) = (unsafe { nxrt_ep_api::abi::PluginLibrary::open_native(spec.spec()) })
+        else {
+            anyhow::bail!("explicit configured CUDA accepted a legacy factory");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("CAP_CREATE_CONFIGURED_FACTORY_V1")
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
     fn resident_plugin_handoff_abort_and_commit() -> anyhow::Result<()> {
         use nxrt_session::{
             InferenceSession, plugin_interop::PluginDeviceEnumeration,

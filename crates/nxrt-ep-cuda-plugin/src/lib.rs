@@ -1241,6 +1241,23 @@ pub unsafe extern "C" fn ReleaseEpFactory(
 // Re-export panic_to_fail_status for tests (mirrors the macro pattern).
 pub use nxrt_ep_plugin::panic_to_fail_status;
 
+/// Return the ABI for the semantic state of actual Native compiled plans.
+///
+/// # Safety
+/// Output pointers must satisfy `nxrt_semantic_state.h`.
+#[cfg(feature = "cuda")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_get_semantic_state_api(
+    version: u32,
+    out_api: *mut *const nxrt_ep_plugin::semantic_state::SemanticStateApi,
+    error: *mut std::ffi::c_char,
+    capacity: usize,
+) -> i32 {
+    use nxrt_ep_plugin::semantic_state::{SemanticStateApi, query_inventory};
+    static API: SemanticStateApi = SemanticStateApi::new(query_inventory);
+    unsafe { API.publish(version, out_api, error, capacity) }
+}
+
 /// Standalone Native CUDA legacy-stream transport, without a factory or graph.
 ///
 /// # Safety

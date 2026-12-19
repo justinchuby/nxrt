@@ -313,6 +313,7 @@ pub struct ExportedEp {
     /// built by a path that does not set it keeps the full memory-info scan.
     pub host_accessible: bool,
     pub(crate) workspace_execution: Option<crate::workspace::OrderedWorkspace>,
+    pub(crate) inventories_node_run_state: bool,
     pub(crate) device_initializer_ownership: crate::factory::DeviceInitializerOwnership,
     pub(crate) device_initializer_rewrites: bool,
     pub(crate) staged_device_partitions: bool,
@@ -365,6 +366,9 @@ impl ExportedEp {
         let mut info = ExportedComputeInfo::new(entries, Some(self.ep.clone()));
         info.workspace_execution = self.workspace_execution.clone();
         info.set_host_accessible(self.host_accessible);
+        if self.inventories_node_run_state {
+            info.inventory_node_run_state();
+        }
         info
     }
 
@@ -459,6 +463,7 @@ impl ExportedEp {
             workspace_execution: None,
             device_initializer_ownership: crate::factory::DeviceInitializerOwnership::None,
             device_initializer_rewrites: false,
+            inventories_node_run_state: false,
             staged_device_partitions: false,
         }
     }

@@ -1063,6 +1063,60 @@ unsafe extern "C" fn factory_get_supported_devices(
     result.unwrap_or_else(|_| fail_status("GetSupportedDevices: internal panic"))
 }
 
+fn native_session_marker(
+    session_options: *const ort::OrtSessionOptions,
+    key: &std::ffi::CStr,
+    requires_config_api: bool,
+) -> Result<bool, *mut ort::OrtStatus> {
+    if session_options.is_null() {
+        return Ok(false);
+    }
+    let api = crate::status::host_api();
+    let Some(has_entry) = (unsafe { (*api).HasSessionConfigEntry }) else {
+        return if requires_config_api {
+            Err(fail_status(&format!(
+                "CreateEp: {} requires HasSessionConfigEntry; upgrade the Native host",
+                key.to_string_lossy()
+            )))
+        } else {
+            Ok(false)
+        };
+    };
+    let mut present = 0;
+    let status = unsafe { has_entry(session_options, key.as_ptr(), &mut present) };
+    if !status.is_null() {
+        return Err(status);
+    }
+    if present == 0 {
+        return Ok(false);
+    }
+    let Some(get_entry) = (unsafe { (*api).GetSessionConfigEntry }) else {
+        return Err(fail_status(
+            "CreateEp: Native profile marker requires GetSessionConfigEntry; upgrade the host",
+        ));
+    };
+    let mut value = [0u8; 2];
+    let mut size = value.len();
+    let status = unsafe {
+        get_entry(
+            session_options,
+            key.as_ptr(),
+            value.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if !status.is_null() {
+        return Err(status);
+    }
+    if size != 2 || value != *b"1\0" {
+        return Err(fail_status(&format!(
+            "CreateEp: invalid Native marker {}; remove this reserved option from the caller configuration",
+            key.to_string_lossy()
+        )));
+    }
+    Ok(true)
+}
+
 unsafe extern "C" fn factory_create_ep(
     factory: *mut ort::OrtEpFactory,
     _hardware: *const *const ort::OrtHardwareDevice,
@@ -1079,8 +1133,25 @@ unsafe extern "C" fn factory_create_ep(
 
         let exported = unsafe { &*(factory.cast::<ExportedFactory>()) };
 
+        let compile_only =
+            if exported.device_initializer_ownership == DeviceInitializerOwnership::Governed {
+                match native_session_marker(
+                    session_options,
+                    nxrt_ep_api::abi::NATIVE_COMPILE_ONLY,
+                    false,
+                ) {
+                    Ok(enabled) => enabled,
+                    Err(status) => return status,
+                }
+            } else {
+                false
+            };
         let registry_outcome = crate::ep::build_ort_kernel_registry(
-            &exported.kernel_registry_entries,
+            if compile_only {
+                &[]
+            } else {
+                &exported.kernel_registry_entries
+            },
             exported.name_cstr.to_str().unwrap_or("nxrt_ep"),
         );
         if !registry_outcome.failures.is_empty() {
@@ -1123,41 +1194,15 @@ unsafe extern "C" fn factory_create_ep(
         exported_ep.workspace_execution = exported.workspace_execution.clone();
         exported_ep.device_initializer_ownership = exported.device_initializer_ownership;
         exported_ep.device_initializer_rewrites = exported.device_initializer_rewrites;
-        if exported.device_initializer_ownership == DeviceInitializerOwnership::Governed
-            && !session_options.is_null()
-        {
-            let api = crate::status::host_api();
-            let Some(has_entry) = (unsafe { (*api).HasSessionConfigEntry }) else {
-                return fail_status(
-                    "CreateEp: governed initializer ownership requires HasSessionConfigEntry; use a Native host that supports Device partition profiles",
-                );
-            };
-            let key = nxrt_ep_api::abi::STAGED_DEVICE_PARTITIONS.as_ptr();
-            let mut present = 0;
-            let status = unsafe { has_entry(session_options, key, &mut present) };
-            if !status.is_null() {
-                return status;
-            }
-            if present != 0 {
-                let Some(get_entry) = (unsafe { (*api).GetSessionConfigEntry }) else {
-                    return fail_status(
-                        "CreateEp: staged Device partitions require GetSessionConfigEntry; use an updated Native host",
-                    );
-                };
-                let mut value = [0u8; 2];
-                let mut size = value.len();
-                let status = unsafe {
-                    get_entry(session_options, key, value.as_mut_ptr().cast(), &mut size)
-                };
-                if !status.is_null() {
-                    return status;
-                }
-                if size != 2 || value != *b"1\0" {
-                    return fail_status(
-                        "CreateEp: invalid Native staged Device profile marker; select the staged Device constructor instead of supplying the reserved session option",
-                    );
-                }
-                exported_ep.staged_device_partitions = true;
+        exported_ep.inventories_node_run_state = compile_only;
+        if exported.device_initializer_ownership == DeviceInitializerOwnership::Governed {
+            match native_session_marker(
+                session_options,
+                nxrt_ep_api::abi::STAGED_DEVICE_PARTITIONS,
+                true,
+            ) {
+                Ok(enabled) => exported_ep.staged_device_partitions = enabled,
+                Err(status) => return status,
             }
         }
         exported_ep.operator_exclusions = exported.operator_exclusions;

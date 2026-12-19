@@ -24,6 +24,8 @@ const PRE_FACTORY_PREFIX: &str = "nxrt.pre_factory.";
 
 /// Host-owned CreateEp marker for the staged Device partition profile.
 pub const STAGED_DEVICE_PARTITIONS: &CStr = c"nxrt.internal.staged_device_partitions";
+/// Host-owned CreateEp marker: nxrt compiles claims and has no ORT dispatcher registry.
+pub const NATIVE_COMPILE_ONLY: &CStr = c"nxrt.internal.native_compile_only";
 
 impl std::fmt::Debug for PluginSessionOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -141,14 +143,14 @@ impl PluginSessionOptions {
         next
     }
 
-    pub(super) fn with_staged_marker(mut self, enabled: bool) -> Self {
-        if !enabled && !self.entries.contains_key(STAGED_DEVICE_PARTITIONS) {
+    pub(super) fn with_native_marker(mut self, key: &CStr, enabled: bool) -> Self {
+        if !enabled && !self.entries.contains_key(key) {
             return self;
         }
         let entries = Arc::make_mut(&mut self.entries);
-        entries.remove(STAGED_DEVICE_PARTITIONS);
+        entries.remove(key);
         if enabled {
-            entries.insert(STAGED_DEVICE_PARTITIONS.to_owned(), c"1".to_owned());
+            entries.insert(key.to_owned(), c"1".to_owned());
         }
         self
     }
@@ -345,22 +347,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_native_profile_controls_the_staged_marker() {
-        let supplied = PluginSessionOptions::new([(
-            STAGED_DEVICE_PARTITIONS.to_str().unwrap().into(),
-            "malformed".into(),
-        )])
-        .unwrap();
-        let strict = supplied.clone().with_staged_marker(false);
-        assert!(!strict.entries.contains_key(STAGED_DEVICE_PARTITIONS));
-        let staged = supplied.with_staged_marker(true);
-        assert_eq!(
-            staged
-                .entries
-                .get(STAGED_DEVICE_PARTITIONS)
-                .map(CString::as_c_str),
-            Some(c"1")
-        );
+    fn only_the_native_profile_controls_internal_markers() {
+        for key in [STAGED_DEVICE_PARTITIONS, NATIVE_COMPILE_ONLY] {
+            let supplied =
+                PluginSessionOptions::new([(key.to_str().unwrap().into(), "malformed".into())])
+                    .unwrap();
+            let disabled = supplied.clone().with_native_marker(key, false);
+            assert!(!disabled.entries.contains_key(key));
+            let enabled = supplied.with_native_marker(key, true);
+            assert_eq!(enabled.entries.get(key).map(CString::as_c_str), Some(c"1"));
+        }
     }
 
     #[test]
