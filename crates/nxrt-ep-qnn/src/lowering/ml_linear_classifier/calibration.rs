@@ -5,22 +5,31 @@ use nxrt_ep_ops::score_transform::{
 };
 use nxrt_ir::svm_classifier::Calibration;
 
-use super::{LoweredTensor, QnnParamSpec, ScoreOps, pairwise::wide_constant};
-use crate::ffi::{QNN_DATATYPE_FLOAT_32 as F32, QNN_DATATYPE_FLOAT_64 as F64};
+use super::{
+    LoweredTensor, QnnParamSpec, ScoreOps, gather_axis, index_constant, pairwise::wide_constant,
+};
+use crate::ffi::{
+    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_32 as F32, QNN_DATATYPE_FLOAT_64 as F64,
+    QNN_DATATYPE_INT_32,
+};
+use crate::shared_context::QuantEncoding;
 
 pub(super) fn validate(classes: usize, batch: u32) -> Result<(), String> {
-    // Qp and the sequential updates are quadratic in the class count. Bound
-    // both compiled graph size and per-invocation work before unrolling.
+    // Vector stages grow linearly in graph size per round even though their
+    // per-row arithmetic is quadratic in the number of classes.
     const MAX_CALIBRATION_OPS: usize = 16_384;
-    const MAX_BATCHED_OPS: usize = 2_097_152;
+    const MAX_BATCHED_WORK: usize = 3_145_728;
     const MAX_ROWS: u32 = 256;
-    let ops = SVM_COUPLING_MIN_ITERATIONS.max(classes) * classes * (5 * classes + 16);
+    let rounds = SVM_COUPLING_MIN_ITERATIONS.max(classes);
+    let pairs = classes * (classes - 1) / 2;
+    let ops = rounds * (24 * classes + 8) + 32 * pairs;
     if ops > MAX_CALIBRATION_OPS {
         return Err(format!(
             "{classes}-class QNN probability coupling exceeds the unrolled graph budget; reduce the class count or use a provider with a native coupling kernel"
         ));
     }
-    if batch > MAX_ROWS || ops.saturating_mul(batch as usize) > MAX_BATCHED_OPS {
+    let work_per_row = rounds * classes * (8 * classes + 20);
+    if batch > MAX_ROWS || work_per_row.saturating_mul(batch as usize) > MAX_BATCHED_WORK {
         return Err(format!(
             "probability coupling for {batch} rows and {classes} classes exceeds the QNN work budget; reduce batch size"
         ));
@@ -76,68 +85,124 @@ pub(super) fn couple(
         }
     }
 
-    let uniform = constant(lower, "coupling_seed", 1.0 / classes as f32);
-    let mut p = vec![uniform; classes];
+    let width = classes as u32;
+    let diagonal: Vec<_> = q
+        .iter()
+        .enumerate()
+        .map(|(i, row)| row[i].clone())
+        .collect();
+    let q: Vec<_> = q
+        .into_iter()
+        .map(|row| {
+            lower.internal_op(
+                "Concat",
+                row,
+                F32,
+                width,
+                vec![QnnParamSpec::ScalarU32 {
+                    name: "axis",
+                    value: 1,
+                }],
+            )
+        })
+        .collect();
+    let mask_columns = LoweredTensor::StaticConstant {
+        name: lower.name("coupling_class_columns"),
+        data_type: QNN_DATATYPE_INT_32,
+        dims: vec![1, width],
+        quant: QuantEncoding::None,
+        bytes: (0..classes as i32).flat_map(i32::to_le_bytes).collect(),
+    };
+    let masks: Vec<_> = (0..classes as i32)
+        .map(|i| {
+            let mask = lower.internal_shaped(QNN_DATATYPE_BOOL_8, vec![1, width]);
+            let index = index_constant(lower, i, vec![1, 1]);
+            lower.emit(
+                "ElementWiseEqual",
+                vec![mask_columns.clone(), index],
+                mask.clone(),
+                Vec::new(),
+            );
+            mask
+        })
+        .collect();
+    let invalid = lower.compare("ElementWiseGreater", invalid, zero.clone());
+    let uniform = f64::from(1.0f32 / classes as f32);
+    let uniform = lower.constant("coupling_seed".into(), width, vec![uniform; classes]);
+    // Bind the uniform initial vector to each batch row using an existing mask.
+    let mut p = select(lower, invalid.clone(), &uniform, &uniform);
     let mut active = one.clone();
     for _ in 0..SVM_COUPLING_MIN_ITERATIONS.max(classes) {
-        let mut qp: Vec<_> = q.iter().map(|row| dot(lower, row, &p)).collect();
-        let mut pqp = dot(lower, &p, &qp);
+        // Q is symmetric. Each term updates all Qp columns in parallel, in
+        // the same left-to-right order as each scalar reference dot product.
+        let mut qp = q
+            .iter()
+            .enumerate()
+            .map(|(i, row)| (i as i32, row))
+            .fold(None, |sum, (i, row)| {
+                let pi = column(lower, &p, i);
+                let term = op(lower, "ElementWiseMultiply", row, &pi);
+                Some(match sum {
+                    Some(sum) => op(lower, "ElementWiseAdd", &sum, &term),
+                    None => term,
+                })
+            })
+            .expect("nonempty class geometry");
+        let products = op(lower, "ElementWiseMultiply", &p, &qp);
+        let mut pqp = column(lower, &products, 0);
+        for i in 1..classes as i32 {
+            let term = column(lower, &products, i);
+            pqp = op(lower, "ElementWiseAdd", &pqp, &term);
+        }
 
         // Freeze a row once every residual passes the reference's strict test.
-        let mut next_active = zero.clone();
-        for qi in &qp {
-            let done = converged(lower, qi, &pqp, &tolerance);
-            next_active = select(lower, done, &next_active, &active);
-        }
-        active = next_active;
+        let residual = op(lower, "ElementWiseSubtract", &qp, &pqp);
+        let absolute = lower.internal_op("ElementWiseAbs", vec![residual], F32, width, Vec::new());
+        let within_tolerance = lower.internal_op(
+            "ElementWiseLess",
+            vec![absolute, tolerance.clone()],
+            QNN_DATATYPE_BOOL_8,
+            width,
+            Vec::new(),
+        );
+        let unfinished = select(lower, within_tolerance, &zero, &one);
+        let unfinished = lower.internal_op(
+            "ReduceMax",
+            vec![unfinished],
+            F32,
+            1,
+            crate::lowering::ml_scores::reduce_axis(1),
+        );
+        active = op(lower, "ElementWiseMultiply", &active, &unfinished);
         let update = lower.compare("ElementWiseGreater", active.clone(), zero.clone());
 
         let mut next = p.clone();
-        for (i, row) in q.iter().enumerate() {
-            let diff = delta(lower, &pqp, &qp[i], &row[i]);
+        for (i, ((row, diagonal), mask)) in q.iter().zip(&diagonal).zip(&masks).enumerate() {
+            let qi = column(lower, &qp, i as i32);
+            let numerator = op(lower, "ElementWiseSubtract", &pqp, &qi);
+            let diff = op(lower, "ElementWiseDivide", &numerator, diagonal);
             let scale = op(lower, "ElementWiseAdd", &one, &diff);
-            next[i] = op(lower, "ElementWiseAdd", &next[i], &diff);
-            // Qp is recomputed at the start of the next round. Only the
-            // coordinates still to be visited in this round need updating.
+            let adjusted = op(lower, "ElementWiseAdd", &next, &diff);
+            let updated = select(lower, mask.clone(), &adjusted, &next);
+            next = op(lower, "ElementWiseDivide", &updated, &scale);
             if i + 1 < classes {
-                let term = op(lower, "ElementWiseMultiply", &diff, &row[i]);
-                let twice_qi = op(lower, "ElementWiseMultiply", &two, &qp[i]);
+                let term = op(lower, "ElementWiseMultiply", &diff, diagonal);
+                let twice_qi = op(lower, "ElementWiseMultiply", &two, &qi);
                 let term = op(lower, "ElementWiseAdd", &term, &twice_qi);
                 let term = op(lower, "ElementWiseMultiply", &diff, &term);
                 let numerator = op(lower, "ElementWiseAdd", &pqp, &term);
                 let denominator = op(lower, "ElementWiseMultiply", &scale, &scale);
                 pqp = op(lower, "ElementWiseDivide", &numerator, &denominator);
-                for (j, qj) in qp.iter_mut().enumerate().skip(i + 1) {
-                    let term = op(lower, "ElementWiseMultiply", &diff, &row[j]);
-                    let numerator = op(lower, "ElementWiseAdd", qj, &term);
-                    *qj = op(lower, "ElementWiseDivide", &numerator, &scale);
-                }
-            }
-            for value in &mut next {
-                *value = op(lower, "ElementWiseDivide", value, &scale);
+                let term = op(lower, "ElementWiseMultiply", &diff, row);
+                let numerator = op(lower, "ElementWiseAdd", &qp, &term);
+                qp = op(lower, "ElementWiseDivide", &numerator, &scale);
             }
         }
-        for (value, next_value) in p.iter_mut().zip(next) {
-            *value = select(lower, update.clone(), &next_value, value);
-        }
+        p = select(lower, update, &next, &p);
     }
 
     let nan = constant(lower, "coupling_nan", f32::NAN);
-    let invalid = lower.compare("ElementWiseGreater", invalid, zero);
-    let probabilities = p
-        .iter()
-        .map(|value| select(lower, invalid.clone(), &nan, value))
-        .collect();
-    lower.internal_op(
-        "Concat",
-        probabilities,
-        F32,
-        classes as u32,
-        vec![QnnParamSpec::ScalarU32 {
-            name: "axis",
-            value: 1,
-        }],
-    )
+    select(lower, invalid, &nan, &p)
 }
 
 fn pair_probability(
@@ -198,35 +263,9 @@ fn pair_probability(
     select(lower, nonpositive, &direct, &scaled)
 }
 
-fn converged(
-    lower: &mut ScoreOps<'_>,
-    qp: &LoweredTensor,
-    pqp: &LoweredTensor,
-    tolerance: &LoweredTensor,
-) -> LoweredTensor {
-    let residual = op(lower, "ElementWiseSubtract", qp, pqp);
-    let absolute = lower.internal_op("ElementWiseAbs", vec![residual], F32, 1, Vec::new());
-    lower.compare("ElementWiseLess", absolute, tolerance.clone())
-}
-
-fn delta(
-    lower: &mut ScoreOps<'_>,
-    pqp: &LoweredTensor,
-    qp: &LoweredTensor,
-    diagonal: &LoweredTensor,
-) -> LoweredTensor {
-    let numerator = op(lower, "ElementWiseSubtract", pqp, qp);
-    op(lower, "ElementWiseDivide", &numerator, diagonal)
-}
-
-fn dot(lower: &mut ScoreOps<'_>, lhs: &[LoweredTensor], rhs: &[LoweredTensor]) -> LoweredTensor {
-    let mut terms = lhs.iter().zip(rhs);
-    let (a, b) = terms.next().expect("nonempty class geometry");
-    let first = op(lower, "ElementWiseMultiply", a, b);
-    terms.fold(first, |sum, (a, b)| {
-        let term = op(lower, "ElementWiseMultiply", a, b);
-        op(lower, "ElementWiseAdd", &sum, &term)
-    })
+fn column(lower: &mut ScoreOps<'_>, input: &LoweredTensor, i: i32) -> LoweredTensor {
+    let index = index_constant(lower, i, vec![1]);
+    lower.internal_op("Gather", vec![input.clone(), index], F32, 1, gather_axis(1))
 }
 
 fn op(
@@ -235,7 +274,14 @@ fn op(
     lhs: &LoweredTensor,
     rhs: &LoweredTensor,
 ) -> LoweredTensor {
-    lower.internal_op(kind, vec![lhs.clone(), rhs.clone()], F32, 1, Vec::new())
+    let columns = lhs.dims()[1].max(rhs.dims()[1]);
+    lower.internal_op(
+        kind,
+        vec![lhs.clone(), rhs.clone()],
+        F32,
+        columns,
+        Vec::new(),
+    )
 }
 
 fn select(
@@ -244,11 +290,12 @@ fn select(
     yes: &LoweredTensor,
     no: &LoweredTensor,
 ) -> LoweredTensor {
+    let columns = mask.dims()[1].max(yes.dims()[1]).max(no.dims()[1]);
     lower.internal_op(
         "ElementWiseSelect",
         vec![mask, yes.clone(), no.clone()],
         F32,
-        1,
+        columns,
         Vec::new(),
     )
 }

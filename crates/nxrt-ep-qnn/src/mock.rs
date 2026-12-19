@@ -3922,9 +3922,9 @@ mod tests {
     fn ml_svm_multiclass_calibration_matches_reference_and_bounds_the_unroll() {
         use nxrt_session::{InferenceSession, Tensor};
 
-        let all_labels = [i64::MAX - 3, i64::MIN + 7, (1 << 62) + 11, 42, -17];
+        let all_labels = [i64::MAX - 3, i64::MIN + 7, (1 << 62) + 11, 42, -17, -55, 33];
         let rows = [-128.0, -0.5, 0.0, 0.75, 128.0, f32::NAN];
-        for classes in [3, 4, 5] {
+        for classes in [3, 4, 5, 6, 7] {
             let pairs = classes * (classes - 1) / 2;
             let mut graph = Graph::new();
             graph.set_opset_import("ai.onnx.ml", 1);
@@ -3951,7 +3951,7 @@ mod tests {
                 ("vectors_per_class".into(), Attribute::Ints(counts)),
                 (
                     "support_vectors".into(),
-                    Attribute::Floats([-2.0, 1.0, 0.5, -1.0][..classes - 1].to_vec()),
+                    Attribute::Floats([-2.0, 1.0, 0.5, -1.0, -4.0, 1.25][..classes - 1].to_vec()),
                 ),
                 (
                     "coefficients".into(),
@@ -3972,7 +3972,7 @@ mod tests {
             ]);
             graph.insert_node(node);
             let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
-            if classes == 5 {
+            if classes == 7 {
                 let error = crate::lowering::lower_graph_candidates(&runtime, &graph, None)
                     .into_values()
                     .next()

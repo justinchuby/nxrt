@@ -1203,8 +1203,9 @@ Float32 products are accumulated in support-vector order in Float64; pair
 votes compare the widened margin before it is narrowed to Float32. Calibrated
 binary and small multiclass support-vector models use the same bounded
 coupling iterations as the CPU reference, including row-specific convergence.
-Adreno admits up to four classes for calibration, with a batch limit that
-shrinks as the unrolled graph grows.
+Adreno combines class updates into vector operations without reordering
+the accumulation within a dot product. It admits up to six classes for
+calibration, with a batch limit governed by the unrolled graph budget.
 QNN lowers static `LinearRegressor` and `SVMRegressor` on Adreno in
 user-provided precision mode. Inputs may be Float32 or Int32; projection and
 score transforms stay Float32. Support-vector kernels compute each `LINEAR`,

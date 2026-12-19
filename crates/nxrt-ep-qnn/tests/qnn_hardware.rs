@@ -801,6 +801,12 @@ fn ml_svm_multiclass_calibration_matches_native_cpu_on_adreno() {
     check_ml_svm_calibration_on_adreno(3);
 }
 
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_svm_six_class_calibration_matches_native_cpu_on_adreno() {
+    check_ml_svm_calibration_on_adreno(6);
+}
+
 fn check_ml_svm_calibration_on_adreno(classes: usize) {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::{InferenceSession, Tensor};
@@ -824,7 +830,7 @@ fn check_ml_svm_calibration_on_adreno(classes: usize) {
     node.attributes.extend([
         (
             "classlabels_ints".into(),
-            Attribute::Ints([i64::MAX - 3, i64::MIN + 7, -99][..classes].to_vec()),
+            Attribute::Ints([i64::MAX - 3, i64::MIN + 7, -99, 41, -105, 117][..classes].to_vec()),
         ),
         (
             "vectors_per_class".into(),
@@ -832,20 +838,26 @@ fn check_ml_svm_calibration_on_adreno(classes: usize) {
         ),
         (
             "support_vectors".into(),
-            Attribute::Floats([1.0, -1.0, 0.25][..classes].to_vec()),
+            Attribute::Floats([1.0, -1.0, 0.25, 0.5, -0.75, 2.0][..classes].to_vec()),
         ),
         (
             "coefficients".into(),
-            Attribute::Floats([1.0, -1.0, 0.5, 1.5, -2.0, 0.25][..pairs * 2].to_vec()),
+            Attribute::Floats(
+                [1.0, -1.0, 0.5, 1.5, -2.0, 0.25]
+                    .into_iter()
+                    .cycle()
+                    .take(pairs * 2)
+                    .collect(),
+            ),
         ),
         ("rho".into(), Attribute::Floats(vec![0.0; pairs])),
         (
             "prob_a".into(),
-            Attribute::Floats([1.0, 0.5, -0.5][..pairs].to_vec()),
+            Attribute::Floats([1.0, 0.5, -0.5].into_iter().cycle().take(pairs).collect()),
         ),
         (
             "prob_b".into(),
-            Attribute::Floats([0.005, -0.2, 0.4][..pairs].to_vec()),
+            Attribute::Floats([0.005, -0.2, 0.4].into_iter().cycle().take(pairs).collect()),
         ),
     ]);
     graph.insert_node(node);
