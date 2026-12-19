@@ -3353,6 +3353,7 @@ mod tests {
                 weight_bytes: NonZeroUsize::new(100).unwrap(),
                 prefill_saved_us: 5.,
                 decode_saved_us: 1.,
+                pipeline_saved_us: 0.,
             }],
             admission: Arc::default(),
             counters: Arc::default(),
@@ -3374,6 +3375,7 @@ mod tests {
             weight_bytes: nz(100),
             prefill_saved_us,
             decode_saved_us: 1.,
+            pipeline_saved_us: 0.,
         };
         let estimate = |rows| {
             Ok(if rows == nz(80) {

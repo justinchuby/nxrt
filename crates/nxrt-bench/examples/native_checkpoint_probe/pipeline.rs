@@ -1133,6 +1133,7 @@ fn export_preserves_the_priced_phase_and_its_banks() -> Result<()> {
                 weight_bytes: NonZeroUsize::new(4096).unwrap(),
                 prefill_saved_us: 8.,
                 decode_saved_us: 0.,
+                pipeline_saved_us: 0.,
             }],
             scope,
         };

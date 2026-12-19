@@ -152,6 +152,13 @@ programs. A single engine or zero spare slots adds no trials. Each trial
 uses a fresh pool and pays the configured setup cost per extra program.
 The same immutable weights fund both stages.
 
+Within each grant the ANE provider ranks admitted banks by estimated
+microseconds saved from overlapping tiles at the anchor prompt length.
+This is separate from the weighted prefill gain used to choose resident
+weights. The provider resolves ties by graph node ID before lazy binding.
+A shorter prompt can leave a slot idle if a winner cannot overlap tiles.
+The measured search still decides whether the extra programs are worthwhile.
+
 Inspect `pipeline_candidates` and `pipeline_pairs` in the per-model logs.
 The latter counts scheduled overlaps across calls. A winning grant
 appears as `ane_prefill_pipelines` in the exported model assignment.

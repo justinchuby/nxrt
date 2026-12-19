@@ -7,6 +7,24 @@ Recheck hardware execution after OS updates.
 
 [Apple placement](../nxrt-apple-placement/README.md) owns deployment plans and mixed execution policy binding.
 
+## Parallel work within a request
+
+For an unpooled prefill graph, `ProjectionBudget::Extra` limits additional
+programs. `Target` first accounts for baseline banks and distinct attention
+programs. A symbolic attention shape prevents a reliable count and disables
+speculative splits under `Target`.
+
+Each spare program can overlap consecutive feed-forward tiles or split
+independent output channels. The provider ranks static candidates together
+by estimated compute time saved after dispatch across all tiles, including
+padded rows. A candidate must also cover its additional surface traffic at
+host staging bandwidth. This conservative check does not charge a host copy
+for device-only traffic in the ranking. Node ID breaks ties. Lazy bindings for symbolic
+projections can draw from unreserved capacity. Two concurrent submissions
+allow the OS to distribute work across engines without requiring device
+affinity. See [shared pool grants](../nxrt-apple-placement/README.md#measuring-parallel-feed-forward-programs)
+for service deployments.
+
 ## Build and verify
 
 Run from the workspace root on Apple Silicon.

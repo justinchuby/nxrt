@@ -430,7 +430,7 @@ impl MixedPrecisionProvider {
         })
     }
     /// Set the budget for parallel projections within one prefill request.
-    /// Static FFN pipelines have priority over independent output splits.
+    /// Static projections compete on estimated savings per extra program.
     /// Defaults to no extra programs. Explicit admission and pooled models
     /// retain their own grants. macOS owns physical placement.
     pub fn with_parallel_projection_budget(mut self, budget: ProjectionBudget) -> Self {
@@ -1396,7 +1396,8 @@ struct LocalProgram {
 #[derive(Default)]
 struct PoolEntries {
     banks: HashMap<nxrt_ir::NodeId, (BankKey, Arc<SharedProgram>)>,
-    remaining: usize,
+    pipeline_limit: usize,
+    pipelines: usize,
     worker: Option<Arc<Mutex<parallel::Worker>>>,
 }
 
@@ -1413,13 +1414,19 @@ struct Pairing {
     wait: std::time::Duration,
     active: Arc<AtomicUsize>,
 }
+enum PoolMode {
+    Serial,
+    Shared,
+    Pipeline { rank: usize },
+}
+
 impl ProgramPool {
     /// Reserve up to this many extra programs for profitable prefill FFNs
     /// across all siblings and prefix views. One worker per program set.
     pub fn with_prefill_pipelines(extra: std::num::NonZeroUsize) -> Self {
         Self {
             entries: Arc::new(Mutex::new(PoolEntries {
-                remaining: extra.get(),
+                pipeline_limit: extra.get(),
                 ..Default::default()
             })),
             ..Default::default()
@@ -1483,7 +1490,7 @@ impl ProgramPool {
         node: nxrt_ir::NodeId,
         key: &BankKey,
         mut candidate: SharedProgram,
-        parallel: Option<(Profile, &Region)>,
+        mode: PoolMode,
     ) -> Result<Arc<SharedProgram>> {
         let node = match &self.aliases {
             Some(map) => *map.get(&node).ok_or_else(|| {
@@ -1498,7 +1505,7 @@ impl ProgramPool {
             .lock()
             .map_err(|_| error("ANE program pool poisoned; reload the model"))?;
         if let Some((prior, program)) = entries.banks.get(&node) {
-            if parallel.is_none() && program.compiled.split.is_some() {
+            if matches!(mode, PoolMode::Serial) && program.compiled.split.is_some() {
                 return Err(error(
                     "serial ANE worker cannot reuse a pipelined program. Use a separate program pool",
                 ));
@@ -1528,8 +1535,9 @@ impl ProgramPool {
         // Freeze the schedule on first binding, under the same lock as
         // weight identity. Siblings cannot consume a second slot or compile
         // another copy when their first prompt has a different length.
-        if entries.remaining > 0
-            && parallel.is_some_and(|(profile, region)| profile.pipeline_fits(region))
+        if let PoolMode::Pipeline { rank } = mode
+            && rank < entries.pipeline_limit
+            && entries.pipelines < entries.pipeline_limit
         {
             let worker = match &entries.worker {
                 Some(w) => w.clone(),
@@ -1545,7 +1553,7 @@ impl ProgramPool {
                 }),
                 ..Default::default()
             });
-            entries.remaining -= 1;
+            entries.pipelines += 1;
         }
         let program = Arc::new(candidate);
         entries.banks.insert(node, (key.clone(), program.clone()));
@@ -1560,7 +1568,7 @@ struct LocalCache {
     worker: Option<Arc<Mutex<parallel::Worker>>>,
     split_budget: usize,
     split_banks: usize,
-    pending_pipelines: usize,
+    pending_splits: std::collections::HashSet<nxrt_ir::NodeId>,
     banks: HashMap<BankKey, LocalProgram>,
     surfaces: SharedSurfaces,
 }
@@ -2195,16 +2203,15 @@ impl ExecutionProvider for MixedPrecisionProvider {
             && self.admission.is_none()
             && self.pool.is_none()
         {
-            // Reserve profitable two-stage banks before individual outputs
-            // can consume the entire grant in graph traversal order.
-            let (budget, count) = self.profile.parallel_plan(g, self.projection_budget);
+            // Reserve static winners before any lazy kernel binding.
+            let (budget, pending) = self.profile.parallel_plan(g, self.projection_budget);
             let mut cache = self
                 .programs
                 .lock()
                 .map_err(|_| error("ANE cache poisoned. Recreate the provider"))?;
             if cache.banks.is_empty() {
                 cache.split_budget = budget;
-                cache.pending_pipelines = count;
+                cache.pending_splits = pending;
             }
         }
         let mut ids = self.host.claim_graph(g)?;
@@ -2307,11 +2314,17 @@ impl ExecutionProvider for MixedPrecisionProvider {
                     .map(|i| retained(&req, region.op.weight_slot(i)))
                     .collect::<Result<_>>()?;
                 let key = BankKey::new(&region, &banks);
-                if let Some(plan) = &self.admission
-                    && !plan.permits(req.node.id(), region.parameters() * 2, &key)?
-                {
-                    return host();
-                }
+                let rank = if let Some(plan) = &self.admission {
+                    let Some(slot) = plan.bind(req.node.id(), region.parameters() * 2, &key)?
+                    else {
+                        return host();
+                    };
+                    slot.pipeline_rank
+                } else {
+                    // Pools without an admission plan have no graph-wide
+                    // ranking. The shared hard cap still applies.
+                    Some(0)
+                };
                 let mut cache = self
                     .programs
                     .lock()
@@ -2333,7 +2346,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
                             ProjectionBudget::Extra(n) => n,
                             ProjectionBudget::Target(_) => cache.split_budget,
                         };
-                        cache.reserve_split(self.profile, &region, budget)?
+                        cache.reserve_split(self.profile, req.node.id(), &region, budget)?
                     } else {
                         None
                     };
@@ -2352,23 +2365,25 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         decode: self.profile.decode(&region),
                         blockwise: self.blockwise,
                     };
-                    let program = match &self.pool {
-                        Some(pool) => pool.bind(
-                            req.node.id(),
-                            &key,
-                            candidate,
-                            self.parallel.then_some((self.profile, &region)),
-                        )?,
-                        None => Arc::new(candidate),
-                    };
-                    if self.parallel
-                        && self.admission.is_some()
+                    let mode = if !self.parallel {
+                        PoolMode::Serial
+                    } else if let Some(rank) = rank
+                        && (self.admission.is_some() || self.pool.is_some())
                         && self.profile.pipeline_fits(&region)
                     {
-                        self.counters
-                            .pipeline_candidates
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
+                        if self.admission.is_some() {
+                            self.counters
+                                .pipeline_candidates
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        PoolMode::Pipeline { rank }
+                    } else {
+                        PoolMode::Shared
+                    };
+                    let program = match &self.pool {
+                        Some(pool) => pool.bind(req.node.id(), &key, candidate, mode)?,
+                        None => Arc::new(candidate),
+                    };
                     cache.banks.insert(
                         key,
                         LocalProgram {
@@ -2575,6 +2590,102 @@ mod tests {
         )
     }
     #[test]
+    fn static_and_admitted_banks_rank_incremental_savings_before_binding() -> Result<()> {
+        use nxrt_ir::{TensorData, WeightRef, static_shape};
+        use std::num::NonZeroUsize;
+        let p = Profile {
+            min_rows: NonZeroUsize::new(2).unwrap(),
+            dispatch_us: 1.,
+            staging_gb_s: 100.,
+            ..profile()
+        };
+        let mut g = Graph::new();
+        g.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+        let x = g.create_value(DataType::Float32, static_shape([512, 512]));
+        g.add_input(x);
+        let mut ids = Vec::new();
+        for hidden in [512, 1024, 1024, 2048] {
+            let (mut node, _) = fixture();
+            node.attributes
+                .insert("N_ff".into(), Attribute::Int(hidden as i64));
+            let mut inputs = vec![Some(x)];
+            for dims in [[hidden, 16, 18], [hidden, 16, 18], [512, hidden / 32, 18]] {
+                let w = g.create_value(DataType::Uint8, static_shape(dims));
+                g.set_initializer(
+                    w,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        DataType::Uint8,
+                        dims.to_vec(),
+                        vec![0; dims.iter().product()],
+                    ))),
+                );
+                inputs.push(Some(w));
+            }
+            let out = g.create_value(DataType::Float32, static_shape([512, 512]));
+            node.set_inputs(inputs);
+            node.set_outputs(vec![Some(out)]);
+            ids.push(g.insert_node(node));
+            g.add_output(out);
+        }
+        for budget in [ProjectionBudget::Extra(2), ProjectionBudget::Target(6)] {
+            let (spare, winners) = p.parallel_plan(&g, budget);
+            assert_eq!(spare, 2);
+            assert_eq!(winners, [ids[1], ids[3]].into());
+            let mut cache = LocalCache {
+                pending_splits: winners,
+                ..Default::default()
+            };
+            for i in [0, 2, 3, 1] {
+                let region = Region::from_graph(&g, g.node(ids[i]), 512).unwrap();
+                assert_eq!(
+                    cache.reserve_split(p, ids[i], &region, spare)?.is_some(),
+                    matches!(i, 1 | 3)
+                );
+            }
+        }
+        let offers = p.estimate_regions(&g, NonZeroUsize::new(512).unwrap())?;
+        assert_eq!(offers.len(), 4);
+        assert!(offers[0].pipeline_saved_us > 0.);
+        assert!(offers[1].pipeline_saved_us > offers[0].pipeline_saved_us);
+        assert!(offers[3].pipeline_saved_us > offers[1].pipeline_saved_us);
+        // Omit the most profitable bank. Rank the remaining banks
+        // independently of both the offer order and lazy binding order.
+        let admission = Admission::default();
+        admission.commit(offers[..3].iter().rev())?;
+        let pool = ProgramPool::with_prefill_pipelines(NonZeroUsize::MIN);
+        for i in [0, 2, 1, 3] {
+            let id = ids[i];
+            let region = Region::from_graph(&g, g.node(id), 512).unwrap();
+            let banks: [_; 3] = std::array::from_fn(|_| nxrt_ir::TensorBytes::from(vec![1; 16]));
+            let key = BankKey::new(&region, &banks);
+            let Some(slot) = admission.bind(id, offers[i].weight_bytes.get(), &key)? else {
+                assert_eq!(i, 3);
+                continue;
+            };
+            let bank = pool.bind(
+                id,
+                &key,
+                SharedProgram {
+                    exact_prefill: None,
+                    banks: banks.into(),
+                    surfaces: Some(Arc::default()),
+                    compiled: Arc::default(),
+                    programs: Default::default(),
+                    pairing: None,
+                    tile: p.tile_rows.get(),
+                    blockwise: false,
+                    decode: false,
+                },
+                PoolMode::Pipeline {
+                    rank: slot.pipeline_rank.unwrap(),
+                },
+            )?;
+            assert_eq!(bank.compiled.split.is_some(), i == 1);
+        }
+        admission.verify_bindings()
+    }
+
+    #[test]
     fn split_columns_read_each_original_row_without_repacking() {
         assert_eq!(
             hidden_slices(8960, Format::Q4_0).collect::<Vec<_>>(),
@@ -2695,7 +2806,7 @@ mod tests {
                     blockwise,
                     decode: true,
                 },
-                None,
+                PoolMode::Serial,
             )
         };
         let bind = |v, tile, blockwise| bind_at(&pool, 3, v, tile, blockwise);
@@ -2753,7 +2864,11 @@ mod tests {
                     blockwise: false,
                     decode: false,
                 },
-                parallel.then_some((p, &r)),
+                if parallel {
+                    PoolMode::Pipeline { rank: 0 }
+                } else {
+                    PoolMode::Serial
+                },
             )
         };
         let bytes = NonZeroUsize::new(48).unwrap();
@@ -2834,7 +2949,7 @@ mod tests {
                         blockwise: false,
                         decode: false,
                     },
-                    None,
+                    PoolMode::Serial,
                 )?;
                 let bound = program.bind_procedures(&region, &counters)?;
                 bindings.push(bound);

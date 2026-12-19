@@ -679,6 +679,7 @@ fn retention_retry_removes_the_smallest_prefill_gain_and_keeps_bank_order() {
         weight_bytes: n(bytes),
         prefill_saved_us: gain,
         decode_saved_us: 0.,
+        pipeline_saved_us: 0.,
     };
     let offers = [
         offer(1, 1, 0.), // not funded
