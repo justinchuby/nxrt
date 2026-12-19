@@ -99,9 +99,8 @@ impl DeviceForest {
             .collect())
     }
 
-    pub fn prescale_exact_average(mut self) -> Result<Self> {
-        self.forest = self.forest.prescale_exact_average()?;
-        Ok(self)
+    pub fn try_prescale_exact_average(&mut self) -> Result<()> {
+        self.forest.try_prescale_exact_average()
     }
 
     pub fn post_transform(&self) -> PostTransform {
@@ -109,6 +108,22 @@ impl DeviceForest {
     }
 
     pub fn encode_words(&self) -> Result<Vec<u32>> {
+        self.encode_program(None)
+    }
+
+    /// Keep Float32 predicates but encode averaged leaf votes as binary64 pairs.
+    pub fn encode_wide_average_words(&self) -> Result<Vec<u32>> {
+        if self.geometry.precision != Precision::Float
+            || self.forest.aggregation() != super::Aggregation::Average
+        {
+            return Err(invalid(
+                "wide average vote encoding requires a Float32 AVERAGE forest",
+            ));
+        }
+        self.encode_program(Some(self.forest.roots.len() as f64))
+    }
+
+    fn encode_program(&self, average_divisor: Option<f64>) -> Result<Vec<u32>> {
         fn word(value: usize) -> Result<u32> {
             u32::try_from(value).map_err(|_| {
                 invalid(
@@ -182,7 +197,12 @@ impl DeviceForest {
         program[3] = word(program.len())?;
         for &(target, weight) in &forest.leaves {
             program.push(word(target)?);
-            push_real(&mut program, weight);
+            if let Some(divisor) = average_divisor {
+                let bits = (weight / divisor).to_bits();
+                program.extend([bits as u32, (bits >> 32) as u32]);
+            } else {
+                push_real(&mut program, weight);
+            }
         }
         program[4] = word(program.len())?;
         word(program.len().saturating_add(membership.len()))?;

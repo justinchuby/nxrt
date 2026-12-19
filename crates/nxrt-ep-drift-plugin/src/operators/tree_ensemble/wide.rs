@@ -1,8 +1,29 @@
 use nxrt_ep_ops::tree_ensemble::PostTransform;
 use nxrt_ep_ops::tree_ensemble::device::TRAVERSAL;
 
-use crate::region::word_cast_shader::ADD_BINARY64;
+use crate::region::word_cast_shader::{ADD_BINARY64, F32_BITS_TO_F64_WORDS, F64_WORDS_TO_F32_BITS};
 use crate::score_shader::wide::{PREDICATE_CLEANUP, PREDICATES};
+
+pub(super) fn average_macro() -> String {
+    let body = format!(
+        r#"{{
+      uint float_bits = ucl::Reinterpret<float, uint>(acc);
+      {F32_BITS_TO_F64_WORDS}
+      int4 a_words = b_words;
+      b_words.x = ucl::Reinterpret<uint, int>(NXRT_TREE_WORD((entry) + 1u));
+      b_words.y = ucl::Reinterpret<uint, int>(NXRT_TREE_WORD((entry) + 2u));
+      {ADD_BINARY64}
+      {{
+        {F64_WORDS_TO_F32_BITS}
+        (acc) = ucl::Reinterpret<uint, float>(narrowed);
+      }}
+    }}"#
+    );
+    format!(
+        "#define NXRT_TREE_LEAF_WORDS 2u\n#define NXRT_TREE_AVERAGE(acc, entry) {}",
+        body.lines().collect::<Vec<_>>().join(" \\\n")
+    )
+}
 
 pub(super) fn shader(
     [gx, gy, _]: [i32; 3],

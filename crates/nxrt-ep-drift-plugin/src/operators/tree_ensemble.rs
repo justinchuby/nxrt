@@ -22,13 +22,19 @@ fn error(detail: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ML Drift TreeEnsemble: {detail}"))
 }
 
-fn parse(node: &Node, opset: u64) -> Result<DeviceForest> {
+fn parse(node: &Node, opset: u64) -> Result<(DeviceForest, bool)> {
     if opset != 5 || !node.overload.is_empty() || !cfg!(target_endian = "little") {
         return Err(error(
             "use the standard ML TreeEnsemble at opset 5 on a little-endian host",
         ));
     }
-    DeviceForest::parse(node)?.prescale_exact_average()
+    let mut forest = DeviceForest::parse(node)?;
+    let wide_average = match forest.try_prescale_exact_average() {
+        Ok(()) => false,
+        Err(_) if forest.geometry().dtype() == DataType::Float32 => true,
+        Err(error) => return Err(error),
+    };
+    Ok((forest, wide_average))
 }
 
 fn extent(count: usize) -> Result<i32> {
@@ -49,7 +55,8 @@ fn word_count(rows: usize, columns: usize, dtype: DataType) -> Result<i32> {
 }
 
 pub(super) fn admit(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
-    let geometry = parse(node, opset)?.geometry();
+    let (forest, _) = parse(node, opset)?;
+    let geometry = forest.geometry();
     geometry.admit(shapes, dtypes)?;
     if let [shape] = shapes
         && let [batch, features] = shape.as_slice()
@@ -64,12 +71,17 @@ pub(super) fn admit(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataTyp
 }
 
 pub(super) fn prepare(node: &Node, opset: u64, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
-    let forest = parse(node, opset)?;
-    let words = forest.encode_words()?;
+    let (forest, wide_average) = parse(node, opset)?;
+    let words = if wide_average {
+        forest.encode_wide_average_words()?
+    } else {
+        forest.encode_words()?
+    };
     let table_words = extent(words.len())?;
     Ok(Box::new(Traversal {
         geometry: forest.geometry(),
         transform: forest.post_transform(),
+        wide_average,
         table_words,
         table: words.into_iter().map(|word| word as i32).collect(),
         backend,
@@ -80,6 +92,7 @@ pub(super) fn prepare(node: &Node, opset: u64, backend: Arc<Backend>) -> Result<
 struct Traversal {
     geometry: Geometry,
     transform: PostTransform,
+    wide_average: bool,
     table_words: i32,
     table: Vec<i32>,
     backend: Arc<Backend>,
@@ -103,7 +116,14 @@ impl Traversal {
         let source = if is_wide {
             wide::shader(grid, output_words, features, targets, self.transform)
         } else {
-            f32_shader(grid, output_words, features, targets, rowwise)
+            f32_shader(
+                grid,
+                output_words,
+                features,
+                targets,
+                rowwise,
+                self.wide_average,
+            )
         };
         let mut builder = Builder::new(&self.backend.builder_api)?;
         let data = builder.word_input([1, 1, 1, input_words.max(1)])?;
@@ -147,6 +167,7 @@ fn f32_shader(
     features: u64,
     targets: u64,
     rowwise: bool,
+    wide_average: bool,
 ) -> String {
     let (packed_type, packed_value) = if rowwise {
         ("float4", "result")
@@ -154,6 +175,11 @@ fn f32_shader(
         ("int4", "ucl::Reinterpret<float, int>(result)")
     };
     let probit = probit_header();
+    let average = if wide_average {
+        wide::average_macro()
+    } else {
+        String::new()
+    };
     format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -167,6 +193,7 @@ MAIN_FUNCTION($0) {{
   #define NXRT_TREE_MAX 3.402823466e+38f
   #define NXRT_TREE_REAL_WORDS 1u
   #define NXRT_TREE_EXP(value) exp(value)
+  {average}
   int x = ucl::GetGlobalId<0>();
   int y = ucl::GetGlobalId<1>();
   if (x >= {gx} || y >= {gy}) return;
@@ -191,6 +218,7 @@ MAIN_FUNCTION($0) {{
   #undef NXRT_TREE_MAX
   #undef NXRT_TREE_REAL_WORDS
   #undef NXRT_TREE_EXP
+  #undef NXRT_TREE_AVERAGE
   {PROBIT_CLEANUP}
 }}
 "#,

@@ -1320,10 +1320,11 @@ have opt-in Metal and ROCm plugin hardware fixtures.
 Drift, ANE, and QNN also accept `AVERAGE` when every reachable vote divided
 by the original tree count is exactly representable in the tree dtype.
 They prescale these votes and retain the original accumulation order; other
-native `AVERAGE` profiles require wider intermediates. For Float32 trees
-on Adreno in user-provided precision mode, QNN can also keep the scaled
-votes in Float64. It adds each vote in Float64 and rounds the running
-score to Float32 before the next tree, subject to QAIRT validation. A converted legacy
+native `AVERAGE` profiles require wider intermediates. Drift and QNN's
+user-provided precision mode on Adreno can keep the scaled votes of Float32
+trees in Float64. They add each vote in Float64 and round the running score
+to Float32 before the next tree. Drift uses packed binary64 arithmetic and
+QNN requires QAIRT validation. A converted legacy
 `AVERAGE` instead uses `SUM` followed by `Div`. The Drift Metal and trusted
 ROCm plugin suites cover conversion from a legacy regressor without Host fallback.
 QNN lowers small static `SUM`, `MIN`, and `MAX` forests to feature gathers,

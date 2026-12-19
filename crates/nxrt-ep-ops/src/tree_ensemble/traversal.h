@@ -6,6 +6,9 @@
 #define NXRT_TREE_ADD(a, b) ((a) += (b))
 #define NXRT_TREE_NATIVE_ARITHMETIC
 #endif
+#ifndef NXRT_TREE_LEAF_WORDS
+#define NXRT_TREE_LEAF_WORDS NXRT_TREE_REAL_WORDS
+#endif
   const uint roots = NXRT_TREE_WORD(0);
   const uint score_mode = NXRT_TREE_WORD(1);
   const uint aggregate = score_mode & 3u;
@@ -57,8 +60,14 @@
         break;
       }
     }
-    const uint entry = leaves + (1u + NXRT_TREE_REAL_WORDS) * leaf;
+    const uint entry = leaves + (1u + NXRT_TREE_LEAF_WORDS) * leaf;
     if (NXRT_TREE_WORD(entry) == target) {
+#ifdef NXRT_TREE_AVERAGE
+      if (aggregate == 0u) {
+        NXRT_TREE_AVERAGE(result, entry);
+        continue;
+      }
+#endif
       const NXRT_TREE_VALUE weight = NXRT_TREE_REAL(NXRT_TREE_WORD(entry + 1u), NXRT_TREE_WORD(entry + 2u));
 #ifdef NXRT_TREE_FP64
       if (aggregate == 0u) result = (NXRT_TREE_VALUE)((double)result + (double)weight / (double)roots);
@@ -88,3 +97,4 @@
 #undef NXRT_TREE_EQUAL
 #undef NXRT_TREE_ADD
 #endif
+#undef NXRT_TREE_LEAF_WORDS
