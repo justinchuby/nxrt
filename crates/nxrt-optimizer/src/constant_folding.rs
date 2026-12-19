@@ -13,6 +13,7 @@
 //! * **Integer `Add`/`Sub`/`Mul`**, integer comparisons, and
 //!   **`Where`** evaluate small `int32`/`int64` tensors with multidirectional
 //!   broadcasting where the schema supports it. Arithmetic uses checked operations.
+//! * **`CumSum`** folds integers and exact integer-valued FP32 scans.
 //! * **Integer `ReduceMin`/`ReduceMax`** fold nonempty constant tensors over all axes.
 //! * **`ConstantOfShape`** fills a bounded shape with exact bytes from a single
 //!   integer or FP32 value.
@@ -902,9 +903,34 @@ fn fold_cumsum(graph: &Graph, node: &nxrt_ir::Node, limit: usize) -> Option<Tens
         return None;
     }
     let axis = normalize_axis(*read_bounded_int(axis)?.first()?, input.dims.len())?;
-    let mut values = read_dense_int(input, limit)?;
+    // FP32 exactly represents all integers through 2^24. Bound the sum
+    // of magnitudes so every reduction order is exact, including partial sums.
+    let mut values = if input.dtype == DataType::Float32 {
+        bounded_dense_numel(&input.dims, limit)?;
+        if input.checked_expected_bytes()? != input.data.len() {
+            return None;
+        }
+        let mut remaining = 1 << 24;
+        input
+            .data
+            .chunks_exact(4)
+            .map(|bytes| {
+                let x = f32::from_le_bytes(bytes.try_into().ok()?);
+                if x.fract() != 0.
+                    || x.abs() > remaining as f32
+                    || x.to_bits() == (-0.0f32).to_bits()
+                {
+                    return None;
+                }
+                remaining -= x.abs() as i32;
+                Some(x as i64)
+            })
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        read_dense_int(input, limit)?
+    };
     if values.is_empty() {
-        return encode_int(input.dtype, input.dims.clone(), values);
+        return Some(input.clone());
     }
     let axis_len = input.dims[axis];
     let stride: usize = input.dims[axis + 1..].iter().product();
@@ -921,6 +947,13 @@ fn fold_cumsum(graph: &Graph, node: &nxrt_ir::Node, limit: usize) -> Option<Tens
                 sum = next;
             }
         }
+    }
+    if input.dtype == DataType::Float32 {
+        let bytes = values
+            .into_iter()
+            .flat_map(|v| (v as f32).to_le_bytes())
+            .collect();
+        return Some(TensorData::from_raw(input.dtype, input.dims.clone(), bytes));
     }
     encode_int(input.dtype, input.dims.clone(), values)
 }
@@ -1859,6 +1892,59 @@ mod tests {
         assert_eq!(folded.dims, [3]);
         assert_eq!(read_i64(folded).unwrap(), [1, 4, 7]);
         assert!(graph.validate().is_ok());
+    }
+
+    #[test]
+    fn fp32_cumsum_only_folds_bounded_exact_integer_scans() {
+        for (last, valid) in [
+            (2f32, true),
+            (0.5, false),
+            (-0.0, false),
+            (f32::NAN, false),
+            (16777216., false),
+        ] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let data = raw_const_init(
+                &mut g,
+                "data",
+                DataType::Float32,
+                vec![2, 2],
+                [1f32, 2., -3., last]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            );
+            let axis = const_init(&mut g, "axis", vec![], &[0]);
+            let out = g.create_value(DataType::Float32, static_shape([2, 2]));
+            let mut node = Node::new(NodeId(0), "CumSum", vec![Some(data), Some(axis)], vec![out]);
+            assert!(fold_cumsum(&g, &node, 3).is_none());
+            let result = fold_cumsum(&g, &node, 4);
+            assert_eq!(result.is_some(), valid);
+            if valid {
+                assert_eq!(
+                    result.unwrap().data.as_ref(),
+                    [1f32, 2., -2., 4.]
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes)
+                        .collect::<Vec<_>>()
+                        .as_slice()
+                );
+                node.attributes
+                    .insert("exclusive".into(), Attribute::Int(1));
+                node.attributes.insert("reverse".into(), Attribute::Int(1));
+                assert_eq!(
+                    fold_cumsum(&g, &node, 4).unwrap().data.as_ref(),
+                    [-3f32, 2., 0., 0.]
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes)
+                        .collect::<Vec<_>>()
+                        .as_slice()
+                );
+                g.add_input(data);
+                assert!(fold_cumsum(&g, &node, 4).is_none());
+            }
+        }
     }
 
     #[test]

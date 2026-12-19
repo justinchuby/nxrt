@@ -27,6 +27,8 @@ pub(super) enum Region {
         source: ValueId,
         weight: ValueId,
     },
+    Stack(Vec<ValueId>),
+    UnitVector(ValueId),
     Normalize(ValueId, f32),
     MagnitudePower(ValueId, f32),
     Sigmoid(ValueId),
@@ -35,6 +37,7 @@ pub(super) enum Region {
         index: usize,
         heads: usize,
         depth: usize,
+        order: [usize; 4],
     },
     PermuteView {
         source: ValueId,
@@ -44,22 +47,101 @@ pub(super) enum Region {
     Mean(ValueId, Vec<i64>),
 }
 impl Region {
-    pub(super) fn source(&self) -> ValueId {
-        match *self {
+    pub(super) fn sources(&self) -> &[ValueId] {
+        std::slice::from_ref(match self {
+            Self::Stack(values) => return values,
             Self::Framed { signal, .. } | Self::Spectrum { signal, .. } => signal,
             Self::SpatialMax { source, .. }
             | Self::ProjectionSlice { source, .. }
             | Self::PermuteView { source, .. }
             | Self::Sigmoid(source)
             | Self::Mean(source, _)
+            | Self::UnitVector(source)
             | Self::Normalize(source, _)
             | Self::MagnitudePower(source, _) => source,
-        }
+        })
     }
     pub(super) fn detect(g: &Graph, n: &Node) -> Result<Option<Self>> {
         let id = input(n, 0)?;
         let prev = |v, op| producer(g, v, op);
         match n.op_type.as_str() {
+            "Reshape"
+                if let Ok(cat) = prev(id, "Concat")
+                    && dims(g, id)?.len() == 5 =>
+            {
+                let shape = dims(g, id)?;
+                let axis = cat
+                    .attr("axis")
+                    .and_then(|a| a.as_int())
+                    .and_then(|v| nxrt_ir::try_resolve_axis(v, 5));
+                if axis != Some(4)
+                    || cat.attributes.len() != 1
+                    || cat.inputs().len() != shape[4]
+                    || n.inputs().len() != 2
+                    || n.attributes.keys().any(|k| k != "allowzero")
+                {
+                    return Err("expected rank-five stack along the last axis".into());
+                }
+                let mut values = Vec::new();
+                for v in cat.input_values() {
+                    let u = prev(v, "Unsqueeze")?;
+                    let src = input(u, 0)?;
+                    if u.inputs().len() != 2
+                        || !u.attributes.is_empty()
+                        || dims(g, input(u, 1)?)? != [1]
+                        || !matches!(ints(g, input(u, 1)?)?[..], [4] | [-1])
+                        || dims(g, src)? != shape[..4]
+                        || dims(g, v)? != [shape[0], shape[1], shape[2], shape[3], 1]
+                    {
+                        return Err(
+                            "stack inputs must append one singleton axis to equal shapes".into(),
+                        );
+                    }
+                    values.push(src);
+                }
+                Ok(Some(Self::Stack(values)))
+            }
+            "Div"
+                if let Ok(expand) = prev(input(n, 1)?, "Expand")
+                    && let Ok(clip) = prev(input(expand, 0)?, "Clip")
+                    && let Ok(root) = prev(input(clip, 0)?, "Pow") =>
+            {
+                let sum = prev(input(root, 0)?, "ReduceSum")?;
+                let square = prev(input(sum, 0)?, "Pow")?;
+                let abs = prev(input(square, 0)?, "Abs")?;
+                let shape = dims(g, id)?;
+                let rank = shape.len();
+                let floor = scalar_float(g, input(clip, 1)?)?;
+                if [n, expand, square, root]
+                    .iter()
+                    .any(|p| p.inputs().len() != 2 || !p.attributes.is_empty())
+                    || abs.inputs().len() != 1
+                    || !abs.attributes.is_empty()
+                    || input(abs, 0)? != id
+                    || !matches!(clip.inputs(), [Some(_), Some(_)] | [Some(_), Some(_), None])
+                    || !clip.attributes.is_empty()
+                    || !(1..=4).contains(&rank)
+                    || !(floor > 0. && floor <= f16::from_bits(1).to_f32())
+                    || scalar_float(g, input(square, 1)?)? != 2.
+                    || scalar_float(g, input(root, 1)?)? != 0.5
+                    || sum.inputs().len() != 2
+                    || dims(g, input(sum, 1)?)? != [1]
+                    || nxrt_ir::try_resolve_axis(ints(g, input(sum, 1)?)?[0], rank)
+                        != rank.checked_sub(1)
+                    || !sum.attributes.iter().all(|(key, v)| match key.as_str() {
+                        "keepdims" => v.as_int() == Some(1),
+                        "noop_with_empty_axes" => matches!(v.as_int(), Some(0 | 1)),
+                        _ => false,
+                    })
+                    || dims(g, input(expand, 1)?)? != [rank]
+                    || !ints(g, input(expand, 1)?)?
+                        .into_iter()
+                        .eq(shape.iter().map(|&v| v as i64))
+                {
+                    return Ok(None);
+                }
+                Ok(Some(Self::UnitVector(id)))
+            }
             "Reshape"
                 if let Ok(tr) = prev(id, "Transpose")
                     && let Ok(view) = prev(input(tr, 0)?, "Reshape")
@@ -107,6 +189,27 @@ impl Region {
                         "expected packed projection shape [batch,tokens,banks,heads,depth]".into(),
                     );
                 };
+                // Remove the leading bank axis from the permutation after
+                // slicing its contiguous section in the original projection.
+                let Some([2, rest @ ..]) = transpose.attr("perm").and_then(|a| a.as_ints()) else {
+                    return Err("expected the packed bank axis first".into());
+                };
+                let mut order = [0; 4];
+                let mut seen = [false; 4];
+                if rest.len() != 4 {
+                    return Err("expected four axes after the bank axis".into());
+                }
+                for (dst, &axis) in order.iter_mut().zip(rest) {
+                    *dst = match axis {
+                        0 | 1 => axis as usize,
+                        3 | 4 => axis as usize - 1,
+                        _ => return Err("invalid packed projection axis".into()),
+                    };
+                    if std::mem::replace(&mut seen[*dst], true) {
+                        return Err("duplicate packed projection axis".into());
+                    }
+                }
+                let [a, b, c, d] = order.map(|i| [batch, tokens, heads, depth][i]);
                 let axis = split.attr("axis").map_or(Some(0), |a| a.as_int());
                 if n.inputs().len() != 2
                     || !n.attributes.is_empty()
@@ -120,12 +223,11 @@ impl Region {
                     || ints(g, input(split, 1)?)?.iter().any(|&len| len != 1)
                     || transpose.inputs().len() != 1
                     || transpose.attributes.len() != 1
-                    || transpose.attr("perm").and_then(|a| a.as_ints()) != Some(&[2, 0, 3, 1, 4])
                     || view.inputs().len() != 2
                     || view.attributes.keys().any(|k| k != "allowzero")
                     || dims(g, source)? != [batch, tokens, count * heads * depth]
-                    || dims(g, transposed)? != [count, batch, heads, tokens, depth]
-                    || dims(g, id)? != [1, batch, heads, tokens, depth]
+                    || dims(g, transposed)? != [count, a, b, c, d]
+                    || dims(g, id)? != [1, a, b, c, d]
                 {
                     return Err(
                         "expected singleton sections along the leading packed bank axis".into(),
@@ -141,6 +243,7 @@ impl Region {
                     index,
                     heads,
                     depth,
+                    order,
                 }))
             }
             "MatMul"
@@ -394,11 +497,45 @@ impl Region {
 }
 impl Compiler<'_> {
     pub(super) fn region(&mut self, r: Region, out: ValueId) -> Result<Tensor> {
-        let x = self.value(r.source())?;
+        let (&first, rest) = r
+            .sources()
+            .split_first()
+            .ok_or("ANE region requires a source")?;
+        let x = self.value(first)?;
+        let others = rest
+            .iter()
+            .map(|&id| self.value(id))
+            .collect::<Result<Vec<_>>>()?;
+
         let b = &self.b;
         let g = self.g;
         let shape = dims(g, out)?;
         match r {
+            Region::Stack(_) => {
+                let size = x.shape().iter().product::<usize>();
+                if size > i32::MAX as usize {
+                    return Err("stack input exceeds MIL dimension range".into());
+                }
+                let columns = std::iter::once(&x)
+                    .chain(&others)
+                    .map(|t| b.reshape(t, [size, 1]))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let joined = b.concat(&columns.iter().collect::<Vec<_>>(), 1, false)?;
+                reshape(b, &joined, &shape)
+            }
+            Region::UnitVector(_) => {
+                // The declared floor is below every nonzero FP16 magnitude.
+                // Scale first to avoid squaring large or tiny activations. The
+                // smallest nonzero scaled norm is 2^-24 / 2^-14 = 2^-10.
+                if x.shape() != shape {
+                    return Err("unit-vector reduction requires untiled input".into());
+                }
+                let peak = b.reduction_maximum(&b.absolute(&x)?, &[-1])?;
+                let scale = b.maximum(&peak, &scalar(b, f16::MIN_POSITIVE.to_f32())?)?;
+                let scaled = b.division(&x, &scale)?;
+                let norm = b.reduction_l2_norm(&scaled, &[-1])?;
+                Ok(b.division(&scaled, &b.maximum(&norm, &scalar(b, 1. / 1024.)?)?)?)
+            }
             Region::PermuteView { extents, order, .. } => {
                 movement::permute_view(b, x, &extents, &order, &shape)
             }
@@ -406,6 +543,7 @@ impl Compiler<'_> {
                 index,
                 heads,
                 depth,
+                order,
                 ..
             } => {
                 let [batch, tokens, _] = x.shape()[..] else {
@@ -413,10 +551,7 @@ impl Compiler<'_> {
                 };
                 let width = heads * depth;
                 let part = b.slice(&x, [0, 0, index * width], [batch, tokens, width])?;
-                Ok(b.transpose(
-                    &b.reshape(&part, [batch, tokens, heads, depth])?,
-                    [0, 2, 1, 3],
-                )?)
+                Ok(b.transpose(&b.reshape(&part, [batch, tokens, heads, depth])?, order)?)
             }
             Region::Mean(_, axes) => reshape(b, &b.reduction_mean(&x, &axes)?, &shape),
             Region::MagnitudePower(_, power) => Ok(b.power(&b.absolute(&x)?, &scalar(b, power)?)?),
