@@ -1,0 +1,13 @@
+# nxrt-ane-bindings
+
+This package carries the MIT-licensed [Computer Graphics Tools ANE bindings](https://github.com/computer-graphics-tools/ane/tree/ff3dfdb0af57d5d6624fc48ba94f9773b2ea547e/crates/ane)
+used by nxrt. The upstream registry release lacks the API used by the provider.
+The upstream source, README and license are included. The library root gates
+the code to Apple Silicon macOS and adjusts the README path. The manifest
+uses the nxrt version, expands upstream workspace dependencies and omits
+upstream examples and doctests. Omit the unused private event_sequence
+and w8a8 modules and their imports. Run rustfmt on the retained sources. This package uses private Apple APIs.
+
+To refresh, copy the upstream crates/ane/src directory, README.md and LICENSE
+from a reviewed revision, reapply the library root changes, reconcile
+the upstream Cargo manifests, and test nxrt-ep-ane on Apple Silicon.

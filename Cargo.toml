@@ -4,6 +4,7 @@ members = [
     "crates/nxrt-minijinja",
     "crates/nxrt-minijinja-contrib",
     "vendor/llguidance",
+    "vendor/ane",
     "xtask",
     "crates/nxrt",
     "crates/nxrt-preprocess",

@@ -112,6 +112,7 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
         "Publish nxrt-server sdist to PyPI",
         "Publish nxrt-server wheels to PyPI",
         "publish",
+        "verify-crates",
     ),
     "runtime-conformance.yml": (
         "contracts",

@@ -35,204 +35,43 @@ permissions:
   contents: read
 
 jobs:
-  publish:
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_crates)
+  verify-crates:
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_crates)
     runs-on: ubuntu-latest
-    environment: crates
     env:
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      # Keep release publishing on Rust stable deliberately: this follows Rust's
-      # stability promise without freezing security fixes.
-      - name: Install Rust stable toolchain
-        shell: bash
+          persist-credentials: false
+      - name: Check local crate sources before Cargo runs
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          python3 -I scripts/check_internal_sources.py
+          python3 -B -m unittest discover -s scripts -p test_crate_security.py
+      - name: Verify registry ownership and build all packages without credentials
+        run: python3 -B scripts/publish_crates.py verify
 
-      - name: Publish workspace crates in dependency order
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          crate_version() {
-            local crate="$1"
-            cargo metadata --no-deps --format-version 1 |
-              python3 -c 'import json,sys; p=[x for x in json.load(sys.stdin)["packages"] if x["name"]==sys.argv[1]]; print(p[0]["version"] if p else "")' "$crate"
-          }
-
-          crate_exists() {
-            local crate="$1"
-            local version
-            version="$(crate_version "$crate")"
-            if [[ -z "$version" ]]; then
-              echo "Failed to resolve the workspace version for $crate." >&2
-              exit 1
-            fi
-
-            # crates.io returns 403 without a User-Agent, so the guard MUST send one.
-            curl --fail --silent --show-error \
-              -H "User-Agent: nxrt-publish (github-actions; justinchuby/nxrt)" \
-              "https://crates.io/api/v1/crates/$crate/$version" >/dev/null 2>&1
-          }
-
-          publish_crate() {
-            local crate="$1"
-            local version
-            local attempt
-            local failures=0
-            local rate_limit_waits=0
-            local retry_after
-            local target
-            local now
-            local wait_s
-
-            version="$(crate_version "$crate")"
-            if [[ -z "$version" ]]; then
-              echo "Failed to resolve the workspace version for $crate." >&2
-              return 1
-            fi
-
-            if crate_exists "$crate"; then
-              echo "$crate $version is already published; skipping."
-              return
-            fi
-
-            while [[ "$failures" -lt 6 ]]; do
-              attempt=$((failures + 1))
-              echo "Publishing $crate $version (attempt $attempt/6)"
-              if out="$(cargo publish --locked -p "$crate" 2>&1)"; then
-                echo "$out"
-                sleep 30
-                return
-              fi
-              echo "$out"
-
-              # Idempotent: an already-published version is success, not failure.
-              if echo "$out" | grep -qiE "already (exists|uploaded)"; then
-                echo "$crate $version already exists on crates.io; skipping."
-                return
-              fi
-
-              if crate_exists "$crate"; then
-                echo "$crate $version became available after the publish attempt."
-                sleep 30
-                return
-              fi
-
-              if echo "$out" | grep -qiE "too many|rate.?limit|status 429"; then
-                if [[ "$rate_limit_waits" -ge 6 ]]; then
-                  echo "Failed to publish $crate $version after 6 rate-limit waits." >&2
-                  return 1
-                fi
-                rate_limit_waits=$((rate_limit_waits + 1))
-                retry_after="$(printf '%s' "$out" | sed -n 's/.*try again after \(.*\) and see.*/\1/p' | head -1)"
-                if [[ -z "$retry_after" ]]; then
-                  retry_after="$(printf '%s' "$out" | sed -n 's/.*try again after \([^.]*\)\..*/\1/p' | head -1)"
-                fi
-                target="$(date -u -d "$retry_after" +%s 2>/dev/null || echo 0)"
-                now="$(date -u +%s)"
-                if (( target > now )); then
-                  wait_s=$((target - now + 20))
-                  if (( wait_s > 1800 )); then
-                    wait_s=1800
-                  fi
-                  echo "Rate limited; sleeping ${wait_s}s until ${retry_after} before retrying $crate."
-                else
-                  wait_s=120
-                  echo "Rate limited; could not parse retry time; sleeping ${wait_s}s before retrying $crate."
-                fi
-                sleep "$wait_s"
-                continue
-              fi
-
-              failures=$((failures + 1))
-              if [[ "$failures" -lt 6 ]]; then
-                echo "Publish failed; waiting for the crates.io index before retrying."
-                sleep 30
-              fi
-            done
-
-            echo "Failed to publish $crate $version after 6 attempts." >&2
-            return 1
-          }
-
-          # Crates are published in topological (dependency-first) order so every
-          # `=<version>` path dependency already exists on crates.io. Regenerate
-          # with the workspace's cargo-metadata graph after adding/moving a crate.
-          # These foundational crates come first because much of the workspace
-          # follows them. The CUDA version guard must precede the tracer and CUDA
-          # consumers; the loader, optimizer, session and ep-api depend on the
-          # tracer; and ep-api needs the ORT ABI bindings.
-          publish_crate nxrt-cuda-version-guard
-          publish_crate nxrt-tracer
-          publish_crate nxrt-runtime-config
-          publish_crate nxrt-ort-sys
-          publish_crate nxrt-einsum-conformance
-          publish_crate nxrt-ir
-          publish_crate nxrt-cost-model
-          publish_crate onnx-model-package
-          publish_crate nxrt-shape-inference
-          publish_crate nxrt-cpuinfo
-          publish_crate nxrt-memory-api
-          publish_crate nxrt-loader
-          publish_crate onnx-std
-          publish_crate nxrt-optimizer
-          publish_crate nxrt-memory-governor
-          publish_crate nxrt-virtual-memory
-          publish_crate nxrt-memory
-          publish_crate nxrt-ep-api
-          publish_crate nxrt-ep-ops
-          publish_crate nxrt-quantization
-          publish_crate nxrt-hostmon
-          publish_crate nxrt-operator-selection
-          publish_crate nxrt-ep-cpu
-          publish_crate nxrt-ep-plugin
-          publish_crate nxrt-ep-amdgpu
-          publish_crate nxrt-ep-amdgpu-plugin
-          publish_crate nxrt-tensor
-          publish_crate nxrt-eager
-          publish_crate nxrt-cuda-memory
-          publish_crate nxrt-metadata
-          publish_crate nxrt-symphonia-mkv
-          publish_crate nxrt-symphonia-isomp4
-          publish_crate nxrt-symphonia-ogg
-          publish_crate nxrt-preprocess
-          publish_crate nxrt-router
-          publish_crate nxrt-comfyui-config
-          publish_crate nxrt-kv
-          publish_crate nxrt-protocol-trace
-          publish_crate nxrt-scheduler
-          publish_crate nxrt-regex-automata
-          publish_crate nxrt-fancy-regex
-          publish_crate nxrt-minijinja
-          publish_crate nxrt-minijinja-contrib
-          publish_crate nxrt-model-io
-          publish_crate nxrt-toktrie-hf-tokenizers
-          publish_crate nxrt-llguidance
-          publish_crate nxrt-paged-attention-conformance
-          publish_crate nxrt-ep-cuda
-          publish_crate nxrt-qnn-sys
-          publish_crate nxrt-executor
-          publish_crate nxrt-session
-          publish_crate nxrt-ep-qnn
-          publish_crate onnx-torch-importer
-          publish_crate nxrt-capi
-          publish_crate nxrt-mobius
-          publish_crate nxrt-ort
-          publish_crate nxrt-engine
-          publish_crate nxrt-serving
-          publish_crate nxrt
-          publish_crate nxrt-server
-
+  publish:
+    needs: verify-crates
+    runs-on: ubuntu-latest
+    environment: crates
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Check local crate sources before Cargo runs
+        run: python3 -I scripts/check_internal_sources.py
+      - name: Publish and verify each exact version in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: python3 -B scripts/publish_crates.py upload
 
   publish-pypi-sdist:
     name: Publish nxrt sdist to PyPI
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_pypi)
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !endsWith(github.ref, '-crates-only')) || (github.event_name == 'workflow_dispatch' && inputs.publish_pypi)
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -265,7 +104,7 @@ jobs:
 
   build-nxrt-wheels:
     name: Build nxrt (${{ matrix.name }})
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_wheels)
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !endsWith(github.ref, '-crates-only')) || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_wheels)
     strategy:
       fail-fast: false
       matrix:
@@ -339,7 +178,7 @@ jobs:
 
   publish-nxrt-wheels:
     name: Publish nxrt CPU wheels to PyPI
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_wheels)
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !endsWith(github.ref, '-crates-only')) || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_wheels)
     needs: [build-nxrt-wheels]
     runs-on: ubuntu-latest
     environment: pypi
@@ -362,7 +201,7 @@ jobs:
 
   publish-genai-server-sdist:
     name: Publish nxrt-server sdist to PyPI
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_server)
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !endsWith(github.ref, '-crates-only')) || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_server)
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -410,7 +249,7 @@ jobs:
   # Native acceptance runs without ORT on every platform.
   build-genai-server-wheels:
     name: Build nxrt-server (${{ matrix.platform.name }})
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_server)
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !endsWith(github.ref, '-crates-only')) || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_server)
     strategy:
       fail-fast: false
       matrix:
@@ -506,7 +345,7 @@ jobs:
 
   publish-genai-server-wheels:
     name: Publish nxrt-server wheels to PyPI
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_server)
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !endsWith(github.ref, '-crates-only')) || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_server)
     needs: [build-genai-server-wheels]
     runs-on: ubuntu-latest
     environment: pypi
