@@ -878,7 +878,7 @@ fn ml_fp64_legacy_average_converts_and_runs_on_rocm() -> Result<(), Box<dyn std:
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
-fn ml_fp64_legacy_softmax_converts_and_runs_without_host_fallback_on_rocm()
+fn ml_fp64_legacy_score_transforms_convert_and_run_without_host_fallback_on_rocm()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
@@ -901,7 +901,6 @@ fn ml_fp64_legacy_softmax_converts_and_runs_without_host_fallback_on_rocm()
     ] {
         tree.attributes.insert(name.into(), Attribute::Ints(data));
     }
-    let high = (1_u64 << 53) as f64;
     tree.attributes.extend([
         ("n_targets".into(), Attribute::Int(2)),
         ("nodes_values".into(), Attribute::Floats(vec![0.0; 3])),
@@ -913,51 +912,82 @@ fn ml_fp64_legacy_softmax_converts_and_runs_without_host_fallback_on_rocm()
                     .into(),
             ),
         ),
-        (
-            "target_weights_as_tensor".into(),
-            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
-                DataType::Float64,
-                vec![4],
-                [high, high.next_up(), 0.0, 2.0]
-                    .map(f64::to_le_bytes)
-                    .concat(),
-            )),
-        ),
-        ("base_values".into(), Attribute::Floats(vec![0.0, 0.5])),
-        ("post_transform".into(), Attribute::String("SOFTMAX".into())),
     ]);
-    graph.insert_node(tree);
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .device(DevicePreference::Explicit {
-            device_type: DeviceType::Rocm,
-            index: 0,
-        })
-        .option("opset_conversion", "strict")
-        .build()?;
-    assert_eq!(session.graph().opset_import(""), Some(29));
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
-    assert!(session.execution_provider_fallback_report().is_none());
-    let partitions = session.graph().nodes();
-    assert!(!partitions.is_empty());
-    for partition in partitions.values() {
-        let artifact = partition
-            .runtime_artifact::<PluginPartitionArtifact>()
-            .expect("all converted operators must run on ROCm");
-        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-    }
-    let x = Tensor::from_raw(
-        DataType::Float64,
-        vec![2, 1],
-        &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
-    )?;
-    let result = session.run(&[("x", &x)])?;
-    let scores = result[0].to_vec_f32();
-    assert_eq!(result[0].shape, [2, 2]);
-    assert_eq!(&scores[..2], &[0.5, 0.5]);
+    let high = (1_u64 << 53) as f64;
+    let large = (1_u64 << 25) as f64;
     let p = 1.0 / (1.0 + 2.5f32.exp());
-    assert!((scores[2] - p).abs() <= 1e-6);
-    assert!((scores[3] - (1.0 - p)).abs() <= 1e-6);
+    for (transform, weights, base, expected) in [
+        (
+            "SOFTMAX",
+            [high, high.next_up(), 0.0, 2.0],
+            [0.0, 0.5],
+            [0.5, 0.5, p, 1.0 - p],
+        ),
+        (
+            "LOGISTIC",
+            [large, -large, large + 31.0, -large - 28.0],
+            [-large - 32.0, large + 30.0],
+            [
+                0.0,
+                1.0,
+                1.0 - 1.0 / (1.0 + (-1.0f32).exp()),
+                1.0 / (1.0 + (-2.0f32).exp()),
+            ],
+        ),
+    ] {
+        let mut graph = graph.clone();
+        let mut tree = tree.clone();
+        for (key, values) in [
+            ("target_weights_as_tensor", weights.as_slice()),
+            ("base_values_as_tensor", base.as_slice()),
+        ] {
+            tree.attributes.insert(
+                key.into(),
+                Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                    DataType::Float64,
+                    vec![values.len()],
+                    values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                )),
+            );
+        }
+        tree.attributes
+            .insert("post_transform".into(), Attribute::String(transform.into()));
+        graph.insert_node(tree);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .option("opset_conversion", "strict")
+            .build()?;
+        assert_eq!(session.graph().opset_import(""), Some(29));
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let partitions = session.graph().nodes();
+        assert!(!partitions.is_empty());
+        for partition in partitions.values() {
+            let artifact = partition
+                .runtime_artifact::<PluginPartitionArtifact>()
+                .expect("all converted operators must run on ROCm");
+            assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+        }
+        let x = Tensor::from_raw(
+            DataType::Float64,
+            vec![2, 1],
+            &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
+        )?;
+        let result = session.run(&[("x", &x)])?;
+        let scores = result[0].to_vec_f32();
+        assert_eq!(result[0].shape, [2, 2]);
+        assert_eq!(&scores[..2], &expected[..2], "{transform}");
+        for (&actual, want) in scores[2..].iter().zip(expected[2..].iter().copied()) {
+            assert!(
+                (actual - want).abs() <= 1e-6,
+                "{transform}: {actual} != {want}"
+            );
+        }
+    }
     Ok(())
 }
 

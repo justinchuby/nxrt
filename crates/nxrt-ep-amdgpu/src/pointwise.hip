@@ -1,12 +1,30 @@
 struct Broadcast {
   unsigned long long dims[NXRT_POINTWISE_MAX_RANK];
-  unsigned long long left[NXRT_POINTWISE_MAX_RANK];
-  unsigned long long right[NXRT_POINTWISE_MAX_RANK];
+  unsigned long long strides[NXRT_POINTWISE_MAX_INPUTS][NXRT_POINTWISE_MAX_RANK];
   unsigned long long rank;
 };
 
+__device__ static float absolute(float x) { return __builtin_fabsf(x); }
+__device__ static double absolute(double x) { return __builtin_fabs(x); }
+__device__ static float exponential(float x) { return __builtin_expf(x); }
+__device__ static double exponential(double x) { return __builtin_exp(x); }
+
+template <typename T>
+__device__ static T sigmoid(T x) {
+  const T e = exponential(-absolute(x));
+  return x < 0 ? e / (T(1) + e) : T(1) / (T(1) + e);
+}
+
+template <typename T>
+__device__ static void select(
+    const void* condition, const void* yes, const void* no, void* output,
+    unsigned long long i, const unsigned long long* offset) {
+  static_cast<T*>(output)[i] = static_cast<const unsigned char*>(condition)[offset[0]]
+      ? static_cast<const T*>(yes)[offset[1]] : static_cast<const T*>(no)[offset[2]];
+}
+
 extern "C" __global__ void pointwise(
-    const void* input, const void* rhs, void* output, unsigned long long count,
+    const void* input, const void* rhs, const void* third, void* output, unsigned long long count,
     unsigned int kind, Broadcast layout) {
   for (auto i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
        i < count; i += (unsigned long long)gridDim.x * blockDim.x) {
@@ -27,23 +45,50 @@ extern "C" __global__ void pointwise(
       static_cast<float*>(output)[i] = static_cast<float>(static_cast<const long long*>(input)[i]);
       continue;
     }
+    if (kind == NXRT_ABS_F32 || kind == NXRT_SIGMOID_F32) {
+      const float x = static_cast<const float*>(input)[i];
+      static_cast<float*>(output)[i] = kind == NXRT_ABS_F32 ? absolute(x) : sigmoid(x);
+      continue;
+    }
+    if (kind == NXRT_ABS_F64 || kind == NXRT_SIGMOID_F64) {
+      const double x = static_cast<const double*>(input)[i];
+      static_cast<double*>(output)[i] = kind == NXRT_ABS_F64 ? absolute(x) : sigmoid(x);
+      continue;
+    }
     auto remaining = i;
-    unsigned long long a = 0, b = 0;
+    unsigned long long offset[NXRT_POINTWISE_MAX_INPUTS] = {};
+    const bool ternary = kind == NXRT_WHERE_F32 || kind == NXRT_WHERE_F64;
     for (auto d = layout.rank; d > 0; --d) {
       const auto axis = d - 1;
       const auto coordinate = remaining % layout.dims[axis];
       remaining /= layout.dims[axis];
-      a += coordinate * layout.left[axis];
-      b += coordinate * layout.right[axis];
+      offset[0] += coordinate * layout.strides[0][axis];
+      offset[1] += coordinate * layout.strides[1][axis];
+      if (ternary) offset[2] += coordinate * layout.strides[2][axis];
     }
-    if (kind == NXRT_ADD_F64 || kind == NXRT_DIV_F64) {
-      const double x = static_cast<const double*>(input)[a];
-      const double y = static_cast<const double*>(rhs)[b];
-      static_cast<double*>(output)[i] = kind == NXRT_ADD_F64 ? x + y : x / y;
+    if (kind == NXRT_WHERE_F32) {
+      select<float>(input, rhs, third, output, i, offset);
+    } else if (kind == NXRT_WHERE_F64) {
+      select<double>(input, rhs, third, output, i, offset);
+    } else if (kind == NXRT_ADD_F64 || kind == NXRT_DIV_F64 || kind == NXRT_SUB_F64 ||
+               kind == NXRT_LESS_F64) {
+      const double x = static_cast<const double*>(input)[offset[0]];
+      const double y = static_cast<const double*>(rhs)[offset[1]];
+      if (kind == NXRT_LESS_F64) {
+        static_cast<unsigned char*>(output)[i] = x < y;
+      } else {
+        static_cast<double*>(output)[i] = kind == NXRT_ADD_F64 ? x + y
+                                        : kind == NXRT_SUB_F64 ? x - y : x / y;
+      }
     } else {
-      const float x = static_cast<const float*>(input)[a];
-      const float y = static_cast<const float*>(rhs)[b];
-      static_cast<float*>(output)[i] = kind == NXRT_ADD_F32 ? x + y : x / y;
+      const float x = static_cast<const float*>(input)[offset[0]];
+      const float y = static_cast<const float*>(rhs)[offset[1]];
+      if (kind == NXRT_LESS_F32) {
+        static_cast<unsigned char*>(output)[i] = x < y;
+      } else {
+        static_cast<float*>(output)[i] = kind == NXRT_ADD_F32 ? x + y
+                                      : kind == NXRT_SUB_F32 ? x - y : x / y;
+      }
     }
   }
 }
