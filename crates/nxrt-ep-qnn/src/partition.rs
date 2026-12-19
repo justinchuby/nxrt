@@ -654,13 +654,17 @@ pub fn compile_partition(
                 );
                 Ok(owned_n)
             }
-            LoweredTensor::Internal {
-                name,
-                data_type,
-                dims,
-                quant,
-            } => {
-                let full_name = format!("{graph_name}_{name}");
+            LoweredTensor::Internal { .. } | LoweredTensor::RuntimeStatus { .. } => {
+                let (full_name, tensor_type) = match t {
+                    LoweredTensor::Internal { name, .. } => {
+                        (format!("{graph_name}_{name}"), QNN_TENSOR_TYPE_NATIVE)
+                    }
+                    LoweredTensor::RuntimeStatus { node, check } => (
+                        check.tensor_name(&graph_name, *node),
+                        QNN_TENSOR_TYPE_APP_READ,
+                    ),
+                    _ => unreachable!("matched Internal or RuntimeStatus"),
+                };
                 if let Some(existing) = internal_tensors.get(&full_name) {
                     return OwnedQnnTensor::new(
                         existing.id,
@@ -675,10 +679,10 @@ pub fn compile_partition(
                 let mut owned_i = OwnedQnnTensor::new(
                     0,
                     &full_name,
-                    QNN_TENSOR_TYPE_NATIVE,
-                    *data_type,
-                    dims,
-                    quant,
+                    tensor_type,
+                    t.data_type(),
+                    t.dims(),
+                    t.quant(),
                     None,
                 )?;
                 let mut raw = owned_i.to_raw_tensor();
@@ -687,7 +691,7 @@ pub fn compile_partition(
                 if status != QNN_SUCCESS {
                     return Err(QnnError::from_status(
                         backend,
-                        "QnnTensor_createGraphTensor(INTERNAL)",
+                        "QnnTensor_createGraphTensor(LOWERED)",
                         status,
                         format!(
                             "internal tensor '{full_name}': {}",
@@ -697,15 +701,25 @@ pub fn compile_partition(
                 }
                 let id = unsafe { qnn_tensor_id(&raw) };
                 owned_i.set_id(id);
+                if tensor_type == QNN_TENSOR_TYPE_APP_READ {
+                    io_outputs.push(IoTensorSpec::new(
+                        id,
+                        full_name.clone(),
+                        full_name.clone(),
+                        t.data_type(),
+                        t.dims().to_vec(),
+                        t.quant().clone(),
+                    )?);
+                }
                 internal_tensors.insert(
                     full_name.clone(),
                     CreatedTensorRef {
                         id,
                         name: full_name,
-                        tensor_type: QNN_TENSOR_TYPE_NATIVE,
-                        data_type: *data_type,
-                        dims: dims.clone(),
-                        quant: quant.clone(),
+                        tensor_type,
+                        data_type: t.data_type(),
+                        dims: t.dims().to_vec(),
+                        quant: t.quant().clone(),
                     },
                 );
                 Ok(owned_i)

@@ -3,7 +3,10 @@
 use nxrt_ep_ops::one_hot_encoder::device::{NumericSpec, float32_truncation_bounds};
 use nxrt_ir::{DataType, Graph, Node};
 
-use super::{LoweredTensor, LoweredUnit, ml_scores::ScoreOps, require_static_dims};
+use super::{
+    LoweredTensor, LoweredUnit, QnnParamSpec, RuntimeCheck, ml_scores::ScoreOps,
+    require_static_dims,
+};
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
 use crate::ffi::{
@@ -23,11 +26,6 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     };
     let spec = NumericSpec::parse(node, graph.effective_opset(node).unwrap_or(0))
         .map_err(|error| unsupported(error.to_string()))?;
-    if spec.requires_status() {
-        return Err(unsupported(
-            "zeros=0 requires runtime reporting of unknown categories; use a provider that reports category errors".into(),
-        ));
-    }
     let ([Some(input)], [Some(output)]) = (node.inputs(), node.outputs()) else {
         return Err(unsupported("bind one input and one Float32 output".into()));
     };
@@ -165,8 +163,42 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         dims: output_dims,
         quant: QuantEncoding::None,
     };
-    let select = vec![matches, active, zero];
-    if output.dims() == [rows, width] {
+    let select = vec![matches, active, zero.clone()];
+    if spec.requires_status() {
+        let matrix = lower.internal_op(
+            "ElementWiseSelect",
+            select,
+            QNN_DATATYPE_FLOAT_32,
+            width,
+            Vec::new(),
+        );
+        let hits = lower.internal_op(
+            "ReduceMax",
+            vec![matrix.clone()],
+            QNN_DATATYPE_FLOAT_32,
+            1,
+            reduce_axis(1),
+        );
+        let missing = lower.compare("ElementWiseEqual", hits, zero.clone());
+        let one = lower.constant("unknown".into(), 1, [1.0]);
+        let flags = lower.internal_op(
+            "ElementWiseSelect",
+            vec![missing, one, zero],
+            QNN_DATATYPE_FLOAT_32,
+            1,
+            Vec::new(),
+        );
+        lower.emit(
+            "ReduceMax",
+            vec![flags],
+            LoweredTensor::RuntimeStatus {
+                node: node.id(),
+                check: RuntimeCheck::OneHotUnknown,
+            },
+            reduce_axis(0),
+        );
+        lower.emit("Reshape", vec![matrix], output, Vec::new());
+    } else if output.dims() == [rows, width] {
         lower.emit("ElementWiseSelect", select, output, Vec::new());
     } else {
         let matrix = lower.internal_op(
@@ -177,6 +209,20 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             Vec::new(),
         );
         lower.emit("Reshape", vec![matrix], output, Vec::new());
+    }
+
+    fn reduce_axis(axis: u32) -> Vec<QnnParamSpec> {
+        vec![
+            QnnParamSpec::TensorU32 {
+                name: "axes",
+                dims: vec![1],
+                values: vec![axis],
+            },
+            QnnParamSpec::ScalarBool {
+                name: "keep_dims",
+                value: true,
+            },
+        ]
     }
     Ok(LoweredUnit {
         consumed_nodes: vec![node.id()],

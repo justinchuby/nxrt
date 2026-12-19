@@ -34,10 +34,10 @@ use crate::ffi::{
     QNN_DATATYPE_UFIXED_POINT_4, QNN_DATATYPE_UFIXED_POINT_8, QNN_DATATYPE_UFIXED_POINT_16,
     QNN_DATATYPE_UINT_4, QNN_DATATYPE_UINT_8, QNN_DATATYPE_UINT_16, QNN_DATATYPE_UINT_32,
     QNN_DATATYPE_UINT_64, QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OPCONFIG_VERSION_1,
-    QNN_PARAMTYPE_SCALAR, QNN_PARAMTYPE_TENSOR, QNN_TENSOR_TYPE_NATIVE, QNN_TENSOR_TYPE_STATIC,
-    Qnn_DataType_t, Qnn_OpConfig_t, Qnn_OpConfig_t__bindgen_ty_1, Qnn_OpConfigV1_t, Qnn_Param_t,
-    Qnn_Param_t__bindgen_ty_1, Qnn_Scalar_t, Qnn_Tensor_t, qnn_scalar_bool, qnn_scalar_f32,
-    qnn_scalar_i32, qnn_scalar_u32, qnn_tensor_id,
+    QNN_PARAMTYPE_SCALAR, QNN_PARAMTYPE_TENSOR, QNN_TENSOR_TYPE_APP_READ, QNN_TENSOR_TYPE_NATIVE,
+    QNN_TENSOR_TYPE_STATIC, Qnn_DataType_t, Qnn_OpConfig_t, Qnn_OpConfig_t__bindgen_ty_1,
+    Qnn_OpConfigV1_t, Qnn_Param_t, Qnn_Param_t__bindgen_ty_1, Qnn_Scalar_t, Qnn_Tensor_t,
+    qnn_scalar_bool, qnn_scalar_f32, qnn_scalar_i32, qnn_scalar_u32, qnn_tensor_id,
 };
 use crate::runtime::QnnRuntime;
 use crate::shared_context::{OwnedQnnTensor, QuantEncoding};
@@ -91,6 +91,8 @@ pub enum LoweredTensor {
         dims: Vec<u32>,
         quant: QuantEncoding,
     },
+    /// Scalar Float32 status copied back from the QNN graph, not an ONNX output.
+    RuntimeStatus { node: NodeId, check: RuntimeCheck },
     /// Static weight or constant tensor (eligible for `QnnSharedContext` `WeightId` deduplication).
     StaticConstant {
         name: String,
@@ -107,6 +109,7 @@ impl LoweredTensor {
             Self::OnnxValue { data_type, .. }
             | Self::Internal { data_type, .. }
             | Self::StaticConstant { data_type, .. } => *data_type,
+            Self::RuntimeStatus { .. } => QNN_DATATYPE_FLOAT_32,
         }
     }
 
@@ -115,6 +118,7 @@ impl LoweredTensor {
             Self::OnnxValue { dims, .. }
             | Self::Internal { dims, .. }
             | Self::StaticConstant { dims, .. } => dims,
+            Self::RuntimeStatus { .. } => &[1, 1],
         }
     }
 
@@ -123,7 +127,46 @@ impl LoweredTensor {
             Self::OnnxValue { quant, .. }
             | Self::Internal { quant, .. }
             | Self::StaticConstant { quant, .. } => quant,
+            Self::RuntimeStatus { .. } => &QuantEncoding::None,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeCheck {
+    OneHotUnknown,
+}
+
+impl RuntimeCheck {
+    // The QNN context format retains tensor names but not custom output metadata.
+    const PREFIX: &str = "_nxrt_check_";
+
+    pub(crate) fn tensor_name(self, graph: &str, node: NodeId) -> String {
+        let tag = match self {
+            Self::OneHotUnknown => "v1_one_hot",
+        };
+        format!("{graph}{}{tag}_v{}", Self::PREFIX, node.0)
+    }
+
+    pub(crate) fn from_tensor_name(graph: &str, name: &str) -> Result<Option<Self>> {
+        let Some(tag) = name
+            .strip_prefix(graph)
+            .and_then(|suffix| suffix.strip_prefix(Self::PREFIX))
+        else {
+            return Ok(None);
+        };
+        if tag
+            .strip_prefix("v1_one_hot_v")
+            .is_some_and(|id| id.parse::<u32>().is_ok())
+        {
+            return Ok(Some(Self::OneHotUnknown));
+        }
+        Err(QnnError::InvalidConfig {
+            field: "graph.validation_output",
+            reason: format!(
+                "unknown QNN runtime check '{name}'; recompile graph '{graph}' with this nxrt version"
+            ),
+        })
     }
 }
 
@@ -708,6 +751,15 @@ pub fn validate_single_lowered_op(
                     *data_type,
                     dims,
                     quant,
+                    None,
+                ),
+                LoweredTensor::RuntimeStatus { .. } => OwnedQnnTensor::new(
+                    0,
+                    &format!("{}_{prefix}_{idx}", op.name),
+                    QNN_TENSOR_TYPE_APP_READ,
+                    t.data_type(),
+                    t.dims(),
+                    t.quant(),
                     None,
                 ),
                 LoweredTensor::StaticConstant {

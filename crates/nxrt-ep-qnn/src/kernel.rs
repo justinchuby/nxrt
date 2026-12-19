@@ -8,10 +8,11 @@ use nxrt_ep_api::{EpError, Kernel, TensorMut, TensorView};
 
 use crate::error::{QnnError, Result};
 use crate::ffi::{
-    QNN_SUCCESS, QNN_TENSOR_DATA_FORMAT_DENSE, QNN_TENSOR_TYPE_APP_READ, QNN_TENSOR_TYPE_APP_WRITE,
-    QNN_TENSORMEMTYPE_MEMHANDLE, Qnn_ClientBuffer_t, Qnn_GraphHandle_t, Qnn_Tensor_t,
-    Qnn_TensorV1_t, Qnn_TensorV1_t__bindgen_ty_1, qnn_tensor_from_v1,
+    QNN_DATATYPE_FLOAT_32, QNN_SUCCESS, QNN_TENSOR_DATA_FORMAT_DENSE, QNN_TENSOR_TYPE_APP_READ,
+    QNN_TENSOR_TYPE_APP_WRITE, QNN_TENSORMEMTYPE_MEMHANDLE, Qnn_ClientBuffer_t, Qnn_GraphHandle_t,
+    Qnn_Tensor_t, Qnn_TensorV1_t, Qnn_TensorV1_t__bindgen_ty_1, qnn_tensor_from_v1,
 };
+use crate::lowering::RuntimeCheck;
 use crate::rpcmem::RegisteredQnnMem;
 use crate::shared_context::{InlineIoQuant, IoTensorSpec, OwnedQnnTensor, QnnSharedContext};
 
@@ -140,6 +141,7 @@ struct CompiledGraphInner {
     output_names: Box<[CString]>,
     inputs: Vec<IoTensorSpec>,
     outputs: Vec<IoTensorSpec>,
+    checks: Vec<RuntimeCheck>,
     graph_name: String,
     graph_handle: Qnn_GraphHandle_t,
     shared_context: Arc<QnnSharedContext>,
@@ -199,6 +201,29 @@ impl QnnCompiledGraphKernel {
         inputs: Vec<IoTensorSpec>,
         outputs: Vec<IoTensorSpec>,
     ) -> Result<Self> {
+        let mut checks = Vec::new();
+        for spec in &outputs {
+            match RuntimeCheck::from_tensor_name(&graph_name, &spec.qnn_name)? {
+                Some(check)
+                    if spec.dims == [1, 1]
+                        && spec.data_type == QNN_DATATYPE_FLOAT_32
+                        && spec.byte_len == 4
+                        && spec.quant == crate::shared_context::QuantEncoding::None =>
+                {
+                    checks.push(check);
+                }
+                None if checks.is_empty() => {}
+                _ => {
+                    return Err(QnnError::InvalidConfig {
+                        field: "graph.validation_output",
+                        reason: format!(
+                            "invalid output '{}' in graph '{graph_name}'; recompile with scalar Float32 status outputs after model outputs",
+                            spec.qnn_name
+                        ),
+                    });
+                }
+            }
+        }
         let input_names = inputs
             .iter()
             .map(|spec| {
@@ -221,29 +246,32 @@ impl QnnCompiledGraphKernel {
             .into_boxed_slice();
 
         let prepared_raw = PreparedRawIo::new(&inputs, &outputs)?;
-        let zero_copy = try_setup_rpcmem_slots(&shared_context, &inputs, &outputs).map(
-            |(in_slots, out_slots)| {
-                let in_dims = inputs
-                    .iter()
-                    .map(|s| s.dims.clone().into_boxed_slice())
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice();
-                let out_dims = outputs
-                    .iter()
-                    .map(|s| s.dims.clone().into_boxed_slice())
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice();
-                std::sync::Mutex::new(ZeroCopyState {
-                    raw_inputs: Vec::with_capacity(inputs.len()),
-                    raw_outputs: Vec::with_capacity(outputs.len()),
-                    initialized: false,
-                    in_slots: in_slots.into_boxed_slice(),
-                    out_slots: out_slots.into_boxed_slice(),
-                    _in_dims: in_dims,
-                    _out_dims: out_dims,
-                })
-            },
-        );
+        let slots = if checks.is_empty() {
+            try_setup_rpcmem_slots(&shared_context, &inputs, &outputs)
+        } else {
+            None
+        };
+        let zero_copy = slots.map(|(in_slots, out_slots)| {
+            let in_dims = inputs
+                .iter()
+                .map(|s| s.dims.clone().into_boxed_slice())
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let out_dims = outputs
+                .iter()
+                .map(|s| s.dims.clone().into_boxed_slice())
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            std::sync::Mutex::new(ZeroCopyState {
+                raw_inputs: Vec::with_capacity(inputs.len()),
+                raw_outputs: Vec::with_capacity(outputs.len()),
+                initialized: false,
+                in_slots: in_slots.into_boxed_slice(),
+                out_slots: out_slots.into_boxed_slice(),
+                _in_dims: in_dims,
+                _out_dims: out_dims,
+            })
+        });
 
         Ok(Self {
             inner: Arc::new(CompiledGraphInner {
@@ -252,6 +280,7 @@ impl QnnCompiledGraphKernel {
                 graph_handle,
                 inputs,
                 outputs,
+                checks,
                 input_names,
                 output_names,
                 prepared_raw: std::sync::Mutex::new(prepared_raw),
@@ -272,14 +301,15 @@ impl QnnCompiledGraphKernel {
         &self.inner.inputs
     }
 
+    /// Full native graph output descriptors, including any private validation outputs.
     pub fn output_specs(&self) -> &[IoTensorSpec] {
         &self.inner.outputs
     }
 
-    /// Execute the compiled QNN graph directly on caller-provided host byte slices with
-    /// zero per-call heap allocations on steady-state calls.
+    /// Execute into the caller's model outputs, checking private validation scalars
+    /// when present. Graphs without runtime checks have no steady-state allocations.
     pub fn execute_raw(&self, inputs: &[&[u8]], outputs: &mut [&mut [u8]]) -> Result<()> {
-        let backend = self.inner.shared_context.backend();
+        let model_outputs = self.inner.outputs.len() - self.inner.checks.len();
         if inputs.len() != self.inner.inputs.len() {
             return Err(QnnError::InvalidConfig {
                 field: "inputs",
@@ -291,17 +321,52 @@ impl QnnCompiledGraphKernel {
                 ),
             });
         }
-        if outputs.len() != self.inner.outputs.len() {
+        if outputs.len() != model_outputs {
             return Err(QnnError::InvalidConfig {
                 field: "outputs",
                 reason: format!(
                     "QNN graph '{}' expected {} outputs, got {}",
                     self.inner.graph_name,
-                    self.inner.outputs.len(),
+                    model_outputs,
                     outputs.len()
                 ),
             });
         }
+        if self.inner.checks.is_empty() {
+            return self.execute_bound(inputs, outputs);
+        }
+        let mut flags = vec![f32::NAN.to_le_bytes(); self.inner.checks.len()];
+        let mut bound: Vec<&mut [u8]> = outputs
+            .iter_mut()
+            .map(|buffer| &mut **buffer)
+            .chain(flags.iter_mut().map(|flag| flag.as_mut_slice()))
+            .collect();
+        self.execute_bound(inputs, &mut bound)?;
+        for (index, (&kind, bytes)) in self.inner.checks.iter().zip(flags).enumerate() {
+            let flag = f32::from_le_bytes(bytes);
+            if flag == 0.0 {
+                continue;
+            }
+            let reason = match kind {
+                RuntimeCheck::OneHotUnknown if flag == 1.0 => {
+                    "OneHotEncoder zeros=0 received an unknown category; supply a category from the model's table or set zeros=1 to allow unknowns".into()
+                }
+                _ => format!(
+                    "backend returned invalid flag {flag:?}; check the QAIRT runtime and recompile the model"
+                ),
+            };
+            return Err(QnnError::RuntimeValidation {
+                backend: self.inner.shared_context.backend(),
+                graph: self.inner.graph_name.clone(),
+                check: self.inner.outputs[model_outputs + index].qnn_name.clone(),
+                reason,
+            });
+        }
+        Ok(())
+    }
+
+    fn execute_bound(&self, inputs: &[&[u8]], outputs: &mut [&mut [u8]]) -> Result<()> {
+        let backend = self.inner.shared_context.backend();
 
         for (spec, buf) in self.inner.inputs.iter().zip(inputs.iter()) {
             if buf.len() != spec.byte_len {

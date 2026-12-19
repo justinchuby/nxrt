@@ -2616,8 +2616,7 @@ mod tests {
         }
 
         for (config, zeros, reason) in [
-            (QnnConfig::gpu(), 0, "zeros=0 requires runtime reporting"),
-            (QnnConfig::htp(), 1, "requires Adreno"),
+            (QnnConfig::htp(), 0, "requires Adreno"),
             (
                 QnnConfig::gpu().with_gpu(|gpu| gpu.precision = GpuPrecision::Float16),
                 1,
@@ -2633,6 +2632,89 @@ mod tests {
                 .expect_err("QNN must decline unsupported one-hot contracts");
             assert!(error.to_string().contains(reason), "{error}");
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_one_hot_strict_categories_are_checked_inside_qnn_partitions() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 18);
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = add_val(&mut graph, "x", DataType::Int64, &[2]);
+        let encoded = add_val(&mut graph, "encoded", DataType::Float32, &[2, 3]);
+        let y = add_val(&mut graph, "y", DataType::Float32, &[2, 3]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "OneHotEncoder", vec![Some(x)], vec![encoded]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes.insert(
+            "cats_int64s".into(),
+            Attribute::Ints(vec![i64::MAX, i64::MIN, i64::MAX]),
+        );
+        node.attributes.insert("zeros".into(), Attribute::Int(0));
+        graph.insert_node(node);
+        add_op(&mut graph, "Relu", vec![Some(encoded)], vec![Some(y)]);
+        let valid = [i64::MIN, i64::MAX].map(i64::to_le_bytes).concat();
+        let unknown = [i64::MIN, i64::MAX - 1].map(i64::to_le_bytes).concat();
+        let expected = [0.0f32, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+        let shared = QnnSharedContext::new(Arc::clone(&runtime)).unwrap();
+        let mut session = InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                Arc::clone(&shared),
+                None,
+            )))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nodes = session.graph().nodes();
+        assert_eq!(
+            nodes.len(),
+            1,
+            "Relu must consume the internal one-hot tensor"
+        );
+        assert_eq!(
+            crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(QnnBackendKind::Gpu)
+        );
+        let ok = Tensor::from_raw(DataType::Int64, vec![2], &valid).unwrap();
+        let bad = Tensor::from_raw(DataType::Int64, vec![2], &unknown).unwrap();
+        let err = session.run(&[("x", &bad)]).unwrap_err().to_string();
+        assert!(
+            err.contains("zeros=0 received an unknown category"),
+            "{err}"
+        );
+        let outputs = session.run(&[("x", &ok)]).unwrap();
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].to_vec_f32(), expected);
+        assert_eq!(telemetry.lock().unwrap().graphs_executed, 2);
+
+        let parts = partition_graph(&shared, &graph, None, false).unwrap();
+        let kernel =
+            compile_partition(&shared, &graph, None, &parts[0], "strict_categories".into())
+                .unwrap();
+        assert_eq!(kernel.output_specs().len(), 2);
+        let context = shared.serialize_binary().unwrap();
+        let restored = QnnSharedContext::from_binary(runtime, &context).unwrap();
+        let kernel = QnnCompiledGraphKernel::new(
+            restored,
+            kernel.graph_name().into(),
+            kernel.input_specs().to_vec(),
+            kernel.output_specs().to_vec(),
+        )
+        .unwrap();
+        let mut output = [0; 24];
+        let err = kernel
+            .execute_raw(&[&unknown], &mut [&mut output])
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown category"), "{err}");
+        kernel.execute_raw(&[&valid], &mut [&mut output]).unwrap();
+        assert_eq!(output.as_slice(), expected.map(f32::to_le_bytes).concat());
     }
 
     #[test]

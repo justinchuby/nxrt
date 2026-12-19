@@ -138,6 +138,51 @@ fn ml_one_hot_converts_and_runs_without_host_fallback_on_adreno() {
 
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_one_hot_strict_categories_reject_unknown_values_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = add_val(&mut graph, "x", DataType::Float32, &[2]);
+    let y = add_val(&mut graph, "y", DataType::Float32, &[2, 2]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "OneHotEncoder", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes
+        .insert("cats_int64s".into(), Attribute::Ints(vec![-1, 0]));
+    node.attributes.insert("zeros".into(), Attribute::Int(0));
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        compiled_qnn_backend(session.graph().nodes().values().next().unwrap()),
+        Some(backend)
+    );
+    let unknown = Tensor::from_f32(&[2], &[-1.875, f32::NAN]).unwrap();
+    let error = session.run(&[("x", &unknown)]).unwrap_err().to_string();
+    assert!(
+        error.contains("zeros=0 received an unknown category"),
+        "{error}"
+    );
+    let known = Tensor::from_f32(&[2], &[-1.875, 0.75]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &known)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 0., 1.]
+    );
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
 fn ml_feature_vectorizer_converts_and_runs_without_host_fallback_on_adreno() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::{InferenceSession, Tensor};
