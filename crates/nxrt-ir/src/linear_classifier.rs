@@ -8,6 +8,25 @@ use crate::{
 pub const DOMAIN: &str = "ai.onnx.ml";
 pub const OP: &str = "LinearClassifier";
 
+/// Resolve the legacy two-label layout when no intercepts declare the score count.
+pub fn infer_binary_score_rows(coefficients: usize, features: usize) -> Result<usize, String> {
+    if features == 0 {
+        return Err(
+            "supply intercepts to disambiguate the score count for a zero-width binary input"
+                .into(),
+        );
+    }
+    if coefficients == features {
+        Ok(1)
+    } else if features.checked_mul(2) == Some(coefficients) {
+        Ok(2)
+    } else {
+        Err(format!(
+            "input has {features} features but coefficients has {coefficients} entries; supply one or two weight rows of length {features}"
+        ))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Labels<'a> {
     Ints(&'a [i64]),

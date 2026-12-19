@@ -1111,6 +1111,8 @@ rounding. Classifiers use Float32 projection, support Int64 and String labels,
 and select them from raw scores before post-transform. Drift also accepts
 little-endian Float64 `LinearClassifier` features and rounds them to Float32
 before projection; it does not apply that narrowing to Float64 regression.
+Drift also supports omitted classifier intercepts, resolving the binary
+one- versus two-score layout from the actual feature width.
 The legacy one-margin
 binary layout uses a zero label threshold and complementary scores (or sigmoid
 scores for `LOGISTIC`); native CPU rejects one-margin `PROBIT` rather than

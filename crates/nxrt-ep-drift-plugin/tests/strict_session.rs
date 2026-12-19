@@ -15290,7 +15290,7 @@ fn check_linear_classifier(
         (
             Tensor::from_raw(DataType::Int64, vec![1], &(1i64 << 40).to_le_bytes())?,
             vec![2.0f32.powi(-40)],
-            vec![0.0],
+            vec![],
             vec![label0, label1],
             "LOGISTIC",
             vec![label1],
@@ -15314,7 +15314,7 @@ fn check_linear_classifier(
         (
             Tensor::from_f32(&[2, 1], &[1.0, -1.0])?,
             vec![1.0, 1.0, -2.0],
-            vec![0.0, 0.0, 0.0],
+            vec![],
             vec![label0, label1, label2],
             "SOFTMAX",
             vec![label0, label2],
@@ -15372,6 +15372,62 @@ fn check_linear_classifier(
             x.dtype
         );
     }
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let features = graph.intern_symbol("features");
+    let x = graph.create_named_value(
+        "x",
+        DataType::Float32,
+        vec![Dim::Static(2), Dim::Symbolic(features)],
+    );
+    let y = graph.create_named_value("y", DataType::Int64, static_shape([2]));
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([2, 2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y, z]);
+    let mut node = Node::new(NodeId(0), "LinearClassifier", vec![Some(x)], vec![y, z]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes
+        .insert("coefficients".into(), Attribute::Floats(vec![1.0, -1.0]));
+    node.attributes.insert(
+        "classlabels_ints".into(),
+        Attribute::Ints(vec![label0, label1]),
+    );
+    graph.insert_node(node);
+    let mut session = build(graph)?;
+    for (width, values, labels, scores) in [
+        (
+            2,
+            &[2.0, 0.0, -1.0, 0.0][..],
+            [label1, label0],
+            [-1.0, 2.0, 2.0, -1.0],
+        ),
+        (
+            1,
+            &[2.0, -1.0][..],
+            [label0, label1],
+            [2.0, -2.0, -1.0, 1.0],
+        ),
+        (
+            2,
+            &[2.0, 0.0, -1.0, 0.0][..],
+            [label1, label0],
+            [-1.0, 2.0, 2.0, -1.0],
+        ),
+    ] {
+        let x = Tensor::from_f32(&[2, width], values)?;
+        let actual = session.run(&[("x", &x)])?;
+        assert_eq!(actual[0].to_vec_i64(), labels);
+        assert_eq!(actual[1].to_vec_f32(), scores);
+    }
+    let x = Tensor::from_f32(&[2, 3], &[0.0; 6])?;
+    let error = session
+        .run(&[("x", &x)])
+        .expect_err("ambiguous binary width");
+    assert!(
+        error.to_string().contains("one or two weight rows"),
+        "{error}"
+    );
     Ok(())
 }
 

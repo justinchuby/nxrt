@@ -38,12 +38,45 @@ fn error(detail: impl std::fmt::Display) -> EpError {
 struct ModelAttributes<'a> {
     coefficients: &'a [f32],
     intercepts: Option<&'a [f32]>,
-    features: usize,
-    targets: usize,
+    projection: Projection,
     labels: Option<&'a [i64]>,
     svm: Option<svm::Attributes<'a>>,
     svm_classifier: Option<svm_class::Attributes<'a>>,
     transform: regressor::Transform,
+}
+
+#[derive(Clone, Copy)]
+enum Projection {
+    Fixed { features: usize, targets: usize },
+    BinaryWithoutIntercepts { coefficients: usize },
+}
+
+impl Projection {
+    fn fixed_features(self) -> Option<usize> {
+        match self {
+            Self::Fixed { features, .. } => Some(features),
+            Self::BinaryWithoutIntercepts { .. } => None,
+        }
+    }
+
+    fn max_targets(self) -> usize {
+        match self {
+            Self::Fixed { targets, .. } => targets,
+            Self::BinaryWithoutIntercepts { .. } => 2,
+        }
+    }
+
+    fn resolve(self, width: usize) -> Result<usize> {
+        match self {
+            Self::Fixed { features, targets } if width == features => Ok(targets),
+            Self::Fixed { features, .. } => Err(error(format_args!(
+                "model requires {features} feature values per row, got {width}"
+            ))),
+            Self::BinaryWithoutIntercepts { coefficients } => {
+                classifier::infer_binary_score_rows(coefficients, width).map_err(error)
+            }
+        }
+    }
 }
 
 impl<'a> ModelAttributes<'a> {
@@ -60,14 +93,16 @@ impl<'a> ModelAttributes<'a> {
                     "LinearClassifier labels require a little-endian device host",
                 ));
             }
-            let (Some(intercepts), Some(features)) = (attrs.intercepts, attrs.features) else {
-                return Err(error("LinearClassifier requires one intercept per score"));
+            let projection = match (attrs.features, attrs.scored_classes) {
+                (Some(features), Some(targets)) => Projection::Fixed { features, targets },
+                _ => Projection::BinaryWithoutIntercepts {
+                    coefficients: attrs.coefficients.len(),
+                },
             };
             Self {
                 coefficients: attrs.coefficients,
-                intercepts: Some(intercepts),
-                features,
-                targets: intercepts.len(),
+                intercepts: attrs.intercepts,
+                projection,
                 labels: Some(labels),
                 svm: None,
                 svm_classifier: None,
@@ -95,8 +130,10 @@ impl<'a> ModelAttributes<'a> {
             Self {
                 coefficients: attrs.coefficients,
                 intercepts: None,
-                features: attrs.features,
-                targets: labels.len(),
+                projection: Projection::Fixed {
+                    features: attrs.features,
+                    targets: labels.len(),
+                },
                 labels: Some(labels),
                 transform: attrs.transform,
                 svm: None,
@@ -112,8 +149,10 @@ impl<'a> ModelAttributes<'a> {
             Self {
                 coefficients: attrs.coefficients,
                 intercepts: None,
-                features: attrs.features,
-                targets: 1,
+                projection: Projection::Fixed {
+                    features: attrs.features,
+                    targets: 1,
+                },
                 labels: None,
                 transform: attrs.transform,
                 svm: Some(attrs),
@@ -124,15 +163,17 @@ impl<'a> ModelAttributes<'a> {
             Self {
                 coefficients: attrs.coefficients,
                 intercepts: attrs.intercepts,
-                features: attrs.features,
-                targets: attrs.targets,
+                projection: Projection::Fixed {
+                    features: attrs.features,
+                    targets: attrs.targets,
+                },
                 labels: None,
                 transform: attrs.transform,
                 svm: None,
                 svm_classifier: None,
             }
         };
-        if model.targets > LIMIT
+        if model.projection.max_targets() > LIMIT
             || model.coefficients.len() > LIMIT
             || model.labels.is_some_and(|labels| labels.len() > LIMIT / 4)
         {
@@ -145,7 +186,10 @@ impl<'a> ModelAttributes<'a> {
 
     fn width(&self) -> usize {
         self.svm_classifier.as_ref().map_or_else(
-            || self.labels.map_or(self.targets, <[i64]>::len),
+            || {
+                self.labels
+                    .map_or(self.projection.max_targets(), <[i64]>::len)
+            },
             |model| model.score_count,
         )
     }
@@ -180,23 +224,43 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
             ));
         }
     };
-    if features.as_static().is_some_and(|n| n != attrs.features) {
-        return Err(error(format_args!(
-            "model requires {} feature values per row",
-            attrs.features
-        )));
+    let features = features
+        .as_static()
+        .or_else(|| attrs.projection.fixed_features());
+    if let Some(features) = features {
+        let targets = attrs.projection.resolve(features)?;
+        validate_linear_transform(
+            attrs.labels.is_some() && attrs.svm_classifier.is_none(),
+            targets,
+            attrs.transform as i32,
+        )?;
     }
     if let Some(rows) = rows {
-        validate_geometry(rows, attrs.features, attrs.width(), code)?;
+        if let Some(features) = features {
+            validate_geometry(rows, features, attrs.width(), code)?;
+            if let Some(svm) = attrs.svm_classifier.as_ref()
+                && svm.supports > 0
+            {
+                validate_geometry(rows, features, svm.supports.max(svm.rho.len()), code)?;
+            }
+            if let Some(svm) = attrs.svm.as_ref() {
+                validate_geometry(rows, features, svm.supports, code)?;
+            }
+        }
         validate_labels(rows, attrs.labels.is_some())?;
-        if let Some(svm) = attrs.svm_classifier.as_ref()
-            && svm.supports > 0
-        {
-            validate_geometry(rows, attrs.features, svm.supports.max(svm.rho.len()), code)?;
-        }
-        if let Some(svm) = attrs.svm.as_ref() {
-            validate_geometry(rows, attrs.features, svm.supports, code)?;
-        }
+    }
+    Ok(())
+}
+
+fn validate_linear_transform(
+    linear_classifier: bool,
+    targets: usize,
+    transform: i32,
+) -> Result<()> {
+    if linear_classifier && targets == 1 && transform == regressor::Transform::Probit as i32 {
+        return Err(error(
+            "one-margin PROBIT is undefined; supply two explicit score rows or select a compatible score transform",
+        ));
     }
     Ok(())
 }
@@ -230,8 +294,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
         float32_projection: node.op_type == classifier::OP,
         coefficients: attrs.coefficients.to_vec(),
         intercepts: attrs.intercepts.map(<[f32]>::to_vec),
-        features: attrs.features,
-        targets: attrs.targets,
+        projection: attrs.projection,
         labels: attrs.labels.map(<[i64]>::to_vec),
         svm_classifier: attrs
             .svm_classifier
@@ -294,14 +357,21 @@ struct LinearModel {
     float32_projection: bool,
     coefficients: Vec<f32>,
     intercepts: Option<Vec<f32>>,
-    features: usize,
-    targets: usize,
+    projection: Projection,
     labels: Option<Vec<i64>>,
     svm: Option<SvmModel>,
     svm_classifier: Option<SvmClassifierModel>,
     transform: i32,
     backend: Arc<Backend>,
-    cache: Mutex<Option<((i32, i32), DeviceGraph)>>,
+    cache: Mutex<Option<(Geometry, DeviceGraph)>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Geometry {
+    rows: i32,
+    features: i32,
+    targets: i32,
+    storage: i32,
 }
 
 impl Kernel for LinearModel {
@@ -315,7 +385,11 @@ impl Kernel for LinearModel {
             _ => return Err(error("bind the model's label and prediction outputs")),
         };
         let width = self.svm_classifier.as_ref().map_or_else(
-            || self.labels.as_ref().map_or(self.targets, Vec::len),
+            || {
+                self.labels
+                    .as_ref()
+                    .map_or(self.projection.max_targets(), Vec::len)
+            },
             |model| model.scores,
         );
         let code = storage(input.dtype, self.float32_projection)?;
@@ -328,8 +402,13 @@ impl Kernel for LinearModel {
                 ));
             }
         };
-        if features != self.features
-            || output.shape != [rows, width]
+        let targets = self.projection.resolve(features)?;
+        validate_linear_transform(
+            self.labels.is_some() && self.svm_classifier.is_none(),
+            targets,
+            self.transform,
+        )?;
+        if output.shape != [rows, width]
             || output.dtype != DataType::Float32
             || input.is_absent()
             || output.is_absent()
@@ -339,8 +418,7 @@ impl Kernel for LinearModel {
             || !output.device.is_host_accessible()
         {
             return Err(error(format_args!(
-                "bind a dense host input with {} feature values per row and FP32 output [{rows},{}]",
-                self.features, width,
+                "bind a dense host input with {features} feature values per row and FP32 output [{rows},{width}]",
             )));
         }
         let count = input.validate()?;
@@ -378,7 +456,12 @@ impl Kernel for LinearModel {
             unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), input.byte_size()) }
         };
         let source = WordInput::new(bytes);
-        let key = (rows as i32, code);
+        let key = Geometry {
+            rows: rows as i32,
+            features: features as i32,
+            targets: targets as i32,
+            storage: code,
+        };
         let mut error_buffer = [0; 1024];
         let mut cache = self
             .cache
@@ -387,7 +470,7 @@ impl Kernel for LinearModel {
         let graph = match cache.as_ref() {
             Some((cached, graph)) if *cached == key => graph,
             _ => {
-                let handle = self.compile(key.0, key.1)?;
+                let handle = self.compile(key)?;
                 &cache
                     .insert((
                         key,
@@ -477,9 +560,14 @@ const BINARY_FINISH: &str = r#"
 "#;
 
 impl LinearModel {
-    fn compile(&self, rows: i32, storage: i32) -> Result<crate::drift::HostExecutable> {
+    fn compile(&self, geometry: Geometry) -> Result<crate::drift::HostExecutable> {
+        let Geometry {
+            rows,
+            features,
+            targets,
+            storage,
+        } = geometry;
         let mut builder = Builder::new(&self.backend.builder_api)?;
-        let features = self.features as i32;
         let input = if features == 0 {
             builder.float_input([1; 4])?
         } else {
@@ -487,7 +575,7 @@ impl LinearModel {
         };
         if let (Some(svm), Some(labels)) = (&self.svm_classifier, &self.labels) {
             let (chosen, scores) =
-                self.compile_svm_classifier(&mut builder, input, rows, svm, labels)?;
+                self.compile_svm_classifier(&mut builder, input, rows, features, svm, labels)?;
             return builder.finish(&[chosen, scores]);
         }
         if let Some(svm) = &self.svm {
@@ -529,7 +617,6 @@ impl LinearModel {
             };
             return builder.finish(&[scores]);
         }
-        let targets = self.targets as i32;
         let raw = project(
             &mut builder,
             input,
@@ -557,11 +644,11 @@ impl LinearModel {
         builder: &mut Builder<'_>,
         input: Value,
         rows: i32,
+        features: i32,
         svm: &SvmClassifierModel,
         labels: &[i64],
     ) -> Result<(Value, Value)> {
         let classes = labels.len() as i32;
-        let features = self.features as i32;
         if svm.supports == 0 {
             let biases = vec![svm.rho[0]; labels.len()];
             let raw = project(

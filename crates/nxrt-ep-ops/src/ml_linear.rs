@@ -105,25 +105,9 @@ impl Layout {
             }
             // With two labels and no intercepts, the weight rows distinguish a
             // single binary margin from two independent class scores.
-            ScoreRows::Binary { coefficients } if features != 0 => {
-                if coefficients == features {
-                    1
-                } else if features.checked_mul(2) == Some(coefficients) {
-                    2
-                } else {
-                    return Err(invalid(
-                        self.op,
-                        format_args!(
-                            "input has {features} features but coefficients has {coefficients} entries; supply one or two weight rows of length {features}"
-                        ),
-                    ));
-                }
-            }
-            ScoreRows::Binary { .. } => {
-                return Err(invalid(
-                    self.op,
-                    "supply intercepts to disambiguate the score count for a zero-width binary input",
-                ));
+            ScoreRows::Binary { coefficients } => {
+                classifier::infer_binary_score_rows(coefficients, features)
+                    .map_err(|detail| invalid(self.op, detail))?
             }
         };
         self.validate_transform(scored)?;

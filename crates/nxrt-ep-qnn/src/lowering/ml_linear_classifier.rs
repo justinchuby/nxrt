@@ -76,13 +76,12 @@ impl<'a> Classification<'a> {
             })
         } else {
             let attrs = linear_classifier::Attributes::parse(node)?;
-            let scored = attrs.scored_classes.unwrap_or(
-                if attrs.classes() == 2 && attrs.coefficients.len() == width {
-                    1
-                } else {
-                    attrs.classes()
-                },
-            );
+            let scored = match attrs.scored_classes {
+                Some(scored) => scored,
+                None => {
+                    linear_classifier::infer_binary_score_rows(attrs.coefficients.len(), width)?
+                }
+            };
             if scored == 1 && matches!(attrs.transform, Transform::Probit) {
                 return Err("one-margin PROBIT is undefined; supply two explicit score rows or select a compatible score transform".into());
             }
