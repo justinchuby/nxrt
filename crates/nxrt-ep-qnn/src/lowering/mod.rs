@@ -1334,6 +1334,17 @@ pub fn lower_standard_node(
             vec![make_tensor(req_input(0)?)?],
             vec![make_tensor(req_output(0)?)?],
         ),
+        "Log" => {
+            let x = make_tensor(req_input(0)?)?;
+            let y = make_tensor(req_output(0)?)?;
+            if !matches!(x.data_type(), QNN_DATATYPE_FLOAT_32 | QNN_DATATYPE_FLOAT_16)
+                || x.data_type() != y.data_type()
+                || x.dims() != y.dims()
+            {
+                return Err(unsupported("Log requires matching Float32 or Float16 input and output tensors; insert an explicit Cast or choose another provider".into()));
+            }
+            single_op("ElementWiseLog", Vec::new(), vec![x], vec![y])
+        }
         "Neg" => single_op(
             "ElementWiseNeg",
             Vec::new(),

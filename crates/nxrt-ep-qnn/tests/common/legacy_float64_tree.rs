@@ -7,21 +7,23 @@ pub enum LegacyScores {
     Softmax,
     Logistic,
     SoftmaxZero,
+    Probit,
 }
 
 impl LegacyScores {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Average,
         Self::Softmax,
         Self::Logistic,
         Self::SoftmaxZero,
+        Self::Probit,
     ];
 }
 
 pub fn legacy_float64_tree(scores: LegacyScores) -> (Graph, Tensor, Vec<f32>) {
     let targets = match scores {
         LegacyScores::Average => 1,
-        LegacyScores::Softmax | LegacyScores::Logistic => 2,
+        LegacyScores::Softmax | LegacyScores::Logistic | LegacyScores::Probit => 2,
         LegacyScores::SoftmaxZero => 3,
     };
     let threshold = 1.0f64.next_up();
@@ -83,6 +85,14 @@ pub fn legacy_float64_tree(scores: LegacyScores) -> (Graph, Tensor, Vec<f32>) {
                     0.0,
                     1.0,
                 ],
+            )
+        } else if matches!(scores, LegacyScores::Probit) {
+            tree.attributes
+                .insert("post_transform".into(), Attribute::String("PROBIT".into()));
+            (
+                vec![f64::from(0.5f32.next_up()), 0.25, 0.5, 0.75, 0.0, 0.0],
+                vec![],
+                vec![0.0, -0.674_574_2, 0.0, 0.674_574_2, 0.0, -0.674_574_2],
             )
         } else {
             let large = f64::from(1u32 << 24);
@@ -159,6 +169,7 @@ pub fn check_scores(scores: LegacyScores, output: &Tensor, expected: &[f32]) {
     let tolerance = match scores {
         LegacyScores::Average => 0,
         LegacyScores::Softmax | LegacyScores::Logistic | LegacyScores::SoftmaxZero => 2,
+        LegacyScores::Probit => 8,
     };
     for (got, &want) in output.to_vec_f32().into_iter().zip(expected) {
         let tolerance = if want == 0.0 || want == 1.0 {
