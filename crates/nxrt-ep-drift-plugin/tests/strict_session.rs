@@ -20448,6 +20448,26 @@ fn strict_ml_tree_float64_softmax_keeps_logits_cutoff_and_tails_wide() -> anyhow
     check_float64_tree_transform(3, &[[1.0, f64::NAN], [f64::NAN, f64::INFINITY]])
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_float64_probit_preserves_center_tails_and_endpoints() -> anyhow::Result<()> {
+    check_float64_tree_transform(
+        4,
+        &[
+            [0.5f64.next_down(), 0.5f64.next_up()],
+            [1.0e-300, f64::from_bits(1)],
+            [1.0f64.next_down(), 1.0],
+            [0.0, -0.0],
+            [-0.5, 1.5],
+            [f64::NAN, f64::INFINITY],
+            [0.495, 0.505],
+            [0.1249, 0.875],
+            [0.25, 0.75],
+            [0.5, 2.0f64.powi(-45)],
+        ],
+    )
+}
+
 fn check_float64_tree_transform(transform: i64, raw_scores: &[[f64; 2]]) -> anyhow::Result<()> {
     let build = strict_test_builder_with_ml_conversion(true)?;
     let targets = raw_scores.len();
@@ -20529,7 +20549,7 @@ fn check_float64_tree_transform(transform: i64, raw_scores: &[[f64; 2]]) -> anyh
         assert!(
             if expected.is_nan() {
                 actual.is_nan()
-            } else if expected == 0.0 || expected == 1.0 {
+            } else if !expected.is_finite() || expected == 0.0 || expected == 1.0 {
                 actual.to_bits() == expected.to_bits()
             } else {
                 actual.to_bits().abs_diff(expected.to_bits()) <= 5

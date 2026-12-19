@@ -137,6 +137,9 @@ pub(crate) const ADD_BINARY64: &str = include_str!("add_binary64.ucl");
 // Divide `words.xy` by `divisor.xy`, rounding back into `words.xy`.
 pub(crate) const DIVIDE_BINARY64: &str = include_str!("divide_binary64.ucl");
 
+// Square root of a nonnegative binary64 value or NaN in `words.xy`.
+pub(crate) const SQRT_BINARY64: &str = include_str!("sqrt_binary64.ucl");
+
 // Widen the binary32 bit pattern `float_bits` into `b_words.xy`.
 pub(crate) const F32_BITS_TO_F64_WORDS: &str = include_str!("widen_binary32.ucl");
 

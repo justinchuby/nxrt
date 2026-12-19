@@ -1292,11 +1292,12 @@ without narrowing the intermediates. Mock execution does not establish
 hardware parity.
 The tree execution profiles above accept `LOGISTIC` and `SOFTMAX` after
 aggregation. `SOFTMAX` normalizes across targets independently for each sample.
-CPU, CUDA, ROCm, Drift (FP32), ANE, and QNN also support `PROBIT` using the portable
+CPU, CUDA, ROCm, Drift, ANE, and QNN also support `PROBIT` using the portable
 inverse-normal approximation. It returns negative/positive infinity at
 probabilities 0/1 and NaN outside `[0, 1]`. ANE and QNN lower the calculation to
 native arithmetic, comparisons, and selections; their Float16 form keeps small
-nonzero quantiles near probability 0.5.
+nonzero quantiles near probability 0.5. Drift's Float64 path also preserves
+quantiles for probabilities adjacent to 0.5 and in the binary64 tails.
 CPU, CUDA, ROCm, Drift, QNN, and ANE also accept
 native `SOFTMAX_ZERO`. It excludes scores with magnitude at most `1e-7` from
 normalization, returns zero for masked scores in a valid row, and returns NaNs

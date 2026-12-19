@@ -6,6 +6,12 @@ use crate::region::word_cast_shader::{
     ADD_BINARY64, DIVIDE_BINARY64, F32_BITS_TO_F64_WORDS, F64_WORDS_TO_F32_BITS, MULTIPLY_BINARY64,
 };
 
+mod probit;
+pub(crate) use probit::in_place as probit_in_place;
+
+const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
+const LN2_LO: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
+
 pub(crate) const PREDICATES: &str = r#"
 #define NXRT_F64_MAG_HI(a) ((a).y & 0x7fffffff)
 #define NXRT_F64_LOW(a) ucl::Reinterpret<int, uint>((a).x)
@@ -43,6 +49,20 @@ fn multiply(output: &str, lhs: &str, rhs: &str) -> String {
     format!("{{ int4 words = {lhs}; int4 factor = {rhs}; {MULTIPLY_BINARY64}\n{output} = words; }}")
 }
 
+fn divide(output: &str, numerator: &str, denominator: &str) -> String {
+    format!(
+        "{{ int4 words = {numerator}; int4 divisor = {denominator}; {DIVIDE_BINARY64}\n{output} = words; }}"
+    )
+}
+
+fn subtract(output: &str, a: &str, b: &str) -> String {
+    add(
+        output,
+        a,
+        &format!("ucl::Init<int4>({b}.x, {b}.y ^ ucl::Reinterpret<uint, int>(0x80000000u), 0, 0)"),
+    )
+}
+
 fn exp_negative_magnitude() -> String {
     const ORDER: usize = 16;
     let coefficients: Vec<_> = (0..=ORDER)
@@ -53,8 +73,8 @@ fn exp_negative_magnitude() -> String {
         .collect();
     // The high part has enough trailing zero bits for exact multiplication by
     // the small integer exponent. The low part restores the reduction's precision.
-    let ln2_hi = words(f64::from_bits(0x3fe6_2e42_fee0_0000));
-    let ln2_lo = words(f64::from_bits(0x3dea_39ef_3579_3c76));
+    let ln2_hi = words(LN2_HI);
+    let ln2_lo = words(LN2_LO);
     let scale_hi = "ucl::Init<int4>(0, (1023 - min(k, 1022)) << 20, 0, 0)";
     let scale_lo = "ucl::Init<int4>(0, (1023 - max(0, k - 1022)) << 20, 0, 0)";
     format!(

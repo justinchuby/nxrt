@@ -12,10 +12,10 @@ pub(super) fn shader(
     transform: PostTransform,
 ) -> String {
     let add = ADD_BINARY64.lines().collect::<Vec<_>>().join(" \\\n");
-    let transform = if transform == PostTransform::Logistic {
-        crate::score_shader::wide::logistic_in_place("result")
-    } else {
-        String::new()
+    let transform = match transform {
+        PostTransform::Logistic => crate::score_shader::wide::logistic_in_place("result"),
+        PostTransform::Probit => crate::score_shader::wide::probit_in_place("result"),
+        _ => String::new(),
     };
     format!(
         r#"

@@ -28,16 +28,7 @@ fn parse(node: &Node, opset: u64) -> Result<DeviceForest> {
             "use the standard ML TreeEnsemble at opset 5 on a little-endian host",
         ));
     }
-    let forest = DeviceForest::parse(node)?;
-    if forest.geometry().dtype() == DataType::Float64
-        && forest.post_transform() == PostTransform::Probit
-    {
-        return Err(error(format!(
-            "Float64 score transform {:?} needs a provider with wide nonlinear arithmetic",
-            forest.post_transform()
-        )));
-    }
-    forest.prescale_exact_average()
+    DeviceForest::parse(node)?.prescale_exact_average()
 }
 
 fn extent(count: usize) -> Result<i32> {
