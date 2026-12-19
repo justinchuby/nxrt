@@ -6,17 +6,23 @@ pub enum LegacyScores {
     Average,
     Softmax,
     Logistic,
+    SoftmaxZero,
 }
 
 impl LegacyScores {
-    pub const ALL: [Self; 3] = [Self::Average, Self::Softmax, Self::Logistic];
+    pub const ALL: [Self; 4] = [
+        Self::Average,
+        Self::Softmax,
+        Self::Logistic,
+        Self::SoftmaxZero,
+    ];
 }
 
 pub fn legacy_float64_tree(scores: LegacyScores) -> (Graph, Tensor, Vec<f32>) {
-    let targets = if matches!(scores, LegacyScores::Average) {
-        1
-    } else {
-        2
+    let targets = match scores {
+        LegacyScores::Average => 1,
+        LegacyScores::Softmax | LegacyScores::Logistic => 2,
+        LegacyScores::SoftmaxZero => 3,
     };
     let threshold = 1.0f64.next_up();
     let mut graph = Graph::new();
@@ -38,7 +44,7 @@ pub fn legacy_float64_tree(scores: LegacyScores) -> (Graph, Tensor, Vec<f32>) {
     ] {
         tree.attributes.insert(name.into(), Attribute::Ints(data));
     }
-    let (weights, base, expected) = if targets == 2 {
+    let (weights, base, expected) = if targets > 1 {
         tree.attributes.extend([
             (
                 "target_treeids".into(),
@@ -60,7 +66,7 @@ pub fn legacy_float64_tree(scores: LegacyScores) -> (Graph, Tensor, Vec<f32>) {
                 vec![0.0, 0.5],
                 vec![0.5, 0.5, p, 1.0 - p, 0.5, 0.5],
             )
-        } else {
+        } else if matches!(scores, LegacyScores::Logistic) {
             let large = (1_u64 << 25) as f64;
             tree.attributes.insert(
                 "post_transform".into(),
@@ -77,6 +83,18 @@ pub fn legacy_float64_tree(scores: LegacyScores) -> (Graph, Tensor, Vec<f32>) {
                     0.0,
                     1.0,
                 ],
+            )
+        } else {
+            let large = f64::from(1u32 << 24);
+            let p = 1.0 / (1.0 + 1.125f32.exp());
+            tree.attributes.insert(
+                "post_transform".into(),
+                Attribute::String("SOFTMAX_ZERO".into()),
+            );
+            (
+                vec![large, large + 1.0, 16.0, 17.125, 0.0, 0.0],
+                vec![],
+                vec![0.5, 0.5, 0.0, p, 1.0 - p, 0.0, 0.5, 0.5, 0.0],
             )
         }
     } else {
@@ -100,6 +118,9 @@ pub fn legacy_float64_tree(scores: LegacyScores) -> (Graph, Tensor, Vec<f32>) {
         ("target_weights_as_tensor", &weights),
         ("base_values_as_tensor", &base),
     ] {
+        if values.is_empty() {
+            continue;
+        }
         tree.attributes.insert(
             name.into(),
             Attribute::Tensor(TensorData::from_raw(
@@ -137,7 +158,7 @@ pub fn check_scores(scores: LegacyScores, output: &Tensor, expected: &[f32]) {
     assert_eq!(output.shape, [3, expected.len() / 3]);
     let tolerance = match scores {
         LegacyScores::Average => 0,
-        LegacyScores::Softmax | LegacyScores::Logistic => 2,
+        LegacyScores::Softmax | LegacyScores::Logistic | LegacyScores::SoftmaxZero => 2,
     };
     for (got, &want) in output.to_vec_f32().into_iter().zip(expected) {
         let tolerance = if want == 0.0 || want == 1.0 {

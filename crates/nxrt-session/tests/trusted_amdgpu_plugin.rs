@@ -916,31 +916,44 @@ fn ml_fp64_legacy_score_transforms_convert_and_run_without_host_fallback_on_rocm
     let high = (1_u64 << 53) as f64;
     let large = (1_u64 << 25) as f64;
     let p = 1.0 / (1.0 + 2.5f32.exp());
+    let masked_p = 1.0 / (1.0 + 1.125f32.exp());
     for (transform, weights, base, expected) in [
         (
             "SOFTMAX",
             [high, high.next_up(), 0.0, 2.0],
-            [0.0, 0.5],
-            [0.5, 0.5, p, 1.0 - p],
+            Some([0.0, 0.5]),
+            vec![0.5, 0.5, p, 1.0 - p],
         ),
         (
             "LOGISTIC",
             [large, -large, large + 31.0, -large - 28.0],
-            [-large - 32.0, large + 30.0],
-            [
+            Some([-large - 32.0, large + 30.0]),
+            vec![
                 0.0,
                 1.0,
                 1.0 - 1.0 / (1.0 + (-1.0f32).exp()),
                 1.0 / (1.0 + (-2.0f32).exp()),
             ],
         ),
+        (
+            "SOFTMAX_ZERO",
+            [large, large + 1.0, 16.0, 17.125],
+            None,
+            vec![0.5, 0.5, 0.0, masked_p, 1.0 - masked_p, 0.0],
+        ),
     ] {
         let mut graph = graph.clone();
         let mut tree = tree.clone();
-        for (key, values) in [
-            ("target_weights_as_tensor", weights.as_slice()),
-            ("base_values_as_tensor", base.as_slice()),
-        ] {
+        let targets = expected.len() / 2;
+        graph.value_mut(y).set_shape(static_shape([2, targets]));
+        tree.attributes
+            .insert("n_targets".into(), Attribute::Int(targets as i64));
+        for (key, values) in std::iter::once(("target_weights_as_tensor", weights.as_slice()))
+            .chain(
+                base.as_ref()
+                    .map(|base| ("base_values_as_tensor", base.as_slice())),
+            )
+        {
             tree.attributes.insert(
                 key.into(),
                 Attribute::Tensor(nxrt_ir::TensorData::from_raw(
@@ -979,9 +992,12 @@ fn ml_fp64_legacy_score_transforms_convert_and_run_without_host_fallback_on_rocm
         )?;
         let result = session.run(&[("x", &x)])?;
         let scores = result[0].to_vec_f32();
-        assert_eq!(result[0].shape, [2, 2]);
-        assert_eq!(&scores[..2], &expected[..2], "{transform}");
-        for (&actual, want) in scores[2..].iter().zip(expected[2..].iter().copied()) {
+        assert_eq!(result[0].shape, [2, targets]);
+        assert_eq!(&scores[..targets], &expected[..targets], "{transform}");
+        for (&actual, want) in scores[targets..]
+            .iter()
+            .zip(expected[targets..].iter().copied())
+        {
             assert!(
                 (actual - want).abs() <= 1e-6,
                 "{transform}: {actual} != {want}"

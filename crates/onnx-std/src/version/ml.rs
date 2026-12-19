@@ -85,7 +85,11 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
                 }),
                 None,
             ),
-            Some("SOFTMAX_ZERO") if targets > 1 => (3, None, Some(ScoreRangeProof::SoftmaxZero)),
+            Some("SOFTMAX_ZERO") if targets > 1 => (
+                3,
+                (precision == TreePrecision::Float64).then_some(RegressorTransform::MaskedSoftmax),
+                Some(ScoreRangeProof::SoftmaxZero),
+            ),
             Some("PROBIT") => (4, None, Some(ScoreRangeProof::Probit)),
             _ => return Err(
                 "TreeEnsembleRegressor conversion supports NONE, proven PROBIT, and multi-target LOGISTIC, SOFTMAX, or proven SOFTMAX_ZERO; retain ML opset 3 for other legacy transform profiles".into(),
@@ -109,7 +113,7 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
     };
     let wide_post_transform = precision == TreePrecision::Float64 && standard_transform.is_some();
     if precision == TreePrecision::Float64 && native_transform != 0 && !wide_post_transform {
-        return Err("Float64 TreeEnsembleRegressor conversion supports NONE and multi-target LOGISTIC or SOFTMAX; retain ML opset 3 when a legacy score transform's rounding cannot be preserved".into());
+        return Err("Float64 TreeEnsembleRegressor conversion supports NONE, multi-target LOGISTIC or SOFTMAX, and proven SOFTMAX_ZERO; retain ML opset 3 when a legacy score transform's rounding cannot be preserved".into());
     }
     let base = if node.attr("base_values").is_some() || node.attr("base_values_as_tensor").is_some()
     {
@@ -217,17 +221,39 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
 #[derive(Clone, Copy)]
 enum RegressorTransform {
     Softmax,
+    MaskedSoftmax,
     Sigmoid,
     LegacyLogistic,
 }
 
+const LEGACY_SOFTMAX_ZERO_CUTOFF: f32 = 1e-7;
+
 impl RegressorTransform {
     fn append(self, graph: &mut Graph, score: ValueId, output: ValueId, nodes: &mut Vec<Node>) {
         match self {
-            Self::Softmax => {
-                let mut softmax = Node::new(NodeId(0), "Softmax", vec![Some(score)], vec![output]);
-                softmax.attributes.insert("axis".into(), Attribute::Int(1));
-                nodes.push(softmax);
+            Self::Softmax => nodes.push(axis_one_softmax(score, output)),
+            Self::MaskedSoftmax => {
+                let cutoff =
+                    initializer(graph, f32_tensor(vec![1], vec![LEGACY_SOFTMAX_ZERO_CUTOFF]));
+                let excluded = initializer(graph, f32_tensor(vec![1], vec![f32::NEG_INFINITY]));
+                let magnitude = typed_like(graph, score, DataType::Float32);
+                let active = typed_like(graph, score, DataType::Bool);
+                let logits = typed_like(graph, score, DataType::Float32);
+                // The range proof excludes small nonzero votes and guarantees
+                // a positive active score, so masking exact zeros preserves the
+                // legacy denominator and avoids the all-masked case.
+                for (op, inputs, out) in [
+                    ("Abs", vec![Some(score)], magnitude),
+                    ("Less", vec![Some(cutoff), Some(magnitude)], active),
+                    (
+                        "Where",
+                        vec![Some(active), Some(score), Some(excluded)],
+                        logits,
+                    ),
+                ] {
+                    nodes.push(Node::new(NodeId(0), op, inputs, vec![out]));
+                }
+                nodes.push(axis_one_softmax(logits, output));
             }
             Self::Sigmoid => nodes.push(Node::new(
                 NodeId(0),
@@ -260,6 +286,12 @@ impl RegressorTransform {
             }
         }
     }
+}
+
+fn axis_one_softmax(input: ValueId, output: ValueId) -> Node {
+    let mut node = Node::new(NodeId(0), "Softmax", vec![Some(input)], vec![output]);
+    node.attributes.insert("axis".into(), Attribute::Int(1));
+    node
 }
 
 fn typed_like(graph: &mut Graph, input: ValueId, dtype: DataType) -> ValueId {
@@ -944,7 +976,7 @@ fn validate_score_ranges(
                 }
             }
             ScoreRangeProof::SoftmaxZero => {
-                let cutoff = f64::from(1e-7f32);
+                let cutoff = f64::from(LEGACY_SOFTMAX_ZERO_CUTOFF);
                 if low > cutoff {
                     definitely_positive = true;
                 } else if high >= -cutoff {

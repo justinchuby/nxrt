@@ -736,6 +736,52 @@ fn float64_legacy_softmax_casts_after_aggregation_and_preserves_base_coverage() 
 }
 
 #[test]
+fn float64_legacy_softmax_zero_masks_exact_zeros_after_cast() {
+    for (weights, accepted) in [
+        ([3.0, -2.0, 4.0, -1.0], true),
+        ([3.0, 1e-8, 4.0, -1.0], false),
+        ([-3.0, -2.0, -4.0, -1.0], false),
+    ] {
+        let (mut graph, tree) = float64_legacy_regressor(3, [0, 1, 0, 1], weights);
+        attr(
+            &mut graph,
+            tree,
+            "post_transform",
+            Attribute::String("SOFTMAX_ZERO".into()),
+        );
+        let converted =
+            VersionConverter::new().convert_domain_copy(&Model::new(graph), OpsetDomain::Ml, 5);
+        if !accepted {
+            let error = converted
+                .err()
+                .expect("unsafe normalization must not convert")
+                .to_string();
+            assert!(
+                error.contains("near-zero interval") || error.contains("provably positive"),
+                "{error}"
+            );
+            continue;
+        }
+        let graph = converted.unwrap().graph;
+        let cast = find(&graph, "Cast");
+        let abs = find(&graph, "Abs");
+        let select = find(&graph, "Where");
+        let softmax = find(&graph, "Softmax");
+        assert_eq!(
+            graph.value(cast.inputs()[0].unwrap()).dtype(),
+            DataType::Float64
+        );
+        assert_eq!(
+            graph.value(cast.outputs()[0].unwrap()).dtype(),
+            DataType::Float32
+        );
+        assert_eq!(abs.inputs(), cast.outputs());
+        assert_eq!(select.inputs()[1], cast.outputs()[0]);
+        assert_eq!(softmax.inputs(), select.outputs());
+    }
+}
+
+#[test]
 fn float64_legacy_logistic_uses_float32_complement_for_negative_scores() {
     let (mut graph, tree) = float64_legacy_regressor(2, [0, 1, 0, 1], [-30.0, 30.0, -1.0, 2.0]);
     attr(
