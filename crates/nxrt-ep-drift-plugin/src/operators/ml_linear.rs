@@ -199,47 +199,20 @@ impl<'a> ModelAttributes<'a> {
             |model| model.score_count,
         )
     }
-
-    fn f64_features(&self) -> F64Features {
-        if self.labels.is_none() {
-            let supported = self.svm.as_ref().is_none_or(|model| {
-                model.supports == 0
-                    || matches!(model.kind, svm::KernelKind::Linear | svm::KernelKind::Rbf)
-            });
-            if supported {
-                F64Features::WideProjection
-            } else {
-                F64Features::UnsupportedRegression
-            }
-        } else {
-            F64Features::RoundBeforeProjection
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum F64Features {
-    RoundBeforeProjection,
-    WideProjection,
-    UnsupportedRegression,
 }
 
 const F64_PROJECTION: i32 = 4;
 
-fn storage(dtype: DataType, f64_features: F64Features) -> Result<i32> {
+fn storage(dtype: DataType, classifier: bool) -> Result<i32> {
     match dtype {
         DataType::Float32 => Ok(0),
         DataType::Int32 => Ok(1),
         DataType::Int64 if cfg!(target_endian = "little") => Ok(2),
-        DataType::Float64 if cfg!(target_endian = "little") => match f64_features {
-            F64Features::RoundBeforeProjection => Ok(3),
-            F64Features::WideProjection => Ok(F64_PROJECTION),
-            F64Features::UnsupportedRegression => Err(error(
-                "FP64 SVM regression supports LINEAR and RBF; use a provider preserving FP64 for other support kernels",
-            )),
-        },
+        DataType::Float64 if cfg!(target_endian = "little") => {
+            Ok(if classifier { 3 } else { F64_PROJECTION })
+        }
         _ => Err(error(format_args!(
-            "requires FP32, INT32, little-endian INT64, or supported little-endian FP64 features; use a provider preserving the input dtype for {dtype:?}"
+            "requires FP32, INT32, little-endian INT64, or little-endian FP64 features; use a provider preserving the input dtype for {dtype:?}"
         ))),
     }
 }
@@ -251,7 +224,7 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
     let ([shape], [dtype]) = (shapes, dtypes) else {
         return Err(error("requires one numeric input"));
     };
-    let code = storage(*dtype, attrs.f64_features())?;
+    let code = storage(*dtype, attrs.labels.is_some())?;
     let (rows, features) = match shape.as_slice() {
         [features] => (Some(1), features),
         [rows, features] => (rows.as_static(), features),
@@ -340,7 +313,6 @@ fn validate_labels(rows: usize, classifier: bool) -> Result<()> {
 pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
     let attrs = ModelAttributes::parse(node)?;
     Ok(Box::new(LinearModel {
-        f64_features: attrs.f64_features(),
         coefficients: attrs.coefficients.to_vec(),
         intercepts: attrs.intercepts.map(<[f32]>::to_vec),
         projection: attrs.projection,
@@ -403,7 +375,6 @@ struct SvmClassifierModel {
 }
 
 struct LinearModel {
-    f64_features: F64Features,
     coefficients: Vec<f32>,
     intercepts: Option<Vec<f32>>,
     projection: Projection,
@@ -441,7 +412,7 @@ impl Kernel for LinearModel {
             },
             |model| model.scores,
         );
-        let code = storage(input.dtype, self.f64_features)?;
+        let code = storage(input.dtype, self.labels.is_some())?;
         let (rows, features) = match *input.shape {
             [features] => (1, features),
             [rows, features] => (rows, features),

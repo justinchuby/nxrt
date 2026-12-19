@@ -21083,14 +21083,13 @@ fn strict_ml_float64_regression_transforms_before_cast() -> anyhow::Result<()> {
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_float64_svm_rbf_keeps_distance_exponential_and_margin_wide() -> anyhow::Result<()> {
     let build = strict_test_builder_with_ml_conversion(true)?;
-    for (samples, support, coefficient, gamma, rho, one_class, expected_labels) in [
+    for (samples, support, coefficient, gamma, rho, expected_labels) in [
         (
             vec![16_777_217.0f64, 16_777_216.0, 16_777_218.0],
             16_777_216.0,
             1.0,
             0.5,
             -0.75,
-            true,
             vec![-1.0, 1.0, -1.0],
         ),
         (
@@ -21099,7 +21098,6 @@ fn strict_ml_float64_svm_rbf_keeps_distance_exponential_and_margin_wide() -> any
             1.0,
             1.0,
             0.0,
-            true,
             vec![1.0, 1.0, -1.0],
         ),
         (
@@ -21108,82 +21106,209 @@ fn strict_ml_float64_svm_rbf_keeps_distance_exponential_and_margin_wide() -> any
             f32::MAX,
             0.5,
             0.0,
-            false,
             vec![],
         ),
-        (
-            vec![0.0, 8.0, 10.0, 1e5],
-            0.0,
-            1e-40,
-            -1.0,
-            0.0,
-            false,
-            vec![],
-        ),
+        (vec![0.0, 8.0, 10.0, 1e5], 0.0, 1e-40, -1.0, 0.0, vec![]),
         (
             vec![-0.0, 1e-200, 1e200, f64::INFINITY],
             0.0,
             1.0,
             -0.0,
             0.0,
-            false,
             vec![],
         ),
     ] {
-        let rows = samples.len();
-        let mut graph = Graph::new();
-        graph.set_opset_import("ai.onnx.ml", 1);
-        let x = graph.create_named_value("x", DataType::Float64, static_shape([rows, 1]));
-        let y = graph.create_named_value("y", DataType::Float32, static_shape([rows, 1]));
-        graph.set_inputs(vec![x]);
-        graph.set_outputs(vec![y]);
-        let mut node = Node::new(NodeId(0), "SVMRegressor", vec![Some(x)], vec![y]);
-        node.set_domain("ai.onnx.ml");
-        node.attributes.extend([
-            ("n_supports".into(), Attribute::Int(1)),
-            ("support_vectors".into(), Attribute::Floats(vec![support])),
-            ("coefficients".into(), Attribute::Floats(vec![coefficient])),
-            ("rho".into(), Attribute::Floats(vec![rho])),
-            ("one_class".into(), Attribute::Int(i64::from(one_class))),
-            ("kernel_type".into(), Attribute::String("RBF".into())),
-            (
-                "kernel_params".into(),
-                Attribute::Floats(vec![gamma, 0.0, 0.0]),
-            ),
-        ]);
-        graph.insert_node(node);
-        let input = Tensor::from_raw(
-            DataType::Float64,
-            vec![rows, 1],
-            &samples
-                .into_iter()
-                .flat_map(f64::to_le_bytes)
-                .collect::<Vec<_>>(),
+        check_f64_svm_kernel(
+            &build,
+            "RBF",
+            &samples,
+            [gamma, 0.0, 0.0],
+            [support, coefficient, rho],
+            &expected_labels,
         )?;
-        let cpu = InferenceSession::builder()
-            .model_graph(graph.clone(), Default::default())
-            .build()?
-            .run(&[("x", &input)])?;
-        let metal = build(graph)?.run(&[("x", &input)])?;
-        assert_eq!(metal[0].shape, [rows, 1]);
-        let got = metal[0].to_vec_f32();
-        if one_class {
-            assert_eq!(got, expected_labels);
-        }
-        for (got, want) in got.into_iter().zip(cpu[0].to_vec_f32()) {
-            assert!(
-                if want.is_nan() {
-                    got.is_nan()
-                } else if !want.is_finite() || want == 0.0 {
-                    got.to_bits() == want.to_bits()
-                } else {
-                    got.to_bits().abs_diff(want.to_bits()) <= 2
-                },
-                "RBF gamma {gamma:?}, coefficient {coefficient}: Metal {got:?}, CPU {want:?}"
-            );
-        }
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_float64_svm_sigmoid_preserves_tiny_surviving_margins() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let tiny = f64::from_bits(1);
+    check_f64_svm_kernel(
+        &build,
+        "SIGMOID",
+        &[tiny, -tiny, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        &[1.0, -1.0, -1.0],
+    )?;
+    check_f64_svm_kernel(
+        &build,
+        "SIGMOID",
+        &[16_777_217.0, 16_777_216.0, 16_777_215.0],
+        [1.0, -16_777_216.0, 0.0],
+        [1.0, 1.0, 0.0],
+        &[1.0, -1.0, -1.0],
+    )?;
+    check_f64_svm_kernel(
+        &build,
+        "SIGMOID",
+        &[
+            1e-50,
+            -1e-50,
+            0.25f64.next_down(),
+            0.25,
+            0.25f64.next_up(),
+            -0.5,
+            800.0,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ],
+        [1.0, 0.0, 0.0],
+        [1.0, f32::MAX, 0.0],
+        &[],
+    )
+}
+
+fn check_f64_svm_kernel(
+    build: &impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+    kernel: &str,
+    samples: &[f64],
+    parameters: [f32; 3],
+    [support, coefficient, rho]: [f32; 3],
+    expected_labels: &[f32],
+) -> anyhow::Result<()> {
+    let one_class = !expected_labels.is_empty();
+    let rows = samples.len();
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([rows, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([rows, 1]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "SVMRegressor", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes.extend([
+        ("n_supports".into(), Attribute::Int(1)),
+        ("support_vectors".into(), Attribute::Floats(vec![support])),
+        ("coefficients".into(), Attribute::Floats(vec![coefficient])),
+        ("rho".into(), Attribute::Floats(vec![rho])),
+        ("one_class".into(), Attribute::Int(i64::from(one_class))),
+        ("kernel_type".into(), Attribute::String(kernel.into())),
+        (
+            "kernel_params".into(),
+            Attribute::Floats(parameters.to_vec()),
+        ),
+    ]);
+    graph.insert_node(node);
+    let input = Tensor::from_raw(
+        DataType::Float64,
+        vec![rows, 1],
+        &samples
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )?;
+    let cpu = InferenceSession::builder()
+        .model_graph(graph.clone(), Default::default())
+        .build()?
+        .run(&[("x", &input)])?;
+    let metal = build(graph)?.run(&[("x", &input)])?;
+    assert_eq!(metal[0].shape, [rows, 1]);
+    let got = metal[0].to_vec_f32();
+    if one_class {
+        assert_eq!(got, expected_labels);
+    }
+    for (got, want) in got.into_iter().zip(cpu[0].to_vec_f32()) {
+        assert!(
+            if want.is_nan() {
+                got.is_nan()
+            } else if !want.is_finite() || want == 0.0 {
+                got.to_bits() == want.to_bits()
+            } else {
+                got.to_bits().abs_diff(want.to_bits()) <= 2
+            },
+            "{kernel} parameters {parameters:?}, coefficient {coefficient}: Metal {got:?}, CPU {want:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_float64_svm_poly_preserves_degree_and_ieee_cases() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    check_f64_svm_kernel(
+        &build,
+        "POLY",
+        &[1.0f64.next_up(), 1.0, 1.0f64.next_down()],
+        [1.0, 0.0, 3.0],
+        [1.0, 1.0, -1.0],
+        &[1.0, -1.0, -1.0],
+    )?;
+    let endpoints = [
+        f64::NAN,
+        f64::NEG_INFINITY,
+        -2.0,
+        -1.0,
+        -0.0,
+        0.0,
+        0.5,
+        1.0,
+        2.0,
+        f64::INFINITY,
+    ];
+    for degree in [
+        0.0,
+        0.5,
+        1.5,
+        -3.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ] {
+        check_f64_svm_kernel(
+            &build,
+            "POLY",
+            &endpoints,
+            [1.0, 0.0, degree],
+            [1.0, 1.0, 0.0],
+            &[],
+        )?;
+    }
+    check_f64_svm_kernel(
+        &build,
+        "POLY",
+        &[1.0 - 2.0f64.powi(-35), 1.0, 1.0 + 2.0f64.powi(-35)],
+        [1.0, 0.0, (1 << 30) as f32],
+        [1.0, 1.0, 0.0],
+        &[],
+    )?;
+    check_f64_svm_kernel(
+        &build,
+        "POLY",
+        &[2.0, -2.0, 0.5, 1.0],
+        [1.0, 0.0, 1024.0],
+        [1.0, 0.0, 0.0],
+        &[],
+    )?;
+    check_f64_svm_kernel(
+        &build,
+        "POLY",
+        &[2.0, 1.0],
+        [1.0, 0.0, -1075.0],
+        [1.0, 1.0, 0.0],
+        &[-1.0, 1.0],
+    )?;
+    check_f64_svm_kernel(
+        &build,
+        "POLY",
+        &[1e-88, 1e90, 1e308],
+        [1.0, 0.0, 0.5],
+        [1.0, 1e-40, 0.0],
+        &[],
+    )
 }
 
 #[test]

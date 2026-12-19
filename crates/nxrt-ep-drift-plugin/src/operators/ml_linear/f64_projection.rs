@@ -183,13 +183,53 @@ fn support_responses(
             ]
             .concat(),
         ),
-        _ => return Err(error("FP64 support kernel needs LINEAR or RBF")),
+        KernelKind::Sigmoid => (
+            false,
+            NEGATIVE_ZERO,
+            [
+                wide::affine_in_place(
+                    "a_words",
+                    f64::from(svm.parameters[0]),
+                    Some(f64::from(svm.parameters[1])),
+                ),
+                wide::tanh_in_place("a_words"),
+            ]
+            .concat(),
+        ),
+        KernelKind::Polynomial => (
+            false,
+            NEGATIVE_ZERO,
+            [
+                wide::affine_in_place(
+                    "a_words",
+                    f64::from(svm.parameters[0]),
+                    Some(f64::from(svm.parameters[1])),
+                ),
+                wide::power_in_place("a_words", f64::from(svm.parameters[2])),
+            ]
+            .concat(),
+        ),
     };
     let body = ordered_reduction(features, squared_distance);
-    let code = [SUPPORT_START, initial, &body, &response, SUPPORT_END]
-        .concat()
-        .replace("FEATURE_COUNT", &features.to_string())
-        .replace("SUPPORT_COUNT", &supports.to_string());
+    let (predicates, cleanup) = if matches!(svm.kind, KernelKind::Polynomial) {
+        (wide::PREDICATES, wide::PREDICATE_CLEANUP)
+    } else {
+        ("", "")
+    };
+    let code = [
+        "MAIN_FUNCTION($0) {\n",
+        predicates,
+        SUPPORT_START,
+        initial,
+        &body,
+        &response,
+        SUPPORT_END,
+        cleanup,
+        "}\n",
+    ]
+    .concat()
+    .replace("FEATURE_COUNT", &features.to_string())
+    .replace("SUPPORT_COUNT", &supports.to_string());
     builder.named_word_shader(inputs, [1, 1, rows * supports, 2], None, &code)
 }
 
@@ -234,7 +274,6 @@ MAIN_FUNCTION($0) {
 "#;
 
 const SUPPORT_START: &str = r#"
-MAIN_FUNCTION($0) {
   int index = ucl::GetGlobalId<0>();
   if (index >= args.output.Width()) return;
   int row = index / SUPPORT_COUNT;
@@ -242,7 +281,7 @@ MAIN_FUNCTION($0) {
   int4 a_words = ucl::Init<int4>(0);
 "#;
 
-const SUPPORT_END: &str = "args.output.Write(a_words, index, 0, 0);\n}\n";
+const SUPPORT_END: &str = "args.output.Write(a_words, index, 0, 0);\n";
 const NEGATIVE_ZERO: &str = "a_words.y = ucl::Reinterpret<uint, int>(0x80000000u);\n";
 
 const DOT_START: &str = r#"

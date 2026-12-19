@@ -6,7 +6,10 @@ use crate::region::word_cast_shader::{
     ADD_BINARY64, DIVIDE_BINARY64, F32_BITS_TO_F64_WORDS, F64_WORDS_TO_F32_BITS, MULTIPLY_BINARY64,
 };
 
+mod logarithm;
+mod power;
 mod probit;
+pub(crate) use power::in_place as power_in_place;
 pub(crate) use probit::in_place as probit_in_place;
 
 const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
@@ -66,14 +69,19 @@ fn subtract(output: &str, a: &str, b: &str) -> String {
     )
 }
 
-fn exponential() -> String {
-    const ORDER: usize = 16;
-    let coefficients: Vec<_> = (0..=ORDER)
+const EXPONENTIAL_ORDER: usize = 16;
+
+fn reciprocal_factorials() -> Vec<String> {
+    (0..=EXPONENTIAL_ORDER)
         .scan(1u64, |factorial, i| {
             *factorial *= (i as u64).max(1);
             Some(words(1.0 / *factorial as f64))
         })
-        .collect();
+        .collect()
+}
+
+fn exponential() -> String {
+    let coefficients = reciprocal_factorials();
     // The high part has enough trailing zero bits for exact multiplication by
     // the small integer exponent. The low part restores the reduction's precision.
     let ln2_hi = words(LN2_HI);
@@ -105,8 +113,8 @@ if (magnitude_hi < 0x40880000u) {{
   {subtract_lo}
   // Evaluate exp on the reduced interval by Horner's rule.
   const int4 coefficients[{count}] = {{ {coefficients} }};
-  exp_value = coefficients[{ORDER}];
-  for (int i = {ORDER} - 1; i >= 0; --i) {{
+  exp_value = coefficients[{EXPONENTIAL_ORDER}];
+  for (int i = {EXPONENTIAL_ORDER} - 1; i >= 0; --i) {{
     {next_term}
     {next_sum}
   }}
@@ -146,6 +154,58 @@ pub(crate) fn affine_in_place(slot: &str, scale: f64, bias: Option<f64>) -> Stri
         add("affine_value", "affine_value", &words(bias))
     });
     format!("{{ int4 affine_value;\n{scaled}\n{centered}\n{slot} = affine_value; }}")
+}
+
+pub(crate) fn tanh_in_place(slot: &str) -> String {
+    let coefficients = reciprocal_factorials();
+    format!(
+        r#"
+{{
+  int4 value = {slot};
+  int sign = value.y & ucl::Reinterpret<uint, int>(0x80000000u);
+  uint magnitude = ucl::Reinterpret<int, uint>(value.y & 0x7fffffff);
+  // At this magnitude the cubic term is smaller than half an ulp.
+  if (magnitude >= 0x3e400000u) {{
+    value.y &= 0x7fffffff;
+    {scale}
+    int4 numerator;
+    int4 denominator;
+    if (magnitude < 0x3fd00000u) {{
+      // Form expm1(-2|x|) without subtracting nearly equal numbers.
+      const int4 coefficients[{EXPONENTIAL_ORDER}] = {{ {coefficients} }};
+      int4 sum = coefficients[{EXPONENTIAL_ORDER} - 1];
+      int4 term;
+      for (int i = {EXPONENTIAL_ORDER} - 2; i >= 0; --i) {{
+        {next_term}
+        {next_sum}
+      }}
+      {expm1}
+      {small_numerator}
+      {small_denominator}
+    }} else {{
+      {exp}
+      {large_numerator}
+      {large_denominator}
+    }}
+    int4 result;
+    {ratio}
+    result.y |= sign;
+    {slot} = result;
+  }}
+}}
+"#,
+        scale = multiply("value", "value", &words(-2.0)),
+        coefficients = coefficients[1..].join(", "),
+        next_term = multiply("term", "sum", "value"),
+        next_sum = add("sum", "term", "coefficients[i]"),
+        expm1 = multiply("term", "sum", "value"),
+        small_numerator = multiply("numerator", "term", &words(-1.0)),
+        small_denominator = add("denominator", &words(2.0), "term"),
+        exp = exponential(),
+        large_numerator = subtract("numerator", &words(1.0), "exp_value"),
+        large_denominator = add("denominator", &words(1.0), "exp_value"),
+        ratio = divide("result", "numerator", "denominator"),
+    )
 }
 
 pub(crate) fn logistic_in_place(slot: &str) -> String {
