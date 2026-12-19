@@ -58,6 +58,13 @@ Ordinary `--device cuda`, `NativeDecodeDevice::Cuda` and Session GPU selection
 continue to use the built-in CUDA EP, including its capture and binding APIs.
 The default plugin cutover is deferred.
 
+The configured CUDA route retains canonical FP32 `pkg.gguf::MulMat`
+projections over an owned immutable packed initializer rather than expanding
+their portable bodies into dense weights. Native checks the verified body,
+ordered operands, types and packed extent before claim and again before
+compilation. This is packed operator support for authored graphs, not bare
+GGUF support or a change to external ORT admission.
+
 ### Runtime discovery for the AMD GPU plugin
 
 On Linux, build `nxrt-ep-amdgpu-plugin` and install

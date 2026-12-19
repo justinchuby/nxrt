@@ -839,6 +839,12 @@ fn ep_get_capability_inner(
                 }
                 // A graph compiler proves the complete boundary/body contract;
                 // it need not advertise a separate leaf factory for its owner.
+                // Only Native's compile-only path receives a verified function
+                // tag. Replay the same check in Compile before uploading weights.
+                if exported.inventories_node_run_state && is_verified_packed_projection(node) {
+                    return verified_owned_packed_projection(node, ir_graph, &strict_initializers)
+                        .is_ok();
+                }
                 graph_kernel_nodes.contains(&nid)
                     || node_passes_dtype_filter(node, ir_graph, &exported.registry_entries)
             })
@@ -1056,6 +1062,61 @@ pub(super) fn plugin_bitshift_is_admissible(
     entries: &[KernelRegistryEntry],
 ) -> bool {
     !is_standard_bitshift(node) || node_passes_dtype_filter(node, graph, entries)
+}
+
+fn is_verified_packed_projection(node: &nxrt_ir::Node) -> bool {
+    matches!(
+        nxrt_ir::gguf_functions::parse_verified(node),
+        Some(nxrt_ir::gguf_functions::VerifiedGgufOp::PackedMulMat(_))
+    )
+}
+
+fn verified_owned_packed_projection(
+    node: &nxrt_ir::Node,
+    graph: &nxrt_ir::Graph,
+    owned: &[nxrt_ir::ValueId],
+) -> Result<(), &'static str> {
+    use nxrt_ir::gguf_functions::{VerifiedGgufOp, parse_verified};
+    let Some(VerifiedGgufOp::PackedMulMat(spec)) = parse_verified(node) else {
+        return Err("expected a verified canonical packed projection");
+    };
+    let ([Some(activation), Some(weight)], [Some(result)]) = (node.inputs(), node.outputs()) else {
+        return Err("expected exactly activation, packed weight, and one result");
+    };
+    let (a, w, y) = (
+        graph.value(*activation),
+        graph.value(*weight),
+        graph.value(*result),
+    );
+    if !owned.contains(weight) || w.dtype() != DataType::Uint8 {
+        return Err("packed weight must be an owned immutable UINT8 initializer");
+    }
+    let width = usize::try_from(spec.width).map_err(|_| "invalid packed projection width")?;
+    let depth = usize::try_from(spec.depth).map_err(|_| "invalid packed projection depth")?;
+    let metadata = nxrt_ir::dequantize_packed::Metadata::from_parts(
+        spec.format,
+        vec![width, depth],
+        DataType::Float32,
+    )
+    .map_err(|_| "invalid packed projection dimensions")?;
+    if w.shape() != [nxrt_ir::Dim::Static(metadata.packed_bytes())] {
+        return Err("packed initializer extent does not match the canonical function");
+    }
+    let Some((a_last, a_prefix)) = a.shape().split_last() else {
+        return Err("activation must have a trailing projection dimension");
+    };
+    let Some((y_last, y_prefix)) = y.shape().split_last() else {
+        return Err("result must have a trailing projection dimension");
+    };
+    if a.dtype() != spec.activation_dtype
+        || y.dtype() != spec.output_dtype
+        || a_last.as_static() != Some(depth)
+        || y_last.as_static() != Some(width)
+        || a_prefix != y_prefix
+    {
+        return Err("activation and result must match the verified dtype and projection geometry");
+    }
+    Ok(())
 }
 
 /// Check whether a node's input/output element types are all supported by the
@@ -1585,6 +1646,18 @@ fn ep_compile_inner(
                 .collect();
 
             let opset = ir_graph.effective_opset(node).unwrap_or(0);
+
+            if exported.inventories_node_run_state
+                && is_verified_packed_projection(node)
+                && let Err(reason) =
+                    verified_owned_packed_projection(node, ir_graph, &owned_initializers)
+            {
+                cleanup_partial_infos(out_infos, i);
+                return fail_status(&format!(
+                    "Compile: packed projection '{}' rejected: {reason}; use its canonical two-input function and an immutable packed initializer",
+                    node.name
+                ));
+            }
 
             if let Some(max) = exceeded_ort_schema_max(node, opset) {
                 cleanup_partial_infos(out_infos, i);
@@ -2969,6 +3042,40 @@ mod tests {
     }
 
     // ─── dtype filter tests ─────────────────────────────────────────────────
+
+    #[test]
+    fn configured_projection_checks_the_owned_weight_and_ordered_signature() {
+        use nxrt_ir::{
+            Graph, Node, NodeId, dequantize_packed::Format, gguf_functions, static_shape,
+        };
+        let body = gguf_functions::packed_mul_mat(Format::Q8_0, 2, 32).unwrap();
+        let mut graph = Graph::new();
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 32]));
+        let w = graph.create_named_value("w", DataType::Uint8, static_shape([68]));
+        let short = graph.create_named_value("short", DataType::Uint8, static_shape([67]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
+        let wrong = graph.create_named_value("wrong", DataType::Float16, static_shape([2, 2]));
+        let mut call = Node::new(NodeId(0), &body.name, vec![Some(x), Some(w)], vec![y]);
+        call.set_domain(&body.domain);
+        call.overload.clone_from(&body.overload);
+        assert!(super::verified_owned_packed_projection(&call, &graph, &[w]).is_err());
+        call.set_verified_function_specialization(std::num::NonZeroU8::new(
+            gguf_functions::verify_tag(&body).unwrap(),
+        ));
+        assert!(super::verified_owned_packed_projection(&call, &graph, &[w]).is_ok());
+        assert!(super::verified_owned_packed_projection(&call, &graph, &[]).is_err());
+        for inputs in [
+            vec![Some(w), Some(x)],
+            vec![Some(x), Some(short)],
+            vec![Some(x), Some(w), Some(x)],
+        ] {
+            call.set_inputs(inputs);
+            assert!(super::verified_owned_packed_projection(&call, &graph, &[w, short]).is_err());
+        }
+        call.set_inputs(vec![Some(x), Some(w)]);
+        call.set_outputs(vec![Some(wrong)]);
+        assert!(super::verified_owned_packed_projection(&call, &graph, &[w]).is_err());
+    }
 
     /// Helper to build a minimal Graph with a single node and typed values.
     fn graph_with_node(
