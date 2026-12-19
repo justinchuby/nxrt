@@ -132,6 +132,11 @@ pub(super) fn prefill_candidate(g: &Graph, n: &Node) -> bool {
     n.domain() == nxrt_ir::RUNTIME_DOMAIN
         && n.overload.is_empty()
         && (rest.is_empty() || matches!(rest, [Some(b)] if g.value(*b).dtype()==DataType::Float32))
+        && epilogue(n).is_some_and(|activation| {
+            activation.is_none()
+                || rest.is_empty()
+                || matches!(rest,[Some(b)] if g.is_constant_initializer(*b))
+        })
         && n.op_type == "BlockQuantizedMatMul"
         && g.effective_opset(n) == Some(1)
         && g.is_constant_initializer(*w)
@@ -139,10 +144,25 @@ pub(super) fn prefill_candidate(g: &Graph, n: &Node) -> bool {
         && g.value(*w).dtype() == DataType::Uint8
         && matches!(n.outputs(),[Some(y)] if g.value(*y).dtype()==DataType::Float32)
 }
+// The peer packed decoder accepts a bare bank only. Keep activation
+// semantics in the ANE program key and never drop a post-bias epilogue.
+pub(super) fn epilogue(node: &Node) -> Option<Option<crate::lower::Activation>> {
+    use crate::lower::Activation;
+    match node.attr("epilogue").map(Attribute::as_str) {
+        None | Some(Some("none")) => Some(None),
+        Some(Some("gelu_tanh")) => Some(Some(Activation::GeluTanh)),
+        Some(Some("gelu_erf")) => Some(Some(Activation::Gelu)),
+        Some(Some("silu")) => Some(Some(Activation::Silu)),
+        _ => None,
+    }
+}
 fn geometry(node: &Node, shapes: &[Vec<usize>]) -> Option<(usize, usize, usize)> {
     let [x, w] = shapes else {
         return None;
     };
+    if epilogue(node)?.is_some() {
+        return None;
+    }
     let Bank { k, n, bytes, .. } = bank(node, w)?;
     (activation_rows(x, k)? == 1).then_some((k, n, bytes))
 }
@@ -181,7 +201,7 @@ fn bank(node: &Node, w: &[usize]) -> Option<Bank> {
             is_attribute(key)
                 || matches!(
                     key.as_str(),
-                    "K" | "N" | "format" | "_nxrt_stream_decoded_rows"
+                    "K" | "N" | "format" | "epilogue" | "_nxrt_stream_decoded_rows"
                 )
         })
     {
@@ -240,6 +260,66 @@ mod tests {
     use nxrt_ir::ValueId;
 
     #[test]
+    #[ignore = "requires Apple Neural Engine and IOSurface access"]
+    fn activated_projections_preserve_bias_order() -> Result<()> {
+        use crate::lower::Activation;
+        let mut row = [0u8; 34];
+        row[..2].copy_from_slice(&f16::ONE.to_le_bytes());
+        row[2] = 1;
+        let weight = nxrt_ir::TensorBytes::from(row.repeat(32));
+        let mut keys = std::collections::HashSet::new();
+        for (activation, expected) in [
+            (Activation::Gelu, 0.8413447),
+            (Activation::GeluTanh, 0.841192),
+            (Activation::Silu, 0.7310586),
+        ] {
+            for bias in [false, true] {
+                let mut banks = vec![weight.clone()];
+                if bias {
+                    banks.push(nxrt_ir::TensorBytes::from(1.5f32.to_le_bytes().repeat(32)));
+                }
+                let r = Region {
+                    rows: 32,
+                    k: 32,
+                    n: 32,
+                    op: Operation::Activated {
+                        format: Format::Q8_0,
+                        activation,
+                        bias,
+                        hidden: None,
+                    },
+                };
+                assert!(keys.insert(BankKey::new(&r, &banks)));
+                let shared = SharedProgram {
+                    banks: banks.into(),
+                    exact_prefill: None,
+                    surfaces: Some(Arc::default()),
+                    compiled: Arc::default(),
+                    programs: Default::default(),
+                    pairing: None,
+                    tile: 32,
+                    blockwise: false,
+                    decode: false,
+                };
+                let bound = shared.bind_procedures(&r, &Counters::default())?;
+                let p = &bound[0];
+                p.input
+                    .as_f32_slice_mut()
+                    .map_err(error)?
+                    .fill(if bias { -0.5 } else { 1. });
+                p.run().map_err(error)?;
+                for &value in p.outputs[0].as_f32_slice().map_err(error)?.iter() {
+                    assert!(
+                        (value - expected).abs() < 0.002,
+                        "{activation:?} bias={bias}: {value} vs {expected}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn packed_decode_requires_an_unmodified_single_row_and_exact_storage() {
         let mut op = Node::new(
             NodeId(0),
@@ -254,6 +334,10 @@ mod tests {
         op.attributes.insert("K".into(), Attribute::Int(64));
         let mut shapes = [vec![1, 1, 64], vec![128, 2, 34]];
         assert_eq!(geometry(&op, &shapes), Some((64, 128, 8704)));
+        op.attributes
+            .insert("epilogue".into(), Attribute::String(b"gelu_tanh".to_vec()));
+        assert_eq!(geometry(&op, &shapes), None);
+        op.attributes.remove("epilogue");
         shapes[0][1] = 2;
         assert_eq!(geometry(&op, &shapes), None);
         shapes[0][1] = 1;
