@@ -5,6 +5,12 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## Owns
 - Pure-Rust ONNX standard library: ONNX model I/O, textual/textproto/JSON codecs, extensible schema/spec validation, and transactional opset conversion for `ai.onnx` and `ai.onnx.ml` built on `nxrt-ir`.
 
+## Opset conversion policy
+- Default automatic conversion (`VersionConverter::for_runtime()`) should accept dtypes added in later revisions when the target supports them and the upgrade preserves behavior. For example, string `Equal` authored at opset 18 can upgrade to 19 or later. Leave kernel support checks to the execution provider.
+- Keep source-type exceptions confined to automatic conversion. Preserve existing source checks in explicit conversion and strict mode. Keep schema validation and external conformance rules independent.
+- Always enforce target dtype restrictions and relationships between inputs. When input layout, attributes, defaults, or results change, provide a semantics-preserving adapter or decline the upgrade transactionally. For example, `OneHot` changed how it handles negative indices at opset 11.
+- Test automatic execution against expected outputs and exercise source-version rejection with `opset_conversion=none` where applicable. Add converter tests for strict checks and verify that failed conversions leave the graph unchanged.
+
 ## Does not own
 - Runtime execution, EP kernels, or GenAI serving/generation logic.
 
