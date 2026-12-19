@@ -5,6 +5,9 @@ mod probit_plan_tests;
 
 pub const PROBIT_SHADER: &str = include_str!("score_transform/probit.h");
 pub const SOFTMAX_ZERO_EPSILON: f64 = 1.0e-7;
+pub const SVM_MIN_PAIR_PROBABILITY: f32 = 1.0e-7;
+pub const SVM_COUPLING_TOLERANCE: f32 = 0.005;
+pub const SVM_COUPLING_MIN_ITERATIONS: usize = 100;
 
 /// Greatest FP16 value that is still in the masked interval.
 pub fn softmax_zero_f16_cutoff() -> half::f16 {

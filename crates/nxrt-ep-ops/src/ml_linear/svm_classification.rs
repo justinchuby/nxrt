@@ -7,6 +7,9 @@ use nxrt_ir::{
 };
 
 use super::{SupportKernel, dot, first_max, invalid, logistic, round, transform};
+use crate::score_transform::{
+    SVM_COUPLING_MIN_ITERATIONS, SVM_COUPLING_TOLERANCE, SVM_MIN_PAIR_PROBABILITY,
+};
 
 pub(super) struct SvmClassifier {
     basis: Basis,
@@ -225,7 +228,7 @@ impl Pairwise {
             for j in i + 1..classes {
                 let [a, b] = self.calibration[pair];
                 let r = (logistic(-f64::from(a * scratch.margins[pair] + b)) as f32)
-                    .clamp(1.0e-7, 1.0 - 1.0e-7);
+                    .clamp(SVM_MIN_PAIR_PROBABILITY, 1.0 - SVM_MIN_PAIR_PROBABILITY);
                 if r.is_nan() {
                     scores.fill(f64::NAN);
                     return;
@@ -240,8 +243,8 @@ impl Pairwise {
         }
         // Pairwise coupling: iterate on the simplex as in the legacy SVM ABI.
         p.fill(1.0 / classes as f32);
-        let tolerance = 0.005 / classes as f32;
-        for _ in 0..100.max(classes) {
+        let tolerance = SVM_COUPLING_TOLERANCE / classes as f32;
+        for _ in 0..SVM_COUPLING_MIN_ITERATIONS.max(classes) {
             for (qi, row) in qp.iter_mut().zip(q.chunks_exact(classes)) {
                 *qi = row.iter().zip(p.iter()).map(|(&qij, &pj)| qij * pj).sum();
             }

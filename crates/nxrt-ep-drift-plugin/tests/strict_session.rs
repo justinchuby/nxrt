@@ -15334,6 +15334,22 @@ fn check_svm_classifier(
         let actual = build(graph)?.run(&[("x", &x)])?;
         assert_eq!(actual[0].to_vec_i64(), labels[..2]);
         assert_eq!(actual[1].to_vec_f32(), [0.25, 0.0, 0.5, 0.0]);
+        let calibrated_direct = graph_for(
+            x.dtype,
+            1,
+            2,
+            &labels[..2],
+            2,
+            vec![
+                ("coefficients", Attribute::Floats(vec![1.0, 0.0])),
+                ("rho", Attribute::Floats(vec![0.0])),
+                ("prob_a", Attribute::Floats(vec![1.0])),
+                ("prob_b", Attribute::Floats(vec![0.0])),
+            ],
+        );
+        let direct_output = build(calibrated_direct)?.run(&[("x", &x)])?;
+        assert_eq!(direct_output[0].to_vec_i64(), [labels[0]; 2]);
+        assert_eq!(direct_output[1].to_vec_f32(), [0.25, 0.0, 0.5, 0.0]);
         println!(
             "PASS: strict direct SVMClassifier with exact INT64 labels and positive-weight threshold"
         );
@@ -15356,6 +15372,21 @@ fn check_svm_classifier(
         if calibrated {
             attrs.push(("prob_a", Attribute::Floats(vec![-1.0])));
             attrs.push(("prob_b", Attribute::Floats(vec![0.0])));
+        } else {
+            let mut uncalibrated_probit = attrs.clone();
+            uncalibrated_probit.push(("post_transform", Attribute::String("PROBIT".into())));
+            anyhow::ensure!(
+                build(graph_for(
+                    x.dtype,
+                    1,
+                    3,
+                    &labels[..2],
+                    2,
+                    uncalibrated_probit
+                ))
+                .is_err(),
+                "Drift must not emit an undefined uncalibrated one-margin PROBIT score pair"
+            );
         }
         let graph = graph_for(x.dtype, 1, 3, &labels[..2], 2, attrs);
         let actual = build(graph)?.run(&[("x", &x)])?;
@@ -15387,13 +15418,13 @@ fn check_svm_classifier(
                 .collect::<Vec<_>>(),
         )?;
         let offsets = [0.0f32, 1.0, -1.0, 0.0, 0.0, 0.0];
-        let mut attributes = vec![
+        let attributes = vec![
             ("coefficients", Attribute::Floats(vec![1.0; 9])),
             ("support_vectors", Attribute::Floats(vec![1.0, 2.0, -2.0])),
             ("vectors_per_class", Attribute::Ints(vec![1, 0, 1, 1])),
             ("rho", Attribute::Floats(offsets.to_vec())),
         ];
-        let graph = graph_for(x.dtype, 1, 2, &labels, 6, attributes.clone());
+        let graph = graph_for(x.dtype, 1, 2, &labels, 6, attributes);
         let actual = build(graph)?.run(&[("x", &x)])?;
         let mut expected_scores = Vec::new();
         let mut expected_labels = Vec::new();
@@ -15421,15 +15452,79 @@ fn check_svm_classifier(
         println!(
             "PASS: strict four-class SVMClassifier pairwise score order, empty support range and vote labels"
         );
-        attributes.extend([
-            ("prob_a", Attribute::Floats(vec![1.0; 6])),
-            ("prob_b", Attribute::Floats(vec![0.0; 6])),
-        ]);
-        anyhow::ensure!(
-            build(graph_for(x.dtype, 1, 2, &labels, 4, attributes)).is_err(),
-            "Drift must not claim multiclass SVM calibration through its binary-only shader"
-        );
     }
+    Ok(())
+}
+
+fn check_svm_multiclass_calibration(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let graph_for = |classes: usize| {
+        let labels = (0..classes)
+            .map(|i| (1i64 << 48) + i as i64)
+            .collect::<Vec<_>>();
+        let mut counts = vec![0; classes];
+        counts[0] = 1;
+        let mut slopes = Vec::new();
+        let mut offsets = Vec::new();
+        for i in 0..classes {
+            for j in i + 1..classes {
+                slopes.push(if i == 0 { 1.0 } else { 0.0 });
+                offsets.push(((j + 1) as f32 / (i + 1) as f32).ln());
+            }
+        }
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 1]));
+        let y = graph.create_named_value("y", DataType::Int64, static_shape([3]));
+        let z = graph.create_named_value("z", DataType::Float32, static_shape([3, classes]));
+        graph.add_input(x);
+        graph.add_output(y);
+        graph.add_output(z);
+        let mut node = Node::new(NodeId(0), "SVMClassifier", vec![Some(x)], vec![y, z]);
+        node.set_domain("ai.onnx.ml");
+        for (name, value) in [
+            ("classlabels_ints", Attribute::Ints(labels.clone())),
+            ("coefficients", Attribute::Floats(vec![1.0; classes - 1])),
+            ("support_vectors", Attribute::Floats(vec![1.0])),
+            ("vectors_per_class", Attribute::Ints(counts)),
+            ("rho", Attribute::Floats(vec![0.0; slopes.len()])),
+            ("prob_a", Attribute::Floats(slopes)),
+            ("prob_b", Attribute::Floats(offsets)),
+        ] {
+            node.attributes.insert(name.into(), value);
+        }
+        graph.insert_node(node);
+        (graph, labels)
+    };
+    for classes in [5, 21] {
+        let (graph, labels) = graph_for(classes);
+        let input = Tensor::from_f32(&[3, 1], &[1.0, -1.0, f32::NAN])?;
+        let outputs = build(graph)?.run(&[("x", &input)])?;
+        assert_eq!(
+            outputs[0].to_vec_i64(),
+            [labels[0], labels[classes - 1], labels[classes - 1]]
+        );
+        assert_eq!(outputs[1].shape, [3, classes]);
+        let scores = outputs[1].to_vec_f32();
+        for (row, feature) in scores.chunks_exact(classes).zip([1.0f32, -1.0]) {
+            let first = (-feature).exp();
+            let normalizer = first + (2..=classes).sum::<usize>() as f32;
+            assert!((row.iter().sum::<f32>() - 1.0).abs() < 3e-6, "{row:?}");
+            for (i, &actual) in row.iter().enumerate() {
+                let expected = if i == 0 { first } else { (i + 1) as f32 } / normalizer;
+                anyhow::ensure!(
+                    (actual - expected).abs() < 0.004,
+                    "{classes} classes, column {i}: {actual} vs {expected}"
+                );
+            }
+        }
+        assert!(scores[2 * classes..].iter().all(|p| p.is_nan()));
+    }
+    anyhow::ensure!(
+        build(graph_for(22).0).is_err(),
+        "Drift claimed a calibration exceeding its private array budget"
+    );
     Ok(())
 }
 
@@ -19465,7 +19560,9 @@ fn strict_ml_svm_regression() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_svm_classification() -> anyhow::Result<()> {
-    check_svm_classifier(strict_test_builder_with_ml_conversion(true)?)
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    check_svm_classifier(&build)?;
+    check_svm_multiclass_calibration(build)
 }
 
 #[test]

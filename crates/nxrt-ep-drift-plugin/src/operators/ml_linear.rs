@@ -4,6 +4,7 @@ use std::{
 };
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use nxrt_ep_ops::ml_linear::validate_svm_classifier_transform;
 use nxrt_ir::{
     DataType, Node, Shape, linear_classifier as classifier, linear_regressor as regressor,
     svm_classifier as svm_class, svm_regressor as svm,
@@ -17,6 +18,9 @@ use super::{
     score_shader::row_shader,
     word_buffer::{WordInput, with_word_output},
 };
+
+#[path = "ml_linear/svm_probability.rs"]
+mod svm_probability;
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
     node.domain() == regressor::DOMAIN
@@ -74,16 +78,15 @@ impl<'a> ModelAttributes<'a> {
             let classifier::Labels::Ints(labels) = attrs.labels else {
                 return Err(error("SVMClassifier requires numeric INT64 class labels"));
             };
-            if attrs.probability.is_some() && labels.len() != 2 {
-                return Err(error(
-                    "SVMClassifier on Drift supports probability calibration only for two classes; select a provider with multiclass calibration",
-                ));
+            validate_svm_classifier_transform(&attrs)?;
+            if attrs.supports > 0 && attrs.probability.is_some() {
+                svm_probability::validate_workspace(labels.len())?;
             }
             if !cfg!(target_endian = "little")
                 || attrs.supports > LIMIT
                 || attrs.support_vectors.len() > LIMIT
                 || attrs.score_count > LIMIT
-                || (attrs.supports > 0 && attrs.score_count > LIMIT / 4)
+                || (attrs.supports > 0 && attrs.rho.len() > LIMIT / 4)
             {
                 return Err(error(
                     "SVMClassifier geometry exceeds GPU limits or host is not little-endian",
@@ -185,8 +188,10 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
     if let Some(rows) = rows {
         validate_geometry(rows, attrs.features, attrs.width(), code)?;
         validate_labels(rows, attrs.labels.is_some())?;
-        if let Some(svm) = attrs.svm_classifier.as_ref() {
-            validate_geometry(rows, attrs.features, svm.supports, code)?;
+        if let Some(svm) = attrs.svm_classifier.as_ref()
+            && svm.supports > 0
+        {
+            validate_geometry(rows, attrs.features, svm.supports.max(svm.rho.len()), code)?;
         }
         if let Some(svm) = attrs.svm.as_ref() {
             validate_geometry(rows, attrs.features, svm.supports, code)?;
@@ -243,7 +248,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
                 parameters: model.parameters,
                 probability: model
                     .probability
-                    .map(|calibration| [calibration.a[0], calibration.b[0]]),
+                    .map(|calibration| (calibration.a.to_vec(), calibration.b.to_vec())),
             }),
         svm: attrs.svm.as_ref().map(|model| SvmModel {
             supports: model.supports,
@@ -276,7 +281,7 @@ struct SvmClassifierModel {
     rho: Vec<f32>,
     kind: i32,
     parameters: [f32; 3],
-    probability: Option<[f32; 2]>,
+    probability: Option<(Vec<f32>, Vec<f32>)>,
 }
 
 struct LinearModel {
@@ -334,8 +339,10 @@ impl Kernel for LinearModel {
         let count = input.validate()?;
         output.validate()?;
         validate_geometry(rows, features, width, code)?;
-        if let Some(svm) = self.svm_classifier.as_ref() {
-            validate_geometry(rows, features, svm.supports, code)?;
+        if let Some(svm) = self.svm_classifier.as_ref()
+            && svm.supports > 0
+        {
+            validate_geometry(rows, features, svm.supports.max(svm.rho.len()), code)?;
         }
         if let Some(svm) = self.svm.as_ref() {
             validate_geometry(rows, features, svm.supports, code)?;
@@ -559,7 +566,7 @@ impl LinearModel {
                 &self.coefficients,
                 Some(&biases),
             )?;
-            let threshold = if classes != 2 {
+            let threshold = if classes != 2 || svm.probability.is_some() {
                 ""
             } else if self.coefficients.iter().all(|&weight| weight >= 0.0) {
                 "if (maximum >= 0.5f) selected = 1;\n"
@@ -587,12 +594,8 @@ impl LinearModel {
             &svm.rho,
             labels,
         )?;
-        let scores = if let Some([a, b]) = svm.probability {
-            let literal = |v: f32| format!("ucl::Reinterpret<uint, float>(0x{:08x}u)", v.to_bits());
-            let shader = PROBABILITY
-                .replace("args.a", &literal(a))
-                .replace("args.b", &literal(b));
-            let calibrated = builder.named_shader([(c"src", margins)], [1, 1, rows, 2], &shader)?;
+        let scores = if let Some((a, b)) = &svm.probability {
+            let calibrated = svm_probability::emit(builder, margins, labels.len(), a, b)?;
             transform(builder, calibrated, self.transform)?
         } else if classes == 2 {
             binary_scores(builder, margins, self.transform, true)?
@@ -695,50 +698,6 @@ MAIN_FUNCTION($0) {
     }
   }
   args.output.Write(args.names.Read(selected, 0, 0, 0), row, 0, 0, 0);
-}
-"#;
-
-const PROBABILITY: &str = r#"
-MAIN_FUNCTION($0) {
-  int row = ucl::GetGlobalId<0>();
-  if (row >= args.output.Width()) return;
-  float margin = args.src.Read(row, 0, 0, 0).x;
-  float r01 = clamp(1.0f - 1.0f / (1.0f + exp(-(args.a * margin + args.b))),
-                    1.0e-7f, 1.0f - 1.0e-7f);
-  float r10 = 1.0f - r01;
-  float q00 = r10 * r10;
-  float q11 = r01 * r01;
-  float q01 = -r10 * r01;
-  float p0 = 0.5f;
-  float p1 = 0.5f;
-  for (int iteration = 0; iteration < 100; ++iteration) {
-    float qp0 = q00 * p0 + q01 * p1;
-    float qp1 = q01 * p0 + q11 * p1;
-    float pqp = p0 * qp0 + p1 * qp1;
-    if (max(fabs(qp0 - pqp), fabs(qp1 - pqp)) < 0.0025f) break;
-    for (int coordinate = 0; coordinate < 2; ++coordinate) {
-      float qii = coordinate == 0 ? q00 : q11;
-      float qpi = coordinate == 0 ? qp0 : qp1;
-      float diff = (pqp - qpi) / qii;
-      if (coordinate == 0) {
-        p0 += diff;
-      } else {
-        p1 += diff;
-      }
-      float denominator = 1.0f + diff;
-      pqp = (pqp + diff * (diff * qii + 2.0f * qpi)) / (denominator * denominator);
-      float qi0 = coordinate == 0 ? q00 : q01;
-      float qi1 = coordinate == 0 ? q01 : q11;
-      qp0 = (qp0 + diff * qi0) / denominator;
-      qp1 = (qp1 + diff * qi1) / denominator;
-      p0 /= denominator;
-      p1 /= denominator;
-    }
-  }
-  float4 result = ucl::Init<float4>(0.0f);
-  result.x = p0;
-  result.y = p1;
-  args.output.Write(result, row, 0, 0, 0);
 }
 "#;
 

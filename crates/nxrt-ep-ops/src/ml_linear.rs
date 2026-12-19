@@ -28,6 +28,21 @@ fn invalid(op: &str, detail: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("{op}: {detail}"))
 }
 
+/// Validate transforms for which a legacy one-margin classifier needs probabilities.
+pub fn validate_svm_classifier_transform(attrs: &svm_classifier::Attributes<'_>) -> Result<()> {
+    if attrs.supports > 0
+        && attrs.classes() == 2
+        && attrs.probability.is_none()
+        && matches!(attrs.transform, Transform::Probit)
+    {
+        return Err(invalid(
+            svm_classifier::OP,
+            "one-margin PROBIT requires calibrated probabilities; supply prob_a/prob_b or use a compatible score transform",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum ScoreRows {
     Fixed { features: usize, count: usize },
@@ -152,16 +167,7 @@ impl<'a> Spec<'a> {
             let attrs = svm_classifier::Attributes::parse(node)
                 .map_err(|detail| invalid(svm_classifier::OP, detail))?;
             validate_labels(svm_classifier::OP, attrs.labels)?;
-            if attrs.supports > 0
-                && attrs.classes() == 2
-                && attrs.probability.is_none()
-                && matches!(attrs.transform, Transform::Probit)
-            {
-                return Err(invalid(
-                    svm_classifier::OP,
-                    "one-margin PROBIT requires calibrated probabilities; supply prob_a/prob_b or use a compatible score transform",
-                ));
-            }
+            validate_svm_classifier_transform(&attrs)?;
             Ok(Self {
                 layout: Layout {
                     op: svm_classifier::OP,
