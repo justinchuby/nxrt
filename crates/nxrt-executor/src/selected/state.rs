@@ -321,11 +321,11 @@ pub struct Executor {
     /// the run (conservative liveness: a source buffer outlives every view that
     /// aliases it, guaranteeing no use-after-free). Cleared each run.
     pub(super) pinned: FastSet<ValueId>,
-    /// Value ids whose runtime value is a **sequence of tensors** rather than a
+    /// Value ids whose runtime value is a **sequence** rather than a
     /// single tensor (produced by `SequenceEmpty`/`SequenceConstruct`/
     /// `SequenceInsert`/`SequenceErase`/`SplitToSequence`). Computed once at
     /// build; these values own no [`DeviceBuffer`] and are skipped by buffer
-    /// sizing — their storage lives in [`Self::sequences`] at run time.
+    /// sizing — their storage lives in [`Self::sequences`] or [`Self::map_sequences`].
     pub(super) sequence_values: HashSet<ValueId>,
     pub(super) optional_values: HashMap<ValueId, super::optional_ops::PayloadKind>,
     pub(super) optionals: HashMap<ValueId, Option<super::optional_ops::OptionalPayload>>,
@@ -347,6 +347,7 @@ pub struct Executor {
     /// source rather than deep-copying bytes (see [`crate::sequence`] for the
     /// no-copy + no-race invariants). Cleared each run.
     pub(super) sequences: HashMap<ValueId, SequenceValue>,
+    pub(super) map_sequences: HashMap<ValueId, nxrt_tensor::map_sequence::MapSequence>,
     /// Run-scoped **zero-copy** backing for a *tensor* value whose bytes are a
     /// shared sequence element (the output of `SequenceAt`): the tensor aliases
     /// the element's `Arc` instead of owning a `DeviceBuffer`, so no bytes are

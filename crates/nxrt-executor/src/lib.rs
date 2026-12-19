@@ -77,34 +77,49 @@ pub struct SessionBufferAllocation<'a> {
 pub enum SessionOutput {
     Tensor(Tensor),
     Sequence(sequence::SequenceValue),
+    MapSequence(nxrt_tensor::map_sequence::MapSequence),
 }
 
 impl SessionOutput {
     pub fn as_tensor(&self) -> Option<&Tensor> {
         match self {
             Self::Tensor(tensor) => Some(tensor),
-            Self::Sequence(_) => None,
+            _ => None,
         }
     }
 
     pub fn as_sequence(&self) -> Option<&sequence::SequenceValue> {
         match self {
-            Self::Tensor(_) => None,
             Self::Sequence(sequence) => Some(sequence),
+            _ => None,
         }
     }
 
     pub fn into_tensor(self) -> Option<Tensor> {
         match self {
             Self::Tensor(tensor) => Some(tensor),
-            Self::Sequence(_) => None,
+            _ => None,
         }
     }
 
     pub fn into_sequence(self) -> Option<sequence::SequenceValue> {
         match self {
-            Self::Tensor(_) => None,
             Self::Sequence(sequence) => Some(sequence),
+            _ => None,
+        }
+    }
+
+    pub fn as_map_sequence(&self) -> Option<&nxrt_tensor::map_sequence::MapSequence> {
+        match self {
+            Self::MapSequence(sequence) => Some(sequence),
+            _ => None,
+        }
+    }
+
+    pub fn into_map_sequence(self) -> Option<nxrt_tensor::map_sequence::MapSequence> {
+        match self {
+            Self::MapSequence(sequence) => Some(sequence),
+            _ => None,
         }
     }
 }

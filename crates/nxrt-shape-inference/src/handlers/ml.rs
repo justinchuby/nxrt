@@ -1,7 +1,4 @@
-//! `ai.onnx.ml` tensor rules.
-//!
-//! These operators intentionally exclude `ZipMap`: its map-valued output
-//! cannot be represented by the tensor-only [`TypeInfo`] inference model.
+//! `ai.onnx.ml` tensor and container rules.
 //!
 //! `StringNormalizer` and `TfIdfVectorizer` are catalogued here alongside the
 //! ML transforms, but they are **default-domain** (`ai.onnx`) string ops — not
@@ -10,7 +7,7 @@
 
 use nxrt_ir::{Attribute, DataType};
 
-use crate::context::InferenceContext;
+use crate::context::{InferenceContext, TensorType, ValueType};
 use crate::dim_expr::DimExpr;
 use crate::error::ShapeInferError;
 use crate::registry::InferenceRegistry;
@@ -28,6 +25,45 @@ fn float_output(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     if let Some(shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) {
         ctx.set_output(0, DataType::Float32, shape);
     }
+    Ok(())
+}
+
+fn zip_map(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail: String| ShapeInferError::Invalid {
+        op: "ZipMap".into(),
+        detail,
+    };
+    let labels = nxrt_ir::zip_map::Labels::parse(ctx.node).map_err(invalid)?;
+    if let Some(dtype) = ctx.input_dtype(0)
+        && !matches!(dtype, DataType::Float32 | DataType::Undefined)
+    {
+        return Err(invalid(format!(
+            "bind a Float32 score tensor, got {dtype:?}"
+        )));
+    }
+    if let Some(shape) = ctx.input_shape(0) {
+        let columns = match shape {
+            [columns] | [_, columns] => columns,
+            _ => {
+                return Err(invalid(
+                    "bind a [classes] or [batch, classes] score tensor".into(),
+                ));
+            }
+        };
+        if let Some(columns) = columns.as_const()
+            && usize::try_from(columns).ok() != Some(labels.count())
+        {
+            return Err(invalid(format!(
+                "score width {columns} does not match {} map keys; supply one score per class label",
+                labels.count()
+            )));
+        }
+    }
+    let map = ValueType::Map(
+        labels.key_dtype(),
+        Box::new(ValueType::Tensor(TensorType::dtype_only(DataType::Float32))),
+    );
+    ctx.set_output_value_type(0, ValueType::sequence(map));
     Ok(())
 }
 
@@ -414,6 +450,7 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register(ML, "SVMClassifier", 1, svm_classifier);
     reg.register(ML, "SVMRegressor", 1, svm_regressor);
     reg.register(ML, "TreeEnsemble", 5, tree_ensemble);
+    reg.register(ML, "ZipMap", 1, zip_map);
     // Default-domain (`ai.onnx`) string ops: StringNormalizer since v10,
     // TfIdfVectorizer since v9.
     reg.register(DEFAULT, "StringNormalizer", 10, string_normalizer);

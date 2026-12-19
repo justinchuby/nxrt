@@ -238,7 +238,7 @@ impl Executor {
         Ok(())
     }
 
-    fn managed_host_input_bytes(
+    pub(super) fn managed_host_input_bytes(
         &self,
         value: ValueId,
         shape: &[usize],

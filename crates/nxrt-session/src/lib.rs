@@ -119,6 +119,7 @@ pub mod hetero;
 pub mod placement;
 mod plugin_provider;
 pub use nxrt_ep_api::HostTensorRef;
+pub use nxrt_tensor::map_sequence;
 pub use nxrt_tensor::sequence;
 pub(crate) use nxrt_tensor::tensor;
 #[cfg(all(test, target_os = "macos"))]
@@ -3060,7 +3061,7 @@ impl InferenceSession {
         self.exec.set_trace_context(trace);
     }
 
-    /// Run inference and preserve tensor or sequence graph-output types.
+    /// Run inference and preserve tensor, tensor-sequence, or map-sequence outputs.
     pub fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {
         self.exec.run_outputs(inputs)
     }

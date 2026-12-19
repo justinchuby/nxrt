@@ -581,6 +581,7 @@ impl Executor {
         // Sequence values and their zero-copy element-backed tensors are equally
         // run-scoped (element Arcs from a prior run must not leak in).
         self.sequences.clear();
+        self.map_sequences.clear();
         self.optionals.clear();
         self.seq_elem_values.clear();
         self.string_values.clear();
@@ -1440,6 +1441,10 @@ impl Executor {
                 continue;
             }
             if self.sequence_values.contains(&vid) {
+                if let Some(maps) = self.map_sequences.remove(&vid) {
+                    results.push(Some(SessionOutput::MapSequence(maps)));
+                    continue;
+                }
                 let sequence = self.sequences.get(&vid).cloned().ok_or_else(|| {
                     RuntimeError::Internal(format!(
                         "sequence graph output value#{} has no live runtime value",

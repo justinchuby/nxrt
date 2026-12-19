@@ -461,7 +461,7 @@ impl Executor {
         outputs.into_iter().map(|output| match output {
             None => Ok(None),
             Some(SessionOutput::Tensor(tensor)) => Ok(Some(tensor)),
-            Some(SessionOutput::Sequence(_)) => Err(RuntimeError::SequenceOp { op:"<graph output>".into(),reason:"scoped Host/device binding execution requires tensor graph outputs; use the owned sequence output API".into() }),
+            Some(SessionOutput::Sequence(_) | SessionOutput::MapSequence(_)) => Err(RuntimeError::SequenceOp { op:"<graph output>".into(),reason:"scoped Host/device binding execution requires tensor graph outputs; use the owned sequence output API".into() }),
         }).collect()
     }
 

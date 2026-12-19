@@ -125,7 +125,7 @@ fn place_graph(
     // original control-flow, cycle, or unsupported-operator diagnostic.
     validate_control_flow_signatures(graph)?;
     let order = graph.topological_order()?;
-    let (mut sequences, _) = Executor::classify_special_values(graph, &order);
+    let (mut sequences, _) = Executor::classify_special_values(graph, &order)?;
     optional_ops::classify_optional_values(graph, &order, &mut sequences)?;
     // Exclusive graph providers require coverage of compiled claims, not source leaf nodes.
     let exclusive = ep.requires_exclusive_graph_claim();

@@ -118,6 +118,7 @@ pub mod svm_regressor;
 pub mod topk;
 pub mod trig;
 pub mod weight_layout;
+pub mod zip_map;
 
 /// Descriptor for the same vendored schema that defines [`onnx`].
 pub const ONNX_FILE_DESCRIPTOR_SET: &[u8] =

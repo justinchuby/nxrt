@@ -1080,6 +1080,11 @@ Generated numeric constants are inline initializers in model graphs; within a
 no initializer table.
 Native CPU supports `LabelEncoder` on numeric and managed string tensors and
 `TreeEnsemble-5` with `NONE`, `LOGISTIC`, or `SOFTMAX` post-transform.
+`ZipMap` retains its opset-1 schema at ML import 5. The selected executor
+handles terminal `ZipMap` as a Host container operation: `run_outputs`
+returns a typed sequence of Int64 or String maps to Float32, sharing the
+key table across rows. The last column wins for duplicate keys. Map-sequence
+inputs, internal consumers, and tensor-only run APIs are not supported.
 CPU, CUDA, and ROCm execute `Binarizer`, `Imputer`, `Normalizer`, and `Scaler` on
 Float32, Float64, Int32, and Int64 tensors. These operators keep their ML
 opset-1 schemas at import 5, so conversion needs no adapter. CPU, CUDA, ROCm,

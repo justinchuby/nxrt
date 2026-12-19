@@ -1184,7 +1184,7 @@ impl Executor {
             Self::collect_value_metadata(&graph, &order, &mut value_shapes, &mut value_dtypes);
 
         let (mut sequence_values, control_flow_output_values) =
-            Self::classify_special_values(&graph, &order);
+            Self::classify_special_values(&graph, &order)?;
         let optional_values =
             optional_ops::classify_optional_values(&graph, &order, &mut sequence_values)?;
 
@@ -1332,6 +1332,7 @@ impl Executor {
             parked_input_buffers: Vec::new(),
             capture_deferred_frees: Vec::new(),
             sequences: HashMap::new(),
+            map_sequences: HashMap::new(),
             seq_elem_values: HashMap::new(),
             execution_provider_fallback_report,
             trace: TraceContext::noop(),
@@ -1694,10 +1695,35 @@ impl Executor {
     fn classify_special_values(
         graph: &Graph,
         order: &[NodeId],
-    ) -> (HashSet<ValueId>, HashSet<ValueId>) {
+    ) -> Result<(HashSet<ValueId>, HashSet<ValueId>)> {
         let mut sequence_values: HashSet<ValueId> = HashSet::new();
+        let mut captures = None;
         for &nid in order {
             let node = graph.node(nid);
+            if is_zip_map(&node.op_type, node.domain()) {
+                nxrt_ir::zip_map::Labels::parse(node).map_err(|reason| {
+                    RuntimeError::SequenceOp {
+                        op: "ZipMap".into(),
+                        reason,
+                    }
+                })?;
+                let captures = captures.get_or_insert_with(|| graph.captured_inputs_by_node());
+                for out in node.output_values() {
+                    let value = graph.value(out);
+                    if !value.is_graph_output()
+                        || !value.consumers().is_empty()
+                        || captures.values().any(|inputs| inputs.contains(&out))
+                    {
+                        return Err(RuntimeError::SequenceOp {
+                            op: "ZipMap".into(),
+                            reason: format!(
+                                "map sequence value#{} must be a terminal graph output; use run_outputs to read it, since internal map consumers are not supported",
+                                out.0
+                            ),
+                        });
+                    }
+                }
+            }
             if produces_sequence_output(&node.op_type, node.domain()) {
                 for out in node.output_values() {
                     sequence_values.insert(out);
@@ -1715,7 +1741,7 @@ impl Executor {
             }
         }
 
-        (sequence_values, control_flow_output_values)
+        Ok((sequence_values, control_flow_output_values))
     }
 
     /// Build the structural per-node plan in topological order, skipping

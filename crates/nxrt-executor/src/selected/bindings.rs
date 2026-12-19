@@ -1759,7 +1759,7 @@ impl Executor {
             .map(|output| {
                 match output {
                     SessionOutput::Tensor(tensor) => Ok(tensor),
-                    SessionOutput::Sequence(_) => Err(RuntimeError::SequenceOp {
+                    SessionOutput::Sequence(_) | SessionOutput::MapSequence(_) => Err(RuntimeError::SequenceOp {
                         op: "<graph output>".to_string(),
                         reason: "the tensor-only run API received a Sequence graph output; use InferenceSession::run_outputs to preserve sequence values".to_string(),
                     }),
@@ -1786,7 +1786,7 @@ impl Executor {
         };
         outputs.into_iter().map(|output| match output {
             Some(SessionOutput::Tensor(tensor)) => Ok(tensor),
-            Some(SessionOutput::Sequence(_)) => Err(RuntimeError::SequenceOp { op: "<graph output>".into(), reason: "run_host_inputs returns only tensor outputs; use run_outputs with owned Tensor inputs for Sequence graph outputs".into() }),
+            Some(SessionOutput::Sequence(_) | SessionOutput::MapSequence(_)) => Err(RuntimeError::SequenceOp { op: "<graph output>".into(), reason: "run_host_inputs returns only tensor outputs; use run_outputs with owned Tensor inputs for Sequence graph outputs".into() }),
             None => Err(RuntimeError::Internal("run_host_inputs unexpectedly suppressed an unbound graph output; inspect the output binding plan".into())),
         }).collect()
     }
@@ -1851,7 +1851,7 @@ impl Executor {
             .map(|output| match output {
                 None => Ok(None),
                 Some(SessionOutput::Tensor(tensor)) => Ok(Some(tensor)),
-                Some(SessionOutput::Sequence(_)) => Err(RuntimeError::SequenceOp {
+                Some(SessionOutput::Sequence(_) | SessionOutput::MapSequence(_)) => Err(RuntimeError::SequenceOp {
                     op: "<graph output>".to_string(),
                     reason: "run_with_device_bindings cannot return an unbound Sequence graph output; use run_outputs without tensor device bindings".to_string(),
                 }),
@@ -1921,7 +1921,7 @@ impl Executor {
                     match output {
                         None => tensors.push(None),
                         Some(SessionOutput::Tensor(tensor)) => tensors.push(Some(tensor)),
-                        Some(SessionOutput::Sequence(_)) => {
+                        Some(SessionOutput::Sequence(_) | SessionOutput::MapSequence(_)) => {
                             self.reset_device_graph()?;
                             return Ok(DeviceGraphCaptureResult::NotCapturable(
                                 CaptureDeclineReport::one(CaptureDecline::graph(

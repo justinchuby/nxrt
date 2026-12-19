@@ -102,6 +102,132 @@ fn softmax_graph() -> Graph {
 }
 
 #[test]
+fn strict_ml_zip_map_returns_typed_maps_without_tensor_encoding() {
+    use nxrt_ir::onnx::{TypeProto, type_proto};
+    use nxrt_session::map_sequence::MapKeys;
+
+    for (name, keys, shape, scores, expected_rows) in [
+        (
+            "classlabels_int64s",
+            Attribute::Ints(vec![i64::MAX, i64::MIN, i64::MAX]),
+            vec![2, 3],
+            vec![1.0, -0.0, f32::from_bits(0x7fc0_0007), 4.0, 5.0, 6.0],
+            2,
+        ),
+        (
+            "classlabels_strings",
+            Attribute::Strings(vec![b"z".to_vec(), b"a".to_vec(), b"z".to_vec()]),
+            vec![3],
+            vec![1.0, -0.0, f32::from_bits(0x7fc0_0007)],
+            1,
+        ),
+        (
+            "classlabels_int64s",
+            Attribute::Ints(vec![i64::MAX, i64::MIN, i64::MAX]),
+            vec![0, 3],
+            vec![],
+            0,
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = graph.create_named_value("scores", DataType::Float32, static_shape(shape.clone()));
+        let y = graph.create_named_value("maps", DataType::Undefined, vec![]);
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "ZipMap", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes.insert(name.into(), keys);
+        graph.insert_node(node);
+        let builder = InferenceSession::builder().option("opset_conversion", "strict");
+        let builder = if name == "classlabels_strings" {
+            graph.ir_version = Some(10);
+            let value = TypeProto {
+                value: Some(type_proto::Value::TensorType(type_proto::Tensor {
+                    elem_type: DataType::Float32.to_onnx(),
+                    shape: None,
+                })),
+                ..Default::default()
+            };
+            let map = TypeProto {
+                value: Some(type_proto::Value::MapType(Box::new(type_proto::Map {
+                    key_type: DataType::String.to_onnx(),
+                    value_type: Some(Box::new(value)),
+                }))),
+                ..Default::default()
+            };
+            graph.value_mut(y).set_declared_type(Some(TypeProto {
+                value: Some(type_proto::Value::SequenceType(Box::new(
+                    type_proto::Sequence {
+                        elem_type: Some(Box::new(map)),
+                    },
+                ))),
+                ..Default::default()
+            }));
+            let model = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
+            builder.model_bytes(model)
+        } else {
+            builder.model_graph(graph, Default::default())
+        };
+        let mut session = builder.build().unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let tensor = Tensor::from_f32(&shape, &scores).unwrap();
+        let output = session.run_outputs(&[("scores", &tensor)]).unwrap();
+        let maps = output[0].as_map_sequence().expect("typed map sequence");
+        match maps.keys() {
+            MapKeys::Int64(keys) => assert_eq!(keys, &[i64::MIN, i64::MAX]),
+            MapKeys::String(keys) => assert_eq!(keys, &["a", "z"]),
+        }
+        assert_eq!(maps.len(), expected_rows);
+        if expected_rows > 0 {
+            let row = maps.values_at(0).unwrap();
+            assert_eq!(row[0].to_bits(), (-0.0f32).to_bits());
+            assert_eq!(row[1].to_bits(), 0x7fc0_0007);
+        }
+        if expected_rows == 2 {
+            assert_eq!(maps.values_at(1), Some([5.0, 6.0].as_slice()));
+            let error = session.run(&[("scores", &tensor)]).unwrap_err();
+            assert!(error.to_string().contains("run_outputs"), "{error}");
+        }
+        assert!(maps.values_at(expected_rows).is_none());
+    }
+}
+
+#[test]
+fn zip_map_declines_internal_map_consumers_at_construction() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 18);
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("scores", DataType::Float32, static_shape([1, 2]));
+    let maps = graph.create_named_value("maps", DataType::Undefined, vec![]);
+    let length = graph.create_named_value("length", DataType::Int64, vec![]);
+    graph.add_input(x);
+    graph.add_output(length);
+    let mut zip = Node::new(NodeId(0), "ZipMap", vec![Some(x)], vec![maps]);
+    zip.set_domain("ai.onnx.ml");
+    zip.attributes
+        .insert("classlabels_int64s".into(), Attribute::Ints(vec![0, 1]));
+    graph.insert_node(zip);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "SequenceLength",
+        vec![Some(maps)],
+        vec![length],
+    ));
+    let error = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .option("opset_conversion", "off")
+        .build()
+        .err()
+        .expect("unsupported map consumers must not receive a tensor buffer");
+    assert!(
+        error.to_string().contains("terminal graph output"),
+        "{error}"
+    );
+}
+
+#[test]
 fn strict_ml_only_session_converts_legacy_labels_in_both_directions() {
     for (from, to, default, input) in [
         (

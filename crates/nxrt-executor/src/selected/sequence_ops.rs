@@ -39,6 +39,9 @@ impl Executor {
         let inputs = self.plan[pi].inputs.clone();
         let outputs = self.plan[pi].outputs.clone();
         let op = self.graph.node(node_id).op_type.clone();
+        if is_zip_map(&op, self.graph.node(node_id).domain()) {
+            return self.exec_zip_map(node_id, resolved, external);
+        }
 
         match op.as_str() {
             "SequenceEmpty" => {
