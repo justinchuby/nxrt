@@ -204,6 +204,7 @@ mod tests {
             ];
             let counters = Arc::<Counters>::default();
             let kernel = Projection {
+                region_staging: None,
                 boundary: Boundary::Attention(Attention::compile(&cpu, &n, &shapes)?),
                 layouts: Default::default(),
                 post: None,

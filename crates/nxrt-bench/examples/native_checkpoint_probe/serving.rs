@@ -99,6 +99,9 @@ struct DriftSearch {
     #[cfg(feature = "ane")]
     #[serde(default)]
     combine_guard_cuts: bool,
+    /// Bound prefix trials that omit regions with measured staging.
+    #[cfg(feature = "ane")]
+    guard_banks: Option<weighted_prompts::BankSearch>,
     /// Compare a bounded wait for concurrent arrivals with the immediate guard.
     #[cfg(feature = "ane")]
     peer_wait_us: Option<std::num::NonZeroU16>,
@@ -554,14 +557,14 @@ impl Config {
             search.max_candidates
         );
         #[cfg(feature = "ane")]
-        if search.combine_guard_cuts {
+        if search.combine_guard_cuts || search.guard_banks.is_some() {
             ensure!(
                 search
                     .decode_guard
                     .and_then(|i| self.models.get(i))
                     .is_some_and(|m| m.guard_prompt_weights.is_some())
                     && plans.len() + reserved < search.max_candidates.get(),
-                "combine_guard_cuts requires weighted decode_guard and one spare candidate. Set guard_prompt_weights and increase max_candidates"
+                "combine_guard_cuts and guard_banks need a weighted decode_guard and spare candidates. Set guard_prompt_weights and increase max_candidates"
             );
         }
         #[cfg(feature = "ane")]
@@ -586,16 +589,24 @@ impl Config {
                 0
             };
             let cuts = search.guard_cut_probes.map_or(0, NonZeroUsize::get);
+            ensure!(
+                search.guard_banks.is_none() || cuts > 0 || !model.prefill_cuts.is_empty(),
+                "guard_banks needs measured prefixes. Set guard_cut_probes or prefill_cuts"
+            );
             // Every additional full width can propose its own prefix cuts.
             let total = tiles
                 .checked_add(1)
                 .and_then(|widths| widths.checked_mul(cuts.checked_add(1)?))
                 .and_then(|count| (count - 1).checked_mul(variants))
                 .and_then(|extra| extra.checked_add(usize::from(search.combine_guard_cuts)))
+                .and_then(|extra| {
+                    extra.checked_add(search.guard_banks.map_or(0, |s| s.probes.get()))
+                })
                 .and_then(|extra| (plans.len() + reserved).checked_add(extra));
             ensure!(
                 total.is_some_and(|n| n <= search.max_candidates.get()),
-                "guard_cut_probes={cuts} and ane_tile_probes={tiles} for {variants} guard variants exceed max_candidates={}. Reduce probes or raise the search limit",
+                "guard_cut_probes={cuts}, ane_tile_probes={tiles} for {variants} guard variants and guard_banks.probes={} exceed max_candidates={}. Reduce probes or raise the search limit",
+                search.guard_banks.map_or(0, |s| s.probes.get()),
                 search.max_candidates
             );
         }
@@ -2109,7 +2120,7 @@ fn validate_ranked(
     limit: NonZeroUsize,
     mut validate: impl FnMut(&Placement, &Score) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let mut last = NoPlacement("no measured placement passed prediction and latency checks").into();
+    let mut last = NoPlacement("no measured placement passed all constraints. Check the calibration log for prediction, latency and staging rejections").into();
     for (index, (placement, score)) in ranked.take(limit.get()).enumerate() {
         match validate(&placement, &score) {
             Err(error)
@@ -2587,6 +2598,12 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
     loop {
         if pending.is_empty() {
             pending.extend(split_probes::combine(&mut joint, &scores));
+        }
+        #[cfg(feature = "ane")]
+        if pending.is_empty()
+            && let Some(mix) = &mut weighted
+        {
+            pending.extend(mix.direct_probes());
         }
         #[cfg(feature = "ane")]
         if pending.is_empty()
@@ -4511,6 +4528,8 @@ mod tests {
                 #[cfg(feature = "ane")]
                 combine_guard_cuts: false,
                 #[cfg(feature = "ane")]
+                guard_banks: None,
+                #[cfg(feature = "ane")]
                 guard_cut_probes: None,
                 #[cfg(feature = "ane")]
                 peer_wait_us: None,
@@ -4573,6 +4592,27 @@ mod tests {
             assert!(weighted.placements().is_err());
             weighted.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(12).unwrap();
             assert_eq!(weighted.placements().unwrap(), plans);
+            let mut bank_search = weighted.clone();
+            bank_search.drift_search.as_mut().unwrap().guard_banks =
+                Some(serde_json::from_value(json!({"probes":2})).unwrap());
+            assert!(
+                bank_search
+                    .placements()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("guard_banks")
+            );
+            bank_search.drift_search.as_mut().unwrap().max_candidates =
+                NonZeroUsize::new(14).unwrap();
+            assert_eq!(bank_search.placements().unwrap(), plans);
+            bank_search.drift_search.as_mut().unwrap().guard_cut_probes = None;
+            assert!(
+                bank_search
+                    .placements()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("measured prefixes")
+            );
             weighted.models[0].ane_tile_search_max = NonZeroUsize::new(480);
             // One additional width plus both cuts, alongside the combined trial.
             weighted.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(14).unwrap();
