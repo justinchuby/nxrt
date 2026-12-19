@@ -335,6 +335,85 @@ fn group_norm_converts_float16_and_expands_affine_on_adreno() {
 
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_tree_min_max_keep_sparse_targets_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let x = add_val(&mut graph, "x", DataType::Float32, &[2, 1]);
+    let y = add_val(&mut graph, "y", DataType::Float32, &[2, 2]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(2));
+    for (name, data) in [
+        ("tree_roots", vec![0, 1, 2]),
+        ("nodes_featureids", vec![0; 3]),
+        ("nodes_truenodeids", vec![0, 2, 3]),
+        ("nodes_falsenodeids", vec![1, 2, 4]),
+        ("nodes_trueleafs", vec![1; 3]),
+        ("nodes_falseleafs", vec![1; 3]),
+        ("leaf_targetids", vec![0, 0, 0, 1, 1]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Tensor(TensorData::from_raw(DataType::Uint8, vec![3], vec![0; 3])),
+    );
+    for (name, values) in [
+        ("nodes_splits", &[0.0f32; 3][..]),
+        ("leaf_weights", &[-0.0f32, 2.0, 0.0, f32::NAN, -3.0][..]),
+    ] {
+        tree.attributes.insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float32,
+                vec![values.len()],
+                values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            )),
+        );
+    }
+    let id = graph.insert_node(tree);
+    let x = Tensor::from_f32(&[2, 1], &[-1.0, 1.0]).unwrap();
+    for (aggregate, expected) in [
+        (2, [-0.0f32, f32::MAX, 0.0, -3.0]),
+        (3, [-0.0, -f32::MAX, 2.0, -3.0]),
+    ] {
+        let mut graph = graph.clone();
+        graph
+            .node_mut(id)
+            .attributes_mut()
+            .insert("aggregate_function".into(), Attribute::Int(aggregate));
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        let output = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(
+            output[0].as_bytes(),
+            expected.map(f32::to_le_bytes).concat(),
+            "aggregation {aggregate}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
 fn ml_linear_classifier_converts_and_selects_exact_labels_on_adreno() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::{InferenceSession, Tensor};

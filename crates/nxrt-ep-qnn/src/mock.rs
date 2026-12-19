@@ -3919,6 +3919,109 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_tree_min_max_keep_sparse_targets_ties_and_nan_votes_on_qnn() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        for (dtype, config, extreme) in [
+            (DataType::Float16, QnnConfig::htp(), half::f16::MAX.to_f32()),
+            (DataType::Float32, QnnConfig::gpu(), f32::MAX),
+        ] {
+            let encode = |values: &[f32]| -> Vec<u8> {
+                if dtype == DataType::Float16 {
+                    values
+                        .iter()
+                        .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                        .collect()
+                } else {
+                    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+                }
+            };
+            let mut graph = Graph::new();
+            graph.set_opset_import("ai.onnx.ml", 5);
+            let x = add_val(&mut graph, "x", dtype, &[2, 1]);
+            let y = add_val(&mut graph, "y", dtype, &[2, 2]);
+            graph.set_inputs(vec![x]);
+            graph.set_outputs(vec![y]);
+            let mut tree = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+            tree.set_domain("ai.onnx.ml");
+            tree.attributes
+                .insert("n_targets".into(), Attribute::Int(2));
+            for (name, data) in [
+                ("tree_roots", vec![0, 1, 2]),
+                ("nodes_featureids", vec![0, 0, 0]),
+                ("nodes_truenodeids", vec![0, 2, 3]),
+                ("nodes_falsenodeids", vec![1, 2, 4]),
+                ("nodes_trueleafs", vec![1; 3]),
+                ("nodes_falseleafs", vec![1; 3]),
+                ("leaf_targetids", vec![0, 0, 0, 1, 1]),
+            ] {
+                tree.attributes.insert(name.into(), Attribute::Ints(data));
+            }
+            tree.attributes.insert(
+                "nodes_modes".into(),
+                Attribute::Tensor(TensorData::from_raw(DataType::Uint8, vec![3], vec![0; 3])),
+            );
+            for (name, values) in [
+                ("nodes_splits", &[0.0, 0.0, 0.0][..]),
+                ("leaf_weights", &[-0.0, 2.0, 0.0, f32::NAN, -3.0][..]),
+            ] {
+                tree.attributes.insert(
+                    name.into(),
+                    Attribute::Tensor(TensorData::from_raw(
+                        dtype,
+                        vec![values.len()],
+                        encode(values),
+                    )),
+                );
+            }
+            let id = graph.insert_node(tree);
+            let x = Tensor::from_raw(dtype, vec![2, 1], &encode(&[-1.0, 1.0])).unwrap();
+            for (aggregate, expected) in [
+                (2, [-0.0, extreme, 0.0, -3.0]),
+                (3, [-0.0, -extreme, 2.0, -3.0]),
+            ] {
+                let mut graph = graph.clone();
+                graph
+                    .node_mut(id)
+                    .attributes_mut()
+                    .insert("aggregate_function".into(), Attribute::Int(aggregate));
+                let mut cpu = InferenceSession::builder()
+                    .model_graph(graph.clone(), Default::default())
+                    .build()
+                    .unwrap();
+                let (runtime, telemetry) = mock_runtime(config.clone(), false, false, false);
+                let mut session = InferenceSession::builder()
+                    .model_graph(graph, Default::default())
+                    .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                        QnnSharedContext::new(runtime).unwrap(),
+                        None,
+                    )))
+                    .option("opset_conversion", "strict")
+                    .build()
+                    .unwrap();
+                let nodes = session.graph().nodes();
+                assert_eq!(nodes.len(), 1);
+                assert_eq!(
+                    crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+                    Some(config.backend),
+                );
+                let output = session.run(&[("x", &x)]).unwrap();
+                assert_eq!(
+                    output[0].as_bytes(),
+                    encode(&expected),
+                    "{aggregate} {dtype:?}"
+                );
+                assert_eq!(
+                    output[0].as_bytes(),
+                    cpu.run(&[("x", &x)]).unwrap()[0].as_bytes()
+                );
+                assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
     fn ml_tree_ensemble_routes_membership_and_missing_in_fp16_on_qnn_htp() {
         use nxrt_session::{InferenceSession, Tensor};
 

@@ -310,10 +310,6 @@ impl Forest {
         self.targets
     }
 
-    pub fn sums(&self) -> bool {
-        self.aggregate == Aggregation::Sum
-    }
-
     pub fn aggregation(&self) -> Aggregation {
         self.aggregate
     }

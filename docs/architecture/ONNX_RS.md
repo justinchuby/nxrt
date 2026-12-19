@@ -1211,8 +1211,8 @@ Drift supports `SUM`, `MIN`, and `MAX`. Its traversal declines the native
 `AVERAGE` mode because it requires FP64 intermediates; a converted legacy
 `AVERAGE` instead uses `SUM` followed by `Div`. The Drift Metal and trusted
 ROCm plugin suites cover conversion from a legacy regressor without Host fallback.
-QNN lowers small static `SUM` forests to feature gathers, comparisons,
-selections, and ordered adds. It admits FP16 tree tensors on HTP and FP32 on
+QNN lowers small static `SUM`, `MIN`, and `MAX` forests to feature gathers,
+comparisons, selections, and ordered accumulation. It admits FP16 tree tensors on HTP and FP32 on
 Adreno in user-provided precision mode, subject to backend validation. Mock
 execution covers both profiles; it does not establish hardware parity.
 All of the tree execution profiles above accept `LOGISTIC` and `SOFTMAX` after
@@ -1222,7 +1222,7 @@ inverse-normal approximation. It returns negative/positive infinity at
 probabilities 0/1 and NaN outside `[0, 1]`. ANE and QNN lower the calculation to
 native arithmetic, comparisons, and selections; their Float16 form keeps small
 nonzero quantiles near probability 0.5.
-CPU, CUDA, ROCm, Drift, QNN, and the single-target ANE lowering also accept
+CPU, CUDA, ROCm, Drift, QNN, and ANE also accept
 native `SOFTMAX_ZERO`. It excludes scores with magnitude at most `1e-7` from
 normalization, returns zero for masked scores in a valid row, and returns NaNs
 when the entire row is masked. QNN explicitly guards invalid rows before

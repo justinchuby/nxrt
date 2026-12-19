@@ -2,14 +2,16 @@
 
 use std::collections::HashMap;
 
-use nxrt_ep_ops::tree_ensemble::{Branch, Compare, Forest, PostTransform};
+use nxrt_ep_ops::tree_ensemble::{Aggregation, Branch, Compare, Forest, PostTransform};
 use nxrt_ir::linear_regressor::Transform;
 use nxrt_ir::{DataType, Graph, Node};
 
 use super::{LoweredTensor, LoweredUnit, QnnParamSpec, ml_scores::ScoreOps, require_static_dims};
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
-use crate::ffi::{QNN_DATATYPE_FLOAT_16, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32};
+use crate::ffi::{
+    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_16, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_32,
+};
 use crate::runtime::QnnRuntime;
 use crate::shared_context::QuantEncoding;
 
@@ -57,12 +59,19 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             "features and scores must match the {dtype:?} tree tensors"
         )));
     }
-    if !forest.sums() {
-        return Err(unsupported(
-            "this QNN lowering supports SUM aggregation; use a traversal-based EP for other modes"
-                .into(),
-        ));
-    }
+    let finite_max = if dtype == DataType::Float16 {
+        half::f16::MAX.to_f64()
+    } else {
+        f64::from(f32::MAX)
+    };
+    let (initial, comparator) = match forest.aggregation() {
+        Aggregation::Sum => (0.0, None),
+        Aggregation::Min => (finite_max, Some("ElementWiseLess")),
+        Aggregation::Max => (-finite_max, Some("ElementWiseGreater")),
+        Aggregation::Average => return Err(unsupported(
+            "AVERAGE needs wide intermediates; use SUM/MIN/MAX or a provider preserving the AVERAGE rounding".into(),
+        )),
+    };
     let input_dims = require_static_dims(backend, graph, *input)?;
     let output_dims = require_static_dims(backend, graph, *output)?;
     let [batch, features] = input_dims.as_slice() else {
@@ -84,14 +93,20 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     let post_transform = forest.post_transform();
     let within_budget = forest
         .postorder()
-        .try_fold(forest.roots().len(), |cost, (_, split)| {
-            let compares = match &split.compare {
-                Compare::Threshold(..) => 1,
-                Compare::Membership(values) => values.len(),
-            };
-            cost.checked_add(compares.checked_mul(2)?.checked_add(3)?)
-                .filter(|&cost| cost <= MAX_OPS)
-        })
+        .try_fold(
+            forest
+                .roots()
+                .len()
+                .saturating_mul(1 + usize::from(comparator.is_some())),
+            |cost, (_, split)| {
+                let compares = match &split.compare {
+                    Compare::Threshold(..) => 1,
+                    Compare::Membership(values) => values.len(),
+                };
+                cost.checked_add(compares.checked_mul(2)?.checked_add(3)?)
+                    .filter(|&cost| cost <= MAX_OPS)
+            },
+        )
         .is_some();
     if !within_budget
         || forest.leaves().len().saturating_mul(forest.targets()) > MAX_CONSTANT_SCORES
@@ -115,7 +130,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     let mut columns = HashMap::new();
     let mut leaves = HashMap::new();
     let mut splits: HashMap<_, LoweredTensor> = HashMap::new();
-    let zero = builder.constant("zero".into(), 1, [0.0]);
+    let seed = builder.constant("seed".into(), 1, [initial]);
 
     for (id, split) in forest.postorder() {
         let mut resolve = |branch| match branch {
@@ -128,7 +143,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
                         format!("leaf_{index}"),
                         targets,
                         (0..forest.targets())
-                            .map(|column| if column == target { weight } else { 0.0 }),
+                            .map(|column| if column == target { weight } else { initial }),
                     )
                 })
                 .clone(),
@@ -205,7 +220,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         return Err(unsupported("constant-only forests have no feature-dependent QNN computation; use a provider with constant tree support".into()));
     }
 
-    let mut score = zero;
+    let mut score = seed;
     let mut rows = 1;
     for (i, root) in forest.roots().iter().enumerate() {
         let vote = &splits[root];
@@ -215,12 +230,29 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         } else {
             builder.internal(data_type, rows, targets)
         };
-        builder.emit(
-            "ElementWiseAdd",
-            vec![score, vote.clone()],
-            next.clone(),
-            Vec::new(),
-        );
+        if let Some(comparator) = comparator {
+            // Strict comparisons ignore NaN weights and retain the prior winner on ties.
+            let mask = builder.internal(QNN_DATATYPE_BOOL_8, rows, targets);
+            builder.emit(
+                comparator,
+                vec![vote.clone(), score.clone()],
+                mask.clone(),
+                Vec::new(),
+            );
+            builder.emit(
+                "ElementWiseSelect",
+                vec![mask, vote.clone(), score],
+                next.clone(),
+                Vec::new(),
+            );
+        } else {
+            builder.emit(
+                "ElementWiseAdd",
+                vec![score, vote.clone()],
+                next.clone(),
+                Vec::new(),
+            );
+        }
         score = next;
     }
     let transform = match post_transform {
