@@ -10,6 +10,11 @@ extern "C" __global__ void pointwise(
     unsigned int kind, Broadcast layout) {
   for (auto i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
        i < count; i += (unsigned long long)gridDim.x * blockDim.x) {
+    if (kind == NXRT_DENSE_ADD_F32) {
+      static_cast<float*>(output)[i] =
+          static_cast<const float*>(input)[i] + static_cast<const float*>(rhs)[i];
+      continue;
+    }
     if (kind == NXRT_CAST_F64) {
       static_cast<float*>(output)[i] = static_cast<float>(static_cast<const double*>(input)[i]);
       continue;

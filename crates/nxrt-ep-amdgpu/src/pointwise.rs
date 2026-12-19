@@ -28,6 +28,11 @@ enum Kind {
     AddF64,
     DivF32,
     DivF64,
+    DenseAddF32,
+}
+
+fn dense_add<T: PartialEq>(kind: &Kind, left: &[T], right: &[T]) -> bool {
+    matches!(kind, Kind::AddF32) && left == right
 }
 
 pub(crate) static SOURCE: LazyLock<String> = LazyLock::new(|| {
@@ -40,6 +45,7 @@ pub(crate) static SOURCE: LazyLock<String> = LazyLock::new(|| {
         ("NXRT_ADD_F64", Kind::AddF64),
         ("NXRT_DIV_F32", Kind::DivF32),
         ("NXRT_DIV_F64", Kind::DivF64),
+        ("NXRT_DENSE_ADD_F32", Kind::DenseAddF32),
     ] {
         source.push_str(&format!("#define {name} {}\n", value as u32));
     }
@@ -129,7 +135,7 @@ impl Op {
         dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> Result<()> {
-        self.kind(dtypes)?;
+        let (kind, _) = self.kind(dtypes)?;
         if shapes.len() != self.arity() || layouts.len() != self.arity() {
             return Err(invalid("supply shape and layout metadata for each input"));
         }
@@ -141,6 +147,9 @@ impl Op {
             }
         }
         if let [a, b] = shapes {
+            if dense_add(&kind, a, b) {
+                return Ok(());
+            }
             if a.len().max(b.len()) > MAX_RANK {
                 return Err(invalid(format_args!(
                     "broadcast rank exceeds {MAX_RANK}; reshape the operands or select another EP"
@@ -200,7 +209,7 @@ impl Kernel for Pointwise {
         let ([y], [left, ..]) = (outputs, inputs) else {
             return Err(invalid("bind input operands and one output"));
         };
-        let (kind, dtype, right) = match inputs {
+        let (mut kind, dtype, right) = match inputs {
             [left] => {
                 let (kind, dtype) = self.op.kind(&[left.dtype])?;
                 (kind, dtype, None)
@@ -212,7 +221,12 @@ impl Kernel for Pointwise {
             _ => return Err(invalid("bind one input for Cast or two for Add and Div")),
         };
         let mut layout = if let Some(right) = right {
-            Broadcast::encode(left.shape, right.shape, y.shape)?
+            if dense_add(&kind, left.shape, right.shape) && y.shape == left.shape {
+                kind = Kind::DenseAddF32;
+                Broadcast::default()
+            } else {
+                Broadcast::encode(left.shape, right.shape, y.shape)?
+            }
         } else if left.shape == y.shape {
             Broadcast::default()
         } else {
@@ -284,5 +298,38 @@ mod tests {
         let with_scalar = Broadcast::encode(&[2, 3], &[], &[2, 3]).unwrap();
         assert_eq!(&with_scalar.right[..2], &[0, 0]);
         assert!(Broadcast::encode(&[2, 1, 3], &[4, 1], &[2, 1, 3]).is_err());
+    }
+
+    #[test]
+    fn flat_add_requires_equal_fp32_shapes_and_preserves_generic_routes() {
+        use nxrt_ir::{Dim, SymbolId};
+
+        let lhs = vec![Dim::Symbolic(SymbolId(0)); MAX_RANK + 1];
+        let layouts = [TensorLayout::contiguous(), TensorLayout::contiguous()];
+        assert!(
+            Op::Add
+                .admit(
+                    &[lhs.clone(), lhs.clone()],
+                    &[DataType::Float32; 2],
+                    &layouts
+                )
+                .is_ok()
+        );
+        assert!(
+            Op::Add
+                .admit(&[lhs.clone(), lhs], &[DataType::Float64; 2], &layouts)
+                .is_err()
+        );
+        let left = [Dim::Static(2), Dim::Static(3)];
+        let right = [Dim::Static(3)];
+        assert!(!dense_add(&Kind::AddF32, &left, &right));
+        assert!(!dense_add(&Kind::AddF64, &left, &left));
+        for dtype in [DataType::Float32, DataType::Float64] {
+            assert!(
+                Op::Add
+                    .admit(&[left.to_vec(), right.to_vec()], &[dtype; 2], &layouts)
+                    .is_ok()
+            );
+        }
     }
 }

@@ -31,7 +31,9 @@ Final-axis FP32 `RMSNormalization` accepts a matching vector scale and
 symbolic leading dimensions without staging its intermediate to host memory.
 HIPRTC runs Float32 and Float64 `TreeEnsemble-5`. Standard opset-29 `Add` and
 `Div` support equally typed, dense Float32 or Float64 operands with
-multidirectional broadcasting through rank eight. `Cast` supports Float64,
+multidirectional broadcasting through rank eight. Equal-shape Float32 `Add`
+also accepts shared symbolic extents and uses a flat device loop instead of
+computing broadcast offsets. `Cast` supports Float64,
 Int32, and Int64 inputs to Float32. These operations keep the average,
 base-value addition, and final cast of converted Float64 regressors on-device.
 `Binarizer`, `Imputer`, `Normalizer`, and `Scaler` also run through HIPRTC,
