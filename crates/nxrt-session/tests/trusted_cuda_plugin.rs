@@ -34,6 +34,201 @@ fn relu_graph(extent: usize) -> Graph {
 }
 
 #[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA-enabled cdylib; set ONNX_GENAI_CUDA_EP_LIB"]
+fn configured_cuda_funded_dense_eager_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::{
+        DeviceGraphOwner, DeviceGraphSlot,
+        abi::{
+            GovernedDeviceMemory, PluginOutputDisposition,
+            cuda_plugin::CudaPluginFactoryHandle,
+            native_mapped_checkout::{CudaHostFundedColdPool, NativeBatchGranuleV1},
+        },
+    };
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+
+    let path = PathBuf::from(
+        std::env::var_os("ONNX_GENAI_CUDA_EP_LIB").ok_or("set the CUDA plugin path")?,
+    )
+    .canonicalize()?;
+    let device = DeviceKey::device(0);
+    let limit = 512 << 20;
+    let ledger = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        device, limit, 0, 0,
+    )));
+    let manager = ProcessMemoryManager::new()?;
+    let authority = manager.register_authority(
+        device,
+        "strict CUDA acceptance",
+        Arc::new(()),
+        ledger.clone(),
+    )?;
+    manager.delegate_authority_capacity(&authority, Tier::Device, limit)?;
+    let holder = manager.register_holder(&authority, "dense outputs", None)?;
+    let governor = GovernedDeviceMemory::new(0, ledger.clone())?;
+    let factory =
+        unsafe { CudaPluginFactoryHandle::open_path(&path, 0, None, Some(governor.clone())) }?;
+    let foreign = unsafe { CudaPluginFactoryHandle::open_path(&path, 0, None, Some(governor)) }?;
+    let pool =
+        CudaHostFundedColdPool::open_for_compute(&factory, &manager, &authority, &holder, 4)?;
+    let request = pool.request();
+    let granule = |index| NativeBatchGranuleV1 {
+        allocation: request.allocation,
+        generation: request.allocation_generation,
+        offset: index * request.bytes,
+    };
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let width = usize::try_from(request.bytes)? / size_of::<f32>() + 2;
+    let graph = relu_graph(width);
+    let compile = |factory: &CudaPluginFactoryHandle| {
+        let (_, kernel) = factory.compile_device_graph(&graph, None, cpu.clone())?;
+        kernel.prepare_device_invocation(&[PluginOutputDisposition::Resident])
+    };
+    let producer = compile(&factory)?;
+    let consumer = compile(&factory)?;
+    let foreign_plan = compile(&foreign)?;
+    let seed: Vec<_> = (0..width)
+        .flat_map(|i| (if i % 2 == 0 { -2_f32 } else { 5. }).to_ne_bytes())
+        .collect();
+    let expected: Vec<_> = (0..width)
+        .flat_map(|i| (if i % 2 == 0 { 0_f32 } else { 5. }).to_ne_bytes())
+        .collect();
+    let input = producer.upload_input(0, &seed, None)?;
+    let mut other_output = foreign_plan.allocate_output_buffer(0, None)?;
+    let baseline = ledger.used(Tier::Device);
+    let first = pool.checkout_batch(&[granule(0)])?;
+    assert!(first.published);
+    let mut receipts: Vec<_> = first.owners.into_iter().map(Option::unwrap).collect();
+    let partial = producer
+        .bind_funded_output(0, &pool, granule(0), &mut receipts, None)
+        .err()
+        .ok_or("partial backing was accepted")?;
+    assert!(
+        partial
+            .to_string()
+            .contains("exactly the dense port extent"),
+        "{partial}"
+    );
+    let rest = pool.checkout_batch(&[granule(1)])?;
+    assert!(rest.published);
+    receipts.extend(rest.owners.into_iter().map(Option::unwrap));
+    let stale = NativeBatchGranuleV1 {
+        generation: request.allocation_generation + 1,
+        ..granule(0)
+    };
+    let stale = producer
+        .bind_funded_output(0, &pool, stale, &mut receipts, None)
+        .err()
+        .ok_or("stale backing was accepted")?;
+    assert!(stale.to_string().contains("stale"), "{stale}");
+    let rejected = foreign_plan
+        .bind_funded_output(0, &pool, granule(0), &mut receipts, None)
+        .err()
+        .ok_or("foreign factory accepted the backing")?;
+    assert!(rejected.to_string().contains("did not pin"), "{rejected}");
+    assert_eq!(receipts.len(), 2);
+    let mut first = producer.bind_funded_output(0, &pool, granule(0), &mut receipts, None)?;
+    assert!(receipts.is_empty() && first.completed().is_none());
+    let mut second: Vec<_> = pool
+        .checkout_batch(&[granule(2), granule(3)])?
+        .owners
+        .into_iter()
+        .map(Option::unwrap)
+        .collect();
+    let mut next = consumer.bind_funded_output(0, &pool, granule(2), &mut second, None)?;
+    assert!(second.is_empty());
+    let paid = 4 * request.bytes;
+    assert_eq!(
+        (ledger.used(Tier::Device) - baseline, pool.mapped_bytes()),
+        (paid, paid)
+    );
+    let booked = manager.snapshot()?;
+    assert_eq!(booked.external_capacities.len(), 1);
+    assert_eq!(booked.external_capacities[0].bytes, paid);
+
+    // The governed factory deliberately has no capture-validation latch.
+    // A second factory in this image exercises the same process capture gate.
+    let capture_factory = unsafe { CudaPluginFactoryHandle::open_path(&path, 0, None, None) }?;
+    let allocation_count = factory
+        .device_allocation_counts()
+        .ok_or("missing CUDA allocation counters")?
+        .0;
+    let capture = capture_factory.begin_owned_device_graph_capture(
+        DeviceGraphOwner::new(),
+        DeviceGraphSlot::Primary,
+        None,
+    )?;
+    let refused = producer.run_into(&[&input], &mut [&mut first], None);
+    capture_factory.abort_owned_device_graph_capture(capture)?;
+    let refused = refused.unwrap_err();
+    assert!(
+        refused.to_string().contains("outside CUDA capture"),
+        "{refused}"
+    );
+    assert!(first.completed().is_none());
+    producer.run_into(&[&input], &mut [&mut first], None)?;
+    let resident = first.into_completed().expect("fenced funded producer");
+    let refused = foreign_plan
+        .run_into(&[&resident], &mut [&mut other_output], None)
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("exact device allocation scope"),
+        "{refused}"
+    );
+    consumer.run_into(&[&resident], &mut [&mut next], None)?;
+    assert_eq!(consumer.read_output_buffer(0, &next, None)?, expected);
+    assert_eq!(
+        (ledger.used(Tier::Device) - baseline, pool.mapped_bytes()),
+        (paid, paid)
+    );
+    assert_eq!(
+        factory.device_allocation_counts().unwrap().0,
+        allocation_count,
+        "funded eager runs must not allocate ordinary GPU backing"
+    );
+    println!(
+        "NATIVE_DENSE_OUTPUT exact_bytes={} granule_bytes={} funded_bytes={paid} strict_dynamic=true",
+        expected.len(),
+        request.bytes
+    );
+
+    let capture = capture_factory.begin_owned_device_graph_capture(
+        DeviceGraphOwner::new(),
+        DeviceGraphSlot::Primary,
+        None,
+    )?;
+    drop((pool, resident, next));
+    assert_eq!(ledger.used(Tier::Device) - baseline, paid);
+    capture_factory.abort_owned_device_graph_capture(capture)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let snapshot = manager.snapshot()?;
+        if snapshot.external_capacities.is_empty() && snapshot.mechanism_snapshots.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dense disposal did not drain after capture: {snapshot:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(ledger.used(Tier::Device), baseline);
+    drop((input, other_output, producer, consumer, foreign_plan));
+    factory.wait_for_deferred_releases()?;
+    foreign.wait_for_deferred_releases()?;
+    drop((foreign, factory, capture_factory));
+    assert_eq!(ledger.used(Tier::Device), 0);
+    println!(
+        "NATIVE_DENSE_CLOSE pending_during_capture={paid} physical_bytes=0 mapped_registrations=0"
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std::error::Error>> {
     let library = cuda_plugin_path()?;
