@@ -196,6 +196,110 @@ fn strict_ml_float_label_upgrade_preserves_signed_zero_and_nan_payloads() {
 }
 
 #[test]
+fn strict_ml_upgrade_executes_native_preprocessing() {
+    let f64_bytes = |data: &[f64]| {
+        data.iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let fp_bytes = |data: &[f32]| {
+        data.iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let int_bytes = |data: &[i64]| {
+        data.iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let bits = f64::from_bits(0x7ff8_0000_0000_0042);
+    for (op, input, shape, dtype, output_dtype, attrs, expected) in [
+        (
+            "Binarizer",
+            int_bytes(&[16_777_216, 16_777_217, i64::MAX]),
+            vec![3],
+            DataType::Int64,
+            DataType::Int64,
+            vec![("threshold", Attribute::Float(16_777_216.0))],
+            int_bytes(&[0, 1, 1]),
+        ),
+        (
+            "Binarizer",
+            int_bytes(&[-2, -1, 0]),
+            vec![3],
+            DataType::Int64,
+            DataType::Int64,
+            vec![("threshold", Attribute::Float(-1.5))],
+            int_bytes(&[0, 1, 1]),
+        ),
+        (
+            "Normalizer",
+            fp_bytes(&[-2.0, -1.0, -3.0, -0.0, 0.0, 0.0]),
+            vec![2, 3],
+            DataType::Float32,
+            DataType::Float32,
+            vec![],
+            fp_bytes(&[2.0, 1.0, 3.0, -0.0, 0.0, 0.0]),
+        ),
+        (
+            "Normalizer",
+            f64_bytes(&[3.0, 4.0]),
+            vec![2],
+            DataType::Float64,
+            DataType::Float32,
+            vec![("norm", Attribute::String(b"L2".to_vec()))],
+            fp_bytes(&[0.6, 0.8]),
+        ),
+        (
+            "Scaler",
+            int_bytes(&[1, 2, 3, 4, 5, 6]),
+            vec![2, 3],
+            DataType::Int64,
+            DataType::Float32,
+            vec![
+                ("offset", Attribute::Floats(vec![2.0, -1.0, 0.0])),
+                ("scale", Attribute::Floats(vec![0.5])),
+            ],
+            fp_bytes(&[-0.5, 1.5, 1.5, 1.0, 3.0, 3.0]),
+        ),
+        (
+            "Imputer",
+            f64_bytes(&[bits, -0.0, f64::INFINITY, bits]),
+            vec![2, 2],
+            DataType::Float64,
+            DataType::Float64,
+            vec![
+                ("imputed_value_floats", Attribute::Floats(vec![7.0, 9.0])),
+                ("replaced_value_float", Attribute::Float(f32::NAN)),
+            ],
+            f64_bytes(&[7.0, -0.0, f64::INFINITY, 9.0]),
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = graph.create_named_value("x", dtype, static_shape(shape.iter().copied()));
+        let y = graph.create_named_value("y", output_dtype, static_shape(shape.iter().copied()));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes
+            .extend(attrs.into_iter().map(|(name, value)| (name.into(), value)));
+        graph.insert_node(node);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let input = Tensor::from_raw(dtype, shape, &input).unwrap();
+        let output = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(output[0].dtype, output_dtype, "{op}");
+        assert_eq!(output[0].as_bytes(), expected, "{op}");
+    }
+}
+
+#[test]
 fn strict_ml_tree_regressor_upgrade_executes_sparse_targets_and_constant_tree() {
     let mut graph = Graph::new();
     graph.set_opset_import("ai.onnx.ml", 3);

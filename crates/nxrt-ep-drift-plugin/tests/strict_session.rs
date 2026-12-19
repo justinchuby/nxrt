@@ -13746,6 +13746,22 @@ fn check_ml_preprocess(
         "strict INT32 Binarizer bytes {:?}",
         output[0].as_bytes()
     );
+    let output = session(
+        "Binarizer",
+        i32,
+        i32,
+        &[5],
+        vec![("threshold", Attribute::Float(-0.5))],
+    )?
+    .run(&[("x", &ints)])?;
+    let expected = [0i32, 0, 1, 1, 1]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        output[0].as_bytes() == expected,
+        "strict fractional INT32 threshold"
+    );
 
     let threshold = 1i64 << 40;
     let words = Tensor::from_i64(
@@ -19402,6 +19418,14 @@ fn strict_ml_tree_probit_maps_probability_edges_and_preserves_a_small_tail() -> 
     assert!((scores[7] + 9.280_11).abs() < 1e-4);
     assert!(scores[8] > 0.0 && scores[8] < 1.0e-6);
     Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_preprocessing_contracts() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    check_ml_preprocess(&build)?;
+    check_ml_features(build)
 }
 
 #[test]
