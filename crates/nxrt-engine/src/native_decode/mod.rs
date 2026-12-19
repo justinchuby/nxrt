@@ -2977,10 +2977,7 @@ impl NativeDecodeSession {
 
     #[cfg(feature = "native-cuda")]
     pub(crate) fn cuda_hard_kv_len(&self) -> Option<usize> {
-        self.cuda
-            .as_ref()
-            .map(DecodeCudaState::hard_max_len)
-            .or_else(|| self.resident_windowed_cuda_limit())
+        self.cuda.as_ref().map(DecodeCudaState::hard_max_len)
     }
 
     /// Number of captured device-graph segments installed by the most recent
@@ -3154,17 +3151,14 @@ impl NativeDecodeSession {
                 &self.compressed_state,
                 max_context,
             )?);
-        // A strict plugin's Session can present Host tensor ingress even
-        // when an enrolled Device pool owns its resident KV.
-        let tier = self.funded_kv_tier().unwrap_or_else(|| {
-            if self.resident_windowed_cuda_limit().is_none()
-                && self.session.device_id().is_host_accessible()
-            {
-                nxrt_memory_api::Tier::Host
-            } else {
-                nxrt_memory_api::Tier::Device
-            }
-        });
+        // Same reasoning as `recurrent_state_reservation`: where these live is a
+        // fact about the running system, not about the holder. A CPU EP session
+        // holds them in host memory.
+        let tier = if self.session.device_id().is_host_accessible() {
+            nxrt_memory_api::Tier::Host
+        } else {
+            nxrt_memory_api::Tier::Device
+        };
         Ok((bytes, tier))
     }
 
@@ -3658,7 +3652,21 @@ impl NativeDecodeSession {
                 logits = chunk_logits;
             }
             offset += slice.len();
-            self.report_text_prefill_chunk(offset, token_ids.len())?;
+            if offset < token_ids.len()
+                && let Some(scope) = self.prefill_progress.as_ref()
+            {
+                scope
+                    .control
+                    .check(crate::GenerationBoundary::AfterDecoderForward)?;
+                scope
+                    .control
+                    .report_prompt_progress(crate::pipeline::PromptProgress {
+                        total: scope.total,
+                        cache: scope.cache,
+                        processed: (scope.base_processed + offset).min(scope.total),
+                        elapsed: scope.base_elapsed + scope.started.elapsed(),
+                    })?;
+            }
         }
         if collected_mtp_rows > 0 {
             self.last_mtp_hidden_rows = Some((collected_mtp_rows, collected_mtp_hidden));
@@ -3671,44 +3679,6 @@ impl NativeDecodeSession {
         } else {
             logits
         })
-    }
-
-    fn plan_text_prefill_chunks(
-        &self,
-        past_len: usize,
-        rows: usize,
-        can_pad_bucket: bool,
-    ) -> Option<Vec<usize>> {
-        prefill_chunk_plan_with_interactive_cap(
-            self.prefill_chunk_size,
-            self.interactive_prefill_chunk_cap,
-            self.has_plugin_fused,
-            self.has_sparse_indexed_attention,
-            can_pad_bucket,
-            false,
-            self.fixed_attention_context,
-            past_len,
-            rows,
-        )
-    }
-
-    fn report_text_prefill_chunk(&self, offset: usize, total: usize) -> anyhow::Result<()> {
-        if offset < total
-            && let Some(scope) = self.prefill_progress.as_ref()
-        {
-            scope
-                .control
-                .check(crate::GenerationBoundary::AfterDecoderForward)?;
-            scope
-                .control
-                .report_prompt_progress(crate::pipeline::PromptProgress {
-                    total: scope.total,
-                    cache: scope.cache,
-                    processed: (scope.base_processed + offset).min(scope.total),
-                    elapsed: scope.base_elapsed + scope.started.elapsed(),
-                })?;
-        }
-        Ok(())
     }
 
     fn check_fixed_attention_context(&self, past_len: usize, rows: usize) -> anyhow::Result<()> {
@@ -3974,7 +3944,6 @@ impl NativeDecodeSession {
             callback,
             pipeline_request,
             true,
-            None,
         )
     }
 
@@ -3990,7 +3959,6 @@ impl NativeDecodeSession {
         staged_output_observer: Option<&mut crate::pipeline::ToolCallStagedOutputObserver>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
         pipeline_request: Option<crate::pipeline::PipelineGenerateRequest>,
-        resident: Option<&mut resident::ResidentCandidate>,
     ) -> anyhow::Result<GenerateResult> {
         self.generate_from_zero_with_callback_and_staged_observer(
             prompt_tokens,
@@ -4003,7 +3971,6 @@ impl NativeDecodeSession {
             callback,
             pipeline_request,
             false,
-            resident,
         )
     }
 
@@ -4020,7 +3987,6 @@ impl NativeDecodeSession {
         callback: Option<&mut GenerateTokenCallback<'_>>,
         pipeline_request: Option<crate::pipeline::PipelineGenerateRequest>,
         reset_owner: bool,
-        resident: Option<&mut resident::ResidentCandidate>,
     ) -> anyhow::Result<GenerateResult> {
         if prompt_tokens.is_empty()
             && !(pipeline_request.is_some()
@@ -4030,14 +3996,7 @@ impl NativeDecodeSession {
         {
             bail!("native generation requires at least one prompt token");
         }
-        if resident.is_some() {
-            anyhow::ensure!(
-                self.resident_windowed_cuda_limit().is_some()
-                    && self.current_len == 0
-                    && pipeline_request.is_some(),
-                "bound resident image generation requires the empty disposable CUDA owner and its admitted workflow inputs"
-            );
-        } else if reset_owner {
+        if reset_owner {
             self.reset()?;
         } else {
             self.rewind(0)?;
@@ -4065,7 +4024,7 @@ impl NativeDecodeSession {
         let mut backend = NativeLoopAdapter {
             session: self,
             state: &mut continuation,
-            resident,
+            resident: None,
         };
         let mut state = DecodeLoopState::new(
             0,
@@ -4216,7 +4175,6 @@ impl NativeDecodeSession {
                     control,
                     staged_output_observer,
                     callback,
-                    None,
                     None,
                 );
             }

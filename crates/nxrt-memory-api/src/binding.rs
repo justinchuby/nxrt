@@ -1771,18 +1771,6 @@ impl MemoryBinding {
         self.mechanism.snapshot()
     }
 
-    /// Run one external backing operation on this registered mechanism.
-    /// Admission checks and pins the exact generation before calling `run`;
-    /// neither the mechanism lock nor registry lock is held during the call.
-    pub fn with_active_mechanism<R>(
-        &self,
-        operation: &'static str,
-        run: impl FnOnce() -> R,
-    ) -> Result<R, BindingError> {
-        let _active = self.mechanism.begin_active(operation)?;
-        Ok(run())
-    }
-
     pub(crate) fn mechanism(&self) -> &Arc<MechanismEntry> {
         &self.mechanism
     }
@@ -2524,36 +2512,6 @@ impl BoundVirtualBacking {
             )?;
         drop(active);
         Ok(unmapped)
-    }
-
-    pub fn validate_committed_range(
-        &self,
-        allocation: &BoundAllocation,
-        offset: usize,
-        bytes: usize,
-    ) -> Result<(), BindingError> {
-        let _active = self
-            .binding
-            .mechanism
-            .begin_active("validating bound allocation coverage")?;
-        self.binding.mechanism.validate_allocation(
-            self.binding.identity,
-            allocation,
-            "validating allocation coverage query",
-        )?;
-        self.binding
-            .mechanism
-            .allocator()
-            .as_virtual_backing()
-            .expect("capability presence is stable for a registered allocator")
-            .validate_committed_range(AllocationCommitRange {
-                ptr: allocation.ptr,
-                allocation_bytes: allocation.bytes,
-                align: allocation.align,
-                offset,
-                bytes,
-            })?;
-        Ok(())
     }
 
     pub fn allocation_committed_bytes(

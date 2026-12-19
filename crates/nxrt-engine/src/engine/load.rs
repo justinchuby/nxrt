@@ -792,11 +792,6 @@ impl Engine {
         programmatic: bool,
         provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<Self> {
-        #[cfg(feature = "native-cuda")]
-        anyhow::ensure!(
-            !config.native_cuda_funded_kv || (!model_dir.is_dir() && provider.is_some()),
-            "funded CUDA KV requires an original GGUF file and a caller-owned Device authority; do not route an authored directory or standalone default through this mode"
-        );
         anyhow::ensure!(
             !model_dir.is_dir() || !config.gguf_import.has_source_configs(),
             "model directory {} has no GGUF source configuration consumer; remove --hf-config/--gguf-source-config or select an original GGUF instead of an authored package",
@@ -1025,15 +1020,6 @@ impl Engine {
         >,
     ) -> anyhow::Result<Box<Self>> {
         let config = admit_native_only_device_backend(config)?;
-        #[cfg(feature = "native-cuda")]
-        admit_funded_cuda_kv_dispatch(
-            &config,
-            prepared.is_imported(),
-            prepared
-                .import()
-                .is_some_and(|imported| imported.paired_workflow.is_some()),
-            authority_provider.is_some(),
-        )?;
         prepared.validate_authority(&config, authority_provider.as_ref())?;
         #[cfg(feature = "native-backend")]
         let (config, shared_kv) = {
@@ -2258,30 +2244,6 @@ impl Engine {
             .gguf_import
             .windowed_cuda_image_max_peak_kv_bytes
             .is_some();
-        #[cfg(feature = "native-cuda")]
-        let funded_cuda_kv = config.native_cuda_funded_kv;
-        #[cfg(not(feature = "native-cuda"))]
-        let funded_cuda_kv = false;
-        #[cfg(feature = "native-cuda")]
-        anyhow::ensure!(
-            !funded_cuda_kv
-                || (native_cuda_load
-                    && prepared.import().is_some()
-                    && !windowed_cuda
-                    && config.mmproj.is_none()
-                    && config.host_placement.is_none()
-                    && config.host_prefill.is_none()
-                    && config.fixed_pipeline.is_none()
-                    && config.draft_model.is_none()
-                    && matches!(
-                        config.speculative_mode,
-                        SpeculativeMode::None | SpeculativeMode::PromptLookup { .. }
-                    )
-                    && cuda_offload_policy.is_some_and(|policy| policy.managed_no_spill
-                        && policy.dynamic_kv_weight_lending
-                        && !policy.enabled)),
-            "funded CUDA KV needs a Native CUDA GGUF text decoder with managed lending, resident weights, no split placement, and either prompt lookup or disabled speculation"
-        );
         let (native_session, prefill_session, pipeline) = {
             let _span = nxrt_ort::prof_span!("engine.native_session_load");
             let decoder_source = shared_decoder_source.unwrap_or_else(|| prepared.native_source());
@@ -2340,24 +2302,7 @@ impl Engine {
                     )
                 })
                 .transpose()?;
-            #[cfg(feature = "native-cuda")]
-            let funded_target = |options| {
-                crate::native_decode::NativeDecodeSession::load_funded_eager_cuda(
-                    decoder_source.clone(),
-                    native_device.clone(),
-                    options,
-                )
-            };
-            let target = if funded_cuda_kv {
-                #[cfg(feature = "native-cuda")]
-                {
-                    funded_target(options)
-                }
-                #[cfg(not(feature = "native-cuda"))]
-                {
-                    unreachable!("funded CUDA requires native-cuda")
-                }
-            } else if windowed_cuda {
+            let target = if windowed_cuda {
                 crate::native_decode::NativeDecodeSession::load_strict_eager_cuda(
                     decoder_source,
                     native_device.clone(),
@@ -2374,7 +2319,7 @@ impl Engine {
             .context("Failed to load native decoder session")?;
             if windowed_cuda {
                 anyhow::ensure!(
-                    target.kv_commits_on_demand(),
+                    target.commits_on_demand(),
                     "disposable windowed CUDA image generation requires the governed on-demand Device allocator; enable managed CUDA memory or select the Native CPU worker"
                 );
             }
@@ -2622,7 +2567,7 @@ impl Engine {
                 let (native_kv_bytes, native_kv_tier) = native_session
                     .kv_reservation(max_context)
                     .context("sizing the decoder's KV tensors")?;
-                if native_session.kv_commits_on_demand() {
+                if native_session.commits_on_demand() {
                     // The allocator maps physical memory as the sequence grows
                     // and charges the ledger for each granule, so the worst
                     // case is a ceiling to check rather than a claim to hold.
@@ -3831,59 +3776,6 @@ struct CudaOffloadResolution {
 #[cfg(feature = "native-cuda")]
 fn dynamic_lending_enabled() -> bool {
     nxrt_runtime_config::runtime_config().dynamic_kv_weight_lending
-}
-
-#[cfg(feature = "native-cuda")]
-fn admit_funded_cuda_kv_dispatch(
-    config: &EngineConfig,
-    imported: bool,
-    paired_workflow: bool,
-    has_authority_provider: bool,
-) -> anyhow::Result<()> {
-    if !config.native_cuda_funded_kv {
-        return Ok(());
-    }
-    anyhow::ensure!(
-        imported && !paired_workflow && config.decode_backend != EngineDecodeBackend::Ort,
-        "funded CUDA KV requires a decoder-only Native GGUF import; authored, paired, interpreted, and ORT workflows cannot use this mode"
-    );
-    anyhow::ensure!(
-        has_authority_provider
-            && config.native_state_files == crate::NativeStateFilePolicy::Disabled
-            && config.speculative_pool.mtp_sidecar.is_none()
-            && config.speculative_pool.dflash_sidecar.is_none()
-            && config.speculative_pool.eagle3_sidecar.is_none()
-            && !config.auto_enable_mtp
-            && config.draft_model.is_none()
-            && matches!(
-                config.speculative_mode,
-                SpeculativeMode::None | SpeculativeMode::PromptLookup { .. }
-            ),
-        "funded CUDA KV requires a caller-owned Device authority with delegated process quota; disable state files and automatic MTP, and select prompt lookup or disable speculation"
-    );
-    Ok(())
-}
-
-#[cfg(all(test, feature = "native-cuda"))]
-#[test]
-fn funded_cuda_kv_rejects_workflows_before_interpreted_dispatch() {
-    let mut config = EngineConfig {
-        native_cuda_funded_kv: true,
-        auto_enable_mtp: false,
-        ..Default::default()
-    };
-    for (imported, paired) in [(true, true), (false, false)] {
-        let error = admit_funded_cuda_kv_dispatch(&config, imported, paired, true).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("decoder-only Native GGUF import")
-        );
-    }
-    assert!(admit_funded_cuda_kv_dispatch(&config, true, false, false).is_err());
-    admit_funded_cuda_kv_dispatch(&config, true, false, true).unwrap();
-    config.native_cuda_funded_kv = false;
-    admit_funded_cuda_kv_dispatch(&config, false, true, false).unwrap();
 }
 
 /// Whether `ONNX_GENAI_MANAGED_WEIGHT_STREAMING` forces the managed

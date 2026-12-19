@@ -37,9 +37,6 @@ pub struct ExportedFactory {
     /// When non-empty, `create_ep` builds an ORT kernel registry so that ORT
     /// routes f16/bf16 (and other typed) nodes to this EP.
     pub kernel_registry_entries: Vec<crate::ep::KernelRegistryEntry>,
-    /// Alternate leaf contracts for a native compile-only host, if the
-    /// provider can bind operations the external ORT ABI cannot.
-    pub native_registry_entries: Option<Vec<crate::ep::KernelRegistryEntry>>,
     operator_exclusions: crate::ep::OperatorExclusions,
     /// Device support configuration for generalized enumeration.
     pub device_support: DeviceSupport,
@@ -63,12 +60,6 @@ pub struct ExportedFactory {
     /// `DeviceSyncStream::GetHandle`. For CUDA, this would be `cudaStream_t`.
     pub stream_handle: *mut std::os::raw::c_void,
     workspace_execution: Option<crate::workspace::OrderedWorkspace>,
-    /// Whether all kernels emitted by this factory participate in
-    /// `Kernel::bind_node_run_state` for any state not carried in graph tensors.
-    pub inventories_node_run_state: bool,
-    /// Configure capture shape facts for device kernels with an entirely
-    /// static authored port contract, before warming the plan.
-    pub admits_fixed_device_capture: bool,
     /// Opt in only when the factory's Device provider can own compiled
     /// initializer storage, with synchronous uploads and ordered release.
     pub device_initializer_ownership: DeviceInitializerOwnership,
@@ -223,7 +214,6 @@ fn build_factory(
         version_cstr,
         constructor,
         kernel_registry_entries: Vec::new(),
-        native_registry_entries: None,
         operator_exclusions: &[],
         device_support: DeviceSupport::cpu_only(),
         bound_hardware_vendor: None,
@@ -232,8 +222,6 @@ fn build_factory(
         shared_ep: None,
         stream_handle: ptr::null_mut(),
         workspace_execution: None,
-        inventories_node_run_state: false,
-        admits_fixed_device_capture: false,
         device_initializer_ownership: DeviceInitializerOwnership::None,
         device_initializer_rewrites: false,
         custom_op_domains: Vec::new(),
@@ -1087,7 +1075,7 @@ fn native_session_marker(
     let Some(has_entry) = (unsafe { (*api).HasSessionConfigEntry }) else {
         return if requires_config_api {
             Err(fail_status(&format!(
-                "CreateEp: {} requires HasSessionConfigEntry; use a Native host that supports Device partition profiles",
+                "CreateEp: {} requires HasSessionConfigEntry; upgrade the Native host",
                 key.to_string_lossy()
             )))
         } else {
@@ -1103,10 +1091,9 @@ fn native_session_marker(
         return Ok(false);
     }
     let Some(get_entry) = (unsafe { (*api).GetSessionConfigEntry }) else {
-        return Err(fail_status(&format!(
-            "CreateEp: {} requires GetSessionConfigEntry; use an updated Native host",
-            key.to_string_lossy()
-        )));
+        return Err(fail_status(
+            "CreateEp: Native profile marker requires GetSessionConfigEntry; upgrade the host",
+        ));
     };
     let mut value = [0u8; 2];
     let mut size = value.len();
@@ -1146,14 +1133,19 @@ unsafe extern "C" fn factory_create_ep(
 
         let exported = unsafe { &*(factory.cast::<ExportedFactory>()) };
 
-        let compile_only = match native_session_marker(
-            session_options,
-            nxrt_ep_api::abi::NATIVE_COMPILE_ONLY,
-            false,
-        ) {
-            Ok(marker) => marker,
-            Err(status) => return status,
-        };
+        let compile_only =
+            if exported.device_initializer_ownership == DeviceInitializerOwnership::Governed {
+                match native_session_marker(
+                    session_options,
+                    nxrt_ep_api::abi::NATIVE_COMPILE_ONLY,
+                    false,
+                ) {
+                    Ok(enabled) => enabled,
+                    Err(status) => return status,
+                }
+            } else {
+                false
+            };
         let registry_outcome = crate::ep::build_ort_kernel_registry(
             if compile_only {
                 &[]
@@ -1169,12 +1161,6 @@ unsafe extern "C" fn factory_create_ep(
                 registry_outcome.failures.join("; ")
             ));
         }
-        let compile_entries = if compile_only {
-            exported.native_registry_entries.as_ref()
-        } else {
-            None
-        }
-        .unwrap_or(&exported.kernel_registry_entries);
 
         // Device EPs (CUDA) advertise a shared EP: the same instance already
         // backs the factory's allocator, stream, and data transfer. `CreateEp`
@@ -1186,7 +1172,7 @@ unsafe extern "C" fn factory_create_ep(
                 std::sync::Arc::clone(shared),
                 exported.name_cstr.to_str().unwrap_or("nxrt_ep"),
                 registry_outcome.registry,
-                compile_entries.clone(),
+                exported.kernel_registry_entries.clone(),
             ))
         } else {
             let mut ep = (exported.constructor)();
@@ -1197,7 +1183,7 @@ unsafe extern "C" fn factory_create_ep(
             Box::new(ExportedEp::new_with_registry_and_entries(
                 ep,
                 registry_outcome.registry,
-                compile_entries.clone(),
+                exported.kernel_registry_entries.clone(),
             ))
         };
         // Carry the factory's own placement decision into the EP: this is the
@@ -1206,17 +1192,16 @@ unsafe extern "C" fn factory_create_ep(
         let mut exported_ep = exported_ep;
         exported_ep.host_accessible = exported.device_support.host_accessible;
         exported_ep.workspace_execution = exported.workspace_execution.clone();
-        exported_ep.inventories_node_run_state = exported.inventories_node_run_state;
-        exported_ep.admits_fixed_device_capture = exported.admits_fixed_device_capture;
         exported_ep.device_initializer_ownership = exported.device_initializer_ownership;
         exported_ep.device_initializer_rewrites = exported.device_initializer_rewrites;
+        exported_ep.inventories_node_run_state = compile_only;
         if exported.device_initializer_ownership == DeviceInitializerOwnership::Governed {
             match native_session_marker(
                 session_options,
                 nxrt_ep_api::abi::STAGED_DEVICE_PARTITIONS,
                 true,
             ) {
-                Ok(marker) => exported_ep.staged_device_partitions = marker,
+                Ok(enabled) => exported_ep.staged_device_partitions = enabled,
                 Err(status) => return status,
             }
         }

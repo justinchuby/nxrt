@@ -2039,19 +2039,18 @@ fn load_native_component(
         #[cfg(feature = "native-cuda")]
         NativeDecodeDevice::Cuda { index } => {
             let ordinal = index.unwrap_or(0);
-            let ep = nxrt_session::load_cuda_device_provider(ordinal, None, None, cpu.clone())
-                .with_context(|| {
+            let ep =
+                nxrt_ep_cuda::CudaExecutionProvider::initialized(ordinal).with_context(|| {
                     format!(
-                        "initialize Native CUDA plugin (device {ordinal}) for \
+                        "initialize native CUDA execution provider (device {ordinal}) for \
                          workflow component '{component}'"
                     )
                 })?;
-            active_plugin_provider = Some(ep.clone());
             builder = builder
                 .device(DevicePreference::Gpu {
                     index: Some(ordinal),
                 })
-                .execution_provider(ep);
+                .execution_provider(Arc::new(ep));
         }
         #[cfg(not(feature = "native-cuda"))]
         NativeDecodeDevice::Cuda { .. } => {

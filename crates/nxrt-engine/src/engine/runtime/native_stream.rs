@@ -1,11 +1,5 @@
 //! Commit Native response prefixes before releasing their token events.
 use super::*;
-
-#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
-thread_local! {
-    static RESIDENT_STREAM_COMMIT_WITNESS: std::cell::Cell<Option<(Option<usize>, Option<usize>)>> =
-        const { std::cell::Cell::new(None) };
-}
 use crate::native_decode::{NativeGenerationCursor, NativeQuantumContinuation};
 use crate::pipeline::{GenerationBoundary, GenerationCancelled, StreamingGenerationControl};
 
@@ -175,13 +169,7 @@ impl Engine {
         mut admission_callback: Option<&mut dyn FnMut()>,
         mut delivery: NativeStreamDelivery<'_, '_>,
     ) -> anyhow::Result<GenerateResult> {
-        let resident = self
-            .native_session
-            .as_ref()
-            .is_some_and(|native| native.supports_funded_token_verification());
-        if !resident {
-            self.require_nonresident_decoder("resumable streaming")?;
-        }
+        self.require_nonresident_decoder("resumable streaming")?;
         let _decoded_text_control =
             crate::decoded_text_control::bind(Some(authority.generation_control()));
         self.workflow.discard_committed_output_publications();
@@ -207,14 +195,6 @@ impl Engine {
             // forward. A token-only prefix replay cannot supply their outputs.
             options.cold_start = true;
         }
-        anyhow::ensure!(
-            !resident
-                || (session_id.is_some()
-                    && !options.cold_start
-                    && options.semantic_prefix_len.is_none()
-                    && !matches!(delivery, NativeStreamDelivery::Pcm { .. })),
-            "resident Device streaming requires a named append-only text session; remove cold-start, semantic-prefix replacement or PCM to resume its committed cursor"
-        );
         self.resolve_native_speculation_options(&mut options);
         options.validate()?;
         reject_native_request_speculation(&options)?;
@@ -222,21 +202,15 @@ impl Engine {
         options.max_context = self.max_context_for_request(&options);
         let supplied = self.tokenize_prompt(&request.prompt)?;
         let prompt = match session_id {
-            Some(id) => {
-                let history = &self
+            Some(id) => normalize_session_prompt(
+                &self
                     .native_sessions
                     .get(&id)
                     .with_context(|| format!("session {id} not found"))?
-                    .tokens;
-                let prompt =
-                    normalize_session_prompt(history, supplied, options.session_prompt_mode)?;
-                anyhow::ensure!(
-                    !resident || prompt.starts_with(history),
-                    "resident Device stream cannot replace any committed token, including the pending token at its physical cursor; append to all {} committed tokens",
-                    history.len()
-                );
-                prompt
-            }
+                    .tokens,
+                supplied,
+                options.session_prompt_mode,
+            )?,
             None => supplied,
         };
         anyhow::ensure!(
@@ -273,19 +247,6 @@ impl Engine {
         } else {
             None
         };
-        if resident && let Some(plan) = &plan {
-            let supported = match plan.kind {
-                NativeSpeculationKind::NgramSimple(_) | NativeSpeculationKind::NgramMod(_) => true,
-                NativeSpeculationKind::NgramMap(config) => {
-                    config.kind() == crate::NgramMapKind::Key
-                }
-                _ => false,
-            };
-            anyhow::ensure!(
-                supported,
-                "funded Device committed batches currently support ngram-simple, map-k and ngram-mod; choose one of those or disable speculation"
-            );
-        }
         let runtime = if plan.is_some() {
             Some(self.workflow.iteration_runtime(
                 nxrt_metadata::decoder_workflow::IterationPolicy::SpeculativeBlock,
@@ -413,7 +374,7 @@ impl Engine {
         self.last_speculative_stats = SpeculativeStats::default();
         let mut recorded_stream_request = false;
         let mut prev_recorded_stats = SpeculativeStats::default();
-        let execute = || -> anyhow::Result<GenerateResult> {
+        let result = (|| -> anyhow::Result<GenerateResult> {
             if force_fresh_prefill {
                 self.prepare_native_semantic_owner(target, identity)?;
             }
@@ -429,14 +390,7 @@ impl Engine {
                     .map(crate::native_decode::accept_eager_workspace_preparation)?;
             }
             let mut quantum = authority.begin_quantum()?;
-            let prepared = if let Some(NativeTurnBaseline::Resident { length, .. }) =
-                turn.as_ref().map(|turn| &turn.baseline)
-            {
-                NativePreparedSessionPrompt {
-                    prefix: crate::decode_loop::PreparedPrompt::Exact { tokens: *length },
-                    semantic_snapshot: None,
-                }
-            } else if force_fresh_prefill {
+            let prepared = if force_fresh_prefill {
                 let native = self
                     .native_session
                     .as_mut()
@@ -459,7 +413,7 @@ impl Engine {
                 )?
             };
             let resume = prepared.prefix.tokens();
-            if !resident {
+            {
                 let native = self
                     .native_session
                     .as_mut()
@@ -478,8 +432,6 @@ impl Engine {
                 self.native_session
                     .as_mut()
                     .context("Native streaming decoder session is unavailable")?,
-                turn.as_mut()
-                    .and_then(|turn| turn.baseline.resident_candidate()),
                 runtime.as_deref().unwrap_or(&self.workflow),
                 &self.workflow,
                 self.tokenizer
@@ -512,21 +464,20 @@ impl Engine {
                         PreparedNativeDelivery::Pcm(sink.reserve()?)
                     }
                 };
-                let turn_ref = turn.as_mut().context(
-                    "Native streaming lost its admitted physical authority before advance",
-                )?;
-                let physical_authority = turn_ref.output_authority().clone();
                 let pending = cursor.advance(
                     self.native_session
                         .as_mut()
                         .context("Native streaming decoder session is unavailable")?,
-                    turn_ref.baseline.resident_candidate(),
                     runtime.as_deref().unwrap_or(&self.workflow),
                     self.tokenizer
                         .as_deref()
                         .context("Native streaming requires the package tokenizer")?,
                     &quantum,
-                    &physical_authority,
+                    turn.as_ref()
+                        .context(
+                            "Native streaming lost its admitted physical authority before advance",
+                        )?
+                        .output_authority(),
                 )?;
                 // Materialize the complete replacement while physical rollback
                 // remains possible. Previous immutable history stays funded.
@@ -562,21 +513,6 @@ impl Engine {
                 state.last_access = stamp;
                 self.native_active_session = Some(id);
                 self.last_speculative_stats = speculative_stats;
-                #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
-                if resident {
-                    let map = state
-                        .ngram_checkpoint
-                        .as_ref()
-                        .and_then(|checkpoint| {
-                            checkpoint.matching_checkpoint(identity, self.native_session.as_ref()?)
-                        })
-                        .and_then(|checkpoint| checkpoint.as_map())
-                        .map(|checkpoint| checkpoint.owner_identity());
-                    RESIDENT_STREAM_COMMIT_WITNESS.set(Some((
-                        self.resident_decoder_state.committed_owner_identity(),
-                        map,
-                    )));
-                }
                 if let Some(p) = &plan
                     && let Ok(mut pool) = self.proposer_pool.lock()
                 {
@@ -703,12 +639,7 @@ impl Engine {
                     &context,
                 )?);
             }
-        };
-        let result = if resident {
-            native_state_boundary("resident Device streaming quantum", execute)
-        } else {
-            execute()
-        };
+        })();
         let result = match result {
             Ok(result) => Ok(result),
             Err(error) => {
@@ -2083,309 +2014,6 @@ mod tests {
             }))
         }
     }
-
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    #[test]
-    #[ignore = "requires an isolated NVIDIA device, pinned Qwen GGUF and configured CUDA plugin"]
-    fn configured_cuda_ngram_named_batch_resume_parity() -> anyhow::Result<()> {
-        use crate::SpeculativeMode;
-        let mut engine =
-            super::super::tests::qwen_cuda_fixture(true, SpeculativeMode::None)?.engine;
-        let native = engine.native_session.as_ref().context("missing decoder")?;
-        assert!(native.supports_funded_token_verification());
-        assert_eq!(
-            native
-                .compiled_graph()
-                .nodes()
-                .values()
-                .map(|node| node.op_type.as_str())
-                .collect::<Vec<_>>(),
-            ["NativePluginFused"]
-        );
-        assert!(
-            native
-                .inference_session()
-                .execution_provider_fallback_report()
-                .is_none()
-        );
-        let warm = "Repeat this pattern without commentary: 1 2 3 4 1 2 3 4 1 2 3 4";
-        let extension = " 1 2 3 4 1 2 3 4 1 2 3 4 1 2 3 4";
-        let text_request = |text: &str, count, mode| {
-            let mut request = GenerateRequest::new(text.to_owned());
-            request.options.greedy = true;
-            request.options.max_new_tokens = count;
-            request.options.cold_start = false;
-            request.options.speculative_mode = Some(mode);
-            request
-        };
-        let map = SpeculativeMode::NgramMap(crate::NgramMapConfig::new(
-            crate::NgramMapKind::Key,
-            crate::NgramKeyWidth::new(1)?,
-            crate::NgramDraftWidth::new(3)?,
-            crate::NgramMapMinHits::new(1)?,
-        ));
-        let modes = [
-            ("plain-cursor", SpeculativeMode::None),
-            (
-                "simple",
-                SpeculativeMode::NgramSimple(crate::NgramSimpleConfig::new(1, 3, 1)?),
-            ),
-            ("map-k", map.clone()),
-            (
-                "mod",
-                SpeculativeMode::NgramMod(crate::NgramModConfig::new(
-                    crate::NgramModMatchWidth::new(1)?,
-                    crate::NgramModMinimumDraft::new(0)?,
-                    crate::NgramModMaximumDraft::new(3)?,
-                )),
-            ),
-        ];
-        let sink = |fail_at| RecordedBatchSink {
-            batches: Arc::new(std::sync::Mutex::new(Vec::new())),
-            cancel: None,
-            reserve_count: 0,
-            fail_at,
-        };
-        let events = |sink: &RecordedBatchSink| {
-            let batches = sink.batches.lock().unwrap();
-            (
-                batches.len(),
-                batches
-                    .iter()
-                    .flat_map(|batch| batch.events().iter().map(|event| event.token_id))
-                    .collect::<Vec<_>>(),
-            )
-        };
-        let mut reference = None;
-        for (label, mode) in modes {
-            let id = engine.create_session()?;
-            engine.generate_in_session(id, text_request(warm, 1, SpeculativeMode::None))?;
-            let before = engine.session_position(id)?.get();
-            if label == "plain-cursor" {
-                let history = engine.native_sessions[&id].tokens.to_vec();
-                let mut replaced = history.clone();
-                *replaced.last_mut().unwrap() ^= 1;
-                let error = engine
-                    .generate_committed_batches_with_tool_policy_sink(
-                        Some(id),
-                        request(replaced, 1, false),
-                        ToolCallPolicy::Disabled,
-                        StreamingGenerationControl::new(),
-                        None,
-                        &mut sink(None),
-                    )
-                    .unwrap_err();
-                assert!(format!("{error:#}").contains("including the pending token"));
-                assert_eq!(engine.native_sessions[&id].tokens.as_slice(), history);
-                assert_eq!(engine.session_position(id)?.get(), before);
-                let mut over_limit = history.clone();
-                let limit = engine
-                    .context_limit
-                    .context("missing configured Qwen limit")?
-                    .get();
-                over_limit.resize(limit + 1, 220);
-                let mut capped = request(over_limit, 1, false);
-                capped.options.speculative_mode = Some(SpeculativeMode::None);
-                let refused = engine
-                    .generate_committed_batches_with_tool_policy_sink(
-                        Some(id),
-                        capped,
-                        ToolCallPolicy::Disabled,
-                        StreamingGenerationControl::new(),
-                        None,
-                        &mut sink(None),
-                    )
-                    .unwrap_err();
-                assert!(
-                    refused.downcast_ref::<crate::ContextLimitError>().is_some(),
-                    "{refused:#}"
-                );
-                assert_eq!(engine.native_sessions[&id].tokens.as_slice(), history);
-                let unproven = SpeculativeMode::NgramMap(ngram_map_config(
-                    crate::NgramMapKind::KeyFourValues,
-                )?);
-                let refused = engine
-                    .generate_committed_batches_with_tool_policy_sink(
-                        Some(id),
-                        text_request(extension, 8, unproven),
-                        ToolCallPolicy::Disabled,
-                        StreamingGenerationControl::new(),
-                        None,
-                        &mut sink(None),
-                    )
-                    .unwrap_err();
-                assert!(
-                    format!("{refused:#}")
-                        .contains("currently support ngram-simple, map-k and ngram-mod")
-                );
-                assert_eq!(engine.native_sessions[&id].tokens.as_slice(), history);
-            }
-            let mut batches = sink(None);
-            let result = engine.generate_committed_batches_with_tool_policy_sink(
-                Some(id),
-                text_request(extension, 8, mode),
-                ToolCallPolicy::Disabled,
-                StreamingGenerationControl::new(),
-                None,
-                &mut batches,
-            )?;
-            let stats = engine.last_speculative_stats();
-            let (batch_count, emitted) = events(&batches);
-            assert!(batch_count >= 2);
-            assert_eq!(emitted, result.token_ids);
-            assert_eq!(result.token_ids, [220, 220, 16, 220, 17, 220, 18, 220]);
-            let middle = engine.session_position(id)?.get();
-            let middle_history = engine.native_sessions[&id].tokens.to_vec();
-            assert_eq!(
-                engine.native_session.as_ref().unwrap().current_len(),
-                middle_history.len() - 1
-            );
-            assert!(engine.resident_decoder_state.has_committed_owners());
-            let mut emitted = Vec::new();
-            let continuation_mode = if label == "simple" {
-                SpeculativeMode::NgramSimple(crate::NgramSimpleConfig::new(1, 3, 1)?)
-            } else {
-                SpeculativeMode::None
-            };
-            let next = engine.generate_committed_stream_with_tool_policy_callbacks(
-                Some(id),
-                text_request(" 1 2 3 4", 3, continuation_mode),
-                ToolCallPolicy::Disabled,
-                StreamingGenerationControl::new(),
-                None,
-                Some(&mut |event| {
-                    emitted.push(event.token_id);
-                    Ok(())
-                }),
-            )?;
-            assert_eq!(engine.last_speculative_stats(), SpeculativeStats::default());
-            assert_eq!(emitted, next.token_ids);
-            assert_eq!(next.token_ids, [220, 16, 220]);
-            let after = engine.session_position(id)?.get();
-            let after_history = engine.native_sessions[&id].tokens.to_vec();
-            assert_eq!([before, middle, after], [31, 71, 82]);
-            assert_eq!(
-                engine.native_session.as_ref().unwrap().current_len(),
-                after_history.len() - 1
-            );
-            eprintln!(
-                "CUDA_NGRAM_PARITY {label} {stats:?} first={:?} second={:?} middle_history={middle_history:?} after_history={after_history:?}",
-                result.token_ids, next.token_ids
-            );
-            eprintln!(
-                "CUDA_NGRAM_TEXT {label} first={:?} second={:?}",
-                result.text, next.text
-            );
-            let observed = (result.text, next.text, middle_history, after_history);
-            if label == "plain-cursor" {
-                assert_eq!(stats, SpeculativeStats::default());
-                reference = Some(observed);
-            } else {
-                assert!(
-                    stats.verification_steps > 0
-                        && stats.proposed_tokens > 0
-                        && stats.accepted_tokens > 0
-                );
-                assert_eq!(reference.as_ref(), Some(&observed));
-            }
-            engine.close_session(id)?;
-            assert!(
-                engine.session_position(id).is_err() && engine.session_token_count(id).is_err()
-            );
-            assert!(!engine.resident_decoder_state.has_committed_owners());
-        }
-        let (_, _, reference_history, _) = reference.context("missing plain cursor result")?;
-        for fail_reservation in [true, false] {
-            let id = engine.create_session()?;
-            engine.generate_in_session(id, text_request(warm, 1, SpeculativeMode::None))?;
-            let verified = Arc::new(AtomicUsize::new(0));
-            let witness = verified.clone();
-            let control = crate::GenerationControl::new().with_checkpoint(move |boundary| {
-                if boundary == GenerationBoundary::AfterVerifier
-                    && witness.fetch_add(1, Ordering::SeqCst) == 1
-                    && !fail_reservation
-                {
-                    anyhow::bail!("intentional fenced verifier refusal");
-                }
-                Ok(())
-            });
-            let mut batches = sink(fail_reservation.then_some(2));
-            RESIDENT_STREAM_COMMIT_WITNESS.set(None);
-            let error = engine
-                .generate_committed_batches_with_tool_policy_sink(
-                    Some(id),
-                    text_request(extension, 8, map.clone()),
-                    ToolCallPolicy::Disabled,
-                    control.into_streaming()?,
-                    None,
-                    &mut batches,
-                )
-                .unwrap_err();
-            let (published_batches, published) = events(&batches);
-            let message = format!("{error:#}");
-            if fail_reservation {
-                assert!(
-                    message.contains("intentional precommit batch queue refusal"),
-                    "{message}"
-                );
-                assert_eq!(published_batches, 1);
-            } else {
-                assert!(
-                    message.contains("intentional fenced verifier refusal"),
-                    "{message}"
-                );
-                assert_eq!(verified.load(Ordering::SeqCst), 2);
-            }
-            assert!(published_batches > 0 && !published.is_empty() && published.len() < 8);
-            let native = engine.native_session.as_ref().unwrap();
-            let state = &engine.native_sessions[&id];
-            let durable = reference_history.len() - 8 + published.len();
-            assert_eq!(state.tokens.as_slice(), &reference_history[..durable]);
-            assert_eq!(native.current_len(), durable - 1);
-            assert!(engine.resident_decoder_state.has_committed_owners());
-            let identity = engine.native_turn_identity(id)?;
-            let checkpoint = state
-                .ngram_checkpoint
-                .as_ref()
-                .and_then(|checkpoint| checkpoint.matching_checkpoint(identity, native))
-                .and_then(|checkpoint| checkpoint.as_map())
-                .context("missing durable checkpoint after the aborted Device quantum")?;
-            checkpoint
-                .clone()
-                .with_equivalent_history(state.tokens.clone())?;
-            let witnessed = RESIDENT_STREAM_COMMIT_WITNESS
-                .take()
-                .context("missing earlier resident commit")?;
-            assert_eq!(
-                witnessed,
-                (
-                    engine.resident_decoder_state.committed_owner_identity(),
-                    Some(checkpoint.owner_identity()),
-                )
-            );
-            let mut retry = request(state.tokens.to_vec(), 8 - published.len(), false);
-            retry.options.speculative_mode = Some(map.clone());
-            let mut resumed = sink(None);
-            let result = engine.generate_committed_batches_with_tool_policy_sink(
-                Some(id),
-                retry,
-                ToolCallPolicy::Disabled,
-                StreamingGenerationControl::new(),
-                None,
-                &mut resumed,
-            )?;
-            assert_eq!(events(&resumed).1, result.token_ids);
-            assert!(engine.last_speculative_stats().verification_steps > 0);
-            assert_eq!(
-                engine.native_sessions[&id].tokens.as_slice(),
-                reference_history
-            );
-            engine.close_session(id)?;
-            assert!(!engine.resident_decoder_state.has_committed_owners());
-        }
-        Ok(())
-    }
-
     #[test]
     fn native_ngram_batch_cancel_queue_refusal_and_forward_error_preserve_named_and_cached_prefix()
     -> anyhow::Result<()> {

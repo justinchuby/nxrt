@@ -109,9 +109,12 @@ fn cuda_plugin_diagnostic_message_is_actionable() {
         // Built WITH cuda but no GPU: the message must point at the missing
         // GPU/driver and mention the CUDA EP construction failure.
         assert!(
-            diagnostic.contains("CUDA EP construction (ordinal ")
-                && diagnostic.contains("failed (no GPU or driver unavailable)"),
-            "cuda-feature diagnostic must report the device and the actionable cause; got: {diagnostic}"
+            diagnostic.contains("CUDA EP construction failed"),
+            "cuda-feature diagnostic must report the construction failure; got: {diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("no GPU or driver unavailable"),
+            "cuda-feature diagnostic must explain the actionable cause; got: {diagnostic}"
         );
     }
 
@@ -151,97 +154,6 @@ fn cuda_plugin_exports_create_and_release_symbols() {
     // ReleaseEpFactory with null is a no-op (safe).
     let _status = unsafe { nxrt_ep_cuda_plugin::ReleaseEpFactory(ptr::null_mut()) };
     eprintln!("✓ cuda_plugin_exports_create_and_release_symbols: both ABI symbols present");
-}
-
-#[test]
-#[cfg(feature = "cuda")]
-fn cuda_plugin_negotiates_the_semantic_state_abi_without_a_gpu() {
-    let mut api = ptr::null();
-    let mut error = [0; 64];
-    let status = unsafe {
-        nxrt_ep_cuda_plugin::nxrt_get_semantic_state_api(
-            1,
-            &mut api,
-            error.as_mut_ptr(),
-            error.len(),
-        )
-    };
-    assert_eq!(status, 0);
-    assert!(!api.is_null());
-
-    let status = unsafe {
-        nxrt_ep_cuda_plugin::nxrt_get_semantic_state_api(
-            2,
-            &mut api,
-            error.as_mut_ptr(),
-            error.len(),
-        )
-    };
-    assert_ne!(status, 0);
-    assert!(api.is_null());
-}
-
-#[test]
-fn configured_factory_rejects_managed_lending_before_creating_an_owner() {
-    use std::{ffi::CStr, sync::OnceLock};
-
-    unsafe extern "C" fn create(
-        _: ort::OrtErrorCode,
-        message: *const std::ffi::c_char,
-    ) -> *mut ort::OrtStatus {
-        Box::into_raw(Box::new(unsafe { CStr::from_ptr(message) }.to_owned())).cast()
-    }
-
-    unsafe extern "C" fn api(_: u32) -> *const ort::OrtApi {
-        static API: OnceLock<ort::OrtApi> = OnceLock::new();
-        API.get_or_init(|| ort::OrtApi {
-            CreateStatus: Some(create),
-            ..Default::default()
-        })
-    }
-
-    let api_base = ort::OrtApiBase {
-        GetApi: Some(api),
-        GetVersionString: None,
-    };
-    for key in [
-        c"cuda.offload.managed_no_spill",
-        c"cuda.offload.dynamic_kv_weight_lending",
-    ] {
-        let mut factory = ptr::dangling_mut();
-        let status = unsafe {
-            nxrt_ep_cuda_plugin::nxrt_ep_create_configured_factory_v1(
-                ptr::null(),
-                c"cuda_ep".as_ptr(),
-                &api_base,
-                &key.as_ptr(),
-                &c"1".as_ptr(),
-                1,
-                &mut factory,
-            )
-        };
-        assert!(
-            factory.is_null(),
-            "no private or ungoverned factory may be returned"
-        );
-        assert!(
-            !status.is_null(),
-            "lending refusal must reach the Native host"
-        );
-        let message = unsafe { Box::from_raw(status.cast::<std::ffi::CString>()) };
-        assert!(
-            message
-                .to_string_lossy()
-                .contains("shared ProcessMemoryManager"),
-            "{message:?}"
-        );
-        assert!(
-            message
-                .to_string_lossy()
-                .contains("cuda.offload.dynamic_kv_weight_lending"),
-            "{message:?}"
-        );
-    }
 }
 
 // ─── B1 regression: EP outliving the MutexGuard ──────────────────────────────

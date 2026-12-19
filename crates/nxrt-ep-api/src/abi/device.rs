@@ -12,8 +12,6 @@ use nxrt_ort_sys as ort;
 
 use super::{
     SubgraphClaim,
-    cuda_plugin::{CudaPluginBuffer, CudaPluginFactoryHandle},
-    extensions::{NxrtDeviceComputeCaptureApiV1, NxrtDeviceReplayUploadV1},
     host::{
         HostKernelContext, HostKeyValuePairs, HostOrtValue, HostOrtValueStorage,
         HostTensorTypeAndShapeInfo, check_compute_status, status_error,
@@ -22,7 +20,7 @@ use super::{
     runtime::{PluginKernelShared, PluginRuntime},
 };
 use crate::tensor::{TensorMut, TensorView};
-use crate::{DeviceGraphOwner, DeviceGraphToken, EpError, Result};
+use crate::{EpError, Result};
 
 struct Hardware {
     kind: ort::OrtHardwareDeviceType,
@@ -357,47 +355,14 @@ impl RegisteredDevice {
 
 pub(super) struct DeviceBoundary {
     pub(super) info: *const ort::OrtMemoryInfo,
-    // This is also the allocation scope: unique to a configured factory, or
-    // to this runtime when the factory is not shared.
-    pub(super) transaction: Arc<Mutex<DeviceTransaction>>,
+    pub(super) transaction: Mutex<DeviceTransaction>,
 }
 
-impl DeviceBoundary {
-    fn accepts_resident(&self, buffer: &DeviceBuffer) -> bool {
-        buffer.info == self.info
-            && buffer
-                .runtime()
-                .device
-                .as_ref()
-                .is_some_and(|origin| Arc::ptr_eq(&origin.transaction, &self.transaction))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DeviceTransaction {
-    #[default]
     Idle,
     Acquiring,
     Quarantined,
-}
-
-fn lock_idle(
-    scope: &Mutex<DeviceTransaction>,
-) -> Result<std::sync::MutexGuard<'_, DeviceTransaction>> {
-    let transaction = scope.lock().map_err(|_| {
-        kernel_error(
-            "transaction lock is poisoned; restart the process before using this device profile",
-        )
-    })?;
-    match *transaction {
-        DeviceTransaction::Idle => Ok(transaction),
-        DeviceTransaction::Acquiring => Err(kernel_error(
-            "Device invocation is reserved by an external producer; retry after its acquisition completes",
-        )),
-        DeviceTransaction::Quarantined => Err(kernel_error(
-            "a previous submission has no completion receipt; this Device execution boundary is quarantined, restart the process before retrying",
-        )),
-    }
 }
 
 type ValidateExternalRangeV1 =
@@ -510,99 +475,18 @@ pub(super) struct DeviceBuffer {
     pub(super) token: *mut c_void,
     pub(super) len: usize,
     pub(super) info: *const ort::OrtMemoryInfo,
-    owner: DeviceBufferOwner,
-}
-
-enum DeviceBufferOwner {
-    FundedDense {
-        _backing: super::native_mapped_checkout::DenseOwner,
-        runtime: Arc<PluginRuntime>,
-    },
-    Ort(Rc<DeviceAllocator>),
-    ConfiguredCuda {
-        allocation: Box<CudaPluginBuffer>,
-        runtime: Arc<PluginRuntime>,
-    },
+    allocator: Rc<DeviceAllocator>,
 }
 
 /// An opaque, completed allocation from a Native plugin invocation.
-/// It is thread-local and can be rebound to its originating runtime or another
-/// plan using the same configured CUDA factory and registered allocator.
+/// It is thread-local and can only be rebound to its originating runtime.
 pub struct PluginDeviceTensor(HostOrtValue);
-
-/// Caller-owned Device output storage. Its tensor can be borrowed only after
-/// a successful invocation. An error after submission invalidates the slot.
-pub struct PluginDeviceOutputBuffer {
-    value: Option<PluginDeviceTensor>,
-    pub(super) completed: bool,
-}
-
-impl PluginDeviceOutputBuffer {
-    /// Borrow the last completed output without moving or copying its backing.
-    pub fn completed(&self) -> Option<&PluginDeviceTensor> {
-        if self.completed {
-            self.value.as_ref()
-        } else {
-            None
-        }
-    }
-
-    /// Transfer the last completed tensor without moving its Device bytes.
-    pub fn into_completed(self) -> Option<PluginDeviceTensor> {
-        if self.completed { self.value } else { None }
-    }
-}
-
-impl PluginDeviceTensor {
-    /// Borrow the underlying configured-factory owner, if this tensor was
-    /// bound from a CUDA runtime allocation. Use it to grow backing without
-    /// replacing the tensor or changing its physical shape.
-    pub fn cuda_allocation(&self) -> Option<&CudaPluginBuffer> {
-        let HostOrtValueStorage::Resident(buffer) = &self.0.storage else {
-            unreachable!("a resident tensor owns a Device allocation");
-        };
-        match &buffer.owner {
-            DeviceBufferOwner::ConfiguredCuda { allocation, .. } => Some(allocation.as_ref()),
-            DeviceBufferOwner::Ort(_) | DeviceBufferOwner::FundedDense { .. } => None,
-        }
-    }
-}
 
 /// A Host seed or completed device allocation for a resident invocation.
 pub enum PluginDeviceInput<'a> {
     /// Contiguous native-endian bytes of the compiled input's shape and dtype.
     Host(&'a [u8]),
     Resident(&'a PluginDeviceTensor),
-    /// Transfer the unique device allocation to this invocation as an input.
-    /// The plan must have certified the paired resident output via
-    /// [`super::PluginCompiledKernel::prepare_device_invocation_with_aliases`].
-    InPlace(PluginDeviceTensor),
-    /// Seed a configured in-place pair from native-endian Host bytes. The
-    /// upload and its paired output use one new device allocation.
-    InPlaceHost(&'a [u8]),
-}
-
-/// Pair of indices in the compiled plan's input and output order.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PluginDeviceAlias {
-    pub input: usize,
-    pub output: usize,
-}
-
-#[derive(Clone)]
-pub(super) struct DeviceAliases {
-    by_input: HashMap<usize, usize>,
-}
-
-impl DeviceAliases {
-    pub(super) fn new(aliases: &[PluginDeviceAlias]) -> Self {
-        Self {
-            by_input: aliases
-                .iter()
-                .map(|pair| (pair.input, pair.output))
-                .collect(),
-        }
-    }
 }
 
 /// Completion disposition for one compiled output.
@@ -631,7 +515,6 @@ pub(super) struct DeviceScratch {
     info: *const ort::OrtMemoryInfo,
     live: HashSet<*mut c_void>,
     buffers: Vec<DeviceBuffer>,
-    recording_slot: Option<usize>,
 }
 
 impl DeviceScratch {
@@ -646,14 +529,6 @@ impl DeviceScratch {
             return Err(kernel_error(
                 "scratch memory descriptor differs from the registered device; request scratch on this invocation's device",
             ));
-        }
-        if let Some(slot) = &mut self.recording_slot {
-            let buffer = self.buffers.get(*slot).filter(|buffer| buffer.len == bytes.max(1))
-                .ok_or_else(|| kernel_error(format!(
-                    "capture scratch request {slot} changed to {bytes} bytes after warmup; capture only the warmed execution path"
-                )))?;
-            *slot += 1;
-            return Ok(buffer.token);
         }
         let buffer = self.allocator.allocate(
             &TensorSpec {
@@ -671,16 +546,8 @@ impl DeviceScratch {
 }
 
 impl DeviceBuffer {
-    fn runtime(&self) -> &Arc<PluginRuntime> {
-        match &self.owner {
-            DeviceBufferOwner::Ort(allocator) => &allocator.runtime,
-            DeviceBufferOwner::ConfiguredCuda { runtime, .. }
-            | DeviceBufferOwner::FundedDense { runtime, .. } => runtime,
-        }
-    }
-
     fn bind(self, runtime: &Arc<PluginRuntime>, spec: &TensorSpec) -> Result<HostOrtValue> {
-        if !Arc::ptr_eq(self.runtime(), runtime)
+        if !Arc::ptr_eq(&self.allocator.runtime, runtime)
             || !runtime
                 .device
                 .as_ref()
@@ -698,9 +565,7 @@ impl DeviceBuffer {
 
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
-        if let DeviceBufferOwner::Ort(allocator) = &self.owner {
-            unsafe { (allocator.free)(allocator.raw, self.token) };
-        }
+        unsafe { (self.allocator.free)(self.allocator.raw, self.token) };
     }
 }
 
@@ -879,66 +744,7 @@ pub(super) enum DeviceContract {
     Explicit(PartitionTemplate),
 }
 
-pub(super) fn has_symbolic_boundary(graph: &Graph) -> bool {
-    graph.inputs().iter().chain(graph.outputs()).any(|&id| {
-        graph.values().contains(id)
-            && graph
-                .value(id)
-                .tensor_shape()
-                .is_some_and(|shape| shape.iter().any(|dim| matches!(dim, Dim::Symbolic(_))))
-    })
-}
-
 impl DeviceContract {
-    pub(super) fn partition_for_host_bindings(
-        &self,
-        inputs: &[TensorView<'_>],
-        outputs: &[TensorMut<'_>],
-    ) -> Result<std::borrow::Cow<'_, Partition>> {
-        use std::borrow::Cow;
-        let Self::Explicit(template) = self else {
-            return self.static_partition().map(Cow::Borrowed);
-        };
-        if template.inputs.len() != inputs.len() || template.outputs.len() != outputs.len() {
-            return Err(kernel_error(format!(
-                "compiled Device boundary expects {} inputs and {} outputs, got {} and {}; bind every port",
-                template.inputs.len(),
-                template.outputs.len(),
-                inputs.len(),
-                outputs.len(),
-            )));
-        }
-        let mut extents = HashMap::new();
-        for (port, shape) in template.inputs.iter().chain(&template.outputs).zip(
-            inputs
-                .iter()
-                .map(|input| input.shape)
-                .chain(outputs.iter().map(|output| output.shape)),
-        ) {
-            if port.dims.len() != shape.len() {
-                return Err(kernel_error(format!(
-                    "rank mismatch at Device port {:?}: expected {}, got {}; bind the compiled geometry",
-                    port.name,
-                    port.dims.len(),
-                    shape.len()
-                )));
-            }
-            for (axis, (&dim, &actual)) in port.dims.iter().zip(shape).enumerate() {
-                if let Dim::Symbolic(symbol) = dim
-                    && extents
-                        .insert(symbol, actual)
-                        .is_some_and(|prior| prior != actual)
-                {
-                    return Err(kernel_error(format!(
-                        "conflicting Device extent for {symbol:?} at port {:?} axis {axis}; bind one consistent extent per symbol",
-                        port.name,
-                    )));
-                }
-            }
-        }
-        template.resolve(&extents, true).map(Cow::Owned)
-    }
-
     pub(super) fn static_partition(&self) -> Result<&Partition> {
         match self {
             Self::Static(partition) => Ok(partition),
@@ -955,13 +761,6 @@ impl DeviceContract {
                 Ok(partition.output_count())
             }
             Self::Explicit(template) => Ok(template.outputs.len()),
-        }
-    }
-
-    pub(super) fn resident_input_count(&self) -> usize {
-        match self {
-            Self::Static(partition) => partition.input_count(),
-            Self::Explicit(template) => template.inputs.len(),
         }
     }
 
@@ -1015,56 +814,6 @@ impl Partition {
 
     pub(super) fn new(graph: &Graph) -> Result<Self> {
         PartitionTemplate::new(graph)?.resolve(&HashMap::new(), false)
-    }
-
-    pub(super) fn bind_cuda_input(
-        &self,
-        runtime: &Arc<PluginRuntime>,
-        index: usize,
-        allocation: CudaPluginBuffer,
-    ) -> Result<PluginDeviceTensor> {
-        self.require_resident()?;
-        let spec = self.inputs.get(index).ok_or_else(|| {
-            kernel_error(format!(
-                "CUDA input {index} is out of range for a {}-input Device invocation",
-                self.input_count()
-            ))
-        })?;
-        let factory = runtime.cuda_factory_owner.as_ref().ok_or_else(|| {
-            kernel_error(
-                "CUDA allocations require a Device graph compiled from their configured factory",
-            )
-        })?;
-        factory.verify_owned(&allocation, "bind_cuda_input", "input")?;
-        let info = runtime
-            .device
-            .as_ref()
-            .expect("configured Device boundary")
-            .info;
-        let descriptor = memory_info::identity(info)
-            .ok_or_else(|| {
-                kernel_error(
-                    "CUDA allocation has no registered device descriptor; recreate the factory",
-                )
-            })?
-            .0;
-        let alignment = descriptor.alignment.max(spec.dtype.byte_size());
-        if allocation.len() != spec.len || !allocation.as_ptr().addr().is_multiple_of(alignment) {
-            return Err(kernel_error(format!(
-                "CUDA input {index} with {:?} {:?} needs {} bytes aligned to {alignment}; allocate the exact compiled tensor",
-                spec.dtype, spec.shape, spec.len
-            )));
-        }
-        let buffer = DeviceBuffer {
-            token: allocation.as_ptr().cast_mut(),
-            len: allocation.len(),
-            info,
-            owner: DeviceBufferOwner::ConfiguredCuda {
-                allocation: Box::new(allocation),
-                runtime: Arc::clone(runtime),
-            },
-        };
-        buffer.bind(runtime, spec).map(resident_output)
     }
 }
 
@@ -1144,16 +893,17 @@ impl PartitionTemplate {
                     node.name
                 )));
             }
-            for &value in node.outputs().iter().flatten() {
-                if !graph.values().contains(value)
-                    || inputs.contains(&value)
-                    || constants.contains(&value)
-                {
+            for value in node.outputs() {
+                let Some(value) = value.filter(|value| {
+                    graph.values().contains(*value)
+                        && !inputs.contains(value)
+                        && !constants.contains(value)
+                }) else {
                     return Err(kernel_error(format!(
-                        "node {:?} has an unknown or aliased output; use distinct explicit Device bindings",
+                        "node {:?} has an absent, unknown, or aliased output; use distinct explicit Device bindings",
                         node.name
                     )));
-                }
+                };
                 if producers.insert(value, id).is_some() {
                     return Err(kernel_error(
                         "Device partition has multiple producers for one value; supply an SSA graph",
@@ -1405,7 +1155,7 @@ impl DeviceAllocator {
             token,
             len: spec.len,
             info,
-            owner: DeviceBufferOwner::Ort(Rc::clone(self)),
+            allocator: Rc::clone(self),
         })
     }
 }
@@ -1557,8 +1307,6 @@ enum SubmissionInput<'a> {
     Staged(Option<HostOrtValue>),
     Empty,
     Resident(&'a HostOrtValue),
-    InPlace(Option<HostOrtValue>),
-    InPlaceStaged(Option<HostOrtValue>),
     // The closure owns the producer and its code image before acquisition.
     // It must order producer work on the given stream and return the address
     // of a stable, nonaliasing view matching the compiled input spec.
@@ -1569,32 +1317,14 @@ enum SubmissionCompletion {
     Readback(Vec<HostOrtValue>),
     Resident,
     Selective(Vec<(usize, HostOrtValue)>),
-    Capture(NxrtDeviceComputeCaptureApiV1),
 }
 
-enum Submission {
-    Values(Vec<HostOrtValue>),
-    Capture(Box<CapturedDeviceInvocation>),
-}
-
-impl Submission {
-    fn into_values(self) -> Vec<HostOrtValue> {
-        match self {
-            Self::Values(values) => values,
-            Self::Capture(_) => unreachable!("ordinary submission requested Device values"),
-        }
-    }
-}
-
-fn stage_bytes(spec: &TensorSpec, bytes: &[u8]) -> Result<HostOrtValue> {
+fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput<'static>> {
     let staging = HostStaging::new(spec)?;
     debug_assert_eq!(staging.len(), bytes.len());
     unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr(), bytes.len()) };
     spec.value(HostOrtValueStorage::Staging(staging))
-}
-
-fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput<'static>> {
-    stage_bytes(spec, bytes).map(|value| SubmissionInput::Staged(Some(value)))
+        .map(|value| SubmissionInput::Staged(Some(value)))
 }
 
 fn submit(
@@ -1602,76 +1332,51 @@ fn submit(
     contract: &Partition,
     inputs: Vec<SubmissionInput<'_>>,
     mut completion: SubmissionCompletion,
-    aliases: Option<&DeviceAliases>,
     before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
-) -> Result<Submission> {
+) -> Result<Vec<HostOrtValue>> {
     let legacy_readback = matches!(completion, SubmissionCompletion::Readback(_));
-    let capturing = matches!(completion, SubmissionCompletion::Capture(_));
     let readback = legacy_readback
-        || capturing
         || matches!(&completion, SubmissionCompletion::Selective(staging) if !staging.is_empty());
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("device runtime");
     // Producers and unprocessed inputs must drop after the transaction guard.
     let mut producers = Vec::new();
     let mut inputs = inputs;
-    let mut transaction = lock_idle(&boundary.transaction)?;
-    if shared
-        .capture_live
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
-        return Err(kernel_error(
-            "a live CUDA graph pins this compiled plan's kernel state; replay or retire it before running the plan again",
-        ));
+    let mut transaction = boundary.transaction.lock().map_err(|_| {
+        kernel_error(
+            "transaction lock is poisoned; restart the process before using this device profile",
+        )
+    })?;
+    match *transaction {
+        DeviceTransaction::Idle => {}
+        DeviceTransaction::Acquiring => {
+            return Err(kernel_error(
+                "Device invocation is reserved by an external producer; retry after its acquisition completes",
+            ));
+        }
+        DeviceTransaction::Quarantined => {
+            return Err(kernel_error(
+                "a previous submission has no completion receipt; this plan is quarantined, restart the process before retrying",
+            ));
+        }
     }
     let mut live = HashSet::new();
-    for (index, (spec, input)) in contract.inputs.iter().zip(&inputs).enumerate() {
-        let in_place = matches!(
-            input,
-            SubmissionInput::InPlace(_) | SubmissionInput::InPlaceStaged(_)
-        );
-        if in_place != aliases.is_some_and(|aliases| aliases.by_input.contains_key(&index)) {
-            return Err(kernel_error(format!(
-                "input {index} must be passed as InPlace exactly when its output alias is configured"
-            )));
-        }
-        if let Some(&output) = aliases.and_then(|map| map.by_input.get(&index)) {
-            let target = &contract.outputs[output];
-            if spec.dtype != target.dtype || spec.shape != target.shape || spec.len != target.len {
-                return Err(kernel_error(format!(
-                    "in-place input {index} and output {output} must have identical nonempty tensor shapes and dtypes"
-                )));
-            }
-        }
-        let resident = match input {
-            SubmissionInput::Resident(value) => Some(*value),
-            SubmissionInput::InPlace(value) => value.as_ref(),
-            _ => None,
-        };
-        if let Some(value) = resident {
+    for (spec, input) in contract.inputs.iter().zip(&inputs) {
+        if let SubmissionInput::Resident(value) = input {
             let HostOrtValueStorage::Resident(buffer) = &value.storage else {
                 unreachable!("resident tensor owns a Device allocation");
             };
-            if matches!(buffer.owner, DeviceBufferOwner::FundedDense { .. }) {
-                return Err(kernel_error(
-                    "mapped funded backing is supported only by borrowed eager Device execution",
-                ));
-            }
             let expected = HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape)
                 .map_err(kernel_error)?;
-            if in_place && (Rc::strong_count(buffer) != 1 || Rc::weak_count(buffer) != 0) {
-                return Err(kernel_error(format!(
-                    "in-place input {index} is not exclusively owned; release all other references before transferring it"
-                )));
-            }
-            if !boundary.accepts_resident(buffer)
+            if !Arc::ptr_eq(&buffer.allocator.runtime, runtime)
+                || buffer.info != boundary.info
                 || buffer.len != spec.len
                 || value.tensor.dtype != expected.dtype
                 || value.tensor.dims != expected.dims
                 || !live.insert(buffer.token)
             {
                 return Err(kernel_error(format!(
-                    "resident input must be a distinct completed {:?} {:?} tensor from this exact runtime or the same configured CUDA factory and registered allocator",
+                    "resident input must be a distinct completed {:?} {:?} tensor from this exact runtime",
                     spec.dtype, spec.shape
                 )));
             }
@@ -1686,9 +1391,7 @@ fn submit(
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
     let mut uploads = Vec::new();
     let mut device_inputs = Vec::with_capacity(inputs.len());
-    let mut bound_outputs: HashMap<usize, HostOrtValue> = HashMap::new();
     for (index, (spec, input)) in contract.inputs.iter().zip(&mut inputs).enumerate() {
-        let output = aliases.and_then(|map| map.by_input.get(&index)).copied();
         let value = match input {
             SubmissionInput::External(_) => {
                 producers.push(index);
@@ -1701,36 +1404,8 @@ fn submit(
                 };
                 spec.value(HostOrtValueStorage::Resident(Rc::clone(buffer)))?
             }
-            SubmissionInput::InPlace(value) => {
-                let mut value = value.take().expect("validated InPlace input");
-                let HostOrtValueStorage::Resident(buffer) = value.storage else {
-                    unreachable!("validated in-place owner");
-                };
-                let buffer = Rc::try_unwrap(buffer)
-                    .unwrap_or_else(|_| unreachable!("in-place allocation was proven exclusive"));
-                let read = read_only_device_value(spec, &buffer)?;
-                value.storage = HostOrtValueStorage::Device(buffer);
-                bound_outputs.insert(output.expect("validated input alias"), value);
-                read
-            }
-            SubmissionInput::InPlaceStaged(staging) => {
-                let output = output.expect("validated input alias");
-                let buffer = allocator.allocate(spec, boundary.info, &mut live)?;
-                let read = read_only_device_value(spec, &buffer)?;
-                bound_outputs.insert(output, buffer.bind(runtime, spec)?);
-                uploads.push((
-                    index,
-                    Some(output),
-                    staging.take().expect("unprocessed alias seed"),
-                ));
-                read
-            }
             SubmissionInput::Staged(staging) => {
-                uploads.push((
-                    index,
-                    None,
-                    staging.take().expect("unprocessed staged input"),
-                ));
+                uploads.push((index, staging.take().expect("unprocessed staged input")));
                 allocator
                     .allocate(spec, boundary.info, &mut live)?
                     .bind(runtime, spec)?
@@ -1749,7 +1424,7 @@ fn submit(
     let transfer = if readback || !uploads.is_empty() {
         let transfer = Transfer::create(runtime)?;
         let host = memory_info::host_cpu_memory_info().cast();
-        if capturing || !uploads.is_empty() {
+        if !uploads.is_empty() {
             transfer.check_pair(upload_action, host, boundary.info.cast())?;
         }
         if readback {
@@ -1762,11 +1437,7 @@ fn submit(
     let outputs = contract
         .outputs
         .iter()
-        .enumerate()
-        .map(|(index, spec)| {
-            if let Some(value) = bound_outputs.remove(&index) {
-                return Ok(value);
-            }
+        .map(|spec| {
             allocator
                 .allocate(spec, boundary.info, &mut live)?
                 .bind(runtime, spec)
@@ -1779,7 +1450,6 @@ fn submit(
             info: boundary.info,
             live,
             buffers: Vec::new(),
-            recording_slot: None,
         }));
     }
     let state = State::create(shared)?;
@@ -1865,13 +1535,7 @@ fn submit(
     let submitted = (|| -> std::result::Result<(), ComputeFailure> {
         let stream = context.stream.take();
         let uploaded: Result<()> = (|| {
-            for (index, output, src) in &uploads {
-                let dst = match output {
-                    Some(output) => &mut context.device_outputs_mut()[*output],
-                    None => context.device_inputs_mut()[*index]
-                        .as_mut()
-                        .expect("required input"),
-                };
+            for (index, src) in &uploads {
                 transfer
                     .as_ref()
                     .expect("upload transfer")
@@ -1879,7 +1543,9 @@ fn submit(
                         shared.index,
                         upload_action,
                         src,
-                        dst,
+                        context.device_inputs_mut()[*index]
+                            .as_mut()
+                            .expect("required input"),
                         if legacy_readback {
                             None
                         } else {
@@ -1915,7 +1581,7 @@ fn submit(
                     copy(&written[*index], dst)?;
                 }
             }
-            SubmissionCompletion::Resident | SubmissionCompletion::Capture(_) => {}
+            SubmissionCompletion::Resident => {}
         }
         Ok(())
     })();
@@ -1936,23 +1602,9 @@ fn submit(
     shared
         .calls
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if let SubmissionCompletion::Capture(api) = completion {
-        return record_device_invocation(
-            &mut transaction,
-            CapturedDeviceResources {
-                state,
-                context,
-                transfer: transfer.expect("capture retains both transfer directions"),
-            },
-            contract,
-            aliases,
-            api,
-        )
-        .map(|capture| Submission::Capture(Box::new(capture)));
-    }
     drop(state);
     drop(transfer);
-    Ok(Submission::Values(match completion {
+    Ok(match completion {
         SubmissionCompletion::Readback(staging) => staging,
         SubmissionCompletion::Resident => context.take_device_outputs(),
         SubmissionCompletion::Selective(staging) => {
@@ -1962,17 +1614,6 @@ fn submit(
             }
             outputs
         }
-        SubmissionCompletion::Capture(_) => unreachable!("handled capture above"),
-    }))
-}
-
-fn read_only_device_value(spec: &TensorSpec, buffer: &DeviceBuffer) -> Result<HostOrtValue> {
-    // The paired output owns the allocation throughout Compute, including
-    // failed and quarantined submissions. The input exposes no writable pointer.
-    spec.value(HostOrtValueStorage::ExternalDevice {
-        ptr: buffer.token.cast_const(),
-        len: buffer.len,
-        info: buffer.info,
     })
 }
 
@@ -1984,351 +1625,6 @@ fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
         tensor: value.tensor,
         storage: HostOrtValueStorage::Resident(Rc::new(buffer)),
     })
-}
-
-struct CapturedDeviceResources {
-    state: State,
-    context: HostKernelContext<'static>,
-    transfer: Transfer,
-}
-
-/// One captured, fixed-geometry Device invocation. Its bindings, kernel state
-/// and warmed scratch are private and stay alive until the graph retires.
-pub struct CapturedDeviceInvocation {
-    resources: Option<CapturedDeviceResources>,
-    contract: Partition,
-    aliases: Option<DeviceAliases>,
-    factory: CudaPluginFactoryHandle,
-    api: NxrtDeviceComputeCaptureApiV1,
-    token: DeviceGraphToken,
-}
-
-fn retire_capture(factory: &CudaPluginFactoryHandle, token: DeviceGraphToken) -> Result<()> {
-    factory.sync()?;
-    factory.reset_owned_device_graph(token)?;
-    factory.retire_owned_device_graphs(token.owner())
-}
-
-fn record_device_invocation(
-    transaction: &mut DeviceTransaction,
-    mut resources: CapturedDeviceResources,
-    contract: &Partition,
-    aliases: Option<&DeviceAliases>,
-    api: NxrtDeviceComputeCaptureApiV1,
-) -> Result<CapturedDeviceInvocation> {
-    let shared = &resources.state.shared;
-    let factory = shared
-        .runtime
-        .cuda_factory_owner
-        .as_ref()
-        .expect("CUDA capture factory")
-        .clone();
-    let owner = DeviceGraphOwner::new();
-    // The submission lock covers warmup and capture on the factory owning
-    // both this compute-info and the stream used to warm it.
-    let token = match unsafe { factory.begin_warmed_plan_capture(&api, shared.info, owner) } {
-        Ok(token) => token,
-        Err(error) => {
-            if let Err(retire) = factory.retire_owned_device_graphs(owner) {
-                return Err(quarantine_submission(
-                    transaction,
-                    resources,
-                    kernel_error(format!(
-                        "{error}; could not retire the failed graph attempt: {retire}"
-                    )),
-                ));
-            }
-            return Err(error);
-        }
-    };
-    resources.context.reset_device_output_acquisition();
-    resources
-        .context
-        .device_scratch
-        .as_mut()
-        .expect("retained Device scratch")
-        .get_mut()
-        .recording_slot = Some(0);
-    // Capture the same Compute/State pair with no uploads, allocation growth,
-    // readback or flush. The graph records only device work.
-    let status = unsafe {
-        (shared.compute)(
-            shared.info,
-            resources.state.raw,
-            ptr::from_mut(&mut resources.context).cast(),
-        )
-    };
-    let recorded = check_compute_status(&shared.runtime.path, shared.index, status).and_then(|()| {
-        resources.context.acquired_device_outputs()?;
-        let scratch = resources.context.device_scratch.as_ref().expect("retained Device scratch").borrow();
-        if scratch.recording_slot != Some(scratch.buffers.len()) {
-            return Err(kernel_error(
-                "CUDA capture used a different scratch sequence than warmup; choose an invariant input and workspace layout",
-            ));
-        }
-        Ok(())
-    });
-    let result = match recorded {
-        Ok(()) => factory.end_owned_device_graph_capture(token),
-        Err(error) => {
-            if let Err(abort) = factory.abort_owned_device_graph_capture(token) {
-                return Err(quarantine_submission(
-                    transaction,
-                    resources,
-                    kernel_error(format!("{error}; could not abort CUDA capture: {abort}")),
-                ));
-            }
-            Err(error)
-        }
-    };
-    if let Err(error) = result {
-        return match retire_capture(&factory, token) {
-            Ok(()) => Err(error),
-            Err(retire) => Err(quarantine_submission(
-                transaction,
-                resources,
-                kernel_error(format!(
-                    "{error}; could not retire the CUDA capture: {retire}"
-                )),
-            )),
-        };
-    }
-    shared
-        .capture_live
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    Ok(CapturedDeviceInvocation {
-        resources: Some(resources),
-        contract: contract.clone(),
-        aliases: aliases.cloned(),
-        factory,
-        api,
-        token,
-    })
-}
-
-impl CapturedDeviceInvocation {
-    fn resources(&mut self) -> Result<&mut CapturedDeviceResources> {
-        self.resources.as_mut().ok_or_else(|| {
-            kernel_error("CUDA capture was retired; prepare a new invocation before replay")
-        })
-    }
-
-    /// Replay the fixed graph, waiting once for completion and checking the
-    /// CUDA device error latch before permitting access to any output.
-    pub fn replay(&mut self) -> Result<()> {
-        self.replay_with_inputs(&[])
-    }
-
-    /// Replace any specified non-alias inputs on the captured stream and replay.
-    /// Uploads and replay share one completion boundary; recurrent state stays
-    /// resident. Unlisted ports keep their previous data.
-    pub fn replay_with_inputs(&mut self, inputs: &[(usize, &[u8])]) -> Result<()> {
-        let mut seen = HashSet::new();
-        let uploads = inputs.iter().map(|&(slot, bytes)| {
-            let spec = self.contract.inputs.get(slot).filter(|spec| spec.len == bytes.len() && spec.len > 0)
-                .ok_or_else(|| kernel_error(format!("CUDA capture input {slot} requires exactly its compiled nonzero byte count; cannot upload {} bytes", bytes.len())))?;
-            if self.aliases.as_ref().is_some_and(|aliases| aliases.by_input.contains_key(&slot)) || !seen.insert(slot) {
-                return Err(kernel_error(format!(
-                    "CUDA capture input {slot} is repeated or owns in-place state; supply each mutable step input at most once"
-                )));
-            }
-            Ok((slot, stage_bytes(spec, bytes)?))
-        }).collect::<Result<Vec<_>>>()?;
-        let scope = self.factory.device_transaction();
-        let mut guard = lock_idle(&scope)?;
-        let resources = self.resources()?;
-        let requests = uploads
-            .iter()
-            .map(|(slot, value)| {
-                let HostOrtValueStorage::Staging(source) = &value.storage else {
-                    unreachable!("captured Host upload owns staging");
-                };
-                let dst = resources.context.device_inputs_mut()[*slot]
-                    .as_ref()
-                    .expect("captured owned input");
-                let HostOrtValueStorage::Device(destination) = &dst.storage else {
-                    unreachable!("non-alias input was allocated by the captured invocation");
-                };
-                NxrtDeviceReplayUploadV1 {
-                    source: source.ptr().cast_const(),
-                    destination: destination.token,
-                    bytes: source.len(),
-                }
-            })
-            .collect::<Vec<_>>();
-        // Each destination is a distinct fully backed input owned by this
-        // captured context. Staging survives either the receipt or quarantine.
-        let replay = unsafe {
-            self.factory
-                .replay_complete(&self.api, self.token, &requests)
-        };
-        if let Err(error) = replay {
-            return Err(quarantine_submission(
-                &mut guard,
-                (self.resources.take(), uploads),
-                error,
-            ));
-        }
-        Ok(())
-    }
-
-    /// Commit more physical backing to owned in-place inputs without changing
-    /// their capture addresses or geometry. Newly backed bytes still require
-    /// initialization before any captured kernel reads them.
-    pub fn commit_aliased_backing(
-        &mut self,
-        ranges: &[(usize, std::ops::Range<usize>)],
-    ) -> Result<()> {
-        let scope = self.factory.device_transaction();
-        let _guard = lock_idle(&scope)?;
-        let resources = self.resources.as_ref().ok_or_else(|| {
-            kernel_error(
-                "CUDA capture was retired; prepare a new invocation before updating backing",
-            )
-        })?;
-        let outputs = resources.context.acquired_device_outputs()?;
-        let mut requests = Vec::with_capacity(ranges.len());
-        for (input, range) in ranges {
-            let output = self.aliases.as_ref().and_then(|map| map.by_input.get(input))
-                .ok_or_else(|| kernel_error(format!(
-                    "CUDA capture input {input} has no in-place output alias; bind persistent state before growing it"
-                )))?;
-            let HostOrtValueStorage::Device(buffer) = &outputs[*output].storage else {
-                unreachable!("captured outputs are writable Device allocations");
-            };
-            let DeviceBufferOwner::ConfiguredCuda { allocation, .. } = &buffer.owner else {
-                return Err(kernel_error(format!(
-                    "CUDA capture input {input} has no growable factory owner; reserve virtual backing before capture"
-                )));
-            };
-            requests.push((allocation.as_ref(), range.clone()));
-        }
-        self.factory.commit_allocation_ranges(&requests)
-    }
-
-    /// Explicitly read a non-alias output as contiguous native-endian bytes.
-    /// Aliased state is left on the device and may have only partial backing.
-    pub fn read_output(&mut self, slot: usize) -> Result<Vec<u8>> {
-        let spec = self.contract.outputs.get(slot).ok_or_else(|| {
-            kernel_error(format!(
-                "CUDA capture has no output slot {slot}; use its compiled port order"
-            ))
-        })?;
-        if self
-            .aliases
-            .as_ref()
-            .is_some_and(|aliases| aliases.by_input.values().any(|output| *output == slot))
-        {
-            return Err(kernel_error(format!(
-                "CUDA capture output {slot} aliases private device state; read a separate output instead"
-            )));
-        }
-        let mut dst = spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?;
-        let scope = self.factory.device_transaction();
-        let mut guard = lock_idle(&scope)?;
-        let resources = self.resources()?;
-        let src = &resources.context.acquired_device_outputs()?[slot];
-        if let Err(error) = resources.transfer.copy(
-            resources.state.shared.index,
-            "captured Device output readback",
-            src,
-            &mut dst,
-        ) {
-            return Err(quarantine_submission(
-                &mut guard,
-                (self.resources.take(), dst),
-                error,
-            ));
-        }
-        let HostOrtValueStorage::Staging(bytes) = dst.storage else {
-            unreachable!("Host readback owns its staging")
-        };
-        Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
-    }
-
-    /// Retire the graph before releasing any binding or workspace it names.
-    pub fn close(mut self) -> Result<()> {
-        self.retire().map(drop)
-    }
-
-    /// Retire the graph and return its last completed outputs as device owners.
-    /// This transfers state to another plan without copying its contents.
-    pub fn finish(mut self) -> Result<Vec<PluginDeviceTensor>> {
-        let resources = self.retire()?.ok_or_else(|| {
-            kernel_error("CUDA capture has no completed outputs; recreate the plan")
-        })?;
-        Ok(resources
-            .context
-            .take_device_outputs()
-            .into_iter()
-            .map(resident_output)
-            .collect())
-    }
-
-    fn retire(&mut self) -> Result<Option<CapturedDeviceResources>> {
-        let Some(resources) = self.resources.take() else {
-            return Ok(None);
-        };
-        let scope = self.factory.device_transaction();
-        let mut guard = match lock_idle(&scope) {
-            Ok(guard) => guard,
-            Err(error) => {
-                // Retirement cannot run while a producer owns the stream or
-                // completion is unknown. Keep the graph's resources pinned.
-                let _retained = std::mem::ManuallyDrop::new(resources);
-                return Err(error);
-            }
-        };
-        if let Err(error) = retire_capture(&self.factory, self.token) {
-            return Err(quarantine_submission(&mut guard, resources, error));
-        }
-        resources
-            .state
-            .shared
-            .capture_live
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        Ok(Some(resources))
-    }
-}
-
-impl Drop for CapturedDeviceInvocation {
-    fn drop(&mut self) {
-        if let Err(error) = self.retire() {
-            eprintln!("CUDA capture teardown: {error}");
-        }
-    }
-}
-
-pub(super) fn capture_device_invocation(
-    shared: &Arc<PluginKernelShared>,
-    contract: &Partition,
-    inputs: Vec<PluginDeviceInput<'_>>,
-    aliases: Option<&DeviceAliases>,
-) -> Result<CapturedDeviceInvocation> {
-    contract.require_resident()?;
-    if inputs
-        .iter()
-        .any(|input| matches!(input, PluginDeviceInput::Resident(_)))
-    {
-        return Err(kernel_error(
-            "CUDA capture must own all bindings; use Host seeds or transfer an exclusive in-place owner",
-        ));
-    }
-    let factory = shared.runtime.cuda_factory_owner.as_ref().ok_or_else(|| {
-        kernel_error("CUDA graph capture requires a plan compiled on its configured CUDA factory")
-    })?;
-    let api = factory.compute_capture_api()?;
-    let result = submit_device_inputs(
-        shared,
-        contract,
-        inputs,
-        SubmissionCompletion::Capture(api),
-        aliases,
-    )?;
-    let Submission::Capture(capture) = result else {
-        unreachable!("capture returns a pinned invocation")
-    };
-    Ok(*capture)
 }
 
 pub(super) fn upload_resident_input(
@@ -2343,9 +1639,9 @@ pub(super) fn upload_resident_input(
             contract.inputs.len()
         ))
     })?;
-    if bytes.len() != spec.len {
+    if bytes.is_empty() || bytes.len() != spec.len {
         return Err(kernel_error(format!(
-            "cannot upload input {slot} ({:?} {:?}): expected {} native-endian bytes, got {}; supply the complete input",
+            "cannot upload input {slot} ({:?} {:?}): expected {} nonempty native-endian bytes, got {}; supply the complete input",
             spec.dtype,
             spec.shape,
             spec.len,
@@ -2370,14 +1666,13 @@ pub(super) fn upload_resident_input(
             ));
         }
     }
+    let SubmissionInput::Staged(Some(source)) = stage_input(spec, bytes)? else {
+        unreachable!("nonempty input is staged")
+    };
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
     let mut device = allocator
         .allocate(spec, boundary.info, &mut HashSet::new())?
         .bind(runtime, spec)?;
-    if bytes.is_empty() {
-        return Ok(resident_output(device));
-    }
-    let source = stage_bytes(spec, bytes)?;
     let transfer = Transfer::create(runtime)?;
     let action = "resident Host upload";
     transfer.check_pair(
@@ -2397,448 +1692,11 @@ pub(super) fn upload_resident_input(
     Ok(resident_output(device))
 }
 
-pub(super) fn allocate_device_output(
-    shared: &Arc<PluginKernelShared>,
-    contract: &Partition,
-    slot: usize,
-) -> Result<PluginDeviceOutputBuffer> {
-    let spec = contract.outputs.get(slot).ok_or_else(|| {
-        kernel_error(format!(
-            "output {slot} is outside the {}-port Device boundary; select a compiled output slot",
-            contract.output_count()
-        ))
-    })?;
-    let runtime = &shared.runtime;
-    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
-    let _transaction = lock_idle(&boundary.transaction)?;
-    if shared
-        .capture_live
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
-        return Err(kernel_error(
-            "a live capture pins this plan; retire it before allocating eager outputs",
-        ));
-    }
-
-    let allocator = DeviceAllocator::create(runtime, boundary.info)?;
-    let value = allocator
-        .allocate(spec, boundary.info, &mut HashSet::new())?
-        .bind(runtime, spec)?;
-    Ok(PluginDeviceOutputBuffer {
-        value: Some(resident_output(value)),
-        completed: false,
-    })
-}
-
-pub(super) fn bind_funded_output(
-    shared: &Arc<PluginKernelShared>,
-    contract: &Partition,
-    slot: usize,
-    pool: &super::native_mapped_checkout::CudaHostFundedColdPool,
-    granule: super::native_mapped_checkout::NativeBatchGranuleV1,
-    receipts: &mut Vec<super::native_mapped_checkout::NativeBatchOwner>,
-) -> Result<PluginDeviceOutputBuffer> {
-    let spec = contract
-        .outputs
-        .get(slot)
-        .ok_or_else(|| kernel_error("select a compiled output port for mapped backing"))?;
-    let runtime = &shared.runtime;
-    let factory = runtime.cuda_factory_owner.as_ref().ok_or_else(|| {
-        kernel_error("mapped output needs its original configured compute factory")
-    })?;
-    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
-    let _transaction = lock_idle(&boundary.transaction)?;
-    if shared
-        .capture_live
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
-        return Err(kernel_error(
-            "retire the live graph before binding mapped eager storage",
-        ));
-    }
-    bind_dense_storage(
-        runtime,
-        spec,
-        pool.transport(),
-        factory.factory_parts().0.factory,
-        granule,
-        receipts,
-    )
-}
-
-pub(super) fn allocate_funded_outputs(
-    shared: &Arc<PluginKernelShared>,
-    contract: &Partition,
-    funding: &crate::resources::ResourceFunding,
-    slots: &[usize],
-) -> Result<Vec<PluginDeviceOutputBuffer>> {
-    use super::native_mapped_checkout::{
-        MAX_MAPPED_BATCH_GRANULES, NativeBatchGranuleV1, UnboundDenseBatch,
-    };
-
-    let runtime = &shared.runtime;
-    let factory = runtime.cuda_factory_owner.as_ref().ok_or_else(|| {
-        kernel_error(
-            "mapped outputs require the configured Device factory; use the funded compiled plan",
-        )
-    })?;
-    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
-    // Admission may reclaim. Never hold the Device transaction through it.
-    drop(lock_idle(&boundary.transaction)?);
-    let mut mapped = vec![None; contract.output_count()];
-    if slots.is_empty()
-        || slots.iter().any(|&slot| {
-            mapped
-                .get_mut(slot)
-                .is_none_or(|value| value.replace(0).is_some())
-        })
-    {
-        return Err(kernel_error(
-            "supply distinct compiled output slots for funded backing",
-        ));
-    }
-    let pool = funding.open_cuda_mapped_pool(factory, MAX_MAPPED_BATCH_GRANULES)?;
-    let reservation = pool.request();
-    let granule_bytes = usize::try_from(reservation.bytes)
-        .map_err(|_| kernel_error("mapped granule size exceeds the host address space"))?;
-    let mut total = 0usize;
-    for (slot, count) in mapped.iter_mut().enumerate() {
-        if count.is_some() {
-            let bytes = contract.outputs[slot].len;
-            if bytes == 0 {
-                return Err(kernel_error(format!(
-                    "funded output {slot} is empty; provide a nonempty dense port"
-                )));
-            }
-            let granules = bytes.div_ceil(granule_bytes);
-            total = total.checked_add(granules).filter(|&value| value <= MAX_MAPPED_BATCH_GRANULES)
-                .ok_or_else(|| kernel_error(format!("funded output {slot} exceeds the {MAX_MAPPED_BATCH_GRANULES}-granule candidate reservation; shorten the context")))?;
-            *count = Some(granules);
-        }
-    }
-    let request = (0..total)
-        .map(|index| NativeBatchGranuleV1 {
-            allocation: reservation.allocation,
-            generation: reservation.allocation_generation,
-            offset: index as u64 * reservation.bytes,
-        })
-        .collect::<Vec<_>>();
-    let checkout = pool.checkout_batch(&request)?;
-    let mut unbound = UnboundDenseBatch {
-        transport: pool.transport(),
-        owners: checkout.owners.into_iter().flatten().rev().collect(),
-    };
-    if !checkout.published || unbound.owners.len() != total {
-        return Err(kernel_error(format!(
-            "funded Device candidate did not publish all {total} mapped granules: {:?}; retain the committed state and retry after checking Device capacity",
-            checkout.outcomes
-        )));
-    }
-    let mut offset = 0;
-    mapped
-        .into_iter()
-        .enumerate()
-        .map(|(slot, count)| {
-            if let Some(count) = count {
-                let start = unbound.owners.len() - count;
-                let mut selected = UnboundDenseBatch {
-                    transport: pool.transport(),
-                    owners: unbound.owners.split_off(start),
-                };
-                selected.owners.reverse();
-                let first = request[offset];
-                offset += count;
-                bind_funded_output(shared, contract, slot, &pool, first, &mut selected.owners)
-            } else {
-                allocate_device_output(shared, contract, slot)
-            }
-        })
-        .collect()
-}
-
-fn bind_dense_storage(
-    runtime: &Arc<PluginRuntime>,
-    spec: &TensorSpec,
-    transport: &super::native_mapped_checkout::NativeMappedCheckout,
-    factory: *mut ort::OrtEpFactory,
-    granule: super::native_mapped_checkout::NativeBatchGranuleV1,
-    receipts: &mut Vec<super::native_mapped_checkout::NativeBatchOwner>,
-) -> Result<PluginDeviceOutputBuffer> {
-    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
-    let descriptor = memory_info::identity(boundary.info)
-        .ok_or_else(|| kernel_error("compute factory has no registered allocation descriptor"))?
-        .0;
-    let alignment = descriptor.alignment.max(spec.dtype.byte_size());
-    let (backing, token) =
-        transport.acquire_dense(factory, granule, spec.len, alignment, receipts)?;
-    let buffer = DeviceBuffer {
-        token,
-        len: spec.len,
-        info: boundary.info,
-        owner: DeviceBufferOwner::FundedDense {
-            _backing: backing,
-            runtime: Arc::clone(runtime),
-        },
-    };
-    Ok(PluginDeviceOutputBuffer {
-        value: Some(resident_output(buffer.bind(runtime, spec)?)),
-        completed: false,
-    })
-}
-
-pub(super) fn read_device_output(
-    shared: &Arc<PluginKernelShared>,
-    contract: &Partition,
-    slot: usize,
-    output: &PluginDeviceOutputBuffer,
-) -> Result<Vec<u8>> {
-    let spec = contract.outputs.get(slot).ok_or_else(|| {
-        kernel_error(format!(
-            "output {slot} is outside the compiled Device boundary"
-        ))
-    })?;
-    let source = output.completed().ok_or_else(|| kernel_error(format!(
-        "output {slot} has no completed Device result; successfully execute the bound plan before readback"
-    )))?;
-    let runtime = &shared.runtime;
-    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
-    let mut transaction = lock_idle(&boundary.transaction)?;
-    let owner =
-        validate_eager_binding(boundary, spec, source, "output", slot, &mut HashSet::new())?;
-    let mut read = || {
-        let source = spec.value(HostOrtValueStorage::Resident(Rc::clone(owner)))?;
-        let mut destination = spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?;
-        let transfer = Transfer::create(runtime)?;
-        transfer.check_pair(
-            "eager Device output readback",
-            boundary.info.cast(),
-            memory_info::host_cpu_memory_info().cast(),
-        )?;
-        if let Err(error) = transfer.copy(
-            shared.index,
-            "eager Device output readback",
-            &source,
-            &mut destination,
-        ) {
-            return Err(quarantine_submission(
-                &mut transaction,
-                (source, destination, transfer),
-                error,
-            ));
-        }
-        let HostOrtValueStorage::Staging(bytes) = destination.storage else {
-            unreachable!("explicit Host staging");
-        };
-        Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
-    };
-    match &owner.owner {
-        DeviceBufferOwner::FundedDense { _backing, .. } => {
-            _backing.execution().with_execution(read)
-        }
-        _ => read(),
-    }
-}
-
-fn validate_eager_binding<'a>(
-    boundary: &DeviceBoundary,
-    spec: &TensorSpec,
-    value: &'a PluginDeviceTensor,
-    role: &str,
-    slot: usize,
-    live: &mut HashSet<*mut c_void>,
-) -> Result<&'a Rc<DeviceBuffer>> {
-    let HostOrtValueStorage::Resident(buffer) = &value.0.storage else {
-        unreachable!("Device tensor owns resident storage");
-    };
-    if matches!(buffer.owner, DeviceBufferOwner::ConfiguredCuda { .. }) {
-        return Err(kernel_error(format!(
-            "{role} {slot} may have partial backing; use a fully backed tensor from the registered Device allocator"
-        )));
-    }
-    let expected =
-        HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
-    if !boundary.accepts_resident(buffer)
-        || buffer.len != spec.len
-        || value.0.tensor.dtype != expected.dtype
-        || value.0.tensor.dims != expected.dims
-    {
-        return Err(kernel_error(format!(
-            "{role} {slot} must be a {:?} {:?} tensor from this plan's exact device allocation scope and memory descriptor",
-            spec.dtype, spec.shape
-        )));
-    }
-    if !live.insert(buffer.token) {
-        return Err(kernel_error(format!(
-            "{role} {slot} aliases another binding; use distinct allocations for eager Device I/O"
-        )));
-    }
-    Ok(buffer)
-}
-
-pub(super) fn execute_borrowed_device(
-    shared: &Arc<PluginKernelShared>,
-    contract: &Partition,
-    inputs: &[&PluginDeviceTensor],
-    outputs: &mut [&mut PluginDeviceOutputBuffer],
-) -> Result<()> {
-    execute_borrowed_device_with_compute(
-        shared,
-        contract,
-        inputs,
-        outputs,
-        |state, context| unsafe { (shared.compute)(shared.info, state.raw, context) },
-    )
-}
-
-fn execute_borrowed_device_with_compute(
-    shared: &Arc<PluginKernelShared>,
-    contract: &Partition,
-    inputs: &[&PluginDeviceTensor],
-    outputs: &mut [&mut PluginDeviceOutputBuffer],
-    compute: impl FnOnce(&State, *mut ort::OrtKernelContext) -> ort::OrtStatusPtr,
-) -> Result<()> {
-    if inputs.len() != contract.input_count() || outputs.len() != contract.output_count() {
-        return Err(kernel_error(format!(
-            "eager Device execution requires all {} input and {} output ports; got {} and {}",
-            contract.input_count(),
-            contract.output_count(),
-            inputs.len(),
-            outputs.len()
-        )));
-    }
-    let runtime = &shared.runtime;
-    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
-    let mut transaction = lock_idle(&boundary.transaction)?;
-    if shared
-        .capture_live
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
-        return Err(kernel_error(
-            "a live capture pins this plan; retire it before eager Device execution",
-        ));
-    }
-    let mut live = HashSet::new();
-    let mut funded_execution = None;
-    let device_inputs = contract
-        .inputs
-        .iter()
-        .zip(inputs)
-        .enumerate()
-        .map(|(slot, (spec, input))| {
-            let owner = validate_eager_binding(boundary, spec, input, "input", slot, &mut live)?;
-            if let DeviceBufferOwner::FundedDense { _backing, .. } = &owner.owner {
-                funded_execution.get_or_insert_with(|| _backing.execution());
-            }
-            // This retained owner, not the caller's borrow, survives quarantine.
-            spec.value(HostOrtValueStorage::Resident(Rc::clone(owner)))
-                .map(Some)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    for (slot, (spec, output)) in contract.outputs.iter().zip(outputs.iter()).enumerate() {
-        let value = output.value.as_ref().ok_or_else(|| kernel_error(format!(
-            "output {slot} lost its backing after an unfenced invocation; allocate a new output on a healthy Device boundary"
-        )))?;
-        let owner = validate_eager_binding(boundary, spec, value, "output", slot, &mut live)?;
-        if let DeviceBufferOwner::FundedDense { _backing, .. } = &owner.owner {
-            funded_execution.get_or_insert_with(|| _backing.execution());
-        }
-        if Rc::strong_count(owner) != 1 || Rc::weak_count(owner) != 0 {
-            return Err(kernel_error(format!(
-                "output {slot} is not exclusively owned; release other references before binding it for writes"
-            )));
-        }
-    }
-    let run = || {
-        let stream = InvocationStream::create(runtime, boundary)?.ok_or_else(|| {
-            kernel_error("eager Device I/O needs an invocation stream with a completion fence")
-        })?;
-        let allocator = DeviceAllocator::create(runtime, boundary.info)?;
-        let state = State::create(shared)?;
-        let writable = outputs
-            .iter_mut()
-            .map(|output| {
-                let PluginDeviceTensor(mut value) =
-                    output.value.take().expect("validated eager output");
-                let HostOrtValueStorage::Resident(owner) = value.storage else {
-                    unreachable!("validated eager allocation");
-                };
-                let owner = Rc::try_unwrap(owner)
-                    .unwrap_or_else(|_| unreachable!("validated exclusive output"));
-                value.storage = HostOrtValueStorage::Device(owner);
-                value
-            })
-            .collect();
-        let mut context = HostKernelContext::device(device_inputs, writable);
-        context.device_scratch = Some(std::cell::RefCell::new(DeviceScratch {
-            allocator,
-            info: boundary.info,
-            live,
-            buffers: Vec::new(),
-            recording_slot: None,
-        }));
-        context.stream = Some(stream);
-        let computed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let status = compute(&state, ptr::from_mut(&mut context).cast());
-            check_compute_status(&runtime.path, shared.index, status)?;
-            context.acquired_device_outputs().map(|_| ())
-        }));
-        let fenced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            context
-                .stream
-                .as_ref()
-                .expect("required invocation stream")
-                .flush(shared.index)
-        }));
-        // Keep unwind payloads alive until the fence or quarantine owns every
-        // borrowed buffer: dropping a custom panic payload can itself unwind.
-        if !matches!(&fenced, Ok(Ok(()))) {
-            let fence = match &fenced {
-                Ok(Err(fence)) => fence.to_string(),
-                Err(_) => "eager Device invocation fence panicked".into(),
-                Ok(Ok(())) => unreachable!("checked fence outcome"),
-            };
-            let error = match &computed {
-                Ok(Ok(())) => kernel_error(fence),
-                Ok(Err(error)) => kernel_error(format!(
-                    "{error}; fencing eager Device invocation failed: {fence}"
-                )),
-                Err(_) => kernel_error(format!(
-                    "eager Device invocation panicked; fencing failed: {fence}"
-                )),
-            };
-            return Err(quarantine_submission(
-                &mut transaction,
-                (state, context),
-                error,
-            ));
-        }
-        let computed = computed.unwrap_or_else(|_| {
-            Err(kernel_error(
-                "eager Device invocation panicked before completion",
-            ))
-        });
-        for (output, value) in outputs.iter_mut().zip(context.take_device_outputs()) {
-            output.value = Some(resident_output(value));
-            output.completed = computed.is_ok();
-        }
-        computed?;
-        shared
-            .calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
-    };
-    match funded_execution {
-        Some(execution) => execution.with_execution(run),
-        None => run(),
-    }
-}
-
 pub(super) fn execute_prepared_device(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
     inputs: Vec<PluginDeviceInput<'_>>,
     host_slots: &[usize],
-    aliases: Option<&DeviceAliases>,
 ) -> Result<Vec<PluginDeviceOutput>> {
     let completion = if host_slots.is_empty() {
         SubmissionCompletion::Resident
@@ -2855,7 +1713,7 @@ pub(super) fn execute_prepared_device(
             .collect::<Result<Vec<_>>>()?;
         SubmissionCompletion::Selective(staging)
     };
-    let values = submit_device_inputs(shared, contract, inputs, completion, aliases)?.into_values();
+    let values = submit_device_inputs(shared, contract, inputs, completion)?;
     Ok(values
         .into_iter()
         .map(|value| match &value.storage {
@@ -2874,8 +1732,7 @@ fn submit_device_inputs(
     contract: &Partition,
     inputs: Vec<PluginDeviceInput<'_>>,
     completion: SubmissionCompletion,
-    aliases: Option<&DeviceAliases>,
-) -> Result<Submission> {
+) -> Result<Vec<HostOrtValue>> {
     if inputs.len() != contract.inputs.len() {
         return Err(kernel_error(format!(
             "expected {} resident invocation inputs, got {}",
@@ -2892,26 +1749,18 @@ fn submit_device_inputs(
             PluginDeviceInput::Resident(PluginDeviceTensor(value)) => {
                 Ok(SubmissionInput::Resident(value))
             }
-            PluginDeviceInput::InPlace(PluginDeviceTensor(value)) => {
-                Ok(SubmissionInput::InPlace(Some(value)))
-            }
-            PluginDeviceInput::InPlaceHost(bytes) if bytes.len() == spec.len && spec.len > 0 => Ok(
-                SubmissionInput::InPlaceStaged(Some(stage_bytes(spec, bytes)?)),
-            ),
             PluginDeviceInput::Host([]) if spec.len == 0 => Ok(SubmissionInput::Empty),
             PluginDeviceInput::Host(bytes) if bytes.len() == spec.len => stage_input(spec, bytes),
-            PluginDeviceInput::Host(bytes) | PluginDeviceInput::InPlaceHost(bytes) => {
-                Err(kernel_error(format!(
-                    "Host input {index} needs {} bytes for {:?} {:?}, got {}",
-                    spec.len,
-                    spec.dtype,
-                    spec.shape,
-                    bytes.len()
-                )))
-            }
+            PluginDeviceInput::Host(bytes) => Err(kernel_error(format!(
+                "Host input {index} needs {} bytes for {:?} {:?}, got {}",
+                spec.len,
+                spec.dtype,
+                spec.shape,
+                bytes.len()
+            ))),
         })
         .collect::<Result<_>>()?;
-    submit(shared, contract, inputs, completion, aliases, |_| Ok(()))
+    submit(shared, contract, inputs, completion, |_| Ok(()))
 }
 
 pub(super) fn execute_external_to_device(
@@ -2924,10 +1773,9 @@ pub(super) fn execute_external_to_device(
         contract,
         vec![SubmissionInput::External(producer)],
         SubmissionCompletion::Resident,
-        None,
         |_| Ok(()),
     )
-    .map(|result| resident_output(result.into_values().pop().expect("one compiled output")))
+    .map(|mut outputs| resident_output(outputs.pop().expect("one compiled output")))
 }
 
 pub(super) fn execute_external_to_host(
@@ -2942,10 +1790,8 @@ pub(super) fn execute_external_to_host(
         contract,
         vec![SubmissionInput::External(producer)],
         SubmissionCompletion::Selective(vec![(0, staging)]),
-        None,
         |_| Ok(()),
-    )?
-    .into_values();
+    )?;
     let HostOrtValueStorage::Staging(bytes) = values.pop().expect("one checked output").storage
     else {
         unreachable!("selected Host output");
@@ -3012,10 +1858,6 @@ pub(super) fn execute(
                 && !input.is_absent()
                 && input.is_contiguous(),
         )?;
-        if spec.len == 0 {
-            host_inputs.push(SubmissionInput::Empty);
-            continue;
-        }
         let start = input.data_ptr::<u8>() as usize;
         let end = start.checked_add(spec.len).ok_or_else(|| {
             kernel_error("input address range overflows; supply a valid Host allocation")
@@ -3043,10 +1885,8 @@ pub(super) fn execute(
         contract,
         host_inputs,
         SubmissionCompletion::Readback(staging),
-        None,
         before_readback,
-    )?
-    .into_values();
+    )?;
     // Publish only after all readbacks have succeeded.
     for (staging, output) in staging.iter().zip(outputs) {
         let HostOrtValueStorage::Staging(bytes) = &staging.storage else {
@@ -3062,6 +1902,7 @@ mod tests {
     use super::super::host;
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
     fn resident_handoff_and_legacy_readback_use_distinct_transfer_modes() {
@@ -3259,13 +2100,6 @@ mod tests {
             ptr::null_mut()
         }
         unsafe extern "C" fn release_state(_: *mut ort::OrtNodeComputeInfo, _: *mut c_void) {}
-        unsafe extern "C" fn query_alias(
-            info: *const ort::OrtNodeComputeInfo,
-            input: usize,
-            output: usize,
-        ) -> i32 {
-            i32::from(info.addr() == 4 && input == 0 && output == 0)
-        }
         unsafe extern "C" fn compute(
             info: *mut ort::OrtNodeComputeInfo,
             _: *mut c_void,
@@ -3302,9 +2136,6 @@ mod tests {
                     }
                     api.ReleaseStatus.unwrap()(status);
                 }
-                if (info.addr() == 4) != ptr::eq(src, dst.cast_const()) {
-                    return status_error("fake compute received incorrect input/output aliasing");
-                }
                 *dst.cast::<u32>() = *src.cast::<u32>();
                 (*stream.cast::<Stream>()).pending[0] = dst.cast();
                 let mut descriptor = ptr::null();
@@ -3332,7 +2163,7 @@ mod tests {
                 if !status.is_null() {
                     return status;
                 }
-                if info.addr() == 5 {
+                if info.addr() == 4 {
                     return status_error("fake Compute failed with unproven completion");
                 }
                 if count == 2 && info.addr() != 2 {
@@ -3387,20 +2218,8 @@ mod tests {
             ..Default::default()
         };
         let mut ep = ort::OrtEp::default();
-        let factory = ptr::from_mut(&mut factory);
-        let ep = ptr::from_mut(&mut ep);
-        #[cfg(unix)]
         let image: libloading::Library = libloading::os::unix::Library::this().into();
-        #[cfg(windows)]
-        let image: libloading::Library = libloading::os::windows::Library::this().unwrap().into();
-        let image = super::super::code::NativeCodeImage::with_extensions(
-            image,
-            super::super::extensions::ResolvedPluginExtensions {
-                capabilities: super::super::extensions::CAP_DEVICE_ALIAS_V1,
-                query_device_alias: Some(query_alias),
-                ..Default::default()
-            },
-        );
+        let image = super::super::code::NativeCodeImage::new(image);
         let runtime = |factory, ep, device| PluginRuntime {
             initializer_owners: vec![],
             path: "fake-resident".into(),
@@ -3410,7 +2229,6 @@ mod tests {
             release_factory: None,
             compute_infos: vec![],
             registered_device: None,
-            cuda_factory_owner: None,
             device,
         };
         let shared = |runtime, mode| {
@@ -3430,7 +2248,6 @@ mod tests {
                 states: Mutex::new(HashMap::new()),
                 index: 0,
                 calls: Default::default(),
-                capture_live: Default::default(),
                 device_label: "fake".into(),
                 dynamic_output_dtypes: None,
                 host_provider: Arc::new(super::super::LegacyOrtEp {
@@ -3448,7 +2265,7 @@ mod tests {
                         shape: vec![1],
                         len: 4,
                     }],
-                    outputs: vec![spec; if mode == 0 || mode == 4 { 1 } else { 2 }],
+                    outputs: vec![spec; if mode == 0 { 1 } else { 2 }],
                 })),
             })
         };
@@ -3464,37 +2281,16 @@ mod tests {
                 release_factory: None,
                 compute_infos: vec![],
                 registered_device: None,
-                cuda_factory_owner: None,
                 device: None,
             }
         }
         let boundary = || {
             Some(DeviceBoundary {
                 info: memory,
-                transaction: Default::default(),
+                transaction: Mutex::new(DeviceTransaction::Idle),
             })
         };
-        let owner = Arc::new(runtime(factory, ep, boundary()));
-        let mut scratch = DeviceScratch {
-            allocator: DeviceAllocator::create(&owner, memory).unwrap(),
-            info: memory,
-            live: HashSet::new(),
-            buffers: Vec::new(),
-            recording_slot: None,
-        };
-        let warmed = scratch.allocate(memory, 4).unwrap();
-        scratch.recording_slot = Some(0);
-        assert!(
-            scratch
-                .allocate(memory, 8)
-                .unwrap_err()
-                .to_string()
-                .contains("after warmup")
-        );
-        assert_eq!(scratch.allocate(memory, 4).unwrap(), warmed);
-        assert!(scratch.allocate(memory, 4).is_err());
-        assert_eq!(scratch.buffers.len(), 1, "recording must not grow scratch");
-        drop(scratch);
+        let owner = Arc::new(runtime(&mut factory, &mut ep, boundary()));
         let kernel = super::super::PluginCompiledKernel {
             shared: shared(owner.clone(), 0),
         };
@@ -3562,7 +2358,7 @@ mod tests {
             2
         );
         let other = super::super::PluginCompiledKernel {
-            shared: shared(Arc::new(runtime(factory, ep, boundary())), 0),
+            shared: shared(Arc::new(runtime(&mut factory, &mut ep, boundary())), 0),
         };
         assert!(
             other
@@ -3574,119 +2370,6 @@ mod tests {
                 .to_string()
                 .contains("this exact runtime")
         );
-        let sibling = super::super::PluginCompiledKernel {
-            shared: shared(
-                Arc::new(runtime(
-                    factory,
-                    ep,
-                    Some(DeviceBoundary {
-                        info: memory,
-                        transaction: owner.device.as_ref().unwrap().transaction.clone(),
-                    }),
-                )),
-                0,
-            ),
-        };
-        let transferred = sibling
-            .prepare_device_invocation(&resident_only[..1])
-            .unwrap()
-            .run(vec![PluginDeviceInput::Resident(&first)], None)
-            .unwrap();
-        let [PluginDeviceOutput::Resident(result)] = transferred.as_slice() else {
-            panic!("the sibling plan must return one completed device tensor");
-        };
-        let HostOrtValueStorage::Resident(buffer) = &result.0.storage else {
-            unreachable!()
-        };
-        assert_eq!(unsafe { *buffer.token.cast::<u32>() }, 44);
-        assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert_eq!(
-            SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
-            2,
-            "a sibling plan must not stage completed allocations through Host"
-        );
-        drop(transferred);
-        let in_place = super::super::PluginCompiledKernel {
-            shared: shared(owner.clone(), 4),
-        };
-        let shape = in_place
-            .shared
-            .device_contract
-            .as_ref()
-            .unwrap()
-            .static_partition()
-            .unwrap();
-        let aliases = [PluginDeviceAlias {
-            input: 0,
-            output: 0,
-        }];
-        assert!(
-            kernel
-                .prepare_device_invocation_with_aliases(&resident_only[..1], &aliases)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("does not authorize")
-        );
-        assert!(
-            in_place
-                .prepare_device_invocation_with_aliases(&[PluginOutputDisposition::Host], &aliases)
-                .is_err()
-        );
-        let invocation_alias = in_place
-            .prepare_device_invocation_with_aliases(&resident_only[..1], &aliases)
-            .unwrap();
-        let step = |input| {
-            let mut outputs = invocation_alias.run(vec![input], None)?;
-            let Some(PluginDeviceOutput::Resident(value)) = outputs.pop() else {
-                panic!("in-place execution must return the device owner");
-            };
-            Ok::<_, EpError>(value)
-        };
-        let seed = 9_u32.to_ne_bytes();
-        assert!(
-            step(PluginDeviceInput::Host(&seed))
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("InPlace")
-        );
-        let seed_uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
-        let initial = step(PluginDeviceInput::InPlaceHost(&seed)).unwrap();
-        let HostOrtValueStorage::Resident(buffer) = &initial.0.storage else {
-            unreachable!()
-        };
-        let address = buffer.token;
-        let shared_value = PluginDeviceTensor(
-            shape.inputs[0]
-                .value(HostOrtValueStorage::Resident(buffer.clone()))
-                .unwrap(),
-        );
-        assert!(
-            step(PluginDeviceInput::InPlace(shared_value))
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("not exclusively owned")
-        );
-        let next = step(PluginDeviceInput::InPlace(initial)).unwrap();
-        let HostOrtValueStorage::Resident(buffer) = &next.0.storage else {
-            unreachable!()
-        };
-        assert_eq!(
-            buffer.token, address,
-            "in-place step retains the allocation"
-        );
-        assert_eq!(unsafe { *buffer.token.cast::<u32>() }, 11);
-        assert_eq!(
-            UPLOADS.load(std::sync::atomic::Ordering::Relaxed),
-            seed_uploads + 1
-        );
-        assert_eq!(
-            SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
-            2
-        );
-        drop(next);
         let multi = super::super::PluginCompiledKernel {
             shared: shared(owner.clone(), 1),
         };
@@ -3792,268 +2475,7 @@ mod tests {
                 .run(vec![PluginDeviceInput::Resident(&prepared)], None)
                 .is_err()
         );
-        {
-            let runtime = Arc::new(runtime(factory, ep, boundary()));
-            let make_plan = |mode| {
-                super::super::PluginCompiledKernel {
-                    shared: shared(runtime.clone(), mode),
-                }
-                .prepare_device_invocation(&resident_only)
-                .unwrap()
-            };
-            let eager = make_plan(1);
-            let fail = make_plan(2);
-            let input = eager.upload_input(0, &42_u32.to_ne_bytes(), None).unwrap();
-            let mut first = eager.allocate_output_buffer(0, None).unwrap();
-            let mut second = eager.allocate_output_buffer(1, None).unwrap();
-            let address = |output: &PluginDeviceTensor| {
-                let HostOrtValueStorage::Resident(buffer) = &output.0.storage else {
-                    unreachable!()
-                };
-                buffer.token
-            };
-            let before = FLUSHES.load(std::sync::atomic::Ordering::Relaxed);
-            let copies = SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed);
-            let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
-            eager
-                .run_into(&[&input], &mut [&mut first, &mut second], None)
-                .unwrap();
-            let first_ptr = address(first.completed().unwrap());
-            assert_eq!(unsafe { *first_ptr.cast::<u32>() }, 43);
-            let wrong_scope = eager
-                .run_into(&[&prepared], &mut [&mut first, &mut second], None)
-                .expect_err("a different allocation scope cannot use this plan");
-            assert!(
-                wrong_scope
-                    .to_string()
-                    .contains("exact device allocation scope")
-            );
-            assert!(first.completed().is_none() && second.completed().is_none());
-            let mut foreign_output = other
-                .prepare_device_invocation(&resident_only[..1])
-                .unwrap()
-                .allocate_output_buffer(0, None)
-                .unwrap();
-            let wrong_output = eager
-                .run_into(&[&input], &mut [&mut foreign_output, &mut second], None)
-                .expect_err("a different allocation scope cannot provide a writable output");
-            assert!(wrong_output.to_string().contains("output 0"));
-            let no_second_output = fail
-                .run_into(&[&input], &mut [&mut first, &mut second], None)
-                .expect_err("the invocation must acquire both outputs");
-            assert!(
-                no_second_output
-                    .to_string()
-                    .contains("did not acquire output 1")
-            );
-            assert!(first.completed().is_none() && second.completed().is_none());
-            let unwind_shared = shared(runtime.clone(), 1);
-            let contract = unwind_shared
-                .device_contract
-                .as_ref()
-                .unwrap()
-                .static_partition()
-                .unwrap();
-            let unwound = execute_borrowed_device_with_compute(
-                &unwind_shared,
-                contract,
-                &[&input],
-                &mut [&mut first, &mut second],
-                |state, context| {
-                    let status =
-                        unsafe { (unwind_shared.compute)(unwind_shared.info, state.raw, context) };
-                    assert!(status.is_null());
-                    panic!("host unwinds after submission");
-                },
-            )
-            .expect_err("unwind must fence outstanding work without publishing a result");
-            assert!(unwound.to_string().contains("panicked before completion"));
-            assert!(first.completed().is_none() && second.completed().is_none());
-            eager
-                .run_into(&[&input], &mut [&mut first, &mut second], None)
-                .unwrap();
-            assert_eq!(address(first.completed().unwrap()), first_ptr);
-            assert_eq!(
-                SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
-                copies
-            );
-            assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), uploads);
-            assert_eq!(
-                FLUSHES.load(std::sync::atomic::Ordering::Relaxed),
-                before + 4
-            );
-            assert_eq!(
-                eager.read_output_buffer(0, &first, None).unwrap(),
-                43_u32.to_ne_bytes()
-            );
-            assert_eq!(
-                SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
-                copies + 1
-            );
-            assert!(eager.read_output_buffer(0, &foreign_output, None).is_err());
-
-            let HostOrtValueStorage::Resident(input_owner) = &input.0.storage else {
-                unreachable!()
-            };
-            let retained = Rc::downgrade(input_owner);
-            let frees = SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed);
-            FAIL_FLUSH.store(true, std::sync::atomic::Ordering::Relaxed);
-            let fault = eager
-                .run_into(&[&input], &mut [&mut first, &mut second], None)
-                .expect_err("a failed fence invalidates the borrowed outputs");
-            FAIL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
-            assert!(fault.to_string().contains("quarantined"), "{fault}");
-            assert!(first.value.is_none() && second.value.is_none());
-            drop(input);
-            assert_eq!(
-                retained.strong_count(),
-                1,
-                "quarantine retains the borrowed input"
-            );
-            assert_eq!(
-                SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed),
-                frees
-            );
-        }
-        {
-            use crate::abi::native_mapped_checkout::DenseFixture;
-            use std::sync::atomic::Ordering;
-
-            let funded_runtime = Arc::new(runtime(factory, ep, boundary()));
-            let producer = shared(funded_runtime.clone(), 0);
-            let contract = producer
-                .device_contract
-                .as_ref()
-                .unwrap()
-                .static_partition()
-                .unwrap();
-            let (fixture, first, mut owners) = DenseFixture::new(factory);
-            let mut funded = bind_dense_storage(
-                &funded_runtime,
-                &contract.outputs[0],
-                &fixture.transport,
-                factory,
-                first,
-                &mut owners,
-            )
-            .unwrap();
-            assert!(funded.completed().is_none());
-            let eager = super::super::PluginCompiledKernel {
-                shared: producer.clone(),
-            };
-            let eager = eager
-                .prepare_device_invocation(&resident_only[..1])
-                .unwrap();
-            let seed = eager.upload_input(0, &42_u32.to_ne_bytes(), None).unwrap();
-            let before = FLUSHES.load(Ordering::Relaxed);
-            fixture.set_capturing(true);
-            assert!(
-                eager
-                    .run_into(&[&seed], &mut [&mut funded], None)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("outside CUDA capture")
-            );
-            assert!(funded.completed().is_none());
-            assert_eq!(FLUSHES.load(Ordering::Relaxed), before);
-            fixture.set_capturing(false);
-            eager.run_into(&[&seed], &mut [&mut funded], None).unwrap();
-            let committed = funded.into_completed().unwrap();
-            assert_eq!(fixture.ownership(), (1, 8));
-
-            let mut ordinary = eager.allocate_output_buffer(0, None).unwrap();
-            eager
-                .run_into(&[&committed], &mut [&mut ordinary], None)
-                .unwrap();
-            assert_eq!(
-                eager.read_output_buffer(0, &ordinary, None).unwrap(),
-                44_u32.to_ne_bytes()
-            );
-            let other = super::super::PluginCompiledKernel {
-                shared: shared(Arc::new(runtime(factory, ep, boundary())), 0),
-            };
-            let other = other
-                .prepare_device_invocation(&resident_only[..1])
-                .unwrap();
-            let mut other_out = other.allocate_output_buffer(0, None).unwrap();
-            assert!(
-                other
-                    .run_into(&[&committed], &mut [&mut other_out], None)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("exact device allocation scope")
-            );
-
-            let (successor, next, mut next_owners) = DenseFixture::new(factory);
-            let mut candidate = bind_dense_storage(
-                &funded_runtime,
-                &contract.outputs[0],
-                &successor.transport,
-                factory,
-                next,
-                &mut next_owners,
-            )
-            .unwrap();
-            let alias = PluginDeviceTensor(
-                contract.outputs[0]
-                    .value(HostOrtValueStorage::Resident(match &committed.0.storage {
-                        HostOrtValueStorage::Resident(buffer) => Rc::clone(buffer),
-                        _ => unreachable!(),
-                    }))
-                    .unwrap(),
-            );
-            let before = FLUSHES.load(Ordering::Relaxed);
-            let mut aliased = PluginDeviceOutputBuffer {
-                value: Some(alias),
-                completed: false,
-            };
-            assert!(
-                eager
-                    .run_into(&[&committed], &mut [&mut aliased], None)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("aliases")
-            );
-            assert_eq!(FLUSHES.load(Ordering::Relaxed), before);
-            drop(aliased);
-            let fault = execute_borrowed_device_with_compute(
-                &producer,
-                contract,
-                &[&committed],
-                &mut [&mut candidate],
-                |state, context| unsafe {
-                    let status = (producer.compute)(producer.info, state.raw, context);
-                    assert!(status.is_null());
-                    status_error("explicit failed candidate")
-                },
-            );
-            assert!(
-                fault
-                    .unwrap_err()
-                    .to_string()
-                    .contains("explicit failed candidate")
-            );
-            assert!(candidate.completed().is_none());
-            eager
-                .run_into(&[&committed], &mut [&mut candidate], None)
-                .unwrap();
-            assert_eq!(
-                eager.read_output_buffer(0, &candidate, None).unwrap(),
-                44_u32.to_ne_bytes()
-            );
-            FAIL_FLUSH.store(true, Ordering::Relaxed);
-            let failure = eager
-                .run_into(&[&committed], &mut [&mut candidate], None)
-                .unwrap_err();
-            FAIL_FLUSH.store(false, Ordering::Relaxed);
-            assert!(failure.to_string().contains("quarantined"));
-            assert!(candidate.completed().is_none());
-            drop(committed);
-            drop(candidate);
-            assert_eq!(fixture.ownership(), (1, 8));
-            assert_eq!(successor.ownership(), (1, 8));
-        }
-        let failed_runtime = Arc::new(runtime(factory, ep, boundary()));
+        let failed_runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
         let failed = super::super::PluginCompiledKernel {
             shared: shared(failed_runtime.clone(), 1),
         };
@@ -4091,9 +2513,9 @@ mod tests {
                 DeviceTransaction::Quarantined,
             ),
             (3, "requested shape differs", DeviceTransaction::Idle),
-            (5, "unproven completion", DeviceTransaction::Quarantined),
+            (4, "unproven completion", DeviceTransaction::Quarantined),
         ] {
-            let runtime = Arc::new(runtime(factory, ep, boundary()));
+            let runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
             let kernel = super::super::PluginCompiledKernel {
                 shared: shared(runtime.clone(), mode),
             };
@@ -4143,16 +2565,9 @@ mod tests {
             *owner.device.as_ref().unwrap().transaction.lock().unwrap(),
             DeviceTransaction::Quarantined
         );
-        let error = sibling
-            .prepare_device_invocation(&resident_only[..1])
-            .unwrap()
-            .run(vec![PluginDeviceInput::Host(&seed)], None)
-            .err()
-            .expect("unproven completion must prevent a sibling submission");
-        assert!(error.to_string().contains("quarantined"), "{error}");
         drop(first);
         assert_eq!(weak.strong_count(), 1, "quarantine retains the allocation");
-        drop((multi, kernel, sibling, other, owner));
+        drop((multi, kernel, other, owner));
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -4215,7 +2630,7 @@ mod tests {
             );
             for (error, fail_fence) in [(false, false), (true, false), (false, true), (true, true)]
             {
-                let mut exact = runtime(factory, ep, boundary());
+                let mut exact = runtime(&mut factory, &mut ep, boundary());
                 exact.lib = image.clone();
                 let exact = Arc::new(exact);
                 let shared = shared(exact.clone(), 0);
@@ -4246,7 +2661,6 @@ mod tests {
                             .unwrap(),
                         vec![],
                         SubmissionCompletion::Resident,
-                        None,
                         |_| Ok(()),
                     )
                     .err()
@@ -4274,7 +2688,6 @@ mod tests {
                         .unwrap(),
                     vec![producer],
                     SubmissionCompletion::Resident,
-                    None,
                     |_| Ok(()),
                 );
                 FAIL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -4302,7 +2715,7 @@ mod tests {
                         );
                     }
                 } else {
-                    let outputs = result.unwrap().into_values();
+                    let outputs = result.unwrap();
                     let HostOrtValueStorage::Device(buffer) = &outputs[0].storage else {
                         unreachable!()
                     };
@@ -4385,7 +2798,6 @@ mod tests {
             release_factory: None,
             compute_infos: vec![],
             registered_device: None,
-            cuda_factory_owner: None,
             device: None,
         };
         let registered = RegisteredDevice::open(&runtime, true).unwrap();
@@ -4393,14 +2805,11 @@ mod tests {
         assert_eq!(registered.ordinal(), 7);
         assert_eq!(unsafe { hardware_vendor(registered.hardware()) }, 4321);
         let info = registered.resolve(None).unwrap();
-        let identity = memory_info::identity(info).unwrap();
-        let mut wrong = identity.0;
+        let mut wrong = memory_info::identity(info).unwrap().0;
         wrong.id += 1;
         assert!(registered.resolve(Some(wrong)).is_none());
         drop(registered);
-        // Parallel fixtures may already have registered an unrelated
-        // descriptor at the freed address.
-        assert_ne!(memory_info::identity(info), Some(identity));
+        assert!(memory_info::identity(info).is_none());
     }
 
     #[cfg(unix)]
@@ -4443,7 +2852,6 @@ mod tests {
                 release_factory: None,
                 compute_infos: vec![],
                 registered_device: None,
-                cuda_factory_owner: None,
                 device: None,
             })
         };
@@ -4609,10 +3017,9 @@ mod tests {
                 release_factory: None,
                 compute_infos: vec![],
                 registered_device: None,
-                cuda_factory_owner: None,
                 device: Some(DeviceBoundary {
                     info,
-                    transaction: Default::default(),
+                    transaction: Mutex::new(DeviceTransaction::Idle),
                 }),
             })
         };
@@ -4623,12 +3030,12 @@ mod tests {
             token,
             len,
             info,
-            owner: DeviceBufferOwner::Ort(Rc::new(DeviceAllocator {
+            allocator: Rc::new(DeviceAllocator {
                 raw: ptr::null_mut(),
                 release,
                 free,
                 runtime: owner.clone(),
-            })),
+            }),
         };
         let spec = TensorSpec {
             dtype: DataType::Float32,
@@ -4914,25 +3321,6 @@ mod tests {
                 Err(error) if error.to_string().contains("empty or oversized")
             ));
         }
-    }
-
-    #[test]
-    fn device_partition_accepts_omitted_slots_without_allocating_boundary_values() {
-        let mut graph = Graph::new();
-        graph.set_opset_import("", 13);
-        let input = graph.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([4]));
-        let output = graph.create_named_value("y", DataType::Float32, nxrt_ir::static_shape([4]));
-        graph.add_input(input);
-        graph.add_output(output);
-        graph.insert_node(nxrt_ir::Node::new_with_output_slots(
-            nxrt_ir::NodeId(0),
-            "Dropout",
-            vec![Some(input), None, None],
-            vec![Some(output), None],
-        ));
-        let contract = Partition::new(&graph).unwrap();
-        assert_eq!((contract.input_count(), contract.output_count()), (1, 1));
-        assert_eq!((contract.inputs[0].len, contract.outputs[0].len), (16, 16));
     }
 
     #[test]

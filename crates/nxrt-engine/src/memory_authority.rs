@@ -2,9 +2,9 @@ use std::{fmt, sync::Arc};
 
 use nxrt_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
 use nxrt_memory_governor::{
-    HolderId, LeaseLedger, LedgerGovernor, MappedAllowance, MappedGrowthBounds, MappedGrowthGrant,
-    MappedGrowthMetrics, MappedHolderRegistration, MemoryAuthorityId, MemoryGovernor, MemoryLease,
-    ProcessMemoryManager, ReclaimableMappedHolder,
+    HolderId, LeaseLedger, LedgerGovernor, MappedAllowance, MappedGrowthGrant, MappedGrowthMetrics,
+    MappedHolderRegistration, MemoryAuthorityId, MemoryGovernor, MemoryLease, ProcessMemoryManager,
+    ReclaimableMappedHolder,
 };
 use nxrt_scheduler::{GovernorSnapshot, ResourceLimit, TierSnapshot};
 
@@ -285,10 +285,6 @@ impl DeviceMemoryAuthority {
 }
 
 impl MemoryGovernor for DeviceMemoryAuthority {
-    fn configured_byte_limit(&self, tier: Tier) -> Option<u64> {
-        self.governor.configured_byte_limit(tier)
-    }
-
     fn pressure_registry(&self, tier: Tier) -> Option<nxrt_memory_governor::PressureRegistry> {
         self.governor.pressure_registry(tier)
     }
@@ -352,15 +348,6 @@ impl MemoryGovernor for DeviceMemoryAuthority {
         bytes: u64,
     ) -> Result<MappedGrowthGrant, MemoryError> {
         self.governor.prepare_mapped_growth(requester, bytes)
-    }
-
-    fn prepare_mapped_growth_with_bounds(
-        &self,
-        requester: &MappedAllowance,
-        bounds: MappedGrowthBounds,
-    ) -> Result<MappedGrowthGrant, MemoryError> {
-        self.governor
-            .prepare_mapped_growth_with_bounds(requester, bounds)
     }
 
     fn mapped_growth_metrics(&self) -> Option<MappedGrowthMetrics> {
@@ -522,10 +509,6 @@ impl EngineMemoryAccounting {
 }
 
 impl MemoryGovernor for EngineMemoryGovernor {
-    fn configured_byte_limit(&self, tier: Tier) -> Option<u64> {
-        self.governor(tier).configured_byte_limit(tier)
-    }
-
     fn pressure_registry(&self, tier: Tier) -> Option<nxrt_memory_governor::PressureRegistry> {
         self.governor(tier).pressure_registry(tier)
     }
@@ -592,15 +575,6 @@ impl MemoryGovernor for EngineMemoryGovernor {
         self.device.prepare_mapped_growth(requester, bytes)
     }
 
-    fn prepare_mapped_growth_with_bounds(
-        &self,
-        requester: &MappedAllowance,
-        bounds: MappedGrowthBounds,
-    ) -> Result<MappedGrowthGrant, MemoryError> {
-        self.device
-            .prepare_mapped_growth_with_bounds(requester, bounds)
-    }
-
     fn mapped_growth_metrics(&self) -> Option<MappedGrowthMetrics> {
         self.device.mapped_growth_metrics()
     }
@@ -621,35 +595,6 @@ impl MemoryGovernor for EngineMemoryGovernor {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn engine_device_authority_keeps_mapped_and_physical_bounds_separate() -> anyhow::Result<()> {
-        let device = DeviceMemoryAuthority::new(DeviceCompatibilityDomain::Cuda(0), 16);
-        let governor = EngineMemoryGovernor::new(device.clone(), 32, 0);
-        let cached = governor.reserve(Tier::Device, 8, MemoryRole::KvCache, HolderId::new(1))?;
-        let requester = governor.reserve_mapped_allowance(
-            Tier::Device,
-            0,
-            MemoryRole::KvCache,
-            HolderId::new(2),
-        )?;
-        assert_eq!(governor.configured_byte_limit(Tier::Device), Some(16));
-        assert_eq!(governor.configured_byte_limit(Tier::Host), Some(32));
-        assert!(
-            governor
-                .prepare_mapped_growth_with_bounds(&requester, MappedGrowthBounds::new(16, 16)?)
-                .is_err()
-        );
-        let mut grant = governor
-            .prepare_mapped_growth_with_bounds(&requester, MappedGrowthBounds::new(16, 8)?)?;
-        assert_eq!(grant.requested_bytes(), 16);
-        assert_eq!(grant.physical_capacity().remaining_bytes(), 8);
-        drop(grant);
-        assert_eq!(device.used_bytes(), 8);
-        drop(cached);
-        assert_eq!(device.used_bytes(), 0);
-        Ok(())
-    }
 
     #[test]
     fn reconfigure_all_rejects_duplicate_authorities_before_pausing_claims() {

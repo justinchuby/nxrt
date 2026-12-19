@@ -13,7 +13,7 @@ pub(super) fn authorize_cuda_fallback(
             reason: request.report.to_string(),
         });
     }
-    if placement.require_cuda || request.requested.requires_exclusive_graph_claim() {
+    if placement.require_cuda {
         return Err(SessionError::HeterogeneousPlacementRequired {
             unsupported_nodes: request.report.to_string(),
         });

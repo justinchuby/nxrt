@@ -41,8 +41,9 @@ impl CapturedGraph {
         flags: CUgraphInstantiate_flags,
         resources: Vec<DeviceGraphResource>,
     ) -> std::result::Result<Option<Self>, cudarc::driver::DriverError> {
+        stream.context().bind_to_thread()?;
         // SAFETY: this lifecycle holds the state mutex and `stream` is currently
-        // capturing on the calling thread with its context bound.
+        // capturing on the calling thread.
         let graph = unsafe { result::stream::end_capture(stream.cu_stream()) }?;
         if graph.is_null() {
             return Ok(None);
@@ -394,7 +395,7 @@ impl CudaGraphLifecycle {
 
     /// End the active segment capture, instantiate it, and append it to the
     /// ordered segment list.
-    pub(crate) fn end(&self, token: DeviceGraphToken, ended: &mut bool) -> Result<()> {
+    pub(crate) fn end(&self, token: DeviceGraphToken) -> Result<()> {
         let mut state = self.lock()?;
         match state.capture {
             CaptureState::Capturing {
@@ -420,14 +421,9 @@ impl CudaGraphLifecycle {
             }
         }
 
-        self.stream
-            .context()
-            .bind_to_thread()
-            .map_err(|error| driver_err("bind CUDA context before ending capture", error))?;
         // Clear the capture flag even when end/instantiate fails. CUDA has ended
         // or invalidated the capture at that point, and no executable is usable.
         state.capture = CaptureState::Idle;
-        *ended = true;
         // Bind rather than clear: the stream is still capturing until
         // `end_capture` returns, and `?` below must not skip the release. As a
         // local, it drops at every exit from this function and never earlier.
@@ -537,7 +533,7 @@ impl CudaGraphLifecycle {
     /// eager run.
     ///
     /// Legal only while `Capturing` on the owning thread; a no-op when idle.
-    pub(crate) fn abort(&self, token: DeviceGraphToken, ended: &mut bool) -> Result<()> {
+    pub(crate) fn abort(&self, token: DeviceGraphToken) -> Result<()> {
         let mut state = self.lock()?;
         match state.capture {
             CaptureState::Capturing {
@@ -560,14 +556,9 @@ impl CudaGraphLifecycle {
             CaptureState::Idle => return Ok(()),
         }
 
-        self.stream
-            .context()
-            .bind_to_thread()
-            .map_err(|error| driver_err("bind CUDA context before aborting capture", error))?;
         // Clear the flag unconditionally: once we call end_capture the stream is
         // no longer capturing regardless of whether a usable graph came back.
         state.capture = CaptureState::Idle;
-        *ended = true;
         // Released once this function returns, i.e. after `end_capture` has
         // taken the stream out of capture mode. See `end`.
         let _exclusion = state.exclusion.take();
@@ -679,20 +670,20 @@ impl CudaGraphLifecycle {
         self.begin(continuation, resources)
     }
 
-    pub(crate) fn end_current(&self, ended: &mut bool) -> Result<()> {
+    pub(crate) fn end_current(&self) -> Result<()> {
         let token = self.current_token()?.ok_or_else(|| {
             EpError::KernelFailed(
                 "cuda_ep: cannot end CUDA graph capture without an installation token".into(),
             )
         })?;
-        self.end(token, ended)
+        self.end(token)
     }
 
-    pub(crate) fn abort_current(&self, ended: &mut bool) -> Result<()> {
+    pub(crate) fn abort_current(&self) -> Result<()> {
         let Some(token) = self.current_token()? else {
             return Ok(());
         };
-        self.abort(token, ended)
+        self.abort(token)
     }
 
     pub(crate) fn replay_current(&self) -> Result<()> {
@@ -1360,14 +1351,14 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
         // One whole-subgraph segment satisfies the option (c) retain invariant.
         let token = lifecycle.begin(None, Vec::new()).unwrap();
         launch_add_one(&runtime, &function, input_ptr, output_ptr, n);
-        lifecycle.end(token, &mut false).unwrap();
+        lifecycle.end(token).unwrap();
         assert!(lifecycle.holds_single_capture(token).unwrap());
         assert_eq!(lifecycle.segment_count(token).unwrap(), 1);
 
         // A second appended segment (segmented capture) breaks the invariant.
         assert_eq!(lifecycle.begin(Some(token), Vec::new()).unwrap(), token);
         launch_add_one(&runtime, &function, output_ptr, input_ptr, n);
-        lifecycle.end(token, &mut false).unwrap();
+        lifecycle.end(token).unwrap();
         assert!(!lifecycle.holds_single_capture(token).unwrap());
         assert_eq!(lifecycle.segment_count(token).unwrap(), 2);
 
@@ -1409,7 +1400,7 @@ extern "C" __global__ void add_one(const float* x, float* y, unsigned long long 
         ));
         let token = lifecycle.begin(None, Vec::new()).unwrap();
         launch_add_one(&runtime, &function, input_ptr, output_ptr, n);
-        lifecycle.end(token, &mut false).unwrap();
+        lifecycle.end(token).unwrap();
 
         let wrong_owner =
             DeviceGraphToken::new(DeviceGraphOwner::new(), token.slot(), token.generation());

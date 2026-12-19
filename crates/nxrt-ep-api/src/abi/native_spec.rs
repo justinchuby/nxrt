@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 
 use nxrt_ir::DeviceType;
 
-use super::cuda_plugin::CudaPluginFactoryHandle;
 use super::{GovernedDeviceMemory, PluginLibrary, PluginSessionOptions};
 use crate::{EpError, Result};
 
@@ -36,8 +35,6 @@ pub enum PluginDeviceGeometry {
     Static,
     /// The caller resolves each invocation's boundary symbols before submission.
     Symbolic,
-    /// Select static geometry for a concrete graph and explicit extents otherwise.
-    Automatic,
 }
 
 /// Effective Native execution profile. Staged Device always allows CPU fallback;
@@ -69,24 +66,11 @@ impl NativePluginProfile {
             }
         )
     }
-
-    /// Resolve automatic geometry from the graph actually passed to Compile.
-    pub fn requires_explicit_extents(&self, graph: &nxrt_ir::Graph) -> bool {
-        self.uses_symbolic_geometry()
-            || matches!(
-                self,
-                Self::StrictDevice {
-                    geometry: PluginDeviceGeometry::Automatic,
-                    ..
-                }
-            ) && super::device::has_symbolic_boundary(graph)
-    }
 }
 
-/// Immutable configuration for one Native plugin provider. A spec does not
-/// open an image or bind a CPU allocator; it may retain an already-open
-/// configured factory. Providers created from clones have separate execution
-/// identities even when they share that factory.
+/// Immutable configuration for one Native plugin provider. It does not load the
+/// image or bind a CPU allocator; providers created from clones have separate
+/// execution identities.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativePluginSpec {
     library: PathBuf,
@@ -96,7 +80,7 @@ pub struct NativePluginSpec {
     device_type: DeviceType,
     options: PluginSessionOptions,
     profile: NativePluginProfile,
-    attached_cuda_factory: Option<CudaPluginFactoryHandle>,
+    require_configured_factory: bool,
 }
 
 impl NativePluginSpec {
@@ -203,7 +187,7 @@ impl NativePluginSpec {
             device_type,
             options,
             profile,
-            attached_cuda_factory: None,
+            require_configured_factory: false,
         })
     }
 
@@ -229,11 +213,6 @@ impl NativePluginSpec {
 
     pub fn profile(&self) -> &NativePluginProfile {
         &self.profile
-    }
-
-    /// The live CUDA factory already bound to this configuration, if any.
-    pub fn cuda_factory(&self) -> Option<&CudaPluginFactoryHandle> {
-        self.attached_cuda_factory.as_ref()
     }
 
     pub fn options(&self) -> &PluginSessionOptions {
@@ -272,31 +251,46 @@ impl NativePluginSpec {
 pub struct StrictDevicePluginSpec(NativePluginSpec);
 
 impl StrictDevicePluginSpec {
-    /// Compile on a live configured CUDA factory, reusing its device
-    /// registration, allocator ownership, stream and capture lifecycle.
-    /// The image stays pinned; subsequent loads never reopen its path.
-    pub fn from_cuda_factory(
-        factory: CudaPluginFactoryHandle,
+    /// Select a separately built CUDA plugin for strict Native Device execution
+    /// under the caller's Device memory authority. This does not change ordinary
+    /// Native CUDA selection or the Session's built-in CUDA buffer bindings.
+    ///
+    /// # Safety
+    /// `library` and its dependencies must be trusted and must implement the
+    /// Native strict Device and configured factory contracts described in
+    /// [`Self::new`].
+    pub unsafe fn configured_cuda(
+        library: PathBuf,
+        memory: GovernedDeviceMemory,
         geometry: PluginDeviceGeometry,
     ) -> Result<Self> {
-        let library = factory.attached_library();
-        let device_factory = library.governed_device.clone().map_or(
-            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
-            PluginDeviceFactory::Governed,
-        );
-        let mut spec = NativePluginSpec::device(
-            library.path,
-            None,
-            "cuda_ep".into(),
-            DeviceType::Cuda,
-            library.session_options,
-            NativePluginProfile::StrictDevice {
-                factory: device_factory,
-                geometry,
-            },
+        let resident_weights = crate::offload::DeviceOffloadPolicy {
+            dynamic_kv_weight_lending: false,
+            ..Default::default()
+        };
+        let pairs = super::cuda_plugin::cuda_plugin_pre_factory_pairs(
+            memory.ordinal(),
+            Some(resident_weights),
         )?;
-        spec.attached_cuda_factory = Some(factory);
-        Ok(Self(spec))
+        let options = PluginSessionOptions::new(
+            pairs
+                .into_iter()
+                .map(|(key, value)| (format!("nxrt.pre_factory.{key}"), value)),
+        )?;
+        // SAFETY: this constructor inherits the image and ABI trust contract.
+        let mut spec = unsafe {
+            Self::new(
+                library,
+                None,
+                "cuda_ep",
+                DeviceType::Cuda,
+                options,
+                PluginDeviceFactory::Governed(memory),
+                geometry,
+            )?
+        };
+        spec.0.require_configured_factory = true;
+        Ok(spec)
     }
 
     /// Configure one complete stateless Device partition with no CPU fallback.
@@ -348,15 +342,23 @@ impl PluginLibrary {
     /// # Safety
     /// The native image and dependencies must satisfy [`Self::open`].
     pub unsafe fn open_native(spec: &NativePluginSpec) -> Result<Self> {
-        if let Some(factory) = spec.cuda_factory() {
-            return Ok(factory
-                .attached_library()
-                .with_session_config(spec.options.clone()));
-        }
         // SAFETY: the caller chooses and trusts the native image. Only the
         // unsafe spec constructors can select the Device contracts below.
-        let library =
+        let mut library =
             unsafe { Self::open(spec.library()) }?.with_session_config(spec.options.clone());
+        if spec.require_configured_factory
+            && library
+                .image
+                .extensions()
+                .create_configured_factory
+                .is_none()
+        {
+            return Err(EpError::EpLoadFailed {
+                path: spec.library.clone(),
+                reason: "strict CUDA plugin selection requires CAP_CREATE_CONFIGURED_FACTORY_V1; use the current nxrt-ep-cuda-plugin built with its `cuda` feature".into(),
+            });
+        }
+        library.native_compile_only = spec.require_configured_factory;
         let (library, factory) = match spec.profile() {
             NativePluginProfile::Host(_) => return Ok(library),
             NativePluginProfile::StagedDevice(factory) => {

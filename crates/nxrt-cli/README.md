@@ -158,15 +158,13 @@ cargo run -p nxrt-cli --bin nxrt -- version
 ```
 
 The CLI uses the native backend by default. To run on NVIDIA hardware, build
-with `native-cuda`, install the CUDA-enabled plugin, and use `--device cuda`
-or `--device cuda:1` to select the device. Native CUDA requires the plugin
-to accept the requested graph. For CPU execution, use `--device cpu`.
+with `native-cuda` and use `--device cuda` or `--device cuda:1` to select the
+device. Add `ONNX_GENAI_REQUIRE_CUDA=1` when a native run must reject CPU
+fallback. For CPU execution, use `--device cpu`.
 
 Native CUDA in Windows PowerShell:
 
 ```powershell
-cargo build --locked --release -p nxrt-ep-cuda-plugin --features cuda
-$env:ONNX_GENAI_CUDA_EP_LIB = (Resolve-Path .\target\release\nxrt_ep_cuda_plugin.dll).Path
 cargo run --release -p nxrt-cli --features native-cuda --bin nxrt -- `
   generate .\path\to\model --prompt "Hello" --max-new-tokens 64 --device cuda --profile
 ```

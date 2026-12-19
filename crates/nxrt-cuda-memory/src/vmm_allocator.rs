@@ -3191,31 +3191,6 @@ impl MemoryVirtualBacking for CudaVmmAllocator {
         Ok(round_up(granularity, bytes) as u64)
     }
 
-    fn validate_committed_range(&self, range: AllocationCommitRange) -> Result<(), MemoryError> {
-        let arena = self.lock();
-        let (offset, missing) = self.uncommitted_granules(
-            &arena,
-            range.ptr,
-            range.allocation_bytes,
-            range.offset,
-            range.bytes,
-        )?;
-        let poisoned = arena
-            .spans
-            .first_poisoned(arena.spans.granules(offset + range.offset, range.bytes));
-        if missing.is_empty() && poisoned.is_none() {
-            return Ok(());
-        }
-        Err(invalid(
-            range.allocation_bytes,
-            format!(
-                "range {}..{} does not have live committed backing; commit the entire transfer range before use",
-                range.offset,
-                range.offset + range.bytes
-            ),
-        ))
-    }
-
     /// Migration adapter over [`decommit_allocation_range_outcome`].
     ///
     /// `Ok(bytes)` means the range really is unmapped and the allocation is

@@ -314,7 +314,6 @@ pub struct ExportedEp {
     pub host_accessible: bool,
     pub(crate) workspace_execution: Option<crate::workspace::OrderedWorkspace>,
     pub(crate) inventories_node_run_state: bool,
-    pub(crate) admits_fixed_device_capture: bool,
     pub(crate) device_initializer_ownership: crate::factory::DeviceInitializerOwnership,
     pub(crate) device_initializer_rewrites: bool,
     pub(crate) staged_device_partitions: bool,
@@ -358,7 +357,8 @@ impl Drop for OrtKernelRegistryHolder {
 
 impl ExportedEp {
     /// Wrap compiled kernel entries with this provider's lifetime, registered
-    /// execution ordering, tensor placement, and declared semantic state.
+    /// execution ordering and tensor placement. The compiler attaches optional
+    /// routing and boundary-input staging before publishing the compute info.
     pub fn wrap_compiled_kernels(
         &self,
         entries: Vec<crate::compute::CompiledKernelEntry>,
@@ -461,10 +461,9 @@ impl ExportedEp {
             operator_exclusions: &[],
             host_accessible: false,
             workspace_execution: None,
-            inventories_node_run_state: false,
-            admits_fixed_device_capture: false,
             device_initializer_ownership: crate::factory::DeviceInitializerOwnership::None,
             device_initializer_rewrites: false,
+            inventories_node_run_state: false,
             staged_device_partitions: false,
         }
     }
@@ -572,16 +571,6 @@ fn ep_get_capability_inner(
         initializers
     } else {
         Vec::new()
-    };
-    let shape_metadata = if owns_initializers {
-        match unsafe { reader.device_rewrite_metadata(graph) } {
-            Ok(metadata) => std::borrow::Cow::Owned(metadata),
-            Err(error) => {
-                return fail_status(&format!("GetCapability: Device shape metadata: {error}"));
-            }
-        }
-    } else {
-        std::borrow::Cow::Borrowed(reader.initializer_metadata())
     };
 
     // Is this a non-CPU (GPU) EP? Two capability-time gates below are specific to
@@ -746,7 +735,7 @@ fn ep_get_capability_inner(
                         let strategy = crate::compute::ShapeInference::for_graph_node(
                             ir_node,
                             ir_graph,
-                            Some(&shape_metadata),
+                            Some(reader.initializer_metadata()),
                             &input_shapes,
                             ir_node.outputs().len(),
                         );
@@ -804,7 +793,7 @@ fn ep_get_capability_inner(
                 let si = crate::compute::ShapeInference::for_graph_node(
                     node,
                     ir_graph,
-                    Some(&shape_metadata),
+                    Some(reader.initializer_metadata()),
                     &input_shapes,
                     num_outputs,
                 );
@@ -1079,12 +1068,6 @@ pub(crate) fn node_passes_dtype_filter(
     ir_graph: &nxrt_ir::Graph,
     entries: &[KernelRegistryEntry],
 ) -> bool {
-    // The Native bridge tags only model functions whose complete body was
-    // verified. The provider separately admits the specialized kernel's
-    // operands; these functions do not have an external ORT leaf descriptor.
-    if let Some(dtype) = nxrt_ir::gguf_functions::verified_output_dtype(node) {
-        return matches!(node.outputs(), [Some(output)] if ir_graph.values().get(*output).is_some_and(|value| value.dtype() == dtype));
-    }
     if entries.is_empty() {
         return true;
     }
@@ -1362,19 +1345,6 @@ fn ep_compile_inner(
             Vec::new()
         };
         let owns_initializers = !owned_initializers.is_empty();
-        let shape_metadata = if owns_initializers {
-            match unsafe { reader.device_rewrite_metadata(graph_ptr) } {
-                Ok(metadata) => std::borrow::Cow::Owned(metadata),
-                Err(reason) => {
-                    cleanup_partial_infos(out_infos, i);
-                    return fail_status(&format!(
-                        "Compile: subgraph {i} Device shape metadata: {reason}"
-                    ));
-                }
-            }
-        } else {
-            std::borrow::Cow::Borrowed(reader.initializer_metadata())
-        };
         // Keep ORT schema admission identical to the ordinary compilation path.
         let partition_allowed = source.nodes().values().all(|node| {
             !excludes_schema_revision(exported.operator_exclusions, node)
@@ -1638,23 +1608,6 @@ fn ep_compile_inner(
             });
             match compiled {
                 Ok(mut kernel) => {
-                    if exported.admits_fixed_device_capture
-                        && !exported.host_accessible
-                        && kernel_inputs
-                            .iter()
-                            .chain(node.outputs())
-                            .flatten()
-                            .all(|&id| {
-                                ir_graph.value(id).tensor_shape().is_some_and(|shape| {
-                                    shape.iter().all(|dim| dim.as_static().is_some())
-                                })
-                            })
-                    {
-                        kernel.configure_shape_facts(nxrt_ep_api::KernelShapeFacts {
-                            evolution: nxrt_ep_api::ShapeEvolution::Stable,
-                            capture_eligible: true,
-                        });
-                    }
                     // Tell the kernel which of its inputs are session-lifetime
                     // constants. Without this every kernel sees all inputs as
                     // runtime tensors and re-does its one-time weight work on
@@ -1782,7 +1735,7 @@ fn ep_compile_inner(
                         crate::compute::ShapeInference::for_graph_node(
                             node,
                             ir_graph,
-                            Some(&shape_metadata),
+                            Some(reader.initializer_metadata()),
                             &shapes_opt,
                             num_outputs,
                         )
@@ -1874,9 +1827,6 @@ fn ep_compile_inner(
                  the compiled boundary, or use standalone nxrt"
             ));
         };
-        if !exported.host_accessible {
-            info.inventory_device_aliases(&routing);
-        }
         if let Some(slots) = routing.single_kernel_input_slots() {
             info.entries[0].input_slots = slots;
         } else {
@@ -3971,49 +3921,6 @@ mod tests {
         let (g, nid) = graph_with_node("UnknownOp", "", &[DataType::Float32], &[DataType::Float32]);
         let node = g.nodes().get(nid).unwrap();
         assert!(!super::node_passes_dtype_filter(node, &g, &entries,));
-    }
-
-    #[test]
-    fn dtype_filter_uses_verified_model_function_output_not_an_ort_descriptor() {
-        use nxrt_ir::{dequantize_packed::Format, gguf_functions};
-        let body = gguf_functions::PackedGetRows {
-            format: Format::parse("gguf:q8_0").unwrap(),
-            shape: vec![16, 64],
-            batch_dims: 0,
-            output_dtype: DataType::Float32,
-        }
-        .function()
-        .unwrap();
-        let proof = gguf_functions::verify_tag(&body).and_then(std::num::NonZeroU8::new);
-        assert!(proof.is_some());
-        let entries = [KernelRegistryEntry {
-            op_type: "Relu",
-            domain: "",
-            since_version: 6,
-            end_version: i32::MAX,
-            supported_dtypes: &[DataType::Float32],
-            input_dtype_constraints: &[],
-            output_dtype_constraints: &[],
-        }];
-        for output in [DataType::Float32, DataType::Float16] {
-            let (mut graph, id) = graph_with_node(
-                gguf_functions::PACKED_GET_ROWS,
-                gguf_functions::DOMAIN,
-                &[DataType::Uint8, DataType::Int64],
-                &[output],
-            );
-            let mut node = graph.node(id).clone();
-            node.overload.clone_from(&body.overload);
-            graph.replace_node(id, node);
-            assert!(!node_passes_dtype_filter(graph.node(id), &graph, &entries));
-            graph
-                .node_mut(id)
-                .set_verified_function_specialization(proof);
-            assert_eq!(
-                node_passes_dtype_filter(graph.node(id), &graph, &entries),
-                output == DataType::Float32
-            );
-        }
     }
 
     /// Empty registry entries → filter is bypassed (legacy compile-only mode).

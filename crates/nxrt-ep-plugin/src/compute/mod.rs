@@ -233,7 +233,6 @@ pub struct ExportedComputeInfo {
     /// The compiled kernel entries for this subgraph (in topological order).
     pub entries: Vec<CompiledKernelEntry>,
     pub(crate) semantic_state: crate::semantic_state::Inventory,
-    device_aliases: Vec<(usize, usize)>,
     /// Kernels are Send, not Sync. Independent states of the same compiled info
     /// must serialize host execution as well as retaining disjoint workspaces.
     execution: Mutex<()>,
@@ -556,7 +555,6 @@ impl ExportedComputeInfo {
             },
             entries,
             semantic_state: crate::semantic_state::UNDECLARED,
-            device_aliases: Vec::new(),
             execution: Mutex::new(()),
             workspace_context,
             routing: None,
@@ -596,77 +594,6 @@ impl ExportedComputeInfo {
                 Ok(())
             })
         };
-    }
-
-    /// Check a boundary alias certified at Compile from actual kernel routing.
-    pub fn supports_device_alias(&self, input: usize, output: usize) -> bool {
-        self.device_aliases.contains(&(input, output))
-    }
-
-    /// Check that this compute-info came from the factory's shared provider.
-    pub fn uses_shared_provider(
-        &self,
-        provider: &Arc<Mutex<Box<dyn nxrt_ep_api::ExecutionProvider + Send>>>,
-    ) -> bool {
-        matches!(&self.provider, Some(crate::ep::EpHandle::Shared(owner)) if Arc::ptr_eq(owner, provider))
-    }
-
-    /// Check the actual warmed plan, not its original operator names.
-    pub fn with_device_capture_kernels<T>(
-        &self,
-        capture: impl FnOnce(&[&dyn Kernel]) -> Result<T, String>,
-    ) -> Result<T, String> {
-        if self.host_accessible || self.entries.is_empty() {
-            return Err("Device capture requires a nonempty, device-only compiled plan".into());
-        }
-        let _execution = self.execution.lock().map_err(
-            |_| "compiled plan execution is poisoned; recreate the device plan before capturing",
-        )?;
-        for (index, entry) in self.entries.iter().enumerate() {
-            if let Some(reason) = entry.kernel.capture_support().reason() {
-                return Err(format!(
-                    "compiled kernel {index} cannot be captured: {reason}"
-                ));
-            }
-        }
-        let kernels = self
-            .entries
-            .iter()
-            .map(|entry| entry.kernel.as_ref())
-            .collect::<Vec<_>>();
-        capture(&kernels)
-    }
-
-    pub(crate) fn inventory_device_aliases(&mut self, routing: &SubgraphRouting) {
-        let reads = |source: &NodeInputSource, input| matches!(source, NodeInputSource::Ort(index) if *index == input);
-        let mut last_reader = std::collections::HashMap::new();
-        for (node, sources) in routing.input_sources.iter().enumerate() {
-            for source in sources {
-                if let NodeInputSource::Ort(input) = *source {
-                    last_reader.insert(input, node);
-                }
-            }
-        }
-        self.device_aliases.clear();
-        for (node, entry) in self.entries.iter().enumerate() {
-            let sources = &routing.input_sources[node];
-            for (slot, sink) in routing.output_sinks[node].iter().enumerate() {
-                let (NodeOutputSink::Ort(output), Some(read_slot)) =
-                    (sink, entry.kernel.exact_device_output_alias(slot))
-                else {
-                    continue;
-                };
-                if let Some(NodeInputSource::Ort(input)) = sources.get(read_slot)
-                    && last_reader.get(input) == Some(&node)
-                    && !sources
-                        .iter()
-                        .enumerate()
-                        .any(|(index, source)| index != read_slot && reads(source, *input))
-                {
-                    self.device_aliases.push((*input, *output));
-                }
-            }
-        }
     }
 
     /// Record which ORT boundary inputs are session-lifetime constant initializers.

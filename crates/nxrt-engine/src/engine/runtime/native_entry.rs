@@ -598,36 +598,12 @@ impl Engine {
             .native_session
             .as_ref()
             .is_some_and(|native| native.has_resident_plan());
-        let transient_resident = matches!(target, NativeSessionTarget::CachedRequest(_))
-            && self
-                .native_session
-                .as_ref()
-                .is_some_and(|native| native.supports_resident_stateless());
-        if resident_dispatch
-            && options
-                .speculative_mode
-                .as_ref()
-                .is_some_and(|mode| !matches!(mode, SpeculativeMode::None))
-        {
-            anyhow::ensure!(
-                speculation.as_ref().is_some_and(|plan| matches!(
-                    plan.kind,
-                    NativeSpeculationKind::PromptLookup { .. }
-                )),
-                "funded CUDA requires admitted greedy prompt lookup without a tool observer; disable other speculative modes or select a backend that supports them"
-            );
-            anyhow::ensure!(
-                self.native_session
-                    .as_ref()
-                    .is_some_and(|native| native.supports_funded_token_verification()),
-                "funded CUDA prompt lookup requires a pre-enrolled append-only Device target without recurrent side state"
-            );
-        }
         anyhow::ensure!(
             !resident_dispatch
-                || (options.semantic_prefix_len.is_none()
-                    && (!options.cold_start || transient_resident)),
-            "trusted Device decoder cannot replace a named prefix or restore semantic snapshots; append to the current session or use stateless generation"
+                || (speculation.is_none()
+                    && options.semantic_prefix_len.is_none()
+                    && !options.cold_start),
+            "trusted Device decoder does not support speculation, cold starts or semantic prefix snapshots; remove those request options"
         );
         let block_runtime = speculation
             .as_ref()
@@ -772,12 +748,6 @@ impl Engine {
 
         let mut pending_semantic_snapshot = None;
         let result = (|| -> anyhow::Result<NativeBufferedExecution> {
-            if turn.baseline.resident_restore_cursor().is_some() {
-                self.native_session
-                    .as_mut()
-                    .context("admitted Device decoder was removed before execution")?
-                    .current_len = 0;
-            }
             let mut prepared = if force_fresh_prefill {
                 self.prepare_native_semantic_owner(target, identity)?;
                 let native = self
@@ -894,14 +864,8 @@ impl Engine {
                             )
                         }
                     };
-                    let driver = match &mut turn.baseline {
-                        NativeTurnBaseline::Resident { candidate, .. } => {
-                            driver.with_resident_candidate(candidate)?
-                        }
-                        _ => driver,
-                    };
-                    let forward = || {
-                        driver.generate_prepared(
+                    let out = driver
+                        .generate_prepared(
                             &prompt_tokens,
                             prepared.prefix,
                             &options,
@@ -919,13 +883,7 @@ impl Engine {
                             control,
                             Some(&mut stage_token),
                         )
-                    };
-                    let out = if resident_dispatch {
-                        native_state_boundary("resident Device speculative turn", forward)
-                    } else {
-                        forward()
-                    }
-                    .map(|prepared| NativeBufferedExecution::Speculative(Box::new(prepared)))?;
+                        .map(|prepared| NativeBufferedExecution::Speculative(Box::new(prepared)))?;
                     if let Ok(mut pool) = self.proposer_pool.lock() {
                         let strategy = match plan.kind {
                             NativeSpeculationKind::GgufMtp => "mtp",
@@ -949,8 +907,8 @@ impl Engine {
                     }
                     out
                 } else {
-                    let mut forward = || {
-                        native.generate_incremental_with_callback_and_staged_observer(
+                    native
+                        .generate_incremental_with_callback_and_staged_observer(
                             &prompt_tokens,
                             prepared.prefix,
                             &options,
@@ -965,19 +923,13 @@ impl Engine {
                                 _ => None,
                             },
                         )
-                    };
-                    if resident_dispatch {
-                        native_state_boundary("resident Device decoder turn", forward)
-                    } else {
-                        forward()
-                    }
-                    .map(|result| NativeBufferedExecution::Direct(Box::new(result)))?
+                        .map(|result| NativeBufferedExecution::Direct(Box::new(result)))?
                 }
             };
             result.budget_cap = budget_cap;
             Ok(result)
         })();
-        let mut prepare_commit = |result: NativeBufferedExecution| {
+        let result = result.and_then(|result| {
             staged_output.prepare_channels(&result)?;
             if let Some(control) = control {
                 control.require_commit()?;
@@ -988,15 +940,6 @@ impl Engine {
                 &result.token_ids,
             )?;
             result.prepare_history(history)
-        };
-        let result = result.and_then(|result| {
-            if resident_dispatch {
-                native_state_boundary("resident Device semantic commit preparation", || {
-                    prepare_commit(result)
-                })
-            } else {
-                prepare_commit(result)
-            }
         });
         super::turn_lifecycle::resolve_turn(
             "native decoder",
@@ -1005,15 +948,8 @@ impl Engine {
             control,
             result,
             |engine, turn, prepared| {
-                let restore_cursor = turn.baseline.resident_restore_cursor();
                 let committed = turn.commit()?;
-                if let Some(cursor) = restore_cursor {
-                    engine
-                        .native_session
-                        .as_mut()
-                        .expect("admitted resident decoder")
-                        .current_len = cursor;
-                } else if resident_dispatch {
+                if resident_dispatch {
                     engine.native_active_session = Some(session_id);
                 }
                 engine
@@ -1044,15 +980,11 @@ impl Engine {
             },
             |engine, result| {
                 engine.evict_native_sessions(session_id);
-                result.retained_cache_tokens = if transient_resident {
-                    0
-                } else {
-                    engine
-                        .native_session
-                        .as_ref()
-                        .context("committed Native cache is absent")?
-                        .current_len()
-                };
+                result.retained_cache_tokens = engine
+                    .native_session
+                    .as_ref()
+                    .context("committed Native cache is absent")?
+                    .current_len();
                 Ok(())
             },
             |engine, turn, reason| turn.abort(engine, reason).map(|_| ()),

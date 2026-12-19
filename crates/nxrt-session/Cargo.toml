@@ -13,12 +13,12 @@ categories = ["science", "api-bindings"]
 expert-cost-calibration = ["nxrt-ep-cpu/tracing"]
 staged-kv-tail-test-probe = ["nxrt-executor/staged-kv-tail-test-probe"]
 default = ["cuda-13000"]
-cuda = []
+cuda = ["dep:nxrt-ep-cuda", "nxrt-ep-cuda/cuda"]
 gpu-tests = ["cuda", "nxrt-ep-cuda/gpu-tests"]
-cuda-12060 = ["cudarc/cuda-12060"]
-cuda-12080 = ["cudarc/cuda-12080"]
-cuda-12090 = ["cudarc/cuda-12090"]
-cuda-13000 = ["cudarc/cuda-13000"]
+cuda-12060 = ["cudarc/cuda-12060", "nxrt-ep-cuda?/cuda-12060"]
+cuda-12080 = ["cudarc/cuda-12080", "nxrt-ep-cuda?/cuda-12080"]
+cuda-12090 = ["cudarc/cuda-12090", "nxrt-ep-cuda?/cuda-12090"]
+cuda-13000 = ["cudarc/cuda-13000", "nxrt-ep-cuda?/cuda-13000"]
 
 [dependencies]
 nxrt-cost-model = { workspace = true }
@@ -34,6 +34,7 @@ nxrt-ep-api = { workspace = true }
 nxrt-ep-cpu = { workspace = true }
 nxrt-tensor = { workspace = true }
 nxrt-executor = { workspace = true }
+nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.8", optional = true, default-features = false }
 nxrt-tracer = { workspace = true }
 tracing = { workspace = true }
 # Shared with `nxrt-ep-cpu`, which already depends on it: the view
@@ -50,11 +51,8 @@ prost = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
-# In-process kernel fixtures only. Production CUDA opens the plugin image.
-nxrt-ep-cuda = { workspace = true, features = ["cuda"] }
 # Cold benchmark bank provenance only; never part of timed Session.run.
 libc = "0.2"
-tempfile = "3"
 nxrt-hostmon = { workspace = true }
 nxrt-ort-testkit = { workspace = true }
 nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.8", default-features = false }

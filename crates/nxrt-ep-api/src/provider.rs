@@ -2213,28 +2213,6 @@ pub trait ExecutionProvider: Send + Sync {
         buffer.len()
     }
 
-    /// Check that an owned allocation's byte range can be accessed without
-    /// committing more backing. Lazy providers must certify physical coverage.
-    fn validate_committed_range(
-        &self,
-        buffer: &DeviceBuffer,
-        offset: usize,
-        bytes: usize,
-    ) -> Result<()> {
-        if offset
-            .checked_add(bytes)
-            .is_some_and(|end| end <= buffer.len())
-            && !self.commits_on_demand()
-        {
-            return Ok(());
-        }
-        Err(EpError::KernelFailed(format!(
-            "{}: cannot certify committed backing for {bytes} bytes at offset {offset} in a {}-byte allocation; use a valid range on a provider with exact range validation",
-            self.name(),
-            buffer.len()
-        )))
-    }
-
     /// Retire owned device memory. If `requires_backing_release` is set, bypass
     /// idle reuse while preserving synchronization/deferred release and
     /// quarantine. Borrowed handles remain non-owning regardless of intent.

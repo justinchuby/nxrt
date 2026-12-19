@@ -2333,17 +2333,19 @@ impl CudaRuntime {
 
     /// Slot-aware [`end_graph_capture`](Self::end_graph_capture).
     pub fn end_graph_capture_in(&self, slot: DeviceGraphSlot) -> Result<()> {
-        let mut ended = false;
-        let result = self.graph_slot(slot).end_current(&mut ended);
-        self.release_capture_registration(ended);
+        let result = self.graph_slot(slot).end_current();
+        self.registered_capture_active
+            .store(false, Ordering::Release);
+        self.active_capture_resources.store(None);
         result
     }
 
     /// Slot-aware [`abort_graph_capture`](Self::abort_graph_capture).
     pub fn abort_graph_capture_in(&self, slot: DeviceGraphSlot) -> Result<()> {
-        let mut ended = false;
-        let result = self.graph_slot(slot).abort_current(&mut ended);
-        self.release_capture_registration(ended);
+        let result = self.graph_slot(slot).abort_current();
+        self.registered_capture_active
+            .store(false, Ordering::Release);
+        self.active_capture_resources.store(None);
         result
     }
 
@@ -2455,7 +2457,6 @@ impl CudaRuntime {
     }
 
     pub(crate) fn end_owned_graph_capture(&self, token: DeviceGraphToken) -> Result<()> {
-        let mut ended = false;
         let result = self
             .owned_graph(token.owner(), token.slot())
             .ok_or_else(|| {
@@ -2463,32 +2464,22 @@ impl CudaRuntime {
                     "cuda_ep: cannot end a retired executor-owned CUDA graph".into(),
                 )
             })?
-            .end(token, &mut ended);
-        self.release_capture_registration(ended);
+            .end(token);
+        self.registered_capture_active
+            .store(false, Ordering::Release);
+        self.active_capture_resources.store(None);
         result
     }
 
     pub(crate) fn abort_owned_graph_capture(&self, token: DeviceGraphToken) -> Result<()> {
-        let mut ended = false;
         let result = match self.owned_graph(token.owner(), token.slot()) {
-            Some(graph) => graph.abort(token, &mut ended),
+            Some(graph) => graph.abort(token),
             None => Ok(()),
         };
-        self.release_capture_registration(ended);
+        self.registered_capture_active
+            .store(false, Ordering::Release);
+        self.active_capture_resources.store(None);
         result
-    }
-
-    fn release_capture_registration(&self, ended: bool) {
-        if ended {
-            self.active_capture_resources.store(None);
-            self.registered_capture_active
-                .store(false, Ordering::Release);
-        }
-    }
-
-    /// Was a recording still in progress after a capture termination call?
-    pub fn registered_capture_is_active(&self) -> bool {
-        self.registered_capture_active.load(Ordering::Acquire)
     }
 
     pub(crate) fn replay_owned_graph(&self, token: DeviceGraphToken) -> Result<()> {
@@ -3732,25 +3723,10 @@ impl CudaRuntime {
         if src.is_empty() {
             return Ok(());
         }
-
         // SAFETY: bound context; `dst` covers `src.len()` bytes per the contract,
         // and the copy is ordered on the runtime-owned transfer stream.
         unsafe { cudarc::driver::result::memcpy_htod_async(dst, src, self.copy_stream.cu_stream()) }
             .map_err(|e| driver_err("cuMemcpyHtoDAsync", e))
-    }
-
-    /// Queue a fixed input update immediately before work on the compute stream.
-    ///
-    /// # Safety
-    /// Both byte ranges must remain valid until completion, with writable
-    /// device backing for all of `src.len()` bytes.
-    pub unsafe fn htod_on_compute_stream(&self, src: &[u8], dst: CUdeviceptr) -> Result<()> {
-        self.bind()?;
-        if src.is_empty() {
-            return Ok(());
-        }
-        unsafe { cudarc::driver::result::memcpy_htod_async(dst, src, self.stream.cu_stream()) }
-            .map_err(|error| driver_err("enqueue compute-stream input upload", error))
     }
 
     /// Measure one host-to-device copy with CUDA events on the transfer stream.

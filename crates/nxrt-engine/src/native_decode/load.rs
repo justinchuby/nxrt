@@ -89,8 +89,6 @@ use crate::native_model_source::NativeModelSource;
 enum DecoderLoadPolicy {
     Configured,
     StrictEagerCuda,
-    #[cfg(feature = "native-cuda")]
-    FundedEagerCuda,
 }
 
 #[derive(Clone)]
@@ -115,34 +113,6 @@ pub(crate) struct NativeDecodeLoadOptions<'a> {
     /// Persistent decode batch extent requested by the caller (`--max-batch`),
     /// or `None` to defer to `ONNX_GENAI_NATIVE_DECODE_BATCH` (#1064).
     pub(crate) decode_batch: Option<usize>,
-}
-
-#[cfg(feature = "native-cuda")]
-fn load_resident_cuda_provider(
-    ordinal: u32,
-    policy: Option<nxrt_ep_api::offload::DeviceOffloadPolicy>,
-    memory: Option<nxrt_ep_api::abi::GovernedDeviceMemory>,
-    cpu: Arc<dyn nxrt_ep_api::ExecutionProvider>,
-    funded_kv: bool,
-    windowed: bool,
-) -> anyhow::Result<Arc<nxrt_session::PluginExecutionProvider>> {
-    let policy = policy.unwrap_or_else(cuda_offload_policy_from_env);
-    anyhow::ensure!(
-        !policy.enabled,
-        "Native CUDA plugin decode currently needs device-resident weights; disable weight offload or select a backend that supports it"
-    );
-    anyhow::ensure!(
-        funded_kv || windowed || !(policy.managed_no_spill && policy.dynamic_kv_weight_lending),
-        "Native CUDA plugin cannot participate in the Engine's shared KV/weight lending authority yet; set ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING=0 for a model that fits in resident device memory, or use a backend with managed lending"
-    );
-    let policy = nxrt_ep_api::offload::DeviceOffloadPolicy {
-        // The configured factory has resident weights and accounts its own
-        // mapped pages through the governed lease bridge, not a weight donor.
-        dynamic_kv_weight_lending: false,
-        ..policy
-    };
-    nxrt_session::load_cuda_device_provider(ordinal, Some(policy), memory, cpu)
-        .with_context(|| format!("initialize the Native CUDA plugin on device {ordinal}"))
 }
 
 #[cfg(feature = "native-cuda")]
@@ -460,21 +430,6 @@ impl NativeDecodeSession {
         )
     }
 
-    #[cfg(feature = "native-cuda")]
-    pub(crate) fn load_funded_eager_cuda(
-        source: NativeModelSource,
-        device: NativeDecodeDevice,
-        options: NativeDecodeLoadOptions<'_>,
-    ) -> anyhow::Result<Self> {
-        Self::load_placed_with_policy(
-            source,
-            device,
-            options,
-            None,
-            DecoderLoadPolicy::FundedEagerCuda,
-        )
-    }
-
     fn load_placed_with_policy(
         source: NativeModelSource,
         device: NativeDecodeDevice,
@@ -482,10 +437,7 @@ impl NativeDecodeSession {
         placement: Option<&dyn HostPlacement>,
         policy: DecoderLoadPolicy,
     ) -> anyhow::Result<Self> {
-        let strict_eager_cuda = policy != DecoderLoadPolicy::Configured;
-        let windowed = policy == DecoderLoadPolicy::StrictEagerCuda;
-        #[cfg(feature = "native-cuda")]
-        let funded_kv = policy == DecoderLoadPolicy::FundedEagerCuda;
+        let strict_eager_cuda = policy == DecoderLoadPolicy::StrictEagerCuda;
         anyhow::ensure!(
             !strict_eager_cuda
                 || (matches!(&device, NativeDecodeDevice::Cuda { .. }) && placement.is_none()),
@@ -522,10 +474,6 @@ impl NativeDecodeSession {
             matches!(&device, NativeDecodeDevice::Cuda { .. }),
         )?;
         if matches!(&device, NativeDecodeDevice::Cuda { .. }) {
-            anyhow::ensure!(
-                cfg!(feature = "native-cuda"),
-                "Native CUDA decode requires the `native-cuda` feature and the CUDA-enabled plugin"
-            );
             NATIVE_CUDA_PROVIDER_CONSTRUCTION_ATTEMPTS.fetch_add(1, AtomicOrdering::Relaxed);
         }
         let cpu_owner_isolation = matches!(&device, NativeDecodeDevice::Cpu);
@@ -647,40 +595,39 @@ impl NativeDecodeSession {
         // A Plugin installs an envelope only after all its explicit native
         // arenas are prepared below; None retains its unscoped execution path.
 
+        #[cfg(feature = "native-cuda")]
+        if let NativeDecodeDevice::Cuda { index } = device {
+            let policy = options
+                .cuda_offload_policy
+                .unwrap_or_else(cuda_offload_policy_from_env);
+            let ep = nxrt_ep_cuda::CudaExecutionProvider::
+                initialized_with_offload_policy_governor_and_manager(
+                    index.unwrap_or(0),
+                    policy,
+                    options.cuda_memory_governor,
+                    options.process_memory_manager,
+                )
+                .context("initialize native CUDA execution provider")?;
+            builder = builder.execution_provider(Arc::new(ep));
+        }
         let mut shared_state_allocator = None;
         let mut plugin_ep: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>> = None;
-        let resident_provider = match &device {
-            NativeDecodeDevice::TrustedDevicePlugin(config) => Some(Arc::new(
+        let resident_provider = if let NativeDecodeDevice::TrustedDevicePlugin(config) = &device {
+            anyhow::ensure!(
+                options.io.is_some(),
+                "trusted Device decoder requires authored decoder I/O and recurrent state metadata"
+            );
+            let provider = Arc::new(
                 nxrt_session::PluginExecutionProvider::new(config.clone(), Arc::clone(&cpu))?
                     .with_fusion_min_net_score(
                         nxrt_runtime_config::runtime_config().plugin_fusion_min_net_score,
                     ),
-            )),
-            #[cfg(feature = "native-cuda")]
-            NativeDecodeDevice::Cuda { index } => {
-                let ordinal = index.unwrap_or(0);
-                let governed = nxrt_ep_api::abi::GovernedDeviceMemory::new(
-                    ordinal,
-                    options.cuda_memory_governor.clone(),
-                )?;
-                Some(load_resident_cuda_provider(
-                    ordinal,
-                    options.cuda_offload_policy,
-                    Some(governed),
-                    cpu.clone(),
-                    funded_kv,
-                    windowed,
-                )?)
-            }
-            _ => None,
-        };
-        if let Some(provider) = &resident_provider {
-            anyhow::ensure!(
-                options.io.is_some(),
-                "Native Device decoder requires authored decoder I/O and recurrent state metadata; add decoder I/O metadata to the model package"
             );
             builder = builder.execution_provider(provider.clone());
-        }
+            Some((provider, config.spec().profile().uses_symbolic_geometry()))
+        } else {
+            None
+        };
         if let NativeDecodeDevice::Plugin {
             library,
             registration_name,
@@ -783,48 +730,14 @@ impl NativeDecodeSession {
         native.parameter_inputs = parameter_inputs;
         native.cpu_owner_isolation = cpu_owner_isolation;
         native.placement_run = placement_run;
-        if let Some(provider) = resident_provider {
-            let explicit_extents = provider
-                .spec()
-                .profile()
-                .requires_explicit_extents(native.session.graph());
+        if let Some((provider, explicit_extents)) = resident_provider {
             native.configure_resident_plan(
                 &provider,
                 options
                     .io
                     .context("trusted Device decoder is missing authored decoder I/O metadata")?,
                 explicit_extents,
-                options.metadata_max_len,
-                windowed,
             )?;
-            #[cfg(feature = "native-cuda")]
-            if funded_kv {
-                let manager = &options.process_memory_manager;
-                let governor = options.cuda_memory_governor;
-                let tier = nxrt_memory_api::Tier::Device;
-                let device = provider
-                    .spec()
-                    .cuda_factory()
-                    .context("funded KV requires a configured CUDA compute factory")?
-                    .device_id();
-                let device = nxrt_memory_api::DeviceKey::device(device.index);
-                let authority = manager.registered_authority(device, governor.authority_id(tier))
-                    .context("funded CUDA KV needs the exact Engine Device authority registered by its process owner before model load")?;
-                anyhow::ensure!(
-                    authority.has_process_delegation(tier),
-                    "funded CUDA KV needs the owner to delegate process quota to the registered Engine Device authority before model load"
-                );
-                let funding = nxrt_ep_api::resources::ResourceDomain::new(manager)
-                    .register_funding(authority, "Native CUDA candidate KV")?;
-                let factory = provider
-                    .spec()
-                    .cuda_factory()
-                    .expect("checked configured CUDA factory");
-                drop(funding.open_cuda_mapped_pool(factory, 2).context(
-                    "verify that the configured CUDA plugin supports enrolled dense output backing",
-                )?);
-                native.attach_funded_eager_kv(funding)?;
-            }
         }
         Ok(native)
     }
@@ -970,7 +883,7 @@ impl NativeDecodeSession {
             Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
         >,
         #[cfg(not(feature = "native-cuda"))] _cuda_governor: Option<()>,
-        #[cfg(feature = "native-cuda")] _cuda_manager: Option<
+        #[cfg(feature = "native-cuda")] cuda_manager: Option<
             nxrt_memory_governor::ProcessMemoryManager,
         >,
         #[cfg(not(feature = "native-cuda"))] _cuda_manager: Option<()>,
@@ -997,10 +910,6 @@ impl NativeDecodeSession {
         }
         let requested_cuda = matches!(&device, NativeDecodeDevice::Cuda { .. });
         if requested_cuda {
-            anyhow::ensure!(
-                cfg!(feature = "native-cuda"),
-                "Native CUDA decode requires the `native-cuda` feature and the CUDA-enabled plugin"
-            );
             NATIVE_CUDA_PROVIDER_CONSTRUCTION_ATTEMPTS.fetch_add(1, AtomicOrdering::Relaxed);
         }
         let cpu_owner_isolation = matches!(&device, NativeDecodeDevice::Cpu);
@@ -1049,28 +958,26 @@ impl NativeDecodeSession {
         // arenas are prepared below; None retains its unscoped execution path.
 
         #[cfg(feature = "native-cuda")]
-        let resident_provider = if let NativeDecodeDevice::Cuda { index } = &device {
-            anyhow::ensure!(
-                io.is_some(),
-                "Native CUDA plugin decoder requires authored decoder I/O metadata"
-            );
-            let ordinal = index.unwrap_or(0);
-            let memory = cuda_governor
-                .map(|governor| nxrt_ep_api::abi::GovernedDeviceMemory::new(ordinal, governor))
-                .transpose()?;
-            let provider = load_resident_cuda_provider(
-                ordinal,
-                cuda_offload_policy,
-                memory,
-                cpu.clone(),
-                false,
-                false,
-            )?;
-            builder = builder.execution_provider(provider.clone());
-            Some(provider)
-        } else {
-            None
-        };
+        if let (NativeDecodeDevice::Cuda { index }, Some(governor)) = (&device, cuda_governor) {
+            let policy = cuda_offload_policy.unwrap_or_else(cuda_offload_policy_from_env);
+            let ep = match cuda_manager {
+                Some(manager) => nxrt_ep_cuda::CudaExecutionProvider::
+                    initialized_with_offload_policy_governor_and_manager(
+                        index.unwrap_or(0),
+                        policy,
+                        governor,
+                        manager,
+                    ),
+                None => nxrt_ep_cuda::CudaExecutionProvider::
+                    initialized_with_offload_policy_and_governor(
+                        index.unwrap_or(0),
+                        policy,
+                        governor,
+                    ),
+            }
+            .context("initialize governed native CUDA execution provider")?;
+            builder = builder.execution_provider(Arc::new(ep));
+        }
         let mut plugin_ep: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>> = None;
         let mut shared_state_allocator = None;
         if let NativeDecodeDevice::Plugin {
@@ -1112,35 +1019,24 @@ impl NativeDecodeSession {
         builder = builder.runtime_policy(crate::native_decode_device::session_runtime_policy());
         let session = builder.build().context("load native decoder model")?;
         if requested_cuda && let Some(report) = session.execution_provider_fallback_report() {
-            anyhow::bail!(
-                "Native CUDA plugin could not execute the requested model '{}': {report}; select CPU explicitly or use a CUDA-supported graph",
-                path.display()
+            tracing::warn!(
+                model = %path.display(),
+                fallback = %report,
+                "native CUDA decoder fell back to CPU"
             );
         }
-        let mut native = Self::from_session_with_shared_allocator(
+        Self::from_session_with_shared_allocator(
             session,
             options,
             io,
             None,
             shared_state_allocator,
             plugin_ep,
-        )?;
-        native.cpu_owner_isolation = cpu_owner_isolation;
-        #[cfg(feature = "native-cuda")]
-        if let Some(provider) = resident_provider {
-            let explicit_extents = provider
-                .spec()
-                .profile()
-                .requires_explicit_extents(native.session.graph());
-            native.configure_resident_plan(
-                &provider,
-                io.context("Native CUDA plugin decoder requires authored decoder I/O metadata")?,
-                explicit_extents,
-                options.metadata_max_len,
-                false,
-            )?;
-        }
-        Ok(native)
+        )
+        .map(|mut session| {
+            session.cpu_owner_isolation = cpu_owner_isolation;
+            session
+        })
     }
 
     /// Wrap an already-built native session, validating its decoder-with-past I/O.

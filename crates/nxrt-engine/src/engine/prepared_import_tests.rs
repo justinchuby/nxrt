@@ -2379,48 +2379,17 @@ fn original_windowed_image_frame(
 }
 
 #[cfg(feature = "native-cuda")]
-fn assert_configured_windowed_decoder(engine: &Engine) -> anyhow::Result<usize> {
-    let native = engine
-        .native_session
-        .as_ref()
-        .context("missing governed CUDA decoder")?;
-    assert!(native.kv_commits_on_demand());
-    assert!(!native.supports_past_snapshots());
-    assert_eq!(
-        native
-            .compiled_graph()
-            .nodes()
-            .values()
-            .map(|node| node.op_type.as_str())
-            .collect::<Vec<_>>(),
-        ["NativePluginFused"],
-        "windowed CUDA must claim the whole decoder"
-    );
-    assert!(
-        native
-            .inference_session()
-            .execution_provider_fallback_report()
-            .is_none()
-    );
-    assert!(
-        native
-            .inference_session()
-            .heterogeneous_placement_report()
-            .is_none()
-    );
-    native
-        .resident_windowed_cuda_limit()
-        .context("missing configured resident CUDA limit")
-}
-
-#[cfg(feature = "native-cuda")]
 #[test]
-#[ignore = "requires pinned Omni originals and an isolated Native CUDA device"]
+#[ignore = "requires pinned Omni originals, an isolated Native CUDA device, and ONNX_GENAI_KV_MIN_BUCKET=32"]
 fn original_windowed_cuda_uses_governed_eager_device_and_retires_each_turn() -> anyhow::Result<()> {
     use crate::multimodal::windowed_image::WindowedImageKvLimitExceeded;
-    use crate::native_decode::resident::take_windowed_cuda_forwards;
     use std::num::NonZeroUsize;
 
+    assert_eq!(
+        std::env::var("ONNX_GENAI_KV_MIN_BUCKET").ok().as_deref(),
+        Some("32"),
+        "set ONNX_GENAI_KV_MIN_BUCKET=32 for this ignored growth test; the normal initial bucket can already hold the image"
+    );
     let (policy, decoder, image) = original_windowed_cuda_fixture()?;
     let options = GenerateOptions {
         max_new_tokens: 2,
@@ -2461,15 +2430,32 @@ fn original_windowed_cuda_uses_governed_eager_device_and_retires_each_turn() -> 
         "the public CPU image route must stay closed"
     );
     let mut engine = Engine::from_prepared(Arc::clone(&prepared), policy)?;
-    assert_configured_windowed_decoder(&engine)?;
+    let native = engine
+        .native_session
+        .as_ref()
+        .context("missing governed CUDA decoder")?;
+    assert!(native.commits_on_demand());
+    assert!(!native.supports_past_snapshots());
+    assert_eq!(
+        native.inference_session().device_id(),
+        nxrt_ir::DeviceId::cuda(0)
+    );
+    assert!(
+        native
+            .inference_session()
+            .heterogeneous_placement_report()
+            .is_none()
+    );
+    let before = engine
+        .native_cuda_debug_stats()
+        .context("missing Device allocation witness")?;
+    assert!(!before.graph.enabled);
     let assert_empty = |engine: &Engine| {
         assert!(engine.native_sessions.is_empty());
         assert!(engine.native_active_session.is_none());
         assert!(engine.native_default_session.is_none());
         assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
-        assert!(!engine.resident_decoder_state.has_committed_owners());
     };
-    take_windowed_cuda_forwards();
 
     let owner = engine.create_session()?;
     let error = engine
@@ -2482,7 +2468,6 @@ fn original_windowed_cuda_uses_governed_eager_device_and_retires_each_turn() -> 
     assert!(engine.native_sessions.contains_key(&owner));
     engine.close_session(owner)?;
     assert_empty(&engine);
-    assert!(take_windowed_cuda_forwards().is_empty());
 
     let truncated = &image[..image.len() / 2];
     let error = engine
@@ -2506,6 +2491,10 @@ fn original_windowed_cuda_uses_governed_eager_device_and_retires_each_turn() -> 
         "{error:#}"
     );
     assert_empty(&engine);
+    assert_eq!(
+        engine.native_cuda_debug_stats().unwrap().kv_growth_events,
+        before.kv_growth_events
+    );
 
     let fault = crate::GenerationControl::new().with_checkpoint(|boundary| {
         anyhow::ensure!(
@@ -2522,78 +2511,31 @@ fn original_windowed_cuda_uses_governed_eager_device_and_retires_each_turn() -> 
         "{error:#}"
     );
     assert_empty(&engine);
-    let failed = take_windowed_cuda_forwards();
-    assert_eq!(
-        failed
-            .iter()
-            .map(|step| (step.past, step.present))
-            .collect::<Vec<_>>(),
-        [(0, 118)]
-    );
-    assert!(failed[0].owners > 0);
 
-    let panic = crate::GenerationControl::new().with_checkpoint(|boundary| {
-        if boundary == crate::GenerationBoundary::BeforeSemanticCommit {
-            panic!("abort configured CUDA image after verified continuation");
-        }
-        Ok(())
-    });
-    let error = engine
-        .generate_prepared_windowed_cuda(frame(&prepared, &image)?, options.clone(), Some(panic))
-        .unwrap_err();
-    assert!(
-        format!("{error:#}").contains("abort configured CUDA image after verified continuation"),
-        "{error:#}"
-    );
-    assert_empty(&engine);
-    let aborted = take_windowed_cuda_forwards();
-    assert_eq!(
-        aborted
-            .iter()
-            .map(|step| (step.past, step.present))
-            .collect::<Vec<_>>(),
-        [(0, 118), (118, 119)]
-    );
-
-    let planned = frame(&prepared, &image)?;
-    let (planned, _, _) = prepared
-        .windowed_image_worker()
-        .context("missing CPU projector plan")?
-        .plan(
-            planned.tokens,
-            options.clone(),
-            Some(planned.input),
-            0,
-            None,
-        )?
-        .into_parts();
-    let positions = planned.inputs["image.positions"].to_vec_i64()?;
     let output =
         engine.generate_prepared_windowed_cuda(frame(&prepared, &image)?, options, None)?;
     assert_eq!(output.timings.as_ref().unwrap().prompt_tokens, 118);
     assert_eq!(output.token_ids, reference);
     assert_eq!(output.retained_cache_tokens, 0);
     assert_empty(&engine);
-    let actual = take_windowed_cuda_forwards();
-    assert_eq!(
-        actual
-            .iter()
-            .map(|step| (step.past, step.present))
-            .collect::<Vec<_>>(),
-        [(0, 118), (118, 119)]
-    );
-    assert!(actual.iter().all(|step| step.owners == failed[0].owners));
-    assert_eq!(actual[0].position_shape, [3, 1, 118]);
-    assert_eq!(actual[0].positions, positions);
-    assert_eq!(actual[1].position_shape, [3, 1, 1]);
-    assert_eq!(actual[1].positions, [46, 46, 46]);
-    eprintln!(
-        "OMNI_CONFIGURED_DEVICE_CONTINUATION rows=0,118,119 position=46,46,46 kv_owners={} retired=true",
-        actual[1].owners
+    let after = engine.native_cuda_debug_stats().unwrap();
+    assert_eq!(after.graph.captures, 0);
+    assert_eq!(after.graph.replays, 0);
+    assert_eq!(after.graph.fallbacks, 0);
+    assert_eq!(after.kv_transfers.host_download_bytes, 0);
+    assert!(before.max_len < before.hard_max_len, "{before:?}");
+    assert!(
+        after.kv_growth_events > before.kv_growth_events,
+        "{before:?} -> {after:?}"
     );
     eprintln!(
-        "governed Omni: physical prefill=118, tokens={:?}, configured resident CUDA, retained logical rows=0",
+        "governed Omni: physical prefill=118, tokens={:?}, KV capacity {}->{}, growth {}->{}, retained logical rows={}",
         output.token_ids,
+        before.max_len,
+        after.max_len,
+        before.kv_growth_events,
+        after.kv_growth_events,
+        after.logical_len
     );
     Ok(())
 }
@@ -2608,9 +2550,11 @@ fn original_windowed_cuda_checks_loaded_capacity_before_projection() -> anyhow::
     let prepared =
         Engine::prepare_model_source(&decoder, &policy, None, ModelLoadControl::uncancelled())?;
     let mut engine = Engine::from_prepared(Arc::clone(&prepared), policy)?;
+    let before = engine
+        .native_cuda_debug_stats()
+        .context("missing loaded CUDA capacity")?;
     assert_eq!(
-        assert_configured_windowed_decoder(&engine)?,
-        117,
+        before.hard_max_len, 117,
         "run with ONNX_GENAI_CUDA_KV_MAX_LEN=117"
     );
     let reached_projection = Arc::new(AtomicBool::new(false));
@@ -2647,7 +2591,7 @@ fn original_windowed_cuda_checks_loaded_capacity_before_projection() -> anyhow::
         "{error:#}"
     );
     assert!(engine.native_sessions.is_empty());
-    assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
+    assert_eq!(engine.native_cuda_debug_stats().as_ref(), Some(&before));
 
     let small_png =
         include_bytes!("../../../nxrt-preprocess/tests/fixtures/clip_pillow/downsample.png");
@@ -2662,7 +2606,7 @@ fn original_windowed_cuda_checks_loaded_capacity_before_projection() -> anyhow::
     );
     assert_eq!(engine.native_sessions.len(), 1);
     assert!(engine.native_sessions.contains_key(&owner));
-    assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
+    assert_eq!(engine.native_cuda_debug_stats().as_ref(), Some(&before));
     engine.close_session(owner)?;
 
     let draft = GenerateOptions {
@@ -2680,7 +2624,7 @@ fn original_windowed_cuda_checks_loaded_capacity_before_projection() -> anyhow::
         "{error:#}"
     );
     assert!(engine.native_sessions.is_empty());
-    assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
+    assert_eq!(engine.native_cuda_debug_stats().as_ref(), Some(&before));
     assert!(!reached_projection.load(Ordering::SeqCst));
 
     let frame = small()?;
@@ -2699,7 +2643,7 @@ fn original_windowed_cuda_checks_loaded_capacity_before_projection() -> anyhow::
     assert_eq!(result.token_ids.len(), 1);
     assert_eq!(result.retained_cache_tokens, 0);
     assert!(engine.native_sessions.is_empty());
-    assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
+    assert_eq!(engine.native_cuda_debug_stats().unwrap().logical_len, 0);
     eprintln!(
         "hard CUDA limit 117 refused 118 before projection; healthy {rows}-row retry on same Engine"
     );
@@ -2715,8 +2659,30 @@ fn original_windowed_cuda_loaded_limit_caps_generation() -> anyhow::Result<()> {
     let prepared =
         Engine::prepare_model_source(&decoder, &policy, None, ModelLoadControl::uncancelled())?;
     let mut engine = Engine::from_prepared(Arc::clone(&prepared), policy)?;
-    let hard_max = assert_configured_windowed_decoder(&engine)?;
-    assert_eq!(hard_max, 50, "run with ONNX_GENAI_CUDA_KV_MAX_LEN=50");
+    let native = engine
+        .native_session
+        .as_ref()
+        .context("missing governed CUDA decoder")?;
+    assert!(native.commits_on_demand());
+    assert!(!native.supports_past_snapshots());
+    assert_eq!(
+        native.inference_session().device_id(),
+        nxrt_ir::DeviceId::cuda(0)
+    );
+    assert!(
+        native
+            .inference_session()
+            .heterogeneous_placement_report()
+            .is_none()
+    );
+    let before = engine
+        .native_cuda_debug_stats()
+        .context("missing loaded CUDA capacity")?;
+    assert_eq!(
+        before.hard_max_len, 50,
+        "run with ONNX_GENAI_CUDA_KV_MAX_LEN=50"
+    );
+    assert!(!before.graph.enabled);
 
     let image =
         include_bytes!("../../../nxrt-preprocess/tests/fixtures/clip_pillow/downsample.png");
@@ -2738,16 +2704,18 @@ fn original_windowed_cuda_loaded_limit_caps_generation() -> anyhow::Result<()> {
         .as_ref()
         .context("missing native generation timings")?
         .prompt_tokens;
-    let rows = engine.native_session.as_ref().unwrap().current_len();
+    let after = engine
+        .native_cuda_debug_stats()
+        .context("missing final CUDA state")?;
     eprintln!(
         "Omni loaded generation limit: hard_rows={} prompt_rows={prompt_rows} requested_new=2 tokens={:?} finish={:?} scheduler_cap={:?} prefix_hit={} retained={} logical_rows={} owners={}",
-        hard_max,
+        before.hard_max_len,
         result.token_ids,
         result.finish_reason,
         result.budget_cap,
         result.prefix_cache_hit_len,
         result.retained_cache_tokens,
-        rows,
+        after.logical_len,
         engine.native_sessions.len(),
     );
     assert_eq!(prompt_rows, 49);
@@ -2761,7 +2729,11 @@ fn original_windowed_cuda_loaded_limit_caps_generation() -> anyhow::Result<()> {
     assert!(engine.native_sessions.is_empty());
     assert!(engine.native_active_session.is_none());
     assert!(engine.native_default_session.is_none());
-    assert_eq!(rows, 0);
+    assert_eq!(after.logical_len, 0);
+    assert_eq!(after.graph.captures, 0);
+    assert_eq!(after.graph.replays, 0);
+    assert_eq!(after.graph.fallbacks, 0);
+    assert_eq!(after.kv_transfers.host_download_bytes, 0);
     assert_eq!(result.finish_reason, crate::FinishReason::Length);
     Ok(())
 }

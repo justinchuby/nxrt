@@ -92,16 +92,14 @@ pub use nxrt_loader::{
 };
 pub use plugin_provider::PluginExecutionProvider;
 pub mod plugin_interop {
-    //! Low-level native execution-provider plugin ABI and Device I/O interop.
+    //! Low-level native execution-provider plugin ABI and host-staging interop.
     pub use crate::plugin_provider::ExternalDeviceInvocation;
-    pub use nxrt_ep_api::abi::cuda_plugin::{CudaPluginBuffer, CudaPluginFactoryHandle};
     pub use nxrt_ep_api::abi::{
-        CapturedDeviceInvocation, HostPluginPlacement, NativePluginProfile, NativePluginSpec,
-        PluginDeviceAlias, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
-        PluginDeviceInput, PluginDeviceOutput, PluginDeviceOutputBuffer, PluginDeviceTensor,
-        PluginOutputDisposition, PreparedDeviceInvocation, StrictDevicePluginSpec,
-        is_plugin_fused_node, plugin_host_kv_tail_rows, plugin_host_retained_kv_tail_rows,
-        plugin_shape_graph, plugin_supports_host_alias,
+        HostPluginPlacement, NativePluginProfile, NativePluginSpec, PluginDeviceEnumeration,
+        PluginDeviceFactory, PluginDeviceGeometry, PluginDeviceInput, PluginDeviceOutput,
+        PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation,
+        StrictDevicePluginSpec, is_plugin_fused_node, plugin_host_kv_tail_rows,
+        plugin_host_retained_kv_tail_rows, plugin_shape_graph, plugin_supports_host_alias,
     };
     #[cfg(feature = "staged-kv-tail-test-probe")]
     pub use nxrt_ep_api::abi::{
@@ -1994,25 +1992,9 @@ pub fn load_cuda_plugin_provider(
 fn cuda_execution_provider(
     index: u32,
 ) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
-    let cpu = session_build::auto_detect_cpu_ep()?;
-    Ok(load_cuda_device_provider(index, None, None, cpu)?)
-}
-
-/// Open the default Native CUDA path as one strict Device plugin. An explicit
-/// CUDA request is never retried on the CPU and does not select staged
-/// partitions. The caller may use the resulting provider's resident API.
-pub fn load_cuda_device_provider(
-    ordinal: u32,
-    policy: Option<nxrt_ep_api::offload::DeviceOffloadPolicy>,
-    memory: Option<nxrt_ep_api::abi::GovernedDeviceMemory>,
-    cpu: std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>,
-) -> Result<std::sync::Arc<PluginExecutionProvider>> {
-    use plugin_interop::{CudaPluginFactoryHandle, PluginDeviceGeometry, StrictDevicePluginSpec};
-    let factory = CudaPluginFactoryHandle::open(ordinal, policy, memory)?;
-    let spec = StrictDevicePluginSpec::from_cuda_factory(factory, PluginDeviceGeometry::Automatic)?;
-    Ok(std::sync::Arc::new(PluginExecutionProvider::new(
-        spec, cpu,
-    )?))
+    let mut ep = nxrt_ep_cuda::CudaExecutionProvider::new(index)?;
+    nxrt_ep_api::ExecutionProvider::initialize(&mut ep, &Default::default())?;
+    Ok(std::sync::Arc::new(ep))
 }
 
 #[cfg(not(feature = "cuda"))]

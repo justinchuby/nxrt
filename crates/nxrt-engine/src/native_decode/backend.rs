@@ -80,7 +80,21 @@ impl DecodeBackend for NativeDecodeSession {
             let past_len = self.current_len;
             token = self.decode_argmax_forward(slice, past_len)?;
             offset += chunk_len;
-            self.report_text_prefill_chunk(offset, token_ids.len())?;
+            if offset < token_ids.len()
+                && let Some(scope) = self.prefill_progress.as_ref()
+            {
+                scope
+                    .control
+                    .check(crate::GenerationBoundary::AfterDecoderForward)?;
+                scope
+                    .control
+                    .report_prompt_progress(crate::pipeline::PromptProgress {
+                        total: scope.total,
+                        cache: scope.cache,
+                        processed: (scope.base_processed + offset).min(scope.total),
+                        elapsed: scope.base_elapsed + scope.started.elapsed(),
+                    })?;
+            }
         }
         Ok(token)
     }
@@ -282,10 +296,16 @@ impl NativeDecodeSession {
     /// session, before any physical padding. None means one unsplit forward.
     /// A separately routed prefill worker has its own chunk plan.
     pub fn next_token_chunks(&self, token_ids: &[TokenId], past_len: usize) -> Option<Vec<usize>> {
-        self.plan_text_prefill_chunks(
+        prefill_chunk_plan_with_interactive_cap(
+            self.prefill_chunk_size,
+            self.interactive_prefill_chunk_cap,
+            self.has_plugin_fused,
+            self.has_sparse_indexed_attention,
+            self.supports_padded_prefill_buckets(),
+            false,
+            self.fixed_attention_context,
             past_len,
             token_ids.len(),
-            self.supports_padded_prefill_buckets(),
         )
     }
 
@@ -593,13 +613,6 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
             ));
         }
         // These new conversion owners remain private across every shape/forward error.
-        if let Some(candidate) = &mut self.resident {
-            return self.session.resident_workflow_logits(
-                candidate,
-                &self.state.pending_tokens,
-                &tensors.0,
-            );
-        }
         self.session
             .decode_next_logits_with_step_inputs(
                 &self.state.pending_tokens,

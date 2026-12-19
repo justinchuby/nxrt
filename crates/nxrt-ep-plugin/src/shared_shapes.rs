@@ -119,9 +119,6 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
     if opset == 1 && nxrt_ir::attention_vjp::AttentionVjp::from_node(node).is_some() {
         return Some(&[]);
     }
-    if node.domain() == nxrt_ir::RUNTIME_DOMAIN && opset == 1 && op == "KvCacheCapacityAppend" {
-        return Some(&[]);
-    }
     if node.domain() == nxrt_ir::gguf_functions::DOMAIN
         && opset == 1
         && node

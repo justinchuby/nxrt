@@ -184,7 +184,6 @@ pub use weight_paging::{
     weight_paging_key_trace, zero_copy_hybrid_from_env,
 };
 
-pub use kernels::device_argmax::device_argmax_binding_bytes;
 pub use nxrt_ep_api::RawDeviceAllocationSiteStats as CudaRawAllocationSiteStats;
 pub use nxrt_ep_api::offload::device_argmax_scratch_words;
 pub use runtime::{CudaAllocationCounts, CudaGraphExecutionCounts, CudaRuntime};

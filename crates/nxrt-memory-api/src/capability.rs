@@ -57,17 +57,6 @@ pub trait VirtualBacking: Send + Sync + Debug {
         ranges: &[AllocationCommitRange],
     ) -> Result<u64, MemoryError>;
 
-    /// Certify that this allocation owns live backing for the entire range.
-    /// An estimate of additional physical bytes cannot prove this: another
-    /// allocation may currently keep a shared granule mapped.
-    fn validate_committed_range(&self, range: AllocationCommitRange) -> Result<(), MemoryError> {
-        Err(MemoryError::InvalidRequest {
-            tier: "device",
-            requested: range.bytes as u64,
-            reason: "this virtual allocator cannot certify mapped ranges; use a device allocator with exact range validation",
-        })
-    }
-
     fn mapped_bytes_for_allocation(&self, bytes: usize, align: usize) -> Result<u64, MemoryError>;
 
     /// Release physical backing while retaining the virtual allocation.

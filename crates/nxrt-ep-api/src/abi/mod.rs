@@ -36,7 +36,6 @@ pub mod input_backing;
 mod memory_info;
 pub mod model_function;
 pub mod native_arena;
-pub mod native_mapped_checkout;
 mod native_spec;
 mod output_allocation;
 pub mod resources;
@@ -75,8 +74,7 @@ pub mod shared_tensor;
 mod weights;
 
 pub use device::{
-    CapturedDeviceInvocation, PluginDeviceAlias, PluginDeviceInput, PluginDeviceOutput,
-    PluginDeviceOutputBuffer, PluginDeviceTensor, PluginOutputDisposition,
+    PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor, PluginOutputDisposition,
 };
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 pub use partition_artifact::{
@@ -449,7 +447,7 @@ pub struct PluginLibrary {
     execution: PluginExecution,
     empty_device_enumeration: bool,
     governed_device: Option<GovernedDeviceMemory>,
-    attached_cuda_factory: Option<cuda_plugin::CudaPluginFactoryHandle>,
+    native_compile_only: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -514,7 +512,7 @@ impl PluginLibrary {
             execution: PluginExecution::Host,
             empty_device_enumeration: false,
             governed_device: None,
-            attached_cuda_factory: None,
+            native_compile_only: false,
         })
     }
 
@@ -549,8 +547,7 @@ impl PluginLibrary {
 
     /// Opt in to opaque device I/O for a complete, stateless partition.
     /// Ordinary compilation requires static shapes.
-    /// Ordinary Host I/O is staged synchronously without CPU fallback. The
-    /// resident API requires a separate compiled-plan proof for Device aliases.
+    /// Host I/O is staged synchronously; there is no CPU fallback or device aliasing.
     /// Immutable dense initializers are available in Compile, not Compute.
     ///
     /// # Safety
@@ -1046,33 +1043,6 @@ impl PluginExecutionPlan {
         Ok((claims.remove(0), kernel))
     }
 
-    fn compile_cuda_device_graph(
-        graph: &Graph,
-        initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
-        factory: &cuda_plugin::CudaPluginFactoryHandle,
-        cpu: Arc<dyn ExecutionProvider>,
-    ) -> Result<(SubgraphClaim, PluginCompiledKernel)> {
-        let symbolic_boundary = device::has_symbolic_boundary(graph);
-        let library = factory.attached_library();
-        let (mut claims, plan) = Self::compile_checked(
-            graph,
-            initializer_resolver,
-            &library,
-            None,
-            format!("cuda:{}", factory.device_id().index),
-            cpu,
-            PluginClaimRequirement::CompleteTensorBody,
-            symbolic_boundary,
-            None,
-        )?;
-        let kernel = plan.kernel(0).ok_or_else(|| {
-            device::kernel_error(
-                "complete CUDA graph produced no kernel; check the plugin's Compile callback",
-            )
-        })?;
-        Ok((claims.remove(0), kernel))
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn compile_checked(
         graph: &Graph,
@@ -1396,7 +1366,6 @@ impl PluginExecutionPlan {
                 states: Mutex::new(HashMap::new()),
                 index,
                 calls: AtomicU64::new(0),
-                capture_live: Default::default(),
                 device_label: Arc::clone(&device_label),
                 dynamic_output_dtypes: output_allocations[index].clone(),
                 device_contract: contract.cloned(),

@@ -76,11 +76,6 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
-mod native_cold_pool;
-pub use native_cold_pool::{
-    ColdBatchInput, ColdBatchOutcome, ColdHandle, ColdPoolOutcome, ColdRelease, NativeColdCudaPool,
-};
-
 use cudarc::driver::sys as cu;
 use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
 use nxrt_memory_governor::{
@@ -685,6 +680,7 @@ impl CudaVirtualBacking {
         self.bind("committing CUDA memory")
             .map_err(CommitFailure::clean)?;
         if let Some(pool) = &self.pool {
+            let granularity = pool.granularity;
             let count = offsets.len();
             let mut checkouts = Vec::with_capacity(count);
             let mut additional_owned = 0_u64;
@@ -708,7 +704,51 @@ impl CudaVirtualBacking {
                 additional_owned = additional_owned.saturating_add(created_bytes);
             }
 
-            self.map_pooled_checkouts(reservation, pool, offsets, &checkouts)?;
+            let mut mapped: Vec<(MappedBlock, CheckedOutHandle)> = Vec::with_capacity(count);
+            for (index, &granule_offset) in offsets.iter().enumerate() {
+                let checkout = checkouts[index];
+                let handle = checkout.handle;
+                let address = reservation.base + granule_offset as u64;
+                if let Err(error) = Self::check("cuMemMap", unsafe {
+                    cu::cuMemMap(address, granularity, 0, handle, 0)
+                }) {
+                    let mut failure = CommitFailure::clean(error);
+                    rollback_pooled_checkouts(
+                        pool,
+                        &offsets[index..],
+                        &checkouts[index..],
+                        &mut failure.residual_unmapped,
+                    );
+                    rollback_pooled_maps(reservation, pool, &mut mapped, &mut failure);
+                    return Err(failure);
+                }
+                pool.note_mapped();
+                mapped.push((
+                    MappedBlock::new(granule_offset, granularity, handle),
+                    checkout,
+                ));
+
+                let mut access: cu::CUmemAccessDesc = unsafe { std::mem::zeroed() };
+                access.location.type_ = cu::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
+                access.location.id = self.device_ordinal;
+                access.flags = cu::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                if let Err(error) = Self::check("cuMemSetAccess", unsafe {
+                    cu::cuMemSetAccess(address, granularity, &access, 1)
+                }) {
+                    let mut failure = CommitFailure::clean(error);
+                    rollback_pooled_checkouts(
+                        pool,
+                        &offsets[index + 1..],
+                        &checkouts[index + 1..],
+                        &mut failure.residual_unmapped,
+                    );
+                    rollback_pooled_maps(reservation, pool, &mut mapped, &mut failure);
+                    return Err(failure);
+                }
+            }
+            reservation
+                .blocks
+                .extend(mapped.into_iter().map(|(block, _)| block));
             return Ok(additional_owned);
         }
 
@@ -751,59 +791,6 @@ impl CudaVirtualBacking {
             committed.push(offset);
         }
         Ok(required)
-    }
-
-    fn map_pooled_checkouts(
-        &self,
-        reservation: &mut CudaReservation,
-        pool: &PhysicalHandlePool,
-        offsets: &[usize],
-        checkouts: &[CheckedOutHandle],
-    ) -> Result<(), CommitFailure> {
-        let granularity = pool.granularity;
-        let mut mapped = Vec::with_capacity(offsets.len());
-        for (index, &offset) in offsets.iter().enumerate() {
-            let checkout = checkouts[index];
-            let handle = checkout.handle;
-            let address = reservation.base + offset as u64;
-            if let Err(error) = Self::check("cuMemMap", unsafe {
-                cu::cuMemMap(address, granularity, 0, handle, 0)
-            }) {
-                let mut failure = CommitFailure::clean(error);
-                rollback_pooled_checkouts(
-                    pool,
-                    &offsets[index..],
-                    &checkouts[index..],
-                    &mut failure.residual_unmapped,
-                );
-                rollback_pooled_maps(reservation, pool, &mut mapped, &mut failure);
-                return Err(failure);
-            }
-            pool.note_mapped();
-            mapped.push((MappedBlock::new(offset, granularity, handle), checkout));
-
-            let mut access: cu::CUmemAccessDesc = unsafe { std::mem::zeroed() };
-            access.location.type_ = cu::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
-            access.location.id = self.device_ordinal;
-            access.flags = cu::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-            if let Err(error) = Self::check("cuMemSetAccess", unsafe {
-                cu::cuMemSetAccess(address, granularity, &access, 1)
-            }) {
-                let mut failure = CommitFailure::clean(error);
-                rollback_pooled_checkouts(
-                    pool,
-                    &offsets[index + 1..],
-                    &checkouts[index + 1..],
-                    &mut failure.residual_unmapped,
-                );
-                rollback_pooled_maps(reservation, pool, &mut mapped, &mut failure);
-                return Err(failure);
-            }
-        }
-        reservation
-            .blocks
-            .extend(mapped.into_iter().map(|(block, _)| block));
-        Ok(())
     }
 
     /// Map one granule at `offset` inside `reservation` from a specific
@@ -1685,7 +1672,6 @@ pub struct PhysicalHandlePool {
     granularity: usize,
     authority: MemoryAuthorityId,
     max_retained_bytes: usize,
-    host_funded_cold: bool,
     authority_gate: Arc<RwLock<()>>,
     state: Mutex<PoolState>,
     lease_checkout: Mutex<()>,
@@ -1758,7 +1744,6 @@ impl PhysicalHandlePool {
             granularity,
             authority,
             max_retained_bytes: retained_granules * granularity,
-            host_funded_cold: false,
             authority_gate,
             state: Mutex::new(PoolState {
                 available: Vec::new(),
@@ -1856,7 +1841,6 @@ impl PhysicalHandlePool {
             granularity,
             authority,
             max_retained_bytes: retained_granules * granularity,
-            host_funded_cold: false,
             authority_gate,
             state: Mutex::new(PoolState {
                 available: Vec::new(),
@@ -1919,7 +1903,6 @@ impl PhysicalHandlePool {
             granularity,
             authority,
             max_retained_bytes: (max_retained_bytes / granularity) * granularity,
-            host_funded_cold: false,
             authority_gate: physical_pool_authority_gate(authority),
             state: Mutex::new(PoolState {
                 available: Vec::new(),
@@ -2078,15 +2061,6 @@ impl PhysicalHandlePool {
         max_additional_owned_bytes: u64,
         mut capacity: Option<&mut MappedPhysicalCapacityToken>,
     ) -> Result<(CheckedOutHandle, u64), VirtualMemoryError> {
-        if self.host_funded_cold {
-            return Err(VirtualMemoryError::Os {
-                operation: "checking out CUDA physical memory",
-                reason:
-                    "this pool requires an enrolled Native grant; ordinary acquisition is disabled"
-                        .into(),
-                code: 0,
-            });
-        }
         let operation = self
             .authority_gate
             .read()
@@ -2174,54 +2148,38 @@ impl PhysicalHandlePool {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        match self.create_charged_handle() {
-            Ok(checkout) => Ok((checkout, self.granularity as u64)),
-            Err(error) => {
-                self.refund_lease_growth(capacity, self.granularity as u64);
-                Err(error)
-            }
+        if let Err(error) = self.bind("creating pooled CUDA physical memory") {
+            self.refund_lease_growth(capacity, self.granularity as u64);
+            return Err(error);
         }
-    }
-
-    fn create_charged_handle(&self) -> Result<CheckedOutHandle, VirtualMemoryError> {
-        self.bind("creating pooled CUDA physical memory")?;
         let prop = allocation_prop_for_location(self.location);
         let mut handle: cu::CUmemGenericAllocationHandle = 0;
         let result = unsafe { cu::cuMemCreate(&mut handle, self.granularity, &prop, 0) };
-        CudaVirtualBacking::check("cuMemCreate", result)?;
+        if let Err(error) = CudaVirtualBacking::check("cuMemCreate", result) {
+            self.refund_lease_growth(capacity, self.granularity as u64);
+            return Err(error);
+        }
         self.counters.creates.fetch_add(1, Ordering::Relaxed);
         self.counters
             .total_owned_bytes
             .fetch_add(self.granularity as u64, Ordering::AcqRel);
-        Ok(CheckedOutHandle {
-            handle,
-            created: true,
-        })
-    }
-
-    fn cache_unmapped_cold(&self, handle: cu::CUmemGenericAllocationHandle, was_mapped: bool) {
-        if was_mapped {
-            self.note_unmapped();
-        }
-        self.lock().available.push(handle);
-        self.counters
-            .pooled_unmapped_bytes
-            .fetch_add(self.granularity as u64, Ordering::AcqRel);
+        Ok((
+            CheckedOutHandle {
+                handle,
+                created: true,
+            },
+            self.granularity as u64,
+        ))
     }
 
     // True means disposal could not be proved; this pool still owns the handle.
     fn rollback_checkout(&self, checkout: CheckedOutHandle, was_mapped: bool) -> bool {
         if !checkout.created {
-            if self.host_funded_cold {
-                self.cache_unmapped_cold(checkout.handle, was_mapped);
-                return false;
-            }
             return matches!(
                 self.return_after_unmap(checkout.handle, was_mapped),
                 HandleDisposition::Quarantined(_)
             );
         }
-
         if was_mapped {
             self.counters
                 .mapped_bytes
@@ -2305,9 +2263,6 @@ impl PhysicalHandlePool {
     }
 
     fn shrink_lease_or_defer(&self, bytes: u64) {
-        if self.host_funded_cold {
-            return; // the Native owner settles the host's lease from the release receipt
-        }
         let mut state = self.lock();
         if let Some(lease) = state.lease.as_mut() {
             lease.shrink(bytes);
