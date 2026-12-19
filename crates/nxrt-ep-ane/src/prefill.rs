@@ -234,6 +234,7 @@ pub struct Counters {
     reused_surface_bytes: AtomicUsize,
     paired: AtomicUsize,
     staged_bytes: AtomicUsize,
+    region_staging: std::sync::OnceLock<HashMap<nxrt_ir::NodeId, Arc<AtomicUsize>>>,
     padding_rows: AtomicUsize,
     packed_calls: AtomicUsize,
     host_projections: AtomicUsize,
@@ -280,6 +281,30 @@ impl Counters {
     pub fn staged_bytes(&self) -> usize {
         self.staged_bytes.load(Ordering::Relaxed)
     }
+    /// Opt into per-region copy accounting before the first specialization.
+    /// Bind counters once so dispatch never locks or looks up a node.
+    pub fn track_staging(&self, nodes: impl IntoIterator<Item = nxrt_ir::NodeId>) -> Result<()> {
+        self.region_staging
+            .set(nodes.into_iter().map(|id| (id, Arc::default())).collect())
+            .map_err(|_| {
+                error("ANE staging counters already configured. Use fresh counters per placement")
+            })
+    }
+
+    fn staging_counter(&self, node: nxrt_ir::NodeId) -> Option<Arc<AtomicUsize>> {
+        self.region_staging.get()?.get(&node).cloned()
+    }
+
+    /// Cumulative copied bytes. Untracked regions have no measurement.
+    pub fn region_staged_bytes(&self, node: nxrt_ir::NodeId) -> Option<usize> {
+        Some(
+            self.region_staging
+                .get()?
+                .get(&node)?
+                .load(Ordering::Relaxed),
+        )
+    }
+
     /// Successful dispatches serving two independent single-row callers.
     pub fn paired_dispatches(&self) -> usize {
         self.paired.load(Ordering::Relaxed)
@@ -1194,6 +1219,7 @@ enum Boundary {
     Normalized(norm::Norm),
 }
 struct Projection {
+    region_staging: Option<Arc<AtomicUsize>>,
     layouts: output_heads::Layouts,
     boundary: Boundary,
     post: Option<norm::Post>,
@@ -1550,9 +1576,13 @@ impl Kernel for Projection {
                 || (matches!(self.boundary, Boundary::Attention(_)) && staged_attention.is_none());
             let staged_input = if direct { 0 } else { values };
             if staged_input + staged_output > 0 {
+                let bytes = (staged_input + staged_output) * 4;
                 self.counters
                     .staged_bytes
-                    .fetch_add((staged_input + staged_output) * 4, Ordering::Relaxed);
+                    .fetch_add(bytes, Ordering::Relaxed);
+                if let Some(region) = &self.region_staging {
+                    region.fetch_add(bytes, Ordering::Relaxed);
+                }
             }
             if p.procedure.width > count {
                 self.counters
@@ -1814,6 +1844,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
                     program
                 };
                 return Ok(Box::new(Projection {
+                    region_staging: self.counters.staging_counter(req.node.id()),
                     layouts: output_heads::compile(req.node, shapes)?,
                     post: norm::Post::compile(self.host.as_ref(), req.node, shapes)?,
                     boundary: match norm::Norm::compile(
@@ -1913,6 +1944,24 @@ fn candidate(g: &Graph, n: &Node) -> bool {
 mod tests {
     use super::*;
     use nxrt_ir::{NodeId, ValueId};
+
+    #[test]
+    fn staging_counters_are_opt_in_and_shared_across_specializations() -> Result<()> {
+        let counters = Counters::default();
+        let a = NodeId(7);
+        let b = NodeId(3);
+        assert!(counters.staging_counter(a).is_none());
+        counters.track_staging([a, b])?;
+        let first = counters.staging_counter(a).unwrap();
+        let next = counters.staging_counter(a).unwrap();
+        first.fetch_add(128, Ordering::Relaxed);
+        next.fetch_add(32, Ordering::Relaxed);
+        assert!(counters.track_staging([a]).is_err());
+        assert_eq!(counters.region_staged_bytes(a), Some(160));
+        assert_eq!(counters.region_staged_bytes(b), Some(0));
+        assert_eq!(counters.region_staged_bytes(NodeId(0)), None);
+        Ok(())
+    }
 
     #[test]
     fn only_native_program_resource_denials_are_recoverable() {
@@ -2289,6 +2338,7 @@ mod tests {
                 },
             };
             let mut projection = Projection {
+                region_staging: None,
                 layouts: Default::default(),
                 boundary: Boundary::Plain,
                 post: None,
@@ -2506,6 +2556,7 @@ mod tests {
                 let bank = &banks[index % 2];
                 let shared = &programs[index % 2];
                 let mut kernel = Projection {
+                    region_staging: None,
                     layouts: Default::default(),
                     boundary: Boundary::Plain,
                     post: None,

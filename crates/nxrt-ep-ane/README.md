@@ -1406,6 +1406,31 @@ prompt stay on Drift while longer requests use the alternate during
 peer decode. Check first-token latency separately when setting limits.
 Faster completion of the pair can come at the cost of slower prefill.
 
+To measure the cost of staging under peer contention, add
+`guard_banks` to a weighted search with prefix cuts. For example,
+allow two extra measurements beyond a whole reference, one full guard
+and three cuts with no tile or other variants.
+
+```python
+search.update(guard_cut_probes=3, guard_banks={"probes": 2, "require_unstaged": True},
+              max_candidates=7)
+```
+
+For each cut, `staged_bytes_by_region` reports the optimized node IDs
+and cumulative copied bytes during calibration, including warmup.
+When only some selected regions copied data, the probe can keep those
+regions on Host and remeasure the remaining banks under the same limits.
+It tries the deepest failed cuts first, followed by the shallowest
+feasible cuts. A shorter period of device contention can outweigh
+additional Host work. By default, all candidates compete on the same
+prediction, cost and latency checks. Set `require_unstaged` to reject a guard length
+that copied data during calibration. Independent replay checks this
+constraint again, including on shared prefixes. This constraint can
+leave no feasible plan if the primary misses a hard limit.
+This is an offline search option. Normal serving collects no per-region
+copy statistics. A zero counter covers the measured ANE staging paths
+and says nothing about unrelated copies elsewhere in the application.
+
 To test multiple prefix depths on the same worker, reserve one extra
 search candidate beyond the individual cuts.
 

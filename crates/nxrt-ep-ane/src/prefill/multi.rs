@@ -447,10 +447,12 @@ mod tests {
                 decode: false,
             });
             let counters = Arc::<Counters>::default();
+            counters.track_staging([node.id()])?;
             for rows in [129, 64, 31] {
                 shapes[0] = vec![rows, 64];
                 let region = Region::parse(&node, &shapes).unwrap();
                 let mut kernel = Projection {
+                    region_staging: counters.staging_counter(node.id()),
                     region,
                     shared: shared.clone(),
                     counters: counters.clone(),
@@ -591,6 +593,10 @@ mod tests {
             // Only the plain input and both unbiased outputs are copies.
             // RMS and the narrow bias operate directly on the surfaces.
             assert_eq!(counters.staged_bytes(), 224 * (64 + 64 + 64) * 4);
+            assert_eq!(
+                counters.region_staged_bytes(node.id()),
+                Some(counters.staged_bytes())
+            );
             let guard = shared.programs.lock(false)?;
             let programs = guard.value.as_ref().unwrap();
             for p in programs {
