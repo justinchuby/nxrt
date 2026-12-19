@@ -41,14 +41,15 @@ def lookup(name: str, suffix: str) -> dict | None:
             with urllib.request.urlopen(request, timeout=30) as response:
                 return json.load(response)
         except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                # A missing endpoint, proxy error or HTML 404 is not proof of absence.
-                expected = (f"crate `{name}` does not exist" if suffix == "owners"
-                            else f"crate `{name}` does not have a version `{suffix}`")
-                if json.load(exc).get("errors") == [{"detail": expected}]:
-                    return None
-            if exc.code != 429 and exc.code < 500:
-                raise ReleaseError(f"{name}/{suffix}: unexpected HTTP {exc.code}. Check crates.io.") from exc
+            with exc:
+                if exc.code == 404:
+                    # A missing endpoint, proxy error or HTML 404 is not proof of absence.
+                    expected = (f"crate `{name}` does not exist" if suffix == "owners"
+                                else f"crate `{name}` does not have a version `{suffix}`")
+                    if json.load(exc).get("errors") == [{"detail": expected}]:
+                        return None
+                if exc.code != 429 and exc.code < 500:
+                    raise ReleaseError(f"{name}/{suffix}: unexpected HTTP {exc.code}. Check crates.io.") from exc
         except (TimeoutError, urllib.error.URLError):
             pass
         time.sleep(5 * 2**attempt)
