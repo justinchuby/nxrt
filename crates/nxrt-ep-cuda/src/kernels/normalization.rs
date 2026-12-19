@@ -3950,7 +3950,7 @@ mod tests {
             let inputs = [
                 TensorMetadata::new(dtype, &shape, true),
                 TensorMetadata::new(dtype, &shape, true),
-                scale.clone(),
+                scale,
             ];
             assert_eq!(
                 private_skip_rmsnorm_output_shapes(&inputs).unwrap(),
