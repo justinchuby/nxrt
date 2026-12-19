@@ -662,7 +662,29 @@ impl PreparedDeviceInvocation {
                 "eager caller-owned Device I/O requires resident outputs and no aliases; prepare a separate resident invocation",
             ));
         }
+
         Ok(())
+    }
+
+    /// Bind a fully funded, exclusive mapped output to its exact compute
+    /// factory. A successful fenced `run_into` makes it a resident input;
+    /// this does not treat mapped but uninitialized bytes as readable.
+    pub fn bind_funded_output(
+        &self,
+        slot: usize,
+        pool: &super::native_mapped_checkout::CudaHostFundedColdPool,
+        first_granule: super::native_mapped_checkout::NativeBatchGranuleV1,
+        receipts: &mut Vec<super::native_mapped_checkout::NativeBatchOwner>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PluginDeviceOutputBuffer> {
+        self.require_eager_bindings()?;
+        let shared = &self.kernel.shared;
+        let partition = shared
+            .device_contract
+            .as_ref()
+            .expect("prepared Device invocation")
+            .invocation_partition(extents)?;
+        super::device::bind_funded_output(shared, &partition, slot, pool, first_granule, receipts)
     }
 
     /// Warm once and record a fixed CUDA invocation on this exact compiled

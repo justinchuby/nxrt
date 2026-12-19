@@ -53,6 +53,27 @@ impl NativeColdCudaPool {
     /// # Safety
     /// Same code residency requirement as [`Self::reserve`].
     pub unsafe fn reserve_granules(ordinal: u32, count: usize) -> Result<Self, VirtualMemoryError> {
+        Self::reserve_in_context(ordinal, count, None)
+    }
+
+    /// Reserve the funded backing in the configured consumer's exact context.
+    ///
+    /// # Safety
+    /// Same code residency requirement as [`Self::reserve`].
+    pub unsafe fn reserve_for_compute(
+        context: Arc<CudaContext>,
+        count: usize,
+    ) -> Result<Self, VirtualMemoryError> {
+        let ordinal = u32::try_from(context.ordinal())
+            .map_err(|error| bootstrap_error(format!("invalid CUDA context device: {error}")))?;
+        Self::reserve_in_context(ordinal, count, Some(context))
+    }
+
+    fn reserve_in_context(
+        ordinal: u32,
+        count: usize,
+        context: Option<Arc<CudaContext>>,
+    ) -> Result<Self, VirtualMemoryError> {
         if !(1..=nxrt_memory_governor::MAX_MAPPED_BATCH_GRANULES).contains(&count) {
             return Err(bootstrap_error("invalid bounded CUDA granule count".into()));
         }
@@ -65,8 +86,12 @@ impl NativeColdCudaPool {
         })?;
         CudaVirtualBacking::check("cuInit", unsafe { cu::cuInit(0) })?;
         let _restore = preserve_current()?;
-        let context = CudaContext::new(ordinal as usize)
-            .map_err(|error| bootstrap_error(format!("could not open CUDA context: {error}")))?;
+        let context = match context {
+            Some(context) => context,
+            None => CudaContext::new(ordinal as usize).map_err(|error| {
+                bootstrap_error(format!("could not open CUDA context: {error}"))
+            })?,
+        };
         let context_identity = physical_pool_context_identity(&context).map_err(bootstrap_error)?;
         let granularity = allocation_granularity(device_ordinal);
         let pool = Arc::new(PhysicalHandlePool {
@@ -122,6 +147,39 @@ impl NativeColdCudaPool {
 
     pub fn accepts_batch(&self) -> bool {
         self.state != State::Unknown
+    }
+
+    /// # Safety
+    /// The caller pins the exact live mapped handles and hides this address
+    /// behind a scoped compute binding.
+    pub unsafe fn mapped_address(
+        &self,
+        offset: usize,
+        bytes: usize,
+    ) -> Option<*mut std::ffi::c_void> {
+        let backing = self.backing.as_ref()?;
+        let reservation = &backing.reservation;
+        let end = offset.checked_add(bytes)?;
+        if self.state == State::Unknown
+            || reservation.unknown_commit
+            || end > reservation.len
+            || bytes == 0
+        {
+            return None;
+        }
+        let granule = backing.backing.granularity();
+        if (offset / granule..end.div_ceil(granule)).any(|index| {
+            !reservation
+                .blocks
+                .iter()
+                .any(|block| block.offset == index * granule)
+        }) {
+            return None;
+        }
+        let address = usize::try_from(reservation.base)
+            .ok()?
+            .checked_add(offset)?;
+        Some(std::ptr::without_provenance_mut(address))
     }
 
     /// # Safety

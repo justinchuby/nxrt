@@ -650,6 +650,7 @@ unsafe fn create_factories(
                             holds_host_reservation,
                             owned_capture_active,
                             capture_runtime,
+                            capture_admission: Default::default(),
                             live_buffers: std::sync::Arc::new(std::sync::Mutex::new(
                                 std::collections::HashMap::new(),
                             )),
@@ -930,6 +931,7 @@ impl Drop for HostBindingReservation {
 struct RegisteredFactory {
     ep: SharedEpHandle,
     capture_runtime: std::sync::Arc<nxrt_ep_cuda::runtime::CudaRuntime>,
+    capture_admission: std::sync::Arc<std::sync::Mutex<()>>,
     /// Owning host's `*const OrtApi` stored as `usize` so statuses are allocated
     /// by the exact host that created this factory.
     api: usize,
@@ -1908,6 +1910,9 @@ mod cuda_ext_hooks {
         previous: Option<DeviceGraphToken>,
         kernels: &[&dyn nxrt_ep_api::Kernel],
     ) -> Result<DeviceGraphToken, String> {
+        let _admission = reg.capture_admission.try_lock().map_err(|_| {
+            "CUDA graph capture admission is busy; retry after the funded eager submission finishes".to_owned()
+        })?;
         let ep = reg.ep.lock().map_err(|_| "CUDA plugin EP mutex poisoned")?;
         let mut pins = reg
             .graph_pins

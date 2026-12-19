@@ -65,6 +65,10 @@ impl GovernedDeviceMemory {
     pub(super) fn ordinal(&self) -> u32 {
         self.0.ordinal
     }
+
+    pub(super) fn authority_id(&self) -> MemoryAuthorityId {
+        self.0.governor.authority_id(Tier::Device)
+    }
 }
 
 /// Borrowed during factory creation. Producers copy the callback table and

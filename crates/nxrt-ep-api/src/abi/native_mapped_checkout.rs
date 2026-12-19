@@ -9,6 +9,8 @@ use nxrt_memory_governor::{
 };
 use std::{ffi::c_void, mem::size_of, sync::Arc};
 mod batch;
+#[cfg(test)]
+pub(super) use batch::tests::DenseFixture;
 pub use batch::{
     BATCH_CACHE_REFUSED_UNCHANGED, BATCH_RELEASE_RETAINED_UNMAPPED, MAX_MAPPED_BATCH_GRANULES,
     NativeBatchCompletionV1, NativeBatchGranuleV1, NativeBatchItemV1, NativeBatchOwner,
@@ -66,6 +68,8 @@ pub struct CudaColdPoolBootstrapV1 {
     pub request: NativeMappedRequestV1,
     /// Requested and accepted virtual extent in physical granules.
     pub granules: usize,
+    /// Optional configured compute factory. Borrowed for creation only.
+    pub compute_factory: *mut nxrt_ort_sys::OrtEpFactory,
 }
 
 impl CudaColdPoolBootstrapV1 {
@@ -77,6 +81,7 @@ impl CudaColdPoolBootstrapV1 {
             scope: NativeMappedScopeV1::default(),
             request: NativeMappedRequestV1::default(),
             granules: 1,
+            compute_factory: std::ptr::null_mut(),
         }
     }
 }
@@ -88,6 +93,9 @@ pub type ReleaseCudaColdPoolV1 = unsafe extern "C" fn(*mut c_void, *const Native
 
 mod cuda_cold_pool;
 pub use cuda_cold_pool::CudaHostFundedColdPool;
+mod dense;
+pub(super) use dense::DenseOwner;
+pub use dense::{NativeDensePinV1, NativeDenseRequestV1, NativeDenseTask, NativeDenseV1};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -152,6 +160,7 @@ pub struct NativeMappedCheckoutApiV1 {
     /// Optional bounded-batch slots in this unshipped Native table. Ordinary
     /// V1 and ORT tables do not carry these slots.
     pub batch: NativeBatchV1,
+    pub dense: NativeDenseV1,
 }
 
 impl NativeMappedCheckoutApiV1 {
@@ -167,6 +176,7 @@ impl NativeMappedCheckoutApiV1 {
             unpin: None,
             dispose: None,
             batch: NativeBatchV1::default(),
+            dense: NativeDenseV1::default(),
         }
     }
 }
@@ -186,7 +196,11 @@ struct Binding {
     dispose: Dispose,
     pool: Arc<RegisteredMappedPool>,
     batch: NativeBatchV1,
+    dense: NativeDenseV1,
     batch_owners: std::sync::Mutex<batch::BatchOwners>,
+    released_dense: std::sync::Mutex<Vec<u64>>,
+    dense_retry_queued: std::sync::atomic::AtomicBool,
+    dense_unproved: std::sync::atomic::AtomicBool,
     last_claimed_batch: std::sync::atomic::AtomicU64,
     batch_operation: std::sync::Mutex<()>,
 }
@@ -240,10 +254,13 @@ impl NativeMappedCheckout {
                 "version, table size, or exact enrolled scope did not match",
             ));
         }
-        if !table.batch.is_valid() {
+        if !table.batch.is_valid()
+            || !table.dense.is_valid()
+            || (table.dense.pin.is_some() && table.batch.snapshot.is_none())
+        {
             return Err(failure(
                 "negotiate",
-                "the optional batch slots must be supplied together",
+                "supply complete optional batch and dense tables; dense ownership requires bounded batches",
             ));
         }
         let (Some(snapshot), Some(claim), Some(run), Some(unpin), Some(dispose)) = (
@@ -269,7 +286,11 @@ impl NativeMappedCheckout {
             dispose,
             pool,
             batch: table.batch,
+            dense: table.dense,
             batch_owners: Default::default(),
+            released_dense: Default::default(),
+            dense_retry_queued: Default::default(),
+            dense_unproved: Default::default(),
             last_claimed_batch: Default::default(),
             batch_operation: Default::default(),
         }))))

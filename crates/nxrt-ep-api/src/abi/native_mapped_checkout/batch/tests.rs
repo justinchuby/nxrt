@@ -36,13 +36,33 @@ struct State {
     bad_budget: bool,
     replay: bool,
     used_at_run: u64,
+    dense_consumer: usize,
+    dense_pins: Vec<u64>,
+    dense_calls: usize,
+    capturing: bool,
+    deferred_dense: Vec<DeferredDense>,
+    pause_dispose: Option<(
+        std::thread::ThreadId,
+        Arc<std::sync::Barrier>,
+        Arc<std::sync::Barrier>,
+    )>,
 }
+
+#[derive(Debug)]
+struct DeferredDense(*mut c_void, NativeDenseTask);
+// SAFETY: the provider owns the one-shot task, whose host context is Send.
+unsafe impl Send for DeferredDense {}
 
 #[derive(Debug)]
 struct Fake {
     state: Mutex<State>,
     ledger: Arc<LedgerGovernor>,
+    payload: std::cell::UnsafeCell<[u64; 2]>,
 }
+
+// SAFETY: test Compute runs on one thread while the fake pins its payload.
+// All other callback access is to the independently synchronized state.
+unsafe impl Sync for Fake {}
 
 impl Fake {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -173,16 +193,95 @@ unsafe extern "C" fn cache(_: *mut c_void, owner: u64, replacement: *mut u64) ->
     0
 }
 
-unsafe extern "C" fn dispose(context: *mut c_void, _: u64) -> i32 {
+unsafe extern "C" fn dispose(context: *mut c_void, owner: u64) -> i32 {
     let fake = unsafe { &*context.cast::<Fake>() };
     let state = fake.lock();
-    if state.release_retained_unmapped {
+    let pause = state
+        .pause_dispose
+        .as_ref()
+        .filter(|(thread, _, _)| *thread == std::thread::current().id())
+        .cloned();
+    let status = if state.release_retained_unmapped {
         BATCH_RELEASE_RETAINED_UNMAPPED
-    } else if state.release_pending {
+    } else if state.release_pending || state.dense_pins.contains(&owner) {
         OWNER_RELEASE_PENDING
     } else {
         0
+    };
+    drop(state);
+    if let Some((_, entered, resume)) = pause {
+        entered.wait();
+        resume.wait();
     }
+    status
+}
+
+unsafe extern "C" fn pin_dense(
+    context: *mut c_void,
+    factory: *mut nxrt_ort_sys::OrtEpFactory,
+    request: *const NativeDenseRequestV1,
+    receipts: *const u64,
+    count: usize,
+    out: *mut NativeDensePinV1,
+) -> i32 {
+    let fake = unsafe { &*context.cast::<Fake>() };
+    let request = unsafe { *request };
+    let receipts = unsafe { slice::from_raw_parts(receipts, count) };
+    let mut state = fake.lock();
+    state.dense_calls += 1;
+    if factory.addr() != state.dense_consumer
+        || request.scope != SCOPE
+        || request.offset != 0
+        || request.bytes != 4
+        || receipts != [1]
+        || !state.dense_pins.is_empty()
+    {
+        return -1;
+    }
+    state.dense_pins.extend(receipts);
+    unsafe {
+        out.write(NativeDensePinV1 {
+            token: 11,
+            address: fake.payload.get().cast(),
+        })
+    };
+    0
+}
+
+unsafe extern "C" fn unpin_dense(context: *mut c_void, token: u64) {
+    let fake = unsafe { &*context.cast::<Fake>() };
+    if token == 11 {
+        fake.lock().dense_pins.clear();
+    }
+}
+
+unsafe extern "C" fn execute_dense(
+    context: *mut c_void,
+    data: *mut c_void,
+    task: NativeDenseTask,
+) -> i32 {
+    let fake = unsafe { &*context.cast::<Fake>() };
+    if fake.lock().capturing {
+        return -1;
+    }
+    unsafe { task(data) };
+    0
+}
+
+unsafe extern "C" fn retire_dense(
+    context: *mut c_void,
+    data: *mut c_void,
+    task: NativeDenseTask,
+) -> i32 {
+    let fake = unsafe { &*context.cast::<Fake>() };
+    let mut state = fake.lock();
+    if state.capturing {
+        state.deferred_dense.push(DeferredDense(data, task));
+    } else {
+        drop(state);
+        unsafe { task(data) };
+    }
+    0
 }
 
 unsafe extern "C" fn unpin(context: *mut c_void, pin: u64) {
@@ -223,6 +322,12 @@ unsafe extern "C" fn query(context: *mut c_void, out: *mut NativeMappedCheckoutA
                 run: Some(cold_run),
                 unpin: Some(unpin),
                 dispose: Some(dispose),
+                dense: NativeDenseV1 {
+                    pin: Some(pin_dense),
+                    unpin: Some(unpin_dense),
+                    with_execution: Some(execute_dense),
+                    retire: Some(retire_dense),
+                },
                 batch: NativeBatchV1 {
                     snapshot: Some(snapshot),
                     claim: Some(claim),
@@ -271,6 +376,7 @@ fn setup(step: Step) -> (Arc<Fake>, Arc<RegisteredMappedPool>, NativeMappedCheck
     );
     let fake = Arc::new(Fake {
         ledger,
+        payload: std::cell::UnsafeCell::new([u64::MAX; 2]),
         state: Mutex::new(State {
             step,
             nonce: 0,
@@ -283,6 +389,12 @@ fn setup(step: Step) -> (Arc<Fake>, Arc<RegisteredMappedPool>, NativeMappedCheck
             bad_budget: false,
             replay: false,
             used_at_run: 0,
+            dense_consumer: 0,
+            dense_pins: Vec::new(),
+            dense_calls: 0,
+            capturing: false,
+            deferred_dense: Vec::new(),
+            pause_dispose: None,
         }),
     });
     let transport = unsafe {
@@ -297,6 +409,254 @@ fn setup(step: Step) -> (Arc<Fake>, Arc<RegisteredMappedPool>, NativeMappedCheck
     .unwrap()
     .unwrap();
     (fake, pool, transport)
+}
+
+pub(in crate::abi) struct DenseFixture {
+    fake: Arc<Fake>,
+    pub transport: NativeMappedCheckout,
+}
+
+impl DenseFixture {
+    pub(in crate::abi) fn new(
+        consumer: *mut nxrt_ort_sys::OrtEpFactory,
+    ) -> (Self, NativeBatchGranuleV1, Vec<NativeBatchOwner>) {
+        let (fake, _, transport) = setup(Step::First);
+        fake.lock().dense_consumer = consumer.addr();
+        let first = granule(0);
+        let allocation = transport.checkout_batch(&[first]).unwrap();
+        assert!(allocation.published);
+        (
+            Self { fake, transport },
+            first,
+            allocation.owners.into_iter().map(Option::unwrap).collect(),
+        )
+    }
+
+    pub(in crate::abi) fn ownership(&self) -> (usize, u64) {
+        (
+            self.fake.lock().dense_pins.len(),
+            self.fake.ledger.used(Tier::Device),
+        )
+    }
+
+    pub(in crate::abi) fn set_capturing(&self, capturing: bool) {
+        self.fake.lock().capturing = capturing;
+    }
+}
+
+#[test]
+fn native_dense_requires_exact_receipts_and_retries_deferred_disposal() {
+    let mut consumer = nxrt_ort_sys::OrtEpFactory::default();
+    let mut foreign = nxrt_ort_sys::OrtEpFactory::default();
+    let consumer = &raw mut consumer;
+    let (fixture, first, mut owners) = DenseFixture::new(consumer);
+    let transport = &fixture.transport;
+    let (other, _, mut foreign_owners) = DenseFixture::new(consumer);
+    let mut stale = first;
+    stale.generation += 1;
+    assert!(
+        transport
+            .acquire_dense(consumer, stale, 4, 4, &mut owners)
+            .is_err()
+    );
+    assert!(
+        transport
+            .acquire_dense(consumer, first, 9, 4, &mut owners)
+            .is_err()
+    );
+    assert!(
+        transport
+            .acquire_dense(consumer, first, 4, 4, &mut foreign_owners)
+            .is_err()
+    );
+    assert_eq!(
+        fixture.fake.lock().dense_calls,
+        0,
+        "reject invalid coverage before calling the provider"
+    );
+    assert!(
+        transport
+            .acquire_dense(&raw mut foreign, first, 4, 4, &mut owners)
+            .is_err()
+    );
+    assert_eq!(owners.len(), 1, "refusal does not consume the real receipt");
+    let (owner, address) = transport
+        .acquire_dense(consumer, first, 4, 4, &mut owners)
+        .unwrap();
+    assert!(owners.is_empty() && !address.is_null());
+    assert_eq!(fixture.ownership(), (1, 8));
+    assert_eq!(
+        unsafe { dispose(transport.0.context, 1) },
+        OWNER_RELEASE_PENDING
+    );
+    fixture.fake.lock().release_pending = true;
+    drop(owner);
+    assert_eq!(fixture.ownership(), (0, 8));
+    assert!(transport.drain_released_dense_backing().is_err());
+    fixture.fake.lock().release_pending = false;
+    wait_until(|| transport.drain_released_dense_backing().is_ok());
+    assert_eq!(fixture.ownership(), (0, 0));
+    assert_eq!(transport.0.pool.mapped_bytes(), 0);
+    assert!(foreign_owners[0].try_dispose().unwrap());
+    assert_eq!(other.ownership(), (0, 0));
+    wait_until(super::super::dense::join_idle_retirement_worker);
+}
+
+#[test]
+fn native_dense_retirement_outlives_both_public_owners() {
+    let mut consumer = nxrt_ort_sys::OrtEpFactory::default();
+    let consumer = &raw mut consumer;
+    let (fixture, first, mut owners) = DenseFixture::new(consumer);
+    let (owner, _) = fixture
+        .transport
+        .acquire_dense(consumer, first, 4, 4, &mut owners)
+        .unwrap();
+    let binding = Arc::downgrade(&fixture.transport.0);
+    let ledger = fixture.fake.ledger.clone();
+    fixture.set_capturing(true);
+    let fake = Arc::downgrade(&fixture.fake);
+    drop(fixture);
+    drop(owner);
+    assert_eq!(ledger.used(Tier::Device), 8);
+    assert!(
+        binding.upgrade().is_some(),
+        "deferred task owns the exact pool"
+    );
+    let provider = fake.upgrade().unwrap();
+    let actions = {
+        let mut state = provider.lock();
+        state.capturing = false;
+        std::mem::take(&mut state.deferred_dense)
+    };
+    assert_eq!(actions.len(), 1);
+    provider.lock().release_pending = true;
+    for DeferredDense(data, task) in actions {
+        unsafe { task(data) };
+    }
+    assert_eq!(ledger.used(Tier::Device), 8);
+    assert!(
+        binding.upgrade().is_some(),
+        "Pending after capture keeps the retry owner"
+    );
+    provider.lock().release_pending = false;
+    wait_until(|| ledger.used(Tier::Device) == 0 && binding.upgrade().is_none());
+    wait_until(super::super::dense::join_idle_retirement_worker);
+}
+
+fn wait_until(ready: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dense disposition did not settle"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn native_dense_retirement_does_not_wait_on_reentered_settlement() {
+    let mut consumer = nxrt_ort_sys::OrtEpFactory::default();
+    let consumer = &raw mut consumer;
+    let (fixture, first, mut owners) = DenseFixture::new(consumer);
+    let (owner, _) = fixture
+        .transport
+        .acquire_dense(consumer, first, 4, 4, &mut owners)
+        .unwrap();
+    let binding = Arc::clone(&fixture.transport.0);
+    let operation = binding.batch_operation.lock().unwrap();
+    // The Native callback runs inline, as it would if a lease settlement
+    // callback dropped another tensor while holding this same operation lock.
+    drop(owner);
+    assert_eq!(fixture.ownership(), (0, 8));
+    drop(operation);
+    wait_until(|| fixture.ownership() == (0, 0));
+    wait_until(super::super::dense::join_idle_retirement_worker);
+}
+
+#[test]
+fn native_dense_execution_contains_a_panicking_panic_destructor() {
+    struct Payload;
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            std::panic!("panic payload destructor crossed the ABI");
+        }
+    }
+    let mut consumer = nxrt_ort_sys::OrtEpFactory::default();
+    let consumer = &raw mut consumer;
+    let (fixture, first, mut owners) = DenseFixture::new(consumer);
+    let (owner, _) = fixture
+        .transport
+        .acquire_dense(consumer, first, 4, 4, &mut owners)
+        .unwrap();
+    let result: Result<()> = owner
+        .execution()
+        .with_execution(|| std::panic::panic_any(Payload));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("borrowed invocation panicked")
+    );
+    drop(owner);
+    assert_eq!(fixture.ownership(), (0, 0));
+}
+
+#[test]
+fn native_dense_worker_keeps_retry_ownership_during_public_drain() {
+    use std::{sync::Barrier, thread};
+    let mut consumer = nxrt_ort_sys::OrtEpFactory::default();
+    let consumer = &raw mut consumer;
+    let (fixture, first, mut owners) = DenseFixture::new(consumer);
+    let (owner, _) = fixture
+        .transport
+        .acquire_dense(consumer, first, 4, 4, &mut owners)
+        .unwrap();
+    let entered = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    let binding = Arc::downgrade(&fixture.transport.0);
+    let ledger = fixture.fake.ledger.clone();
+    let public = NativeMappedCheckout(Arc::clone(&fixture.transport.0));
+    fixture.fake.lock().release_pending = true;
+    drop(owner);
+    let drain = thread::spawn({
+        let fake = fixture.fake.clone();
+        let entered = entered.clone();
+        let resume = resume.clone();
+        move || {
+            fake.lock().pause_dispose = Some((thread::current().id(), entered, resume));
+            let result = loop {
+                let result = public.drain_released_dense_backing();
+                if !matches!(&result, Err(error) if error.to_string().contains("pool operation is busy"))
+                {
+                    break result;
+                }
+                thread::yield_now();
+            };
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("has not proved release")
+            );
+        }
+    });
+    entered.wait();
+    let live = binding.upgrade().unwrap();
+    assert!(
+        live.released_dense.lock().unwrap().is_empty(),
+        "public drain holds the receipt locally"
+    );
+    assert!(live.dense_retry_queued.load(Ordering::Acquire));
+    drop(live);
+    let fake = Arc::downgrade(&fixture.fake);
+    drop(fixture);
+    resume.wait();
+    drain.join().unwrap();
+    assert_eq!(ledger.used(Tier::Device), 8);
+    fake.upgrade().unwrap().lock().release_pending = false;
+    wait_until(|| ledger.used(Tier::Device) == 0 && binding.upgrade().is_none());
+    wait_until(super::super::dense::join_idle_retirement_worker);
 }
 
 #[test]

@@ -1,5 +1,8 @@
 use super::*;
-use crate::abi::code::{NativeCodeImage, NativeCodePin};
+use crate::abi::{
+    code::{NativeCodeImage, NativeCodePin},
+    cuda_plugin::CudaPluginFactoryHandle,
+};
 use nxrt_memory_api::{
     AllocationReleaseOutcome, DeviceAllocator, DeviceKey, MemoryError, MemoryRole,
 };
@@ -120,6 +123,66 @@ impl CudaHostFundedColdPool {
         enable_lending: bool,
         granules: usize,
     ) -> Result<Self> {
+        unsafe {
+            Self::open_scope(
+                path,
+                manager,
+                authority,
+                holder,
+                enable_lending,
+                granules,
+                None,
+            )
+        }
+    }
+
+    /// Create a mapped scope paired with this exact configured compute factory.
+    pub fn open_for_compute(
+        factory: &CudaPluginFactoryHandle,
+        manager: &ProcessMemoryManager,
+        authority: &RegisteredMemoryAuthority,
+        holder: &RegisteredMemoryHolder,
+        granules: usize,
+    ) -> Result<Self> {
+        if granules < 2 {
+            return Err(failure(
+                "open dense backing",
+                "the configured compute scope needs a multi-granule virtual reservation",
+            ));
+        }
+        let (_, library) = factory.factory_parts();
+        match (&library.governed_device, authority.memory_authority_id()) {
+            (Some(memory), Some(registered)) if memory.authority_id() == registered => {}
+            _ => {
+                return Err(failure(
+                    "open dense backing",
+                    "enroll the pool with the same registered Device memory authority used to configure the compute factory",
+                ));
+            }
+        }
+        // The factory already owns a trusted loaded CUDA plugin.
+        unsafe {
+            Self::open_scope(
+                factory.plugin_path(),
+                manager,
+                authority,
+                holder,
+                true,
+                granules,
+                Some(factory),
+            )
+        }
+    }
+
+    unsafe fn open_scope(
+        path: &Path,
+        manager: &ProcessMemoryManager,
+        authority: &RegisteredMemoryAuthority,
+        holder: &RegisteredMemoryHolder,
+        enable_lending: bool,
+        granules: usize,
+        compute: Option<&CudaPluginFactoryHandle>,
+    ) -> Result<Self> {
         if !(1..=nxrt_memory_governor::MAX_MAPPED_BATCH_GRANULES).contains(&granules) {
             return Err(failure(
                 "create CUDA pool",
@@ -136,26 +199,31 @@ impl CudaHostFundedColdPool {
             .validate_mapped_pool_authority(authority, holder)
             .map_err(host_error)?;
         let device = authority.device();
-        let library = unsafe { libloading::Library::new(path) }.map_err(|error| {
-            failure(
-                "open CUDA factory",
-                &format!("cannot load {}: {error}", path.display()),
-            )
-        })?;
+        let image = if let Some(compute) = compute {
+            Arc::clone(&compute.factory_parts().1.image)
+        } else {
+            NativeCodeImage::new(unsafe { libloading::Library::new(path) }.map_err(|error| {
+                failure(
+                    "open CUDA factory",
+                    &format!("cannot load {}: {error}", path.display()),
+                )
+            })?)
+        };
+        let library = image.library();
         // Resolve every required slot before creating the provider context.
         // Never fall back to a governed V1 factory for this explicit route.
         let create =
-            unsafe { load::<CreateCudaColdPoolV1>(&library, CREATE_CUDA_COLD_POOL_SYMBOL) }?;
+            unsafe { load::<CreateCudaColdPoolV1>(library, CREATE_CUDA_COLD_POOL_SYMBOL) }?;
         let enroll =
-            unsafe { load::<EnrollCudaColdPoolV1>(&library, ENROLL_CUDA_COLD_POOL_SYMBOL) }?;
+            unsafe { load::<EnrollCudaColdPoolV1>(library, ENROLL_CUDA_COLD_POOL_SYMBOL) }?;
         let release =
-            unsafe { load::<ReleaseCudaColdPoolV1>(&library, RELEASE_CUDA_COLD_POOL_SYMBOL) }?;
+            unsafe { load::<ReleaseCudaColdPoolV1>(library, RELEASE_CUDA_COLD_POOL_SYMBOL) }?;
         let query = unsafe {
-            load::<QueryNativeMappedCheckoutV1>(&library, NATIVE_MAPPED_CHECKOUT_V1_SYMBOL)
+            load::<QueryNativeMappedCheckoutV1>(library, NATIVE_MAPPED_CHECKOUT_V1_SYMBOL)
         }?;
         // The last cold-factory release may defer VA/context cleanup until a
         // capture drains, so the callback image must remain resident.
-        let code = NativeCodeImage::new(library).retain_for_callback()?;
+        let code = image.retain_for_callback()?;
         static NEXT_ENROLLMENT: AtomicU64 = AtomicU64::new(1);
         let authority_stamp = NEXT_ENROLLMENT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -167,6 +235,10 @@ impl CudaHostFundedColdPool {
             })?;
         let mut bootstrap = CudaColdPoolBootstrapV1::query();
         bootstrap.granules = granules;
+        let compute_factory = compute.map_or(std::ptr::null_mut(), |factory| {
+            factory.factory_parts().0.factory
+        });
+        bootstrap.compute_factory = compute_factory;
         let status = unsafe { create(device.index, authority_stamp, &mut bootstrap) };
         let factory = NonNull::new(bootstrap.factory).map(|handle| {
             Arc::new(Factory {
@@ -191,6 +263,7 @@ impl CudaHostFundedColdPool {
             || bootstrap.request.offset != 0
             || bootstrap.request.bytes == 0
             || bootstrap.granules != granules
+            || bootstrap.compute_factory != compute_factory
         {
             return Err(failure(
                 "reserve CUDA pool",
@@ -241,6 +314,12 @@ impl CudaHostFundedColdPool {
                 "enrolled provider refused the Native checkout protocol",
             )
         })?;
+        if compute.is_some() && checkout.0.dense.pin.is_none() {
+            return Err(failure(
+                "enroll dense backing",
+                "the paired CUDA factory does not support dense ownership; install a compatible Native plugin",
+            ));
+        }
         Ok(Self {
             checkout,
             request: bootstrap.request,
@@ -261,6 +340,16 @@ impl CudaHostFundedColdPool {
 
     pub fn mapped_bytes(&self) -> u64 {
         self.checkout.0.pool.mapped_bytes()
+    }
+
+    pub(in crate::abi) fn transport(&self) -> &NativeMappedCheckout {
+        &self.checkout
+    }
+
+    /// Retry disposal of dropped dense buffers after outstanding pool work or
+    /// capture has finished. An error leaves the original ownership charged.
+    pub fn drain_released_dense_backing(&self) -> Result<()> {
+        self.checkout.drain_released_dense_backing()
     }
 }
 

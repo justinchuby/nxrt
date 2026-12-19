@@ -514,6 +514,10 @@ pub(super) struct DeviceBuffer {
 }
 
 enum DeviceBufferOwner {
+    FundedDense {
+        _backing: super::native_mapped_checkout::DenseOwner,
+        runtime: Arc<PluginRuntime>,
+    },
     Ort(Rc<DeviceAllocator>),
     ConfiguredCuda {
         allocation: Box<CudaPluginBuffer>,
@@ -559,7 +563,7 @@ impl PluginDeviceTensor {
         };
         match &buffer.owner {
             DeviceBufferOwner::ConfiguredCuda { allocation, .. } => Some(allocation.as_ref()),
-            DeviceBufferOwner::Ort(_) => None,
+            DeviceBufferOwner::Ort(_) | DeviceBufferOwner::FundedDense { .. } => None,
         }
     }
 }
@@ -670,7 +674,8 @@ impl DeviceBuffer {
     fn runtime(&self) -> &Arc<PluginRuntime> {
         match &self.owner {
             DeviceBufferOwner::Ort(allocator) => &allocator.runtime,
-            DeviceBufferOwner::ConfiguredCuda { runtime, .. } => runtime,
+            DeviceBufferOwner::ConfiguredCuda { runtime, .. }
+            | DeviceBufferOwner::FundedDense { runtime, .. } => runtime,
         }
     }
 
@@ -1647,6 +1652,11 @@ fn submit(
             let HostOrtValueStorage::Resident(buffer) = &value.storage else {
                 unreachable!("resident tensor owns a Device allocation");
             };
+            if matches!(buffer.owner, DeviceBufferOwner::FundedDense { .. }) {
+                return Err(kernel_error(
+                    "mapped funded backing is supported only by borrowed eager Device execution",
+                ));
+            }
             let expected = HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape)
                 .map_err(kernel_error)?;
             if in_place && (Rc::strong_count(buffer) != 1 || Rc::weak_count(buffer) != 0) {
@@ -2409,12 +2419,79 @@ pub(super) fn allocate_device_output(
             "a live capture pins this plan; retire it before allocating eager outputs",
         ));
     }
+
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
     let value = allocator
         .allocate(spec, boundary.info, &mut HashSet::new())?
         .bind(runtime, spec)?;
     Ok(PluginDeviceOutputBuffer {
         value: Some(resident_output(value)),
+        completed: false,
+    })
+}
+
+pub(super) fn bind_funded_output(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    slot: usize,
+    pool: &super::native_mapped_checkout::CudaHostFundedColdPool,
+    granule: super::native_mapped_checkout::NativeBatchGranuleV1,
+    receipts: &mut Vec<super::native_mapped_checkout::NativeBatchOwner>,
+) -> Result<PluginDeviceOutputBuffer> {
+    let spec = contract
+        .outputs
+        .get(slot)
+        .ok_or_else(|| kernel_error("select a compiled output port for mapped backing"))?;
+    let runtime = &shared.runtime;
+    let factory = runtime.cuda_factory_owner.as_ref().ok_or_else(|| {
+        kernel_error("mapped output needs its original configured compute factory")
+    })?;
+    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
+    let _transaction = lock_idle(&boundary.transaction)?;
+    if shared
+        .capture_live
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(kernel_error(
+            "retire the live graph before binding mapped eager storage",
+        ));
+    }
+    bind_dense_storage(
+        runtime,
+        spec,
+        pool.transport(),
+        factory.factory_parts().0.factory,
+        granule,
+        receipts,
+    )
+}
+
+fn bind_dense_storage(
+    runtime: &Arc<PluginRuntime>,
+    spec: &TensorSpec,
+    transport: &super::native_mapped_checkout::NativeMappedCheckout,
+    factory: *mut ort::OrtEpFactory,
+    granule: super::native_mapped_checkout::NativeBatchGranuleV1,
+    receipts: &mut Vec<super::native_mapped_checkout::NativeBatchOwner>,
+) -> Result<PluginDeviceOutputBuffer> {
+    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
+    let descriptor = memory_info::identity(boundary.info)
+        .ok_or_else(|| kernel_error("compute factory has no registered allocation descriptor"))?
+        .0;
+    let alignment = descriptor.alignment.max(spec.dtype.byte_size());
+    let (backing, token) =
+        transport.acquire_dense(factory, granule, spec.len, alignment, receipts)?;
+    let buffer = DeviceBuffer {
+        token,
+        len: spec.len,
+        info: boundary.info,
+        owner: DeviceBufferOwner::FundedDense {
+            _backing: backing,
+            runtime: Arc::clone(runtime),
+        },
+    };
+    Ok(PluginDeviceOutputBuffer {
+        value: Some(resident_output(buffer.bind(runtime, spec)?)),
         completed: false,
     })
 }
@@ -2438,30 +2515,38 @@ pub(super) fn read_device_output(
     let mut transaction = lock_idle(&boundary.transaction)?;
     let owner =
         validate_eager_binding(boundary, spec, source, "output", slot, &mut HashSet::new())?;
-    let source = spec.value(HostOrtValueStorage::Resident(Rc::clone(owner)))?;
-    let mut destination = spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?;
-    let transfer = Transfer::create(runtime)?;
-    transfer.check_pair(
-        "eager Device output readback",
-        boundary.info.cast(),
-        memory_info::host_cpu_memory_info().cast(),
-    )?;
-    if let Err(error) = transfer.copy(
-        shared.index,
-        "eager Device output readback",
-        &source,
-        &mut destination,
-    ) {
-        return Err(quarantine_submission(
-            &mut transaction,
-            (source, destination, transfer),
-            error,
-        ));
-    }
-    let HostOrtValueStorage::Staging(bytes) = destination.storage else {
-        unreachable!("explicit Host staging");
+    let mut read = || {
+        let source = spec.value(HostOrtValueStorage::Resident(Rc::clone(owner)))?;
+        let mut destination = spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?;
+        let transfer = Transfer::create(runtime)?;
+        transfer.check_pair(
+            "eager Device output readback",
+            boundary.info.cast(),
+            memory_info::host_cpu_memory_info().cast(),
+        )?;
+        if let Err(error) = transfer.copy(
+            shared.index,
+            "eager Device output readback",
+            &source,
+            &mut destination,
+        ) {
+            return Err(quarantine_submission(
+                &mut transaction,
+                (source, destination, transfer),
+                error,
+            ));
+        }
+        let HostOrtValueStorage::Staging(bytes) = destination.storage else {
+            unreachable!("explicit Host staging");
+        };
+        Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
     };
-    Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
+    match &owner.owner {
+        DeviceBufferOwner::FundedDense { _backing, .. } => {
+            _backing.execution().with_execution(read)
+        }
+        _ => read(),
+    }
 }
 
 fn validate_eager_binding<'a>(
@@ -2543,6 +2628,7 @@ fn execute_borrowed_device_with_compute(
         ));
     }
     let mut live = HashSet::new();
+    let mut funded_execution = None;
     let device_inputs = contract
         .inputs
         .iter()
@@ -2550,6 +2636,9 @@ fn execute_borrowed_device_with_compute(
         .enumerate()
         .map(|(slot, (spec, input))| {
             let owner = validate_eager_binding(boundary, spec, input, "input", slot, &mut live)?;
+            if let DeviceBufferOwner::FundedDense { _backing, .. } = &owner.owner {
+                funded_execution.get_or_insert_with(|| _backing.execution());
+            }
             // This retained owner, not the caller's borrow, survives quarantine.
             spec.value(HostOrtValueStorage::Resident(Rc::clone(owner)))
                 .map(Some)
@@ -2560,90 +2649,98 @@ fn execute_borrowed_device_with_compute(
             "output {slot} lost its backing after an unfenced invocation; allocate a new output on a healthy Device boundary"
         )))?;
         let owner = validate_eager_binding(boundary, spec, value, "output", slot, &mut live)?;
+        if let DeviceBufferOwner::FundedDense { _backing, .. } = &owner.owner {
+            funded_execution.get_or_insert_with(|| _backing.execution());
+        }
         if Rc::strong_count(owner) != 1 || Rc::weak_count(owner) != 0 {
             return Err(kernel_error(format!(
                 "output {slot} is not exclusively owned; release other references before binding it for writes"
             )));
         }
     }
-    let stream = InvocationStream::create(runtime, boundary)?.ok_or_else(|| {
-        kernel_error("eager Device I/O needs an invocation stream with a completion fence")
-    })?;
-    let allocator = DeviceAllocator::create(runtime, boundary.info)?;
-    let state = State::create(shared)?;
-    let writable = outputs
-        .iter_mut()
-        .map(|output| {
-            let PluginDeviceTensor(mut value) =
-                output.value.take().expect("validated eager output");
-            let HostOrtValueStorage::Resident(owner) = value.storage else {
-                unreachable!("validated eager allocation");
+    let run = || {
+        let stream = InvocationStream::create(runtime, boundary)?.ok_or_else(|| {
+            kernel_error("eager Device I/O needs an invocation stream with a completion fence")
+        })?;
+        let allocator = DeviceAllocator::create(runtime, boundary.info)?;
+        let state = State::create(shared)?;
+        let writable = outputs
+            .iter_mut()
+            .map(|output| {
+                let PluginDeviceTensor(mut value) =
+                    output.value.take().expect("validated eager output");
+                let HostOrtValueStorage::Resident(owner) = value.storage else {
+                    unreachable!("validated eager allocation");
+                };
+                let owner = Rc::try_unwrap(owner)
+                    .unwrap_or_else(|_| unreachable!("validated exclusive output"));
+                value.storage = HostOrtValueStorage::Device(owner);
+                value
+            })
+            .collect();
+        let mut context = HostKernelContext::device(device_inputs, writable);
+        context.device_scratch = Some(std::cell::RefCell::new(DeviceScratch {
+            allocator,
+            info: boundary.info,
+            live,
+            buffers: Vec::new(),
+            recording_slot: None,
+        }));
+        context.stream = Some(stream);
+        let computed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let status = compute(&state, ptr::from_mut(&mut context).cast());
+            check_compute_status(&runtime.path, shared.index, status)?;
+            context.acquired_device_outputs().map(|_| ())
+        }));
+        let fenced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            context
+                .stream
+                .as_ref()
+                .expect("required invocation stream")
+                .flush(shared.index)
+        }));
+        // Keep unwind payloads alive until the fence or quarantine owns every
+        // borrowed buffer: dropping a custom panic payload can itself unwind.
+        if !matches!(&fenced, Ok(Ok(()))) {
+            let fence = match &fenced {
+                Ok(Err(fence)) => fence.to_string(),
+                Err(_) => "eager Device invocation fence panicked".into(),
+                Ok(Ok(())) => unreachable!("checked fence outcome"),
             };
-            value.storage = HostOrtValueStorage::Device(
-                Rc::try_unwrap(owner)
-                    .unwrap_or_else(|_| unreachable!("validated exclusive output")),
-            );
-            value
-        })
-        .collect();
-    let mut context = HostKernelContext::device(device_inputs, writable);
-    context.device_scratch = Some(std::cell::RefCell::new(DeviceScratch {
-        allocator,
-        info: boundary.info,
-        live,
-        buffers: Vec::new(),
-        recording_slot: None,
-    }));
-    context.stream = Some(stream);
-    let computed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let status = compute(&state, ptr::from_mut(&mut context).cast());
-        check_compute_status(&runtime.path, shared.index, status)?;
-        context.acquired_device_outputs().map(|_| ())
-    }));
-    let fenced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        context
-            .stream
-            .as_ref()
-            .expect("required invocation stream")
-            .flush(shared.index)
-    }));
-    // Keep unwind payloads alive until the fence or quarantine owns every
-    // borrowed buffer: dropping a custom panic payload can itself unwind.
-    if !matches!(&fenced, Ok(Ok(()))) {
-        let fence = match &fenced {
-            Ok(Err(fence)) => fence.to_string(),
-            Err(_) => "eager Device invocation fence panicked".into(),
-            Ok(Ok(())) => unreachable!("checked fence outcome"),
-        };
-        let error = match &computed {
-            Ok(Ok(())) => kernel_error(fence),
-            Ok(Err(error)) => kernel_error(format!(
-                "{error}; fencing eager Device invocation failed: {fence}"
-            )),
-            Err(_) => kernel_error(format!(
-                "eager Device invocation panicked; fencing failed: {fence}"
-            )),
-        };
-        return Err(quarantine_submission(
-            &mut transaction,
-            (state, context),
-            error,
-        ));
+            let error = match &computed {
+                Ok(Ok(())) => kernel_error(fence),
+                Ok(Err(error)) => kernel_error(format!(
+                    "{error}; fencing eager Device invocation failed: {fence}"
+                )),
+                Err(_) => kernel_error(format!(
+                    "eager Device invocation panicked; fencing failed: {fence}"
+                )),
+            };
+            return Err(quarantine_submission(
+                &mut transaction,
+                (state, context),
+                error,
+            ));
+        }
+        let computed = computed.unwrap_or_else(|_| {
+            Err(kernel_error(
+                "eager Device invocation panicked before completion",
+            ))
+        });
+        for (output, value) in outputs.iter_mut().zip(context.take_device_outputs()) {
+            output.value = Some(resident_output(value));
+            output.completed = computed.is_ok();
+        }
+        computed?;
+        shared
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    };
+    match funded_execution {
+        Some(execution) => execution.with_execution(run),
+        None => run(),
     }
-    let computed = computed.unwrap_or_else(|_| {
-        Err(kernel_error(
-            "eager Device invocation panicked before completion",
-        ))
-    });
-    for (output, value) in outputs.iter_mut().zip(context.take_device_outputs()) {
-        output.value = Some(resident_output(value));
-        output.completed = computed.is_ok();
-    }
-    computed?;
-    shared
-        .calls
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Ok(())
 }
 
 pub(super) fn execute_prepared_device(
@@ -2875,7 +2972,6 @@ mod tests {
     use super::super::host;
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
     fn resident_handoff_and_legacy_readback_use_distinct_transfer_modes() {
@@ -3203,7 +3299,10 @@ mod tests {
         let mut ep = ort::OrtEp::default();
         let factory = ptr::from_mut(&mut factory);
         let ep = ptr::from_mut(&mut ep);
+        #[cfg(unix)]
         let image: libloading::Library = libloading::os::unix::Library::this().into();
+        #[cfg(windows)]
+        let image: libloading::Library = libloading::os::windows::Library::this().unwrap().into();
         let image = super::super::code::NativeCodeImage::with_extensions(
             image,
             super::super::extensions::ResolvedPluginExtensions {
@@ -3725,6 +3824,144 @@ mod tests {
                 SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed),
                 frees
             );
+        }
+        {
+            use crate::abi::native_mapped_checkout::DenseFixture;
+            use std::sync::atomic::Ordering;
+
+            let funded_runtime = Arc::new(runtime(factory, ep, boundary()));
+            let producer = shared(funded_runtime.clone(), 0);
+            let contract = producer
+                .device_contract
+                .as_ref()
+                .unwrap()
+                .static_partition()
+                .unwrap();
+            let (fixture, first, mut owners) = DenseFixture::new(factory);
+            let mut funded = bind_dense_storage(
+                &funded_runtime,
+                &contract.outputs[0],
+                &fixture.transport,
+                factory,
+                first,
+                &mut owners,
+            )
+            .unwrap();
+            assert!(funded.completed().is_none());
+            let eager = super::super::PluginCompiledKernel {
+                shared: producer.clone(),
+            };
+            let eager = eager
+                .prepare_device_invocation(&resident_only[..1])
+                .unwrap();
+            let seed = eager.upload_input(0, &42_u32.to_ne_bytes(), None).unwrap();
+            let before = FLUSHES.load(Ordering::Relaxed);
+            fixture.set_capturing(true);
+            assert!(
+                eager
+                    .run_into(&[&seed], &mut [&mut funded], None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("outside CUDA capture")
+            );
+            assert!(funded.completed().is_none());
+            assert_eq!(FLUSHES.load(Ordering::Relaxed), before);
+            fixture.set_capturing(false);
+            eager.run_into(&[&seed], &mut [&mut funded], None).unwrap();
+            let committed = funded.into_completed().unwrap();
+            assert_eq!(fixture.ownership(), (1, 8));
+
+            let mut ordinary = eager.allocate_output_buffer(0, None).unwrap();
+            eager
+                .run_into(&[&committed], &mut [&mut ordinary], None)
+                .unwrap();
+            assert_eq!(
+                eager.read_output_buffer(0, &ordinary, None).unwrap(),
+                44_u32.to_ne_bytes()
+            );
+            let other = super::super::PluginCompiledKernel {
+                shared: shared(Arc::new(runtime(factory, ep, boundary())), 0),
+            };
+            let other = other
+                .prepare_device_invocation(&resident_only[..1])
+                .unwrap();
+            let mut other_out = other.allocate_output_buffer(0, None).unwrap();
+            assert!(
+                other
+                    .run_into(&[&committed], &mut [&mut other_out], None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("exact device allocation scope")
+            );
+
+            let (successor, next, mut next_owners) = DenseFixture::new(factory);
+            let mut candidate = bind_dense_storage(
+                &funded_runtime,
+                &contract.outputs[0],
+                &successor.transport,
+                factory,
+                next,
+                &mut next_owners,
+            )
+            .unwrap();
+            let alias = PluginDeviceTensor(
+                contract.outputs[0]
+                    .value(HostOrtValueStorage::Resident(match &committed.0.storage {
+                        HostOrtValueStorage::Resident(buffer) => Rc::clone(buffer),
+                        _ => unreachable!(),
+                    }))
+                    .unwrap(),
+            );
+            let before = FLUSHES.load(Ordering::Relaxed);
+            let mut aliased = PluginDeviceOutputBuffer {
+                value: Some(alias),
+                completed: false,
+            };
+            assert!(
+                eager
+                    .run_into(&[&committed], &mut [&mut aliased], None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("aliases")
+            );
+            assert_eq!(FLUSHES.load(Ordering::Relaxed), before);
+            drop(aliased);
+            let fault = execute_borrowed_device_with_compute(
+                &producer,
+                contract,
+                &[&committed],
+                &mut [&mut candidate],
+                |state, context| unsafe {
+                    let status = (producer.compute)(producer.info, state.raw, context);
+                    assert!(status.is_null());
+                    status_error("explicit failed candidate")
+                },
+            );
+            assert!(
+                fault
+                    .unwrap_err()
+                    .to_string()
+                    .contains("explicit failed candidate")
+            );
+            assert!(candidate.completed().is_none());
+            eager
+                .run_into(&[&committed], &mut [&mut candidate], None)
+                .unwrap();
+            assert_eq!(
+                eager.read_output_buffer(0, &candidate, None).unwrap(),
+                44_u32.to_ne_bytes()
+            );
+            FAIL_FLUSH.store(true, Ordering::Relaxed);
+            let failure = eager
+                .run_into(&[&committed], &mut [&mut candidate], None)
+                .unwrap_err();
+            FAIL_FLUSH.store(false, Ordering::Relaxed);
+            assert!(failure.to_string().contains("quarantined"));
+            assert!(candidate.completed().is_none());
+            drop(committed);
+            drop(candidate);
+            assert_eq!(fixture.ownership(), (1, 8));
+            assert_eq!(successor.ownership(), (1, 8));
         }
         let failed_runtime = Arc::new(runtime(factory, ep, boundary()));
         let failed = super::super::PluginCompiledKernel {

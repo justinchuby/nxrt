@@ -213,6 +213,7 @@ impl NativeMappedCheckout {
                 "supply up to 64 unique, aligned granules with live allocation generations",
             ));
         }
+        self.drain_released_dense_backing()?;
         let mut header = NativeBatchSnapshotV1::default();
         let mut entries = vec![NativeBatchItemV1::default(); request.len()];
         let status = unsafe {
@@ -350,7 +351,7 @@ impl NativeMappedCheckout {
         })
     }
 
-    fn settle_batch_owner(&self, receipt: u64, cache: bool) -> Result<Option<u64>> {
+    pub(super) fn settle_batch_owner(&self, receipt: u64, cache: bool) -> Result<Option<u64>> {
         let binding = &*self.0;
         let _operation = binding.batch_operation.try_lock().map_err(|_| {
             failure(
@@ -358,6 +359,15 @@ impl NativeMappedCheckout {
                 "a batch operation is using the pool; retry",
             )
         })?;
+        self.settle_batch_owner_locked(receipt, cache)
+    }
+
+    pub(super) fn settle_batch_owner_locked(
+        &self,
+        receipt: u64,
+        cache: bool,
+    ) -> Result<Option<u64>> {
+        let binding = &*self.0;
         let mut owners = binding
             .batch_owners
             .lock()
@@ -456,6 +466,25 @@ impl NativeMappedCheckout {
 }
 
 impl Binding {
+    pub(super) fn dense_receipts(
+        self: &Arc<Self>,
+        granule: NativeBatchGranuleV1,
+        receipts: &[NativeBatchOwner],
+    ) -> Result<Vec<u64>> {
+        let owners = self.batch_owners.lock().unwrap_or_else(|p| p.into_inner());
+        let bytes = self.pool.handle_bytes();
+        receipts.iter().enumerate().map(|(index, receipt)| {
+            let offset = (index as u64).checked_mul(bytes).and_then(|delta| granule.offset.checked_add(delta));
+            if !Arc::ptr_eq(self, &receipt.binding)
+                || !matches!(owners.live.get(&receipt.receipt), Some(BatchOwner { state: State::Mapped(item), .. })
+                    if item.allocation == granule.allocation && item.generation == granule.generation && Some(item.offset) == offset)
+            {
+                return Err(failure("acquire dense backing", "the port includes a stale, foreign, overlapping, or unbacked granule"));
+            }
+            Ok(receipt.receipt)
+        }).collect()
+    }
+
     fn resolve_batch(&self, entries: &[NativeBatchItemV1]) -> Result<Vec<MappedBatchItem>> {
         let owners = self.batch_owners.lock().unwrap_or_else(|p| p.into_inner());
         if owners.live.values().any(|owner| {
@@ -543,4 +572,4 @@ impl Binding {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::abi) mod tests;

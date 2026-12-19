@@ -24,7 +24,13 @@ struct Factory {
     scope: NativeMappedScopeV1,
     request: NativeMappedRequestV1,
     granules: usize,
+    compute: Option<ComputeFactory>,
     state: Mutex<State>,
+}
+
+struct ComputeFactory {
+    identity: usize,
+    runtime: std::sync::Weak<nxrt_ep_cuda::runtime::CudaRuntime>,
 }
 
 struct State {
@@ -55,6 +61,16 @@ fn registry() -> &'static Mutex<HashMap<usize, Arc<Factory>>> {
 
 fn lookup(context: *mut c_void) -> Option<Arc<Factory>> {
     registry().lock().ok()?.get(&(context as usize)).cloned()
+}
+
+fn compute_runtime(
+    factory: *mut nxrt_ep_plugin::nxrt_ort_sys::OrtEpFactory,
+) -> Option<super::RegisteredFactory> {
+    super::FACTORY_EPS
+        .lock()
+        .ok()?
+        .get(&(factory as usize))
+        .cloned()
 }
 
 fn generation() -> Option<u64> {
@@ -91,6 +107,7 @@ pub unsafe extern "C" fn nxrt_ep_create_cuda_cold_pool_v1(
             return CHECKOUT_UNSUPPORTED;
         }
         let granules = unsafe { std::ptr::addr_of!((*out).granules).read() };
+        let compute_factory = unsafe { std::ptr::addr_of!((*out).compute_factory).read() };
         unsafe { out.write(CudaColdPoolBootstrapV1::query()) };
         if authority_generation == 0 || !(1..=batch::MAX).contains(&granules) {
             return REJECTED;
@@ -111,9 +128,28 @@ pub unsafe extern "C" fn nxrt_ep_create_cuda_cold_pool_v1(
         else {
             return REJECTED;
         };
-        // The Native bootstrap contract pins this image until deferred
-        // teardown; see the host-side NativeCodePin.
-        let pool = match unsafe { NativeColdCudaPool::reserve_granules(ordinal, granules) } {
+        let runtime = if compute_factory.is_null() {
+            None
+        } else {
+            let Some(registered) = compute_runtime(compute_factory) else {
+                return REJECTED;
+            };
+            let runtime = registered.capture_runtime;
+            if granules < 2 || runtime.cuda_context().ordinal() != ordinal as usize {
+                return REJECTED;
+            }
+            Some(runtime)
+        };
+        // The host's NativeCodePin covers deferred teardown.
+        let reservation = unsafe {
+            match &runtime {
+                Some(runtime) => {
+                    NativeColdCudaPool::reserve_for_compute(runtime.cuda_context(), granules)
+                }
+                None => NativeColdCudaPool::reserve_granules(ordinal, granules),
+            }
+        };
+        let pool = match reservation {
             Ok(pool) => pool,
             Err(error) => {
                 let _ = writeln!(
@@ -123,6 +159,10 @@ pub unsafe extern "C" fn nxrt_ep_create_cuda_cold_pool_v1(
                 return REJECTED;
             }
         };
+        let compute = runtime.as_ref().map(|runtime| ComputeFactory {
+            identity: compute_factory as usize,
+            runtime: Arc::downgrade(runtime),
+        });
         let scope = NativeMappedScopeV1 {
             factory_generation,
             pool_generation,
@@ -139,6 +179,7 @@ pub unsafe extern "C" fn nxrt_ep_create_cuda_cold_pool_v1(
             scope,
             request,
             granules,
+            compute,
             state: Mutex::new(State {
                 pool: Some(pool),
                 enrolled: false,
@@ -160,6 +201,7 @@ pub unsafe extern "C" fn nxrt_ep_create_cuda_cold_pool_v1(
                 scope,
                 request,
                 granules,
+                compute_factory,
                 ..CudaColdPoolBootstrapV1::query()
             })
         };
@@ -206,11 +248,20 @@ pub unsafe extern "C" fn nxrt_ep_release_cuda_cold_pool_v1(
             let Ok(mut live) = registry().lock() else {
                 return REJECTED;
             };
-            if !live
+            let Some(factory) = live
                 .get(&(context as usize))
-                .is_some_and(|factory| factory.scope == *scope)
-            {
+                .filter(|factory| factory.scope == *scope)
+            else {
                 return REJECTED;
+            };
+            {
+                let Ok(mut state) = factory.state.lock() else {
+                    return REJECTED;
+                };
+                if state.batch.has_dense_pins() {
+                    return REJECTED;
+                }
+                state.enrolled = false;
             }
             live.remove(&(context as usize))
         };
@@ -253,6 +304,11 @@ pub unsafe extern "C" fn nxrt_ep_query_native_mapped_checkout_v1(
                 run: Some(run),
                 unpin: Some(unpin),
                 dispose: Some(dispose),
+                dense: if factory.compute.is_some() {
+                    batch::dense_api()
+                } else {
+                    Default::default()
+                },
                 batch: if factory.granules > 1 {
                     batch::api()
                 } else {
