@@ -240,7 +240,17 @@ fn lp_normalization(node: &Node, input_dtypes: &[DataType]) -> Result<(), String
 
 fn normalization(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
     required_arity(node, input_dtypes, 3, 1, 1)?;
-    require_one_of(input_dtypes, 0, CUDA_FLOAT_DTYPES, "X")?;
+    let dtypes = if node.op_type == "GroupNormalization" {
+        &[
+            DataType::Float32,
+            DataType::Float16,
+            DataType::BFloat16,
+            DataType::Float64,
+        ][..]
+    } else {
+        CUDA_FLOAT_DTYPES
+    };
+    require_one_of(input_dtypes, 0, dtypes, "X")?;
     if input_dtypes[1] != input_dtypes[0] || input_dtypes[2] != input_dtypes[0] {
         return Err("scale and bias dtypes must match X".into());
     }

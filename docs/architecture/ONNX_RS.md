@@ -972,6 +972,8 @@ normalizes in Float32, then applies scale and bias in Float64. CPU also
 supports Float16 and BFloat16 stashes with rounding between normalization
 stages. Opset 18 uses the input dtype for the stash; upgrading preserves that
 dtype and expands the per-group affine parameters to per-channel parameters.
+CUDA also lowers Float64 GroupNormalization with the legacy or explicit
+DOUBLE stash, or the default Float32 stash followed by a Float64 affine stage.
 For bounded static channel counts and known affine shapes, the converter
 shares a constant Gather index table between Scale and Bias; symbolic shapes
 keep the shape-driven expansion. Drift Metal executes low-precision stashes

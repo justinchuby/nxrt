@@ -1939,6 +1939,40 @@ fn group_normalization_cases() -> Vec<Case> {
             },
         });
     }
+    // Both streams span more than one 256-thread CUDA block iteration.
+    // FP32 rounds the two input values to the same number; DOUBLE retains both.
+    let wide: Vec<_> = (0..2 * 257)
+        .map(|index| 16_777_216.0f64 + (index % 2) as f64)
+        .collect();
+    for (opset, stash) in [(18, None), (29, None), (29, Some(11))] {
+        let dtype = DataType::Float64;
+        let (scale, bias): (&[f64], &[f64]) = if opset < 21 {
+            (&[2.0], &[-0.25])
+        } else {
+            (&[2.0, 3.0], &[-0.25, 16_777_217.0])
+        };
+        let mut attrs = vec![
+            ("num_groups", Attribute::Int(1)),
+            ("epsilon", Attribute::Float(0.75)),
+        ];
+        if let Some(stash) = stash {
+            attrs.push(("stash_type", Attribute::Int(stash)));
+        }
+        cases.push(Case {
+            label: format!("GroupNormalization-{opset}[Float64,stash={stash:?}]"),
+            op: "GroupNormalization",
+            domain: "",
+            opset,
+            inputs: vec![
+                input(dtype, &[1, 2, 257], &wide),
+                input(dtype, &[scale.len()], scale),
+                input(dtype, &[bias.len()], bias),
+            ],
+            outputs: vec![(dtype, vec![1, 2, 257])],
+            attrs,
+            compare: Compare::ExactBytes,
+        });
+    }
     cases
 }
 
