@@ -972,3 +972,158 @@ fn projected_key_layout_matches_scalar_oracle_without_exposing_intermediates() {
         }
     }
 }
+
+#[test]
+fn tile_only_private_last_axis_attention() {
+    for (rows, axis, expose, tiled) in [
+        (4096, -1, false, true),
+        (4097, 3, false, true),
+        (4096, -1, true, false),
+        (4096, 2, false, false),
+        (16, -1, false, false),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let [q, k, v] = [[1, 8, rows, 40], [1, 8, 40, 4096], [1, 8, 4096, 64]].map(|shape| {
+            let id = g.create_value(DataType::Float32, static_shape(shape));
+            g.add_input(id);
+            id
+        });
+        let shape = [1, 8, rows, 4096];
+        let scores = op(&mut g, "MatMul", &[q, k], &shape, &[]);
+        let p = op(
+            &mut g,
+            "Softmax",
+            &[scores],
+            &shape,
+            &[("axis", Attribute::Int(axis))],
+        );
+        let y = op(&mut g, "MatMul", &[p, v], &[1, 8, rows, 64], &[]);
+        g.add_output(y);
+        if expose {
+            g.add_output(p);
+        }
+        let r = Region::detect(&g, producer(&g, y, "MatMul").unwrap()).unwrap();
+        assert_eq!(
+            matches!(r,Some(Region::QueryTiles{inputs,tile}) if inputs==[q,k,v] && tile<rows && rows.div_ceil(tile)<=64),
+            tiled
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn cached_replicas_preserve_order_across_waves() {
+    use crate::{AneProgramCache, Invocation};
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DeviceId, compute_contiguous_strides};
+    use std::{num::NonZeroUsize, sync::Arc};
+    let mut cache = AneProgramCache::default();
+    let graph = Arc::new(projected_keys(128, 4, 16));
+    let shape = [1, 128, 64];
+    let dst = [1, 4, 16, 128];
+    let xs = compute_contiguous_strides(&shape).unwrap();
+    let ys = compute_contiguous_strides(&dst).unwrap();
+    for (count, spacing) in [(1, 0), (2, 0), (2, 250)] {
+        let count = NonZeroUsize::new(count).unwrap();
+        let slots = cache.prepare(&graph, count).unwrap().concurrency();
+        assert_eq!(slots, count.min(crate::engine_count().unwrap()).get());
+        let program = cache.prepare(&graph.clone(), count).unwrap();
+        let data = [2f32, 4., 6.].map(|x| vec![x; 8192]);
+        let mut out = [(); 5].map(|_| vec![f32::NAN; 8192]);
+        let inputs = [&data[0], &data[0], &data[1], &data[2], &data[0]].map(|x| {
+            [TensorView::new(
+                DevicePtr(x.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &xs,
+                DeviceId::cpu(),
+            )]
+        });
+        let mut outputs = out.each_mut().map(|y| {
+            [TensorMut::new(
+                DevicePtrMut(y.as_mut_ptr().cast()),
+                DataType::Float32,
+                &dst,
+                &ys,
+                DeviceId::cpu(),
+            )]
+        });
+        let mut jobs = inputs
+            .iter()
+            .zip(&mut outputs)
+            .map(|(inputs, outputs)| Invocation { inputs, outputs })
+            .collect::<Vec<_>>();
+        if spacing == 0 {
+            program.execute(&mut jobs).unwrap();
+        } else {
+            program
+                .execute_staggered(&mut jobs, std::time::Duration::from_micros(spacing))
+                .unwrap();
+        }
+        for (y, expected) in out.iter().zip([1., 1., 2., 3., 1.]) {
+            assert!(y.iter().all(|&x| x == expected));
+        }
+        assert!(cache.prepare(&Arc::new(Graph::new()), count).is_err());
+        assert_eq!(cache.prepare(&graph, count).unwrap().concurrency(), slots);
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn uneven_query_tiles_keep_full_softmax_reduction() {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DeviceId, compute_contiguous_strides};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shapes = [[1, 1, 4097, 16], [1, 1, 16, 4096], [1, 1, 4096, 16]];
+    let [q, k, v] = shapes.map(|shape| {
+        let id = g.create_value(DataType::Float32, static_shape(shape));
+        g.add_input(id);
+        id
+    });
+    let scores = op(&mut g, "MatMul", &[q, k], &[1, 1, 4097, 4096], &[]);
+    let p = op(&mut g, "Softmax", &[scores], &[1, 1, 4097, 4096], &[]);
+    let y = op(&mut g, "MatMul", &[p, v], &shapes[0], &[]);
+    g.add_output(y);
+    let kernel = crate::AneExecutionProvider
+        .compile_fp32_with_fp16_compute(&g)
+        .unwrap();
+    // Two equal groups have scores x and -x. Concentrate each group's
+    // values at an endpoint to isolate the softmax axis and tile order
+    // from rounding in long FP16 sums. The weighted result is tanh(x).
+    let mut data = shapes.map(|s| vec![0f32; s.iter().product()]);
+    for i in 0..4097 {
+        data[0][i * 16] = (i % 17) as f32 / 8. - 1.;
+    }
+    data[1][..2048].fill(1.);
+    data[1][2048..4096].fill(-1.);
+    data[2][..16].fill(2048.);
+    data[2][4095 * 16..].fill(-2048.);
+    let strides = shapes.map(|s| compute_contiguous_strides(&s).unwrap());
+    let inputs = [0, 1, 2].map(|i| {
+        TensorView::new(
+            DevicePtr(data[i].as_ptr().cast()),
+            DataType::Float32,
+            &shapes[i],
+            &strides[i],
+            DeviceId::cpu(),
+        )
+    });
+    let mut output = vec![f32::NAN; data[0].len()];
+    let dst = TensorMut::new(
+        DevicePtrMut(output.as_mut_ptr().cast()),
+        DataType::Float32,
+        &shapes[0],
+        &strides[0],
+        DeviceId::cpu(),
+    );
+    kernel.execute(&inputs, &mut [dst]).unwrap();
+    for (i, row) in output.chunks_exact(16).enumerate() {
+        let expected = data[0][16 * i].tanh();
+        assert!(
+            row.iter().all(|&x| (x - expected).abs() < 0.003),
+            "row {i} expected {expected}, got {row:?}"
+        );
+    }
+}

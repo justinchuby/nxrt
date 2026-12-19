@@ -27,6 +27,10 @@ pub(super) enum Region {
         source: ValueId,
         weight: ValueId,
     },
+    QueryTiles {
+        inputs: [ValueId; 3],
+        tile: usize,
+    },
     TransposeChannels(ValueId),
     GroupView {
         source: ValueId,
@@ -54,6 +58,7 @@ pub(super) enum Region {
 impl Region {
     pub(super) fn sources(&self) -> &[ValueId] {
         std::slice::from_ref(match self {
+            Self::QueryTiles { inputs, .. } => return inputs,
             Self::Stack(values) => return values,
             Self::Framed { signal, .. } | Self::Spectrum { signal, .. } => signal,
             Self::SpatialMax { source, .. }
@@ -72,6 +77,38 @@ impl Region {
         let id = input(n, 0)?;
         let prev = |v, op| producer(g, v, op);
         match n.op_type.as_str() {
+            "MatMul"
+                if let Ok(sm) = prev(id, "Softmax")
+                    && let scores = input(sm, 0)?
+                    && let Ok(mm) = prev(scores, "MatMul")
+                    && [n, mm]
+                        .iter()
+                        .all(|op| op.inputs().len() == 2 && op.attributes.is_empty())
+                    && sm.inputs().len() == 1
+                    && sm.attributes.keys().all(|k| k == "axis")
+                    && g.effective_opset(sm).is_some_and(|v| v >= 13)
+                    && matches!(
+                        sm.attr("axis").map_or(Some(-1), |a| a.as_int()),
+                        Some(-1 | 3)
+                    )
+                    && [scores, id]
+                        .iter()
+                        .all(|&v| !g.outputs().contains(&v) && g.consumers(v).len() == 1)
+                    && let [q, k, v] = [input(mm, 0)?, input(mm, 1)?, input(n, 1)?]
+                    && let [batch, heads, rows, width] = dims(g, q)?[..]
+                    && let [kb, kh, kw, keys] = dims(g, k)?[..]
+                    && (kb, kh, kw) == (batch, heads, width)
+                    && let [vb, vh, vt, _] = dims(g, v)?[..]
+                    && (vb, vh, vt) == (batch, heads, keys)
+                    && dims(g, scores)? == [batch, heads, rows, keys]
+                    && dims(g, id)? == dims(g, scores)?
+                    && let Some(tile) = lower::query_tile(batch, heads, rows, keys) =>
+            {
+                Ok(Some(Self::QueryTiles {
+                    inputs: [q, k, v],
+                    tile,
+                }))
+            }
             // Transpose the intact channel block. Fusing a rank-four
             // permutation into the projection can scramble keys when
             // only the attention result is observable on ANE.
@@ -551,6 +588,9 @@ impl Compiler<'_> {
         let g = self.g;
         let shape = dims(g, out)?;
         match r {
+            Region::QueryTiles { tile, .. } => Ok(lower::tiled_attention(
+                b, &x, &others[0], &others[1], false, tile,
+            )?),
             Region::TransposeChannels(_) => {
                 let [batch, rows, outer, inner] =
                     dims(g, input(producer(g, out, "Transpose")?, 0)?)?[..]

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 mod group_normalization;
 mod transformer;
-pub(super) use transformer::{Activation, Mask, attention};
+pub(super) use transformer::{Activation, Mask, attention, query_tile, tiled_attention};
 mod tree;
 
 pub(super) struct Plan {
