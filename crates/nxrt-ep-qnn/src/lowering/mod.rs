@@ -7,6 +7,7 @@
 
 pub mod attention;
 mod ml_label_encoder;
+mod ml_preprocess;
 mod ml_tree_ensemble;
 pub mod multimodal;
 pub mod qdq_fusion;
@@ -874,6 +875,11 @@ pub fn lower_graph_candidates(
         let node = graph.node(node_id);
         let lowered = if ml_tree_ensemble::matches(node) {
             ml_tree_ensemble::lower(runtime, graph, node)
+        } else if nxrt_ep_ops::ml_preprocess::matches(
+            node,
+            graph.effective_opset(node).unwrap_or(0),
+        ) {
+            ml_preprocess::lower(runtime, graph, node)
         } else {
             lower_standard_node(backend, graph, node, resolver)
         };

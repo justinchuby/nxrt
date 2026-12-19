@@ -691,7 +691,7 @@ unsafe extern "C" fn mock_graph_add_node(
                 {
                     softmax_beta = unsafe { sc.__bindgen_anon_1.floatValue };
                 }
-            } else if op_type == "ReduceMax"
+            } else if matches!(op_type.as_str(), "ReduceMax" | "ReduceSum")
                 && pname == "axes"
                 && p.paramType == QNN_PARAMTYPE_TENSOR
             {
@@ -965,19 +965,6 @@ unsafe extern "C" fn mock_graph_execute(
     // Execute core ops in topological order.
     for op in &g.ops {
         match op.op_type.as_str() {
-            "ElementWiseEqual"
-                if op
-                    .input_names
-                    .iter()
-                    .all(|name| int_values.contains_key(name)) =>
-            {
-                let a = &int_values[&op.input_names[0]];
-                let b = &int_values[&op.input_names[1]];
-                let mask = (0..a.len().max(b.len()))
-                    .map(|i| i32::from(a[i % a.len()] == b[i % b.len()]))
-                    .collect();
-                int_values.insert(op.output_names[0].clone(), mask);
-            }
             "ElementWiseSelect"
                 if op
                     .input_names
@@ -1006,23 +993,19 @@ unsafe extern "C" fn mock_graph_execute(
             | "ElementWiseLessEqual"
             | "ElementWiseGreater"
             | "ElementWiseGreaterEqual"
-                if op.input_names.iter().all(|name| values.contains_key(name)) =>
+                if op.input_names.iter().all(|name| values.contains_key(name))
+                    || op
+                        .input_names
+                        .iter()
+                        .all(|name| int_values.contains_key(name)) =>
             {
-                let a = &values[&op.input_names[0]];
-                let b = &values[&op.input_names[1]];
-                let mask = (0..a.len().max(b.len()))
-                    .map(|i| {
-                        let (x, y) = (a[i % a.len()], b[i % b.len()]);
-                        i32::from(match op.op_type.as_str() {
-                            "ElementWiseEqual" => x == y,
-                            "ElementWiseNotEqual" => x != y,
-                            "ElementWiseLess" => x < y,
-                            "ElementWiseLessEqual" => x <= y,
-                            "ElementWiseGreater" => x > y,
-                            _ => x >= y,
-                        })
-                    })
-                    .collect();
+                let a = &op.input_names[0];
+                let b = &op.input_names[1];
+                let mask = if let (Some(a), Some(b)) = (int_values.get(a), int_values.get(b)) {
+                    pointwise_compare(a, b, &op.op_type)
+                } else {
+                    pointwise_compare(&values[a], &values[b], &op.op_type)
+                };
                 int_values.insert(op.output_names[0].clone(), mask);
             }
             "ElementWiseSelect"
@@ -1035,19 +1018,7 @@ unsafe extern "C" fn mock_graph_execute(
                 let yes = &values[&op.input_names[1]];
                 let no = &values[&op.input_names[2]];
                 let d = &g.tensors[&op.output_names[0]].dims;
-                let offset = |mut index, shape: &[u32]| {
-                    let mut offset = 0;
-                    let mut stride = 1;
-                    for (&output_dim, &input_dim) in d.iter().rev().zip(shape.iter().rev()) {
-                        let output_dim = output_dim as usize;
-                        if input_dim != 1 {
-                            offset += (index % output_dim) * stride;
-                        }
-                        stride *= input_dim as usize;
-                        index /= output_dim;
-                    }
-                    offset
-                };
+                let offset = |index, shape| broadcast_offset(index, shape, d);
                 let mask_dims = &g.tensors[&op.input_names[0]].dims;
                 let out = (0..d.iter().map(|&x| x as usize).product())
                     .map(|i| {
@@ -1169,9 +1140,15 @@ unsafe extern "C" fn mock_graph_execute(
                 let a = &values[&op.input_names[0]];
                 let b = &values[&op.input_names[1]];
                 let record = &g.tensors[&op.output_names[0]];
-                let out = (0..a.len().max(b.len()))
+                if a.is_empty() || b.is_empty() {
+                    return MOCK_ERR_INVALID_ARG;
+                }
+                let a_shape = &shapes[&op.input_names[0]];
+                let b_shape = &shapes[&op.input_names[1]];
+                let out = (0..record.dims.iter().map(|&d| d as usize).product())
                     .map(|i| {
-                        let (x, y) = (a[i % a.len()], b[i % b.len()]);
+                        let x = a[broadcast_offset(i, a_shape, &record.dims)];
+                        let y = b[broadcast_offset(i, b_shape, &record.dims)];
                         let value = match op.op_type.as_str() {
                             "ElementWiseAdd" => x + y,
                             "ElementWiseSubtract" => x - y,
@@ -1209,7 +1186,8 @@ unsafe extern "C" fn mock_graph_execute(
                 values.insert(output.clone(), result);
                 shapes.insert(output.clone(), shapes[input].clone());
             }
-            "ReduceMax" => {
+            "ReduceMax" | "ReduceSum" => {
+                let sum = op.op_type == "ReduceSum";
                 let input = &op.input_names[0];
                 let output = &op.output_names[0];
                 let dims = &shapes[input];
@@ -1239,8 +1217,8 @@ unsafe extern "C" fn mock_graph_execute(
                 if expected != *out_dims {
                     return MOCK_ERR_INVALID_ARG;
                 }
-                let mut out =
-                    vec![f32::NEG_INFINITY; out_dims.iter().map(|&d| d as usize).product()];
+                let identity = if sum { 0.0 } else { f32::NEG_INFINITY };
+                let mut out = vec![identity; out_dims.iter().map(|&d| d as usize).product()];
                 for (mut i, &value) in values[input].iter().enumerate() {
                     let mut offset = 0;
                     let mut stride = 1;
@@ -1252,7 +1230,9 @@ unsafe extern "C" fn mock_graph_execute(
                         }
                         i /= dim;
                     }
-                    out[offset] = if value.is_nan() || out[offset].is_nan() {
+                    out[offset] = if sum {
+                        out[offset] + value
+                    } else if value.is_nan() || out[offset].is_nan() {
                         f32::NAN
                     } else {
                         out[offset].max(value)
@@ -1303,6 +1283,20 @@ unsafe extern "C" fn mock_graph_execute(
                 let d = shapes[&op.input_names[0]].clone();
                 values.insert(op.output_names[0].clone(), out);
                 shapes.insert(op.output_names[0].clone(), d);
+            }
+            "Cast"
+                if int_values.contains_key(&op.input_names[0])
+                    && g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_32 =>
+            {
+                let values_as_float = int_values[&op.input_names[0]]
+                    .iter()
+                    .map(|&x| x as f32)
+                    .collect();
+                values.insert(op.output_names[0].clone(), values_as_float);
+                shapes.insert(
+                    op.output_names[0].clone(),
+                    g.tensors[&op.output_names[0]].dims.clone(),
+                );
             }
             "Quantize" | "Dequantize" | "Identity" | "Reshape" | "Cast" => {
                 let a = values[&op.input_names[0]].clone();
@@ -1359,6 +1353,36 @@ unsafe extern "C" fn mock_graph_execute(
     }
 
     QNN_SUCCESS
+}
+
+fn broadcast_offset(mut index: usize, shape: &[u32], output: &[u32]) -> usize {
+    let mut offset = 0;
+    let mut stride = 1;
+    for (&output_dim, &input_dim) in output.iter().rev().zip(shape.iter().rev()) {
+        let output_dim = output_dim as usize;
+        if input_dim != 1 {
+            offset += (index % output_dim) * stride;
+        }
+        stride *= input_dim as usize;
+        index /= output_dim;
+    }
+    offset
+}
+
+fn pointwise_compare<T: PartialOrd>(a: &[T], b: &[T], op: &str) -> Vec<i32> {
+    (0..a.len().max(b.len()))
+        .map(|i| {
+            let (x, y) = (&a[i % a.len()], &b[i % b.len()]);
+            i32::from(match op {
+                "ElementWiseEqual" => x == y,
+                "ElementWiseNotEqual" => x != y,
+                "ElementWiseLess" => x < y,
+                "ElementWiseLessEqual" => x <= y,
+                "ElementWiseGreater" => x > y,
+                _ => x >= y,
+            })
+        })
+        .collect()
 }
 
 // Simple deterministic binary codec for mock `QnnContext_getBinary` / `createFromBinary`
@@ -1968,6 +1992,131 @@ mod tests {
         let vid = add_val(g, name, DataType::Float32, dims);
         set_inline_init(g, vid, DataType::Float32, dims.to_vec(), bytes);
         vid
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_preprocessing_keeps_integer_exactness_and_float_precision_on_qnn() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let ints = |data: [i32; 4]| {
+            data.into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let floats = |data: [f32; 4]| {
+            data.into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        for (config, op, dtype, output_dtype, attributes, input, expected) in [
+            (
+                QnnConfig::htp(),
+                "Binarizer",
+                DataType::Int32,
+                DataType::Int32,
+                vec![("threshold", Attribute::Float(16_777_216.0))],
+                ints([16_777_216, 16_777_217, i32::MIN, i32::MAX]),
+                ints([0, 1, 0, 1]),
+            ),
+            (
+                QnnConfig::htp(),
+                "Imputer",
+                DataType::Int32,
+                DataType::Int32,
+                vec![
+                    ("replaced_value_int64", Attribute::Int(16_777_217)),
+                    ("imputed_value_int64s", Attribute::Ints(vec![-2, 5])),
+                ],
+                ints([16_777_217, 16_777_216, 0, 16_777_217]),
+                ints([-2, 16_777_216, 0, 5]),
+            ),
+            (
+                QnnConfig::gpu(),
+                "Imputer",
+                DataType::Float32,
+                DataType::Float32,
+                vec![
+                    ("replaced_value_float", Attribute::Float(f32::NAN)),
+                    ("imputed_value_floats", Attribute::Floats(vec![3.0, 4.0])),
+                ],
+                floats([f32::NAN, -0.0, f32::INFINITY, f32::NAN]),
+                floats([3.0, -0.0, f32::INFINITY, 4.0]),
+            ),
+            (
+                QnnConfig::gpu(),
+                "Scaler",
+                DataType::Int32,
+                DataType::Float32,
+                vec![
+                    ("offset", Attribute::Floats(vec![2.0, -1.0])),
+                    ("scale", Attribute::Floats(vec![0.5])),
+                ],
+                ints([1, 2, 3, 4]),
+                floats([-0.5, 1.5, 0.5, 2.5]),
+            ),
+            (
+                QnnConfig::gpu(),
+                "Normalizer",
+                DataType::Int32,
+                DataType::Float32,
+                vec![("norm", Attribute::String(b"L2".to_vec()))],
+                ints([3, -4, 0, 0]),
+                floats([0.6, -0.8, 0.0, 0.0]),
+            ),
+        ] {
+            let mut graph = Graph::new();
+            graph.set_opset_import("ai.onnx.ml", 1);
+            let x = add_val(&mut graph, "x", dtype, &[2, 2]);
+            let y = add_val(&mut graph, "y", output_dtype, &[2, 2]);
+            graph.add_input(x);
+            graph.add_output(y);
+            let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+            node.set_domain("ai.onnx.ml");
+            node.attributes
+                .extend(attributes.into_iter().map(|(key, attr)| (key.into(), attr)));
+            graph.insert_node(node);
+            if op == "Scaler" {
+                for narrower in [
+                    QnnConfig::htp(),
+                    QnnConfig::gpu().with_gpu(|gpu| gpu.precision = GpuPrecision::Float16),
+                ] {
+                    let (runtime, _) = mock_runtime(narrower, false, false, false);
+                    let provider = QnnExecutionProvider::with_shared_context(
+                        QnnSharedContext::new(runtime).unwrap(),
+                        None,
+                    );
+                    InferenceSession::builder()
+                        .model_graph(graph.clone(), Default::default())
+                        .execution_provider(Arc::new(provider))
+                        .option("opset_conversion", "strict")
+                        .build()
+                        .err()
+                        .expect("Scaler must not silently narrow its Float32 arithmetic");
+                }
+            }
+            let backend = config.backend;
+            let (runtime, telemetry) = mock_runtime(config, false, false, false);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            let partition = session.graph().nodes().values().next().unwrap();
+            assert_eq!(crate::compiled_qnn_backend(partition), Some(backend));
+            let input = Tensor::from_raw(dtype, vec![2, 2], &input).unwrap();
+            assert_eq!(
+                session.run(&[("x", &input)]).unwrap()[0].as_bytes(),
+                expected,
+                "{op}"
+            );
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        }
     }
 
     #[test]
