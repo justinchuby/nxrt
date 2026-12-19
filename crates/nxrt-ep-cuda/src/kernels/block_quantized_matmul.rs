@@ -1856,25 +1856,8 @@ pub(crate) fn unsupported_reason(node: &Node) -> Option<Cow<'static, str>> {
     }
 
     for name in ["K", "N"] {
-        match node.attr(name) {
-            Some(attribute) => match attribute.as_int() {
-                Some(value) if value > 0 => {}
-                Some(value) => {
-                    return Some(Cow::Owned(format!(
-                        "BlockQuantizedMatMul: attribute '{name}' must be positive, got {value} — export the static matrix dimension"
-                    )));
-                }
-                None => {
-                    return Some(Cow::Owned(format!(
-                        "BlockQuantizedMatMul: attribute '{name}' must be an integer — export the static matrix dimension"
-                    )));
-                }
-            },
-            None => {
-                return Some(Cow::Owned(format!(
-                    "BlockQuantizedMatMul: missing required positive integer attribute '{name}' — export the static matrix dimension"
-                )));
-            }
+        if let Err(reason) = required_positive_attr(node, name) {
+            return Some(Cow::Owned(reason.to_string()));
         }
     }
     None
@@ -1883,9 +1866,9 @@ pub(crate) fn unsupported_reason(node: &Node) -> Option<Cow<'static, str>> {
 fn required_positive_attr(node: &Node, name: &str) -> Result<usize> {
     let value = optional_int_attr(node, name)?
         .ok_or_else(|| error(format!("missing required integer attribute '{name}'")))?;
-    if value <= 0 {
+    if value <= 0 || value > i32::MAX as i64 {
         return Err(error(format!(
-            "attribute '{name}' must be positive, got {value}"
+            "attribute '{name}' must be a positive CUDA int32 dimension, got {value}; export a smaller projection"
         )));
     }
     usize::try_from(value)
