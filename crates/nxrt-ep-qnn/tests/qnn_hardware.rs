@@ -252,25 +252,34 @@ fn ml_feature_vectorizer_converts_and_runs_without_host_fallback_on_adreno() {
 
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and HTP or Adreno GPU hardware"]
-fn ml_array_feature_extractor_runs_exact_constant_gather_without_host_fallback() {
+fn ml_array_feature_extractor_runs_exact_gather_without_host_fallback() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::{InferenceSession, Tensor};
 
-    for (dtype, values, config) in [
+    for (dtype, values, config, constant) in [
         (
             DataType::Int32,
             [i32::MIN, 16_777_217, i32::MAX].map(i64::from),
             QnnConfig::htp(),
+            true,
         ),
         (
             DataType::Int32,
             [i32::MIN, 16_777_217, i32::MAX].map(i64::from),
             QnnConfig::gpu(),
+            true,
         ),
         (
             DataType::Int64,
             [i64::MIN + 7, (1 << 60) + 1, i64::MAX],
             QnnConfig::gpu(),
+            true,
+        ),
+        (
+            DataType::Int64,
+            [i64::MIN + 7, (1 << 60) + 1, i64::MAX],
+            QnnConfig::gpu(),
+            false,
         ),
     ] {
         let mut graph = Graph::new();
@@ -278,15 +287,20 @@ fn ml_array_feature_extractor_runs_exact_constant_gather_without_host_fallback()
         let x = add_val(&mut graph, "x", dtype, &[3]);
         let indices = add_val(&mut graph, "indices", DataType::Int64, &[2, 2]);
         let y = add_val(&mut graph, "y", dtype, &[1, 4]);
-        graph.set_inputs(vec![x]);
+        let keys = [2i64, 0, 2, 1].map(i64::to_le_bytes).concat();
+        if constant {
+            graph.set_inputs(vec![x]);
+            set_inline_init(
+                &mut graph,
+                indices,
+                DataType::Int64,
+                vec![2, 2],
+                keys.clone(),
+            );
+        } else {
+            graph.set_inputs(vec![x, indices]);
+        }
         graph.set_outputs(vec![y]);
-        set_inline_init(
-            &mut graph,
-            indices,
-            DataType::Int64,
-            vec![2, 2],
-            [2i64, 0, 2, 1].map(i64::to_le_bytes).concat(),
-        );
         let mut node = Node::new(
             NodeId(0),
             "ArrayFeatureExtractor",
@@ -319,7 +333,19 @@ fn ml_array_feature_extractor_runs_exact_constant_gather_without_host_fallback()
             compiled_qnn_backend(nodes.values().next().unwrap()),
             Some(backend)
         );
-        let output = session.run(&[("x", &input)]).unwrap();
+        assert!(session.execution_provider_fallback_report().is_none());
+        let output = if constant {
+            session.run(&[("x", &input)]).unwrap()
+        } else {
+            let bad_keys = [2, 1_i64 << 32, 2, 1].map(i64::to_le_bytes).concat();
+            let bad = Tensor::from_raw(DataType::Int64, vec![2, 2], &bad_keys).unwrap();
+            let err = session
+                .run(&[("x", &input), ("indices", &bad)])
+                .unwrap_err();
+            assert!(err.to_string().contains("outside 0..3"), "{err}");
+            let keys = Tensor::from_raw(DataType::Int64, vec![2, 2], &keys).unwrap();
+            session.run(&[("x", &input), ("indices", &keys)]).unwrap()
+        };
         assert_eq!(output[0].shape, [1, 4]);
         assert_eq!(output[0].as_bytes(), expected);
     }

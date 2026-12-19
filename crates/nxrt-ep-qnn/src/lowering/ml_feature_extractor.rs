@@ -1,12 +1,12 @@
-//! Lower ArrayFeatureExtractor when the selected features are proven at compile time.
+//! Static QNN Gather geometry with compile-time or device-checked feature indices.
 
 use nxrt_ep_ops::ml_features::{Extraction, checked_feature_indices, device::check_extractor};
 use nxrt_ir::graph_rewrite::InitializerResolver;
 use nxrt_ir::{DataType, Graph, Node, checked_expected_bytes};
 
 use super::{
-    LoweredQnnOp, LoweredTensor, LoweredUnit, QnnParamSpec, read_initializer_bytes,
-    require_static_dims,
+    LoweredQnnOp, LoweredTensor, LoweredUnit, QnnParamSpec, RuntimeCheck, ml_scores::ScoreOps,
+    read_initializer_bytes, require_static_dims,
 };
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
@@ -32,16 +32,15 @@ pub(super) fn lower(
         .map_err(|error| unsupported(error.to_string()))?;
     let ([Some(data), Some(indices)], [Some(output)]) = (node.inputs(), node.outputs()) else {
         return Err(unsupported(
-            "bind data, constant Int64 indices, and one output".into(),
+            "bind data, Int64 indices, and one output".into(),
         ));
     };
     let dtype = graph.value(*data).dtype();
+    let adreno = backend == QnnBackendKind::Gpu
+        && runtime.config().gpu.precision == GpuPrecision::UserProvided;
     let data_type = match dtype {
         DataType::Int32 => QNN_DATATYPE_INT_32,
-        DataType::Float32 | DataType::Int64
-            if backend == QnnBackendKind::Gpu
-                && runtime.config().gpu.precision == GpuPrecision::UserProvided =>
-        {
+        DataType::Float32 | DataType::Int64 if adreno => {
             if dtype == DataType::Int64 {
                 QNN_DATATYPE_INT_64
             } else {
@@ -54,25 +53,21 @@ pub(super) fn lower(
             )));
         }
     };
-    if graph.value(*indices).dtype() != DataType::Int64 || !graph.is_constant_initializer(*indices)
-    {
+    if graph.value(*indices).dtype() != DataType::Int64 {
+        return Err(unsupported("bind Int64 feature indices".into()));
+    }
+    let constant_indices = graph.is_constant_initializer(*indices);
+    if !constant_indices && !adreno {
         return Err(unsupported(
-            "bind immutable Int64 indices so QNN can prove their bounds at compile time; choose a provider with runtime index validation for dynamic indices".into(),
+            "runtime index validation requires Adreno in user-provided precision mode; choose that mode or supply immutable Int64 indices".into(),
         ));
     }
-    let index_dims: Vec<_> = require_static_dims(backend, graph, *indices)?
-        .into_iter()
-        .map(|n| n as usize)
-        .collect();
-    let raw = read_initializer_bytes(graph, *indices, resolver).ok_or_else(|| {
-        unsupported("resolve the constant feature index initializer before QNN compilation".into())
+    let index_dims = require_static_dims(backend, graph, *indices)?;
+    let index_shape: Vec<_> = index_dims.iter().map(|&n| n as usize).collect();
+    let index_bytes = checked_expected_bytes(DataType::Int64, &index_shape).ok_or_else(|| {
+        unsupported("reduce the index shape to fit QNN's addressable buffer size".into())
     })?;
-    if checked_expected_bytes(DataType::Int64, &index_dims) != Some(raw.len()) {
-        return Err(unsupported(
-            "provide one Int64 value per element of the constant index tensor".into(),
-        ));
-    }
-    let selected = raw.len() / size_of::<i64>();
+    let selected = index_bytes / size_of::<i64>();
     let data_dims = require_static_dims(backend, graph, *data)?;
     let output_dims = require_static_dims(backend, graph, *output)?;
     let input_shape: Vec<_> = data_dims.iter().map(|&n| n as usize).collect();
@@ -90,12 +85,6 @@ pub(super) fn lower(
             graph.value(*output).dtype()
         )));
     }
-    let indices = checked_feature_indices(
-        raw.chunks_exact(8)
-            .map(|bytes| i64::from_le_bytes(bytes.try_into().expect("8 byte chunk"))),
-        extraction.features,
-    )
-    .map_err(|error| unsupported(error.to_string()))?;
     if data_dims.contains(&0) || selected == 0 {
         return Err(unsupported("QNN feature extraction requires nonempty data and indices; use a provider supporting empty tensors".into()));
     }
@@ -110,22 +99,6 @@ pub(super) fn lower(
     }
     let selected = u32::try_from(selected)
         .map_err(|_| unsupported("reduce the number of indices to fit a QNN extent".into()))?;
-    let mut index_bytes = Vec::new();
-    index_bytes
-        .try_reserve_exact(raw.len() / 2)
-        .map_err(|error| {
-            unsupported(format!(
-                "cannot encode the QNN index table; reduce the number of indices: {error}"
-            ))
-        })?;
-    for index in indices {
-        let index = i32::try_from(index).map_err(|_| {
-            unsupported(format!(
-                "feature index {index} exceeds QNN's Int32 Gather range"
-            ))
-        })?;
-        index_bytes.extend_from_slice(&index.to_le_bytes());
-    }
     let axis = i32::try_from(data_dims.len() - 1)
         .map_err(|_| unsupported("feature axis exceeds QNN's Gather axis range".into()))?;
     let prefix = format!("qnn_{}_ml_extract", node.id().0);
@@ -147,25 +120,60 @@ pub(super) fn lower(
     } else {
         output.clone()
     };
-    let mut ops = vec![LoweredQnnOp {
-        name: format!("{prefix}_gather"),
-        qnn_op_type: "Gather",
-        inputs: vec![
-            onnx(*data, data_dims),
+    let (indices, mut ops) = if constant_indices {
+        let raw = read_initializer_bytes(graph, *indices, resolver).ok_or_else(|| {
+            unsupported(
+                "resolve the constant feature index initializer before QNN compilation".into(),
+            )
+        })?;
+        if raw.len() != index_bytes {
+            return Err(unsupported(
+                "provide one Int64 value per element of the constant index tensor".into(),
+            ));
+        }
+        let bytes = constant_index_bytes(raw, extraction.features, &unsupported)?;
+        (
             LoweredTensor::StaticConstant {
                 name: format!("{prefix}_indices"),
                 data_type: QNN_DATATYPE_INT_32,
                 dims: vec![selected],
                 quant: QuantEncoding::None,
-                bytes: index_bytes,
+                bytes,
             },
-        ],
+            Vec::new(),
+        )
+    } else {
+        let features = i32::try_from(extraction.features).map_err(|_| {
+            unsupported("reduce the feature width to fit QNN's Int32 Gather range".into())
+        })?;
+        if u32::try_from(index_bytes).is_err() {
+            return Err(unsupported(
+                "reduce the index shape to fit QNN's 32-bit input buffer size".into(),
+            ));
+        }
+        runtime_indices(
+            node,
+            backend,
+            LoweredTensor::OnnxValue {
+                value_id: *indices,
+                data_type: QNN_DATATYPE_INT_64,
+                dims: index_dims,
+                quant: QuantEncoding::None,
+            },
+            selected,
+            features,
+        )
+    };
+    ops.push(LoweredQnnOp {
+        name: format!("{prefix}_gather"),
+        qnn_op_type: "Gather",
+        inputs: vec![onnx(*data, data_dims), indices],
         outputs: vec![gathered.clone()],
         params: vec![QnnParamSpec::ScalarI32 {
             name: "axis",
             value: axis,
         }],
-    }];
+    });
     if rank_one {
         ops.push(LoweredQnnOp {
             name: format!("{prefix}_add_sample_axis"),
@@ -174,6 +182,97 @@ pub(super) fn lower(
             outputs: vec![output],
             params: Vec::new(),
         });
+    }
+
+    fn constant_index_bytes(
+        raw: &[u8],
+        features: usize,
+        unsupported: &impl Fn(String) -> QnnError,
+    ) -> Result<Vec<u8>> {
+        let indices = checked_feature_indices(
+            raw.chunks_exact(8)
+                .map(|bytes| i64::from_le_bytes(bytes.try_into().expect("8 byte chunk"))),
+            features,
+        )
+        .map_err(|error| unsupported(error.to_string()))?;
+        let mut index_bytes = Vec::new();
+        index_bytes
+            .try_reserve_exact(raw.len() / 2)
+            .map_err(|error| {
+                unsupported(format!(
+                    "cannot encode the QNN index table; reduce the number of indices: {error}"
+                ))
+            })?;
+        for index in indices {
+            let index = i32::try_from(index).map_err(|_| {
+                unsupported(format!(
+                    "feature index {index} exceeds QNN's Int32 Gather range"
+                ))
+            })?;
+            index_bytes.extend_from_slice(&index.to_le_bytes());
+        }
+        Ok(index_bytes)
+    }
+
+    fn runtime_indices(
+        node: &Node,
+        backend: QnnBackendKind,
+        indices: LoweredTensor,
+        selected: u32,
+        features: i32,
+    ) -> (LoweredTensor, Vec<LoweredQnnOp>) {
+        let wide = QNN_DATATYPE_INT_64;
+        let narrow = QNN_DATATYPE_INT_32;
+        let mut lower = ScoreOps::new(
+            node,
+            backend,
+            "ml_checked_index",
+            QNN_DATATYPE_FLOAT_32,
+            selected,
+            1,
+        );
+        let constant = |name, value: i64| LoweredTensor::StaticConstant {
+            name: lower.name(name),
+            data_type: wide,
+            dims: vec![1, 1],
+            quant: QuantEncoding::None,
+            bytes: value.to_le_bytes().to_vec(),
+        };
+        let zero = constant("zero", 0);
+        let bound = constant("bound", i64::from(features));
+        let flat = if indices.dims() == [selected, 1] {
+            indices
+        } else {
+            lower.internal_op("Reshape", vec![indices], wide, 1, Vec::new())
+        };
+        let below = lower.compare("ElementWiseLess", flat.clone(), zero.clone());
+        let above = lower.compare("ElementWiseGreaterEqual", flat.clone(), bound);
+        // Replace both invalid ranges before the narrowing cast or the Gather can run.
+        let safe_lower = lower.internal_op(
+            "ElementWiseSelect",
+            vec![below, zero.clone(), flat.clone()],
+            wide,
+            1,
+            Vec::new(),
+        );
+        let safe = lower.internal_op(
+            "ElementWiseSelect",
+            vec![above, zero, safe_lower],
+            wide,
+            1,
+            Vec::new(),
+        );
+        let invalid = lower.compare("ElementWiseNotEqual", flat, safe.clone());
+        lower.reject_if_any(
+            invalid,
+            RuntimeCheck::FeatureIndexOutOfBounds {
+                features: features as u32,
+            },
+        );
+        let indices = lower.internal_op("Cast", vec![safe], narrow, 1, Vec::new());
+        let gather_indices = lower.internal_shaped(narrow, vec![selected]);
+        lower.emit("Reshape", vec![indices], gather_indices.clone(), Vec::new());
+        (gather_indices, lower.ops)
     }
     Ok(LoweredUnit {
         consumed_nodes: vec![node.id()],

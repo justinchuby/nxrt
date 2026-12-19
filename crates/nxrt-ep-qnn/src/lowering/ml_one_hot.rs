@@ -4,7 +4,8 @@ use nxrt_ep_ops::one_hot_encoder::device::{NumericSpec, float32_truncation_bound
 use nxrt_ir::{DataType, Graph, Node};
 
 use super::{
-    LoweredTensor, LoweredUnit, QnnParamSpec, RuntimeCheck, ml_scores::ScoreOps,
+    LoweredTensor, LoweredUnit, RuntimeCheck,
+    ml_scores::{ScoreOps, reduce_axis},
     require_static_dims,
 };
 use crate::config::{GpuPrecision, QnnBackendKind};
@@ -163,7 +164,7 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         dims: output_dims,
         quant: QuantEncoding::None,
     };
-    let select = vec![matches, active, zero.clone()];
+    let select = vec![matches, active, zero];
     if spec.requires_status() {
         let matrix = lower.internal_op(
             "ElementWiseSelect",
@@ -179,24 +180,9 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             1,
             reduce_axis(1),
         );
-        let missing = lower.compare("ElementWiseEqual", hits, zero.clone());
-        let one = lower.constant("unknown".into(), 1, [1.0]);
-        let flags = lower.internal_op(
-            "ElementWiseSelect",
-            vec![missing, one, zero],
-            QNN_DATATYPE_FLOAT_32,
-            1,
-            Vec::new(),
-        );
-        lower.emit(
-            "ReduceMax",
-            vec![flags],
-            LoweredTensor::RuntimeStatus {
-                node: node.id(),
-                check: RuntimeCheck::OneHotUnknown,
-            },
-            reduce_axis(0),
-        );
+        let zero = lower.constant("empty_row".into(), 1, [0.0]);
+        let missing = lower.compare("ElementWiseEqual", hits, zero);
+        lower.reject_if_any(missing, RuntimeCheck::OneHotUnknown);
         lower.emit("Reshape", vec![matrix], output, Vec::new());
     } else if output.dims() == [rows, width] {
         lower.emit("ElementWiseSelect", select, output, Vec::new());
@@ -211,19 +197,6 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         lower.emit("Reshape", vec![matrix], output, Vec::new());
     }
 
-    fn reduce_axis(axis: u32) -> Vec<QnnParamSpec> {
-        vec![
-            QnnParamSpec::TensorU32 {
-                name: "axes",
-                dims: vec![1],
-                values: vec![axis],
-            },
-            QnnParamSpec::ScalarBool {
-                name: "keep_dims",
-                value: true,
-            },
-        ]
-    }
     Ok(LoweredUnit {
         consumed_nodes: vec![node.id()],
         ops: lower.ops,

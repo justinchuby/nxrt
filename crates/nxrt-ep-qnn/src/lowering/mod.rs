@@ -135,6 +135,7 @@ impl LoweredTensor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimeCheck {
     OneHotUnknown,
+    FeatureIndexOutOfBounds { features: u32 },
 }
 
 impl RuntimeCheck {
@@ -143,9 +144,12 @@ impl RuntimeCheck {
 
     pub(crate) fn tensor_name(self, graph: &str, node: NodeId) -> String {
         let tag = match self {
-            Self::OneHotUnknown => "v1_one_hot",
+            Self::OneHotUnknown => format!("v1_one_hot_v{}", node.0),
+            Self::FeatureIndexOutOfBounds { features } => {
+                format!("v1_feature_index_v{}_{features}", node.0)
+            }
         };
-        format!("{graph}{}{tag}_v{}", Self::PREFIX, node.0)
+        format!("{graph}{}{tag}", Self::PREFIX)
     }
 
     pub(crate) fn from_tensor_name(graph: &str, name: &str) -> Result<Option<Self>> {
@@ -160,6 +164,13 @@ impl RuntimeCheck {
             .is_some_and(|id| id.parse::<u32>().is_ok())
         {
             return Ok(Some(Self::OneHotUnknown));
+        }
+        if let Some((id, width)) = tag
+            .strip_prefix("v1_feature_index_v")
+            .and_then(|suffix| suffix.split_once('_'))
+            && let (Ok(_), Ok(features @ 1..)) = (id.parse::<u32>(), width.parse::<u32>())
+        {
+            return Ok(Some(Self::FeatureIndexOutOfBounds { features }));
         }
         Err(QnnError::InvalidConfig {
             field: "graph.validation_output",

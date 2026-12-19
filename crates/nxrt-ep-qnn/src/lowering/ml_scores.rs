@@ -5,10 +5,12 @@ use nxrt_ir::Node;
 use nxrt_ir::linear_regressor::Transform;
 use nxrt_ir::ml_probit::{self, Binary, Unary};
 
-use super::{LoweredQnnOp, LoweredTensor, QnnParamSpec};
+use super::{LoweredQnnOp, LoweredTensor, QnnParamSpec, RuntimeCheck};
 use crate::config::QnnBackendKind;
 use crate::error::{QnnError, Result};
-use crate::ffi::{QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_16, Qnn_DataType_t};
+use crate::ffi::{
+    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_16, QNN_DATATYPE_FLOAT_32, Qnn_DataType_t,
+};
 use crate::shared_context::QuantEncoding;
 
 pub(super) struct ScoreOps<'a> {
@@ -252,6 +254,36 @@ impl<'a> ScoreOps<'a> {
         self.internal_op(kind, vec![a, b], QNN_DATATYPE_BOOL_8, 1, Vec::new())
     }
 
+    pub fn reject_if_any(&mut self, mask: LoweredTensor, check: RuntimeCheck) {
+        let constant = |name, value: f32| LoweredTensor::StaticConstant {
+            name: self.name(name),
+            data_type: QNN_DATATYPE_FLOAT_32,
+            dims: vec![1, 1],
+            quant: QuantEncoding::None,
+            bytes: value.to_le_bytes().to_vec(),
+        };
+        let flags = self.internal_op(
+            "ElementWiseSelect",
+            vec![
+                mask,
+                constant("status_one", 1.0),
+                constant("status_zero", 0.0),
+            ],
+            QNN_DATATYPE_FLOAT_32,
+            1,
+            Vec::new(),
+        );
+        self.emit(
+            "ReduceMax",
+            vec![flags],
+            LoweredTensor::RuntimeStatus {
+                node: self.node.id(),
+                check,
+            },
+            reduce_axis(0),
+        );
+    }
+
     pub fn select(
         &mut self,
         mask: LoweredTensor,
@@ -266,6 +298,20 @@ impl<'a> ScoreOps<'a> {
             Vec::new(),
         )
     }
+}
+
+pub(super) fn reduce_axis(axis: u32) -> Vec<QnnParamSpec> {
+    vec![
+        QnnParamSpec::TensorU32 {
+            name: "axes",
+            dims: vec![1],
+            values: vec![axis],
+        },
+        QnnParamSpec::ScalarBool {
+            name: "keep_dims",
+            value: true,
+        },
+    ]
 }
 
 fn softmax_parameters() -> Vec<QnnParamSpec> {

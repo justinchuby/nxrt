@@ -351,6 +351,9 @@ impl QnnCompiledGraphKernel {
                 RuntimeCheck::OneHotUnknown if flag == 1.0 => {
                     "OneHotEncoder zeros=0 received an unknown category; supply a category from the model's table or set zeros=1 to allow unknowns".into()
                 }
+                RuntimeCheck::FeatureIndexOutOfBounds { features } if flag == 1.0 => format!(
+                    "ArrayFeatureExtractor received an index outside 0..{features}; supply nonnegative indices less than the trailing feature width"
+                ),
                 _ => format!(
                     "backend returned invalid flag {flag:?}; check the QAIRT runtime and recompile the model"
                 ),

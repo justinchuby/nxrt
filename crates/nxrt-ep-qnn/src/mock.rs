@@ -1417,6 +1417,18 @@ unsafe extern "C" fn mock_graph_execute(
             }
             "Cast"
                 if int_values.contains_key(&op.input_names[0])
+                    && g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_INT_32 =>
+            {
+                let narrowed = int_values[&op.input_names[0]]
+                    .iter()
+                    .map(|&x| i64::from(x as i32))
+                    .collect();
+                let output = &op.output_names[0];
+                int_values.insert(output.clone(), narrowed);
+                shapes.insert(output.clone(), g.tensors[output].dims.clone());
+            }
+            "Cast"
+                if int_values.contains_key(&op.input_names[0])
                     && g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_32 =>
             {
                 let values_as_float = int_values[&op.input_names[0]]
@@ -2987,7 +2999,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
-    fn ml_feature_extractor_lowers_flat_constant_indices_without_numeric_rounding() {
+    fn ml_feature_extractor_lowers_flat_indices_without_numeric_rounding() {
         use nxrt_session::{InferenceSession, Tensor};
 
         let make_graph =
@@ -3066,7 +3078,48 @@ mod tests {
         let expected = [wide[2], wide[0], wide[2], wide[1]]
             .map(i64::to_le_bytes)
             .concat();
-        run(wide_graph.clone(), QnnConfig::gpu(), input, &expected);
+        run(
+            wide_graph.clone(),
+            QnnConfig::gpu(),
+            input.clone(),
+            &expected,
+        );
+
+        let graph = make_graph(DataType::Int64, &[3], &[1, 4], None);
+        let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                QnnSharedContext::new(runtime).unwrap(),
+                None,
+            )))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(QnnBackendKind::Gpu)
+        );
+        for invalid in [-1, 3, 1_i64 << 32, i64::MIN] {
+            let bytes = [2, invalid, 2, 1].map(i64::to_le_bytes).concat();
+            let indices = Tensor::from_raw(DataType::Int64, vec![2, 2], &bytes).unwrap();
+            let error = session
+                .run(&[("x", &input), ("indices", &indices)])
+                .unwrap_err();
+            assert!(error.to_string().contains("outside 0..3"), "{error}");
+        }
+        let bytes = indices.map(i64::to_le_bytes).concat();
+        let indices_input = Tensor::from_raw(DataType::Int64, vec![2, 2], &bytes).unwrap();
+        let output = session
+            .run(&[("x", &input), ("indices", &indices_input)])
+            .unwrap();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].as_bytes(), expected);
+        assert_eq!(telemetry.lock().unwrap().graphs_executed, 5);
 
         let bits = [
             0x8000_0000u32,
