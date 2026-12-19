@@ -1,4 +1,4 @@
-use nxrt_ir::linear_regressor::Transform;
+use nxrt_ir::{linear_regressor::Transform, svm_regressor::KernelKind};
 
 use super::{Builder, LIMIT, Result, SvmModel, Value, error};
 use crate::region::builder::word_grid;
@@ -59,9 +59,9 @@ pub(super) fn emit(
         && svm.supports != 0
     {
         let supports = svm.supports as i32;
-        let dots = support_dots(builder, input, [rows, features, supports], &svm.vectors)?;
+        let responses = support_responses(builder, input, [rows, features, supports], svm)?;
         // The reference blends the support responses from positive zero, not the dot identity.
-        (dots, supports, "")
+        (responses, supports, "")
     } else {
         (input, features, NEGATIVE_ZERO)
     };
@@ -79,7 +79,7 @@ pub(super) fn emit(
         })
         .collect();
     let parameters = builder.word_constant([1, 1, columns * (features + 1), 2], &parameters)?;
-    let body = ordered_dot(features);
+    let body = ordered_reduction(features, false);
     let one_class = svm.is_some_and(|svm| svm.one_class);
     if uses_packed_scores(transform, one_class) {
         let elements = rows * columns;
@@ -160,20 +160,33 @@ MAIN_FUNCTION($0) {{
     )
 }
 
-fn support_dots(
+fn support_responses(
     builder: &mut Builder<'_>,
     input: Value,
     [rows, features, supports]: [i32; 3],
-    vectors: &[f32],
+    svm: &SvmModel,
 ) -> Result<Value> {
     let mut inputs = vec![(c"input", input)];
     if features != 0 {
-        let words: Vec<_> = vectors.iter().copied().flat_map(widen).collect();
+        let words: Vec<_> = svm.vectors.iter().copied().flat_map(widen).collect();
         let parameters = builder.word_constant([1, 1, features * supports, 2], &words)?;
         inputs.push((c"parameters", parameters));
     }
-    let body = ordered_dot(features);
-    let code = [SUPPORT_START, NEGATIVE_ZERO, &body, SUPPORT_END]
+    let (squared_distance, initial, response) = match svm.kind {
+        KernelKind::Linear => (false, NEGATIVE_ZERO, String::new()),
+        KernelKind::Rbf => (
+            true,
+            "",
+            [
+                wide::affine_in_place("a_words", -f64::from(svm.parameters[0]), None),
+                wide::exponential_in_place("a_words"),
+            ]
+            .concat(),
+        ),
+        _ => return Err(error("FP64 support kernel needs LINEAR or RBF")),
+    };
+    let body = ordered_reduction(features, squared_distance);
+    let code = [SUPPORT_START, initial, &body, &response, SUPPORT_END]
         .concat()
         .replace("FEATURE_COUNT", &features.to_string())
         .replace("SUPPORT_COUNT", &supports.to_string());
@@ -185,13 +198,19 @@ fn widen(value: f32) -> [i32; 2] {
     [bits as i32, (bits >> 32) as i32]
 }
 
-fn ordered_dot(features: i32) -> String {
+fn ordered_reduction(features: i32, squared_distance: bool) -> String {
     if features == 0 {
         // A zero-width input binds a one-word zero placeholder.
         "a_words.y |= args.input.Read(0, 0, 0).x;\n".into()
     } else {
+        let terms = if squared_distance {
+            [DELTA_START, ADD_BINARY64, DELTA_END].concat()
+        } else {
+            "int4 words = feature_words;\nint4 factor = support_words;\n".into()
+        };
         [
             DOT_START,
+            &terms,
             MULTIPLY_BINARY64,
             DOT_PRODUCT,
             ADD_BINARY64,
@@ -230,8 +249,23 @@ const DOT_START: &str = r#"
     for (int channel = 0; channel < FEATURE_COUNT; ++channel) {
       int4 b_words;
       {
-        int4 words = args.input.Read(row * FEATURE_COUNT + channel, 0, 0);
-        int4 factor = args.parameters.Read(base + channel, 0, 0);
+        int4 feature_words = args.input.Read(row * FEATURE_COUNT + channel, 0, 0);
+        int4 support_words = args.parameters.Read(base + channel, 0, 0);
+"#;
+
+const DELTA_START: &str = r#"
+        int4 delta;
+        {
+          int4 a_words = feature_words;
+          int4 b_words = support_words;
+          b_words.y ^= ucl::Reinterpret<uint, int>(0x80000000u);
+"#;
+
+const DELTA_END: &str = r#"
+          delta = words;
+        }
+        int4 words = delta;
+        int4 factor = delta;
 "#;
 
 const DOT_PRODUCT: &str = r#"

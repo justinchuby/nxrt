@@ -202,10 +202,11 @@ impl<'a> ModelAttributes<'a> {
 
     fn f64_features(&self) -> F64Features {
         if self.labels.is_none() {
-            let linear = self.svm.as_ref().is_none_or(|model| {
-                model.supports == 0 || matches!(model.kind, svm::KernelKind::Linear)
+            let supported = self.svm.as_ref().is_none_or(|model| {
+                model.supports == 0
+                    || matches!(model.kind, svm::KernelKind::Linear | svm::KernelKind::Rbf)
             });
-            if linear {
+            if supported {
                 F64Features::WideProjection
             } else {
                 F64Features::UnsupportedRegression
@@ -234,7 +235,7 @@ fn storage(dtype: DataType, f64_features: F64Features) -> Result<i32> {
             F64Features::RoundBeforeProjection => Ok(3),
             F64Features::WideProjection => Ok(F64_PROJECTION),
             F64Features::UnsupportedRegression => Err(error(
-                "FP64 regression with a nonlinear support-vector kernel requires a provider that preserves FP64 through that calculation",
+                "FP64 SVM regression supports LINEAR and RBF; use a provider preserving FP64 for other support kernels",
             )),
         },
         _ => Err(error(format_args!(
@@ -370,7 +371,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
         svm: attrs.svm.as_ref().map(|model| SvmModel {
             supports: model.supports,
             vectors: model.support_vectors.to_vec(),
-            kind: model.kind as i32,
+            kind: model.kind,
             parameters: model.parameters,
             rho: model.rho,
             one_class: model.one_class,
@@ -384,7 +385,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
 struct SvmModel {
     supports: usize,
     vectors: Vec<f32>,
-    kind: i32,
+    kind: svm::KernelKind,
     parameters: [f32; 3],
     rho: f32,
     one_class: bool,
@@ -667,7 +668,7 @@ impl LinearModel {
                         features,
                         &svm.vectors,
                         svm.supports as i32,
-                        svm.kind,
+                        svm.kind as i32,
                         svm.parameters,
                     )?,
                     svm.supports as i32,

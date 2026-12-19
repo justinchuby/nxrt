@@ -66,7 +66,7 @@ fn subtract(output: &str, a: &str, b: &str) -> String {
     )
 }
 
-fn exp_negative_magnitude() -> String {
+fn exponential() -> String {
     const ORDER: usize = 16;
     let coefficients: Vec<_> = (0..=ORDER)
         .scan(1u64, |factorial, i| {
@@ -78,8 +78,8 @@ fn exp_negative_magnitude() -> String {
     // the small integer exponent. The low part restores the reduction's precision.
     let ln2_hi = words(LN2_HI);
     let ln2_lo = words(LN2_LO);
-    let scale_hi = "ucl::Init<int4>(0, (1023 - min(k, 1022)) << 20, 0, 0)";
-    let scale_lo = "ucl::Init<int4>(0, (1023 - max(0, k - 1022)) << 20, 0, 0)";
+    let scale_hi = "ucl::Init<int4>(0, (1023 + primary_scale) << 20, 0, 0)";
+    let scale_lo = "ucl::Init<int4>(0, (1023 - k - primary_scale) << 20, 0, 0)";
     format!(
         r#"
 int4 exp_value = ucl::Init<int4>(0);
@@ -93,11 +93,11 @@ if (magnitude_hi < 0x40880000u) {{
     // Float32 only chooses a power of two; the residual uses the original bits.
     k = ucl::Convert<int>(ucl::Reinterpret<uint, float>(narrowed) * 1.4426950408889634f + 0.5f);
   }}
+  k = value.y < 0 ? k : -k;
   uint float_bits = ucl::Reinterpret<float, uint>(ucl::Convert<float>(k));
   {F32_BITS_TO_F64_WORDS}
   int4 exponent = b_words;
   int4 residual = value;
-  residual.y |= ucl::Reinterpret<uint, int>(0x80000000u);
   int4 term;
   {reduce_hi}
   {subtract_hi}
@@ -111,10 +111,13 @@ if (magnitude_hi < 0x40880000u) {{
     {next_sum}
   }}
   // Apply two powers of two so subnormals round only at the final scale.
+  int primary_scale = max(-1022, min(-k, 1023));
   {apply_lo}
   {apply_hi}
 }} else if (magnitude_hi > 0x7ff00000u || (magnitude_hi == 0x7ff00000u && value.x != 0)) {{
   exp_value.y = 0x7ff80000;
+}} else if (value.y >= 0) {{
+  exp_value.y = 0x7ff00000;
 }}
 "#,
         reduce_hi = multiply("term", "exponent", &ln2_hi),
@@ -130,20 +133,37 @@ if (magnitude_hi < 0x40880000u) {{
     )
 }
 
+pub(crate) fn exponential_in_place(slot: &str) -> String {
+    format!(
+        "{{ int4 value = {slot};\n{}\n{slot} = exp_value; }}",
+        exponential()
+    )
+}
+
+pub(crate) fn affine_in_place(slot: &str, scale: f64, bias: Option<f64>) -> String {
+    let scaled = multiply("affine_value", slot, &words(scale));
+    let centered = bias.map_or_else(String::new, |bias| {
+        add("affine_value", "affine_value", &words(bias))
+    });
+    format!("{{ int4 affine_value;\n{scaled}\n{centered}\n{slot} = affine_value; }}")
+}
+
 pub(crate) fn logistic_in_place(slot: &str) -> String {
     let one = words(1.0);
     format!(
         r#"
 {{
   int4 value = {slot};
+  bool negative = value.y < 0;
+  value.y |= ucl::Reinterpret<uint, int>(0x80000000u);
   {exponential}
   int4 divisor;
   {add_one}
-  int4 numerator = value.y < 0 ? exp_value : {one};
+  int4 numerator = negative ? exp_value : {one};
   {normalize}
 }}
 "#,
-        exponential = exp_negative_magnitude(),
+        exponential = exponential(),
         add_one = add("divisor", "exp_value", &one),
         normalize = divide(slot, "numerator", "divisor"),
     )
@@ -299,7 +319,7 @@ MAIN_FUNCTION($0) {{
 }}
 "#,
         subtract = add("value", "value", "maximum"),
-        exp = exp_negative_magnitude(),
+        exp = exponential(),
     );
     let terms = builder.named_word_shader(
         [(c"scores", scores), (c"maximum", maximum)],

@@ -15134,21 +15134,6 @@ fn strict_ml_float64_regression() -> anyhow::Result<()> {
         node.set_domain("ai.onnx.ml");
         node.attributes
             .extend(attrs.into_iter().map(|(key, attr)| (key.into(), attr)));
-        if shape == [2, 2] {
-            let mut nonlinear = graph.clone();
-            let mut rbf = node.clone();
-            rbf.attributes
-                .insert("kernel_type".into(), Attribute::String("RBF".into()));
-            rbf.attributes.insert(
-                "kernel_params".into(),
-                Attribute::Floats(vec![0.5, 0.0, 0.0]),
-            );
-            nonlinear.insert_node(rbf);
-            assert!(
-                build(nonlinear).is_err(),
-                "strict Metal must not narrow an FP64 RBF support response"
-            );
-        }
         graph.insert_node(node);
         let input = Tensor::from_raw(
             DataType::Float64,
@@ -21088,6 +21073,113 @@ fn strict_ml_float64_regression_transforms_before_cast() -> anyhow::Result<()> {
                     got.to_bits().abs_diff(want.to_bits()) <= 2
                 },
                 "{op}/{transform}: Metal {got:?}, CPU {want:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_float64_svm_rbf_keeps_distance_exponential_and_margin_wide() -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    for (samples, support, coefficient, gamma, rho, one_class, expected_labels) in [
+        (
+            vec![16_777_217.0f64, 16_777_216.0, 16_777_218.0],
+            16_777_216.0,
+            1.0,
+            0.5,
+            -0.75,
+            true,
+            vec![-1.0, 1.0, -1.0],
+        ),
+        (
+            vec![744.0f64.sqrt(), 745.0f64.sqrt(), 746.0f64.sqrt()],
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            true,
+            vec![1.0, 1.0, -1.0],
+        ),
+        (
+            vec![14.0, 15.0, 20.0, f64::INFINITY, f64::NAN],
+            0.0,
+            f32::MAX,
+            0.5,
+            0.0,
+            false,
+            vec![],
+        ),
+        (
+            vec![0.0, 8.0, 10.0, 1e5],
+            0.0,
+            1e-40,
+            -1.0,
+            0.0,
+            false,
+            vec![],
+        ),
+        (
+            vec![-0.0, 1e-200, 1e200, f64::INFINITY],
+            0.0,
+            1.0,
+            -0.0,
+            0.0,
+            false,
+            vec![],
+        ),
+    ] {
+        let rows = samples.len();
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = graph.create_named_value("x", DataType::Float64, static_shape([rows, 1]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([rows, 1]));
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "SVMRegressor", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes.extend([
+            ("n_supports".into(), Attribute::Int(1)),
+            ("support_vectors".into(), Attribute::Floats(vec![support])),
+            ("coefficients".into(), Attribute::Floats(vec![coefficient])),
+            ("rho".into(), Attribute::Floats(vec![rho])),
+            ("one_class".into(), Attribute::Int(i64::from(one_class))),
+            ("kernel_type".into(), Attribute::String("RBF".into())),
+            (
+                "kernel_params".into(),
+                Attribute::Floats(vec![gamma, 0.0, 0.0]),
+            ),
+        ]);
+        graph.insert_node(node);
+        let input = Tensor::from_raw(
+            DataType::Float64,
+            vec![rows, 1],
+            &samples
+                .into_iter()
+                .flat_map(f64::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )?;
+        let cpu = InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .build()?
+            .run(&[("x", &input)])?;
+        let metal = build(graph)?.run(&[("x", &input)])?;
+        assert_eq!(metal[0].shape, [rows, 1]);
+        let got = metal[0].to_vec_f32();
+        if one_class {
+            assert_eq!(got, expected_labels);
+        }
+        for (got, want) in got.into_iter().zip(cpu[0].to_vec_f32()) {
+            assert!(
+                if want.is_nan() {
+                    got.is_nan()
+                } else if !want.is_finite() || want == 0.0 {
+                    got.to_bits() == want.to_bits()
+                } else {
+                    got.to_bits().abs_diff(want.to_bits()) <= 2
+                },
+                "RBF gamma {gamma:?}, coefficient {coefficient}: Metal {got:?}, CPU {want:?}"
             );
         }
     }

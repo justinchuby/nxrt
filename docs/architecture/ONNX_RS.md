@@ -1175,10 +1175,11 @@ and select them from raw scores before post-transform. Drift also accepts
 little-endian Float64 `LinearClassifier` features and rounds them to Float32
 before projection. For `LinearRegressor` and linear `SVMRegressor` (direct or
 support-vector), Drift keeps each product, the ordered sums, and bias addition
-in Float64 for up to 65,536 features and supports. It applies `LOGISTIC`,
-`SOFTMAX`, `SOFTMAX_ZERO`, and `PROBIT` in Float64 before the final Float32
-cast, or the one-class SVM threshold before narrowing. Nonlinear Float64
-SVM support-vector kernels are not admitted.
+in Float64 for up to 65,536 features and supports. `RBF` SVM regression also
+keeps feature differences, squared distances, and exponential responses in
+Float64. Drift applies `LOGISTIC`, `SOFTMAX`, `SOFTMAX_ZERO`, and `PROBIT` in
+Float64 before the final Float32 cast, or the one-class SVM threshold before
+narrowing. Float64 `POLY` and `SIGMOID` support-vector kernels are not admitted.
 Drift also supports omitted classifier intercepts, resolving the binary
 one- versus two-score layout from the actual feature width.
 The legacy one-margin
