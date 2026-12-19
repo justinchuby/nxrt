@@ -200,10 +200,12 @@ impl<'a> ModelAttributes<'a> {
 
     fn f64_features(&self) -> F64Features {
         if self.labels.is_none() {
-            let direct = self.svm.as_ref().is_none_or(|model| model.supports == 0);
+            let linear = self.svm.as_ref().is_none_or(|model| {
+                model.supports == 0 || matches!(model.kind, svm::KernelKind::Linear)
+            });
             let needs_transform = !matches!(self.transform, regressor::Transform::None)
                 && !self.svm.as_ref().is_some_and(|model| model.one_class);
-            if direct && !needs_transform {
+            if linear && !needs_transform {
                 F64Features::WideProjection
             } else {
                 F64Features::UnsupportedRegression
@@ -240,7 +242,7 @@ fn storage(dtype: DataType, f64_features: F64Features) -> Result<i32> {
             F64Features::RbfDeltas => Ok(4),
             F64Features::WideProjection => Ok(F64_PROJECTION),
             F64Features::UnsupportedRegression => Err(error(
-                "FP64 regression with support vectors or a score transform requires a provider that preserves FP64 through those operations",
+                "FP64 regression with a nonlinear support-vector kernel or a score transform requires a provider that preserves FP64 through those operations",
             )),
         },
         _ => Err(error(format_args!(
@@ -277,7 +279,12 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
     if let Some(features) = features {
         let targets = attrs.projection.resolve(features)?;
         if code == F64_PROJECTION {
-            f64_projection::validate(features, targets)?;
+            f64_projection::validate(
+                rows,
+                features,
+                targets,
+                attrs.svm.as_ref().map_or(0, |model| model.supports),
+            )?;
         }
         validate_linear_transform(
             attrs.labels.is_some() && attrs.svm_classifier.is_none(),
@@ -454,7 +461,12 @@ impl Kernel for LinearModel {
         };
         let targets = self.projection.resolve(features)?;
         if code == F64_PROJECTION {
-            f64_projection::validate(features, targets)?;
+            f64_projection::validate(
+                Some(rows),
+                features,
+                targets,
+                self.svm.as_ref().map_or(0, |model| model.supports),
+            )?;
         }
         validate_linear_transform(
             self.labels.is_some() && self.svm_classifier.is_none(),
@@ -630,16 +642,13 @@ impl LinearModel {
             } else {
                 builder.word_input([1, 1, rows * features, 2])?
             };
-            let bias = self.svm.as_ref().map(|svm| [svm.rho]);
             let scores = f64_projection::emit(
                 &mut builder,
                 input,
                 [rows, features, targets],
                 &self.coefficients,
-                bias.as_ref()
-                    .map(|bias| bias.as_slice())
-                    .or(self.intercepts.as_deref()),
-                self.svm.as_ref().is_some_and(|svm| svm.one_class),
+                self.intercepts.as_deref(),
+                self.svm.as_ref(),
             )?;
             return builder.finish(&[scores]);
         }

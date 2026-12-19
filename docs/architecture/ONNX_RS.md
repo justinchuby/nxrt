@@ -1139,11 +1139,11 @@ return Float32 scores. Float64 regression computes in Float64 before output
 rounding. Classifiers use Float32 projection, support Int64 and String labels,
 and select them from raw scores before post-transform. Drift also accepts
 little-endian Float64 `LinearClassifier` features and rounds them to Float32
-before projection. For `LinearRegressor` and direct `SVMRegressor`, Drift
-keeps products, the ordered sum, and bias addition in Float64 for up to
-65,536 features. It supports `NONE` and applies direct one-class SVM's
-threshold before narrowing. Other Float64 regression post-transforms and
-support-vector SVM regression are not admitted.
+before projection. For `LinearRegressor` and linear `SVMRegressor` (direct or
+support-vector), Drift keeps each product, the ordered sums, and bias addition
+in Float64 for up to 65,536 features and supports. It supports `NONE` and
+applies one-class SVM's threshold before narrowing. Other Float64 regression
+post-transforms and nonlinear SVM support-vector kernels are not admitted.
 Drift also supports omitted classifier intercepts, resolving the binary
 one- versus two-score layout from the actual feature width.
 The legacy one-margin

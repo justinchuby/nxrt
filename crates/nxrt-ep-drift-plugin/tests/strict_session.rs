@@ -15078,6 +15078,49 @@ fn strict_ml_float64_regression() -> anyhow::Result<()> {
             ],
             vec![0.5],
         ),
+        (
+            "SVMRegressor",
+            [2, 2],
+            vec![huge, 1.0, 16_777_216.0, 1.0],
+            1,
+            vec![
+                ("n_supports", Attribute::Int(2)),
+                (
+                    "support_vectors",
+                    Attribute::Floats(vec![1.0, 1.0, 1.0, 0.0]),
+                ),
+                ("coefficients", Attribute::Floats(vec![1.0, -1.0])),
+                ("rho", Attribute::Floats(vec![0.5])),
+            ],
+            vec![0.5, 1.5],
+        ),
+        (
+            "SVMRegressor",
+            [2, 1],
+            vec![denormal, -denormal],
+            1,
+            vec![
+                ("n_supports", Attribute::Int(1)),
+                ("support_vectors", Attribute::Floats(vec![1.0])),
+                ("coefficients", Attribute::Floats(vec![1.0])),
+                ("rho", Attribute::Floats(vec![0.0])),
+                ("one_class", Attribute::Int(1)),
+            ],
+            vec![1.0, -1.0],
+        ),
+        (
+            "SVMRegressor",
+            [1, 0],
+            vec![],
+            1,
+            vec![
+                ("n_supports", Attribute::Int(1)),
+                ("support_vectors", Attribute::Floats(vec![])),
+                ("coefficients", Attribute::Floats(vec![-1.0])),
+                ("rho", Attribute::Floats(vec![-0.0])),
+            ],
+            vec![0.0],
+        ),
     ] {
         let mut graph = Graph::new();
         graph.set_opset_import("", 18);
@@ -15101,6 +15144,21 @@ fn strict_ml_float64_regression() -> anyhow::Result<()> {
             assert!(
                 build(nonlinear).is_err(),
                 "strict Metal must not narrow Float64 scores before softmax"
+            );
+        }
+        if shape == [2, 2] {
+            let mut nonlinear = graph.clone();
+            let mut rbf = node.clone();
+            rbf.attributes
+                .insert("kernel_type".into(), Attribute::String("RBF".into()));
+            rbf.attributes.insert(
+                "kernel_params".into(),
+                Attribute::Floats(vec![0.5, 0.0, 0.0]),
+            );
+            nonlinear.insert_node(rbf);
+            assert!(
+                build(nonlinear).is_err(),
+                "strict Metal must not narrow an FP64 RBF support response"
             );
         }
         graph.insert_node(node);
