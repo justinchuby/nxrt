@@ -3609,7 +3609,7 @@ fn load_draft_model(
             draft_session.as_ref(),
             draft_io.as_ref(),
             config.page_size,
-            nxrt_kv::KvDType::F32,
+            config.kv_cache_dtype,
         )?;
         let draft_kv_cache =
             if let Some(kv_model) = &draft_kv_model {
@@ -5426,7 +5426,7 @@ mod pool_sizing_tests {
     }
 
     #[test]
-    fn native_graph_io_kv_page_cost_matches_ort_session_for_same_model() -> anyhow::Result<()> {
+    fn native_f32_graph_keeps_its_width_while_default_ort_mirror_uses_half() -> anyhow::Result<()> {
         let model_path = tiny_llm_model_path()?;
         let io = tiny_llm_io()?;
         let config = EngineConfig::default();
@@ -5455,10 +5455,13 @@ mod pool_sizing_tests {
         let ort_config = governor_kv_config(Some(&ort_kv_model), &config)?;
         let native_config = governor_native_kv_config(Some(&native_kv_model), &config)?;
 
-        assert_eq!(native_config.page_size_bytes, ort_config.page_size_bytes);
+        assert_eq!(
+            native_config.page_size_bytes,
+            ort_config.page_size_bytes.map(|bytes| bytes * 2)
+        );
         assert_eq!(
             native_config.bytes_per_token(),
-            ort_config.bytes_per_token()
+            ort_config.bytes_per_token().map(|bytes| bytes * 2)
         );
         assert_ne!(
             native_config.page_size_bytes,

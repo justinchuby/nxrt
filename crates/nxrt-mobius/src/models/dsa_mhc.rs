@@ -248,6 +248,7 @@ pub struct DsaMhcDefinition {
 }
 
 pub struct DsaMhcDecoder {
+    cache_dtype: DataType,
     def: DsaMhcDefinition,
 }
 
@@ -258,7 +259,23 @@ impl DsaMhcDecoder {
                 "dsa/mhc decoder requires positive hidden width, context, hc_lanes, and at least one layer",
             ));
         }
-        Ok(Self { def })
+        Ok(Self {
+            def,
+            cache_dtype: DataType::Float32,
+        })
+    }
+
+    pub(crate) fn with_cache_dtype(mut self, dtype: DataType) -> Result<Self> {
+        if !matches!(
+            dtype,
+            DataType::Float16 | DataType::Float32 | DataType::BFloat16
+        ) {
+            return Err(bad(format!(
+                "unsupported attention cache dtype {dtype:?}. Select F16, BF16 or F32"
+            )));
+        }
+        self.cache_dtype = dtype;
+        Ok(self)
     }
 
     pub fn source_context(&self) -> usize {
@@ -993,7 +1010,7 @@ impl DsaMhcDecoder {
                         i,
                         "key",
                         &[1, m.heads as i64, 0, k_w],
-                        DataType::Float32,
+                        self.cache_dtype,
                         PortMode::Append {
                             max: context,
                             role: StatePortRole::Key,
@@ -1004,7 +1021,7 @@ impl DsaMhcDecoder {
                         i,
                         "value",
                         &[1, m.heads as i64, 0, v_w],
-                        DataType::Float32,
+                        self.cache_dtype,
                         PortMode::Append {
                             max: context,
                             role: StatePortRole::Value,
@@ -1042,7 +1059,7 @@ impl DsaMhcDecoder {
                         i,
                         "key",
                         &[1, g.kv_heads as i64, 0, g.head_width as i64],
-                        DataType::Float32,
+                        self.cache_dtype,
                         PortMode::Append {
                             max: context,
                             role: StatePortRole::Key,
@@ -1053,7 +1070,7 @@ impl DsaMhcDecoder {
                         i,
                         "value",
                         &[1, g.kv_heads as i64, 0, g.head_width as i64],
-                        DataType::Float32,
+                        self.cache_dtype,
                         PortMode::Append {
                             max: context,
                             role: StatePortRole::Value,
@@ -1376,19 +1393,23 @@ impl DsaMhcDecoder {
                             } else {
                                 (q_nope, k_nope)
                             };
-                            let pres_k = op.onnx(
-                                "Concat",
-                                &[past_k.into(), (&k_cat).into()],
-                                &[("axis", Attribute::Int(2))],
+                            let pres_k = super::state_ports::append_kv(
+                                op,
+                                past_k,
+                                &k_cat,
+                                self.cache_dtype,
                             )?;
-                            let pres_v = op.onnx(
-                                "Concat",
-                                &[past_v.into(), (&v_bhtd).into()],
-                                &[("axis", Attribute::Int(2))],
+                            let pres_v = super::state_ports::append_kv(
+                                op,
+                                past_v,
+                                &v_bhtd,
+                                self.cache_dtype,
                             )?;
                             outputs_to_bind.push((format!("present.{i}.key"), pres_k.clone()));
                             outputs_to_bind.push((format!("present.{i}.value"), pres_v.clone()));
 
+                            let pres_k = op.cast(&pres_k, DataType::Float32)?;
+                            let pres_v = op.cast(&pres_v, DataType::Float32)?;
                             let causal_3d = build_causal_additive_mask_3d(op, past_k, &pres_k)?;
                             let attn_mask =
                                 if let (Some(idx_spec), Some(p_idx_k)) = (&m.indexer, past_idx_k) {
@@ -1517,19 +1538,15 @@ impl DsaMhcDecoder {
                                 q = rotary.rotate(op, &q, &cos, &sin, g.heads)?;
                                 k = rotary.rotate(op, &k, &cos, &sin, g.kv_heads)?;
                             }
-                            let pres_k = op.onnx(
-                                "Concat",
-                                &[past_k.into(), (&k).into()],
-                                &[("axis", Attribute::Int(2))],
-                            )?;
-                            let pres_v = op.onnx(
-                                "Concat",
-                                &[past_v.into(), (&v).into()],
-                                &[("axis", Attribute::Int(2))],
-                            )?;
+                            let pres_k =
+                                super::state_ports::append_kv(op, past_k, &k, self.cache_dtype)?;
+                            let pres_v =
+                                super::state_ports::append_kv(op, past_v, &v, self.cache_dtype)?;
                             outputs_to_bind.push((format!("present.{i}.key"), pres_k.clone()));
                             outputs_to_bind.push((format!("present.{i}.value"), pres_v.clone()));
 
+                            let pres_k = op.cast(&pres_k, DataType::Float32)?;
+                            let pres_v = op.cast(&pres_v, DataType::Float32)?;
                             let causal_3d = build_causal_additive_mask_3d(op, past_k, &pres_k)?;
                             let attn_mask =
                                 if let (Some(idx_spec), Some(p_idx_k)) = (&g.indexer, past_idx_k) {

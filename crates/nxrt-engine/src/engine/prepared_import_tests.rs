@@ -93,7 +93,12 @@ mod oracle {
 }
 
 fn config() -> EngineConfig {
+    // The legacy independent fixture oracles compute unrounded F32 history.
     EngineConfig {
+        gguf_import: crate::GgufImportPolicy {
+            kv_storage: ImportedKvStorage::Float32,
+            ..Default::default()
+        },
         decode_backend: EngineDecodeBackend::Native,
         native_device: Some(crate::NativeDecodeDevice::Cpu),
         limits: ResourceLimits {
@@ -253,7 +258,12 @@ fn bare_gguf_engine_frontdoor_matches_scalar_logits_full_and_incremental_kv() {
         let original = fixture.bare_container();
         std::fs::write(&path, &original).unwrap();
         let mut policy = config();
-        policy.gguf_import.kv_storage = storage;
+        if storage == ImportedKvStorage::Float16 {
+            policy.gguf_import = Default::default();
+            assert_eq!(policy.gguf_import.kv_storage, storage);
+        } else {
+            policy.gguf_import.kv_storage = storage;
+        }
         let mut engine = Engine::from_dir(&path, policy).unwrap();
         assert_prepared_tokenizer_is_owned_not_a_fake_artifact(
             &engine,
@@ -636,7 +646,12 @@ fn bare_gguf_packed_q4_engine_frontdoor_matches_authored_scalar_levels_and_kv() 
         let path = source.path().join("packed.gguf");
         std::fs::write(&path, fixture.bare_container()).unwrap();
         let mut policy = config();
-        policy.gguf_import.kv_storage = storage;
+        if storage == ImportedKvStorage::Float16 {
+            policy.gguf_import = Default::default();
+            assert_eq!(policy.gguf_import.kv_storage, storage);
+        } else {
+            policy.gguf_import.kv_storage = storage;
+        }
         let mut engine = Engine::from_dir(&path, policy).unwrap();
         let expected = fixture.reference(&[1, 3, 2], 1.0, dtype.to_onnx());
         let logits = engine
@@ -930,6 +945,7 @@ fn bare_gguf_default_native_device_resolves_cpu_and_preserves_logits() {
     let path = root.path().join("auto-placement.gguf");
     std::fs::write(&path, fixture.bare_container()).unwrap();
     let mut policy = config();
+    policy.gguf_import = Default::default();
     policy.decode_backend = EngineConfig::default().decode_backend;
     policy.native_device = None;
     assert_eq!(policy.decode_backend, EngineDecodeBackend::Native);
@@ -950,7 +966,7 @@ fn bare_gguf_default_native_device_resolves_cpu_and_preserves_logits() {
             .device,
         crate::NativeDecodeDevice::Cpu
     );
-    let expected = fixture.reference(&[1, 3, 2], 1.0, DataType::Float32.to_onnx());
+    let expected = fixture.reference(&[1, 3, 2], 1.0, DataType::Float16.to_onnx());
     let logits = engine
         .native_decode_session_mut()
         .unwrap()
@@ -974,6 +990,7 @@ fn bare_gguf_prepared_auto_placement_is_frozen_and_rejects_explicit_device_chang
     let path = root.path().join("frozen-placement.gguf");
     std::fs::write(&path, fixture.bare_container()).unwrap();
     let mut policy = config();
+    policy.gguf_import = Default::default();
     policy.native_device = None;
     let session_options = SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cpu"));
     let selection = nxrt_ort::ModelPackageSelection {
@@ -1010,7 +1027,7 @@ fn bare_gguf_prepared_auto_placement_is_frozen_and_rejects_explicit_device_chang
             .device,
         crate::NativeDecodeDevice::Cpu
     );
-    let expected = fixture.reference(&[1, 3, 2], 1.0, DataType::Float32.to_onnx());
+    let expected = fixture.reference(&[1, 3, 2], 1.0, DataType::Float16.to_onnx());
     let logits = engine
         .native_decode_session_mut()
         .unwrap()
@@ -2321,6 +2338,7 @@ fn original_windowed_cuda_fixture() -> anyhow::Result<(EngineConfig, std::path::
         mmproj: Some(GgufSourceSelection::Discover(root.join("projector.gguf"))),
         ..Default::default()
     };
+    policy.gguf_import.kv_storage = ImportedKvStorage::Float32;
     policy.gguf_import.windowed_cuda_image_max_peak_kv_bytes = NonZeroUsize::new(96 << 20);
     policy.limits.vram_limit = ResourceLimit::Bytes(12 << 30);
     Ok((policy, decoder, image))
@@ -2993,6 +3011,7 @@ fn qwen4_prepared_native_original_mapping_survives_front_doors_until_last_backin
     .unwrap();
     let provider: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
     let mut policy = config();
+    policy.gguf_import = Default::default();
     policy.limits.disk_spill_limit = Some(ResourceLimit::Bytes(0));
     let prepared = Engine::prepare_model_source(
         &path,

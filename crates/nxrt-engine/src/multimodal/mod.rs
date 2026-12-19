@@ -900,6 +900,10 @@ mod media_binding_tests {
             "implementation":{"kind":"adapter","abi":extension.identity,"version":extension.version},
             "ports":{"inputs":{"encoded":encoded_contract},"outputs":{"processed":contract}}
         });
+        // Empty step lists are omitted when serializing a workflow.
+        if value.get("steps").is_none() {
+            value["steps"] = serde_json::json!([]);
+        }
         value["steps"].as_array_mut().unwrap().push(serde_json::json!({
             "kind":"invoke","component":"preprocessor","inputs":{"encoded":endpoint},"outputs":{"processed":output}
         }));

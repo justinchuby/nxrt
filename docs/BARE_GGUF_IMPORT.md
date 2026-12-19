@@ -198,21 +198,24 @@ share Model I/O's default bounds: 256 members per role and 64 MiB per header.
 construction, major inline numeric graph constants and logical expansion
 inventory. These are coarse safeguards, not per-node or ordinary-header quota
 accounting. `ImportedKvStorage` declares
-Float32/Float16/Bfloat16 graph KV storage separately from the paged logical F32
-codec. Input embedding capacity, output logits width and tokenizer inventory
+graph KV storage separately from the paged mirror codec. Input embedding capacity, output logits width and tokenizer inventory
 remain independent; input-only IDs are legal when their real embedding row exists.
 
 For LFM3, the selected graph KV storage applies to attention keys and values,
 not short-convolution history. Keys are rounded after normalization/RoPE and
 values after projection, before attention; attention accumulation remains
 Float32. Short-convolution history and audio-component state remain Float32.
-Float32 is still the default; select `ImportedKvStorage::Float16` explicitly
-(`--gguf-kv-storage f16` on `nxrt serve` and the other model-loading commands, or
-`ONNX_GENAI_GGUF_KV_STORAGE`) to use half-precision backbone KV. That flag sets
-the authored graph cache storage for every bare-GGUF model in the invocation;
-`models-preset` rejects it per model. It is distinct from `--kv-cache-dtype`,
-which selects the paged logical mirror codec and must remain `f32` for bare
-GGUF. The native CPU EP can lower compatible attention subgraphs to
+
+Bare GGUF attention K/V and the host paged mirror both default to Float16.
+Use `--gguf-kv-storage` or `ONNX_GENAI_GGUF_KV_STORAGE` to select graph
+storage for all bare GGUF models in the invocation. The independent
+`--kv-cache-dtype` or `ONNX_GENAI_KV_CACHE_DTYPE` controls mirror storage.
+Bare GGUF accepts f16 and f32 for the mirror. Use both flags with `f32`
+to reproduce the previous precision. Existing ONNX graph ports keep their
+declared types. The opt-in windowed image worker requires explicit Float32
+append storage in the engine API and selects it by default on the CLI.
+
+The native CPU EP can lower compatible attention subgraphs to
 storage-aware kernels that read retained Float16/Bfloat16 KV directly and
 accumulate in Float32 with bounded tiled scratch. Other paths retain the
 canonical graph casts. Half-sized retained state alone is not a speedup claim.

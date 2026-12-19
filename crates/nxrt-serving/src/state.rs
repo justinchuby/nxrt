@@ -251,16 +251,12 @@ fn describe_limit(limit: ResourceLimit) -> String {
 
 /// Parse a user-supplied KV cache dtype string.
 ///
-/// Extends `KvDType::from_metadata_name` with the terse `"f32"` alias that is
-/// the canonical default for the `--kv-cache-dtype` flag.
+/// Accept the same precision names as the page store.
 pub fn parse_kv_cache_dtype(s: &str) -> Result<KvDType, String> {
-    let lower = s.trim().to_ascii_lowercase();
-    let normalised = match lower.as_str() {
-        "f32" => "float32",
-        other => other,
-    };
-    KvDType::from_metadata_name(normalised).map_err(|_| {
-        format!("invalid KV cache dtype '{s}'; accepted values: f32, int8, fp8_e4m3fn, fp8_e5m2")
+    KvDType::from_metadata_name(s).map_err(|_| {
+        format!(
+            "invalid KV cache dtype '{s}'; accepted values: f16, f32, int8, fp8_e4m3fn, fp8_e5m2"
+        )
     })
 }
 
@@ -1759,11 +1755,11 @@ fn explicit_gguf_source_configs_reach_every_cold_loader_without_discovery() {
         .gguf_import
         .auxiliary_configs
         .insert("processor".into(), "explicit processor.json".into());
-    global.engine_config.gguf_import.kv_storage = nxrt_engine::ImportedKvStorage::Float16;
+    global.engine_config.gguf_import.kv_storage = nxrt_engine::ImportedKvStorage::Float32;
     let selected = selected_model_config(&spec, &global).unwrap();
     assert_eq!(
         selected.engine_config.gguf_import.kv_storage,
-        nxrt_engine::ImportedKvStorage::Float16,
+        nxrt_engine::ImportedKvStorage::Float32,
         "invocation-wide graph KV storage survives per-model and cold-load placement selection"
     );
     assert_eq!(

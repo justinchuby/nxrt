@@ -1352,7 +1352,11 @@ fn packed_attention_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
             return None;
         }
         let shape = logical_shape(graph, *input).ok()?;
-        if !matches!(shape.as_slice(), [1, _, _, width] if *width > 0 && width.is_multiple_of(align))
+        // A growing cache starts with no storage. Attention treats empty
+        // past ports as absent. Do not try to bind their private widening
+        // casts, or apply this exception to the first nonempty decode.
+        let empty_past = matches!(shape.as_slice(), [_, _, 0, _]);
+        if (!empty_past && !matches!(shape.as_slice(), [1, _, _, width] if *width > 0 && width.is_multiple_of(align)))
             || shape != logical_shape(graph, *output).ok()?
         {
             return None;
@@ -1360,10 +1364,14 @@ fn packed_attention_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
         let uses = graph.uses(*output);
         (!uses.is_empty() && uses.iter().all(|(id, slot)| {
             let node = graph.node(*id);
-            matches!(slot, 1 | 2)
-                && node.inputs().get(4..).is_none_or(|past| past.iter().all(Option::is_none))
-                && matches!(node.outputs(), [Some(_)])
-                && crate::attention::AttentionSpec::parse(node, graph.effective_opset(node).unwrap_or(0)).is_some()
+            let private_read = if empty_past {
+                matches!(slot, 4 | 5)
+            } else {
+                matches!(slot, 1 | 2)
+                    && node.inputs().get(4..).is_none_or(|past| past.iter().all(Option::is_none))
+                    && matches!(node.outputs(), [Some(_)])
+            };
+            private_read && crate::attention::AttentionSpec::parse(node, graph.effective_opset(node).unwrap_or(0)).is_some()
         })).then_some((*output, *input))
     }).collect()
 }
@@ -14107,6 +14115,40 @@ fn recurrent_query_geometry_uses_decode_cache_only_for_one_row() {
         }
         graph.insert_node(recurrent);
         assert_eq!(single_query_past(&graph), (rows == 1).then_some(0));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn empty_past_cast_is_private_to_attention_only_on_the_initial_step() {
+    use nxrt_ir::{Attribute, NodeId, static_shape};
+    for length in [0, 1] {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 23);
+        let past = graph.create_value(DataType::Float16, static_shape([1, 2, length, 8]));
+        let cast = graph.create_value(DataType::Float32, static_shape([1, 2, length, 8]));
+        let q = graph.create_value(DataType::Float32, static_shape([1, 2, 1, 8]));
+        let y = graph.create_value(DataType::Float32, static_shape([1, 2, 1, 8]));
+        graph.add_input(past);
+        graph.add_input(q);
+        graph.add_output(y);
+        let mut widen = Node::new(NodeId(0), "Cast", vec![Some(past)], vec![cast]);
+        widen
+            .attributes
+            .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+        graph.insert_node(widen);
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Attention",
+            vec![Some(q), Some(q), Some(q), None, Some(cast), Some(cast)],
+            vec![y],
+        ));
+        assert_eq!(
+            packed_attention_casts(&graph).get(&cast).copied(),
+            (length == 0).then_some(past)
+        );
+        graph.add_output(cast);
+        assert!(packed_attention_casts(&graph).is_empty());
     }
 }
 

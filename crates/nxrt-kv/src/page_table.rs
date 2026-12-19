@@ -76,6 +76,7 @@ pub trait KvPageStore: fmt::Debug + Send + Sync {
 /// Storage lengths needed to allocate one physical page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageStoreLayout {
+    pub f16_len: usize,
     pub f32_len: usize,
     pub int8_len: usize,
     pub fp8_len: usize,
@@ -85,6 +86,7 @@ pub struct PageStoreLayout {
 impl PageStoreLayout {
     pub fn host_allocated_bytes(self) -> u64 {
         (self.f32_len as u64 + self.scale_len as u64) * size_of::<f32>() as u64
+            + self.f16_len as u64 * size_of::<half::f16>() as u64
             + self.int8_len as u64
             + self.fp8_len as u64
     }
@@ -143,6 +145,7 @@ impl Clone for Box<dyn KvPageStore> {
 pub struct HostPageStoreView<'a> {
     pub data: &'a [f32],
     pub quantized_data: &'a [i8],
+    pub f16_data: &'a [half::f16],
     pub fp8_data: &'a [u8],
     pub quant_scales: &'a [f32],
 }
@@ -152,6 +155,7 @@ pub struct HostPageStoreView<'a> {
 pub struct HostPageStoreViewMut<'a> {
     pub data: &'a mut [f32],
     pub quantized_data: &'a mut [i8],
+    pub f16_data: &'a mut [half::f16],
     pub fp8_data: &'a mut [u8],
     pub quant_scales: &'a mut [f32],
 }
@@ -166,6 +170,7 @@ pub struct HostPageStore {
     residency: Device,
     pub data: Vec<f32>,
     pub quantized_data: Vec<i8>,
+    pub f16_data: Vec<half::f16>,
     pub fp8_data: Vec<u8>,
     pub quant_scales: Vec<f32>,
 }
@@ -176,6 +181,7 @@ impl HostPageStore {
             residency,
             data: vec![0.0; layout.f32_len],
             quantized_data: vec![0; layout.int8_len],
+            f16_data: vec![half::f16::ZERO; layout.f16_len],
             fp8_data: vec![0; layout.fp8_len],
             quant_scales: vec![1.0; layout.scale_len],
         }
@@ -191,6 +197,7 @@ impl KvPageStore for HostPageStore {
         let f32_bytes = size_of::<f32>() as u64;
         (self.data.len() as u64) * f32_bytes
             + (self.quantized_data.len() as u64)
+            + (self.f16_data.len() as u64) * size_of::<half::f16>() as u64
             + (self.fp8_data.len() as u64)
             + (self.quant_scales.len() as u64) * f32_bytes
     }
@@ -198,6 +205,7 @@ impl KvPageStore for HostPageStore {
     fn reset_storage(&mut self) {
         self.data.fill(0.0);
         self.quantized_data.fill(0);
+        self.f16_data.fill(half::f16::ZERO);
         self.fp8_data.fill(0);
         self.quant_scales.fill(1.0);
     }
@@ -206,6 +214,7 @@ impl KvPageStore for HostPageStore {
         Some(HostPageStoreView {
             data: &self.data,
             quantized_data: &self.quantized_data,
+            f16_data: &self.f16_data,
             fp8_data: &self.fp8_data,
             quant_scales: &self.quant_scales,
         })
@@ -215,6 +224,7 @@ impl KvPageStore for HostPageStore {
         Some(HostPageStoreViewMut {
             data: &mut self.data,
             quantized_data: &mut self.quantized_data,
+            f16_data: &mut self.f16_data,
             fp8_data: &mut self.fp8_data,
             quant_scales: &mut self.quant_scales,
         })
@@ -232,6 +242,7 @@ impl KvPageStore for HostPageStore {
     fn copy_from_host(&mut self, source: HostPageStoreView<'_>) -> Result<(), KvError> {
         if self.data.len() != source.data.len()
             || self.quantized_data.len() != source.quantized_data.len()
+            || self.f16_data.len() != source.f16_data.len()
             || self.fp8_data.len() != source.fp8_data.len()
             || self.quant_scales.len() != source.quant_scales.len()
         {
@@ -239,6 +250,7 @@ impl KvPageStore for HostPageStore {
         }
         self.data.copy_from_slice(source.data);
         self.quantized_data.copy_from_slice(source.quantized_data);
+        self.f16_data.copy_from_slice(source.f16_data);
         self.fp8_data.copy_from_slice(source.fp8_data);
         self.quant_scales.copy_from_slice(source.quant_scales);
         Ok(())
@@ -282,6 +294,8 @@ impl KvPageStoreFactory for HostPageStoreFactory {
 /// Scalar storage type for KV page tensors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvDType {
+    /// IEEE binary16 key/value data without scales.
+    F16,
     /// 32-bit floating point key/value data.
     F32,
     /// Symmetric signed 8-bit quantized K/V data with external scaling.
@@ -299,7 +313,8 @@ impl KvDType {
     pub fn from_metadata_name(name: &str) -> Result<Self, KvError> {
         let normalized = name.trim().to_ascii_lowercase().replace('-', "_");
         match normalized.as_str() {
-            "float32" | "fp32" | "float16" | "fp16" | "half" | "bfloat16" | "bf16" => Ok(Self::F32),
+            "f16" | "float16" | "fp16" | "half" => Ok(Self::F16),
+            "f32" | "float32" | "fp32" | "bfloat16" | "bf16" => Ok(Self::F32),
             "int8" => Ok(Self::Int8),
             "float8_e4m3fn" | "fp8_e4m3fn" | "float8_e4m3" | "fp8_e4m3" => Ok(Self::Fp8E4M3Fn),
             "float8_e5m2" | "fp8_e5m2" => Ok(Self::Fp8E5M2),
@@ -311,17 +326,18 @@ impl KvDType {
         match self {
             Self::Fp8E4M3Fn => Some(Fp8Format::E4M3Fn),
             Self::Fp8E5M2 => Some(Fp8Format::E5M2),
-            Self::F32 | Self::Int8 => None,
+            Self::F32 | Self::F16 | Self::Int8 => None,
         }
     }
 
     const fn is_quantized(self) -> bool {
-        !matches!(self, Self::F32)
+        !matches!(self, Self::F32 | Self::F16)
     }
 
     const fn precision_rank(self) -> u8 {
         match self {
-            Self::F32 => 3,
+            Self::F32 => 4,
+            Self::F16 => 3,
             Self::Fp8E4M3Fn | Self::Fp8E5M2 => 2,
             Self::Int8 => 1,
         }
@@ -594,7 +610,7 @@ pub enum KvKind {
 /// A physical page holding KV data for a fixed number of tokens.
 ///
 /// Logical tensor shape is `[L, 2, H, P, D]`, where axis 1 is `0 = key`,
-/// `1 = value`. Physical f32, int8, and fp8 buffers contain only components
+/// `1 = value`. Physical f32, f16, int8, and fp8 buffers contain only components
 /// assigned to that precision. Quantized components use one scale per head.
 /// The flat logical offset is:
 /// `(((((layer * 2 + kv) * H + head) * P + token_offset) * D) + dim)`.
@@ -618,6 +634,7 @@ struct ComponentStorage {
     dtype: KvDType,
     data_offset: usize,
     quantized_offset: usize,
+    f16_offset: usize,
     fp8_offset: usize,
     scale_offset: usize,
 }
@@ -633,6 +650,7 @@ impl Page {
         let mut storage_layout = Vec::new();
         let mut data_len = 0;
         let mut quantized_len = 0;
+        let mut f16_len = 0;
         let mut fp8_len = 0;
         let mut scale_len = 0;
         if let Some(quant_config) = quant_config
@@ -649,11 +667,13 @@ impl Page {
                         dtype,
                         data_offset: data_len,
                         quantized_offset: quantized_len,
+                        f16_offset: f16_len,
                         fp8_offset: fp8_len,
                         scale_offset: scale_len,
                     });
                     match dtype {
                         KvDType::F32 => data_len += component_len,
+                        KvDType::F16 => f16_len += component_len,
                         KvDType::Int8 => {
                             quantized_len += component_len;
                             scale_len += scale_slots;
@@ -667,6 +687,7 @@ impl Page {
             }
         }
         let store_layout = PageStoreLayout {
+            f16_len,
             f32_len: data_len,
             int8_len: quantized_len,
             fp8_len,
@@ -756,6 +777,7 @@ impl Page {
         let mut types = Vec::new();
         for storage in &self.storage_layout {
             let name = match storage.dtype {
+                KvDType::F16 => "f16",
                 KvDType::F32 => "f32",
                 KvDType::Int8 => "int8",
                 KvDType::Fp8E4M3Fn => "fp8-e4m3fn",
@@ -809,6 +831,7 @@ impl Page {
         let head_len = page_size * head_dim;
         let within = head * head_len + token_offset * head_dim + dim;
         Ok(match storage.dtype {
+            KvDType::F16 => view.f16_data[storage.f16_offset + within].to_f32(),
             KvDType::F32 => view.data[storage.data_offset + within],
             KvDType::Int8 => {
                 let scale =
@@ -854,6 +877,11 @@ impl Page {
         let head_len = page_size * head_dim;
         let within = head * head_len + token_offset * head_dim;
         match storage.dtype {
+            KvDType::F16 => {
+                use half::slice::HalfFloatSliceExt;
+                let offset = storage.f16_offset + within;
+                view.f16_data[offset..offset + head_dim].convert_from_f32_slice(values);
+            }
             KvDType::F32 => {
                 let offset = storage.data_offset + within;
                 view.data[offset..offset + head_dim].copy_from_slice(values);
@@ -1568,6 +1596,7 @@ impl PageTable {
             let scale_slots = (geom.num_kv_heads * page_size) as u64;
             for kind in [KvKind::Key, KvKind::Value] {
                 per_page = per_page.saturating_add(match quant_config.dtype(layer, kind) {
+                    KvDType::F16 => component_len.saturating_mul(size_of::<half::f16>() as u64),
                     KvDType::F32 => component_len.saturating_mul(f32_bytes),
                     KvDType::Int8 => component_len.saturating_add(scale_slots * f32_bytes),
                     KvDType::Fp8E4M3Fn | KvDType::Fp8E5M2 => {
@@ -2210,6 +2239,7 @@ mod migration_tests {
                 bytes: vec![
                     0;
                     layout.f32_len * size_of::<f32>()
+                        + layout.f16_len * size_of::<half::f16>()
                         + layout.int8_len
                         + layout.fp8_len
                         + layout.scale_len * size_of::<f32>()
@@ -2259,6 +2289,11 @@ mod migration_tests {
         fn copy_from_host(&mut self, source: HostPageStoreView<'_>) -> Result<(), KvError> {
             let mut offset = 0;
             for value in source.data.iter().chain(source.quant_scales) {
+                let bytes = value.to_ne_bytes();
+                self.bytes[offset..offset + bytes.len()].copy_from_slice(&bytes);
+                offset += bytes.len();
+            }
+            for value in source.f16_data {
                 let bytes = value.to_ne_bytes();
                 self.bytes[offset..offset + bytes.len()].copy_from_slice(&bytes);
                 offset += bytes.len();
@@ -2329,6 +2364,40 @@ mod migration_tests {
             view.fp8_data.to_vec(),
             view.quant_scales.to_vec(),
         )
+    }
+
+    #[test]
+    fn half_page_migration_keeps_bits_and_resets_the_entire_payload() {
+        let mut table = PageTable::new_with_layer_configs(
+            2,
+            1,
+            KvDType::F16,
+            vec![LayerTensorConfig {
+                num_kv_heads: 1,
+                head_dim: 2,
+            }],
+        );
+        let id = table.allocate(Device::Gpu(0)).unwrap();
+        table
+            .pages
+            .get_mut(&id)
+            .unwrap()
+            .write_head_token(2, 2, 1, 0, 1, &[0.125, -2.5])
+            .unwrap();
+        let before = table.pages[&id].host_view().unwrap().f16_data.to_vec();
+        assert_eq!(before[7].to_f32(), -2.5);
+        let moved = table.migrate_page(id, Device::Cpu).unwrap();
+        assert_eq!(moved.bytes_copied, 16);
+        let page = table.pages.get_mut(&id).unwrap();
+        assert_eq!(page.host_view().unwrap().f16_data, before);
+        page.reset_storage(None);
+        assert!(
+            page.host_view()
+                .unwrap()
+                .f16_data
+                .iter()
+                .all(|v| v.to_bits() == 0)
+        );
     }
 
     #[test]
@@ -2500,6 +2569,7 @@ mod pool_accounting_tests {
     #[test]
     fn the_planned_pool_size_equals_what_the_pool_actually_allocates() {
         for (label, page_size, pages, layers, kv_heads, head_dim, dtype) in [
+            ("f16 uniform", 16, 8, 4, 2, 64, KvDType::F16),
             ("f32 uniform", 16, 8, 4, 2, 64, KvDType::F32),
             ("f32 wide", 32, 3, 2, 8, 128, KvDType::F32),
             ("int8", 16, 5, 3, 4, 64, KvDType::Int8),

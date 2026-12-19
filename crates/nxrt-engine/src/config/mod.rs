@@ -902,7 +902,7 @@ pub struct EngineConfig {
     /// Controls how KV tensors are stored in the paged cache after being
     /// written from model outputs. The model's own I/O dtype (Float32 /
     /// Float16) is independent of this setting; the cache quantises/
-    /// dequantises internally.  Defaults to `KvDType::F32` (no quantisation).
+    /// dequantises internally.  Defaults to `KvDType::F16` (IEEE binary16).
     pub kv_cache_dtype: KvDType,
     /// Optional tiered RAM+SSD block-chained prefix & recurrent-sidecar cache
     /// directory. When set (or via `ONNX_GENAI_KV_CACHE_DIR`), Native decoders
@@ -1162,7 +1162,7 @@ impl Default for EngineConfig {
             speculative_mode: SpeculativeMode::None,
             speculative_pool: SpeculativePoolConfig::default(),
             auto_enable_mtp: true,
-            kv_cache_dtype: KvDType::F32,
+            kv_cache_dtype: KvDType::F16,
             kv_cache_dir: None,
             kv_cache_ram_bytes: None,
             kv_cache_disk_bytes: None,

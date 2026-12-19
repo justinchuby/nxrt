@@ -43,7 +43,7 @@ impl Default for GgufImportPolicy {
             hf_config: None,
             auxiliary_configs: Default::default(),
             fixed_attention: false,
-            kv_storage: ImportedKvStorage::Float32,
+            kv_storage: ImportedKvStorage::Float16,
             windowed_image_max_peak_kv_bytes: None,
             windowed_cuda_image_max_peak_kv_bytes: None,
             graph_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),

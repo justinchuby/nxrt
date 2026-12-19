@@ -303,6 +303,26 @@ fn verify_dsa_mhc_prefill_decode(
         max_nodes: 16384,
         max_inline_bytes: 4 * 1024 * 1024,
     };
+    let half = gguf::build(
+        &group,
+        BuildOptions {
+            cache_dtype: DataType::Float16,
+            ..opts
+        },
+    )
+    .unwrap();
+    for state in &half.decoder.state_groups {
+        for port in &state.ports {
+            if matches!(
+                port.role,
+                Some(nxrt_metadata::StatePortRole::Key | nxrt_metadata::StatePortRole::Value)
+            ) {
+                assert_eq!(port.contract.dtype, "float16");
+            } else {
+                assert_ne!(port.contract.dtype, "float16");
+            }
+        }
+    }
     let resolved =
         gguf::resolve(&group, opts, None).unwrap_or_else(|e| panic!("resolve {label} failed: {e}"));
     let built = resolved

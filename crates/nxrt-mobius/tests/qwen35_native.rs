@@ -142,6 +142,26 @@ fn check_kernel(moe: bool, merged: bool, fused_experts: bool, kernel: usize) {
             .source_context(),
         19
     );
+    let half = gguf::build(
+        &admitted_group,
+        BuildOptions {
+            cache_dtype: DataType::Float16,
+            ..options(false)
+        },
+    )
+    .unwrap();
+    for state in &half.decoder.state_groups {
+        for port in &state.ports {
+            if matches!(
+                port.role,
+                Some(nxrt_metadata::StatePortRole::Key | nxrt_metadata::StatePortRole::Value)
+            ) {
+                assert_eq!(port.contract.dtype, "float16");
+            } else {
+                assert_ne!(port.contract.dtype, "float16");
+            }
+        }
+    }
     let make = |embeds| {
         let built = gguf::build(&admitted_group, options(embeds)).unwrap();
         assert_eq!(built.max_sequence_length, 6);
@@ -378,6 +398,8 @@ fn check_kernel(moe: bool, merged: bool, fused_experts: bool, kernel: usize) {
     }
     let mut half = options(false);
     half.cache_dtype = DataType::Float16;
+    assert!(gguf::inspect_headers(&index, half, None).is_ok());
+    half.cache_dtype = DataType::Int8;
     assert!(gguf::inspect_headers(&index, half, None).is_err());
     assert!(gguf::inspect_headers(&index, options(false), None).is_ok());
     assert_eq!(

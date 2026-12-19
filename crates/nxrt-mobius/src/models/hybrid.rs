@@ -623,16 +623,19 @@ impl HybridBackbone {
                     let c = module.config;
                     let key_dtype = op.type_info(&state.key)?.map(|ty| ty.dtype);
                     let cache_dtype = match key_dtype {
-                        Some(dt @ (DataType::Float16 | DataType::Float8E4M3FN)) if fixed_cache => {
-                            dt
-                        }
+                        Some(DataType::Float16) => DataType::Float16,
+                        Some(dt @ DataType::Float8E4M3FN) if fixed_cache => dt,
                         _ => DataType::Float32,
                     };
                     tensor(&state.key, cache_dtype, 4, Some(c.head_width as i64))?;
                     tensor(&state.value, cache_dtype, 4, Some(c.head_width as i64))?;
                     tensor(
                         &state.pooled_keys,
-                        cache_dtype,
+                        if fixed_cache {
+                            cache_dtype
+                        } else {
+                            DataType::Float32
+                        },
                         3,
                         Some(c.indexer.head_width as i64),
                     )?;

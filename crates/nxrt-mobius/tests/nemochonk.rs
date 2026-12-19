@@ -402,6 +402,26 @@ fn nemo_wide_residual_gdp_sparse_mqa_and_latent_moe_execute_and_carry() {
             Ok(())
         })
         .unwrap();
+    let half = gguf::build(
+        &group,
+        BuildOptions {
+            cache_dtype: DataType::Float16,
+            ..options()
+        },
+    )
+    .unwrap();
+    for state in &half.decoder.state_groups {
+        for port in &state.ports {
+            if matches!(
+                port.role,
+                Some(nxrt_metadata::StatePortRole::Key | nxrt_metadata::StatePortRole::Value)
+            ) {
+                assert_eq!(port.contract.dtype, "float16");
+            } else {
+                assert_ne!(port.contract.dtype, "float16");
+            }
+        }
+    }
     let resolved = gguf::resolve(&group, options(), None).unwrap();
     assert_eq!(resolved.source_context(), 32);
     let short = gguf::inspect_headers(
