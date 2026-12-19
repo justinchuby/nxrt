@@ -762,15 +762,18 @@ pub fn is_sequence_op(op_type: &str, domain: &str) -> bool {
 }
 
 fn is_zip_map(op_type: &str, domain: &str) -> bool {
-    op_type == nxrt_ir::ml_maps::ZIP_MAP && domain == nxrt_ir::ml_maps::DOMAIN
+    use nxrt_ir::ml_maps::MapOperator;
+    MapOperator::from_tag(op_type, domain) == Some(MapOperator::ZipMap)
 }
 
 fn is_dict_vectorizer(op_type: &str, domain: &str) -> bool {
-    op_type == nxrt_ir::ml_maps::DICT_VECTORIZER && domain == nxrt_ir::ml_maps::DOMAIN
+    use nxrt_ir::ml_maps::MapOperator;
+    MapOperator::from_tag(op_type, domain) == Some(MapOperator::DictVectorizer)
 }
 
 fn is_cast_map(op_type: &str, domain: &str) -> bool {
-    op_type == nxrt_ir::ml_maps::CAST_MAP && domain == nxrt_ir::ml_maps::DOMAIN
+    use nxrt_ir::ml_maps::MapOperator;
+    MapOperator::from_tag(op_type, domain) == Some(MapOperator::CastMap)
 }
 
 pub fn is_container_op(op_type: &str, domain: &str) -> bool {

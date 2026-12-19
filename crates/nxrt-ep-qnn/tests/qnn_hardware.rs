@@ -554,8 +554,9 @@ fn ml_tree_min_max_keep_sparse_targets_on_adreno() {
 
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
-fn ml_linear_classifier_converts_and_selects_exact_labels_on_adreno() {
+fn ml_linear_classifier_and_host_zip_map_run_without_fallback_on_adreno() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::map_sequence::MapKeys;
     use nxrt_session::{InferenceSession, Tensor};
 
     let mut graph = Graph::new();
@@ -563,8 +564,9 @@ fn ml_linear_classifier_converts_and_selects_exact_labels_on_adreno() {
     let x = add_val(&mut graph, "x", DataType::Float32, &[2, 2]);
     let labels = add_val(&mut graph, "labels", DataType::Int64, &[2]);
     let scores = add_val(&mut graph, "scores", DataType::Float32, &[2, 3]);
+    let maps = add_val(&mut graph, "maps", DataType::Undefined, &[]);
     graph.set_inputs(vec![x]);
-    graph.set_outputs(vec![labels, scores]);
+    graph.set_outputs(vec![labels, scores, maps]);
     let mut node = Node::new(
         NodeId(0),
         "LinearClassifier",
@@ -585,6 +587,13 @@ fn ml_linear_classifier_converts_and_selects_exact_labels_on_adreno() {
         node.attributes.insert(name.into(), value);
     }
     graph.insert_node(node);
+    let mut zip = Node::new(NodeId(0), "ZipMap", vec![Some(scores)], vec![maps]);
+    zip.set_domain("ai.onnx.ml");
+    zip.attributes.insert(
+        "classlabels_int64s".into(),
+        Attribute::Ints(vec![i64::MAX, i64::MAX - 1, i64::MIN + 7]),
+    );
+    graph.insert_node(zip);
     let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
     let backend = config.backend;
     let mut session = InferenceSession::builder()
@@ -595,20 +604,33 @@ fn ml_linear_classifier_converts_and_selects_exact_labels_on_adreno() {
         .unwrap();
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
     let nodes = session.graph().nodes();
-    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes.len(), 2);
     assert_eq!(
-        compiled_qnn_backend(nodes.values().next().unwrap()),
-        Some(backend)
+        nodes
+            .values()
+            .filter(|node| compiled_qnn_backend(node) == Some(backend))
+            .count(),
+        1
     );
+    assert!(session.execution_provider_fallback_report().is_none());
     let x = Tensor::from_f32(&[2, 2], &[2.0, 0.0, 0.0, 2.0]).unwrap();
-    let output = session.run(&[("x", &x)]).unwrap();
-    assert_eq!(output[0].shape, [2]);
-    assert_eq!(output[1].shape, [2, 3]);
+    let output = session.run_outputs(&[("x", &x)]).unwrap();
+    assert_eq!(output[0].as_tensor().unwrap().shape, [2]);
+    assert_eq!(output[1].as_tensor().unwrap().shape, [2, 3]);
     assert_eq!(
-        output[0].as_bytes(),
+        output[0].as_tensor().unwrap().as_bytes(),
         [i64::MAX, i64::MAX - 1].map(i64::to_le_bytes).concat()
     );
-    assert_eq!(output[1].to_vec_f32(), [2.0, 2.0, -2.0, 0.0, 2.0, 0.0]);
+    assert_eq!(
+        output[1].as_tensor().unwrap().to_vec_f32(),
+        [2.0, 2.0, -2.0, 0.0, 2.0, 0.0]
+    );
+    let maps = output[2].as_map_sequence().unwrap();
+    assert!(
+        matches!(maps.keys(), MapKeys::Int64(keys) if keys == &[i64::MIN + 7, i64::MAX - 1, i64::MAX])
+    );
+    assert_eq!(maps.values_at(0), Some([-2.0, 2.0, 2.0].as_slice()));
+    assert_eq!(maps.values_at(1), Some([0.0, 2.0, 0.0].as_slice()));
 }
 
 #[test]

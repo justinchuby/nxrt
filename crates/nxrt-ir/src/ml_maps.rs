@@ -7,6 +7,28 @@ pub const ZIP_MAP: &str = "ZipMap";
 pub const DICT_VECTORIZER: &str = "DictVectorizer";
 pub const CAST_MAP: &str = "CastMap";
 
+/// ML operators with map-valued inputs or outputs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MapOperator {
+    ZipMap,
+    DictVectorizer,
+    CastMap,
+}
+
+impl MapOperator {
+    pub fn from_tag(op_type: &str, domain: &str) -> Option<Self> {
+        if domain != DOMAIN {
+            return None;
+        }
+        match op_type {
+            ZIP_MAP => Some(Self::ZipMap),
+            DICT_VECTORIZER => Some(Self::DictVectorizer),
+            CAST_MAP => Some(Self::CastMap),
+            _ => None,
+        }
+    }
+}
+
 pub fn dict_vectorizer_types(key: DataType, value: DataType) -> bool {
     matches!(
         (key, value),

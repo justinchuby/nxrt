@@ -20478,6 +20478,52 @@ fn strict_ml_one_hot_encoder_after_opset_conversion() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_drift_classifies_before_host_zip_map() -> anyhow::Result<()> {
+    use nxrt_session::map_sequence::MapKeys;
+
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 18);
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 1]));
+    let labels = graph.create_named_value("labels", DataType::Int64, static_shape([2]));
+    let scores = graph.create_named_value("scores", DataType::Float32, static_shape([2, 2]));
+    let maps = graph.create_named_value("maps", DataType::Undefined, vec![]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![labels, maps]);
+    let mut classifier = Node::new(
+        NodeId(0),
+        "LinearClassifier",
+        vec![Some(x)],
+        vec![labels, scores],
+    );
+    classifier.set_domain("ai.onnx.ml");
+    classifier.attributes.extend([
+        ("coefficients".into(), Attribute::Floats(vec![1.0, -1.0])),
+        ("intercepts".into(), Attribute::Floats(vec![0.0, 0.0])),
+        ("classlabels_ints".into(), Attribute::Ints(vec![42, -7])),
+    ]);
+    graph.insert_node(classifier);
+    let mut zip = Node::new(NodeId(0), "ZipMap", vec![Some(scores)], vec![maps]);
+    zip.set_domain("ai.onnx.ml");
+    zip.attributes.insert(
+        "classlabels_strings".into(),
+        Attribute::Strings(vec![b"z".to_vec(), b"a".to_vec()]),
+    );
+    graph.insert_node(zip);
+    let mut session = build(graph)?;
+    let x = Tensor::from_f32(&[2, 1], &[2.0, -3.0])?;
+    let output = session.run_outputs(&[("x", &x)])?;
+    assert_eq!(output[0].as_tensor().unwrap().to_vec_i64(), [42, -7]);
+    let maps = output[1].as_map_sequence().unwrap();
+    assert!(matches!(maps.keys(), MapKeys::String(keys) if keys == &["a", "z"]));
+    assert_eq!(maps.values_at(0), Some([-2.0, 2.0].as_slice()));
+    assert_eq!(maps.values_at(1), Some([3.0, -3.0].as_slice()));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_linear_score_transforms() -> anyhow::Result<()> {
     let build = strict_test_builder_with_ml_conversion(true)?;
     check_linear_regressor(&build)?;

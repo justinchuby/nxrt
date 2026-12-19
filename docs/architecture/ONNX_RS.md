@@ -1083,8 +1083,12 @@ Native CPU supports `LabelEncoder` on numeric and managed string tensors and
 `ZipMap` retains its opset-1 schema at ML import 5. The selected executor
 handles it as a Host container operation: `run_outputs` can return a typed
 sequence of Int64 or String maps to Float32, sharing the key table across
-rows. The last column wins for duplicate keys. Rust callers can borrow a
-row without copying its storage and feed it to a separately declared map
+rows. Its input scores can come from compiled accelerator partitions. QNN
+keeps Host map operators outside its partitions even when tensor CPU fallback
+is disabled; a statically shaped numeric result from `CastMap` or
+`DictVectorizer` can likewise feed a QNN partition. The last column wins
+for duplicate keys. Rust callers can borrow a row without copying its
+storage and feed it to a separately declared map
 input with `run_outputs_with_maps`. Standard ONNX sequence operators do not
 accept sequences of maps. `DictVectorizer` produces a `[1, vocabulary width]`
 tensor in vocabulary order and retains the map's Float32, Float64, Int64, or

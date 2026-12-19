@@ -3631,6 +3631,115 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_host_maps_bridge_exclusive_qnn_tensor_partitions() {
+        use nxrt_ir::onnx::{TypeProto, type_proto};
+        use nxrt_session::map_sequence::{MapKeys, MapValue, MapValues};
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+        let provider = Arc::new(QnnExecutionProvider::with_shared_context(
+            QnnSharedContext::new(runtime).unwrap(),
+            None,
+        ));
+        let build = |graph| {
+            InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(provider.clone())
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap()
+        };
+        let check_plan = |session: &InferenceSession, map_op| {
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            assert!(session.execution_provider_fallback_report().is_none());
+            let nodes = session.graph().nodes();
+            assert_eq!(nodes.len(), 2);
+            assert!(nodes.values().any(|node| node.op_type == map_op));
+            assert_eq!(
+                nodes
+                    .values()
+                    .filter(|node| crate::compiled_qnn_backend(node) == Some(QnnBackendKind::Gpu))
+                    .count(),
+                1
+            );
+        };
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = add_val(&mut graph, "x", DataType::Float32, &[2, 1]);
+        let labels = add_val(&mut graph, "labels", DataType::Int64, &[2]);
+        let scores = add_val(&mut graph, "scores", DataType::Float32, &[2, 2]);
+        let maps = add_val(&mut graph, "maps", DataType::Undefined, &[]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![labels, maps]);
+        let mut classifier = Node::new(
+            NodeId(0),
+            "LinearClassifier",
+            vec![Some(x)],
+            vec![labels, scores],
+        );
+        classifier.set_domain("ai.onnx.ml");
+        classifier.attributes.extend([
+            ("coefficients".into(), Attribute::Floats(vec![1.0, -1.0])),
+            ("intercepts".into(), Attribute::Floats(vec![0.0, 0.0])),
+            ("classlabels_ints".into(), Attribute::Ints(vec![42, -7])),
+        ]);
+        graph.insert_node(classifier);
+        let mut zip = Node::new(NodeId(0), "ZipMap", vec![Some(scores)], vec![maps]);
+        zip.set_domain("ai.onnx.ml");
+        zip.attributes
+            .insert("classlabels_int64s".into(), Attribute::Ints(vec![42, -7]));
+        graph.insert_node(zip);
+        let mut classified = build(graph);
+        check_plan(&classified, "ZipMap");
+        let input = Tensor::from_f32(&[2, 1], &[2.0, -3.0]).unwrap();
+        let output = classified.run_outputs(&[("x", &input)]).unwrap();
+        assert_eq!(output[0].as_tensor().unwrap().to_vec_i64(), [42, -7]);
+        let maps = output[1].as_map_sequence().unwrap();
+        assert!(matches!(maps.keys(), MapKeys::Int64(keys) if keys == &[-7, 42]));
+        assert_eq!(maps.values_at(0), Some([-2.0, 2.0].as_slice()));
+        assert_eq!(maps.values_at(1), Some([3.0, -3.0].as_slice()));
+
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 18);
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let map = add_val(&mut graph, "map", DataType::Undefined, &[]);
+        graph.value_mut(map).set_declared_type(Some(TypeProto {
+            value: Some(type_proto::Value::MapType(Box::new(type_proto::Map {
+                key_type: DataType::Int64.to_onnx(),
+                value_type: Some(Box::new(TypeProto {
+                    value: Some(type_proto::Value::TensorType(type_proto::Tensor {
+                        elem_type: DataType::Float32.to_onnx(),
+                        shape: None,
+                    })),
+                    ..Default::default()
+                })),
+            }))),
+            ..Default::default()
+        }));
+        let values = add_val(&mut graph, "values", DataType::Float32, &[1, 2]);
+        let output = add_val(&mut graph, "output", DataType::Float32, &[1, 2]);
+        graph.set_inputs(vec![map]);
+        graph.set_outputs(vec![output]);
+        let mut cast = Node::new(NodeId(0), "CastMap", vec![Some(map)], vec![values]);
+        cast.set_domain("ai.onnx.ml");
+        graph.insert_node(cast);
+        add_op(&mut graph, "Relu", vec![Some(values)], vec![Some(output)]);
+        let mut rectified = build(graph);
+        check_plan(&rectified, "CastMap");
+        let map = MapValue::from_entries(
+            MapKeys::Int64(vec![42, -7]),
+            MapValues::Float32(vec![5.0, -4.0].into()),
+        )
+        .unwrap();
+        let result = rectified
+            .run_outputs_with_maps(&[], &[("map", &map)])
+            .unwrap();
+        assert_eq!(result[0].as_tensor().unwrap().to_vec_f32(), [0.0, 5.0]);
+        assert_eq!(telemetry.lock().unwrap().graphs_executed, 2);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
     fn ml_svm_direct_classifier_uses_legacy_binary_threshold_before_post_transform() {
         use nxrt_session::{InferenceSession, Tensor};
 
