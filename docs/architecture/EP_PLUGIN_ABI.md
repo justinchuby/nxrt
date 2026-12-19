@@ -37,6 +37,8 @@ Native Device invocations can consume a typed allocation from their own configur
 
 For eager caller-owned I/O, prepare a strict resident plan without aliases, allocate its output buffers with `allocate_output_buffer`, and call `run_into` with completed resident inputs. Each distinct binding must match the resolved port and the exact device allocation scope. `completed()` exposes the output only after Compute acquires it and the invocation fence succeeds; a fenced failure permits reusing the backing, while an unfenced failure withholds it and retains all owners. This path does not stage through Host memory. Partial CUDA backing remains confined to the explicit unsafe binding API.
 
+`into_completed()` hands the completed owner to the next invocation without transferring bytes. `read_output_buffer()` explicitly copies just one completed output to Host, so a text decoder can read logits while KV remains resident.
+
 The Native host marks `CreateEp` as compile-only with the reserved `nxrt.internal.compile_only` session option. The exported EP still uses its kernel descriptors to check claims and types, but does not publish an ORT kernel registry to a host that only executes compiled partitions. External ORT continues to receive its normal registry.
 
 The strict Device boundary includes only actual graph values. An omitted ONNX input or output slot remains absent inside the compiled partition; it does not add an invocation port or waive schema and kernel admission.

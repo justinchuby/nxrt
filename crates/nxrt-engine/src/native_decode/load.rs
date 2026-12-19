@@ -127,6 +127,10 @@ fn load_resident_cuda_provider(
         !policy.enabled,
         "Native CUDA plugin decode currently needs device-resident weights; disable weight offload or select a backend that supports it"
     );
+    anyhow::ensure!(
+        !(policy.managed_no_spill && policy.dynamic_kv_weight_lending),
+        "Native CUDA plugin cannot participate in the Engine's shared KV/weight lending authority yet; set ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING=0 for a model that fits in resident device memory, or use a backend with managed lending"
+    );
     let policy = nxrt_ep_api::offload::DeviceOffloadPolicy {
         dynamic_kv_weight_lending: false,
         ..policy
@@ -764,6 +768,7 @@ impl NativeDecodeSession {
                     .io
                     .context("trusted Device decoder is missing authored decoder I/O metadata")?,
                 explicit_extents,
+                options.metadata_max_len,
             )?;
         }
         Ok(native)
@@ -1070,6 +1075,7 @@ impl NativeDecodeSession {
                 &provider,
                 io.context("Native CUDA plugin decoder requires authored decoder I/O metadata")?,
                 explicit_extents,
+                options.metadata_max_len,
             )?;
         }
         Ok(native)

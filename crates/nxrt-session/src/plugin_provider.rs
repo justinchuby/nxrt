@@ -179,23 +179,37 @@ impl PluginExecutionProvider {
         aliases: &[PluginDeviceAlias],
     ) -> nxrt_ep_api::Result<PreparedDeviceInvocation> {
         let artifact = self.resident_partition_artifact(session)?;
-        let compiled = artifact.shape_graph();
-        let names_match = |values: &[nxrt_ir::ValueId], ports: &[crate::IoMeta]| {
-            values
-                .iter()
-                .map(|&value| compiled.value(value).name.as_deref())
-                .eq(ports.iter().map(|port| Some(port.name.as_str())))
-        };
-        if !names_match(compiled.inputs(), session.inputs())
-            || !names_match(compiled.outputs(), session.outputs())
-        {
-            return Err(EpError::KernelFailed(
-                "resident invocation requires Session ports in compiled partition order; rebuild the Session without remapping the compiled boundary".into(),
-            ));
-        }
         artifact
             .kernel()
             .prepare_device_invocation_with_aliases(dispositions, aliases)
+    }
+
+    /// Boundary geometry in compiled order, with the original symbol IDs used
+    /// by `PreparedDeviceInvocation`. A later Session shape pass may assign
+    /// different IDs to the fused graph's corresponding extents.
+    pub fn resident_invocation_ports(
+        &self,
+        session: &crate::InferenceSession,
+    ) -> nxrt_ep_api::Result<(Vec<crate::IoMeta>, Vec<crate::IoMeta>)> {
+        let compiled = self.resident_partition_artifact(session)?.shape_graph();
+        let ports = |values: &[nxrt_ir::ValueId], session_ports: &[crate::IoMeta]| {
+            values
+                .iter()
+                .zip(session_ports)
+                .map(|(&id, port)| {
+                    let value = compiled.value(id);
+                    crate::IoMeta {
+                        name: port.name.clone(),
+                        dtype: value.dtype(),
+                        shape: value.shape().to_vec(),
+                    }
+                })
+                .collect()
+        };
+        Ok((
+            ports(compiled.inputs(), session.inputs()),
+            ports(compiled.outputs(), session.outputs()),
+        ))
     }
 
     fn resident_partition_artifact<'a>(
@@ -229,7 +243,22 @@ impl PluginExecutionProvider {
                 "resident partition boundary does not match the complete session input/output order; compile a standalone partition with matching ports",
             ));
         }
-        PluginPartitionArtifact::for_owner(node, &self.identity)
+        let artifact = PluginPartitionArtifact::for_owner(node, &self.identity)?;
+        let compiled = artifact.shape_graph();
+        let names_match = |values: &[nxrt_ir::ValueId], ports: &[crate::IoMeta]| {
+            values
+                .iter()
+                .map(|&id| compiled.value(id).name.as_deref())
+                .eq(ports.iter().map(|port| Some(port.name.as_str())))
+        };
+        if !names_match(compiled.inputs(), session.inputs())
+            || !names_match(compiled.outputs(), session.outputs())
+        {
+            return Err(error(
+                "resident invocation requires Session ports in compiled partition order; rebuild the Session without remapping the compiled boundary",
+            ));
+        }
+        Ok(artifact)
     }
 
     /// Bind a cold plugin spec to the CPU provider used for Host staging and,

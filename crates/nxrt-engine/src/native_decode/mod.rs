@@ -3648,21 +3648,7 @@ impl NativeDecodeSession {
                 logits = chunk_logits;
             }
             offset += slice.len();
-            if offset < token_ids.len()
-                && let Some(scope) = self.prefill_progress.as_ref()
-            {
-                scope
-                    .control
-                    .check(crate::GenerationBoundary::AfterDecoderForward)?;
-                scope
-                    .control
-                    .report_prompt_progress(crate::pipeline::PromptProgress {
-                        total: scope.total,
-                        cache: scope.cache,
-                        processed: (scope.base_processed + offset).min(scope.total),
-                        elapsed: scope.base_elapsed + scope.started.elapsed(),
-                    })?;
-            }
+            self.report_text_prefill_chunk(offset, token_ids.len())?;
         }
         if collected_mtp_rows > 0 {
             self.last_mtp_hidden_rows = Some((collected_mtp_rows, collected_mtp_hidden));
@@ -3675,6 +3661,44 @@ impl NativeDecodeSession {
         } else {
             logits
         })
+    }
+
+    fn plan_text_prefill_chunks(
+        &self,
+        past_len: usize,
+        rows: usize,
+        can_pad_bucket: bool,
+    ) -> Option<Vec<usize>> {
+        prefill_chunk_plan_with_interactive_cap(
+            self.prefill_chunk_size,
+            self.interactive_prefill_chunk_cap,
+            self.has_plugin_fused,
+            self.has_sparse_indexed_attention,
+            can_pad_bucket,
+            false,
+            self.fixed_attention_context,
+            past_len,
+            rows,
+        )
+    }
+
+    fn report_text_prefill_chunk(&self, offset: usize, total: usize) -> anyhow::Result<()> {
+        if offset < total
+            && let Some(scope) = self.prefill_progress.as_ref()
+        {
+            scope
+                .control
+                .check(crate::GenerationBoundary::AfterDecoderForward)?;
+            scope
+                .control
+                .report_prompt_progress(crate::pipeline::PromptProgress {
+                    total: scope.total,
+                    cache: scope.cache,
+                    processed: (scope.base_processed + offset).min(scope.total),
+                    elapsed: scope.base_elapsed + scope.started.elapsed(),
+                })?;
+        }
+        Ok(())
     }
 
     fn check_fixed_attention_context(&self, past_len: usize, rows: usize) -> anyhow::Result<()> {

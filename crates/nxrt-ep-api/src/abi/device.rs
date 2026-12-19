@@ -542,6 +542,11 @@ impl PluginDeviceOutputBuffer {
             None
         }
     }
+
+    /// Transfer the last completed tensor without moving its Device bytes.
+    pub fn into_completed(self) -> Option<PluginDeviceTensor> {
+        if self.completed { self.value } else { None }
+    }
 }
 
 impl PluginDeviceTensor {
@@ -2414,6 +2419,51 @@ pub(super) fn allocate_device_output(
     })
 }
 
+pub(super) fn read_device_output(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    slot: usize,
+    output: &PluginDeviceOutputBuffer,
+) -> Result<Vec<u8>> {
+    let spec = contract.outputs.get(slot).ok_or_else(|| {
+        kernel_error(format!(
+            "output {slot} is outside the compiled Device boundary"
+        ))
+    })?;
+    let source = output.completed().ok_or_else(|| kernel_error(format!(
+        "output {slot} has no completed Device result; successfully execute the bound plan before readback"
+    )))?;
+    let runtime = &shared.runtime;
+    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
+    let mut transaction = lock_idle(&boundary.transaction)?;
+    let owner =
+        validate_eager_binding(boundary, spec, source, "output", slot, &mut HashSet::new())?;
+    let source = spec.value(HostOrtValueStorage::Resident(Rc::clone(owner)))?;
+    let mut destination = spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?;
+    let transfer = Transfer::create(runtime)?;
+    transfer.check_pair(
+        "eager Device output readback",
+        boundary.info.cast(),
+        memory_info::host_cpu_memory_info().cast(),
+    )?;
+    if let Err(error) = transfer.copy(
+        shared.index,
+        "eager Device output readback",
+        &source,
+        &mut destination,
+    ) {
+        return Err(quarantine_submission(
+            &mut transaction,
+            (source, destination, transfer),
+            error,
+        ));
+    }
+    let HostOrtValueStorage::Staging(bytes) = destination.storage else {
+        unreachable!("explicit Host staging");
+    };
+    Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
+}
+
 fn validate_eager_binding<'a>(
     boundary: &DeviceBoundary,
     spec: &TensorSpec,
@@ -3643,6 +3693,15 @@ mod tests {
                 FLUSHES.load(std::sync::atomic::Ordering::Relaxed),
                 before + 4
             );
+            assert_eq!(
+                eager.read_output_buffer(0, &first, None).unwrap(),
+                43_u32.to_ne_bytes()
+            );
+            assert_eq!(
+                SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
+                copies + 1
+            );
+            assert!(eager.read_output_buffer(0, &foreign_output, None).is_err());
 
             let HostOrtValueStorage::Resident(input_owner) = &input.0.storage else {
                 unreachable!()

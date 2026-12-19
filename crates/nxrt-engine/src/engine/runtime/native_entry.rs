@@ -918,8 +918,8 @@ impl Engine {
                     }
                     out
                 } else {
-                    native
-                        .generate_incremental_with_callback_and_staged_observer(
+                    let mut forward = || {
+                        native.generate_incremental_with_callback_and_staged_observer(
                             &prompt_tokens,
                             prepared.prefix,
                             &options,
@@ -934,7 +934,13 @@ impl Engine {
                                 _ => None,
                             },
                         )
-                        .map(|result| NativeBufferedExecution::Direct(Box::new(result)))?
+                    };
+                    if resident_dispatch {
+                        native_state_boundary("resident Device decoder turn", forward)
+                    } else {
+                        forward()
+                    }
+                    .map(|result| NativeBufferedExecution::Direct(Box::new(result)))?
                 }
             };
             result.budget_cap = budget_cap;

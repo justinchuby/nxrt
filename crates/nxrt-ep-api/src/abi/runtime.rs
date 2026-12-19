@@ -614,6 +614,24 @@ impl PreparedDeviceInvocation {
         super::device::allocate_device_output(shared, &partition, slot)
     }
 
+    /// Explicitly read one completed eager output into contiguous Host bytes.
+    /// Other outputs remain resident and are not copied.
+    pub fn read_output_buffer(
+        &self,
+        slot: usize,
+        output: &super::PluginDeviceOutputBuffer,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<Vec<u8>> {
+        self.require_eager_bindings()?;
+        let shared = &self.kernel.shared;
+        let partition = shared
+            .device_contract
+            .as_ref()
+            .expect("prepared Device invocation")
+            .invocation_partition(extents)?;
+        super::device::read_device_output(shared, &partition, slot, output)
+    }
+
     /// Eager execution into distinct caller-owned Device output buffers. Ports
     /// follow compiled order. No Host staging or implicit copies are performed.
     /// On any error, a previous output is not published as this call's result.

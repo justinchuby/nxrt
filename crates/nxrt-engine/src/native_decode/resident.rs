@@ -21,6 +21,35 @@ pub(super) struct ResidentPlan {
     logits_shape: Vec<usize>,
     growth: Option<Growth>,
     serves_stateless: bool,
+    eager: Option<EagerGeometry>,
+}
+
+struct EagerGeometry {
+    inputs: Vec<nxrt_session::IoMeta>,
+    logits: nxrt_session::IoMeta,
+    output_count: usize,
+    successors: Vec<usize>,
+    fixed_extents: HashMap<SymbolId, usize>,
+}
+
+fn bind_port_extent(
+    extents: &mut HashMap<SymbolId, usize>,
+    dim: Dim,
+    actual: usize,
+    port: &str,
+    axis: usize,
+) -> anyhow::Result<()> {
+    let matches = match dim {
+        Dim::Static(expected) => expected == actual,
+        Dim::Symbolic(symbol) => extents
+            .insert(symbol, actual)
+            .is_none_or(|old| old == actual),
+    };
+    ensure!(
+        matches,
+        "Device decoder port '{port}' axis {axis} cannot bind extent {actual} to {dim:?}; use consistent declared boundary geometry"
+    );
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,7 +107,18 @@ impl NativeDecodeSession {
         provider: &PluginExecutionProvider,
         io: &nxrt_metadata::DecoderAbi,
         explicit_extents: bool,
+        context_max: Option<usize>,
     ) -> anyhow::Result<()> {
+        let token = self.step_input_name(NativeStepInputSource::TokenIds);
+        let eager = provider.spec().cuda_factory().is_some()
+            && explicit_extents
+            && self.session.inputs().iter().any(|port| {
+                Some(port.name.as_str()) == token
+                    && matches!(port.shape.as_slice(), [_, Dim::Symbolic(_)])
+            });
+        if eager {
+            return self.configure_eager_resident_plan(provider, io, context_max);
+        }
         ensure!(
             !self.kv_inputs.is_empty()
                 && self.hidden_output.is_none()
@@ -183,6 +223,169 @@ impl NativeDecodeSession {
             logits_shape,
             growth: explicit_extents.then_some(growth),
             serves_stateless: provider.spec().cuda_factory().is_some(),
+            eager: None,
+        });
+        Ok(())
+    }
+
+    fn configure_eager_resident_plan(
+        &mut self,
+        provider: &PluginExecutionProvider,
+        io: &nxrt_metadata::DecoderAbi,
+        context_max: Option<usize>,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            self.cuda.is_none()
+                && self.compact_gqa.is_empty()
+                && self.prefix_window.is_none()
+                && !self.kv_inputs.is_empty()
+                && self.step_inputs.iter().all(|binding| !matches!(
+                    binding.source,
+                    NativeStepInputSource::InputsEmbeds | NativeStepInputSource::Routed
+                )),
+            "eager Device text requires generated token inputs and separate append state; use a model with that decoder contract"
+        );
+        let (inputs, outputs) = provider.resident_invocation_ports(&self.session)?;
+        let logits_slot = outputs
+            .iter()
+            .position(|port| port.name == self.logits)
+            .context("eager Device decoder needs a declared logits output")?;
+        let logits = outputs[logits_slot].clone();
+        ensure!(
+            logits.dtype == DataType::Float32 && matches!(logits.shape.len(), 2 | 3),
+            "eager Device logits '{}' require rank two or three FP32, got {:?} {:?}; export compatible logits",
+            logits.name,
+            logits.dtype,
+            logits.shape
+        );
+        let mut growth = Growth {
+            maximum: context_max,
+            ..Default::default()
+        };
+        let mut fixed_extents = HashMap::new();
+        let mut successors = Vec::new();
+        let mut bindings = Vec::with_capacity(inputs.len());
+        for input in &inputs {
+            let Some(binding) = self.state_bindings.get(&input.name) else {
+                ensure!(
+                    !self.kv_inputs.contains(&input.name),
+                    "eager Device state '{}' has no resolved append contract",
+                    input.name
+                );
+                bindings.push((input.name.clone(), None));
+                continue;
+            };
+            let output = outputs.get(binding.output_slot).with_context(|| {
+                format!(
+                    "eager Device state '{}' has no compiled successor",
+                    input.name
+                )
+            })?;
+            let (group, port) = io
+                .state_groups
+                .iter()
+                .find_map(|group| {
+                    group
+                        .ports
+                        .iter()
+                        .find(|port| port.input == input.name && port.output == output.name)
+                        .map(|port| (group, port))
+                })
+                .with_context(|| {
+                    format!(
+                        "eager Device state '{}' needs an authored successor",
+                        input.name
+                    )
+                })?;
+            let axis = binding.sequence_axis.with_context(|| {
+                format!(
+                    "eager Device state '{}' needs a resolved sequence axis",
+                    input.name
+                )
+            })?;
+            ensure!(
+                binding.update == StateUpdate::Append
+                    && group.aliasing != nxrt_metadata::StateAliasing::Required
+                    && input.dtype == output.dtype
+                    && input.shape.len() == output.shape.len()
+                    && binding.seed_shape().get(axis) == Some(&0),
+                "eager Device state '{}' requires zero-history append with separate equal-rank Device bindings",
+                input.name
+            );
+            let (Some(Dim::Symbolic(past)), Some(Dim::Symbolic(present))) =
+                (input.shape.get(axis), output.shape.get(axis))
+            else {
+                anyhow::bail!(
+                    "eager Device state '{}' must declare symbolic past and present axes",
+                    input.name
+                );
+            };
+            growth.bind(*past, CursorExtent::Past, &input.name)?;
+            growth.bind(*present, CursorExtent::Present, &output.name)?;
+            for (dim_axis, ((&src, &dst), &seed)) in input
+                .shape
+                .iter()
+                .zip(&output.shape)
+                .zip(binding.seed_shape())
+                .enumerate()
+            {
+                if dim_axis != axis {
+                    ensure!(
+                        seed > 0,
+                        "eager Device state '{}' needs a positive fixed extent at axis {dim_axis}",
+                        input.name
+                    );
+                    bind_port_extent(&mut fixed_extents, src, seed, &input.name, dim_axis)?;
+                    bind_port_extent(&mut fixed_extents, dst, seed, &output.name, dim_axis)?;
+                }
+            }
+            let maximum = port.maximum_extent;
+            ensure!(
+                maximum.is_none_or(|value| value > 0)
+                    && (maximum.is_some()
+                        || !matches!(
+                            port.recurrence,
+                            ShapeRecurrence::Growing { .. } | ShapeRecurrence::Bounded { .. }
+                        )),
+                "eager Device state '{}' has an unresolved or zero authored maximum; resolve its positive limit before admitting growth",
+                input.name
+            );
+            if let Some(maximum) = maximum {
+                growth.maximum = Some(growth.maximum.map_or(maximum, |old| old.min(maximum)));
+            }
+            bindings.push((input.name.clone(), Some(successors.len())));
+            successors.push(binding.output_slot);
+        }
+        ensure!(
+            successors.len() == self.kv_inputs.len()
+                && outputs.iter().enumerate().all(|(index, port)| {
+                    index == logits_slot
+                        || successors.contains(&index)
+                        || self.hidden_output.as_ref() == Some(&port.name)
+                }),
+            "eager Device text can bind the declared logits, KV successors and optional hidden output only"
+        );
+        let invocation = provider
+            .prepare_resident_invocation(
+                &self.session,
+                &vec![PluginOutputDisposition::Resident; outputs.len()],
+            )
+            .context("prepare caller-owned outputs for the complete eager Device decoder")?;
+        self.resident_plan = Some(ResidentPlan {
+            invocation,
+            inputs: bindings,
+            logits_slot,
+            resident_count: successors.len(),
+            logits_shape: Vec::new(),
+            growth: Some(growth),
+            serves_stateless: true,
+            eager: Some(EagerGeometry {
+                inputs,
+                logits,
+                output_count: outputs.len(),
+                successors,
+                fixed_extents,
+            }),
         });
         Ok(())
     }
@@ -202,6 +405,10 @@ impl NativeDecodeSession {
         candidate: &mut ResidentCandidate,
         pending: &[TokenId],
     ) -> anyhow::Result<LogitsRow> {
+        ensure!(
+            !pending.is_empty(),
+            "trusted Device decoder requires a nonempty pending token suffix"
+        );
         if let Some(growth) = self
             .resident_plan
             .as_ref()
@@ -214,20 +421,31 @@ impl NativeDecodeSession {
             )?;
             growth.check_limit(end)?;
         }
+        let eager = self
+            .resident_plan
+            .as_ref()
+            .is_some_and(|plan| plan.eager.is_some());
+        let chunks = if eager {
+            self.plan_text_prefill_chunks(self.current_len, pending.len(), false)
+                .unwrap_or_else(|| vec![pending.len()])
+        } else {
+            vec![1; pending.len()]
+        };
+        let mut offset = 0;
         let mut logits = None;
-        for token in pending {
+        for rows in chunks {
             let next = self
                 .current_len
-                .checked_add(1)
+                .checked_add(rows)
                 .context("trusted Device decoder position overflow; shorten the conversation")?;
             ensure!(
                 candidate.current.is_some() == (self.current_len != 0),
                 "trusted Device recurrent owners and decoder cursor disagree at position {}; reload the decoder",
                 self.current_len
             );
-            self.check_fixed_attention_context(self.current_len, 1)?;
+            self.check_fixed_attention_context(self.current_len, rows)?;
             let mut tensors = self.prepare_cpu_step_inputs(
-                std::slice::from_ref(token),
+                &pending[offset..offset + rows],
                 self.current_len,
                 next,
                 &[],
@@ -246,6 +464,32 @@ impl NativeDecodeSession {
                 .growth
                 .as_ref()
                 .map(|growth| growth.invocation(self.current_len, next));
+            if let Some(geometry) = &plan.eager {
+                let result = candidate.eager_step(
+                    plan,
+                    geometry,
+                    &tensors,
+                    extents.expect("eager geometry"),
+                );
+                self.reclaim_cpu_step_inputs(tensors);
+                let (shape, bytes) = result?;
+                let tensor = self.session.host_tensor_allocator()?.from_raw(
+                    DataType::Float32,
+                    shape,
+                    &bytes,
+                )?;
+                logits = LogitsBatch::from_host_rows(tensor::extract_logits(&tensor)?).pop();
+                tracing::debug!(
+                    past = self.current_len,
+                    rows,
+                    present = next,
+                    "eager Device text decoder forward"
+                );
+                self.current_len = next;
+                offset += rows;
+                self.report_text_prefill_chunk(offset, pending.len())?;
+                continue;
+            }
             let bindings = plan.inputs.iter().map(|(port, slot)| {
                 let host = || tensors.iter().find(|(name, _)| name == port)
                     .with_context(|| format!("trusted Device decoder input '{port}' has no Host value; check decoder I/O metadata"))
@@ -268,6 +512,7 @@ impl NativeDecodeSession {
             )?;
             logits = LogitsBatch::from_host_rows(tensor::extract_logits(&tensor)?).pop();
             self.current_len = next;
+            offset += rows;
         }
         logits.context("trusted Device decoder requires a nonempty pending token suffix")
     }
@@ -292,6 +537,32 @@ impl ResidentState {
             current: self.0.borrow().clone(),
         }
     }
+
+    /// Close abandons the entire eager text cache. Unlike rewind or reset,
+    /// it never asks a live recurrent owner to reconstruct an older state.
+    pub(crate) fn close_eager_text(
+        &mut self,
+        decoder: &mut NativeDecodeSession,
+    ) -> anyhow::Result<bool> {
+        if !decoder
+            .resident_plan
+            .as_ref()
+            .is_some_and(|plan| plan.eager.is_some())
+        {
+            return Ok(false);
+        }
+        let current = Rc::get_mut(&mut self.0)
+            .context("cannot close the eager Device cache while a turn is borrowing it; settle that turn before retrying")?
+            .get_mut();
+        ensure!(
+            current.is_some() == (decoder.current_len != 0),
+            "cannot close the eager Device cache: resident owners and decoder cursor disagree at {}; reload the model",
+            decoder.current_len
+        );
+        *current = None;
+        decoder.current_len = 0;
+        Ok(true)
+    }
 }
 
 enum ResidentBinding<'a> {
@@ -302,6 +573,119 @@ enum ResidentBinding<'a> {
 impl ResidentCandidate {
     pub(crate) fn commit(self) {
         *self.committed.borrow_mut() = self.current;
+    }
+
+    fn eager_step(
+        &mut self,
+        plan: &ResidentPlan,
+        geometry: &EagerGeometry,
+        tensors: &[(String, Tensor)],
+        mut extents: HashMap<SymbolId, usize>,
+    ) -> anyhow::Result<(Vec<usize>, Vec<u8>)> {
+        for (&symbol, &extent) in &geometry.fixed_extents {
+            bind_port_extent(&mut extents, Dim::Symbolic(symbol), extent, "KV state", 0)?;
+        }
+        let host_inputs = plan
+            .inputs
+            .iter()
+            .zip(&geometry.inputs)
+            .map(|((name, state), port)| {
+                if state.is_some() && self.current.is_some() {
+                    return Ok(None);
+                }
+                let tensor = tensors
+                    .iter()
+                    .find(|(candidate, _)| candidate == name)
+                    .map(|(_, tensor)| tensor)
+                    .with_context(|| {
+                        format!("eager Device input '{name}' has no generated value")
+                    })?;
+                ensure!(
+                    tensor.dtype == port.dtype && tensor.shape.len() == port.shape.len(),
+                    "eager Device input '{name}' requires {:?} rank {}, got {:?} {:?}",
+                    port.dtype,
+                    port.shape.len(),
+                    tensor.dtype,
+                    tensor.shape
+                );
+                for (axis, (&dim, &actual)) in port.shape.iter().zip(&tensor.shape).enumerate() {
+                    bind_port_extent(&mut extents, dim, actual, name, axis)?;
+                }
+                Ok(Some(tensor))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let extents = Some(&extents);
+        let uploaded = host_inputs
+            .into_iter()
+            .enumerate()
+            .map(|(slot, tensor)| {
+                tensor
+                    .map(|t| {
+                        Ok(plan
+                            .invocation
+                            .upload_input(slot, t.try_as_host_bytes()?, extents)?)
+                    })
+                    .transpose()
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let inputs = plan
+            .inputs
+            .iter()
+            .enumerate()
+            .map(|(slot, (name, state))| {
+                uploaded[slot]
+                    .as_ref()
+                    .or_else(|| state.and_then(|index| self.current.as_ref()?.get(index)))
+                    .with_context(|| format!("eager Device input '{name}' has no retained state"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut outputs = (0..geometry.output_count)
+            .map(|slot| plan.invocation.allocate_output_buffer(slot, extents))
+            .collect::<nxrt_ep_api::Result<Vec<_>>>()?;
+        plan.invocation
+            .run_into(
+                &inputs,
+                &mut outputs.iter_mut().collect::<Vec<_>>(),
+                extents,
+            )
+            .context("execute eager caller-owned Device decoder")?;
+        let bytes = plan.invocation.read_output_buffer(
+            plan.logits_slot,
+            &outputs[plan.logits_slot],
+            extents,
+        )?;
+        let shape = geometry
+            .logits
+            .shape
+            .iter()
+            .map(|dim| {
+                match dim {
+                    Dim::Static(size) => Some(*size),
+                    Dim::Symbolic(symbol) => extents.and_then(|map| map.get(symbol)).copied(),
+                }
+                .with_context(|| {
+                    format!(
+                        "eager Device logits '{}' have an unresolved dimension {dim:?}",
+                        geometry.logits.name
+                    )
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut owners: Vec<_> = outputs
+            .into_iter()
+            .map(|output| output.into_completed())
+            .collect();
+        let retained = geometry
+            .successors
+            .iter()
+            .map(|&slot| {
+                owners[slot]
+                    .take()
+                    .with_context(|| format!("eager Device KV successor {slot} was not completed"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        self.current = Some(Rc::new(retained));
+        Ok((shape, bytes))
     }
 
     /// `index` addresses resident successors in Session output order, excluding logits.
@@ -419,6 +803,17 @@ pub(crate) fn load_resident_fixture(
     growing: bool,
     trusted: crate::StrictDevicePluginSpec,
 ) -> anyhow::Result<NativeDecodeSession> {
+    load_resident_fixture_with_rows(governor, directory, growing, false, trusted)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn load_resident_fixture_with_rows(
+    governor: &crate::EngineResourceGovernor,
+    directory: &std::path::Path,
+    growing: bool,
+    multi_row: bool,
+    trusted: crate::StrictDevicePluginSpec,
+) -> anyhow::Result<NativeDecodeSession> {
     use nxrt_metadata::{
         BatchLayout, DecoderAbi, DecoderStateGroup, DecoderStateInitializer,
         DecoderStateInitializerOrigin, DecoderStatePort, LiteralValue, LoopStatePair, ScalarValue,
@@ -447,6 +842,29 @@ pub(crate) fn load_resident_fixture(
         .replace("name: \"next\" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 }", "name: \"next\" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_param: \"present\" }")
     } else {
         text.to_owned()
+    };
+    let text = if multi_row {
+        assert!(growing);
+        r#"
+            ir_version: 10
+            opset_import { domain: "" version: 11 }
+            graph {
+                name: "eager-resident-decoder"
+                initializer { name: "threshold" data_type: 1 dims: 1 dims: 1 float_data: 17.5 }
+                node { input: "ids" output: "rows" op_type: "Cast" attribute { name: "to" type: INT i: 1 } }
+                node { input: "state" input: "rows" output: "next" op_type: "Concat" attribute { name: "axis" type: INT i: 1 } }
+                node { input: "next" output: "sum" op_type: "ReduceSum" attribute { name: "axes" type: INTS ints: 1 } }
+                node { input: "sum" input: "threshold" output: "signed" op_type: "Sub" }
+                node { input: "signed" output: "negative" op_type: "Neg" }
+                node { input: "signed" input: "negative" output: "logits" op_type: "Concat" attribute { name: "axis" type: INT i: 1 } }
+                input { name: "ids" type { tensor_type { elem_type: 7 shape { dim { dim_value: 1 } dim { dim_param: "query" } } } } }
+                input { name: "state" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_param: "past" } } } } }
+                output { name: "logits" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 2 } } } } }
+                output { name: "next" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_param: "present" } } } } }
+            }
+        "#.to_owned()
+    } else {
+        text
     };
     std::fs::write(&model, text)?;
     let contract = TensorContract {
@@ -504,7 +922,7 @@ pub(crate) fn load_resident_fixture(
                 } else {
                     ShapeRecurrence::Invariant
                 },
-                maximum_extent: growing.then_some(5),
+                maximum_extent: growing.then_some(if multi_row { 16 } else { 5 }),
                 initializer: Some(DecoderStateInitializer {
                     origin: DecoderStateInitializerOrigin::Literal,
                     contract: seed_contract,
@@ -637,6 +1055,7 @@ mod tests {
             logits_shape: vec![1],
             growth: None,
             serves_stateless: false,
+            eager: None,
         };
         drop(session);
         let seed = 7_f32.to_ne_bytes();

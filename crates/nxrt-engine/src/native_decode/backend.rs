@@ -67,16 +67,10 @@ impl DecodeBackend for NativeDecodeSession {
                 worker.decode_argmax(token_ids, 0)
             });
         }
-        let Some(chunks) = prefill_chunk_plan_with_interactive_cap(
-            self.prefill_chunk_size,
-            self.interactive_prefill_chunk_cap,
-            self.has_plugin_fused,
-            self.has_sparse_indexed_attention,
-            self.supports_padded_prefill_buckets(),
-            false,
-            self.fixed_attention_context,
+        let Some(chunks) = self.plan_text_prefill_chunks(
             past_len,
             token_ids.len(),
+            self.supports_padded_prefill_buckets(),
         ) else {
             return self.decode_argmax_forward(token_ids, past_len);
         };
@@ -90,21 +84,7 @@ impl DecodeBackend for NativeDecodeSession {
             let past_len = self.current_len;
             token = self.decode_argmax_forward(slice, past_len)?;
             offset += chunk_len;
-            if offset < token_ids.len()
-                && let Some(scope) = self.prefill_progress.as_ref()
-            {
-                scope
-                    .control
-                    .check(crate::GenerationBoundary::AfterDecoderForward)?;
-                scope
-                    .control
-                    .report_prompt_progress(crate::pipeline::PromptProgress {
-                        total: scope.total,
-                        cache: scope.cache,
-                        processed: (scope.base_processed + offset).min(scope.total),
-                        elapsed: scope.base_elapsed + scope.started.elapsed(),
-                    })?;
-            }
+            self.report_text_prefill_chunk(offset, token_ids.len())?;
         }
         Ok(token)
     }

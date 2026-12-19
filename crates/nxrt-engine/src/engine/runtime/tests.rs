@@ -346,6 +346,93 @@ fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+#[ignore = "requires NVIDIA CUDA device 0 and a trusted CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn resident_eager_prefill_chunks_abort_without_publishing_kv() -> anyhow::Result<()> {
+    use crate::pipeline::GenerationControl;
+    use nxrt_session::plugin_interop::{CudaPluginFactoryHandle, PluginDeviceGeometry};
+
+    let library = std::env::var_os("NXRT_CUDA_PLUGIN_PATH")
+        .map(std::path::PathBuf::from)
+        .context("set NXRT_CUDA_PLUGIN_PATH to the separately built CUDA-enabled plugin cdylib")?
+        .canonicalize()?;
+    // SAFETY: this test trusts the local CUDA plugin and its completion fence.
+    let factory = unsafe { CudaPluginFactoryHandle::open_path(&library, 0, None, None) }?;
+    let spec =
+        crate::StrictDevicePluginSpec::from_cuda_factory(factory, PluginDeviceGeometry::Symbolic)?;
+    let directory = tempfile::tempdir()?;
+    let mut engine = tiny_native_cold_engine()?;
+    let mut decoder = crate::native_decode::resident::load_resident_fixture_with_rows(
+        engine.governor(),
+        directory.path(),
+        true,
+        true,
+        spec,
+    )?;
+    decoder.set_prefill_chunk_size(Some(2));
+    engine.native_session = Some(decoder);
+    let id = engine.create_session()?;
+    let request = |tokens: Vec<_>, max| {
+        let mut request = GenerateRequest::new(tokens);
+        request.options.max_new_tokens = max;
+        request.options.temperature = 0.0;
+        request.options.stop_on_eos = false;
+        request
+    };
+    let first = engine.generate_in_session(id, request(vec![3, 4], 1))?;
+    assert_eq!(first.token_ids, [1]);
+    assert_eq!(first.retained_cache_tokens, 2);
+    let request = request(vec![2, 3, 4, 0], 2);
+    for unwind in [false, true] {
+        let control = GenerationControl::new().with_prompt_progress(move |progress| {
+            if progress.processed == progress.cache + 2 && progress.processed < progress.total {
+                let message = "fixture refuses the first completed eager chunk";
+                if unwind {
+                    panic!("{message}");
+                }
+                anyhow::bail!("{message}");
+            }
+            Ok(())
+        });
+        let error = engine
+            .generate_in_session_with_control_callbacks(id, request.clone(), control, None, None)
+            .expect_err("refuse after the first eager chunk before committing the turn");
+        assert!(
+            format!("{error:#}").contains("fixture refuses the first completed eager chunk"),
+            "{error:#}"
+        );
+        assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 2);
+        assert_eq!(engine.session_token_count(id)?, 3);
+    }
+    let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = observed.clone();
+    let retry = GenerationControl::new().with_prompt_progress(move |progress| {
+        if progress.processed > progress.cache && progress.processed < progress.total {
+            sink.lock()
+                .unwrap()
+                .push(progress.processed - progress.cache);
+        }
+        Ok(())
+    });
+    let run = engine.generate_in_session_with_control_callbacks(id, request, retry, None, None)?;
+    assert_eq!(run.token_ids, [1, 0]);
+    assert_eq!(run.retained_cache_tokens, 8);
+    assert_eq!(*observed.lock().unwrap(), [2, 4]);
+    assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 8);
+    engine.close_session(id)?;
+    assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
+    let fresh = engine.create_session()?;
+    let mut restarted = GenerateRequest::new(vec![3, 4]);
+    restarted.options.max_new_tokens = 1;
+    restarted.options.temperature = 0.0;
+    restarted.options.stop_on_eos = false;
+    let fresh_result = engine.generate_in_session(fresh, restarted)?;
+    assert_eq!(fresh_result.token_ids, [1]);
+    assert_eq!(fresh_result.retained_cache_tokens, 2);
+    Ok(())
+}
+
 #[cfg(all(
     feature = "native-backend",
     any(target_os = "linux", target_os = "macos")

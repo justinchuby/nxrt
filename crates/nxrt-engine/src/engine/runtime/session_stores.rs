@@ -400,9 +400,17 @@ impl SessionStore for NativeSessions<'_> {
                 .as_mut()
                 .context("native decoder session is unavailable")?;
             native.ensure_logical_state_owner(identity)?;
-            native.reset().with_context(|| {
-                format!("retire physical state for closing native session {id}")
-            })?;
+            let retired = engine
+                .resident_decoder_state
+                .close_eager_text(native)
+                .with_context(|| {
+                    format!("retire eager Device state for closing native session {id}")
+                })?;
+            if !retired {
+                native.reset().with_context(|| {
+                    format!("retire physical state for closing native session {id}")
+                })?;
+            }
         }
         engine.native_sessions.remove(&id);
         if was_active || owns_physical {
