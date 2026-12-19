@@ -141,7 +141,27 @@ fn tile_rows(width: usize) -> usize {
     (TILE_FLOATS / width.max(1)).max(1)
 }
 
-fn query_rows(head_size: usize, kv_seq: usize, rows: usize) -> usize {
+// Amortize framework dispatch and KV widening over a matrix tile. Keep
+// scratch bounded per worker, including for very long fixed-capacity caches.
+fn matrix_prefill(seq: usize, kv_seq: usize) -> bool {
+    cfg!(any(target_os = "macos", target_os = "ios")) && seq >= 32 && kv_seq >= 64
+}
+
+fn kv_tile_rows(width: usize, matrix: bool) -> usize {
+    if matrix {
+        (16384 / width.max(1)).clamp(1, 256)
+    } else {
+        tile_rows(width)
+    }
+}
+
+fn query_rows(head_size: usize, kv_seq: usize, rows: usize, matrix: bool) -> usize {
+    if matrix {
+        return kv_tile_rows(head_size, true)
+            .min(64)
+            .min((131072 / kv_seq.max(1)).max(1))
+            .min(rows);
+    }
     tile_rows(head_size)
         .min((SCORE_FLOATS / kv_seq.max(1)).max(1))
         .min(rows)
@@ -260,14 +280,15 @@ impl StoragePlan {
         } else {
             partitions.rows.div_ceil(partitions.count)
         };
-        let query_tile = query_rows(q[3], k[2], group_rows).min(max_rows);
+        let matrix = matrix_prefill(q[2], k[2]);
+        let query_tile = query_rows(q[3], k[2], group_rows, matrix).min(max_rows);
         let queries = extent("query scratch", query_tile, q[3])?;
         let scores = extent("score scratch", query_tile, k[2])?;
         let tile = |shape: [usize; 4]| {
             if partitions.count == 0 {
                 0
             } else {
-                tile_rows(shape[3]).min(shape[2])
+                kv_tile_rows(shape[3], matrix).min(shape[2])
             }
         };
         let keys = extent("key tile", tile(k), k[3])?;
@@ -751,8 +772,9 @@ fn run_group(
     let kv_head = index % kv_heads;
     let first_head = kv_head * group;
     let query_tile = plan.query_tile;
-    let key_tile = tile_rows(head_size);
-    let value_tile = tile_rows(v_head_size);
+    let matrix = matrix_prefill(t.q_seq, kv_seq);
+    let key_tile = kv_tile_rows(head_size, matrix);
+    let value_tile = kv_tile_rows(v_head_size, matrix);
     let (post_scale, operand_scale) = match cfg.scale {
         ScaleMode::PostDot(scale) => (scale, 1.),
         ScaleMode::SplitSqrt(scale) => (1., scale.sqrt()),
@@ -780,6 +802,8 @@ fn run_group(
                 queries[row * head_size + col] = t.q[source + col] * operand_scale;
             }
         }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let blas = matrix && !scalar && count >= 8 && span >= 32 && span <= i32::MAX as usize;
         for tile in (lo..hi).step_by(key_tile) {
             let width = key_tile.min(hi - tile);
             let keys = &mut keys[..width * head_size];
@@ -796,6 +820,47 @@ fn run_group(
                 for value in keys.iter_mut() {
                     *value *= operand_scale;
                 }
+            }
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            if blas && cfg.softcap.is_none() && !cfg.causal && bias.is_identity() && head_size > 0 {
+                use super::apple_blas::*;
+                // SAFETY: plan bounds count by 64 and key width by 256. A
+                // non-singleton query tile bounds head_size by the tile budget.
+                // This stripe lies within each of count rows of stride span.
+                let dst = &mut scores[..count * span];
+                let offset = tile - lo;
+                unsafe {
+                    cblas_sgemm(
+                        CBLAS_ROW_MAJOR,
+                        CBLAS_NO_TRANS,
+                        CBLAS_TRANS,
+                        count as i32,
+                        width as i32,
+                        head_size as i32,
+                        1.,
+                        queries.as_ptr(),
+                        head_size as i32,
+                        keys.as_ptr(),
+                        head_size as i32,
+                        0.,
+                        dst[offset..].as_mut_ptr(),
+                        span as i32,
+                    );
+                }
+                for (row, scores) in dst.chunks_exact_mut(span).enumerate() {
+                    let stripe = &mut scores[offset..offset + width];
+                    if post_scale != 1. {
+                        for score in &mut *stripe {
+                            *score *= post_scale;
+                        }
+                    }
+                    if !bounds.is_empty() {
+                        let (begin, end) = bounds[batch * t.q_seq + (first + row) % t.q_seq];
+                        stripe[..begin.saturating_sub(tile).min(width)].fill(f32::NEG_INFINITY);
+                        stripe[end.saturating_sub(tile).min(width)..].fill(f32::NEG_INFINITY);
+                    }
+                }
+                continue;
             }
             for row in 0..count {
                 let head = first_head + (first + row) / t.q_seq;
@@ -872,6 +937,39 @@ fn run_group(
                 );
             }
             round_compute(values, t.compute_precision);
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            if blas && (1..=i32::MAX as usize).contains(&v_head_size)
+                // The portable path skips zero probabilities, including for
+                // masked NaNs and infinities. BLAS would multiply them by zero.
+                && values.iter().all(|x| x.is_finite())
+            {
+                use super::apple_blas::*;
+                let base = (first - range.start) * v_head_size;
+                let dst = &mut output[base..base + count * v_head_size];
+                let probs = &scores[tile - lo..count * span];
+                // SAFETY: the stripe ends within span (checked for i32), V
+                // contains width rows and dst is the exclusive query block.
+                // Accumulate into the zeroed output across all value tiles.
+                unsafe {
+                    cblas_sgemm(
+                        CBLAS_ROW_MAJOR,
+                        CBLAS_NO_TRANS,
+                        CBLAS_NO_TRANS,
+                        count as i32,
+                        v_head_size as i32,
+                        width as i32,
+                        1.,
+                        probs.as_ptr(),
+                        span as i32,
+                        values.as_ptr(),
+                        v_head_size as i32,
+                        1.,
+                        dst.as_mut_ptr(),
+                        v_head_size as i32,
+                    );
+                }
+                continue;
+            }
             for row in 0..count {
                 let base = (first + row - range.start) * v_head_size;
                 let out = &mut output[base..base + v_head_size];
