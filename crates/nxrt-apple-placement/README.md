@@ -129,6 +129,35 @@ Explicit layer cuts and guards keep their own candidate slots. Use the
 default exhaustive mode for weighted guard prompts or to cover every
 combination. A shortlist can miss a faster combination.
 
+### Measuring parallel feed-forward programs
+
+On multi-engine hardware, set a shared program limit and a positive
+`split_pipeline_probes` count to benchmark additional programs for each
+shortlisted prefill variant. With two eligible models, one width each
+and no other variants, this reserves at most seven trials.
+
+```python
+plan["ane_max_regions"] = 96
+plan["drift_search"].update(
+    split_probes=2, split_pipeline_probes=2, max_candidates=7,
+)
+```
+
+The whole Drift reference and each ordinary split remain candidates.
+After each split runs, the provider reports how many distinct admitted
+banks could overlap adjacent tiles. The search spreads trials up to the
+smaller of this count and the remaining fleet slots. For example, 22
+eligible banks and 30 free slots yield trials with 11 and 22 extra
+programs. A single engine or zero spare slots adds no trials. Each trial
+uses a fresh pool and pays the configured setup cost per extra program.
+The same immutable weights fund both stages.
+
+Inspect `pipeline_candidates` and `pipeline_pairs` in the per-model logs.
+The latter counts scheduled overlaps across calls. A winning grant
+appears as `ane_prefill_pipelines` in the exported model assignment.
+Retries, prefix cuts and joint splits have different region assignments
+and do not inherit these grants.
+
 ### Bounded joint prefill search
 
 To test shared use after measuring independent handoffs, add a positive

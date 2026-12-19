@@ -68,6 +68,8 @@ struct DriftSearch {
     joint_split_probes: Option<NonZeroUsize>,
     /// Additional smaller admissions per shortlisted split on prediction mismatch.
     split_retries: Option<NonZeroUsize>,
+    /// Additional measured FFN grants per shortlisted split and tile width.
+    split_pipeline_probes: Option<NonZeroUsize>,
     /// Omit Host-only routes when every eligible model needs a plugin decoder.
     #[serde(default)]
     require_drift_decode: bool,
@@ -145,6 +147,8 @@ struct Placement {
     decode_only: Vec<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recovery: Option<split_probes::Recovery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pipelines: Option<(usize, NonZeroUsize)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     decode_guard: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -405,6 +409,11 @@ impl Config {
         ensure!(
             !search.eligible.is_empty(),
             "drift_search needs eligible model indices"
+        );
+        ensure!(
+            search.split_pipeline_probes.is_none()
+                || (search.split_probes.is_some() && self.ane_max_regions.is_some()),
+            "split_pipeline_probes requires split_probes and ane_max_regions. Supply a shortlist and shared program limit"
         );
         if search.split_probes.is_none() {
             ensure!(
@@ -709,6 +718,9 @@ impl Config {
         if let Some(retry) = placement.recovery {
             config.to_mut().ane_max_regions = Some(retry.region_limit);
         }
+        if let Some((owner, extra)) = placement.pipelines {
+            config.to_mut().models[owner].pipelines = Some(extra);
+        }
         for &i in &placement.prefill_only {
             config.to_mut().models[i].ane_decode = false;
         }
@@ -784,6 +796,8 @@ impl Prompt {
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Model {
+    #[serde(skip)]
+    pipelines: Option<NonZeroUsize>,
     #[cfg(feature = "ane")]
     id: Option<String>,
     path: PathBuf,
@@ -1207,6 +1221,13 @@ fn serve(
                 )?
                 .with_direct_normalization(model.ane_direct_input)
                 .with_admission(admission.clone());
+                let provider = if let Some(extra) = model.pipelines {
+                    provider.with_program_pool(Arc::new(
+                        nxrt_ep_ane::prefill::ProgramPool::with_prefill_pipelines(extra),
+                    ))
+                } else {
+                    provider
+                };
                 let provider = if model.ane_blockwise {
                     provider.with_blockwise_weights()
                 } else {
@@ -1486,11 +1507,22 @@ fn residency<'a>(
             regions.push((i, r));
         }
     }
+    // Reserve extra programs again when adaptive replay adds host owners.
+    // Keep the exported fleet limit intact and charge weight bytes only once.
+    let mut max_regions = config.ane_max_regions;
+    for extra in config.models.iter().filter_map(|m| m.pipelines) {
+        max_regions = Some(
+            max_regions
+                .and_then(|limit| limit.get().checked_sub(extra.get()))
+                .and_then(NonZeroUsize::new)
+                .context("pipeline grant leaves no baseline slots. Increase ane_max_regions")?,
+        );
+    }
     let plan = plan_residency(
         &offers,
         ResidencyBudget {
             bytes: config.ane_weight_bytes,
-            max_regions: config.ane_max_regions,
+            max_regions,
         },
     );
     Ok(Allocation {
@@ -1823,7 +1855,8 @@ fn setup_charge(
             continue;
         }
         let excess = (cold[i].service_ms() - warm[i].service_ms()).max(0.);
-        let floor = model.setup_us(config) as f64 * assigned[i].len() as f64 / 1000.;
+        let programs = assigned[i].len() + model.pipelines.map_or(0, NonZeroUsize::get);
+        let floor = model.setup_us(config) as f64 * programs as f64 / 1000.;
         let requests = model.expected_requests.get() as f64;
         let cost = excess.max(floor) / requests;
         #[cfg(feature = "ane")]
@@ -2594,10 +2627,17 @@ fn verify(config: &Config, ready: &[Ready], drift: &Placement) -> anyhow::Result
             drift.cut(i).is_none() || calls > 0,
             "model {i} ran no ANE work on the funded prefix. Check the cut and prompt shape"
         );
+        if let Some(extra) = config.models[i].pipelines {
+            ensure!(
+                entry.counters.pipeline_candidates() >= extra.get()
+                    && entry.counters.pipeline_pairs() > 0,
+                NoPlacement("reopened split did not execute the funded ANE pipelines")
+            );
+        }
         let packed = entry.counters.packed_calls();
         println!(
             "{}",
-            json!({"model":i,"whole_drift":drift.whole.contains(&i),"pipeline_cut":drift.cut(i),"split":drift.decode_only.contains(&i),"compiled":compiled,"calls":calls,"rows":rows,"drift_calls":packed,"padding_rows":entry.counters.padding_rows(),"staged_bytes":entry.counters.staged_bytes()})
+            json!({"model":i,"whole_drift":drift.whole.contains(&i),"pipeline_cut":drift.cut(i),"split":drift.decode_only.contains(&i),"compiled":compiled,"pipeline_candidates":entry.counters.pipeline_candidates(),"pipeline_pairs":entry.counters.pipeline_pairs(),"calls":calls,"rows":rows,"drift_calls":packed,"padding_rows":entry.counters.padding_rows(),"staged_bytes":entry.counters.staged_bytes()})
         );
         ensure!(
             drift.whole.contains(&i)
@@ -2850,6 +2890,9 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                         Calibration::Full
                     },
                 )?;
+                pending.extend(split_probes::pipeline_candidates(
+                    &config, &drift, assigned, _ready,
+                ));
                 if let Some(probes) = probes {
                     pending.extend(probes.propose(&drift, _ready)?);
                 }
@@ -3181,7 +3224,7 @@ fn with_workers<T>(
                 models.push(Assignment {
                     workers: drift.cut(i).map(|_| NonZeroUsize::MIN),
                     ane_replicas: None,
-                    ane_prefill_pipelines: None,
+                    ane_prefill_pipelines: m.pipelines,
                     decode_pair_us: None,
                     identity: ready[i]
                         .identity
@@ -3227,6 +3270,7 @@ mod tests {
 
     fn model(expected_requests: u64) -> Model {
         Model {
+            pipelines: None,
             #[cfg(feature = "ane")]
             id: None,
             path: PathBuf::new(),
@@ -3942,6 +3986,56 @@ mod tests {
         assert!(config.models[0].ane_decode);
         config.models[0].pipeline_cuts[1] = cut(1);
         assert!(config.placements().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn split_pipeline_trials_reserve_search_and_residency_once() -> anyhow::Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":1024, "ane_max_regions":3, "setup_us_per_region":0, "runs":3,
+            "models":[model(1),model(1)],
+            "drift_search":{
+                "library":"test.dylib", "eligible":[0,1], "max_sessions":2,
+                "include_split":true, "require_drift_decode":true, "whole_reference":true,
+                "split_probes":1, "split_pipeline_probes":2, "split_retries":1, "max_candidates":4
+            }
+        }))?;
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("max_candidates")
+        );
+        config.drift_search.as_mut().unwrap().max_candidates = nz(5);
+        config.placements()?;
+        let trial = Placement {
+            whole: vec![1],
+            decode_only: vec![0],
+            pipelines: Some((0, nz(1))),
+            ..Default::default()
+        };
+        let applied = config.for_candidate(&trial);
+        assert_eq!(applied.models[0].pipelines, Some(nz(1)));
+        assert_eq!(applied.models[1].pipelines, None);
+        assert_eq!(applied.ane_max_regions, Some(nz(3)));
+        let offers = vec![ready().offers.remove(0); 3];
+        let count =
+            |c| residency(c, [offers.as_slice(), &[]].into_iter()).map(|a| a.plan.selected.len());
+        assert_eq!(count(&config)?, 3);
+        assert_eq!(count(&applied)?, 2);
+        assert!(split_probes::retry(&applied, &trial, 0, Some(nz(1))).is_none());
+        assert!(split_probes::tile_owner(&applied, &trial).is_none());
+        assert!(split_probes::pipeline_candidates(&applied, &trial, &vec![], &[]).is_empty());
+        config.ane_max_regions = None;
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("ane_max_regions")
+        );
         Ok(())
     }
 
@@ -4682,6 +4776,7 @@ mod tests {
                 split_probes: None,
                 joint_split_probes: None,
                 split_retries: None,
+                split_pipeline_probes: None,
                 require_drift_decode: false,
                 min_pipeline_gain_percent: None,
                 amortize_setup: false,

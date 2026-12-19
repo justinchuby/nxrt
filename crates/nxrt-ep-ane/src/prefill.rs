@@ -260,6 +260,7 @@ pub struct Counters {
     region_staging: std::sync::OnceLock<HashMap<nxrt_ir::NodeId, Arc<AtomicUsize>>>,
     padding_rows: AtomicUsize,
     pipeline_pairs: AtomicUsize,
+    pipeline_candidates: AtomicUsize,
     parallel_projection_pairs: AtomicUsize,
     parallel_attention_pairs: AtomicUsize,
     attention_calls: AtomicUsize,
@@ -270,6 +271,12 @@ pub struct Counters {
     rows: AtomicUsize,
 }
 impl Counters {
+    /// Distinct local banks eligible for two-stage execution at first
+    /// binding, before granting extra programs. Includes only admitted
+    /// banks on multi-engine hosts.
+    pub fn pipeline_candidates(&self) -> usize {
+        self.pipeline_candidates.load(Ordering::Relaxed)
+    }
     /// Overlapping upper and lower projections from adjacent prefill tiles.
     pub fn pipeline_pairs(&self) -> usize {
         self.pipeline_pairs.load(Ordering::Relaxed)
@@ -2314,6 +2321,14 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         )?,
                         None => Arc::new(candidate),
                     };
+                    if self.parallel
+                        && self.admission.is_some()
+                        && self.profile.pipeline_fits(&region)
+                    {
+                        self.counters
+                            .pipeline_candidates
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     cache.banks.insert(
                         key,
                         LocalProgram {

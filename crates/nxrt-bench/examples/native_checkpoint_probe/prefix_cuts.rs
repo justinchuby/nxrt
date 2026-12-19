@@ -35,7 +35,7 @@ pub(super) fn proposals(
     let Some(search) = &config.drift_search else {
         return Ok(vec![]);
     };
-    if !placement.cuts.is_empty() || placement.recovery.is_some() {
+    if !placement.cuts.is_empty() || placement.recovery.is_some() || placement.pipelines.is_some() {
         return Ok(vec![]);
     }
     let (i, probes) = if let Some(i) = placement.decode_guard {

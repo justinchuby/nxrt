@@ -61,7 +61,9 @@ pub(super) fn reserve(
         let widths =
             1usize.saturating_add(model.ane_tile_search_max.map_or(0, |_| model.tile_probes()));
         // Retries and prefix probes are siblings. Neither spawns the other.
-        let trials = 1usize.saturating_add(search.split_retries.map_or(0, NonZeroUsize::get));
+        let trials = 1usize
+            .saturating_add(search.split_retries.map_or(0, NonZeroUsize::get))
+            .saturating_add(search.split_pipeline_probes.map_or(0, NonZeroUsize::get));
         #[cfg(feature = "ane")]
         let trials = trials.saturating_add(
             config.models[index]
@@ -105,7 +107,12 @@ pub(super) fn combine(search: &mut JointSearch, scores: &[(Placement, Score)]) -
     // as an independent model option. Guards and cuts have separate searches.
     let measured = scores
         .iter()
-        .filter(|(p, _)| p.recovery.is_none() && p.cuts.is_empty() && p.decode_guard.is_none())
+        .filter(|(p, _)| {
+            p.recovery.is_none()
+                && p.pipelines.is_none()
+                && p.cuts.is_empty()
+                && p.decode_guard.is_none()
+        })
         .map(|(p, s)| (p.decode_only.as_slice(), s.total(), p));
     search
         .propose(measured)
@@ -143,6 +150,7 @@ pub(super) fn retry(
     let limit = config.drift_search.as_ref()?.split_retries?;
     let previous = placement.recovery.map_or(0, |r| r.attempt);
     if previous >= limit.get()
+        || placement.pipelines.is_some()
         || placement.decode_only != [model]
         || placement.whole.len() + 1 != config.models.len()
         || placement.decode_guard.is_some()
@@ -159,6 +167,46 @@ pub(super) fn retry(
     Some(candidate)
 }
 
+// Probe only spare capacity. Measured splits, cuts, retries and joint
+// assignments have different residency, so grants never migrate between them.
+pub(super) fn pipeline_candidates(
+    config: &Config,
+    placement: &Placement,
+    assigned: &Assigned,
+    ready: &[Ready],
+) -> Vec<Placement> {
+    let Some(probes) = config
+        .drift_search
+        .as_ref()
+        .and_then(|s| s.split_pipeline_probes)
+    else {
+        return vec![];
+    };
+    let &[i] = placement.decode_only.as_slice() else {
+        return vec![];
+    };
+    if placement.whole.len() + 1 != config.models.len()
+        || placement.recovery.is_some()
+        || placement.pipelines.is_some()
+        || !placement.cuts.is_empty()
+        || placement.decode_guard.is_some()
+    {
+        return vec![];
+    }
+    let remaining = config
+        .ane_max_regions
+        .map_or(0, NonZeroUsize::get)
+        .saturating_sub(assigned.iter().map(Vec::len).sum());
+    ready[i]
+        .counters
+        .pipeline_grants(remaining, probes)
+        .map(|extra| Placement {
+            pipelines: Some((i, extra)),
+            ..placement.clone()
+        })
+        .collect()
+}
+
 pub(super) fn tile_owner(config: &Config, placement: &Placement) -> Option<usize> {
     let &[i] = placement.decode_only.as_slice() else {
         return None;
@@ -167,6 +215,7 @@ pub(super) fn tile_owner(config: &Config, placement: &Placement) -> Option<usize
     // shortlists own their own trials, even when a guard also exists.
     let guard = config.models.get(i)?.weighted_guard();
     (placement.recovery.is_none()
+        && placement.pipelines.is_none()
         && placement.decode_guard.is_some() == guard
         && placement.tile_rows.is_empty()
         && placement.cuts.is_empty())
