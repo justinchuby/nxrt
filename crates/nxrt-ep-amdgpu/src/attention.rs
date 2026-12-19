@@ -9,6 +9,7 @@ use nxrt_ir::{DataType, DeviceId, Dim, Node, Shape, TensorLayout};
 use crate::hip::{HipKernel, overlaps, ptr_arg};
 
 const THREADS: u32 = 128;
+pub(crate) const WAVE64_LANES: usize = 64;
 const INPUT_SLOTS: [usize; 5] = [0, 1, 2, 4, 5];
 
 fn unavailable(detail: impl std::fmt::Display) -> EpError {
@@ -362,11 +363,18 @@ struct Geometry {
     blocks: u32,
 }
 
+impl Geometry {
+    fn is_wave64_decode(&self) -> bool {
+        self.seq == 1 && self.key_width == WAVE64_LANES && self.value_width == WAVE64_LANES
+    }
+}
+
 pub(crate) struct Attention {
     pub(crate) spec: Spec,
     pub(crate) kernel: Arc<HipKernel>,
     pub(crate) device: DeviceId,
     pub(crate) cache: Cache,
+    pub(crate) wave64_decode: Option<Arc<HipKernel>>,
 }
 
 impl Kernel for Attention {
@@ -527,10 +535,15 @@ impl Kernel for Attention {
             ptr_arg(&mut copy_blocks),
             ptr_arg(&mut root_scale),
         ];
+        let kernel = if geometry.is_wave64_decode() {
+            self.wave64_decode.as_ref().unwrap_or(&self.kernel)
+        } else {
+            &self.kernel
+        };
         // SAFETY: Geometry proves each addressable extent, validates disjoint
         // destinations, and all views stay borrowed until HIP finishes.
         unsafe {
-            self.kernel.launch_with_shared(
+            kernel.launch_with_shared(
                 geometry.blocks,
                 THREADS,
                 THREADS * size_of::<f32>() as u32,
@@ -544,6 +557,41 @@ impl Kernel for Attention {
 mod tests {
     use super::*;
     use nxrt_ir::{Dim, SymbolId, static_shape};
+
+    #[test]
+    fn wave64_decode_requires_single_query_and_full_key_and_value_heads() {
+        let spec = Spec {
+            q_heads: 6,
+            kv_heads: 2,
+            scale: None,
+        };
+        let geometry = |s, p, k, v| {
+            spec.geometry([
+                &[2, s, 6 * k],
+                &[2, s, 2 * k],
+                &[2, s, 2 * v],
+                &[2, 2, p, k],
+                &[2, 2, p, v],
+            ])
+            .unwrap()
+        };
+        for past in [0, 1, 516] {
+            let g = geometry(1, past, 64, 64);
+            assert!(g.is_wave64_decode());
+            assert_eq!(g.present_key, [2, 2, past + 1, 64]);
+            assert_eq!(g.present_value, g.present_key);
+        }
+        for (s, k, v) in [
+            (2, 64, 64),
+            (1, 63, 64),
+            (1, 64, 63),
+            (1, 65, 64),
+            (1, 64, 65),
+            (1, 128, 64),
+        ] {
+            assert!(!geometry(s, 516, k, v).is_wave64_decode(), "{s} {k} {v}");
+        }
+    }
 
     #[test]
     fn claim_checks_known_constraints_with_symbolic_past_and_sequence() {
