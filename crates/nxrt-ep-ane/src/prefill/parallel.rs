@@ -6,6 +6,72 @@ pub(super) trait Dispatch: Send + Sync {
     fn run(&self) -> Result<()>;
 }
 
+/// Policy for funding a second program per profitable projection bank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectionBudget {
+    /// Permit this many additional programs beyond the baseline.
+    Extra(usize),
+    /// Aim for this many resident programs across one optimized prefill
+    /// graph. Baseline projections and distinct attention lanes take priority.
+    /// Symbolic attention disables speculative splits. This target neither
+    /// evicts baseline work nor reserves system-wide capacity.
+    Target(usize),
+}
+
+impl Profile {
+    // One shared MIL program per projection bank, irrespective of how many
+    // procedures it exports. Count tied weights separately to err high.
+    pub(super) fn parallel_plan(self, graph: &Graph, budget: ProjectionBudget) -> (usize, usize) {
+        let mut baseline = 0;
+        let mut pipelines = 0;
+        let mut attention = std::collections::HashSet::new();
+        for n in graph.nodes().values() {
+            if matches!(budget, ProjectionBudget::Target(_))
+                && self.linear_prefill
+                && attention::candidate(graph, n)
+            {
+                let Some(shapes) = n
+                    .input_values()
+                    .map(|id| nxrt_ir::as_static_shape(graph.value(id).tensor_shape()?))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return (0, 0);
+                };
+                if let Some((key, _)) = self.attention_plan(n, &shapes, true)
+                    && attention.insert(key)
+                {
+                    baseline += key.programs();
+                }
+                continue;
+            }
+            if !self.candidate(graph, n) {
+                continue;
+            }
+            let region = n.inputs().first().copied().flatten().and_then(|id| {
+                let shape = nxrt_ir::as_static_shape(graph.value(id).tensor_shape()?)?;
+                let (_, prefix) = shape.split_last()?;
+                Region::from_graph(graph, n, nxrt_ir::checked_numel(prefix)?)
+            });
+            if let Some(r) = region {
+                if !self.select(n, &r) {
+                    continue;
+                }
+                pipelines += usize::from(self.pipeline_fits(&r));
+            }
+            // Unknown projection shapes can still bind one bank at runtime.
+            baseline += 1;
+            if matches!(budget, ProjectionBudget::Extra(limit) if pipelines >= limit) {
+                break;
+            }
+        }
+        let spare = match budget {
+            ProjectionBudget::Extra(n) => n,
+            ProjectionBudget::Target(n) => n.saturating_sub(baseline),
+        };
+        (spare, pipelines.min(spare))
+    }
+}
+
 impl LocalCache {
     // Called only on a local cache miss while holding the provider lock.
     pub(super) fn reserve_split(

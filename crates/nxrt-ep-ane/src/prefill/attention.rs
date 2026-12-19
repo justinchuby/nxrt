@@ -145,17 +145,18 @@ struct Attention {
     counters: Arc<Counters>,
 }
 
-impl MixedPrecisionProvider {
-    pub(super) fn attention_kernel(
-        &self,
+impl Profile {
+    pub(super) fn attention_plan(
+        self,
         n: &Node,
         shapes: &[Vec<usize>],
-    ) -> Result<Option<Box<dyn Kernel>>> {
-        let [q, k, v] = shapes else { return Ok(None) };
+        parallel: bool,
+    ) -> Option<(Key, [usize; 4])> {
+        let [q, k, v] = shapes else { return None };
         let &[1, h, s, d] = q.as_slice() else {
-            return Ok(None);
+            return None;
         };
-        let p = self.profile;
+        let p = self;
         if q != k
             || q != v
             || h == 0
@@ -166,21 +167,19 @@ impl MixedPrecisionProvider {
             || h > MAX_CHANNELS
             || !s.is_multiple_of(ane::DataType::Float32.aligned_row_stride(1))
         {
-            return Ok(None);
+            return None;
         }
         let scores = s as f64 * s as f64;
         let bytes = 16. * s as f64 * d as f64;
         let per_head = bytes + 2. * scores;
         let cap = h.min((p.max_program_bytes as f64 / per_head) as usize);
-        let Some(heads) = (1..=cap).rev().find(|g| h.is_multiple_of(*g)) else {
-            return Ok(None);
-        };
+        let heads = (1..=cap).rev().find(|g| h.is_multiple_of(*g))?;
         if !p.attention_fits(scores * heads as f64, d, bytes * heads as f64) {
-            return Ok(None);
+            return None;
         }
         // Split a resident tile only when each half pays for another dispatch.
         // Otherwise use existing independent tiles, including a serial odd tail.
-        let (heads, paired) = p.head_plan(h, heads, s, d, self.parallel);
+        let (heads, paired) = p.head_plan(h, heads, s, d, parallel);
         let scale = n
             .attr("scale")
             .and_then(Attribute::as_float)
@@ -190,6 +189,30 @@ impl MixedPrecisionProvider {
             shape: [1, heads, s, d],
             scale: scale.to_bits(),
         };
+        Some((key, [1, h, s, d]))
+    }
+}
+
+impl Key {
+    pub(super) fn programs(self) -> usize {
+        1 + usize::from(self.paired)
+    }
+}
+
+impl MixedPrecisionProvider {
+    pub(super) fn attention_kernel(
+        &self,
+        n: &Node,
+        shapes: &[Vec<usize>],
+    ) -> Result<Option<Box<dyn Kernel>>> {
+        let Some((key, shape)) = self.profile.attention_plan(n, shapes, self.parallel) else {
+            return Ok(None);
+        };
+        let Key {
+            paired,
+            shape: [_, heads, _, _],
+            ..
+        } = key;
         let mut cache = self
             .programs
             .lock()
@@ -210,13 +233,13 @@ impl MixedPrecisionProvider {
                 cache.attention.insert(key, Arc::downgrade(&bank));
                 self.counters
                     .compiled
-                    .fetch_add(1 + usize::from(paired), Ordering::Relaxed);
+                    .fetch_add(key.programs(), Ordering::Relaxed);
                 bank
             }
         };
         Ok(Some(Box::new(Attention {
             bank,
-            shape: [1, h, s, d],
+            shape,
             heads,
             counters: self.counters.clone(),
         })))
@@ -467,6 +490,33 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn graph_target_counts_distinct_attention_programs() {
+        let p = Profile {
+            linear_prefill: true,
+            host_gflops: 0.01,
+            dispatch_us: 0.001,
+            ..super::super::tests::profile()
+        };
+        let mut g = Graph::new();
+        g.set_opset_import("", 24);
+        let shape = static_shape([1, 4, 32, 24]);
+        let x = g.create_value(DataType::Float32, shape.clone());
+        g.add_input(x);
+        for (scale, spare) in [(0.25, 6), (0.25, 6), (0.125, 4)] {
+            let y = g.create_value(DataType::Float32, shape.clone());
+            let mut n = Node::new(NodeId(0), "Attention", vec![Some(x); 3], vec![y]);
+            n.attributes.insert("scale".into(), Attribute::Float(scale));
+            g.insert_node(n);
+            g.add_output(y);
+            assert_eq!(p.parallel_plan(&g, ProjectionBudget::Target(8)), (spare, 0));
+        }
+        let symbol = g.intern_symbol("rows");
+        g.value_mut(x).set_dim(2, nxrt_ir::Dim::Symbolic(symbol));
+        assert_eq!(p.parallel_plan(&g, ProjectionBudget::Target(8)), (0, 0));
+        assert_eq!(p.parallel_plan(&g, ProjectionBudget::Extra(8)), (8, 0));
     }
 
     #[test]

@@ -15,6 +15,7 @@ mod output_heads;
 mod packed;
 mod pair;
 mod parallel;
+pub use parallel::ProjectionBudget;
 mod pipeline;
 mod residual;
 mod rotary;
@@ -384,7 +385,7 @@ pub struct MixedPrecisionProvider {
     admission: Option<Arc<Admission>>,
     pool: Option<Arc<ProgramPool>>,
     parallel: bool,
-    projection_budget: usize,
+    projection_budget: ProjectionBudget,
     programs: Mutex<LocalCache>,
     counters: Arc<Counters>,
 }
@@ -400,7 +401,7 @@ impl MixedPrecisionProvider {
         let parallel = crate::engine_count()?.get() > 1;
         Ok(Self {
             parallel,
-            projection_budget: 0,
+            projection_budget: ProjectionBudget::Extra(0),
             host,
             profile,
             packed: None,
@@ -413,12 +414,12 @@ impl MixedPrecisionProvider {
             counters: Arc::default(),
         })
     }
-    /// Allow up to this many additional resident projection programs for
-    /// parallel prefill. Static FFN pipelines get first use of the slots
-    /// before independent output splits. Defaults to zero. Explicit admission and pooled
-    /// models retain their own grants. macOS owns physical placement.
-    pub fn with_parallel_projection_budget(mut self, extra_programs: usize) -> Self {
-        self.projection_budget = extra_programs;
+    /// Set the budget for parallel projections within one prefill request.
+    /// Static FFN pipelines have priority over independent output splits.
+    /// Defaults to no extra programs. Explicit admission and pooled models
+    /// retain their own grants. macOS owns physical placement.
+    pub fn with_parallel_projection_budget(mut self, budget: ProjectionBudget) -> Self {
+        self.projection_budget = budget;
         self
     }
     /// Disable intra-request parallelism for multi-request serving.
@@ -1480,6 +1481,7 @@ type SharedSurfaces = Arc<Mutex<Surfaces>>;
 struct LocalCache {
     attention: HashMap<attention::Key, std::sync::Weak<Mutex<attention::Banks>>>,
     worker: Option<Arc<Mutex<parallel::Worker>>>,
+    split_budget: usize,
     split_banks: usize,
     pending_pipelines: usize,
     banks: HashMap<BankKey, LocalProgram>,
@@ -2094,18 +2096,22 @@ impl ExecutionProvider for MixedPrecisionProvider {
     }
     fn claim_graph(&self, g: &Graph) -> Result<Vec<nxrt_ir::NodeId>> {
         if self.parallel
-            && self.projection_budget > 0
+            && !matches!(
+                self.projection_budget,
+                ProjectionBudget::Extra(0) | ProjectionBudget::Target(0)
+            )
             && self.admission.is_none()
             && self.pool.is_none()
         {
             // Reserve profitable two-stage banks before individual outputs
             // can consume the entire grant in graph traversal order.
-            let count = self.profile.static_pipelines(g, self.projection_budget);
+            let (budget, count) = self.profile.parallel_plan(g, self.projection_budget);
             let mut cache = self
                 .programs
                 .lock()
                 .map_err(|_| error("ANE cache poisoned. Recreate the provider"))?;
             if cache.banks.is_empty() {
+                cache.split_budget = budget;
                 cache.pending_pipelines = count;
             }
         }
@@ -2231,7 +2237,11 @@ impl ExecutionProvider for MixedPrecisionProvider {
                     // Explicit grants and pools own their program count.
                     let split = if self.parallel && self.admission.is_none() && self.pool.is_none()
                     {
-                        cache.reserve_split(self.profile, &region, self.projection_budget)?
+                        let budget = match self.projection_budget {
+                            ProjectionBudget::Extra(n) => n,
+                            ProjectionBudget::Target(_) => cache.split_budget,
+                        };
+                        cache.reserve_split(self.profile, &region, budget)?
                     } else {
                         None
                     };
