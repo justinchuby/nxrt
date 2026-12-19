@@ -4,7 +4,9 @@ use nxrt_ep_ops::label_encoder::NumericTable;
 use nxrt_ir::{DataType, Graph, Node};
 
 use super::ml_scores::{ScoreOps, reduce_axis};
-use super::{LoweredQnnOp, LoweredTensor, LoweredUnit, QnnParamSpec, require_static_dims};
+use super::{
+    LoweredQnnOp, LoweredTensor, LoweredUnit, QnnParamSpec, require_static_dims, tile_multiples,
+};
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
 use crate::ffi::{
@@ -60,7 +62,9 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         DataType::Float64 => Some((0x7fff_ffff_ffff_ffff, f64::MIN_POSITIVE.to_bits())),
         _ => None,
     };
-    if let Some((magnitude_mask, first_normal)) = float_key_range {
+    if let Some((magnitude_mask, first_normal)) = float_key_range
+        && !table.rows.is_empty()
+    {
         if !table.canonical_float {
             return Err(unsupported(format!(
                 "bitwise {:?} keys require a provider with raw-bit comparison",
@@ -85,12 +89,6 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
     {
         return Err(unsupported(
             "bind input and output types that match their LabelEncoder key and value tables".into(),
-        ));
-    }
-    if table.rows.is_empty() {
-        return Err(unsupported(
-            "requires at least one numeric key; use another provider for a default-only lookup"
-                .into(),
         ));
     }
     let dims = require_static_dims(backend, graph, *input)?;
@@ -142,6 +140,24 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
         quant: QuantEncoding::None,
         bytes: value.to_le_bytes()[..bytes].to_vec(),
     };
+    if table.rows.is_empty() {
+        let default = constant(
+            "default",
+            table.fallback,
+            value_type,
+            table.output_dtype.byte_size(),
+        );
+        return Ok(LoweredUnit {
+            consumed_nodes: vec![node.id()],
+            ops: vec![LoweredQnnOp {
+                name: name("tile_default"),
+                qnn_op_type: "Tile",
+                params: tile_multiples(dims.clone()),
+                inputs: vec![default],
+                outputs: vec![output],
+            }],
+        });
+    }
     let internal = |suffix: &str, data_type| LoweredTensor::Internal {
         name: name(suffix),
         data_type,

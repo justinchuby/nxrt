@@ -79,6 +79,7 @@ struct MockOpRecord {
     axis: u32,
     softmax_beta: f32,
     reduce_axes: Vec<u32>,
+    tile_multiples: Vec<u32>,
     slice_ranges: Vec<i32>,
     pad_amount: Vec<u32>,
     pad_scheme: Option<u32>,
@@ -674,6 +675,7 @@ unsafe extern "C" fn mock_graph_add_node(
     let mut axis = 0;
     let mut softmax_beta = 1.0;
     let mut reduce_axes = Vec::new();
+    let mut tile_multiples = Vec::new();
     let mut slice_ranges = Vec::new();
     let mut pad_amount = Vec::new();
     let mut pad_scheme = None;
@@ -721,6 +723,7 @@ unsafe extern "C" fn mock_graph_add_node(
                 && matches!(
                     (op_type.as_str(), pname.as_ref()),
                     ("ReduceMax" | "ReduceSum" | "ReduceMean", "axes")
+                        | ("Tile", "multiples")
                         | ("Pad", "pad_amount")
                         | ("StridedSlice", "ranges")
                 )
@@ -750,6 +753,7 @@ unsafe extern "C" fn mock_graph_add_node(
                     .map(|x| u32::from_le_bytes(x.try_into().unwrap()));
                 match pname.as_ref() {
                     "axes" => reduce_axes = words.collect(),
+                    "multiples" => tile_multiples = words.collect(),
                     "pad_amount" => pad_amount = words.collect(),
                     "ranges" => slice_ranges = words.map(|w| w as i32).collect(),
                     _ => return MOCK_ERR_INVALID_ARG,
@@ -789,6 +793,7 @@ unsafe extern "C" fn mock_graph_add_node(
         axis,
         softmax_beta,
         reduce_axes,
+        tile_multiples,
         slice_ranges,
         pad_amount,
         pad_scheme,
@@ -1628,6 +1633,37 @@ unsafe extern "C" fn mock_graph_execute(
                     g.tensors[&op.output_names[0]].dims.clone(),
                 );
             }
+            "Tile" => {
+                let input = &op.input_names[0];
+                let output = &op.output_names[0];
+                let (Some(from), Some(to)) = (shapes.get(input), g.tensors.get(output)) else {
+                    return MOCK_ERR_INVALID_ARG;
+                };
+                let to = &to.dims;
+                if from.len() != to.len()
+                    || from.len() != op.tile_multiples.len()
+                    || from
+                        .iter()
+                        .zip(&op.tile_multiples)
+                        .zip(to)
+                        .any(|((&from, &times), &to)| from.checked_mul(times) != Some(to))
+                {
+                    return MOCK_ERR_INVALID_ARG;
+                }
+                let Some(count) = mock_numel(to) else {
+                    return MOCK_ERR_INVALID_ARG;
+                };
+                if let Some(input) = int_values.get(input) {
+                    int_values.insert(output.clone(), tile_values(input, from, to, count));
+                } else if let Some(input) = wide_values.get(input) {
+                    wide_values.insert(output.clone(), tile_values(input, from, to, count));
+                } else if let Some(input) = values.get(input) {
+                    values.insert(output.clone(), tile_values(input, from, to, count));
+                } else {
+                    return MOCK_ERR_INVALID_ARG;
+                }
+                shapes.insert(output.clone(), to.clone());
+            }
             "Reshape" if int_values.contains_key(&op.input_names[0]) => {
                 let output = &op.output_names[0];
                 let data = int_values[&op.input_names[0]].clone();
@@ -1935,6 +1971,22 @@ fn broadcast_offset(mut index: usize, shape: &[u32], output: &[u32]) -> usize {
     offset
 }
 
+fn tile_values<T: Copy>(data: &[T], shape: &[u32], output: &[u32], count: usize) -> Vec<T> {
+    (0..count)
+        .map(|mut i| {
+            let mut offset = 0;
+            let mut stride = 1;
+            for (&src, &dst) in shape.iter().rev().zip(output.iter().rev()) {
+                let (src, dst) = (src as usize, dst as usize);
+                offset += ((i % dst) % src) * stride;
+                stride *= src;
+                i /= dst;
+            }
+            data[offset]
+        })
+        .collect()
+}
+
 fn broadcast_select<T: Copy>(
     (mask, mask_shape): (&[i64], &[u32]),
     (yes, yes_shape): (&[T], &[u32]),
@@ -1977,7 +2029,7 @@ fn pointwise_compare<T: PartialOrd>(
 
 // Simple deterministic binary codec for mock `QnnContext_getBinary` / `createFromBinary`
 // and `QnnSystemContext_getMetadata`.
-const MOCK_BIN_MAGIC: &[u8; 8] = b"QNNMOCK5";
+const MOCK_BIN_MAGIC: &[u8; 8] = b"QNNMOCK6";
 
 fn encode_mock_context(ctx: &MockContext) -> Vec<u8> {
     let b = unsafe { &*ctx.backend_ptr };
@@ -2013,6 +2065,10 @@ fn encode_mock_context(ctx: &MockContext) -> Vec<u8> {
             out.extend_from_slice(&(op.reduce_axes.len() as u32).to_le_bytes());
             for axis in &op.reduce_axes {
                 out.extend_from_slice(&axis.to_le_bytes());
+            }
+            out.extend_from_slice(&(op.tile_multiples.len() as u32).to_le_bytes());
+            for multiple in &op.tile_multiples {
+                out.extend_from_slice(&multiple.to_le_bytes());
             }
             out.extend_from_slice(&(op.slice_ranges.len() as u32).to_le_bytes());
             for range in &op.slice_ranges {
@@ -2189,6 +2245,10 @@ fn decode_mock_binary(bytes: &[u8]) -> Option<DecodedMockBinary> {
             let reduce_axes = (0..num_axes)
                 .map(|_| c.read_u32())
                 .collect::<Option<Vec<_>>>()?;
+            let num_multiples = c.read_u32()?;
+            let tile_multiples = (0..num_multiples)
+                .map(|_| c.read_u32())
+                .collect::<Option<Vec<_>>>()?;
             let num_ranges = c.read_u32()?;
             let slice_ranges = (0..num_ranges)
                 .map(|_| c.read_i32())
@@ -2217,6 +2277,7 @@ fn decode_mock_binary(bytes: &[u8]) -> Option<DecodedMockBinary> {
                 axis,
                 softmax_beta,
                 reduce_axes,
+                tile_multiples,
                 slice_ranges,
                 pad_amount,
                 pad_scheme,
@@ -2561,6 +2622,9 @@ fn mock_runtime_with_policy(
     (rt, telemetry)
 }
 
+#[cfg(test)]
+#[path = "../tests/common/constant_ml.rs"]
+mod constant_ml;
 #[cfg(test)]
 #[path = "../tests/common/large_label_encoder.rs"]
 mod large_label_encoder;
@@ -5809,6 +5873,43 @@ mod tests {
                     "Reshape",
                     "Gather"
                 ]
+            );
+            assert_eq!(observed.graphs_executed, 1);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_constant_results_stay_in_the_qnn_partition() {
+        use nxrt_session::InferenceSession;
+
+        for (graph, input, expected) in super::constant_ml::fixtures() {
+            let shape = nxrt_ir::as_static_shape(graph.value(graph.outputs()[0]).shape()).unwrap();
+            let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            assert!(session.execution_provider_fallback_report().is_none());
+            let nodes = session.graph().nodes();
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(
+                crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+                Some(QnnBackendKind::Gpu)
+            );
+            let output = session.run(&[("x", &input)]).unwrap();
+            assert_eq!(output[0].shape, shape);
+            assert_eq!(output[0].as_bytes(), expected);
+            let observed = telemetry.lock().unwrap();
+            assert_eq!(
+                observed.ops_added.iter().filter(|op| *op == "Tile").count(),
+                1
             );
             assert_eq!(observed.graphs_executed, 1);
         }

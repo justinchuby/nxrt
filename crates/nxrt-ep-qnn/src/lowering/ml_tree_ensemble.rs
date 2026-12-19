@@ -8,7 +8,7 @@ use nxrt_ir::{DataType, Graph, Node};
 
 use super::{
     LoweredTensor, LoweredUnit, QnnParamSpec, ml_linear::wide_table, ml_scores::ScoreOps,
-    require_static_dims,
+    require_static_dims, tile_multiples,
 };
 use crate::config::{GpuPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
@@ -278,17 +278,16 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             select_vote(&mut builder, is_nan.clone(), missing, selected),
         );
     }
-    if columns.is_empty() {
-        return Err(unsupported("constant-only forests have no feature-dependent QNN computation; use a provider with constant tree support".into()));
-    }
-
     let mut score = seed;
     let mut rows = 1;
     for (i, root) in forest.roots().iter().enumerate() {
         let vote = &splits[root];
         rows = rows.max(vote.dims()[0]);
         let bind_next = |builder: &ScoreOps<'_>| {
-            if i + 1 == forest.roots().len() && post_transform == PostTransform::None {
+            if i + 1 == forest.roots().len()
+                && rows == batch
+                && post_transform == PostTransform::None
+            {
                 y.clone()
             } else {
                 builder.internal(data_type, rows, targets)
@@ -336,6 +335,20 @@ pub(super) fn lower(runtime: &QnnRuntime, graph: &Graph, node: &Node) -> Result<
             );
         }
         score = next;
+    }
+    if rows != batch {
+        let expanded = if post_transform == PostTransform::None {
+            y.clone()
+        } else {
+            builder.internal(data_type, batch, targets)
+        };
+        builder.emit(
+            "Tile",
+            vec![score],
+            expanded.clone(),
+            tile_multiples(vec![batch, 1]),
+        );
+        score = expanded;
     }
     let transform = match post_transform {
         PostTransform::None => Transform::None,

@@ -1301,7 +1301,8 @@ Above 32 distinct keys it compares keys in a batch and reduces exact Int32
 row indices, with a limit of 1,048,576 input-element/key pairs. Floating-point
 keys use the canonical NaN rule and cannot include zero
 or subnormal values, since device comparisons can flush subnormals. Gather
-uses the original value dtype and preserves its bits.
+uses the original value dtype and preserves its bits. An empty numeric
+dictionary instead broadcasts its default on device, without inspecting keys.
 These execution capabilities are independent of the
 ability to convert the ML opset import.
 ANE lowers bounded, static FP16 `TreeEnsemble-5` forests with multiple trees
@@ -1332,7 +1333,9 @@ binary64 arithmetic and QNN requires QAIRT validation. A converted legacy
 `AVERAGE` instead uses `SUM` followed by `Div`. The Drift Metal and trusted
 ROCm plugin suites cover conversion from a legacy regressor without Host fallback.
 QNN lowers small static `SUM`, `MIN`, and `MAX` forests to feature gathers,
-comparisons, selections, and ordered accumulation. It admits FP16 tree tensors on
+comparisons, selections, and ordered accumulation. For constant-only forests,
+it accumulates one score row and broadcasts it to the static batch.
+It admits FP16 tree tensors on
 HTP and FP32/FP64 on Adreno in user-provided precision mode, subject to backend
 validation. Adreno validates the FP64
 `Div`, `Add`, and final FP32 `Cast` in a converted legacy average regressor

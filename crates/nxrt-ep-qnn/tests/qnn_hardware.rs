@@ -622,10 +622,40 @@ fn ml_legacy_float64_tree_average_and_score_transforms_execute_on_adreno_without
     }
 }
 
+#[path = "common/constant_ml.rs"]
+mod constant_ml;
 #[path = "common/large_label_encoder.rs"]
 mod large_label_encoder;
 #[path = "common/tree_average.rs"]
 mod tree_average;
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_constant_results_run_without_host_fallback_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::InferenceSession;
+
+    for (graph, input, expected) in constant_ml::fixtures() {
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        let output = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(output[0].as_bytes(), expected);
+    }
+}
 
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]

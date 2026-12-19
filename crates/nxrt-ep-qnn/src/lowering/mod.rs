@@ -243,6 +243,14 @@ pub fn onnx_to_qnn_fixed_point_dtype(dtype: DataType) -> Option<Qnn_DataType_t> 
     }
 }
 
+pub(super) fn tile_multiples(values: Vec<u32>) -> Vec<QnnParamSpec> {
+    vec![QnnParamSpec::TensorU32 {
+        name: "multiples",
+        dims: vec![values.len() as u32],
+        values,
+    }]
+}
+
 /// Extract static `Vec<u32>` dimensions for an ONNX `ValueId`, rejecting dynamic shapes
 /// with an actionable error.
 pub fn require_static_dims(
@@ -1802,16 +1810,7 @@ pub fn lower_standard_node(
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            single_op(
-                "Tile",
-                vec![QnnParamSpec::TensorU32 {
-                    name: "multiples",
-                    dims: vec![multiples.len() as u32],
-                    values: multiples,
-                }],
-                vec![x],
-                vec![y],
-            )
+            single_op("Tile", tile_multiples(multiples), vec![x], vec![y])
         }
         "Cast" => {
             let x = tensor(req_input(0)?, true)?;
