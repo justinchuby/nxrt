@@ -13,7 +13,7 @@ use nxrt_ir::{
 
 use crate::add;
 use crate::attention::{self, Attention};
-use crate::fp32_pair::{self, Fp32Pair};
+use crate::fp32_pair::{self, Fp32Pair, PairMode};
 use crate::hip::{CopyKind, HipDevice, HipKernel};
 use crate::hiprtc::HipRtc;
 use crate::matmul::{self, MatMul};
@@ -36,6 +36,7 @@ pub struct AmdGpuExecutionProvider {
     migraphx: Arc<Migraphx>,
     hiprtc: Result<HipRtc>,
     add_module: OnceLock<Result<Arc<HipKernel>>>,
+    add_vector_module: OnceLock<Result<Arc<HipKernel>>>,
     swish_mul_module: OnceLock<Result<Arc<HipKernel>>>,
     q8_module: OnceLock<Result<Arc<HipKernel>>>,
     q5_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -67,6 +68,7 @@ impl AmdGpuExecutionProvider {
             migraphx,
             hiprtc,
             add_module: OnceLock::new(),
+            add_vector_module: OnceLock::new(),
             swish_mul_module: OnceLock::new(),
             q8_module: OnceLock::new(),
             q5_module: OnceLock::new(),
@@ -254,6 +256,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     c"swish_mul",
                 )?,
                 device: self.device,
+                mode: PairMode::Equal,
             }));
         }
         if residual_rms::matches(request.node) {
@@ -355,9 +358,9 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     "AMD GPU Add compiler is unavailable: {error}"
                 ));
             }
-            return match add::check_operator(node, opset)
-                .and_then(|()| fp32_pair::check_inputs(add::NAME, shapes, input_dtypes, layouts))
-            {
+            return match add::check_operator(node, opset).and_then(|()| {
+                fp32_pair::check_add_inputs(add::NAME, shapes, input_dtypes, layouts)
+            }) {
                 Ok(()) => dense_output_match(1),
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
@@ -557,14 +560,36 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         }
         if add::matches(node) {
             add::check_operator(node, opset)?;
-            return Ok(Box::new(Fp32Pair {
-                op: add::NAME,
-                kernel: self.hip_kernel(
+            let [lhs, rhs] = shapes else {
+                return Err(fp32_pair::unsupported(
+                    add::NAME,
+                    "supply both input shapes",
+                ));
+            };
+            let mode = PairMode::for_add(lhs, rhs).ok_or_else(|| {
+                fp32_pair::unsupported(
+                    add::NAME,
+                    format!("compile equal non-scalar shapes or one matching trailing-axis vector, got {lhs:?} and {rhs:?}"),
+                )
+            })?;
+            let kernel = if mode == PairMode::Equal {
+                self.hip_kernel(
                     &self.add_module,
                     concat!(include_str!("add.hip"), "\0"),
                     c"add_fp32",
-                )?,
+                )?
+            } else {
+                self.hip_kernel(
+                    &self.add_vector_module,
+                    concat!("#define NXRT_ADD_VECTOR\n", include_str!("add.hip"), "\0"),
+                    c"add_fp32_vector",
+                )?
+            };
+            return Ok(Box::new(Fp32Pair {
+                op: add::NAME,
+                kernel,
                 device: self.device,
+                mode,
             }));
         }
         matmul::check_operator(node, opset)?;
