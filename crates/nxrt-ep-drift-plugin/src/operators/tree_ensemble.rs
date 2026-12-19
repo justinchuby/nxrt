@@ -30,7 +30,7 @@ fn parse(node: &Node, opset: u64) -> Result<DeviceForest> {
     }
     let forest = DeviceForest::parse(node)?;
     if forest.geometry().dtype() == DataType::Float64
-        && forest.post_transform() != PostTransform::None
+        && forest.post_transform() == PostTransform::Probit
     {
         return Err(error(format!(
             "Float64 score transform {:?} needs a provider with wide nonlinear arithmetic",
@@ -108,8 +108,9 @@ impl Traversal {
             self.transform,
             PostTransform::Softmax | PostTransform::SoftmaxZero
         );
-        let source = if self.geometry.dtype() == DataType::Float64 {
-            wide::shader(grid, output_words, features, targets)
+        let is_wide = self.geometry.dtype() == DataType::Float64;
+        let source = if is_wide {
+            wide::shader(grid, output_words, features, targets, self.transform)
         } else {
             f32_shader(grid, output_words, features, targets, rowwise)
         };
@@ -118,7 +119,18 @@ impl Traversal {
         let program = builder.word_constant([1, 1, 1, self.table_words], &self.table)?;
         let inputs = [(c"data", data), (c"program", program)];
         let flat = [1, 1, 1, output_words];
-        let output = if rowwise {
+        let output = if rowwise && is_wide {
+            let scores = builder.named_word_shader(inputs, flat, Some(grid), &source)?;
+            let width = i32::try_from(targets)
+                .map_err(|_| error("target count exceeds GPU indexing limits"))?;
+            super::score_shader::wide::softmax(
+                &mut builder,
+                scores,
+                output_words / 2,
+                width,
+                self.transform == PostTransform::SoftmaxZero,
+            )?
+        } else if rowwise {
             let scores = builder.named_shader_grid(inputs, flat, Some(grid), &source)?;
             let width = i32::try_from(targets)
                 .map_err(|_| error("target count exceeds GPU indexing limits"))?;

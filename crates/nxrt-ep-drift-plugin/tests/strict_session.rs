@@ -20386,6 +20386,163 @@ fn strict_ml_tree_float64_preserves_wide_comparison_membership_and_root_order() 
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_float64_logistic_preserves_double_tails() -> anyhow::Result<()> {
+    let mut positive = vec![
+        0.0f64,
+        -0.0,
+        f64::INFINITY,
+        f64::NAN,
+        f64::from_bits(1),
+        2.0f64.powi(-30),
+        1.0,
+        0.5 * std::f64::consts::LN_2,
+        90.0,
+        709.0,
+        744.0,
+        745.0,
+        746.0,
+        f64::MAX,
+    ];
+    let mut state = 0xc98d_fbbc_3417_00acu64;
+    for i in 0..50 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let fraction = ((state >> 11) as f64) / (1u64 << 53) as f64;
+        positive.push(fraction * if i % 2 == 0 { 745.0 } else { 6.0 });
+    }
+    let scores = positive.into_iter().map(|x| [-x, x]).collect::<Vec<_>>();
+    check_float64_tree_transform(2, &scores)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_ml_tree_float64_softmax_keeps_logits_cutoff_and_tails_wide() -> anyhow::Result<()> {
+    let large = (1_i64 << 53) as f64;
+    check_float64_tree_transform(
+        1,
+        &[
+            [large, f64::INFINITY],
+            [large.next_up(), 1.0],
+            [f64::NEG_INFINITY, 0.0],
+        ],
+    )?;
+    check_float64_tree_transform(
+        1,
+        &[
+            [0.0, f64::NEG_INFINITY],
+            [-745.0, f64::NEG_INFINITY],
+            [f64::NEG_INFINITY; 2],
+        ],
+    )?;
+    let epsilon = nxrt_ep_ops::score_transform::SOFTMAX_ZERO_EPSILON;
+    check_float64_tree_transform(
+        3,
+        &[
+            [epsilon.next_up(), epsilon],
+            [epsilon, -epsilon],
+            [-epsilon, 0.0],
+            [-0.5, -0.0],
+        ],
+    )?;
+    check_float64_tree_transform(3, &[[1.0, f64::NAN], [f64::NAN, f64::INFINITY]])
+}
+
+fn check_float64_tree_transform(transform: i64, raw_scores: &[[f64; 2]]) -> anyhow::Result<()> {
+    let build = strict_test_builder_with_ml_conversion(true)?;
+    let targets = raw_scores.len();
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Float64, static_shape([2, targets]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    let count = targets as i64;
+    for (name, data) in [
+        ("tree_roots", (0..count).collect()),
+        ("nodes_featureids", vec![0; targets]),
+        ("nodes_truenodeids", (0..count).map(|i| 2 * i).collect()),
+        (
+            "nodes_falsenodeids",
+            (0..count).map(|i| 2 * i + 1).collect(),
+        ),
+        ("nodes_trueleafs", vec![1; targets]),
+        ("nodes_falseleafs", vec![1; targets]),
+        ("leaf_targetids", (0..count).flat_map(|i| [i; 2]).collect()),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes.extend([
+        ("n_targets".into(), Attribute::Int(count)),
+        ("post_transform".into(), Attribute::Int(transform)),
+        (
+            "nodes_modes".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Uint8,
+                vec![targets],
+                vec![0; targets],
+            )),
+        ),
+        (
+            "nodes_splits".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![targets],
+                vec![0; targets * 8],
+            )),
+        ),
+        (
+            "leaf_weights".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![targets * 2],
+                raw_scores
+                    .iter()
+                    .flat_map(|row| row.iter().flat_map(|x| x.to_le_bytes()))
+                    .collect(),
+            )),
+        ),
+    ]);
+    graph.insert_node(tree);
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 1],
+        &[-1.0f64, 1.0].map(f64::to_le_bytes).concat(),
+    )?;
+    let cpu = InferenceSession::builder()
+        .model_graph(graph.clone(), Default::default())
+        .build()?
+        .run(&[("x", &x)])?;
+    let metal = build(graph)?.run(&[("x", &x)])?;
+    assert_eq!(metal[0].dtype, DataType::Float64);
+    assert_eq!(metal[0].shape, [2, targets]);
+    for (i, (actual, expected)) in metal[0]
+        .as_bytes()
+        .chunks_exact(8)
+        .zip(cpu[0].as_bytes().chunks_exact(8))
+        .enumerate()
+    {
+        let actual = f64::from_le_bytes(actual.try_into()?);
+        let expected = f64::from_le_bytes(expected.try_into()?);
+        assert!(
+            if expected.is_nan() {
+                actual.is_nan()
+            } else if expected == 0.0 || expected == 1.0 {
+                actual.to_bits() == expected.to_bits()
+            } else {
+                actual.to_bits().abs_diff(expected.to_bits()) <= 5
+            },
+            "transform {transform} raw score {}: Metal {actual:?}, CPU {expected:?}",
+            raw_scores[i % targets][i / targets]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_ml_tree_legacy_float64_scoring_casts_once_on_metal() -> anyhow::Result<()> {
     let build = strict_test_builder_with_ml_conversion(true)?;
     let threshold = 1.0f64.next_up();

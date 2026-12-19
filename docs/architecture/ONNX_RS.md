@@ -1269,10 +1269,10 @@ order. The generic ANE plugin also admits its supported standard FP16 schemas at
 opset 29, including Sigmoid and unit-alpha Swish.
 CUDA, ROCm, and Drift share native FP32 `TreeEnsemble-5` traversal. CUDA and
 ROCm also traverse Float64 trees without narrowing features, thresholds,
-membership sets, or scores. Drift uses the same program for Float64 trees
-with `NONE`, comparing packed binary64 features and accumulating scores in
-binary64. The Metal fixture covers membership, missing values, signed-zero
-ties, and Float64-only threshold distinctions without Host fallback.
+membership sets, or scores. Drift uses the same program for Float64 trees,
+comparing packed binary64 features and accumulating scores in binary64.
+The Metal fixture covers membership, missing values, signed-zero ties, and
+Float64-only threshold distinctions without Host fallback.
 Drift and ROCm both support the Float64 `Div` and `Add` emitted for converted
 legacy averages and base values, plus the final Float64-to-Float32 `Cast`.
 The Float64 average-with-base regression has opt-in Metal and ROCm plugin
@@ -1290,21 +1290,19 @@ validation. Adreno validates the FP64
 `Div`, `Add`, and final FP32 `Cast` in a converted legacy average regressor
 without narrowing the intermediates. Mock execution does not establish
 hardware parity.
-Except for Drift's Float64 profile, the tree execution profiles above accept
-`LOGISTIC` and `SOFTMAX` after
+The tree execution profiles above accept `LOGISTIC` and `SOFTMAX` after
 aggregation. `SOFTMAX` normalizes across targets independently for each sample.
 CPU, CUDA, ROCm, Drift (FP32), ANE, and QNN also support `PROBIT` using the portable
 inverse-normal approximation. It returns negative/positive infinity at
 probabilities 0/1 and NaN outside `[0, 1]`. ANE and QNN lower the calculation to
 native arithmetic, comparisons, and selections; their Float16 form keeps small
 nonzero quantiles near probability 0.5.
-CPU, CUDA, ROCm, Drift (FP32), QNN, and ANE also accept
+CPU, CUDA, ROCm, Drift, QNN, and ANE also accept
 native `SOFTMAX_ZERO`. It excludes scores with magnitude at most `1e-7` from
 normalization, returns zero for masked scores in a valid row, and returns NaNs
 when the entire row is masked. QNN explicitly guards invalid rows before
-dispatching Softmax and applies the same cutoff to FP16 scores. QNN's FP64
-tree transforms retain FP64 outputs; softmax uses ordered binary64 sums
-within the tree's graph expansion budget.
+dispatching Softmax and applies the same cutoff to FP16 scores. Drift and QNN
+retain FP64 logits, normalization, and outputs with ordered binary64 sums.
 
 The device-only ML lookup regressions are
 `label_encoder_ml5_cuda_tensor_values_preserve_exact_bits` in `indexing_gpu`,

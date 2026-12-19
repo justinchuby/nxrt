@@ -1,14 +1,22 @@
+use nxrt_ep_ops::tree_ensemble::PostTransform;
 use nxrt_ep_ops::tree_ensemble::device::TRAVERSAL;
 
 use crate::region::word_cast_shader::ADD_BINARY64;
+use crate::score_shader::wide::{PREDICATE_CLEANUP, PREDICATES};
 
 pub(super) fn shader(
     [gx, gy, _]: [i32; 3],
     output_words: i32,
     features: u64,
     targets: u64,
+    transform: PostTransform,
 ) -> String {
     let add = ADD_BINARY64.lines().collect::<Vec<_>>().join(" \\\n");
+    let transform = if transform == PostTransform::Logistic {
+        crate::score_shader::wide::logistic_in_place("result")
+    } else {
+        String::new()
+    };
     format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -19,13 +27,10 @@ MAIN_FUNCTION($0) {{
   #define NXRT_TREE_RAW_SCORE
   #define NXRT_TREE_REAL(lo, hi) ucl::Init<int4>(ucl::Reinterpret<uint, int>(lo), ucl::Reinterpret<uint, int>(hi), 0, 0)
   #define NXRT_TREE_FEATURE(i) ucl::Init<int4>(NXRT_TREE_INPUT(2u * (row * {features}u + (i))), NXRT_TREE_INPUT(2u * (row * {features}u + (i)) + 1u), 0, 0)
-  #define NXRT_TREE_MAG_HI(a) ((a).y & 0x7fffffff)
-  #define NXRT_TREE_LOW(a) ucl::Reinterpret<int, uint>((a).x)
-  #define NXRT_TREE_NAN(a) (NXRT_TREE_MAG_HI(a) > 0x7ff00000 || (NXRT_TREE_MAG_HI(a) == 0x7ff00000 && (a).x != 0))
-  #define NXRT_TREE_BOTH_ZERO(a, b) (((a).x | (b).x | NXRT_TREE_MAG_HI(a) | NXRT_TREE_MAG_HI(b)) == 0)
-  #define NXRT_TREE_BITS_LESS(a, b) ((a).y < (b).y || ((a).y == (b).y && NXRT_TREE_LOW(a) < NXRT_TREE_LOW(b)))
-  #define NXRT_TREE_EQUAL(a, b) (!NXRT_TREE_NAN(a) && !NXRT_TREE_NAN(b) && (((a).x == (b).x && (a).y == (b).y) || NXRT_TREE_BOTH_ZERO(a, b)))
-  #define NXRT_TREE_LESS(a, b) (!NXRT_TREE_NAN(a) && !NXRT_TREE_NAN(b) && !NXRT_TREE_BOTH_ZERO(a, b) && (((a).y < 0) != ((b).y < 0) ? (a).y < 0 : (a).y < 0 ? NXRT_TREE_BITS_LESS(b, a) : NXRT_TREE_BITS_LESS(a, b)))
+  {PREDICATES}
+  #define NXRT_TREE_NAN(a) NXRT_F64_NAN(a)
+  #define NXRT_TREE_EQUAL(a, b) NXRT_F64_EQUAL(a, b)
+  #define NXRT_TREE_LESS(a, b) NXRT_F64_LESS(a, b)
   #define NXRT_TREE_LEQ(a, b) (NXRT_TREE_LESS(a, b) || NXRT_TREE_EQUAL(a, b))
   #define NXRT_TREE_INITIAL(mode) ((mode) == 2u ? NXRT_TREE_REAL(0xffffffffu, 0x7fefffffu) : (mode) == 3u ? NXRT_TREE_REAL(0xffffffffu, 0xffefffffu) : ucl::Init<int4>(0))
   #define NXRT_TREE_ADD(acc, value) {{ int4 a_words = (acc); int4 b_words = (value); \
@@ -44,6 +49,7 @@ MAIN_FUNCTION($0) {{
     uint row = lane / {targets}u;
     uint target = lane % {targets}u;
     {TRAVERSAL}
+    {transform}
     packed[j] = result.x;
     packed[j + 1] = result.y;
   }}
@@ -55,16 +61,13 @@ MAIN_FUNCTION($0) {{
   #undef NXRT_TREE_RAW_SCORE
   #undef NXRT_TREE_REAL
   #undef NXRT_TREE_FEATURE
-  #undef NXRT_TREE_MAG_HI
-  #undef NXRT_TREE_LOW
   #undef NXRT_TREE_NAN
-  #undef NXRT_TREE_BOTH_ZERO
-  #undef NXRT_TREE_BITS_LESS
   #undef NXRT_TREE_EQUAL
   #undef NXRT_TREE_LESS
   #undef NXRT_TREE_LEQ
   #undef NXRT_TREE_INITIAL
   #undef NXRT_TREE_ADD
+  {PREDICATE_CLEANUP}
 }}
 "#,
     )

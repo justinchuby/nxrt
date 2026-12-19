@@ -3,6 +3,8 @@ use nxrt_ep_ops::score_transform::{PROBIT_SHADER, SOFTMAX_ZERO_EPSILON};
 
 use super::region::builder::{Builder, ReductionPrimitive as Reduce, Value};
 
+pub(crate) mod wide;
+
 pub(super) fn probit_header() -> String {
     format!(
         r#"
