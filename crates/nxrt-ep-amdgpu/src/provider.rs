@@ -17,6 +17,7 @@ use crate::hiprtc::HipRtc;
 use crate::label_encoder;
 use crate::matmul::{self, MatMul};
 use crate::migraphx::Migraphx;
+use crate::ml_preprocess;
 use crate::pointwise;
 use crate::rms_norm::{self, RmsNorm};
 use crate::rotary_phase::{self, RotaryPhase};
@@ -41,6 +42,7 @@ pub struct AmdGpuExecutionProvider {
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
     label_lookup_module: OnceLock<Result<Arc<HipKernel>>>,
+    ml_preprocess_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_phase_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_double_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -72,6 +74,7 @@ impl AmdGpuExecutionProvider {
             attention_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
             label_lookup_module: OnceLock::new(),
+            ml_preprocess_module: OnceLock::new(),
             rotary_phase_module: OnceLock::new(),
             tree_module: OnceLock::new(),
             tree_double_module: OnceLock::new(),
@@ -250,6 +253,20 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
+        if nxrt_ep_ops::ml_preprocess::matches(node, opset) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU {} compiler is unavailable: {error}",
+                    node.op_type
+                ));
+            }
+            return match nxrt_ep_ops::ml_preprocess::Operation::parse(node)
+                .and_then(|op| ml_preprocess::admit(&op, shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if pointwise::matches(node) {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
@@ -429,6 +446,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             label_encoder::parse(node, opset)?;
         } else if tree_ensemble::matches(node) {
             tree_ensemble::parse(node, opset)?;
+        } else if nxrt_ep_ops::ml_preprocess::matches(node, opset) {
+            nxrt_ep_ops::ml_preprocess::Operation::parse(node)?;
         } else if pointwise::matches(node) {
             pointwise::Op::parse(node, opset)?;
         } else if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
@@ -445,6 +464,18 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if nxrt_ep_ops::ml_preprocess::matches(node, opset) {
+            return Ok(Box::new(ml_preprocess::Preprocess::new(
+                nxrt_ep_ops::ml_preprocess::Operation::parse(node)?,
+                self.hip_kernel(
+                    &self.ml_preprocess_module,
+                    &ml_preprocess::SOURCE,
+                    c"ml_preprocess",
+                )?,
+                self.hip.clone(),
+                self.device,
+            )?));
+        }
         if pointwise::matches(node) {
             return Ok(Box::new(pointwise::Pointwise {
                 op: pointwise::Op::parse(node, opset)?,

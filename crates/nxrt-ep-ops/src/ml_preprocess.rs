@@ -4,6 +4,8 @@ use nxrt_ep_api::tensor::host::{to_dense_bytes, write_dense_bytes};
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use nxrt_ir::{Attribute, DataType, Node, Shape};
 
+pub mod device;
+
 pub const DTYPES: &[DataType] = &[
     DataType::Float32,
     DataType::Float64,
@@ -190,6 +192,23 @@ impl Operation {
         }
     }
 
+    pub fn admit(&self, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
+        let ([shape], [dtype]) = (shapes, dtypes) else {
+            return Err(invalid(
+                self.name(),
+                "bind one input with shape and dtype metadata",
+            ));
+        };
+        self.validate(
+            *dtype,
+            shape.len(),
+            shape
+                .last()
+                .and_then(|d| d.as_static())
+                .or_else(|| shape.is_empty().then_some(1)),
+        )
+    }
+
     pub fn validate(&self, dtype: DataType, rank: usize, features: Option<usize>) -> Result<()> {
         let op = self.name();
         if !DTYPES.contains(&dtype) {
@@ -270,22 +289,7 @@ impl KernelFactory for PreprocessFactory {
         dtypes: &[DataType],
     ) -> Option<String> {
         Operation::parse(node)
-            .and_then(|op| {
-                let ([shape], [dtype]) = (shapes, dtypes) else {
-                    return Err(invalid(
-                        op.name(),
-                        "bind one input with shape and dtype metadata",
-                    ));
-                };
-                op.validate(
-                    *dtype,
-                    shape.len(),
-                    shape
-                        .last()
-                        .and_then(|d| d.as_static())
-                        .or_else(|| shape.is_empty().then_some(1)),
-                )
-            })
+            .and_then(|op| op.admit(shapes, dtypes))
             .err()
             .map(|error| error.to_string())
     }

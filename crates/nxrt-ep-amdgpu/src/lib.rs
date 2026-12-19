@@ -15,6 +15,8 @@ mod matmul;
 #[cfg(target_os = "linux")]
 mod migraphx;
 #[cfg(target_os = "linux")]
+mod ml_preprocess;
+#[cfg(target_os = "linux")]
 mod packed_get_rows;
 #[cfg(target_os = "linux")]
 mod packed_projection;
@@ -48,6 +50,7 @@ pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
         || kernel.as_any().is::<rotary_phase::RotaryPhase>()
         || kernel.as_any().is::<tree_ensemble::Traversal>()
         || kernel.as_any().is::<pointwise::Pointwise>()
+        || kernel.as_any().is::<ml_preprocess::Preprocess>()
 }
 
 #[cfg(target_os = "linux")]

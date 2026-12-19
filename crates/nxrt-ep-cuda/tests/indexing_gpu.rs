@@ -32,6 +32,75 @@ use nxrt_loader::Model;
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn ml_preprocessing_cuda_preserves_exact_comparisons_and_feature_layout() {
+    let ep = common::require_cuda();
+    let scores = common::run_cuda(
+        &ep,
+        "Binarizer",
+        "ai.onnx.ml",
+        5,
+        &[common::input(
+            DataType::Int64,
+            &[3],
+            &[16_777_216i64, 16_777_217, i64::MAX],
+        )],
+        &[(DataType::Int64, vec![3])],
+        &[("threshold", Attribute::Float(16_777_216.0))],
+    );
+    assert_eq!(scores, [common::raw(&[0i64, 1, 1])]);
+    let values = [
+        f64::from_bits(0x7ff8_0000_0000_0042),
+        -0.0,
+        f64::INFINITY,
+        f64::NAN,
+    ];
+    let scores = common::run_cuda(
+        &ep,
+        "Imputer",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Float64, &[2, 2], &values)],
+        &[(DataType::Float64, vec![2, 2])],
+        &[
+            ("imputed_value_floats", Attribute::Floats(vec![7.0, 9.0])),
+            ("replaced_value_float", Attribute::Float(f32::NAN)),
+        ],
+    );
+    assert_eq!(scores, [common::raw(&[7.0f64, -0.0, f64::INFINITY, 9.0])]);
+    let scores = common::run_cuda(
+        &ep,
+        "Scaler",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Int64, &[2, 2], &[1i64, 2, 3, 4])],
+        &[(DataType::Float32, vec![2, 2])],
+        &[
+            ("offset", Attribute::Floats(vec![2.0, -1.0])),
+            ("scale", Attribute::Floats(vec![0.5])),
+        ],
+    );
+    assert_eq!(scores, [common::raw(&[-0.5f32, 1.5, 0.5, 2.5])]);
+    let scores = common::run_cuda(
+        &ep,
+        "Normalizer",
+        "ai.onnx.ml",
+        5,
+        &[common::input(
+            DataType::Float32,
+            &[2, 3],
+            &[-2.0f32, -1.0, -3.0, -0.0, 0.0, 0.0],
+        )],
+        &[(DataType::Float32, vec![2, 3])],
+        &[],
+    );
+    assert_eq!(scores, [common::raw(&[2.0f32, 1.0, 3.0, -0.0, 0.0, 0.0])]);
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn tree_ensemble_ml5_cuda_keeps_double_thresholds_members_and_weights() {
     let ep = common::require_cuda();
     let next = f64::from_bits(1.0f64.to_bits() + 1);

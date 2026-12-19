@@ -1054,11 +1054,12 @@ Generated numeric constants are inline initializers in model graphs; within a
 no initializer table.
 Native CPU supports `LabelEncoder` on numeric and managed string tensors and
 `TreeEnsemble-5` with `NONE`, `LOGISTIC`, or `SOFTMAX` post-transform.
-CPU also executes `Binarizer`, `Imputer`, `Normalizer`, and `Scaler` on
+CPU, CUDA, and ROCm execute `Binarizer`, `Imputer`, `Normalizer`, and `Scaler` on
 Float32, Float64, Int32, and Int64 tensors. These operators keep their ML
-opset-1 schemas at import 5, so conversion needs no adapter. CPU and Drift
-share their attribute and feature-width validation; Drift's lowering does not
-admit Float64 inputs.
+opset-1 schemas at import 5, so conversion needs no adapter. CPU, CUDA, ROCm,
+and Drift share their attribute and feature-width validation; Drift's lowering
+does not admit Float64 inputs. CUDA and ROCm share the device kernels, including
+exact integer threshold comparisons and bit-preserving imputation.
 Drift supports numerical label tables with 32-bit or 64-bit keys and values. CUDA and ROCm use the same
 device-side lookup for 16-, 32-, and 64-bit numeric tables. QNN can lower a
 static INT32-to-INT32 table of at most 32 distinct keys into comparisons and

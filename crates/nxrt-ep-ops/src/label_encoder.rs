@@ -103,42 +103,14 @@ pub fn validate_device_io(
     key_dtype: DataType,
     value_dtype: DataType,
 ) -> Result<usize> {
-    if !matches!(key_dtype.byte_size(), 2 | 4 | 8)
-        || !matches!(value_dtype.byte_size(), 2 | 4 | 8)
-        || input.is_absent()
-        || output.is_absent()
-        || input.device != device
-        || output.device != device
-        || input.dtype != key_dtype
-        || output.dtype != value_dtype
-        || input.shape != output.shape
-        || !input.is_contiguous()
-        || !output.is_contiguous()
-    {
-        return Err(invalid(format_args!(
-            "bind contiguous {key_dtype:?} input and {value_dtype:?} output with the same shape on {device:?}"
-        )));
-    }
-    let elements = input.validate()?;
-    output.validate()?;
-    if elements != 0 {
-        let src = input.data_ptr::<u8>().addr();
-        let dst = output.data_ptr_mut::<u8>().addr();
-        let overlap = if src <= dst {
-            dst - src < input.byte_size()
-        } else {
-            src - dst < output.byte_size()
-        };
-        if overlap
-            || !src.is_multiple_of(key_dtype.byte_size())
-            || !dst.is_multiple_of(value_dtype.byte_size())
-        {
-            return Err(invalid(
-                "bind disjoint, element-aligned input and output storage",
-            ));
-        }
-    }
-    Ok(elements)
+    crate::dense_device::validate_unary(
+        "LabelEncoder",
+        input,
+        output,
+        device,
+        key_dtype,
+        value_dtype,
+    )
 }
 
 fn read_table(node: &Node, attrs: [&str; 4], opset: u64) -> Result<TensorData> {
