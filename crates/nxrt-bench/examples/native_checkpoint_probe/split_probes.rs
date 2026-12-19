@@ -56,6 +56,11 @@ pub(super) fn reserve(
         .context(
             "split_probes requires a whole reference. Include every model in drift_search.eligible",
         )?;
+    // Each full split, independent or joint, owns a bounded retry chain
+    // and a separate grant budget. Neither can start the other.
+    let per_split = 1usize
+        .saturating_add(search.split_retries.map_or(0, NonZeroUsize::get))
+        .saturating_add(search.split_pipeline_probes.map_or(0, NonZeroUsize::get));
     let mut sizes = Vec::new();
     for index in eligible(config, search) {
         let count = variants(config, search, whole, index)?.len();
@@ -63,9 +68,7 @@ pub(super) fn reserve(
         let widths =
             1usize.saturating_add(model.ane_tile_search_max.map_or(0, |_| model.tile_probes()));
         // Retries and prefix probes are siblings. Neither spawns the other.
-        let trials = 1usize
-            .saturating_add(search.split_retries.map_or(0, NonZeroUsize::get))
-            .saturating_add(search.split_pipeline_probes.map_or(0, NonZeroUsize::get));
+        let trials = per_split;
         #[cfg(feature = "ane")]
         let trials = trials.saturating_add(
             config.models[index]
@@ -84,9 +87,7 @@ pub(super) fn reserve(
         "joint_split_probes needs two eligible splits. Increase split_probes and provide two fixed-attention models with decode steps"
     );
     sizes.sort_unstable_by(|a, b| b.cmp(a));
-    let extra = extra.saturating_mul(
-        1usize.saturating_add(search.split_pipeline_probes.map_or(0, NonZeroUsize::get)),
-    );
+    let extra = extra.saturating_mul(per_split);
     Ok(sizes
         .into_iter()
         .take(limit.get())
@@ -149,15 +150,16 @@ pub(super) struct Recovery {
 pub(super) fn retry(
     config: &Config,
     placement: &Placement,
-    model: usize,
+    mismatch: Option<usize>,
     region_limit: Option<NonZeroUsize>,
 ) -> Option<Placement> {
     let limit = config.drift_search.as_ref()?.split_retries?;
     let previous = placement.recovery.map_or(0, |r| r.attempt);
     if previous >= limit.get()
         || !placement.pipelines.is_empty()
-        || placement.decode_only != [model]
-        || placement.whole.len() + 1 != config.models.len()
+        || placement.decode_only.is_empty()
+        || mismatch.is_some_and(|i| !placement.decode_only.contains(&i))
+        || placement.whole.len() + placement.decode_only.len() != config.models.len()
         || placement.decode_guard.is_some()
         || !placement.cuts.is_empty()
         || !placement.prefill_only.is_empty()
@@ -226,9 +228,19 @@ fn joint_grants_follow_local_prices_and_respect_new_admission() {
     assert_eq!(p[1].whole, [1]);
     assert_eq!(p[1].decode_only, [2, 0]);
     let p = trials(&[(0, 5.), (2, 1.)], 4);
-    assert_eq!(p[1].pipelines, [(0, nz(2)), (2, nz(2))]);
+    // The proportional control is already optimal, leaving a probe for
+    // the most valuable owner running its extra work alone.
+    assert_eq!(p[0].pipelines, [(0, nz(2)), (2, nz(2))]);
+    assert_eq!(p[1].pipelines, [(0, nz(2))]);
     assert!(trials(&[(0, 1.), (2, 2.)], 0).is_empty());
-    assert_eq!(trials(&[(0, 1.), (2, 9.)], 1)[0].pipelines, [(2, nz(1))]);
+    let one = trials(&[(0, 1.), (2, 9.)], 1);
+    assert_eq!(one[0].pipelines, [(2, nz(1))]);
+    assert_eq!(one[1].pipelines, [(0, nz(1))]);
+    for trial in one {
+        // Only the extra program changes hands. Both models still split.
+        assert_eq!(trial.whole, joint.whole);
+        assert_eq!(trial.decode_only, joint.decode_only);
+    }
 }
 
 pub(super) fn tile_owner(config: &Config, placement: &Placement) -> Option<usize> {

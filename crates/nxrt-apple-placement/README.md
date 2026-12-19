@@ -229,7 +229,8 @@ For a shortlist of n eligible models reserve up to the smaller of
 `joint_split_probes` and n(n−1)/2 extra candidates. The budget counts
 attempts, including rejected combinations. Failed trials, retries with a
 different fleet limit, guarded routes and pipeline cuts cannot seed a
-combination. Joint trials do not spawn retries. Calibration
+combination. Joint retries replan all owners under one reduced limit
+and cannot seed larger combinations. Calibration
 pruning stays off for full splits in this mode so slower owners remain
 available for combinations. Omit the field for independent trials only.
 
@@ -247,9 +248,16 @@ per-program setup floor divided by expected requests when setup pricing
 is enabled. The largest positive gains across all owners get the slots.
 
 With at least two probes the search also tests a full-budget allocation
-proportional to measured prefill costs, capped by eligible banks. Spare
-probes sample smaller proportional grants. If no estimated gain survives,
-only proportional trials run. Identical proposals run once. Inspect
+proportional to measured prefill costs, capped by eligible banks. If
+multiple owners have positive gains, spare probes first test giving extra
+programs to one owner at a time. All models still serve requests together.
+This exposes contention when each model can benefit in isolation. Owners
+are ordered by the total gain of their affordable positive prefix. Even a
+single spare program can be tested on different owners. For example, if
+two owners can profitably use 22 and 28 extra programs and 50 are free,
+three probes test both together and each owner alone. Remaining probes
+sample smaller proportional grants. If no estimated gain survives, only
+proportional trials run. Identical proposals run once. Inspect
 `split_prefill_cost_ms`, `spare_slots`, `pipeline_trials` and
 `pipeline_grants` (model index and additional program count per trial).
 The search measures each proposal under contention and retains the joint
@@ -259,8 +267,10 @@ combination.
 Set `drift_search.split_retries` to a positive count to retry a shortlisted
 split when its own predictions differ from whole Drift or ANE denies a
 program load due to resource pressure. Reserve that many
-extra candidates per split variant, including proposed tiles. For example,
-one whole reference and one split with two retries need `max_candidates=4`,
+extra candidates per split variant, including proposed tiles and each
+joint combination. Two independent splits and one joint split with one
+retry each need seven candidates including the whole reference.
+One whole reference and one split with two retries need `max_candidates=4`,
 or 7 with an additional tile. Each retry targets half the funded region
 count, preferring the nearest boundary between distinct estimated net
 savings. Admission runs again under the same byte budget. Inspect

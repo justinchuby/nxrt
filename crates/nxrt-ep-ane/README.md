@@ -1162,9 +1162,10 @@ first, even if it later fails the latency filter. Other candidates
 whose greedy predictions differ are excluded with the model and first
 divergent step. During calibration, a confirmed program capacity denial
 excludes the alternative with `rejected: ane_program_capacity` and the
-original failure in `reason`. Single-owner trials can use an already
-reserved `split_retries` slot. Failures of the reference, other execution
-errors and mismatches at final validation stop the probe. Without this
+original failure in `reason`. Independent and joint full splits can use
+a reserved `split_retries` slot to reduce the shared region limit.
+Failures of the reference, other execution errors and mismatches at
+final validation stop the probe. Without this
 option, the first candidate remains the reference and calibration stops on
 any mismatch or program denial.
 
