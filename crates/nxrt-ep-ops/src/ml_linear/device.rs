@@ -1,9 +1,9 @@
-//! Shared CUDA/HIP linear projection program and launch geometry.
+//! Shared CUDA/HIP linear and SVM projection programs and launch geometry.
 
 use nxrt_ep_api::{Result, TensorMut, TensorView};
 use nxrt_ir::{DataType, DeviceId, Node, Shape, TensorLayout};
 
-use super::{DTYPES, Layout, ScoreRows, Transform, classifier, invalid, regressor};
+use super::{DTYPES, Layout, ScoreRows, Transform, classifier, invalid, regressor, svm};
 
 pub const SOURCE: &str = concat!(
     include_str!("cuda_hip_start.h"),
@@ -12,14 +12,22 @@ pub const SOURCE: &str = concat!(
     "\n",
     include_str!("../score_transform/softmax.h"),
     "\n",
+    include_str!("cuda_hip_svm.h"),
+    "\n",
+    include_str!("cuda_hip_svm.h"),
+    "\n",
     include_str!("cuda_hip_dispatch.h"),
 );
 pub const THREADS: u32 = 128;
 const SCORE_WORKSPACE_BYTES: usize = 16 * 1024;
+const ONE_CLASS: u32 = 5;
 
 pub fn matches(node: &Node) -> bool {
     node.domain() == regressor::DOMAIN
-        && matches!(node.op_type.as_str(), regressor::OP | classifier::OP)
+        && matches!(
+            node.op_type.as_str(),
+            regressor::OP | classifier::OP | svm::OP
+        )
 }
 
 pub struct LinearProgram<'a> {
@@ -27,12 +35,16 @@ pub struct LinearProgram<'a> {
     weights: &'a [f32],
     biases: Option<&'a [f32]>,
     labels: Option<&'a [i64]>,
+    svm: Option<svm::Attributes<'a>>,
 }
 
 #[derive(Clone, Copy)]
 pub struct LinearGeometry {
     layout: Layout,
     shared_bytes: u32,
+    supports: u64,
+    kernel_kind: u32,
+    one_class: bool,
 }
 
 pub struct LinearDispatch {
@@ -40,8 +52,10 @@ pub struct LinearDispatch {
     pub features: u64,
     pub scored: u64,
     pub columns: u64,
+    pub supports: u64,
     pub dtype: u32,
     pub transform: u32,
+    pub kernel_kind: u32,
     pub blocks: u32,
     pub shared_bytes: u32,
 }
@@ -53,7 +67,7 @@ impl<'a> LinearProgram<'a> {
             return Err(invalid(
                 op,
                 format_args!(
-                    "use the standard ML LinearRegressor or LinearClassifier schema under import 1 through 5, got {opset}"
+                    "use a supported standard ML linear or SVM schema under import 1 through 5, got {opset}"
                 ),
             ));
         }
@@ -71,6 +85,24 @@ impl<'a> LinearProgram<'a> {
                 weights: attrs.coefficients,
                 biases: attrs.intercepts,
                 labels: Some(labels),
+                svm: None,
+            })
+        } else if op == svm::OP {
+            let attrs = svm::Attributes::parse(node).map_err(|detail| invalid(op, detail))?;
+            Ok(Self {
+                layout: Layout {
+                    op: svm::OP,
+                    scored: ScoreRows::Fixed {
+                        features: attrs.features,
+                        count: 1,
+                    },
+                    classification_columns: None,
+                    transform: attrs.transform,
+                },
+                weights: attrs.coefficients,
+                biases: None,
+                labels: None,
+                svm: Some(attrs),
             })
         } else {
             let attrs = regressor::Attributes::parse(node).map_err(|detail| invalid(op, detail))?;
@@ -87,6 +119,7 @@ impl<'a> LinearProgram<'a> {
                 weights: attrs.coefficients,
                 biases: attrs.intercepts,
                 labels: None,
+                svm: None,
             })
         }
     }
@@ -104,7 +137,8 @@ impl<'a> LinearProgram<'a> {
             self.layout.transform,
             Transform::Softmax | Transform::SoftmaxZero
         );
-        let shared_bytes = if normalizes && (self.labels.is_none() || scored > 1) {
+        let one_class = self.svm.as_ref().is_some_and(|model| model.one_class);
+        let shared_bytes = if normalizes && !one_class && (self.labels.is_none() || scored > 1) {
             scored.checked_mul(size_of::<f64>())
                 .filter(|&bytes| bytes <= SCORE_WORKSPACE_BYTES)
                 .ok_or_else(|| invalid(self.layout.op, format_args!(
@@ -116,6 +150,9 @@ impl<'a> LinearProgram<'a> {
         Ok(LinearGeometry {
             layout: self.layout,
             shared_bytes,
+            supports: self.svm.as_ref().map_or(0, |model| model.supports as u64),
+            kernel_kind: self.svm.as_ref().map_or(0, |model| model.kind as u32),
+            one_class,
         })
     }
 
@@ -124,6 +161,12 @@ impl<'a> LinearProgram<'a> {
             .weights
             .len()
             .checked_add(self.max_scored_rows())
+            .and_then(|words| match self.svm.as_ref() {
+                Some(model) if model.supports > 0 => words
+                    .checked_add(model.parameters.len())
+                    .and_then(|n| n.checked_add(model.support_vectors.len())),
+                _ => Some(words),
+            })
             .and_then(|words| words.checked_mul(size_of::<f32>()))
             .ok_or_else(|| {
                 invalid(
@@ -134,7 +177,18 @@ impl<'a> LinearProgram<'a> {
         let mut table = Vec::new();
         reserve(&mut table, bytes, self.layout.op)?;
         table.extend(self.weights.iter().flat_map(|x| x.to_le_bytes()));
-        if let Some(biases) = self.biases {
+        if let Some(model) = self.svm.as_ref() {
+            table.extend_from_slice(&model.rho.to_le_bytes());
+            if model.supports > 0 {
+                table.extend(
+                    model
+                        .parameters
+                        .iter()
+                        .chain(model.support_vectors)
+                        .flat_map(|x| x.to_le_bytes()),
+                );
+            }
+        } else if let Some(biases) = self.biases {
             table.extend(biases.iter().flat_map(|x| x.to_le_bytes()));
         } else {
             table.resize(bytes, 0);
@@ -292,8 +346,14 @@ impl LinearGeometry {
             features: features as u64,
             scored: scored as u64,
             columns: columns as u64,
+            supports: self.supports,
             dtype: input.dtype.to_onnx() as u32,
-            transform: self.layout.transform as u32,
+            transform: if self.one_class {
+                ONE_CLASS
+            } else {
+                self.layout.transform as u32
+            },
+            kernel_kind: self.kernel_kind,
             blocks,
             shared_bytes,
         })

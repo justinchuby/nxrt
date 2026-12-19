@@ -838,7 +838,8 @@ impl ExecutionProvider for CudaExecutionProvider {
                     "ArrayFeatureExtractor"
                     | "FeatureVectorizer"
                     | "LinearRegressor"
-                    | "LinearClassifier",
+                    | "LinearClassifier"
+                    | "SVMRegressor",
                 ) => Some(vec![TensorLayout::contiguous(); op.inputs().len()]),
                 _ => None,
             },

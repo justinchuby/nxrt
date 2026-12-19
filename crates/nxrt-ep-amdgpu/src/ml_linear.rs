@@ -80,8 +80,10 @@ impl Kernel for Linear {
             ptr_arg(&mut launch.features),
             ptr_arg(&mut launch.scored),
             ptr_arg(&mut launch.columns),
+            ptr_arg(&mut launch.supports),
             ptr_arg(&mut launch.dtype),
             ptr_arg(&mut launch.transform),
+            ptr_arg(&mut launch.kernel_kind),
         ];
         // SAFETY: checked views and immutable weights span the synchronous dispatch;
         // the normalization path has one shared score per target.

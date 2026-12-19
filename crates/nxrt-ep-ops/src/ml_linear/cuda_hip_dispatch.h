@@ -14,14 +14,23 @@ __device__ double nxrt_linear_score(
   }
   float sum = 0.0f;
   for (unsigned long long i = 0; i < features; ++i) {
-    const auto index = src + i;
-    const float value = dtype == 1 ? ((const float*)input)[index]
-        : dtype == 11 ? (float)((const double*)input)[index]
-        : dtype == 7 ? (float)((const long long*)input)[index]
-        : (float)((const int*)input)[index];
+    const float value = nxrt_ml_input<float>(input, src + i, dtype);
     sum += value * weights[dst_weights + i];
   }
   return (double)(sum + bias);
+}
+
+__device__ double nxrt_projection_score(
+    const void* input, const float* weights, unsigned long long row,
+    unsigned long long target, unsigned long long features, unsigned long long scored,
+    unsigned long long supports, unsigned int dtype, unsigned int kernel_kind,
+    bool preserve_double) {
+  if (supports == 0) {
+    return nxrt_linear_score(input, weights, row, target, features, scored, dtype, preserve_double);
+  }
+  return dtype == 11
+      ? nxrt_svm_margin<double>(input, weights, row, features, supports, dtype, kernel_kind)
+      : nxrt_svm_margin<float>(input, weights, row, features, supports, dtype, kernel_kind);
 }
 
 __device__ double nxrt_linear_post(double score, unsigned int transform) {
@@ -30,6 +39,8 @@ __device__ double nxrt_linear_post(double score, unsigned int transform) {
     score = (score >= 0.0 ? 1.0 : e) / (1.0 + e);
   } else if (transform == 4u) {
     NXRT_PROBIT(score, score);
+  } else if (transform == 5u) { // One-class SVM bypasses the ONNX post-transform.
+    score = score > 0.0 ? 1.0 : -1.0;
   }
   return score;
 }
@@ -38,7 +49,8 @@ extern "C" __global__ void ml_linear(
     const void* input, float* output, const float* weights,
     long long* label_output, const long long* labels,
     unsigned long long rows, unsigned long long features, unsigned long long scored,
-    unsigned long long columns, unsigned int dtype, unsigned int transform) {
+    unsigned long long columns, unsigned long long supports, unsigned int dtype,
+    unsigned int transform, unsigned int kernel_kind) {
   const bool classify = label_output != nullptr;
   const bool normalize = transform == 2u || transform == 3u;
   const auto stride = (unsigned long long)gridDim.x * blockDim.x;
@@ -56,7 +68,8 @@ extern "C" __global__ void ml_linear(
   if (!classify && !normalize) {
     const auto lanes = rows * scored;
     for (auto i = start; i < lanes; i += stride) {
-      const auto score = nxrt_linear_score(input, weights, i / scored, i % scored, features, scored, dtype, true);
+      const auto score = nxrt_projection_score(
+          input, weights, i / scored, i % scored, features, scored, supports, dtype, kernel_kind, true);
       output[i] = (float)nxrt_linear_post(score, transform);
     }
     return;
@@ -67,7 +80,8 @@ extern "C" __global__ void ml_linear(
   for (auto row = (unsigned long long)blockIdx.x; row < rows; row += gridDim.x) {
     auto* out = output + row * columns;
     for (auto target = (unsigned long long)threadIdx.x; target < scored; target += blockDim.x) {
-      const auto score = nxrt_linear_score(input, weights, row, target, features, scored, dtype, !classify);
+      const auto score = nxrt_projection_score(
+          input, weights, row, target, features, scored, supports, dtype, kernel_kind, !classify);
       if (normalize) scores[target] = score;
       else out[target] = (float)score;
     }

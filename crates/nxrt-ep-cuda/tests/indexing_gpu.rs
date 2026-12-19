@@ -32,6 +32,59 @@ use nxrt_loader::Model;
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn svm_regressor_ml5_cuda_keeps_double_rbf_distances_and_one_class_threshold() {
+    let ep = common::require_cuda();
+    let output = common::run_cuda(
+        &ep,
+        "SVMRegressor",
+        "ai.onnx.ml",
+        5,
+        &[common::input(
+            DataType::Float64,
+            &[2, 1],
+            &[16_777_217.0f64, 16_777_216.0],
+        )],
+        &[(DataType::Float32, vec![2, 1])],
+        &[
+            ("coefficients", Attribute::Floats(vec![1.0])),
+            ("n_supports", Attribute::Int(1)),
+            ("support_vectors", Attribute::Floats(vec![16_777_216.0])),
+            ("kernel_type", Attribute::String("RBF".into())),
+            ("kernel_params", Attribute::Floats(vec![1.0, 0.0, 0.0])),
+            ("rho", Attribute::Floats(vec![0.0])),
+        ],
+    );
+    let scores = output[0]
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    assert!((scores[0] - (-1.0f32).exp()).abs() < 1e-6);
+    assert_eq!(scores[1], 1.0);
+
+    let output = common::run_cuda(
+        &ep,
+        "SVMRegressor",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Int64, &[3, 1], &[-1i64, 0, 1])],
+        &[(DataType::Float32, vec![3, 1])],
+        &[
+            ("coefficients", Attribute::Floats(vec![1.0])),
+            ("n_supports", Attribute::Int(1)),
+            ("support_vectors", Attribute::Floats(vec![1.0])),
+            ("rho", Attribute::Floats(vec![0.0])),
+            ("one_class", Attribute::Int(1)),
+            ("post_transform", Attribute::String("LOGISTIC".into())),
+        ],
+    );
+    assert_eq!(output, [common::raw(&[-1.0f32, -1.0, 1.0])]);
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn linear_classifier_ml5_cuda_selects_exact_labels_before_transforming_scores() {
     let ep = common::require_cuda();
     let output = common::run_cuda(
