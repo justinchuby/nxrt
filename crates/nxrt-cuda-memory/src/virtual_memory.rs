@@ -2564,6 +2564,21 @@ impl Drop for PhysicalHandlePool {
         let counters = Arc::clone(&self.counters);
         let granularity = self.granularity;
         crate::capture_gate::defer_for_pending_capture(move || {
+            let mut previous = std::ptr::null_mut();
+            let status = unsafe { cu::cuCtxGetCurrent(&mut previous) };
+            if status != cu::CUresult::CUDA_SUCCESS {
+                std::mem::forget((context, handles, retained_handles, lease));
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "cuda_ep: could not read the current CUDA context before pool teardown \
+                     ({status:?}); retaining its physical handles and charge"
+                );
+                return;
+            }
+            // The capture-ending thread drains this closure. Restore its
+            // context after the whole cleanup, including the final context
+            // reference dropped by the callee.
+            let _restore = RestoreCurrentCudaContext(previous);
             dispose_final_pool_handles(
                 context,
                 counters,
@@ -2573,6 +2588,21 @@ impl Drop for PhysicalHandlePool {
                 lease,
             );
         });
+    }
+}
+
+struct RestoreCurrentCudaContext(cu::CUcontext);
+
+impl Drop for RestoreCurrentCudaContext {
+    fn drop(&mut self) {
+        let status = unsafe { cu::cuCtxSetCurrent(self.0) };
+        if status != cu::CUresult::CUDA_SUCCESS {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "cuda_ep: could not restore the previous CUDA context after pool teardown \
+                 ({status:?}); rebind the CUDA context before issuing further device work"
+            );
+        }
     }
 }
 
