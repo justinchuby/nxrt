@@ -1073,14 +1073,16 @@ fn build_conv3d_fp32_program(
 
     // Tiled Apple Silicon `simdgroup_float8x8` implicit-GEMM 3D convolution
     // with masked loads for partial tiles and horizontal padding.
+    // Stride two needs two input planes. Only pay for that staging when
+    // there is at least one full reduction fragment per tap.
     if supports_subgroup
         && batch == 1
         && groups == 1
-        && sw == 1
+        && (sw == 1 || (sw == 2 && ic >= 8))
         && dw == 1
         && (1..=8).contains(&kw)
         && (0..=i32::MAX - 48).contains(&pl)
-        && ow <= i32::MAX - 48
+        && ow <= (i32::MAX - 96) / sw
         && iw <= i32::MAX - 3
         && oc >= 8
         && ow >= 4
@@ -1088,7 +1090,22 @@ fn build_conv3d_fp32_program(
         && let Some(y_groups) = od.checked_mul(oh).and_then(|v| v.checked_mul(x_tiles))
         && let Some(z_groups) = oc.checked_add(31).map(|v| v / 32)
     {
-        let in_row_w = 32 + kw - 1;
+        // Stage each residue class of the horizontal stride contiguously.
+        // For tap fx, input offset x * sw + fx lies in plane fx % sw
+        // at column x + fx / sw. Each plane spans at most 32 + 7 / sw
+        // columns. Include up to three leading lanes in the vector loads.
+        let in_row_w = 31 * sw + kw;
+        let load_steps = (in_row_w + 3 + 15) / 16;
+        let row_stride = if sw == 1 { 44 } else { 76 };
+        let staged = |offset: &str| {
+            if sw == 1 {
+                offset.to_owned()
+            } else {
+                format!("((({offset}) & 1) * 36 + (({offset}) >> 1))")
+            }
+        };
+        let tap = staged("fx");
+        let [lane0, lane1, lane2, lane3] = ["p0", "p0 + 1", "p0 + 2", "p0 + 3"].map(staged);
         let src_slices = (iw + 3) / 4;
         let bias_epilogue = if has_bias {
             "args.bias.Read(0, out_oc, 0, 0).x"
@@ -1098,14 +1115,14 @@ fn build_conv3d_fp32_program(
         // Zero-filled taps are neutral for finite weights. If a skipped tap
         // held NaN/Inf, recompute only the affected boundary result without it.
         // Test exponent bits so fast-math cannot elide the nonfinite check.
-        let repair = if pl == 0 && ow - 1 + kw - 1 < iw {
+        let repair = if pl == 0 && (ow - 1) * sw + kw <= iw {
             String::new()
         } else {
             format!(
                 r#"
     for(int j=0;j<8;++j) {{
       int ox=ox0+p0+j;
-      if(ox>={ow} || (ox>={pl} && ox-{pl}+{kw} <= {iw})) continue;
+      if(ox>={ow} || (ox*{sw}>={pl} && ox*{sw}-{pl}+{kw} <= {iw})) continue;
       if((as_type<uint>(Ws[ch_local][p0+j]) & 0x7f800000u)!=0x7f800000u) continue;
       float sum=0.0f;
       for(int fz=0;fz<{kd};++fz) {{
@@ -1116,7 +1133,7 @@ fn build_conv3d_fp32_program(
           if(iy<0 || iy>={ih}) continue;
           for(int channel=0;channel<{ic};++channel) {{
             for(int fx=0;fx<{kw};++fx) {{
-              int ix=ox-{pl}+fx;
+              int ix=ox*{sw}-{pl}+fx;
               if(ix<0 || ix>={iw}) continue;
               sum+=args.src.Read(iz*{ih}+iy,channel,ix/4)[ix%4]
                   *args.weights.Read(fz*{kh}+fy,channel,fx/4,out_oc)[fx%4];
@@ -1141,14 +1158,14 @@ MAIN_FUNCTION($0) {{
   int oc0 = ucl::GetGroupId<2>() * 32;
   int od_idx = y / {oh};
   int oy = y % {oh};
-  int ix_start = ox0 - {pl};
+  int ix_start = ox0 * {sw} - {pl};
   int s_first = ix_start >= 0 ? (ix_start >> 2) : -(((-ix_start) + 3) >> 2);
 
   simdgroup_float8x8 c0 = simdgroup_float8x8(0.0f);
   simdgroup_float8x8 c1 = simdgroup_float8x8(0.0f);
   simdgroup_float8x8 c2 = simdgroup_float8x8(0.0f);
   simdgroup_float8x8 c3 = simdgroup_float8x8(0.0f);
-  threadgroup float InRow[32][44];
+  threadgroup float InRow[32][{row_stride}];
   threadgroup float Ws[32][36];
 
   int ch_local = tid >> 2;
@@ -1171,17 +1188,17 @@ MAIN_FUNCTION($0) {{
         int ic_load = ic0 + ch_local;
         bool ch_valid = ic_load < {ic};
         #pragma unroll
-        for (int s_step = 0; s_step < 3; ++s_step) {{
+        for (int s_step = 0; s_step < {load_steps}; ++s_step) {{
           int sl = s_first + sub + s_step * 4;
           float4 v = (ch_valid && sl >= 0 && sl < {src_slices})
               ? args.src.Read(src_row, ic_load, sl)
               : float4(0.0f);
           int ix0 = sl * 4;
           int p0 = ix0 - ix_start;
-          if (p0 >= 0 && p0 < {in_row_w}) InRow[ch_local][p0] = (ix0 >= 0 && ix0 < {iw}) ? v.x : 0.0f;
-          if (p0 + 1 >= 0 && p0 + 1 < {in_row_w}) InRow[ch_local][p0 + 1] = (ix0 + 1 >= 0 && ix0 + 1 < {iw}) ? v.y : 0.0f;
-          if (p0 + 2 >= 0 && p0 + 2 < {in_row_w}) InRow[ch_local][p0 + 2] = (ix0 + 2 >= 0 && ix0 + 2 < {iw}) ? v.z : 0.0f;
-          if (p0 + 3 >= 0 && p0 + 3 < {in_row_w}) InRow[ch_local][p0 + 3] = (ix0 + 3 >= 0 && ix0 + 3 < {iw}) ? v.w : 0.0f;
+          if (p0 >= 0 && p0 < {in_row_w}) InRow[ch_local][{lane0}] = (ix0 >= 0 && ix0 < {iw}) ? v.x : 0.0f;
+          if (p0 + 1 >= 0 && p0 + 1 < {in_row_w}) InRow[ch_local][{lane1}] = (ix0 + 1 >= 0 && ix0 + 1 < {iw}) ? v.y : 0.0f;
+          if (p0 + 2 >= 0 && p0 + 2 < {in_row_w}) InRow[ch_local][{lane2}] = (ix0 + 2 >= 0 && ix0 + 2 < {iw}) ? v.z : 0.0f;
+          if (p0 + 3 >= 0 && p0 + 3 < {in_row_w}) InRow[ch_local][{lane3}] = (ix0 + 3 >= 0 && ix0 + 3 < {iw}) ? v.w : 0.0f;
         }}
         for (int fx = 0; fx < {kw}; ++fx) {{
           int w_slice = fx >> 2;
@@ -1198,10 +1215,10 @@ MAIN_FUNCTION($0) {{
           for (int kk = 0; kk < 32; kk += 8) {{
             simdgroup_float8x8 w_mat, x0, x1, x2, x3;
             simdgroup_load(w_mat, &Ws[sg * 8][kk], 36);
-            simdgroup_load(x0, &InRow[kk][fx + 0], 44);
-            simdgroup_load(x1, &InRow[kk][fx + 8], 44);
-            simdgroup_load(x2, &InRow[kk][fx + 16], 44);
-            simdgroup_load(x3, &InRow[kk][fx + 24], 44);
+            simdgroup_load(x0, &InRow[kk][{tap} + 0], {row_stride});
+            simdgroup_load(x1, &InRow[kk][{tap} + 8], {row_stride});
+            simdgroup_load(x2, &InRow[kk][{tap} + 16], {row_stride});
+            simdgroup_load(x3, &InRow[kk][{tap} + 24], {row_stride});
             simdgroup_multiply_accumulate(c0, w_mat, x0, c0);
             simdgroup_multiply_accumulate(c1, w_mat, x1, c1);
             simdgroup_multiply_accumulate(c2, w_mat, x2, c2);
@@ -1583,3 +1600,38 @@ MAIN_FUNCTION($0) {
   if (y >= args.output.Width() || c >= args.output.Height() || slice >= args.output.Slices()) return;
   float4 result = ucl::Init<float4>(0.0f);
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiled_convolution_requires_contiguous_taps_and_supported_stride() {
+        let program = |subgroup, channels, stride, dilation| {
+            build_conv3d_fp32_program(
+                subgroup,
+                1,
+                channels,
+                9,
+                channels,
+                false,
+                [1, 2, 69],
+                [1, 1, 7],
+                [1, 2, (69 - 6 * (dilation - 1) - 1) / stride + 1],
+                [1, 1, stride],
+                [1, 1, dilation],
+                [0, 0, 3],
+                1,
+            )
+        };
+        assert_eq!(
+            program(true, 8, 2, 1).workgroup,
+            Some(([128, 4, 1], [128, 1, 1]))
+        );
+        assert!(program(true, 3, 1, 1).workgroup.is_some());
+        assert!(program(true, 7, 2, 1).workgroup.is_none());
+        assert!(program(false, 8, 2, 1).workgroup.is_none());
+        assert!(program(true, 8, 3, 1).workgroup.is_none());
+        assert!(program(true, 8, 2, 2).workgroup.is_none());
+    }
+}

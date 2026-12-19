@@ -20368,35 +20368,69 @@ fn strict_dft_projection_and_high_rank_reduction() -> anyhow::Result<()> {
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_padded_convolution_preserves_border_and_runtime_weights() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
-    let mut g = Graph::new();
-    g.set_opset_import(String::new(), 18);
-    let x = g.create_named_value("x", DataType::Float32, static_shape([1, 3, 2, 35]));
-    let w = g.create_named_value("w", DataType::Float32, static_shape([9, 3, 1, 3]));
-    let y = g.create_named_value("y", DataType::Float32, static_shape([1, 9, 2, 35]));
-    g.add_input(x);
-    g.add_input(w);
-    g.add_output(y);
-    let mut conv = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w)], vec![y]);
-    conv.attributes
-        .insert("pads".into(), Attribute::Ints(vec![0, 1, 0, 1]));
-    g.insert_node(conv);
-    let mut session = build(g)?;
-    let input = Tensor::from_f32(&[1, 3, 2, 35], &[1.; 210])?;
-    for first in [1., f32::INFINITY, f32::NAN, 2.] {
-        let mut weights = [1.; 81];
-        weights[0] = first;
-        let weights = Tensor::from_f32(&[9, 3, 1, 3], &weights)?;
-        let outputs = session.run(&[("x", &input), ("w", &weights)])?;
-        for (i, &actual) in outputs[0].to_vec_f32().iter().enumerate() {
-            let x = i % 35;
-            let mut expected = if x == 0 || x == 34 { 6. } else { 9. };
-            if i < 70 && x > 0 {
-                expected += first - 1.;
+    // Odd padding, partial vector lanes, more than one channel block
+    // and a second spatial tile expose phase or stride indexing mistakes.
+    for (stride, width, channels, kernel, pad) in [
+        (1usize, 35, 3, 3, 1),
+        (2, 69, 3, 7, 3),
+        (2, 69, 9, 7, 3),
+        (2, 68, 33, 8, 2),
+        (2, 13, 8, 1, 0),
+    ] {
+        let out = (width + 2 * pad - kernel) / stride + 1;
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 18);
+        let x = g.create_named_value(
+            "x",
+            DataType::Float32,
+            static_shape([1, channels, 2, width]),
+        );
+        let w = g.create_named_value(
+            "w",
+            DataType::Float32,
+            static_shape([9, channels, 1, kernel]),
+        );
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, 9, 2, out]));
+        g.add_input(x);
+        g.add_input(w);
+        g.add_output(y);
+        let mut conv = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w)], vec![y]);
+        conv.attributes.insert(
+            "pads".into(),
+            Attribute::Ints(vec![0, pad as i64, 0, pad as i64]),
+        );
+        conv.attributes
+            .insert("strides".into(), Attribute::Ints(vec![1, stride as i64]));
+        g.insert_node(conv);
+        let mut session = build(g)?;
+        let values: Vec<_> = (0..channels * 2 * width)
+            .map(|i| (i % 11 + 1) as f32)
+            .collect();
+        let input = Tensor::from_f32(&[1, channels, 2, width], &values)?;
+        for first in [1., f32::INFINITY, f32::NAN, 2.] {
+            let mut weights: Vec<_> = (0..9 * channels * kernel)
+                .map(|i| (i % 7) as f32 - 3.)
+                .collect();
+            weights[0] = first;
+            let tensor = Tensor::from_f32(&[9, channels, 1, kernel], &weights)?;
+            let outputs = session.run(&[("x", &input), ("w", &tensor)])?;
+            for (i, &actual) in outputs[0].to_vec_f32().iter().enumerate() {
+                let (oc, row, x) = (i / (2 * out), i / out % 2, i % out);
+                let mut expected = 0.;
+                for c in 0..channels {
+                    for k in 0..kernel {
+                        let col = x * stride + k;
+                        if (pad..pad + width).contains(&col) {
+                            expected += values[(c * 2 + row) * width + col - pad]
+                                * weights[(oc * channels + c) * kernel + k];
+                        }
+                    }
+                }
+                assert!(
+                    actual == expected || (expected.is_nan() && actual.is_nan()),
+                    "stride {stride} width {width} element {i} with first weight {first} expected {expected}, got {actual}"
+                );
             }
-            assert!(
-                actual == expected || (expected.is_nan() && actual.is_nan()),
-                "element {i} with first weight {first} expected {expected}, got {actual}"
-            );
         }
     }
     Ok(())
