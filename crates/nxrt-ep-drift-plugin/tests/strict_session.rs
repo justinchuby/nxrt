@@ -15613,6 +15613,76 @@ fn check_svm_classifier(
             "PASS: strict direct SVMClassifier with exact INT64 labels and positive-weight threshold"
         );
     }
+
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 2],
+        &[16_777_217.0, 16_777_216.0, 16_777_218.0, 16_777_216.0]
+            .map(f64::to_le_bytes)
+            .concat(),
+    )?;
+    let graph = graph_for(
+        x.dtype,
+        2,
+        2,
+        &labels[..2],
+        2,
+        vec![
+            ("coefficients", Attribute::Floats(vec![1.0, -1.0, 0.0, 0.0])),
+            ("rho", Attribute::Floats(vec![0.0])),
+        ],
+    );
+    let actual = build(graph)?.run(&[("x", &x)])?;
+    assert_eq!(actual[0].to_vec_i64(), labels[..2]);
+    assert_eq!(actual[1].to_vec_f32(), [0.0, 0.0, 2.0, 0.0]);
+
+    for (kind, response) in [
+        ("LINEAR", 2.0),
+        ("POLY", 1.0),
+        ("SIGMOID", 1.0f32.tanh()),
+        ("RBF", 0.0),
+    ] {
+        let graph = graph_for(
+            x.dtype,
+            2,
+            2,
+            &labels[..2],
+            2,
+            vec![
+                ("coefficients", Attribute::Floats(vec![1.0, 0.0])),
+                (
+                    "support_vectors",
+                    Attribute::Floats(if kind == "RBF" {
+                        vec![16_777_216.0, 16_777_216.0, 0.0, 0.0]
+                    } else {
+                        vec![1.0, -1.0, 0.0, 0.0]
+                    }),
+                ),
+                ("vectors_per_class", Attribute::Ints(vec![1, 1])),
+                ("rho", Attribute::Floats(vec![0.0])),
+                ("kernel_type", Attribute::String(kind.into())),
+                ("kernel_params", Attribute::Floats(vec![0.5, 0.0, 3.0])),
+            ],
+        );
+        if kind == "RBF" {
+            anyhow::ensure!(
+                build(graph).is_err(),
+                "FP64 RBF cannot pre-round its feature differences"
+            );
+            continue;
+        }
+        let actual = build(graph)?.run(&[("x", &x)])?;
+        assert_eq!(actual[0].to_vec_i64(), [labels[1], labels[0]], "{kind}");
+        let scores = actual[1].to_vec_f32();
+        anyhow::ensure!(
+            scores
+                .iter()
+                .zip([0.0, 0.0, -response, response])
+                .all(|(got, want)| (got - want).abs() < 2e-6),
+            "strict FP64 {kind} SVMClassifier scores {scores:?}"
+        );
+    }
+
     for calibrated in [false, true] {
         let x = Tensor::from_raw(
             DataType::Int64,
