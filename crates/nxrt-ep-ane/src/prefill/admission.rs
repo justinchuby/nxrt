@@ -849,6 +849,12 @@ mod tests {
                     (1024, 512, 1024 * 1536)
                 );
                 assert!(Region::from_graph(&g, g.node(up), 127).is_none());
+                assert_eq!(p.static_pipelines(&g, 1), 0);
+                p.tile_rows = NonZeroUsize::new(32).unwrap();
+                p.dispatch_us = 1.;
+                p.staging_gb_s = 100.;
+                assert_eq!(p.static_pipelines(&g, 1), 1);
+                assert_eq!(p.static_pipelines(&g, 0), 0);
                 assert_eq!(g.node(up).outputs(), [Some(y)]);
             }
         }

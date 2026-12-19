@@ -2304,11 +2304,12 @@ fn original_vision_ane_matches_native_cpu() {
                 .max(0.)
                 .sqrt();
                 eprintln!(
-                    "{size}px serial={serial} budget={budget} run {run} {elapsed:?} cosine={cosine} relative_l2={relative} cumulative programs/calls/rows={:?} attention={} parallel_pairs={} projection_pairs={} staged_bytes={}",
+                    "{size}px serial={serial} budget={budget} run {run} {elapsed:?} cosine={cosine} relative_l2={relative} cumulative programs/calls/rows={:?} attention={} parallel_pairs={} projection_pairs={} pipeline_pairs={} staged_bytes={}",
                     counters.snapshot(),
                     counters.attention_calls(),
                     counters.parallel_attention_pairs(),
                     counters.parallel_projection_pairs(),
+                    counters.pipeline_pairs(),
                     counters.staged_bytes()
                 );
                 assert!(
@@ -2318,6 +2319,7 @@ fn original_vision_ane_matches_native_cpu() {
                 assert!(counters.snapshot().1 > 0, "no ANE work on {path:?}");
                 if budget == 0 {
                     assert_eq!(counters.parallel_projection_pairs(), 0);
+                    assert_eq!(counters.pipeline_pairs(), 0);
                 }
                 if serial {
                     assert_eq!(counters.parallel_attention_pairs(), 0);

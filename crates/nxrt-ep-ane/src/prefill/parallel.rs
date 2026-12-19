@@ -17,12 +17,21 @@ impl LocalCache {
         if self.split_banks >= budget {
             return Ok(None);
         }
-        let Some(cut) = profile.split_at(region) else {
+        let schedule = if profile.pipeline_fits(region) {
+            Schedule::Pipeline
+        } else if self.pending_pipelines >= budget - self.split_banks {
+            return Ok(None);
+        } else if let Some(cut) = profile.split_at(region) {
+            Schedule::Outputs(cut)
+        } else {
             return Ok(None);
         };
         let worker = self.worker()?;
+        if matches!(schedule, Schedule::Pipeline) {
+            self.pending_pipelines = self.pending_pipelines.saturating_sub(1);
+        }
         self.split_banks += 1;
-        Ok(Some(Split { cut, worker }))
+        Ok(Some(Split { schedule, worker }))
     }
 
     pub(super) fn worker(&mut self) -> Result<Arc<Mutex<Worker>>> {
@@ -82,8 +91,14 @@ impl Worker {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Schedule {
+    Outputs(usize),
+    Pipeline,
+}
+
 pub(super) struct Split {
-    pub cut: usize,
+    pub schedule: Schedule,
     pub worker: Arc<Mutex<Worker>>,
 }
 

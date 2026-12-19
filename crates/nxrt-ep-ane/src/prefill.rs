@@ -15,6 +15,7 @@ mod output_heads;
 mod packed;
 mod pair;
 mod parallel;
+mod pipeline;
 mod residual;
 mod rotary;
 mod tiles;
@@ -257,6 +258,7 @@ pub struct Counters {
     staged_bytes: AtomicUsize,
     region_staging: std::sync::OnceLock<HashMap<nxrt_ir::NodeId, Arc<AtomicUsize>>>,
     padding_rows: AtomicUsize,
+    pipeline_pairs: AtomicUsize,
     parallel_projection_pairs: AtomicUsize,
     parallel_attention_pairs: AtomicUsize,
     attention_calls: AtomicUsize,
@@ -267,6 +269,10 @@ pub struct Counters {
     rows: AtomicUsize,
 }
 impl Counters {
+    /// Overlapping upper and lower projections from adjacent prefill tiles.
+    pub fn pipeline_pairs(&self) -> usize {
+        self.pipeline_pairs.load(Ordering::Relaxed)
+    }
     /// Grouped projection tiles dispatched as two disjoint sets of outputs.
     pub fn parallel_projection_pairs(&self) -> usize {
         self.parallel_projection_pairs.load(Ordering::Relaxed)
@@ -299,9 +305,9 @@ impl Counters {
     pub fn enable_timing(&self) {
         self.timing.get_or_init(Default::default);
     }
-    /// Multi-row then single-row inputs. Each reports dispatch count, input
-    /// preparation ns (including host work writing into the input surface),
-    /// synchronous evaluation ns, output publication ns.
+    /// Multi-row then single-row inputs. Each reports tile count, input
+    /// preparation ns, synchronous evaluation ns and output publication ns.
+    /// Pipeline evaluation includes overlapped input preparation.
     pub fn timings(&self) -> Option<[[u64; 4]; 2]> {
         self.timing
             .get()
@@ -408,7 +414,8 @@ impl MixedPrecisionProvider {
         })
     }
     /// Allow up to this many additional resident projection programs for
-    /// parallel prefill. Defaults to zero. Explicit admission and pooled
+    /// parallel prefill. Static FFN pipelines get first use of the slots
+    /// before independent output splits. Defaults to zero. Explicit admission and pooled
     /// models retain their own grants. macOS owns physical placement.
     pub fn with_parallel_projection_budget(mut self, extra_programs: usize) -> Self {
         self.projection_budget = extra_programs;
@@ -775,7 +782,9 @@ impl Region {
                 .map_err(error)
         };
         let mut down = None;
-        let split_columns = shared.compiled.split.is_some() && self.output_widths().len() == 1;
+        let schedule = shared.compiled.split.as_ref().map(|split| split.schedule);
+        let split_columns = matches!(schedule, Some(parallel::Schedule::Outputs(_)))
+            && self.output_widths().len() == 1;
         let halves = [self.n / 2; 2];
         let physical = if split_columns {
             &halves[..]
@@ -868,6 +877,26 @@ impl Region {
                     g.linear(x, w, None)
                 }
             };
+            // Build the same expression for fused and pipelined regions.
+            // In the latter, terminate the producer at the private activation.
+            let mut handoff = None;
+            let mut link = |value: ane::Tensor| -> Result<ane::Tensor> {
+                if !matches!(schedule, Some(parallel::Schedule::Pipeline)) {
+                    return Ok(value);
+                }
+                let &[_, width] = value.shape() else {
+                    return Err(error(
+                        "ANE pipeline needs a matrix activation. Recompile the projection pair",
+                    ));
+                };
+                if handoff.replace(value).is_some() {
+                    return Err(error(
+                        "ANE pipeline needs a single hidden bank. Reduce hidden width or use serial execution",
+                    ));
+                }
+                g.placeholder([rows, width], ane::DataType::Float16)
+                    .map_err(error)
+            };
             let y = match &constants {
                 Constants::Linear(weights) => weights
                     .iter()
@@ -888,7 +917,7 @@ impl Region {
                                 };
                                 let y = activation.apply(&g, &y).map_err(error)?;
                                 match down {
-                                    Some(ref w) => g.linear(&y, w, None).map_err(error)?,
+                                    Some(ref w) => g.linear(&link(y)?, w, None).map_err(error)?,
                                     None => y,
                                 }
                             }
@@ -915,7 +944,7 @@ impl Region {
                             .and_then(|v| g.multiplication(&v, &z))
                             .map_err(error)?;
                         let activation = g.multiplication(&activated, &b).map_err(error)?;
-                        let partial = project(&activation, down, 2).map_err(error)?;
+                        let partial = project(&link(activation)?, down, 2).map_err(error)?;
                         sum = Some(match sum {
                             None => partial,
                             Some(previous) => g.addition(&previous, &partial).map_err(error)?,
@@ -924,6 +953,9 @@ impl Region {
                     vec![sum.ok_or_else(|| error("empty SwiGLU contraction"))?]
                 }
             };
+            if let Some(mid) = handoff {
+                return pipeline::compile(&g, x, mid, y[0], rows, counters);
+            }
             feeds.push(x);
             outputs.push(y);
         }
@@ -956,7 +988,10 @@ impl Region {
         // MIL compilation walks only the dependencies of each target set.
         // The input is shared read-only, each weight belongs to one set.
         let count = physical.len();
-        let cut = shared.compiled.split.as_ref().map_or(count, |p| p.cut);
+        let cut = match schedule {
+            Some(parallel::Schedule::Outputs(cut)) => cut,
+            _ => count,
+        };
         let programs = compile(0..cut)?;
         let mut peers = if cut < count {
             compile(cut..count)?
@@ -1070,28 +1105,39 @@ impl SharedProgram {
                 .enumerate()
                 .map(|(i, spec)| surface(i + 1, spec, compiled.first().map(|p| &p.outputs[i])))
                 .collect::<Result<_>>()?;
-            let branch = if let (Some(peer), Some(split)) = (&procedure.peer, &self.compiled.split)
-            {
+            let path = if let (Some(peer), Some(split)) = (&procedure.peer, &self.compiled.split) {
                 let x = *peer.feed_tensors().first().ok_or_else(|| {
                     error("ANE projection branch needs an input. Recompile the grouped projection")
                 })?;
-                peer.input(x)
-                    .map_err(error)?
-                    .validate(&input)
-                    .map_err(error)?;
-                Some((
-                    Arc::new(parallel::Branch {
-                        executable: peer.clone(),
-                        input: input.clone(),
-                        outputs: outputs[split.cut..].into(),
-                    }),
-                    split.worker.clone(),
-                ))
+                let spec = peer.input(x).map_err(error)?;
+                match split.schedule {
+                    parallel::Schedule::Outputs(cut) => {
+                        spec.validate(&input).map_err(error)?;
+                        Path::Outputs(
+                            Arc::new(parallel::Branch {
+                                executable: peer.clone(),
+                                input: input.clone(),
+                                outputs: outputs[cut..].into(),
+                            }),
+                            split.worker.clone(),
+                        )
+                    }
+                    parallel::Schedule::Pipeline => {
+                        let buffers = [surface(2, spec, None)?, surface(3, spec, None)?];
+                        Path::Pipeline(pipeline::Pipeline::bind(
+                            procedure,
+                            peer,
+                            buffers,
+                            &outputs[0],
+                            split.worker.clone(),
+                        )?)
+                    }
+                }
             } else {
-                None
+                Path::Single
             };
             compiled.push(Program {
-                branch,
+                path,
                 procedure: procedure.clone(),
                 input,
                 outputs,
@@ -1258,22 +1304,32 @@ struct Program {
     procedure: Arc<Procedure>,
     input: ane::TensorData,
     outputs: Box<[ane::TensorData]>,
-    branch: Option<(Arc<parallel::Branch>, Arc<Mutex<parallel::Worker>>)>,
+    path: Path,
+}
+
+enum Path {
+    Single,
+    Outputs(Arc<parallel::Branch>, Arc<Mutex<parallel::Worker>>),
+    Pipeline(pipeline::Pipeline),
 }
 
 impl Program {
     fn run(&self) -> Result<()> {
         let exe = &self.procedure.executable;
-        if let Some((peer, worker)) = &self.branch {
-            let cut = self.outputs.len() - peer.outputs.len();
-            worker
-                .lock()
-                .map_err(|_| error("ANE projection worker poisoned. Reload the session"))?
-                .join(peer, || {
-                    parallel::run(exe, &self.input, &self.outputs[..cut])
-                })
-        } else {
-            parallel::run(exe, &self.input, &self.outputs)
+        match &self.path {
+            Path::Single => parallel::run(exe, &self.input, &self.outputs),
+            Path::Pipeline(_) => Err(error(
+                "missing ANE pipeline row schedule. Execute the entire prefill region",
+            )),
+            Path::Outputs(peer, worker) => {
+                let cut = self.outputs.len() - peer.outputs.len();
+                worker
+                    .lock()
+                    .map_err(|_| error("ANE projection worker poisoned. Reload the session"))?
+                    .join(peer, || {
+                        parallel::run(exe, &self.input, &self.outputs[..cut])
+                    })
+            }
         }
     }
 }
@@ -1425,6 +1481,7 @@ struct LocalCache {
     attention: HashMap<attention::Key, std::sync::Weak<Mutex<attention::Banks>>>,
     worker: Option<Arc<Mutex<parallel::Worker>>>,
     split_banks: usize,
+    pending_pipelines: usize,
     banks: HashMap<BankKey, LocalProgram>,
     surfaces: SharedSurfaces,
 }
@@ -1716,10 +1773,15 @@ impl Kernel for Projection {
             .get()
             .map(|t| &t[usize::from(r.rows == 1)]);
         let mut start = 0;
-        let (counts, _) = shared.exact_prefill.map_or_else(
+        let (mut counts, _) = shared.exact_prefill.map_or_else(
             || tiles::schedule(r.rows, shared.tile, shared.decode),
             |shapes| shapes.schedule(r.rows),
         );
+        // A pipeline compiles a single full-width procedure. A later
+        // specialization of the same bank may need a padded last tile.
+        if programs.len() == 1 {
+            counts[0] = r.rows.div_ceil(shared.tile);
+        }
         for p in programs
             .iter()
             .zip(counts)
@@ -1736,12 +1798,9 @@ impl Kernel for Projection {
             } else {
                 None
             };
-            if direct_bytes.is_some() {
-                self.counters.calls.fetch_add(1, Ordering::Relaxed);
-                self.counters
-                    .attention_calls
-                    .fetch_add(1, Ordering::Relaxed);
-            } else {
+            let stage = |start: usize| -> Result<()> {
+                let count = (r.rows - start).min(p.procedure.width);
+                let values = count * r.k;
                 let src = match staged_attention {
                     Some(src) => src,
                     None => host::contiguous_f32_slice(x)?,
@@ -1778,15 +1837,32 @@ impl Kernel for Projection {
                 }
                 // A larger procedure may have written the same surface.
                 dst[values..].fill(0.);
-            }
-            let run_begin = timing.map(|_| std::time::Instant::now());
-            p.run().map_err(|e| {
-                error(format!(
-                    "ANE projection rows {start}..{}: {e}",
-                    start + count
-                ))
-            })?;
-            if p.branch.is_some() {
+                Ok(())
+            };
+            let run_begin = if let Path::Pipeline(pipe) = &p.path {
+                // Staging of the next tile overlaps the preceding down
+                // projection and is included in the pipeline wall time.
+                pipe.step(p, stage, start, r.rows, &self.counters)?;
+                input_begin
+            } else {
+                if direct_bytes.is_some() {
+                    self.counters.calls.fetch_add(1, Ordering::Relaxed);
+                    self.counters
+                        .attention_calls
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    stage(start)?;
+                }
+                let begin = timing.map(|_| std::time::Instant::now());
+                p.run().map_err(|e| {
+                    error(format!(
+                        "ANE projection rows {start}..{}: {e}",
+                        start + count
+                    ))
+                })?;
+                begin
+            };
+            if matches!(p.path, Path::Outputs(..)) {
                 self.counters
                     .parallel_projection_pairs
                     .fetch_add(1, Ordering::Relaxed);
@@ -1798,7 +1874,7 @@ impl Kernel for Projection {
                 outputs.iter_mut().zip(widths).zip(&p.outputs).enumerate()
             {
                 let result = surface.as_f32_slice().map_err(error)?;
-                let split_columns = widths.len() == 1 && p.branch.is_some();
+                let split_columns = widths.len() == 1 && matches!(p.path, Path::Outputs(..));
                 let valid = &result[..count * if split_columns { n / 2 } else { n }];
                 if let Some(Some(layout)) = self.layouts.banks.get(i) {
                     let bias = multi::bias(inputs, i)
@@ -2017,6 +2093,22 @@ impl ExecutionProvider for MixedPrecisionProvider {
         passes
     }
     fn claim_graph(&self, g: &Graph) -> Result<Vec<nxrt_ir::NodeId>> {
+        if self.parallel
+            && self.projection_budget > 0
+            && self.admission.is_none()
+            && self.pool.is_none()
+        {
+            // Reserve profitable two-stage banks before individual outputs
+            // can consume the entire grant in graph traversal order.
+            let count = self.profile.static_pipelines(g, self.projection_budget);
+            let mut cache = self
+                .programs
+                .lock()
+                .map_err(|_| error("ANE cache poisoned. Recreate the provider"))?;
+            if cache.banks.is_empty() {
+                cache.pending_pipelines = count;
+            }
+        }
         let mut ids = self.host.claim_graph(g)?;
         let claimed: std::collections::HashSet<_> = ids.iter().copied().collect();
         for (id, node) in g.nodes().iter() {
@@ -2626,12 +2718,13 @@ mod tests {
     #[ignore = "requires Apple Neural Engine and IOSurface access"]
     fn shared_swiglu_handles_partial_tiles_and_decode() -> Result<()> {
         for blockwise in [false, true] {
-            run_shared_swiglu(blockwise, false)?;
-            run_shared_swiglu(blockwise, true)?;
+            run_shared_swiglu(blockwise, false, false)?;
+            run_shared_swiglu(blockwise, true, false)?;
+            run_shared_swiglu(blockwise, false, true)?;
         }
         Ok(())
     }
-    fn run_shared_swiglu(blockwise: bool, pair: bool) -> Result<()> {
+    fn run_shared_swiglu(blockwise: bool, pair: bool, pipeline: bool) -> Result<()> {
         // Identity matrices in Q4_0. The expected activation at every element
         // is x * SiLU(x), independent of the preceding request's padding.
         const K: usize = 64;
@@ -2648,7 +2741,13 @@ mod tests {
             exact_prefill: None,
             banks: vec![bank.clone(); 3].into(),
             surfaces: None,
-            compiled: Arc::default(),
+            compiled: Arc::new(CompiledBank {
+                split: pipeline.then(|| parallel::Split {
+                    schedule: parallel::Schedule::Pipeline,
+                    worker: Arc::new(Mutex::new(parallel::Worker::new().unwrap())),
+                }),
+                ..Default::default()
+            }),
             programs: Default::default(),
             pairing: pair.then(|| Pairing {
                 active: Arc::default(),
@@ -2656,7 +2755,7 @@ mod tests {
             }),
             tile: 128,
             blockwise,
-            decode: true,
+            decode: !pipeline,
         });
         let counters = Arc::<Counters>::default();
         assert!(counters.timings().is_none());
@@ -2737,6 +2836,13 @@ mod tests {
         }
         let guard = shared.programs.lock(false).unwrap();
         let programs = guard.value.as_ref().unwrap();
+        if pipeline {
+            assert_eq!(programs.len(), 1);
+            assert_eq!(counters.pipeline_pairs(), 8);
+            assert_eq!(counters.snapshot(), (2, 60, 1786));
+            assert_eq!(counters.staged_bytes(), 893 * K * (8 + 4));
+            return Ok(());
+        }
         assert_eq!(programs.len(), 5 + usize::from(pair));
         if pair {
             // Row zero is prepared and consumed through the solo view even
