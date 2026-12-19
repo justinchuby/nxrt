@@ -68,13 +68,13 @@ Host 子图，Drift 可以复用原生 Executor。见 [[execution/Plugin Executi
 ## 图像与音频推理
 
 整分区编译不只用于生成模型。符合条件的 FP32 图可以把卷积、池化和推理态
-`BatchNormalization` 一起交给 Drift；音频图中的 `DFT`、`STFT` 也有相应路径。
-整分区编译需要能确定用于生成设备程序的频谱参数；某些在运行时才提供的标量参数
-仍可以交给单算子路径处理。推理态归一化的均值、方差、缩放和偏置则可以逐次传入，
-不会因为编译而被当成常量。
+`BatchNormalization` 一起编入设备图。推理态归一化的均值、方差、缩放和偏置可以
+逐次传入，不会因为编译而被当成常量。音频图中的 FP32 `DFT` 只有在可选标量输入
+（变换长度和轴）未提供或为不可变的 `int64` 常量时，才能参与整分区编译；运行时
+传入这些参数时走单算子路径。FP32 `STFT` 目前只走单算子路径。
 
 例如，[Metal 上的验证记录](https://github.com/justinchuby/nxrt/pull/4026)
-覆盖了 ResNet-18、SqueezeNet、BirdNET 和 Perch v2 的原始 ONNX 图。验证另一张图时，
+覆盖了 ResNet-18、SqueezeNet 1.1、BirdNET 和 Perch v2 的原始 ONNX 图。验证另一张图时，
 先用独占放置检查能否避免宿主回退，再看 Drift 的整分区编译日志：一个插件节点
 不一定只运行一个设备程序，更不等于一次 GPU 提交。
 
