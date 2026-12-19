@@ -1184,8 +1184,9 @@ class pairs; with calibration, it has one column per class. Drift accepts
 Int64 labels and calibrates up to 21 classes on-device within its 2 KiB
 per-row private array budget. Drift rounds little-endian Float64 features
 before direct or `LINEAR`/`POLY`/`SIGMOID` SVM classification projections.
-It does not claim Float64 RBF classification, which must subtract the
-support vector before rounding. CUDA and ROCm also support numeric labels,
+For Float64 RBF classification, Drift subtracts the support vector in
+binary64 using integer words before rounding the difference to Float32.
+CUDA and ROCm also support numeric labels,
 direct classifiers, pairwise voting, and probability calibration; support
 responses, votes, and calibration must fit a 16 KiB shared row workspace.
 These paths reject uncalibrated one-margin `PROBIT` rather than returning an

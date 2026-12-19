@@ -19,6 +19,8 @@ use super::{
     word_buffer::{WordInput, with_word_output},
 };
 
+#[path = "ml_linear/f64_rbf.rs"]
+mod f64_rbf;
 #[path = "ml_linear/svm_probability.rs"]
 mod svm_probability;
 
@@ -223,15 +225,13 @@ fn storage(dtype: DataType, f64_features: F64Features) -> Result<i32> {
         DataType::Int64 if cfg!(target_endian = "little") => Ok(2),
         DataType::Float64 if cfg!(target_endian = "little") => match f64_features {
             F64Features::RoundBeforeProjection => Ok(3),
-            F64Features::RbfDeltas => Err(error(
-                "FP64 SVMClassifier RBF must subtract support features before rounding; choose a provider supporting FP64 feature differences",
-            )),
+            F64Features::RbfDeltas => Ok(4),
             F64Features::Regression => Err(error(
                 "FP64 regression must preserve FP64 arithmetic until score output; choose a provider supporting that projection precision",
             )),
         },
         _ => Err(error(format_args!(
-            "requires FP32, INT32, little-endian INT64, or little-endian FP64 for classifiers that round features before projection; use a provider preserving the input dtype for {dtype:?}"
+            "requires FP32, INT32, little-endian INT64, or little-endian FP64 classifier features; use a provider preserving the input dtype for {dtype:?}"
         ))),
     }
 }
@@ -244,6 +244,11 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
         return Err(error("requires one numeric input"));
     };
     let code = storage(*dtype, attrs.f64_features())?;
+    if code == 4
+        && let Some(svm) = attrs.svm_classifier.as_ref()
+    {
+        validate_geometry(svm.supports, svm.features, 0, code)?;
+    }
     let (rows, features) = match shape.as_slice() {
         [features] => (Some(1), features),
         [rows, features] => (rows.as_static(), features),
@@ -295,7 +300,7 @@ fn validate_linear_transform(
 }
 
 fn validate_geometry(rows: usize, features: usize, targets: usize, storage: i32) -> Result<()> {
-    let input_limit = if matches!(storage, 2 | 3) {
+    let input_limit = if matches!(storage, 2..=4) {
         LIMIT / 4
     } else {
         LIMIT
@@ -457,6 +462,9 @@ impl Kernel for LinearModel {
             && svm.supports > 0
         {
             validate_geometry(rows, features, svm.supports.max(svm.rho.len()), code)?;
+            if code == 4 {
+                validate_geometry(svm.supports, features, 0, code)?;
+            }
         }
         if let Some(svm) = self.svm.as_ref() {
             validate_geometry(rows, features, svm.supports, code)?;
@@ -599,12 +607,14 @@ impl LinearModel {
         let mut builder = Builder::new(&self.backend.builder_api)?;
         let input = if features == 0 {
             builder.float_input([1; 4])?
+        } else if storage == 4 {
+            builder.word_input([1, 1, rows * features, 2])?
         } else {
             feature_input(&mut builder, rows, features, storage)?
         };
         if let (Some(svm), Some(labels)) = (&self.svm_classifier, &self.labels) {
             let (chosen, scores) =
-                self.compile_svm_classifier(&mut builder, input, rows, features, svm, labels)?;
+                self.compile_svm_classifier(&mut builder, input, geometry, svm, labels)?;
             return builder.finish(&[chosen, scores]);
         }
         if let Some(svm) = &self.svm {
@@ -672,11 +682,16 @@ impl LinearModel {
         &self,
         builder: &mut Builder<'_>,
         input: Value,
-        rows: i32,
-        features: i32,
+        geometry: Geometry,
         svm: &SvmClassifierModel,
         labels: &[i64],
     ) -> Result<(Value, Value)> {
+        let Geometry {
+            rows,
+            features,
+            storage,
+            ..
+        } = geometry;
         let classes = labels.len() as i32;
         if svm.supports == 0 {
             let biases = vec![svm.rho[0]; labels.len()];
@@ -699,16 +714,23 @@ impl LinearModel {
             let selected = select_labels(builder, raw, labels, classes, threshold)?;
             return Ok((selected, transform(builder, raw, self.transform)?));
         }
-        let kernel = kernel_scores(
-            builder,
-            input,
-            rows,
-            features,
-            &svm.vectors,
-            svm.supports as i32,
-            svm.kind,
-            svm.parameters,
-        )?;
+        let supports = svm.supports as i32;
+        let kernel = if storage == 4 && features > 0 {
+            let distance =
+                f64_rbf::distances(builder, input, rows, features, supports, &svm.vectors)?;
+            rbf_response(builder, distance, svm.parameters[0])?
+        } else {
+            kernel_scores(
+                builder,
+                input,
+                rows,
+                features,
+                &svm.vectors,
+                supports,
+                svm.kind,
+                svm.parameters,
+            )?
+        };
         let (selected, margins) = pairwise_votes(
             builder,
             kernel,
@@ -924,13 +946,12 @@ fn kernel_scores(
     if kind == 0 {
         return Ok(scores);
     }
-    let gamma = if kind == 2 { -gamma } else { gamma };
+    if kind == 2 {
+        return rbf_response(builder, scores, gamma);
+    }
     let gamma = builder.float_constant([1; 4], &[gamma])?;
     let gamma = builder.tile(gamma, shape)?;
     let scores = builder.elementwise(Binary::Mul, scores, gamma, shape)?;
-    if kind == 2 {
-        return builder.unary(scores, Unary::Exp);
-    }
     let offset = builder.float_constant([1; 4], &[offset])?;
     let offset = builder.tile(offset, shape)?;
     let scores = builder.elementwise(Binary::Add, scores, offset, shape)?;
@@ -945,6 +966,14 @@ fn kernel_scores(
     } else {
         builder.unary(scores, Unary::Tanh)
     }
+}
+
+fn rbf_response(builder: &mut Builder<'_>, distance: Value, gamma: f32) -> Result<Value> {
+    let shape = distance.shape();
+    let gamma = builder.float_constant([1; 4], &[-gamma])?;
+    let gamma = builder.tile(gamma, shape)?;
+    let exponent = builder.elementwise(Binary::Mul, distance, gamma, shape)?;
+    builder.unary(exponent, Unary::Exp)
 }
 
 fn pairwise_votes(
