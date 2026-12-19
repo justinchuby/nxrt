@@ -15922,6 +15922,79 @@ fn check_ml_features(
         "FeatureVectorizer must truncate and zero-pad each block: {:?}",
         result[0].to_vec_f32()
     );
+
+    let midpoint = |lower: f32, upper: f32| (f64::from(lower) + f64::from(upper)) / 2.0;
+    let min_subnormal = f32::from_bits(1);
+    let underflow_mid = midpoint(0.0, min_subnormal);
+    let subnormal_mid = midpoint(min_subnormal, f32::from_bits(2));
+    let word_boundary = f32::from_bits(1 << 20);
+    let word_mid = midpoint(word_boundary, word_boundary.next_up());
+    let normal_mid = midpoint(f32::MIN_POSITIVE.next_down(), f32::MIN_POSITIVE);
+    let even_mid = midpoint(1.0, 1.0f32.next_up());
+    let odd_mid = midpoint(1.0f32.next_up(), 1.0f32.next_up().next_up());
+    let overflow_mid = f64::from(f32::MAX) + 2.0f64.powi(103);
+    let mut cases = vec![
+        0.0,
+        f64::from_bits(1),
+        f64::INFINITY,
+        f64::from_bits(0x7ff0_1234_5678_9abc),
+    ];
+    for boundary in [
+        underflow_mid,
+        subnormal_mid,
+        word_mid,
+        normal_mid,
+        even_mid,
+        odd_mid,
+        overflow_mid,
+    ] {
+        cases.extend([boundary.next_down(), boundary, boundary.next_up()]);
+    }
+    let kept = cases.len();
+    cases.push(12345.0);
+    let width = cases.len();
+    let data: Vec<_> = cases
+        .iter()
+        .copied()
+        .chain(cases.iter().map(|&x| -x))
+        .collect();
+    let extra = [underflow_mid.next_up(), -0.0];
+    let make_double = |shape, values: &[f64]| {
+        let bytes: Vec<_> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+        Tensor::from_raw(DataType::Float64, shape, &bytes)
+    };
+    let a = make_double(vec![2, width], &data)?;
+    let b = make_double(vec![2, 1], &extra)?;
+    let inputs = [("a", &a), ("b", &b)];
+    let output = session(
+        "FeatureVectorizer",
+        &inputs,
+        DataType::Float32,
+        &[2, kept + 3],
+        vec![("inputdimensions", Attribute::Ints(vec![kept as i64, 3]))],
+    )?
+    .run(&inputs)?;
+    let actual = output[0].to_vec_f32();
+    assert_eq!(output[0].shape, [2, kept + 3]);
+    let expected = data
+        .chunks_exact(width)
+        .zip(extra)
+        .flat_map(|(row, extra)| {
+            row[..kept]
+                .iter()
+                .map(|&x| x as f32)
+                .chain([extra as f32, 0.0, 0.0])
+        });
+    for (index, (got, want)) in actual.into_iter().zip(expected).enumerate() {
+        anyhow::ensure!(
+            if want.is_nan() {
+                got.is_nan()
+            } else {
+                got.to_bits() == want.to_bits()
+            },
+            "FP64 FeatureVectorizer column {index} rounded to {got:?}, expected {want:?}"
+        );
+    }
     println!("PASS: strict ArrayFeatureExtractor, Imputer, and FeatureVectorizer");
     Ok(())
 }

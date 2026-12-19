@@ -1071,7 +1071,9 @@ CPU and Drift also execute ML opset-1 `ArrayFeatureExtractor` (last-axis,
 zero-based selection) and `FeatureVectorizer` (declared-width concatenation,
 truncation, and zero padding). CPU supports managed string feature extraction
 and Float64 vectorizer input; the Drift paths claim fixed-width numeric
-extraction and Float32, Int32, or Int64 vectorization.
+extraction and Float32, Int32, or little-endian Int64/Float64 vectorization.
+Float64 feature blocks round once to Float32, including at the normal,
+subnormal, and overflow boundaries.
 CUDA and ROCm also execute fixed-width numeric `ArrayFeatureExtractor` with
 device-resident Int64 indices. They preserve the selected bits and read back
 only a scalar validation status for invalid indices.

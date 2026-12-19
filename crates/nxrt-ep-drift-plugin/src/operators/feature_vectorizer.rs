@@ -6,7 +6,10 @@ use nxrt_ir::{DataType, Node, Shape};
 
 use super::{
     Backend, DeviceGraph, diagnostic,
-    region::builder::{Api, Builder},
+    region::{
+        builder::{Api, Builder},
+        word_cast_shader::F64_WORDS_TO_F32_BITS,
+    },
     word_buffer::{WordInput, with_word_output},
 };
 
@@ -30,13 +33,28 @@ fn device_widths(node: &Node) -> Result<FeatureWidths> {
     Ok(widths)
 }
 
-fn storage(dtype: DataType) -> Result<i32> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Storage {
+    Float32,
+    Int32,
+    Int64,
+    Float64,
+}
+
+impl Storage {
+    fn is_wide(self) -> bool {
+        matches!(self, Self::Int64 | Self::Float64)
+    }
+}
+
+fn storage(dtype: DataType) -> Result<Storage> {
     match dtype {
-        DataType::Float32 => Ok(0),
-        DataType::Int32 => Ok(1),
-        DataType::Int64 if cfg!(target_endian = "little") => Ok(2),
+        DataType::Float32 => Ok(Storage::Float32),
+        DataType::Int32 => Ok(Storage::Int32),
+        DataType::Int64 if cfg!(target_endian = "little") => Ok(Storage::Int64),
+        DataType::Float64 if cfg!(target_endian = "little") => Ok(Storage::Float64),
         _ => Err(failure(format_args!(
-            "requires FP32, INT32 or INT64 inputs, got {dtype:?}"
+            "requires FP32, INT32, or little-endian FP64/INT64 inputs, got {dtype:?}"
         ))),
     }
 }
@@ -50,7 +68,7 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
 #[derive(PartialEq, Eq)]
 struct Geometry {
     rows: i32,
-    storage: i32,
+    storage: Storage,
     widths: Vec<i32>,
 }
 
@@ -85,7 +103,7 @@ impl Kernel for Vectorizer {
                 [batch, width] => (*batch, *width),
                 _ => return Err(failure(format_args!("input {slot} must have rank 1 or 2"))),
             };
-            let limit = LIMIT / if code == 2 { 4 } else { 1 };
+            let limit = LIMIT / if code.is_wide() { 4 } else { 1 };
             if view.is_absent()
                 || !view.is_contiguous()
                 || !view.device.is_host_accessible()
@@ -184,10 +202,21 @@ fn compile(
     let rows = geometry.rows;
     for (&width, &capacity) in geometry.widths.iter().zip(widths.capacities()) {
         let shape = [1, 1, rows, width];
-        let (input, read) = match geometry.storage {
-            0 => (builder.float_input(shape)?, READ_FLOAT),
-            1 => (builder.word_input(shape)?, READ_INT),
-            _ => (builder.word_input([1, 1, rows * width, 2])?, READ_WIDE_INT),
+        let input = match geometry.storage {
+            Storage::Float32 => builder.float_input(shape)?,
+            Storage::Int32 => builder.word_input(shape)?,
+            Storage::Int64 | Storage::Float64 => builder.word_input([1, 1, rows * width, 2])?,
+        };
+        let wide = if geometry.storage.is_wide() {
+            READ_WIDE
+        } else {
+            ""
+        };
+        let (convert, read) = match geometry.storage {
+            Storage::Float32 => ("", READ_FLOAT),
+            Storage::Int32 => ("", READ_INT),
+            Storage::Int64 => ("", READ_WIDE_INT),
+            Storage::Float64 => (F64_WORDS_TO_F32_BITS, READ_WIDE_FLOAT),
         };
         let source = format!(
             r#"
@@ -199,6 +228,8 @@ MAIN_FUNCTION($0) {{
   for (int lane = 0; lane < 4; ++lane) {{
     int column = slice * 4 + lane;
     if (column >= {width} || column >= args.output.Channels()) continue;
+    {wide}
+    {convert}
     {read}
   }}
   args.output.Write(value, row, 0, slice);
@@ -220,10 +251,11 @@ MAIN_FUNCTION($0) {{
 
 const READ_FLOAT: &str = "value[lane] = args.source.Read(row, 0, slice)[lane];";
 const READ_INT: &str = "value[lane] = ucl::Convert<float>(args.source.Read(row, 0, slice)[lane]);";
+const READ_WIDE: &str = "int4 words = args.source.Read(row * (args.source.Width() / args.output.Width()) + column, 0, 0);";
+const READ_WIDE_FLOAT: &str = "value[lane] = ucl::Reinterpret<uint, float>(narrowed);";
 
 // Reduce the two-word magnitude to a 24-bit significand with ties-to-even.
 const READ_WIDE_INT: &str = r#"
-    int4 words = args.source.Read(row * (args.source.Width() / args.output.Width()) + column, 0, 0);
     bool negative = words.y < 0;
     uint low = ucl::Reinterpret<int, uint>(words.x);
     uint high = ucl::Reinterpret<int, uint>(words.y);

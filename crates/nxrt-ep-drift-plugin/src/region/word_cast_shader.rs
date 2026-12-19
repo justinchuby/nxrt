@@ -130,6 +130,49 @@ MAIN_FUNCTION($0) {
 }
 "#;
 
+// Read the FP64 bit pattern from `words.xy` and produce `narrowed` FP32 bits.
+// Guard/sticky rounding happens once, including at the subnormal boundary.
+pub(crate) const F64_WORDS_TO_F32_BITS: &str = r#"
+    uint low = ucl::Reinterpret<int, uint>(words.x);
+    uint high = ucl::Reinterpret<int, uint>(words.y);
+    uint sign = high & 0x80000000u;
+    uint exponent = (high >> 20u) & 0x7ffu;
+    uint fraction_high = high & 0xfffffu;
+    int power = ucl::Convert<int>(exponent) - 1023;
+    uint narrowed = sign;
+    if (exponent == 2047u) {
+      narrowed |= 0x7f800000u;
+      if ((fraction_high | low) != 0u) {
+        narrowed |= 0x00400000u | (fraction_high << 3u) | (low >> 29u);
+      }
+    } else if (power > 127) {
+      narrowed |= 0x7f800000u;
+    } else if (power >= -150) {
+      uint shift = ucl::Convert<uint>(29 + max(0, -126 - power));
+      uint sig_high = fraction_high | 0x100000u;
+      uint truncated;
+      uint guard_bit;
+      bool sticky;
+      if (shift < 32u) {
+        truncated = (sig_high << (32u - shift)) | (low >> shift);
+        guard_bit = (low >> (shift - 1u)) & 1u;
+        sticky = (low & ((1u << (shift - 1u)) - 1u)) != 0u;
+      } else if (shift == 32u) {
+        truncated = sig_high;
+        guard_bit = low >> 31u;
+        sticky = (low & 0x7fffffffu) != 0u;
+      } else {
+        uint high_shift = shift - 32u;
+        truncated = sig_high >> high_shift;
+        guard_bit = (sig_high >> (high_shift - 1u)) & 1u;
+        sticky = low != 0u || (sig_high & ((1u << (high_shift - 1u)) - 1u)) != 0u;
+      }
+      truncated += guard_bit & ((sticky ? 1u : 0u) | (truncated & 1u));
+      uint exponent_base = power >= -126 ? ucl::Convert<uint>(power + 126) << 23u : 0u;
+      narrowed |= exponent_base + truncated;
+    }
+"#;
+
 const UNPACK: &str = r#"
   float4 result = ucl::Init<float4>(0.0f);
   for (int lane = 0; lane < 4; ++lane) {
