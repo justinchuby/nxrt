@@ -33,6 +33,13 @@ extern "C" __global__ void pointwise(
           static_cast<const float*>(input)[i] + static_cast<const float*>(rhs)[i];
       continue;
     }
+    if (kind == NXRT_ADD_F32_LEFT_VECTOR || kind == NXRT_ADD_F32_RIGHT_VECTOR) {
+      const auto column = i % layout.dims[0];
+      const bool vector_on_left = kind == NXRT_ADD_F32_LEFT_VECTOR;
+      static_cast<float*>(output)[i] = static_cast<const float*>(input)[vector_on_left ? column : i]
+          + static_cast<const float*>(rhs)[vector_on_left ? i : column];
+      continue;
+    }
     if (kind == NXRT_CAST_F64) {
       static_cast<float*>(output)[i] = static_cast<float>(static_cast<const double*>(input)[i]);
       continue;

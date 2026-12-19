@@ -14,6 +14,20 @@ use std::{collections::HashMap, sync::Arc};
 #[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn strict_rocm_add_reuses_resident_output_and_recovers_bad_extents()
 -> Result<(), Box<dyn std::error::Error>> {
+    check_resident_add(None)
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn strict_rocm_add_broadcasts_one_trailing_vector() -> Result<(), Box<dyn std::error::Error>> {
+    for vector_on_left in [false, true] {
+        check_resident_add(Some(vector_on_left))?;
+    }
+    Ok(())
+}
+
+fn check_resident_add(vector_on_left: Option<bool>) -> Result<(), Box<dyn std::error::Error>> {
+    const WIDTH: usize = 37;
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     let batch = graph.intern_symbol("batch");
@@ -21,19 +35,24 @@ fn strict_rocm_add_reuses_resident_output_and_recovers_bad_extents()
     let shape = vec![
         Dim::Symbolic(batch),
         Dim::Symbolic(sequence),
-        Dim::Static(37),
+        Dim::Static(WIDTH),
     ];
-    let lhs = graph.create_named_value("lhs", DataType::Float32, shape.clone());
-    let rhs = graph.create_named_value("rhs", DataType::Float32, shape.clone());
+    let other_shape = if vector_on_left.is_some() {
+        nxrt_ir::static_shape([WIDTH])
+    } else {
+        shape.clone()
+    };
+    let x = graph.create_named_value("x", DataType::Float32, shape.clone());
+    let other = graph.create_named_value("other", DataType::Float32, other_shape);
     let y = graph.create_named_value("y", DataType::Float32, shape);
-    graph.set_inputs(vec![lhs, rhs]);
+    graph.set_inputs(vec![x, other]);
     graph.set_outputs(vec![y]);
-    graph.insert_node(Node::new(
-        NodeId(0),
-        "Add",
-        vec![Some(lhs), Some(rhs)],
-        vec![y],
-    ));
+    let add_inputs = if vector_on_left == Some(true) {
+        vec![Some(other), Some(x)]
+    } else {
+        vec![Some(x), Some(other)]
+    };
+    graph.insert_node(Node::new(NodeId(0), "Add", add_inputs, vec![y]));
     // SAFETY: Load the trusted bundled plugin and bind every symbolic axis
     // explicitly for each invocation.
     let spec = unsafe {
@@ -67,13 +86,18 @@ fn strict_rocm_add_reuses_resident_output_and_recovers_bad_extents()
         provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Resident])?;
     let read = provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])?;
     for (b, s) in [(1, 1), (2, 5)] {
-        let shape = [b, s, 37];
-        let lhs: Vec<_> = (0..b * s * 37).map(|i| (i as f32 - 40.) / 13.).collect();
-        let rhs: Vec<_> = (0..b * s * 37)
-            .map(|i| ((i * 3) % 29) as f32 / 7.)
+        let shape = [b, s, WIDTH];
+        let other_shape = if vector_on_left.is_some() {
+            &shape[2..]
+        } else {
+            &shape
+        };
+        let lhs: Vec<_> = (0..b * s * WIDTH).map(|i| (i as f32 - 40.) / 13.).collect();
+        let rhs: Vec<_> = (0..other_shape.iter().product())
+            .map(|i| (((i * 3 + i / WIDTH) % 29) as f32 - 11.) / 7.)
             .collect();
         let a = Tensor::from_f32(&shape, &lhs)?;
-        let b_tensor = Tensor::from_f32(&shape, &rhs)?;
+        let b_tensor = Tensor::from_f32(other_shape, &rhs)?;
         let extents = HashMap::from([(batch, b), (sequence, s)]);
         let a = resident.upload_input(0, a.as_bytes(), Some(&extents))?;
         let b_tensor = resident.upload_input(1, b_tensor.as_bytes(), Some(&extents))?;
@@ -109,7 +133,7 @@ fn strict_rocm_add_reuses_resident_output_and_recovers_bad_extents()
         };
         let expected: Vec<_> = lhs
             .into_iter()
-            .zip(rhs)
+            .zip(rhs.into_iter().cycle())
             .flat_map(|(a, b)| ((a + b) + b).to_ne_bytes())
             .collect();
         assert_eq!(*actual, expected);

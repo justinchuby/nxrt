@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::sync::{Arc, LazyLock};
 
-use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use nxrt_ep_api::{EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView};
 use nxrt_ep_ops::arithmetic::broadcast_effective_strides;
 use nxrt_ir::{Attribute, DataType, DeviceId, Node, Shape, TensorLayout, broadcast_shapes};
 
@@ -57,10 +57,27 @@ enum Kind {
     SqrtF64,
     EqualF32,
     EqualF64,
+    AddF32LeftVector,
+    AddF32RightVector,
 }
 
-fn dense_add<T: PartialEq>(kind: &Kind, left: &[T], right: &[T]) -> bool {
-    matches!(kind, Kind::AddF32) && left == right
+fn fast_add<'a, T: PartialEq>(
+    kind: &Kind,
+    left: &'a [T],
+    right: &'a [T],
+) -> Option<(Kind, &'a [T])> {
+    if !matches!(kind, Kind::AddF32) {
+        return None;
+    }
+    if left == right {
+        Some((Kind::DenseAddF32, left))
+    } else if left.len() == 1 && right.len() > 1 && left.last() == right.last() {
+        Some((Kind::AddF32LeftVector, right))
+    } else if right.len() == 1 && left.len() > 1 && left.last() == right.last() {
+        Some((Kind::AddF32RightVector, left))
+    } else {
+        None
+    }
 }
 
 pub(crate) static SOURCE: LazyLock<String> = LazyLock::new(|| {
@@ -94,6 +111,8 @@ pub(crate) static SOURCE: LazyLock<String> = LazyLock::new(|| {
         ("NXRT_SQRT_F64", Kind::SqrtF64),
         ("NXRT_EQUAL_F32", Kind::EqualF32),
         ("NXRT_EQUAL_F64", Kind::EqualF64),
+        ("NXRT_ADD_F32_LEFT_VECTOR", Kind::AddF32LeftVector),
+        ("NXRT_ADD_F32_RIGHT_VECTOR", Kind::AddF32RightVector),
     ] {
         source.push_str(&format!("#define {name} {}\n", value as u32));
     }
@@ -239,7 +258,7 @@ impl Op {
                 return Err(invalid("materialize noncontiguous inputs before binding"));
             }
         }
-        if matches!(shapes, [a, b] if dense_add(&kind, a, b)) {
+        if matches!(shapes, [a, b] if fast_add(&kind, a, b).is_some()) {
             return Ok(());
         }
         if self.arity() > 1 {
@@ -311,6 +330,41 @@ pub(crate) struct Pointwise {
 }
 
 impl Kernel for Pointwise {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        true
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if inputs.len() != self.op.arity() || inputs.iter().any(|input| !input.present) {
+            return Err(invalid("bind all pointwise input operands"));
+        }
+        let dtypes = inputs.iter().map(|input| input.dtype).collect::<Vec<_>>();
+        let (kind, dtype) = self.op.kind(&dtypes)?;
+        let output = match inputs {
+            [input] => input.shape.to_vec(),
+            [left, right] if let Some((_, shape)) = fast_add(&kind, left.shape, right.shape) => {
+                shape.to_vec()
+            }
+            _ => {
+                let shapes = inputs.iter().map(|input| input.shape).collect::<Vec<_>>();
+                let output = Broadcast::output_shape(&shapes)?;
+                if output.len() > MAX_RANK {
+                    return Err(invalid(format_args!(
+                        "broadcast rank exceeds {MAX_RANK}; reshape the operands"
+                    )));
+                }
+                output
+            }
+        };
+        nxrt_ir::checked_expected_bytes(dtype, &output)
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or_else(|| invalid(format_args!("output {dtype:?} shape {output:?} exceeds addressable storage; reduce the dimensions")))?;
+        Ok(Some(vec![output]))
+    }
+
     fn uses_workspace(&self) -> bool {
         false
     }
@@ -337,9 +391,14 @@ impl Kernel for Pointwise {
                     self.op, left.shape, y.shape
                 )));
             }
-            [_, right] if dense_add(&kind, left.shape, right.shape) && y.shape == left.shape => {
-                kind = Kind::DenseAddF32;
-                Broadcast::default()
+            [_, right]
+                if let Some((specialized, shape)) = fast_add(&kind, left.shape, right.shape)
+                    && y.shape == shape =>
+            {
+                kind = specialized;
+                let mut layout = Broadcast::default();
+                layout.dims[0] = shape.last().copied().unwrap_or(1) as u64;
+                layout
             }
             _ => {
                 let mut shapes = [&[][..]; MAX_INPUTS];
@@ -427,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn flat_add_requires_equal_fp32_shapes_and_preserves_generic_routes() {
+    fn fp32_add_specializes_equal_and_trailing_vector_shapes() {
         use nxrt_ir::{Dim, SymbolId};
 
         let lhs = vec![Dim::Symbolic(SymbolId(0)); MAX_RANK + 1];
@@ -448,8 +507,16 @@ mod tests {
         );
         let left = [Dim::Static(2), Dim::Static(3)];
         let right = [Dim::Static(3)];
-        assert!(!dense_add(&Kind::AddF32, &left, &right));
-        assert!(!dense_add(&Kind::AddF64, &left, &left));
+        assert!(matches!(
+            fast_add(&Kind::AddF32, &left, &right),
+            Some((Kind::AddF32RightVector, shape)) if shape == left
+        ));
+        assert!(matches!(
+            fast_add(&Kind::AddF32, &right, &left),
+            Some((Kind::AddF32LeftVector, shape)) if shape == left
+        ));
+        assert!(fast_add(&Kind::AddF32, &left, &[Dim::Static(1)]).is_none());
+        assert!(fast_add(&Kind::AddF64, &left, &left).is_none());
         for dtype in [DataType::Float32, DataType::Float64] {
             assert!(
                 Op::Add

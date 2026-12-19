@@ -167,9 +167,9 @@ impl Kernel for Fp32Pair {
         {
             return Err(unsupported(self.op, "bind naturally aligned FP32 buffers"));
         }
-        if [a, b]
+        if [(a, lhs.byte_size()), (b, rhs.byte_size())]
             .iter()
-            .any(|p| overlaps(p.addr(), out.byte_size(), y.addr(), out.byte_size()))
+            .any(|(p, bytes)| overlaps(p.addr(), *bytes, y.addr(), out.byte_size()))
         {
             return Err(unsupported(
                 self.op,
