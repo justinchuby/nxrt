@@ -6912,11 +6912,16 @@ fn metal_v5_whole_graph_grouped_shared_down() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_sliced_permuted_gated_rms() -> anyhow::Result<()> {
+    check_sliced_permuted_gated_rms(true)?;
+    check_sliced_permuted_gated_rms(false)
+}
+
+fn check_sliced_permuted_gated_rms(flatten: bool) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
 
     let device = metal_device()?;
     let groups = 2usize;
-    let channels = 2usize;
+    let channels = 3usize;
     let heads = groups * channels;
     let width = 8usize;
     let total = heads * width;
@@ -6988,16 +6993,21 @@ fn metal_v5_whole_graph_sliced_permuted_gated_rms() -> anyhow::Result<()> {
         .attributes
         .insert("perm".into(), Attribute::Ints(vec![0, 1, 3, 2, 4]));
     graph.insert_node(tnode);
-    graph.insert_node(Node::new(
-        NodeId(3),
-        "Reshape",
-        vec![Some(tr), Some(sh_flat)],
-        vec![flat],
-    ));
+    let gate_input = if flatten {
+        graph.insert_node(Node::new(
+            NodeId(3),
+            "Reshape",
+            vec![Some(tr), Some(sh_flat)],
+            vec![flat],
+        ));
+        flat
+    } else {
+        tr
+    };
     graph.insert_node(Node::new(
         NodeId(4),
         "Reshape",
-        vec![Some(flat), Some(sh_4d)],
+        vec![Some(gate_input), Some(sh_4d)],
         vec![v4d],
     ));
     graph.insert_node(Node::new(NodeId(5), "Sigmoid", vec![Some(v4d)], vec![sig]));
@@ -7677,6 +7687,49 @@ fn metal_v5_whole_graph_rebinds_flat_shared_input() -> anyhow::Result<()> {
             max_abs_difference(output.host_bytes()?, &vec![expected; elements]),
             0.
         );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_host_plane_packing_preserves_rows_and_channel_tails() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    // Swap H and W to make every row and channel observable. The last two
+    // cases exercise the batched fallback and the large input staging path.
+    for (scalar, batch, channels) in [
+        (Scalar::F32, 1, 1),
+        (Scalar::I32, 1, 6),
+        (Scalar::F32, 1, 11),
+        (Scalar::F32, 1, 128),
+        (Scalar::F32, 2, 7),
+        (Scalar::F32, 1, 1024),
+    ] {
+        let (height, width) = (3, 7);
+        let mut builder = device.builder()?;
+        let input = builder.input(Tensor::new([batch, height, width, channels], scalar)?)?;
+        let output = builder.transpose(&input, [0, 2, 1, 3])?;
+        let executable = builder.compile(&[output])?;
+        let count = (batch * height * width * channels) as usize;
+        let mut values = vec![vec![0.; count], vec![0.; count]];
+        for sign in [1., -1.] {
+            for (i, x) in values[0].iter_mut().enumerate() {
+                *x = sign * (i + 1) as f32;
+            }
+            host_run(&executable, &mut values, &[0], &[1])?;
+            for b in 0..batch {
+                for y in 0..height {
+                    for x in 0..width {
+                        let src = ((b * height + y) * width + x) * channels;
+                        let dst = ((b * width + x) * height + y) * channels;
+                        assert_eq!(
+                            &values[1][dst as usize..(dst + channels) as usize],
+                            &values[0][src as usize..(src + channels) as usize]
+                        );
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
