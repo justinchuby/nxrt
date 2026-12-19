@@ -19466,6 +19466,10 @@ fn strict_ml_tree_regression() -> anyhow::Result<()> {
     };
     let yes = softmax([-3.0, 0.0, -1.0]);
     let no = softmax([-5.0, 0.0, -5.0]);
+    let masked = |gap: f32| {
+        let probability = 1.0 / (1.0 + gap.exp());
+        [probability, 1.0 - probability, 0.0]
+    };
     for (aggregate, transform, expected) in [
         (
             "SUM",
@@ -19510,6 +19514,11 @@ fn strict_ml_tree_regression() -> anyhow::Result<()> {
                 .into(),
         ),
         ("SUM", "SOFTMAX", [yes, no, yes].concat()),
+        (
+            "SUM",
+            "SOFTMAX_ZERO",
+            [masked(3.0), masked(5.0), masked(3.0)].concat(),
+        ),
     ] {
         let mut graph = graph.clone();
         let mut tree = tree.clone();
@@ -19521,6 +19530,14 @@ fn strict_ml_tree_regression() -> anyhow::Result<()> {
             "post_transform".into(),
             Attribute::String(transform.as_bytes().to_vec()),
         );
+        if transform == "SOFTMAX_ZERO" {
+            tree.attributes
+                .insert("target_ids".into(), Attribute::Ints(vec![0, 0, 1]));
+            tree.attributes.insert(
+                "target_weights".into(),
+                Attribute::Floats(vec![-2.0, -4.0, 1.0]),
+            );
+        }
         graph.insert_node(tree);
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))

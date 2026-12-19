@@ -1018,6 +1018,11 @@ preserve the order of multiple votes at each leaf. Regressors support `SUM`,
 count. Regressor base values and averaging use standard-domain operators
 and require an `ai.onnx` import of at least 13. Multi-target regressors
 with `LOGISTIC` or `SOFTMAX` apply it after aggregation and base values.
+For Float32 score accumulation, legacy `SUM` regressors without base values
+can also convert `PROBIT` and multi-target `SOFTMAX_ZERO` when bounds over the
+leaf votes and Float32 roundoff prove that their score ranges avoid the
+legacy endpoint and near-zero ambiguities. `SOFTMAX_ZERO` additionally needs
+a guaranteed positive unmasked score in every row.
 Multiclass classifiers with multiple observed class IDs become `TreeEnsemble` and
 `ArgMax`, followed by `Gather` for INT64 labels or `LabelEncoder-4` for
 string labels. A nonzero classifier base value is admitted only if it can

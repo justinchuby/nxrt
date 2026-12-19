@@ -483,6 +483,162 @@ fn strict_ml_tree_leaf_votes_keep_order_and_average_original_trees() {
     }
 }
 
+fn legacy_regression_with_transform(
+    transform: &str,
+    targets: usize,
+    leaves: [&[(i64, f32)]; 2],
+) -> Graph {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([3, targets]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut tree = Node::new(NodeId(0), "TreeEnsembleRegressor", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0, 0, 0]),
+        ("nodes_nodeids", vec![0, 1, 2]),
+        ("nodes_featureids", vec![0, 0, 0]),
+        ("nodes_truenodeids", vec![1, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0]),
+        ("target_treeids", vec![0; leaves[0].len() + leaves[1].len()]),
+        (
+            "target_nodeids",
+            [vec![1; leaves[0].len()], vec![2; leaves[1].len()]].concat(),
+        ),
+        (
+            "target_ids",
+            leaves.into_iter().flatten().map(|vote| vote.0).collect(),
+        ),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(targets as i64));
+    tree.attributes.insert(
+        "post_transform".into(),
+        Attribute::String(transform.as_bytes().to_vec()),
+    );
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Strings(
+            ["BRANCH_LEQ", "LEAF", "LEAF"]
+                .map(|s| s.as_bytes().to_vec())
+                .into(),
+        ),
+    );
+    tree.attributes.insert(
+        "nodes_values".into(),
+        Attribute::Floats(vec![0.5, 0.0, 0.0]),
+    );
+    tree.attributes.insert(
+        "target_weights".into(),
+        Attribute::Floats(leaves.into_iter().flatten().map(|vote| vote.1).collect()),
+    );
+    graph.insert_node(tree);
+    graph
+}
+
+#[test]
+fn strict_ml_regressor_converts_probit_and_softmax_zero_for_proven_ranges() {
+    let input = Tensor::from_f32(&[3, 1], &[0.5, 0.75, f32::NAN]).unwrap();
+    let probit = legacy_regression_with_transform("PROBIT", 1, [&[(0, 0.25)], &[(0, 0.75)]]);
+    let softmax = legacy_regression_with_transform(
+        "SOFTMAX_ZERO",
+        3,
+        [&[(1, -2.0), (2, 1.0)], &[(1, -1.0), (2, 3.0)]],
+    );
+    let q = 0.674_574_2f32;
+    let first = 1.0 / (1.0 + 3.0f32.exp());
+    let second = 1.0 / (1.0 + 4.0f32.exp());
+    for (graph, mode, expected) in [
+        (probit, 4, vec![-q, q, -q]),
+        (
+            softmax,
+            3,
+            vec![
+                0.0,
+                first,
+                1.0 - first,
+                0.0,
+                second,
+                1.0 - second,
+                0.0,
+                first,
+                1.0 - first,
+            ],
+        ),
+    ] {
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let tree = session.graph().nodes().values().next().unwrap();
+        assert_eq!(tree.op_type, "TreeEnsemble");
+        assert_eq!(
+            tree.attr("post_transform").and_then(Attribute::as_int),
+            Some(mode)
+        );
+        let actual = session.run(&[("x", &input)]).unwrap()[0].to_vec_f32();
+        assert_eq!(actual.len(), expected.len());
+        for (got, want) in actual.into_iter().zip(expected) {
+            assert!(
+                (got - want).abs() <= 1e-6,
+                "mode {mode}: got {got}, want {want}"
+            );
+        }
+    }
+}
+
+#[test]
+fn strict_ml_regressor_declines_ambiguous_probit_and_softmax_zero_ranges() {
+    for (graph, expected) in [
+        (
+            legacy_regression_with_transform("PROBIT", 1, [&[(0, 0.0)], &[(0, 1.0)]]),
+            "not provably inside",
+        ),
+        (
+            legacy_regression_with_transform("PROBIT", 1, [&[(0, 1e-9)], &[(0, 0.25)]]),
+            "Float32 rounding",
+        ),
+        (
+            legacy_regression_with_transform(
+                "PROBIT",
+                1,
+                [
+                    &[(0, 16_777_216.0), (0, 0.5), (0, -16_777_216.0)],
+                    &[(0, 0.5)],
+                ],
+            ),
+            "Float32 rounding",
+        ),
+        (
+            legacy_regression_with_transform(
+                "SOFTMAX_ZERO",
+                2,
+                [&[(0, 5e-8), (1, 1.0)], &[(1, 2.0)]],
+            ),
+            "near-zero interval",
+        ),
+        (
+            legacy_regression_with_transform("SOFTMAX_ZERO", 2, [&[(0, -1000.0)], &[(0, -1001.0)]]),
+            "provably positive unmasked score",
+        ),
+    ] {
+        let err = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("opset_conversion", "strict")
+            .build()
+            .err()
+            .expect("unproven score profiles must be rejected");
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+}
+
 fn ml_tree_classifier_graph(classes: Attribute, class_ids: Vec<i64>, weights: Vec<f32>) -> Graph {
     let (label_attr, label_dtype, count) = match &classes {
         Attribute::Ints(values) => ("classlabels_int64s", DataType::Int64, values.len()),

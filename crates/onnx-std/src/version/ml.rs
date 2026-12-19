@@ -69,14 +69,16 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
         .filter(|&n| n > 0)
         .ok_or("TreeEnsembleRegressor conversion requires a positive n_targets")?;
     let precision = tree_precision(node, graph, *input)?;
-    let transform = match node.attr("post_transform") {
-        None => None,
+    let (native_transform, standard_transform, proof) = match node.attr("post_transform") {
+        None => (0, None, None),
         Some(transform) => match transform.as_str() {
-            Some("NONE") => None,
-            Some("SOFTMAX") if targets > 1 => Some(("Softmax", 1)),
-            Some("LOGISTIC") if targets > 1 => Some(("Sigmoid", 2)),
+            Some("NONE") => (0, None, None),
+            Some("SOFTMAX") if targets > 1 => (1, Some("Softmax"), None),
+            Some("LOGISTIC") if targets > 1 => (2, Some("Sigmoid"), None),
+            Some("SOFTMAX_ZERO") if targets > 1 => (3, None, Some(ScoreRangeProof::SoftmaxZero)),
+            Some("PROBIT") => (4, None, Some(ScoreRangeProof::Probit)),
             _ => return Err(
-                "TreeEnsembleRegressor conversion supports NONE and multi-target LOGISTIC or SOFTMAX; retain ML opset 3 for other legacy transform profiles".into(),
+                "TreeEnsembleRegressor conversion supports NONE, proven PROBIT, and multi-target LOGISTIC, SOFTMAX, or proven SOFTMAX_ZERO; retain ML opset 3 for other legacy transform profiles".into(),
             ),
         },
     };
@@ -95,7 +97,7 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
             }
         },
     };
-    if precision == TreePrecision::Float64 && (aggregate != 1 || transform.is_some()) {
+    if precision == TreePrecision::Float64 && (aggregate != 1 || native_transform != 0) {
         return Err("Float64 TreeEnsembleRegressor conversion supports SUM and AVERAGE without a post-transform; retain ML opset 3 for other legacy Double score profiles".into());
     }
     let base = if node.attr("base_values").is_some() || node.attr("base_values_as_tensor").is_some()
@@ -111,17 +113,24 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
     if (average || base.is_some()) && graph.opset_import("").is_none_or(|version| version < 13) {
         return Err("TreeEnsembleRegressor conversion with averaging or base values requires a standard ONNX import of at least 13 for Div or Add; upgrade the standard domain first".into());
     }
+    if proof.is_some() && (aggregate != 1 || average || base.is_some()) {
+        return Err("legacy PROBIT and SOFTMAX_ZERO conversion requires SUM without base values; retain ML opset 3 for other score pipelines".into());
+    }
     let mut encoded = tree_attributes(
         node,
         precision,
-        TreeScores::Regressor { targets, aggregate },
+        TreeScores::Regressor {
+            targets,
+            aggregate,
+            proof,
+        },
     )?;
     let score_ops = average || base.is_some();
     if !score_ops {
-        if let Some((_, mode)) = transform {
+        if native_transform != 0 {
             encoded
                 .attributes
-                .insert("post_transform".into(), Attribute::Int(mode));
+                .insert("post_transform".into(), Attribute::Int(native_transform));
         }
         if precision == TreePrecision::Float32 {
             let mut converted = graph.node_mut(node.id());
@@ -139,7 +148,7 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
         *output
     };
     let ensemble_output = if score_ops { intermediate() } else { score_end };
-    let transform = transform.filter(|_| score_ops);
+    let transform = standard_transform.filter(|_| score_ops);
     let raw_output = if transform.is_some() {
         intermediate()
     } else {
@@ -182,7 +191,7 @@ fn regressor_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult, 
         ));
         score = raw_output;
     }
-    if let Some((kind, _)) = transform {
+    if let Some(kind) = transform {
         let mut transform = Node::new(NodeId(0), kind, vec![Some(score)], vec![score_end]);
         if kind == "Softmax" {
             transform
@@ -367,6 +376,7 @@ enum TreeScores<'a> {
     Regressor {
         targets: i64,
         aggregate: i64,
+        proof: Option<ScoreRangeProof>,
     },
     Multiclass {
         classes: i64,
@@ -376,13 +386,21 @@ enum TreeScores<'a> {
     BinaryProbability,
 }
 
+#[derive(Clone, Copy)]
+enum ScoreRangeProof {
+    Probit,
+    SoftmaxZero,
+}
+
 fn tree_attributes(
     node: &Node,
     precision: TreePrecision,
     scores: TreeScores<'_>,
 ) -> Result<TreeEncoding, String> {
     let (prefix, target_count, aggregate) = match scores {
-        TreeScores::Regressor { targets, aggregate } => ("target", targets, aggregate),
+        TreeScores::Regressor {
+            targets, aggregate, ..
+        } => ("target", targets, aggregate),
         TreeScores::Multiclass { classes, .. } => ("class", classes, 1),
         TreeScores::BinaryProbability => ("class", 1, 1),
     };
@@ -610,6 +628,14 @@ fn tree_attributes(
     let capacity = expanded.filter(|&rows| rows <= limit).ok_or_else(|| {
         format!("{op} v5 vote replication exceeds the {limit}-row expansion limit; retain ML opset 3 or reduce the source ensemble")
     })?;
+    if let TreeScores::Regressor {
+        targets,
+        proof: Some(proof),
+        ..
+    } = scores
+    {
+        validate_score_ranges(&trees, &votes, targets, proof)?;
+    }
     let finite_max = if precision == TreePrecision::Float64 {
         f64::MAX
     } else {
@@ -706,6 +732,121 @@ fn tree_attributes(
         attributes,
         original_trees: trees.len(),
     })
+}
+
+#[derive(Clone, Copy, Default)]
+struct ScoreBounds {
+    lower: f64,
+    upper: f64,
+    magnitude: f64,
+    additions: usize,
+}
+
+fn validate_score_ranges(
+    trees: &BTreeMap<i64, Vec<usize>>,
+    votes: &[Vec<(i64, f64)>],
+    targets: i64,
+    proof: ScoreRangeProof,
+) -> Result<(), String> {
+    let mut forest = HashMap::<i64, ScoreBounds>::new();
+    let mut tree = HashMap::<i64, (ScoreBounds, usize)>::new();
+    let mut leaf = HashMap::<i64, (f64, f64, usize)>::new();
+    for rows in trees.values() {
+        tree.clear();
+        let mut leaves = 0;
+        for &row in rows.iter().filter(|&&row| !votes[row].is_empty()) {
+            leaves += 1;
+            leaf.clear();
+            for &(target, weight) in &votes[row] {
+                if !weight.is_finite() {
+                    return Err("legacy score range cannot be proved with nonfinite weights; retain ML opset 3".into());
+                }
+                if weight != 0.0 {
+                    let (sum, mag, additions) = leaf.entry(target).or_default();
+                    *sum += weight;
+                    *mag += weight.abs();
+                    *additions += 1;
+                }
+            }
+            for (&target, &(sum, magnitude, additions)) in &leaf {
+                tree.entry(target)
+                    .and_modify(|(bounds, count)| {
+                        bounds.lower = bounds.lower.min(sum);
+                        bounds.upper = bounds.upper.max(sum);
+                        bounds.magnitude = bounds.magnitude.max(magnitude);
+                        bounds.additions = bounds.additions.max(additions);
+                        *count += 1;
+                    })
+                    .or_insert((
+                        ScoreBounds {
+                            lower: sum,
+                            upper: sum,
+                            magnitude,
+                            additions,
+                        },
+                        1,
+                    ));
+            }
+        }
+        for (&target, &(bounds, count)) in &tree {
+            let total = forest.entry(target).or_default();
+            total.lower += if count == leaves {
+                bounds.lower
+            } else {
+                bounds.lower.min(0.0)
+            };
+            total.upper += if count == leaves {
+                bounds.upper
+            } else {
+                bounds.upper.max(0.0)
+            };
+            total.magnitude += bounds.magnitude;
+            total.additions += bounds.additions;
+        }
+    }
+    let mut definitely_positive = false;
+    for (target, bounds) in &forest {
+        // Bound Float32 roundoff even if a legacy evaluator merges per-tree
+        // partial sums instead of accumulating individual votes in order.
+        let error = 2.0 * bounds.additions as f64 * f64::from(f32::EPSILON);
+        let margin = bounds.magnitude * error / (1.0 - error);
+        if error >= 1.0 || bounds.magnitude + margin > f64::from(f32::MAX) {
+            return Err(format!(
+                "target {target} can overflow legacy Float32 scores; retain ML opset 3"
+            ));
+        }
+        let low = bounds.lower - margin;
+        let high = bounds.upper + margin;
+        match proof {
+            ScoreRangeProof::Probit => {
+                let argument = |p: f64| 2.0 * p as f32 - 1.0;
+                if argument(low) <= -1.0 || argument(high) >= 1.0 {
+                    return Err(format!(
+                        "legacy PROBIT target {target} is not provably inside (0, 1) after Float32 rounding; retain ML opset 3"
+                    ));
+                }
+            }
+            ScoreRangeProof::SoftmaxZero => {
+                let cutoff = f64::from(1e-7f32);
+                if low > cutoff {
+                    definitely_positive = true;
+                } else if high >= -cutoff {
+                    return Err(format!(
+                        "legacy SOFTMAX_ZERO target {target} can enter the near-zero interval; retain ML opset 3"
+                    ));
+                }
+            }
+        }
+    }
+    match proof {
+        ScoreRangeProof::Probit if i64::try_from(forest.len()).ok() != Some(targets) => {
+            Err("legacy PROBIT can leave a target at zero without votes; retain ML opset 3".into())
+        }
+        ScoreRangeProof::SoftmaxZero if !definitely_positive => {
+            Err("legacy SOFTMAX_ZERO needs a provably positive unmasked score in every row; retain ML opset 3 for all-masked or underflow-prone rows".into())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn validate_class_base_order(
