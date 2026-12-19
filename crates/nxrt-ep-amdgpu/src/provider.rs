@@ -22,7 +22,7 @@ use crate::matmul::{self, MatMul};
 use crate::migraphx::Migraphx;
 use crate::ml_feature_extractor;
 use crate::ml_feature_vectorizer;
-use crate::ml_linear_regressor;
+use crate::ml_linear;
 use crate::ml_one_hot;
 use crate::ml_preprocess;
 use crate::pointwise;
@@ -52,7 +52,7 @@ pub struct AmdGpuExecutionProvider {
     one_hot_module: OnceLock<Result<Arc<HipKernel>>>,
     feature_extractor_module: OnceLock<Result<Arc<HipKernel>>>,
     feature_vectorizer_module: OnceLock<Result<Arc<HipKernel>>>,
-    linear_regressor_module: OnceLock<Result<Arc<HipKernel>>>,
+    ml_linear_module: OnceLock<Result<Arc<HipKernel>>>,
     ml_preprocess_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_phase_module: OnceLock<Result<Arc<HipKernel>>>,
     tree_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -88,7 +88,7 @@ impl AmdGpuExecutionProvider {
             one_hot_module: OnceLock::new(),
             feature_extractor_module: OnceLock::new(),
             feature_vectorizer_module: OnceLock::new(),
-            linear_regressor_module: OnceLock::new(),
+            ml_linear_module: OnceLock::new(),
             ml_preprocess_module: OnceLock::new(),
             rotary_phase_module: OnceLock::new(),
             tree_module: OnceLock::new(),
@@ -268,15 +268,16 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
-        if linear_spec::matches_regressor(node) {
+        if linear_spec::matches(node) {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
-                    "AMD GPU LinearRegressor compiler is unavailable: {error}"
+                    "AMD GPU {} compiler is unavailable: {error}",
+                    node.op_type
                 ));
             }
-            return match linear_spec::RegressionProgram::parse(node, opset)
+            return match linear_spec::LinearProgram::parse(node, opset)
                 .and_then(|program| program.geometry()?.admit(shapes, input_dtypes))
-                .and_then(|()| linear_spec::RegressionGeometry::check_layouts(shapes, layouts))
+                .and_then(|()| linear_spec::LinearGeometry::check_layouts(node, shapes, layouts))
             {
                 Ok(()) => dense_output_match(1),
                 Err(error) => KernelMatch::unsupported(error.to_string()),
@@ -519,8 +520,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             ml_features::check_extractor(node, opset)?;
         } else if ml_features::matches_vectorizer(node) {
             ml_features::read_vectorizer(node, opset)?;
-        } else if linear_spec::matches_regressor(node) {
-            linear_spec::RegressionProgram::parse(node, opset)?.geometry()?;
+        } else if linear_spec::matches(node) {
+            linear_spec::LinearProgram::parse(node, opset)?.geometry()?;
         } else if tree_ensemble::matches(node) {
             tree_ensemble::parse(node, opset)?;
         } else if nxrt_ep_ops::ml_preprocess::matches(node, opset) {
@@ -541,14 +542,10 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
-        if linear_spec::matches_regressor(node) {
-            return Ok(Box::new(ml_linear_regressor::Regression::new(
-                linear_spec::RegressionProgram::parse(node, opset)?,
-                self.hip_kernel(
-                    &self.linear_regressor_module,
-                    &ml_linear_regressor::SOURCE,
-                    c"ml_linear_regressor",
-                )?,
+        if linear_spec::matches(node) {
+            return Ok(Box::new(ml_linear::Linear::new(
+                linear_spec::LinearProgram::parse(node, opset)?,
+                self.hip_kernel(&self.ml_linear_module, &ml_linear::SOURCE, c"ml_linear")?,
                 self.hip.clone(),
                 self.device,
             )?));

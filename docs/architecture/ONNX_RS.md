@@ -1097,6 +1097,11 @@ apply score transforms before writing Float32 output. `SOFTMAX` and
 `SOFTMAX_ZERO` use up to 16 KiB of shared storage per block for a row of
 double-precision scores (at most 2048 targets). Other transforms do not need
 a row workspace.
+CUDA and ROCm also execute `LinearClassifier` with exact Int64 labels and
+Float32 projection on the same feature types. They pick labels from the raw
+scores before post-transform, use the same bound for normalized multiclass
+scores, and keep the legacy single-margin binary score layout. Managed string
+labels require a provider with string support.
 Native CPU `SVMRegressor` covers the same numeric input types, direct linear
 projection, and support vectors with `LINEAR`, `POLY`, `RBF`, or `SIGMOID`
 kernels. Float64 features retain double precision through the margin. A

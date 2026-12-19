@@ -1,152 +1,213 @@
-//! Shared CUDA/HIP regression program and launch geometry.
+//! Shared CUDA/HIP linear projection program and launch geometry.
 
 use nxrt_ep_api::{Result, TensorMut, TensorView};
 use nxrt_ir::{DataType, DeviceId, Node, Shape, TensorLayout};
 
-use super::{DTYPES, Transform, invalid, regressor};
+use super::{DTYPES, Layout, ScoreRows, Transform, classifier, invalid, regressor};
 
-pub const REGRESSION_SOURCE: &str = concat!(
-    include_str!("regression_start.h"),
+pub const SOURCE: &str = concat!(
+    include_str!("cuda_hip_start.h"),
     "\n",
     include_str!("../score_transform/probit.h"),
     "\n",
     include_str!("../score_transform/softmax.h"),
     "\n",
-    include_str!("regression_dispatch.h"),
+    include_str!("cuda_hip_dispatch.h"),
 );
 pub const THREADS: u32 = 128;
 const SCORE_WORKSPACE_BYTES: usize = 16 * 1024;
-const OP: &str = regressor::OP;
 
-pub fn matches_regressor(node: &Node) -> bool {
-    node.domain() == regressor::DOMAIN && node.op_type == OP
+pub fn matches(node: &Node) -> bool {
+    node.domain() == regressor::DOMAIN
+        && matches!(node.op_type.as_str(), regressor::OP | classifier::OP)
 }
 
-pub struct RegressionProgram<'a> {
-    attributes: regressor::Attributes<'a>,
+pub struct LinearProgram<'a> {
+    layout: Layout,
+    weights: &'a [f32],
+    biases: Option<&'a [f32]>,
+    labels: Option<&'a [i64]>,
 }
 
 #[derive(Clone, Copy)]
-pub struct RegressionGeometry {
-    features: usize,
-    targets: usize,
-    transform: Transform,
+pub struct LinearGeometry {
+    layout: Layout,
     shared_bytes: u32,
 }
 
-pub struct RegressionDispatch {
+pub struct LinearDispatch {
     pub rows: u64,
     pub features: u64,
-    pub targets: u64,
+    pub scored: u64,
+    pub columns: u64,
     pub dtype: u32,
     pub transform: u32,
     pub blocks: u32,
     pub shared_bytes: u32,
 }
 
-impl<'a> RegressionProgram<'a> {
+impl<'a> LinearProgram<'a> {
     pub fn parse(node: &'a Node, opset: u64) -> Result<Self> {
-        if !(1..=5).contains(&opset) || !node.overload.is_empty() {
+        let op = node.op_type.as_str();
+        if !matches(node) || !(1..=5).contains(&opset) || !node.overload.is_empty() {
             return Err(invalid(
-                OP,
+                op,
                 format_args!(
-                    "use the standard ML LinearRegressor schema under import 1 through 5, got {opset}"
+                    "use the standard ML LinearRegressor or LinearClassifier schema under import 1 through 5, got {opset}"
                 ),
             ));
         }
-        let attributes =
-            regressor::Attributes::parse(node).map_err(|detail| invalid(OP, detail))?;
-        Ok(Self { attributes })
+        if op == classifier::OP {
+            let attrs =
+                classifier::Attributes::parse(node).map_err(|detail| invalid(op, detail))?;
+            let classifier::Labels::Ints(labels) = attrs.labels else {
+                return Err(invalid(
+                    op,
+                    "device execution requires Int64 labels; select a provider supporting managed strings for string labels",
+                ));
+            };
+            Ok(Self {
+                layout: Layout::classifier(&attrs)?,
+                weights: attrs.coefficients,
+                biases: attrs.intercepts,
+                labels: Some(labels),
+            })
+        } else {
+            let attrs = regressor::Attributes::parse(node).map_err(|detail| invalid(op, detail))?;
+            Ok(Self {
+                layout: Layout {
+                    op: regressor::OP,
+                    scored: ScoreRows::Fixed {
+                        features: attrs.features,
+                        count: attrs.targets,
+                    },
+                    classification_columns: None,
+                    transform: attrs.transform,
+                },
+                weights: attrs.coefficients,
+                biases: attrs.intercepts,
+                labels: None,
+            })
+        }
     }
 
-    pub fn geometry(&self) -> Result<RegressionGeometry> {
-        let attrs = &self.attributes;
-        let shared_bytes = if matches!(attrs.transform, Transform::Softmax | Transform::SoftmaxZero)
-        {
-            attrs.targets.checked_mul(size_of::<f64>())
+    fn max_scored_rows(&self) -> usize {
+        match self.layout.scored {
+            ScoreRows::Fixed { count, .. } => count,
+            ScoreRows::Binary { .. } => 2,
+        }
+    }
+
+    pub fn geometry(&self) -> Result<LinearGeometry> {
+        let scored = self.max_scored_rows();
+        let normalizes = matches!(
+            self.layout.transform,
+            Transform::Softmax | Transform::SoftmaxZero
+        );
+        let shared_bytes = if normalizes && (self.labels.is_none() || scored > 1) {
+            scored.checked_mul(size_of::<f64>())
                 .filter(|&bytes| bytes <= SCORE_WORKSPACE_BYTES)
-                .ok_or_else(|| invalid(OP, format_args!(
-                    "{} targets exceed the {SCORE_WORKSPACE_BYTES}-byte device workspace for score normalization; use fewer targets or select a compatible provider",
-                    attrs.targets
+                .ok_or_else(|| invalid(self.layout.op, format_args!(
+                    "{scored} scores exceed the {SCORE_WORKSPACE_BYTES}-byte device workspace for score normalization; use fewer score rows or select a compatible provider"
                 )))? as u32
         } else {
             0
         };
-        Ok(RegressionGeometry {
-            features: attrs.features,
-            targets: attrs.targets,
-            transform: attrs.transform,
+        Ok(LinearGeometry {
+            layout: self.layout,
             shared_bytes,
         })
     }
 
     pub fn parameter_bytes(&self) -> Result<Vec<u8>> {
-        let attrs = &self.attributes;
-        let bytes = attrs
-            .coefficients
+        let bytes = self
+            .weights
             .len()
-            .checked_add(attrs.targets)
+            .checked_add(self.max_scored_rows())
             .and_then(|words| words.checked_mul(size_of::<f32>()))
             .ok_or_else(|| {
                 invalid(
-                    OP,
-                    "weight and bias table size overflows; reduce feature or target count",
+                    self.layout.op,
+                    "weight and bias table size overflows; reduce feature or score count",
                 )
             })?;
         let mut table = Vec::new();
-        table.try_reserve_exact(bytes).map_err(|error| invalid(OP, format_args!(
-            "cannot reserve {bytes} weight and bias bytes; reduce feature or target count: {error}"
-        )))?;
-        table.extend(attrs.coefficients.iter().flat_map(|x| x.to_le_bytes()));
-        if let Some(intercepts) = attrs.intercepts {
-            table.extend(intercepts.iter().flat_map(|x| x.to_le_bytes()));
+        reserve(&mut table, bytes, self.layout.op)?;
+        table.extend(self.weights.iter().flat_map(|x| x.to_le_bytes()));
+        if let Some(biases) = self.biases {
+            table.extend(biases.iter().flat_map(|x| x.to_le_bytes()));
         } else {
             table.resize(bytes, 0);
         }
         Ok(table)
     }
+
+    pub fn label_bytes(&self) -> Result<Option<Vec<u8>>> {
+        let Some(labels) = self.labels else {
+            return Ok(None);
+        };
+        let bytes = labels.len().checked_mul(size_of::<i64>()).ok_or_else(|| {
+            invalid(
+                self.layout.op,
+                "label table size overflows; reduce class count",
+            )
+        })?;
+        let mut table = Vec::new();
+        reserve(&mut table, bytes, self.layout.op)?;
+        table.extend(labels.iter().flat_map(|x| x.to_le_bytes()));
+        Ok(Some(table))
+    }
 }
 
-impl RegressionGeometry {
+fn reserve(table: &mut Vec<u8>, bytes: usize, op: &str) -> Result<()> {
+    table.try_reserve_exact(bytes).map_err(|error| {
+        invalid(
+            op,
+            format_args!("cannot reserve {bytes} parameter bytes; reduce model size: {error}"),
+        )
+    })
+}
+
+impl LinearGeometry {
     pub fn admit(&self, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
+        let op = self.layout.op;
         let ([shape], [dtype]) = (shapes, dtypes) else {
             return Err(invalid(
-                OP,
+                op,
                 "bind one numeric tensor and its shape metadata",
             ));
         };
         if !DTYPES.contains(dtype) {
             return Err(invalid(
-                OP,
+                op,
                 format_args!("bind numeric input, got {dtype:?}"),
             ));
         }
-
         let ([features] | [_, features]) = shape.as_slice() else {
-            return Err(invalid(OP, "bind a [features] or [batch, features] tensor"));
+            return Err(invalid(op, "bind a [features] or [batch, features] tensor"));
         };
-        if let Some(features) = features.as_static()
-            && features != self.features
+        if let Some(features) = features.as_static() {
+            self.layout.scored(features)?;
+        } else if matches!(self.layout.scored, ScoreRows::Binary { .. })
+            && matches!(self.layout.transform, Transform::Probit)
         {
             return Err(invalid(
-                OP,
-                format_args!(
-                    "input has {features} features; the model needs {}",
-                    self.features
-                ),
+                op,
+                "PROBIT requires two explicit binary score rows; bind a known feature width or provide two intercepts",
             ));
         }
         Ok(())
     }
 
-    pub fn check_layouts(shapes: &[Shape], layouts: &[TensorLayout]) -> Result<()> {
+    pub fn check_layouts(node: &Node, shapes: &[Shape], layouts: &[TensorLayout]) -> Result<()> {
+        let op = node.op_type.as_str();
         let ([shape], [layout]) = (shapes, layouts) else {
-            return Err(invalid(OP, "bind one input with tensor layout metadata"));
+            return Err(invalid(op, "bind one input with tensor layout metadata"));
         };
         if layout.strides.is_some()
             && !nxrt_ir::as_static_shape(shape).is_some_and(|shape| layout.is_contiguous(&shape))
         {
-            return Err(invalid(OP, "materialize strided input before binding"));
+            return Err(invalid(op, "materialize strided input before binding"));
         }
         Ok(())
     }
@@ -154,48 +215,87 @@ impl RegressionGeometry {
     pub fn dispatch(
         &self,
         input: &TensorView<'_>,
-        output: &mut TensorMut<'_>,
+        outputs: &mut [TensorMut<'_>],
         device: DeviceId,
-    ) -> Result<RegressionDispatch> {
+    ) -> Result<LinearDispatch> {
+        let op = self.layout.op;
         let (rows, features) = match *input.shape {
             [features] => (1, features),
             [rows, features] => (rows, features),
-            _ => return Err(invalid(OP, "bind a [features] or [batch, features] tensor")),
+            _ => return Err(invalid(op, "bind a [features] or [batch, features] tensor")),
         };
-        if !DTYPES.contains(&input.dtype)
-            || features != self.features
-            || output.shape != [rows, self.targets]
-        {
+        if !DTYPES.contains(&input.dtype) {
             return Err(invalid(
-                OP,
-                format_args!(
-                    "bind numeric input with {} features and a Float32 [{rows}, {}] output",
-                    self.features, self.targets
-                ),
+                op,
+                format_args!("bind numeric input, got {:?}", input.dtype),
+            ));
+        }
+        let scored = self.layout.scored(features)?;
+        let columns = self.layout.classification_columns.unwrap_or(scored);
+        let (label_output, scores) = match (self.layout.classification_columns, outputs) {
+            (None, [scores]) => (None, scores),
+            (Some(_), [labels, scores]) if labels.shape == [rows] => (Some(labels), scores),
+            _ => {
+                return Err(invalid(
+                    op,
+                    "bind Float32 scores and, for a classifier, Int64 labels shaped [batch]",
+                ));
+            }
+        };
+        if scores.shape != [rows, columns] {
+            return Err(invalid(
+                op,
+                format_args!("bind Float32 scores of shape [{rows}, {columns}]"),
             ));
         }
         crate::dense_device::validate_bindings(
-            OP,
+            op,
             input,
-            output,
+            scores,
             device,
             input.dtype,
             DataType::Float32,
         )?;
-        let blocks = if self.shared_bytes == 0 {
-            output.numel().div_ceil(THREADS as usize)
+        if let Some(labels) = label_output {
+            crate::dense_device::validate_bindings(
+                op,
+                input,
+                labels,
+                device,
+                input.dtype,
+                DataType::Int64,
+            )?;
+            let a = labels.data_ptr_mut::<u8>().addr();
+            let b = scores.data_ptr_mut::<u8>().addr();
+            if rows != 0
+                && (if a <= b {
+                    b - a < labels.byte_size()
+                } else {
+                    a - b < scores.byte_size()
+                })
+            {
+                return Err(invalid(op, "bind disjoint label and score output buffers"));
+            }
+        }
+        let binary = self.layout.classification_columns.is_some() && scored == 1;
+        let shared_bytes = if binary { 0 } else { self.shared_bytes };
+        let blocks = if binary {
+            rows.div_ceil(THREADS as usize)
+        } else if shared_bytes == 0 && self.layout.classification_columns.is_none() {
+            scores.numel().div_ceil(THREADS as usize)
         } else {
             rows
         }
         .min(65_535) as u32;
-        Ok(RegressionDispatch {
+        Ok(LinearDispatch {
             rows: rows as u64,
             features: features as u64,
-            targets: self.targets as u64,
+            scored: scored as u64,
+            columns: columns as u64,
             dtype: input.dtype.to_onnx() as u32,
-            transform: self.transform as u32,
+            transform: self.layout.transform as u32,
             blocks,
-            shared_bytes: self.shared_bytes,
+            shared_bytes,
         })
     }
 }
@@ -203,11 +303,16 @@ impl RegressionGeometry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nxrt_ir::{Attribute, NodeId, ValueId};
+    use nxrt_ir::{Attribute, NodeId, ValueId, static_shape};
 
     #[test]
     fn regression_workspace_limit_applies_only_to_row_normalization() {
-        let mut node = Node::new(NodeId(0), OP, vec![Some(ValueId(0))], vec![ValueId(1)]);
+        let mut node = Node::new(
+            NodeId(0),
+            regressor::OP,
+            vec![Some(ValueId(0))],
+            vec![ValueId(1)],
+        );
         node.set_domain(regressor::DOMAIN);
         node.attributes
             .insert("coefficients".into(), Attribute::Floats(vec![]));
@@ -216,7 +321,7 @@ mod tests {
         for targets in [2048, 2049] {
             node.attributes
                 .insert("targets".into(), Attribute::Int(targets));
-            let result = RegressionProgram::parse(&node, 5).unwrap().geometry();
+            let result = LinearProgram::parse(&node, 5).unwrap().geometry();
             if targets == 2048 {
                 assert_eq!(result.unwrap().shared_bytes as usize, SCORE_WORKSPACE_BYTES);
             } else {
@@ -232,12 +337,46 @@ mod tests {
         node.attributes
             .insert("post_transform".into(), Attribute::String("PROBIT".into()));
         assert_eq!(
-            RegressionProgram::parse(&node, 5)
+            LinearProgram::parse(&node, 5)
                 .unwrap()
                 .geometry()
                 .unwrap()
                 .shared_bytes,
             0
         );
+    }
+
+    #[test]
+    fn device_binary_projection_handles_both_weight_layouts_and_validates_probit() {
+        let mut node = Node::new(
+            NodeId(0),
+            classifier::OP,
+            vec![Some(ValueId(0))],
+            vec![ValueId(1), ValueId(2)],
+        );
+        node.set_domain(classifier::DOMAIN);
+        node.attributes
+            .insert("coefficients".into(), Attribute::Floats(vec![1.0, -1.0]));
+        node.attributes.insert(
+            "classlabels_ints".into(),
+            Attribute::Ints(vec![i64::MAX, i64::MIN]),
+        );
+        node.attributes
+            .insert("post_transform".into(), Attribute::String("PROBIT".into()));
+        let program = LinearProgram::parse(&node, 5).unwrap();
+        assert_eq!(
+            program.parameter_bytes().unwrap().len(),
+            size_of::<[f32; 4]>()
+        );
+        let geometry = program.geometry().unwrap();
+        assert!(
+            geometry
+                .admit(&[static_shape([1, 1])], &[DataType::Float32])
+                .is_ok()
+        );
+        let error = geometry
+            .admit(&[static_shape([1, 2])], &[DataType::Float32])
+            .unwrap_err();
+        assert!(error.to_string().contains("one-margin PROBIT"), "{error}");
     }
 }

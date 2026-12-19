@@ -835,7 +835,10 @@ impl ExecutionProvider for CudaExecutionProvider {
                 }
                 (
                     "ai.onnx.ml",
-                    "ArrayFeatureExtractor" | "FeatureVectorizer" | "LinearRegressor",
+                    "ArrayFeatureExtractor"
+                    | "FeatureVectorizer"
+                    | "LinearRegressor"
+                    | "LinearClassifier",
                 ) => Some(vec![TensorLayout::contiguous(); op.inputs().len()]),
                 _ => None,
             },

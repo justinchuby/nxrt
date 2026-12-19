@@ -1,28 +1,30 @@
 use std::{
     ffi::c_void,
+    ptr,
     sync::{Arc, LazyLock},
 };
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use nxrt_ep_ops::ml_linear::device::{
-    REGRESSION_SOURCE, RegressionGeometry, RegressionProgram, THREADS,
+    LinearGeometry, LinearProgram, SOURCE as DEVICE_SOURCE, THREADS,
 };
 use nxrt_ir::DeviceId;
 
 use crate::hip::{HipDevice, HipKernel, ImmutableAllocation, ptr_arg};
 
-pub(crate) static SOURCE: LazyLock<String> = LazyLock::new(|| format!("{REGRESSION_SOURCE}\0"));
+pub(crate) static SOURCE: LazyLock<String> = LazyLock::new(|| format!("{DEVICE_SOURCE}\0"));
 
-pub(crate) struct Regression {
+pub(crate) struct Linear {
     kernel: Arc<HipKernel>,
     table: ImmutableAllocation,
-    geometry: RegressionGeometry,
+    labels: Option<ImmutableAllocation>,
+    geometry: LinearGeometry,
     device: DeviceId,
 }
 
-impl Regression {
+impl Linear {
     pub(crate) fn new(
-        program: RegressionProgram<'_>,
+        program: LinearProgram<'_>,
         kernel: Arc<HipKernel>,
         hip: Arc<HipDevice>,
         device: DeviceId,
@@ -30,27 +32,41 @@ impl Regression {
         Ok(Self {
             kernel,
             geometry: program.geometry()?,
-            table: ImmutableAllocation::upload(hip, &program.parameter_bytes()?)?,
+            table: ImmutableAllocation::upload(hip.clone(), &program.parameter_bytes()?)?,
+            labels: program
+                .label_bytes()?
+                .map(|bytes| ImmutableAllocation::upload(hip, &bytes))
+                .transpose()?,
             device,
         })
     }
 }
 
-impl Kernel for Regression {
+impl Kernel for Linear {
     fn uses_workspace(&self) -> bool {
         false
     }
 
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
-        let ([input], [output]) = (inputs, outputs) else {
+        let [input] = inputs else {
             return Err(EpError::KernelFailed(
-                "AMD GPU LinearRegressor: bind one input and output".into(),
+                "AMD GPU ML linear model: bind one numeric input".into(),
             ));
         };
-        let mut launch = self.geometry.dispatch(input, output, self.device)?;
+        let mut launch = self.geometry.dispatch(input, outputs, self.device)?;
         if launch.blocks == 0 {
             return Ok(());
         }
+        let (output, label_slot) = outputs
+            .split_last_mut()
+            .expect("checked linear output arity");
+        let mut label_output = label_slot
+            .first_mut()
+            .map_or(ptr::null_mut(), |view| view.data_ptr_mut::<c_void>());
+        let mut labels = self
+            .labels
+            .as_ref()
+            .map_or(ptr::null(), ImmutableAllocation::as_ptr);
         let mut src = input.data_ptr::<c_void>();
         let mut dst = output.data_ptr_mut::<c_void>();
         let mut weights = self.table.as_ptr();
@@ -58,9 +74,12 @@ impl Kernel for Regression {
             ptr_arg(&mut src),
             ptr_arg(&mut dst),
             ptr_arg(&mut weights),
+            ptr_arg(&mut label_output),
+            ptr_arg(&mut labels),
             ptr_arg(&mut launch.rows),
             ptr_arg(&mut launch.features),
-            ptr_arg(&mut launch.targets),
+            ptr_arg(&mut launch.scored),
+            ptr_arg(&mut launch.columns),
             ptr_arg(&mut launch.dtype),
             ptr_arg(&mut launch.transform),
         ];

@@ -32,6 +32,76 @@ use nxrt_loader::Model;
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn linear_classifier_ml5_cuda_selects_exact_labels_before_transforming_scores() {
+    let ep = common::require_cuda();
+    let output = common::run_cuda(
+        &ep,
+        "LinearClassifier",
+        "ai.onnx.ml",
+        5,
+        &[common::input(
+            DataType::Float64,
+            &[3, 1],
+            &[-1.0f64, 0.0, 1.0],
+        )],
+        &[(DataType::Int64, vec![3]), (DataType::Float32, vec![3, 2])],
+        &[
+            ("coefficients", Attribute::Floats(vec![1.0])),
+            (
+                "classlabels_ints",
+                Attribute::Ints(vec![i64::MIN, i64::MAX]),
+            ),
+            ("post_transform", Attribute::String("LOGISTIC".into())),
+        ],
+    );
+    assert_eq!(output[0], common::raw(&[i64::MIN, i64::MIN, i64::MAX]));
+    let binary: Vec<_> = output[1]
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect();
+    for (actual, expected) in
+        binary
+            .iter()
+            .zip([0.731_058_6, 0.268_941_4, 0.5, 0.5, 0.268_941_4, 0.731_058_6])
+    {
+        assert!((actual - expected).abs() <= 1e-6, "{binary:?}");
+    }
+
+    let classes = 129;
+    let mut weights = vec![0.0; classes];
+    weights[..2].copy_from_slice(&[-1000.0, -1001.0]);
+    let labels: Vec<_> = (0..classes).map(|i| i64::MAX - i as i64).collect();
+    let output = common::run_cuda(
+        &ep,
+        "LinearClassifier",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Float32, &[1], &[1.0f32])],
+        &[
+            (DataType::Int64, vec![1]),
+            (DataType::Float32, vec![1, classes]),
+        ],
+        &[
+            ("coefficients", Attribute::Floats(weights)),
+            ("classlabels_ints", Attribute::Ints(labels.clone())),
+            ("post_transform", Attribute::String("SOFTMAX_ZERO".into())),
+        ],
+    );
+    assert_eq!(output[0], common::raw(&[labels[2]]));
+    let scores: Vec<_> = output[1]
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect();
+    assert!((scores[0] - 0.731_058_6).abs() <= 1e-6);
+    assert!((scores[1] - 0.268_941_4).abs() <= 1e-6);
+    assert!(scores[2..].iter().all(|&score| score == 0.0));
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn linear_regressor_ml5_cuda_preserves_double_precision_and_normalizes_complete_rows() {
     let ep = common::require_cuda();
     let output = common::run_cuda(

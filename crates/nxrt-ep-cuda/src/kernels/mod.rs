@@ -78,7 +78,7 @@ mod grouped_matmul;
 pub mod label_encoder;
 mod ml_feature_extractor;
 mod ml_feature_vectorizer;
-mod ml_linear_regressor;
+mod ml_linear;
 mod ml_one_hot;
 mod ml_preprocess;
 mod status_flag;
@@ -636,7 +636,7 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
         ("LabelEncoder", "ai.onnx.ml") => label_encoder::DTYPES,
         ("OneHotEncoder", "ai.onnx.ml") => nxrt_ep_ops::one_hot_encoder::device::DTYPES,
         ("ArrayFeatureExtractor" | "FeatureVectorizer", "ai.onnx.ml") => nxrt_ep_ops::ml_features::VECTOR_DTYPES,
-        ("LinearRegressor", "ai.onnx.ml") => nxrt_ep_ops::ml_linear::DTYPES,
+        ("LinearRegressor" | "LinearClassifier", "ai.onnx.ml") => nxrt_ep_ops::ml_linear::DTYPES,
         ("Binarizer" | "Normalizer" | "Scaler" | "Imputer", "ai.onnx.ml") => nxrt_ep_ops::ml_preprocess::DTYPES,
         ("TreeEnsemble", "ai.onnx.ml") => &[DataType::Float32, DataType::Float64],
         ("NonMaxSuppression", "") => CUDA_NMS_DTYPES,
@@ -967,11 +967,13 @@ pub(crate) fn build_cuda_registry_for_contract(
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(ml_feature_vectorizer::VectorizeFactory(runtime.clone())),
     );
-    reg.register(
-        OpKey::new("LinearRegressor", "ai.onnx.ml", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(ml_linear_regressor::RegressionFactory(runtime.clone())),
-    );
+    for op in ["LinearRegressor", "LinearClassifier"] {
+        reg.register(
+            OpKey::new(op, "ai.onnx.ml", 1),
+            nxrt_ep_api::WorkspacePlanning::None,
+            Box::new(ml_linear::LinearFactory(runtime.clone())),
+        );
+    }
     reg.register(
         OpKey::new("TreeEnsemble", "ai.onnx.ml", 5),
         nxrt_ep_api::WorkspacePlanning::None,

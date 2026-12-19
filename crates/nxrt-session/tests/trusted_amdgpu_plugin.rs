@@ -140,6 +140,67 @@ fn standard_opset_conversion_routes_legacy_matmul_to_the_rocm_plugin()
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn ml_opset_conversion_routes_linear_classification_to_the_rocm_plugin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 1]));
+    let y = graph.create_named_value("y", DataType::Int64, static_shape([2]));
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([2, 3]));
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.add_output(z);
+    let mut node = Node::new(NodeId(0), "LinearClassifier", vec![Some(x)], vec![y, z]);
+    node.set_domain("ai.onnx.ml");
+    for (name, value) in [
+        (
+            "coefficients",
+            Attribute::Floats(vec![-1000.0, -1001.0, 0.0]),
+        ),
+        (
+            "classlabels_ints",
+            Attribute::Ints(vec![i64::MIN, i64::MAX, (1 << 53) + 1]),
+        ),
+        ("post_transform", Attribute::String("SOFTMAX_ZERO".into())),
+    ] {
+        node.attributes.insert(name.into(), value);
+    }
+    graph.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let artifact = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("compiled ROCm partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let x = Tensor::from_f32(&[2, 1], &[1.0, -1.0])?;
+    let outputs = session.run(&[("x", &x)])?;
+    assert_eq!(outputs[0].to_vec_i64(), [(1 << 53) + 1, i64::MAX]);
+    let scores = outputs[1].to_vec_f32();
+    for (actual, expected) in
+        scores
+            .iter()
+            .zip([0.731_058_6, 0.268_941_4, 0., 0.268_941_4, 0.731_058_6, 0.])
+    {
+        assert!((actual - expected).abs() < 1e-6, "{scores:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn ml_opset_conversion_routes_linear_regression_to_the_rocm_plugin()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = Graph::new();

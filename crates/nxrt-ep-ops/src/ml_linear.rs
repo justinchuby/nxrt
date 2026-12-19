@@ -59,6 +59,24 @@ struct Layout {
 }
 
 impl Layout {
+    fn classifier(attrs: &classifier::Attributes<'_>) -> Result<Self> {
+        let layout = Self {
+            op: classifier::OP,
+            scored: match (attrs.features, attrs.scored_classes) {
+                (Some(features), Some(count)) => ScoreRows::Fixed { features, count },
+                _ => ScoreRows::Binary {
+                    coefficients: attrs.coefficients.len(),
+                },
+            },
+            classification_columns: Some(attrs.classes()),
+            transform: attrs.transform,
+        };
+        if let ScoreRows::Fixed { count, .. } = layout.scored {
+            layout.validate_transform(count)?;
+        }
+        Ok(layout)
+    }
+
     fn validate_transform(self, scored: usize) -> Result<()> {
         if self.op == classifier::OP && scored == 1 && matches!(self.transform, Transform::Probit) {
             return Err(invalid(
@@ -143,22 +161,8 @@ impl<'a> Spec<'a> {
             let attrs = classifier::Attributes::parse(node)
                 .map_err(|detail| invalid(classifier::OP, detail))?;
             validate_labels(classifier::OP, attrs.labels)?;
-            let layout = Layout {
-                op: classifier::OP,
-                scored: match (attrs.features, attrs.scored_classes) {
-                    (Some(features), Some(count)) => ScoreRows::Fixed { features, count },
-                    _ => ScoreRows::Binary {
-                        coefficients: attrs.coefficients.len(),
-                    },
-                },
-                classification_columns: Some(attrs.classes()),
-                transform: attrs.transform,
-            };
-            if let ScoreRows::Fixed { count, .. } = layout.scored {
-                layout.validate_transform(count)?;
-            }
             Ok(Self {
-                layout,
+                layout: Layout::classifier(&attrs)?,
                 coefficients: attrs.coefficients,
                 intercepts: attrs.intercepts,
                 labels: Some(attrs.labels),
