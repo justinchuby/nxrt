@@ -465,6 +465,9 @@ pub(crate) fn cuda_optimization_passes(
     target: CudaRewriteTarget,
 ) -> Vec<Box<dyn OptimizationPass>> {
     let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
+        // Read half-precision projection weights in place before the constant
+        // folds could widen an inline copy of them.
+        Box::new(CudaHalfWeightMatMulFusion(target)),
         Box::new(nxrt_optimizer::quantized_grouped::QuantizedGroupedFusion),
         Box::new(nxrt_optimizer::affine_gather::AffineGatherFusion),
         Box::new(nxrt_optimizer::dequantize_packed_gather::DequantizePackedGatherFusion),
@@ -544,6 +547,202 @@ pub(crate) fn cuda_optimization_passes(
         passes.push(Box::new(CudaStorageAttentionFusion));
     }
     passes
+}
+
+/// Lower dense `pkg.gguf::MulMat(X, W)`, `MatMul(X, Transpose(Cast(W)))` and
+/// `Gemm(X, Cast(W), transB=1)` over a Float16/BFloat16 weight initializer
+/// `W[N, K]` to the CUDA-private
+/// `HalfWeightMatMul(X, W)`, which reads `W` in its stored precision instead
+/// of widening and transposing the whole weight on every step.
+struct CudaHalfWeightMatMulFusion(CudaRewriteTarget);
+
+impl OptimizationPass for CudaHalfWeightMatMulFusion {
+    fn name(&self) -> &str {
+        "CudaHalfWeightMatMulFusion"
+    }
+
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        // ORT admission has no schema for this private op.
+        if ctx.requires_serializable_graph() || !matches!(self.0, CudaRewriteTarget::Standalone) {
+            return Ok(());
+        }
+        let plans: Vec<_> = graph
+            .nodes()
+            .iter()
+            .filter_map(|(id, node)| half_weight_matmul_plan(graph, node).map(|plan| (id, plan)))
+            .collect();
+        if plans.is_empty() {
+            return Ok(());
+        }
+        let op = crate::kernels::half_weight_matmul::OP;
+        // Subgraph captures are not ordinary uses; keep captured producers.
+        let captured: std::collections::HashSet<ValueId> = graph
+            .captured_inputs_by_node()
+            .into_values()
+            .flatten()
+            .collect();
+        for (id, plan) in plans {
+            let mut replacement = Node::new(
+                NodeId(0),
+                op,
+                vec![Some(plan.x), Some(plan.weight)],
+                vec![plan.output],
+            );
+            replacement.name = graph.node(id).name.clone();
+            self.0.stamp(&mut replacement, op);
+            graph.replace_node(id, replacement);
+            // Drop the widening chain once nothing else reads it.
+            for (node, value) in plan.chain.into_iter().rev().flatten() {
+                if graph.try_node(node).is_some()
+                    && !graph.has_uses(value)
+                    && !captured.contains(&value)
+                    && !graph.outputs().contains(&value)
+                {
+                    graph.remove_node(node);
+                }
+            }
+        }
+        graph.ensure_opset_import(self.0.domain(), 1);
+        graph.validate().map_err(OptimizerError::from)
+    }
+}
+
+struct HalfWeightMatMulPlan {
+    x: ValueId,
+    weight: ValueId,
+    output: ValueId,
+    /// `(node, output)` of the Cast and, for `MatMul`, the Transpose.
+    chain: [Option<(NodeId, ValueId)>; 2],
+}
+
+fn half_weight_matmul_plan(graph: &Graph, node: &Node) -> Option<HalfWeightMatMulPlan> {
+    if node.has_runtime_artifact() {
+        return None;
+    }
+    let (x, rhs) = match node.inputs() {
+        [Some(x), Some(rhs)] => (x, rhs),
+        [Some(x), Some(rhs), None] if node.is_default_domain() && node.op_type == "Gemm" => {
+            (x, rhs)
+        }
+        _ => return None,
+    };
+    let [Some(output)] = node.outputs() else {
+        return None;
+    };
+    if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
+        // A verified half `MulMat` is the function body
+        // `MatMul(X, Transpose(Cast(W, Float32)))` over Float32 activations.
+        let Some(nxrt_ir::gguf_functions::VerifiedGgufOp::HalfMulMat(spec)) =
+            nxrt_ir::gguf_functions::parse_verified(node)
+        else {
+            return None;
+        };
+        let weight = half_weight_operand(graph, *x, *rhs, *output)?;
+        if spec.activation_dtype != DataType::Float32
+            || spec.output_dtype != DataType::Float32
+            || spec.weight_dtype != graph.value(weight).dtype()
+        {
+            return None;
+        }
+        return Some(HalfWeightMatMulPlan {
+            x: *x,
+            weight,
+            output: *output,
+            chain: [None, None],
+        });
+    }
+    if !node.is_default_domain() || !node.overload.is_empty() {
+        return None;
+    }
+    let producer = |value: ValueId| {
+        let id = graph.value(value).producer()?;
+        let node = graph.node(id);
+        (node.is_default_domain()
+            && node.overload.is_empty()
+            && !node.has_runtime_artifact()
+            && node.inputs().len() == 1
+            && node.outputs().len() == 1)
+            .then_some((id, node))
+    };
+    let (widened, transpose) = match node.op_type.as_str() {
+        "MatMul" if node.attributes.is_empty() => {
+            let (id, transpose) = producer(*rhs)?;
+            let swaps = match transpose.attr("perm") {
+                None => true,
+                Some(perm) => perm.as_ints() == Some(&[1, 0][..]),
+            };
+            if transpose.op_type != "Transpose" || !swaps {
+                return None;
+            }
+            (transpose.inputs()[0]?, Some((id, *rhs)))
+        }
+        "Gemm" => {
+            for (name, value) in &node.attributes {
+                let plain = match name.as_str() {
+                    "transB" => value.as_int() == Some(1),
+                    "transA" => value.as_int() == Some(0),
+                    "alpha" => value.as_float() == Some(1.0),
+                    // Without C the beta term is absent.
+                    "beta" => true,
+                    _ => false,
+                };
+                if !plain {
+                    return None;
+                }
+            }
+            if node.attr("transB").and_then(Attribute::as_int) != Some(1) {
+                return None;
+            }
+            (*rhs, None)
+        }
+        _ => return None,
+    };
+    let (cast_id, cast) = producer(widened)?;
+    if cast.op_type != "Cast"
+        || cast.attributes.len() != 1
+        || cast.attr("to").and_then(Attribute::as_int) != Some(DataType::Float32 as i64)
+    {
+        return None;
+    }
+    let weight = half_weight_operand(graph, *x, cast.inputs()[0]?, *output)?;
+    Some(HalfWeightMatMulPlan {
+        x: *x,
+        weight,
+        output: *output,
+        chain: [Some((cast_id, widened)), transpose],
+    })
+}
+
+/// `weight` when it is a rank-2 Float16/BFloat16 initializer multiplying a
+/// Float32 activation into a Float32 result.
+fn half_weight_operand(
+    graph: &Graph,
+    x: ValueId,
+    weight: ValueId,
+    output: ValueId,
+) -> Option<ValueId> {
+    let stored = graph.value(weight);
+    (stored.producer().is_none()
+        && graph.initializers().contains_key(&weight)
+        && crate::kernels::half_weight_matmul::supports_weight_dtype(stored.dtype())
+        // An empty contraction or projection keeps its standard lowering.
+        && stored
+            .tensor_shape()
+            .and_then(static_shape_dims)
+            .is_some_and(|dims| dims.len() == 2 && !dims.contains(&0))
+        && graph.value(x).dtype() == DataType::Float32
+        && graph.value(output).dtype() == DataType::Float32)
+        .then_some(weight)
+}
+
+fn static_shape_dims(shape: &nxrt_ir::Shape) -> Option<Vec<usize>> {
+    shape
+        .iter()
+        .map(|dim| match dim {
+            Dim::Static(n) => Some(*n),
+            _ => None,
+        })
+        .collect()
 }
 
 impl OptimizationPass for CudaSiluFusion {
@@ -10297,5 +10496,197 @@ mod tests {
                 "MatMulNBits consuming norm in bias slot 5 (not slot 0) must block fusion"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod half_weight_matmul_tests {
+    use super::*;
+    use crate::kernels::half_weight_matmul::OP;
+
+    /// `x[2, 4] (f32)` times a `[3, 4]` weight initializer of `dtype`.
+    fn graph_with(
+        dtype: DataType,
+        build: impl FnOnce(&mut Graph, ValueId, ValueId, ValueId),
+    ) -> Graph {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 17);
+        let x =
+            graph.create_named_value("x", DataType::Float32, vec![Dim::Static(2), Dim::Static(4)]);
+        graph.add_input(x);
+        let weight = graph.create_named_value("w", dtype, vec![Dim::Static(3), Dim::Static(4)]);
+        let bytes = vec![0u8; 12 * dtype.byte_size()];
+        graph.set_initializer(
+            weight,
+            WeightRef::Inline(TensorData::from_raw(dtype, vec![3, 4], bytes).into()),
+        );
+        let y =
+            graph.create_named_value("y", DataType::Float32, vec![Dim::Static(2), Dim::Static(3)]);
+        graph.add_output(y);
+        build(&mut graph, x, weight, y);
+        graph
+    }
+
+    fn cast_to_f32(graph: &mut Graph, weight: ValueId) -> ValueId {
+        let wide = graph.create_value(DataType::Float32, vec![Dim::Static(3), Dim::Static(4)]);
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(weight)], vec![wide]);
+        cast.attributes
+            .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+        graph.insert_node(cast);
+        wide
+    }
+
+    fn matmul_of_transposed_cast(
+        perm: Option<Vec<i64>>,
+    ) -> impl FnOnce(&mut Graph, ValueId, ValueId, ValueId) {
+        move |graph, x, weight, y| {
+            let wide = cast_to_f32(graph, weight);
+            let transposed =
+                graph.create_value(DataType::Float32, vec![Dim::Static(4), Dim::Static(3)]);
+            let mut transpose =
+                Node::new(NodeId(0), "Transpose", vec![Some(wide)], vec![transposed]);
+            if let Some(perm) = perm {
+                transpose
+                    .attributes
+                    .insert("perm".into(), Attribute::Ints(perm));
+            }
+            graph.insert_node(transpose);
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "MatMul",
+                vec![Some(x), Some(transposed)],
+                vec![y],
+            ));
+        }
+    }
+
+    fn lower(graph: &mut Graph) -> Vec<String> {
+        CudaHalfWeightMatMulFusion(CudaRewriteTarget::Standalone)
+            .run(graph, &PassContext::new())
+            .unwrap();
+        let mut ops: Vec<_> = graph.nodes().values().map(|n| n.op_type.clone()).collect();
+        ops.sort();
+        ops
+    }
+
+    #[test]
+    fn widened_transposed_half_weight_projections_read_the_stored_weight() {
+        for dtype in [DataType::BFloat16, DataType::Float16] {
+            let mut graph = graph_with(dtype, matmul_of_transposed_cast(Some(vec![1, 0])));
+            assert_eq!(
+                lower(&mut graph),
+                vec![OP.to_string()],
+                "{dtype:?} MatMul form"
+            );
+            let node = graph.nodes().values().next().unwrap();
+            assert!(StandaloneCudaRewrite::matches(node));
+
+            let mut gemm = graph_with(dtype, |graph, x, weight, y| {
+                let wide = cast_to_f32(graph, weight);
+                let mut node = Node::new(NodeId(0), "Gemm", vec![Some(x), Some(wide)], vec![y]);
+                node.attributes.insert("transB".into(), Attribute::Int(1));
+                graph.insert_node(node);
+            });
+            assert_eq!(
+                lower(&mut gemm),
+                vec![OP.to_string()],
+                "{dtype:?} Gemm form"
+            );
+        }
+        // Default Transpose perm reverses the two axes too.
+        let mut graph = graph_with(DataType::BFloat16, matmul_of_transposed_cast(None));
+        assert_eq!(lower(&mut graph), vec![OP.to_string()]);
+    }
+
+    #[test]
+    fn gemm_half_weight_fuses_empty_bias_slot_but_not_a_bound_bias() {
+        for has_bias in [false, true] {
+            let mut graph = graph_with(DataType::Float16, |graph, x, weight, y| {
+                let wide = cast_to_f32(graph, weight);
+                let bias = has_bias.then(|| {
+                    let bias =
+                        graph.create_named_value("bias", DataType::Float32, vec![Dim::Static(3)]);
+                    graph.add_input(bias);
+                    bias
+                });
+                let mut node =
+                    Node::new(NodeId(0), "Gemm", vec![Some(x), Some(wide), bias], vec![y]);
+                node.attributes.insert("transB".into(), Attribute::Int(1));
+                graph.insert_node(node);
+            });
+            if has_bias {
+                assert_eq!(lower(&mut graph), ["Cast", "Gemm"]);
+            } else {
+                assert_eq!(lower(&mut graph), [OP]);
+                let node = graph.nodes().values().next().unwrap();
+                let [Some(_), Some(weight)] = node.inputs() else {
+                    panic!("expected activation and stored half weight");
+                };
+                assert!(graph.initializers().contains_key(weight));
+            }
+        }
+    }
+
+    fn half_mul_mat(dtype: DataType, verified: bool) -> Graph {
+        graph_with(dtype, |graph, x, weight, y| {
+            let spec = nxrt_ir::gguf_functions::HalfMulMat {
+                weight_dtype: dtype,
+                width: 3,
+                depth: 4,
+                activation_dtype: DataType::Float32,
+                output_dtype: DataType::Float32,
+            };
+            let function = spec.function().unwrap();
+            let mut node = Node::new(
+                NodeId(0),
+                nxrt_ir::gguf_functions::PACKED_MUL_MAT,
+                vec![Some(x), Some(weight)],
+                vec![y],
+            );
+            node.set_domain(nxrt_ir::gguf_functions::DOMAIN);
+            node.overload = function.overload.clone();
+            if verified {
+                let tag = nxrt_ir::gguf_functions::verify_tag(&function).unwrap();
+                node.set_verified_function_specialization(std::num::NonZeroU8::new(tag));
+            }
+            graph.insert_node(node);
+        })
+    }
+
+    #[test]
+    fn verified_half_mul_mat_reads_the_stored_weight() {
+        for dtype in [DataType::BFloat16, DataType::Float16] {
+            let mut graph = half_mul_mat(dtype, true);
+            assert_eq!(lower(&mut graph), vec![OP.to_string()], "{dtype:?}");
+        }
+        // Without a verified function specialization its body is unknown.
+        let mut unverified = half_mul_mat(DataType::BFloat16, false);
+        assert_eq!(lower(&mut unverified), vec!["MulMat".to_string()]);
+    }
+
+    #[test]
+    fn other_projections_are_left_unchanged() {
+        // Float32 weights already run on cuBLAS without a per-step widen.
+        let mut f32_weight = graph_with(
+            DataType::Float32,
+            matmul_of_transposed_cast(Some(vec![1, 0])),
+        );
+        assert_eq!(lower(&mut f32_weight), ["Cast", "MatMul", "Transpose"]);
+        // A non-swapping permutation is not `X · Wᵀ`.
+        let mut identity_perm = graph_with(
+            DataType::BFloat16,
+            matmul_of_transposed_cast(Some(vec![0, 1])),
+        );
+        assert_eq!(lower(&mut identity_perm), ["Cast", "MatMul", "Transpose"]);
+        // A scaled Gemm is not a plain projection.
+        let mut scaled = graph_with(DataType::BFloat16, |graph, x, weight, y| {
+            let wide = cast_to_f32(graph, weight);
+            let mut node = Node::new(NodeId(0), "Gemm", vec![Some(x), Some(wide)], vec![y]);
+            node.attributes.insert("transB".into(), Attribute::Int(1));
+            node.attributes
+                .insert("alpha".into(), Attribute::Float(0.5));
+            graph.insert_node(node);
+        });
+        assert_eq!(lower(&mut scaled), ["Cast", "Gemm"]);
     }
 }

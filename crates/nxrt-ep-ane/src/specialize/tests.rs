@@ -411,64 +411,67 @@ fn clip_only_embeds_finite_immutable_scalar_bounds() {
 
 #[test]
 fn packed_head_slices_preserve_order_and_reject_escaping_rank_five_outputs() {
-    use nxrt_ir::Attribute::{Int, Ints};
-    let mut g = Graph::new();
-    g.set_opset_import("", 29);
-    let x = g.create_value(DataType::Float32, static_shape([2, 7, 48]));
-    g.add_input(x);
-    let shape = weight(&mut g, DataType::Int64, &[5], &[2i64, 7, 2, 3, 8]);
-    let view = op(&mut g, "Reshape", &[x, shape], &[2, 7, 2, 3, 8], &[]);
-    let transposed = op(
-        &mut g,
-        "Transpose",
-        &[view],
-        &[2, 2, 3, 7, 8],
-        &[("perm", Ints(vec![2, 0, 3, 1, 4]))],
-    );
-    let sizes = weight(&mut g, DataType::Int64, &[2], &[1i64, 1]);
-    let outputs = [0, 1].map(|_| g.create_value(DataType::Float32, static_shape([1, 2, 3, 7, 8])));
-    let mut split = Node::new(
-        NodeId(0),
-        "Split",
-        vec![Some(transposed), Some(sizes)],
-        outputs.to_vec(),
-    );
-    split.attributes.insert("axis".into(), Int(0));
-    let id = g.insert_node(split);
-    let axes = weight(&mut g, DataType::Int64, &[1], &[0i64]);
-    for index in [1, 0] {
-        let y = op(
+    for (order, rows, cols) in [(vec![2, 0, 3, 1, 4], 7, 8), (vec![2, 0, 3, 4, 1], 8, 7)] {
+        use nxrt_ir::Attribute::{Int, Ints};
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([2, 7, 48]));
+        g.add_input(x);
+        let shape = weight(&mut g, DataType::Int64, &[5], &[2i64, 7, 2, 3, 8]);
+        let view = op(&mut g, "Reshape", &[x, shape], &[2, 7, 2, 3, 8], &[]);
+        let transposed = op(
             &mut g,
-            "Squeeze",
-            &[outputs[index], axes],
-            &[2, 3, 7, 8],
-            &[],
+            "Transpose",
+            &[view],
+            &[2, 2, 3, rows, cols],
+            &[("perm", Ints(order))],
         );
-        g.add_output(y);
-        let n = producer(&g, y, "Squeeze").unwrap();
-        assert!(
-            matches!(Region::detect(&g,n).unwrap(),Some(Region::ProjectionSlice{index:i,..}) if i==index)
+        let sizes = weight(&mut g, DataType::Int64, &[2], &[1i64, 1]);
+        let outputs =
+            [0, 1].map(|_| g.create_value(DataType::Float32, static_shape([1, 2, 3, rows, cols])));
+        let mut split = Node::new(
+            NodeId(0),
+            "Split",
+            vec![Some(transposed), Some(sizes)],
+            outputs.to_vec(),
         );
+        split.attributes.insert("axis".into(), Int(0));
+        let id = g.insert_node(split);
+        let axes = weight(&mut g, DataType::Int64, &[1], &[0i64]);
+        for index in [1, 0] {
+            let y = op(
+                &mut g,
+                "Squeeze",
+                &[outputs[index], axes],
+                &[2, 3, rows, cols],
+                &[],
+            );
+            g.add_output(y);
+            let n = producer(&g, y, "Squeeze").unwrap();
+            assert!(
+                matches!(Region::detect(&g,n).unwrap(),Some(Region::ProjectionSlice{index:i,..}) if i==index)
+            );
+        }
+        let p = build(&g).unwrap();
+        assert_eq!(p.outputs.len(), 2);
+        assert_eq!(
+            p.graph
+                .program(&p.outputs, &[Float32; 2])
+                .unwrap()
+                .feed_tensors()
+                .len(),
+            1
+        );
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("axis".into(), Int(1));
+        assert!(build(&g).is_err());
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("axis".into(), Int(0));
+        g.add_output(outputs[0]);
+        assert!(build(&g).is_err());
     }
-    let p = build(&g).unwrap();
-    assert_eq!(p.outputs.len(), 2);
-    assert_eq!(
-        p.graph
-            .program(&p.outputs, &[Float32; 2])
-            .unwrap()
-            .feed_tensors()
-            .len(),
-        1
-    );
-    g.node_mut(id)
-        .attributes_mut()
-        .insert("axis".into(), Int(1));
-    assert!(build(&g).is_err());
-    g.node_mut(id)
-        .attributes_mut()
-        .insert("axis".into(), Int(0));
-    g.add_output(outputs[0]);
-    assert!(build(&g).is_err());
 }
 
 #[test]
@@ -682,4 +685,96 @@ fn flattened_batch_norm_requires_immutable_statistics_through_identity() {
     build(&g).unwrap();
     g.add_input(var);
     assert!(build(&g).is_err());
+}
+
+#[test]
+fn unit_vector_fusion_requires_same_source_and_exact_l2_geometry() {
+    for (power, axis, same, valid) in [
+        (2f32, -1i64, true, true),
+        (3., -1, true, false),
+        (2., 1, true, false),
+        (2., -1, false, false),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let shape = [1, 4, 16];
+        let x = g.create_value(DataType::Float32, static_shape(shape));
+        g.add_input(x);
+        let a = op(&mut g, "Abs", &[x], &shape, &[]);
+        let exp = weight(&mut g, DataType::Float32, &[], &[power]);
+        let s = op(&mut g, "Pow", &[a, exp], &shape, &[]);
+        let axes = weight(&mut g, DataType::Int64, &[1], &[axis]);
+        let r = op(&mut g, "ReduceSum", &[s, axes], &[1, 4, 1], &[]);
+        let half = weight(&mut g, DataType::Float32, &[], &[0.5f32]);
+        let root = op(&mut g, "Pow", &[r, half], &[1, 4, 1], &[]);
+        let eps = weight(&mut g, DataType::Float32, &[], &[1e-12f32]);
+        let c = op(&mut g, "Clip", &[root, eps], &[1, 4, 1], &[]);
+        let target = weight(&mut g, DataType::Int64, &[3], &[1i64, 4, 16]);
+        let d = op(&mut g, "Expand", &[c, target], &shape, &[]);
+        let y = op(&mut g, "Div", &[if same { x } else { a }, d], &shape, &[]);
+        g.add_output(y);
+        assert_eq!(
+            matches!(
+                Region::detect(&g, producer(&g, y, "Div").unwrap()).unwrap(),
+                Some(Region::UnitVector(_))
+            ),
+            valid
+        );
+        assert_eq!(build(&g).is_ok(), valid);
+        g.add_input(eps);
+        assert!(build(&g).is_err());
+    }
+}
+
+#[test]
+fn stack_keeps_both_trigonometric_sources_live() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = [1, 2, 4, 8];
+    let x = g.create_value(DataType::Float32, static_shape(shape));
+    g.add_input(x);
+    let axis = weight(&mut g, DataType::Int64, &[1], &[-1i64]);
+    let pair = ["Sin", "Cos"].map(|kind| {
+        let trig = op(&mut g, kind, &[x], &shape, &[]);
+        op(&mut g, "Unsqueeze", &[trig, axis], &[1, 2, 4, 8, 1], &[])
+    });
+    let cat = op(
+        &mut g,
+        "Concat",
+        &pair,
+        &[1, 2, 4, 8, 2],
+        &[("axis", Attribute::Int(4))],
+    );
+    let flat = weight(&mut g, DataType::Int64, &[4], &[1i64, 2, 4, 16]);
+    let y = op(&mut g, "Reshape", &[cat, flat], &[1, 2, 4, 16], &[]);
+    g.add_output(y);
+    build(&g).unwrap();
+    g.add_output(pair[1]);
+    assert!(build(&g).is_err());
+}
+
+#[test]
+fn one_sided_clip_rank_expansion_and_tile_validate_constants() {
+    for (repeat, valid) in [(2i64, true), (0, false), (3, false)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([2, 1]));
+        g.add_input(x);
+        let lo = weight(&mut g, DataType::Float32, &[], &[-1f32]);
+        let hi = weight(&mut g, DataType::Float32, &[], &[0.5f32]);
+        let a = op(&mut g, "Clip", &[x, lo], &[2, 1], &[]);
+        let c = op(&mut g, "Clip", &[a, lo, hi], &[2, 1], &[]);
+        g.set_node_inputs(
+            g.value(c).producer().unwrap(),
+            vec![Some(a), None, Some(hi)],
+        );
+        let shape = weight(&mut g, DataType::Int64, &[3], &[2i64, 2, 1]);
+        let e = op(&mut g, "Expand", &[c, shape], &[2, 2, 1], &[]);
+        let reps = weight(&mut g, DataType::Int64, &[3], &[1i64, repeat, 3]);
+        let y = op(&mut g, "Tile", &[e, reps], &[2, 4, 3], &[]);
+        g.add_output(y);
+        assert_eq!(build(&g).is_ok(), valid);
+        g.add_input(hi);
+        assert!(build(&g).is_err());
+    }
 }
