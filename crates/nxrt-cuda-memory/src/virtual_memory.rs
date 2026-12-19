@@ -683,10 +683,14 @@ impl CudaVirtualBacking {
                     match pool.acquire_with_owned_limit(remaining, capacity.as_deref_mut()) {
                         Ok(acquired) => acquired,
                         Err(error) => {
-                            for checkout in checkouts.drain(..) {
-                                pool.rollback_checkout(checkout, false);
-                            }
-                            return Err(CommitFailure::clean(error));
+                            let mut failure = CommitFailure::clean(error);
+                            rollback_pooled_checkouts(
+                                pool,
+                                offsets,
+                                &checkouts,
+                                &mut failure.residual_unmapped,
+                            );
+                            return Err(failure);
                         }
                     };
                 checkouts.push(checkout);
@@ -701,16 +705,15 @@ impl CudaVirtualBacking {
                 if let Err(error) = Self::check("cuMemMap", unsafe {
                     cu::cuMemMap(address, granularity, 0, handle, 0)
                 }) {
-                    pool.rollback_checkout(checkout, false);
-                    for &remaining in &checkouts[index + 1..] {
-                        pool.rollback_checkout(remaining, false);
-                    }
-                    let residual_mapped = rollback_pooled_maps(reservation, pool, &mut mapped);
-                    return Err(CommitFailure {
-                        error,
-                        residual_mapped,
-                        residual_unmapped: Vec::new(),
-                    });
+                    let mut failure = CommitFailure::clean(error);
+                    rollback_pooled_checkouts(
+                        pool,
+                        &offsets[index..],
+                        &checkouts[index..],
+                        &mut failure.residual_unmapped,
+                    );
+                    rollback_pooled_maps(reservation, pool, &mut mapped, &mut failure);
+                    return Err(failure);
                 }
                 pool.note_mapped();
                 mapped.push((
@@ -725,15 +728,15 @@ impl CudaVirtualBacking {
                 if let Err(error) = Self::check("cuMemSetAccess", unsafe {
                     cu::cuMemSetAccess(address, granularity, &access, 1)
                 }) {
-                    for &remaining in &checkouts[index + 1..] {
-                        pool.rollback_checkout(remaining, false);
-                    }
-                    let residual_mapped = rollback_pooled_maps(reservation, pool, &mut mapped);
-                    return Err(CommitFailure {
-                        error,
-                        residual_mapped,
-                        residual_unmapped: Vec::new(),
-                    });
+                    let mut failure = CommitFailure::clean(error);
+                    rollback_pooled_checkouts(
+                        pool,
+                        &offsets[index + 1..],
+                        &checkouts[index + 1..],
+                        &mut failure.residual_unmapped,
+                    );
+                    rollback_pooled_maps(reservation, pool, &mut mapped, &mut failure);
+                    return Err(failure);
                 }
             }
             reservation
@@ -2110,21 +2113,26 @@ impl PhysicalHandlePool {
                 code: 0,
             })?
         };
-        let growth = match capacity.as_deref_mut() {
-            Some(capacity) => lease.grow_from_mapped_capacity(capacity, self.granularity as u64),
-            None => lease.grow(self.granularity as u64),
-        }
-        .map_err(|error| VirtualMemoryError::Delegated {
-            operation: "growing physical handle pool lease",
-            source: Box::new(error),
-        });
+        let growth = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match capacity.as_deref_mut() {
+                Some(capacity) => {
+                    lease.grow_from_mapped_capacity(capacity, self.granularity as u64)
+                }
+                None => lease.grow(self.granularity as u64),
+            }
+        }));
         {
             let mut state = self.lock();
             let pending = std::mem::take(&mut state.pending_lease_shrink);
-            lease.shrink(pending);
-            state.lease = Some(lease);
+            state.lease.insert(lease).shrink(pending);
         }
-        growth?;
+        match growth {
+            Ok(result) => result.map_err(|error| VirtualMemoryError::Delegated {
+                operation: "growing physical handle pool lease",
+                source: Box::new(error),
+            })?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
         drop(_checkout);
         let _operation = self
             .authority_gate
@@ -2155,10 +2163,13 @@ impl PhysicalHandlePool {
         ))
     }
 
-    fn rollback_checkout(&self, checkout: CheckedOutHandle, was_mapped: bool) {
+    // True means disposal could not be proved; this pool still owns the handle.
+    fn rollback_checkout(&self, checkout: CheckedOutHandle, was_mapped: bool) -> bool {
         if !checkout.created {
-            let _ = self.return_after_unmap(checkout.handle, was_mapped);
-            return;
+            return matches!(
+                self.return_after_unmap(checkout.handle, was_mapped),
+                HandleDisposition::Quarantined(_)
+            );
         }
         if was_mapped {
             self.counters
@@ -2178,12 +2189,14 @@ impl PhysicalHandlePool {
                 .total_owned_bytes
                 .fetch_sub(self.granularity as u64, Ordering::AcqRel);
             self.shrink_lease_or_defer(self.granularity as u64);
+            false
         } else {
             // The driver would not take the handle back. It was created here
             // and never escaped, but "cuMemRelease refused" is not the same as
             // "this handle is fine": physical ownership is unconfirmed, so it
             // is retained rather than offered to the next caller.
             self.quarantine_handle(checkout.handle);
+            true
         }
     }
 
@@ -2696,6 +2709,7 @@ pub struct CudaReservation {
     context: Arc<CudaContext>,
     pool: Option<Arc<PhysicalHandlePool>>,
     physical_lease: Option<MemoryLease>,
+    unknown_commit: bool,
     teardown_synchronizer: Option<TeardownSynchronizer>,
     /// Queue that owns this reservation's teardown, when one is installed.
     reservation_queue: Option<Weak<dyn DeferredReservationQueue>>,
@@ -2850,6 +2864,10 @@ impl CudaReservation {
         self.physical_lease = Some(lease);
     }
 
+    pub(crate) fn retain_unknown_commit(&mut self) {
+        self.unknown_commit = true;
+    }
+
     /// Move the address range, mapped and quarantined blocks, and physical
     /// lease out of the reservation and into the teardown ticket.
     fn take_teardown_ticket(&mut self) -> ReservationTeardownTicket {
@@ -2887,6 +2905,14 @@ impl Drop for CudaReservation {
     /// (leaked) rather than executed early — an address range whose ordering
     /// cannot be established must never be handed back to the driver.
     fn drop(&mut self) {
+        if self.unknown_commit {
+            eprintln!(
+                "cuda_ep: retaining CUDA reservation, context, and charges: a range commit \
+                 did not provide an exact mapping outcome; restart the CUDA context/process"
+            );
+            let _ = self.take_teardown_ticket().retain();
+            return;
+        }
         if let Some(queue_ref) = self.reservation_queue.clone() {
             let ticket = self.take_teardown_ticket();
             if ticket.is_empty() && ticket.mapped_blocks().is_empty() {
@@ -2976,6 +3002,7 @@ unsafe impl ReservationBacking for CudaVirtualBacking {
             context: Arc::clone(&self.context),
             pool: self.pool.clone(),
             physical_lease: None,
+            unknown_commit: false,
             block_pools: HashMap::new(),
             teardown_synchronizer: self.teardown_synchronizer.clone(),
             reservation_queue: self.reservation_queue.clone(),
@@ -3126,33 +3153,39 @@ unsafe impl ReservationBacking for CudaVirtualBacking {
     }
 }
 
-/// Undo the mappings a failed pooled commit made, reporting what would not
-/// come back.
-///
-/// A block whose unmap fails is pushed onto the reservation's live block list:
-/// it really is still mapped, and losing that record would let the reservation
-/// free its address range out from under a live mapping. It is also returned
-/// so the arena can poison the granule instead of believing it is free.
+fn rollback_pooled_checkouts(
+    pool: &PhysicalHandlePool,
+    offsets: &[usize],
+    checkouts: &[CheckedOutHandle],
+    retained: &mut Vec<MappedBlock>,
+) {
+    for (&offset, &checkout) in offsets.iter().zip(checkouts) {
+        if pool.rollback_checkout(checkout, false) {
+            retained.push(MappedBlock::new(offset, pool.granularity, checkout.handle));
+        }
+    }
+}
+
+/// Undo the mappings a failed pooled commit made. A block whose unmap fails
+/// stays in the reservation and is also reported so the arena can refuse reuse.
 fn rollback_pooled_maps(
     reservation: &mut CudaReservation,
     pool: &PhysicalHandlePool,
     mapped: &mut Vec<(MappedBlock, CheckedOutHandle)>,
-) -> Vec<MappedBlock> {
-    let mut residual = Vec::new();
+    failure: &mut CommitFailure,
+) {
     for (block, checkout) in mapped.drain(..).rev() {
         if unsafe { cu::cuMemUnmap(reservation.base + block.offset as u64, block.len) }
             != cu::CUresult::CUDA_SUCCESS
         {
             reservation.blocks.push(block);
-            residual.push(block);
+            failure.residual_mapped.push(block);
             continue;
         }
-        // The mapping is gone; the handle may still be unreturnable, in which
-        // case `rollback_checkout` quarantines it inside the pool.
-        pool.rollback_checkout(checkout, true);
+        if pool.rollback_checkout(checkout, true) {
+            failure.residual_unmapped.push(block);
+        }
     }
-    residual.sort_unstable_by_key(|block| block.offset);
-    residual
 }
 
 #[cfg(test)]
