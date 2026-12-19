@@ -1079,6 +1079,8 @@ Dynamic indices need a provider that can report bounds errors at runtime.
 CUDA and ROCm execute `FeatureVectorizer` on Float32, Float64, Int32, and
 Int64 inputs. As on CPU, each declared `inputdimensions` block is truncated or
 zero-padded independently before concatenation into a Float32 result.
+QNN lowers nonempty static Float32 or Int32 blocks on Adreno in user-provided
+precision mode, preserving the Float32 output without implicit FP16 conversion.
 Native CPU also executes ML opset-1 `CategoryMapper` in both Int64/String
 directions and `OneHotEncoder` on String, Int32, Int64, Float32, and Float64
 inputs. Numeric `OneHotEncoder` truncates in-range floats to Int64 category

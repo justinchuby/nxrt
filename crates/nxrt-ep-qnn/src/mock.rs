@@ -78,6 +78,10 @@ struct MockOpRecord {
     axis: u32,
     softmax_beta: f32,
     reduce_axes: Vec<u32>,
+    slice_ranges: Vec<i32>,
+    pad_amount: Vec<u32>,
+    pad_scheme: Option<u32>,
+    pad_value: f32,
     input_names: Vec<String>,
     output_names: Vec<String>,
 }
@@ -662,6 +666,10 @@ unsafe extern "C" fn mock_graph_add_node(
     let mut axis = 0;
     let mut softmax_beta = 1.0;
     let mut reduce_axes = Vec::new();
+    let mut slice_ranges = Vec::new();
+    let mut pad_amount = Vec::new();
+    let mut pad_scheme = None;
+    let mut pad_value = 0.0;
     if !v1.params.is_null() {
         for i in 0..v1.numOfParams as usize {
             let p = unsafe { *v1.params.add(i) };
@@ -680,7 +688,7 @@ unsafe extern "C" fn mock_graph_add_node(
                     && sc.dataType == QNN_DATATYPE_INT_32
                 {
                     axis = unsafe { sc.__bindgen_anon_1.int32Value } as u32;
-                } else if op_type == "Softmax"
+                } else if matches!(op_type.as_str(), "Softmax" | "Concat")
                     && pname == "axis"
                     && sc.dataType == QNN_DATATYPE_UINT_32
                 {
@@ -690,19 +698,36 @@ unsafe extern "C" fn mock_graph_add_node(
                     && sc.dataType == QNN_DATATYPE_FLOAT_32
                 {
                     softmax_beta = unsafe { sc.__bindgen_anon_1.floatValue };
+                } else if op_type == "Pad"
+                    && pname == "scheme"
+                    && sc.dataType == QNN_DATATYPE_UINT_32
+                {
+                    pad_scheme = Some(unsafe { sc.__bindgen_anon_1.uint32Value });
+                } else if op_type == "Pad"
+                    && pname == "pad_constant_value"
+                    && sc.dataType == QNN_DATATYPE_FLOAT_32
+                {
+                    pad_value = unsafe { sc.__bindgen_anon_1.floatValue };
                 }
-            } else if matches!(op_type.as_str(), "ReduceMax" | "ReduceSum")
-                && pname == "axes"
-                && p.paramType == QNN_PARAMTYPE_TENSOR
+            } else if p.paramType == QNN_PARAMTYPE_TENSOR
+                && matches!(
+                    (op_type.as_str(), pname.as_ref()),
+                    ("ReduceMax" | "ReduceSum", "axes")
+                        | ("Pad", "pad_amount")
+                        | ("StridedSlice", "ranges")
+                )
             {
                 let tensor = unsafe { p.__bindgen_anon_1.tensorParam };
                 if tensor.version != QNN_TENSOR_VERSION_1 {
                     return MOCK_ERR_INVALID_ARG;
                 }
                 let tensor = unsafe { tensor.__bindgen_anon_1.v1 };
-                if tensor.dataType != QNN_DATATYPE_UINT_32
-                    || tensor.memType != QNN_TENSORMEMTYPE_RAW
-                {
+                let expected_dtype = if pname == "ranges" {
+                    QNN_DATATYPE_INT_32
+                } else {
+                    QNN_DATATYPE_UINT_32
+                };
+                if tensor.dataType != expected_dtype || tensor.memType != QNN_TENSORMEMTYPE_RAW {
                     return MOCK_ERR_INVALID_ARG;
                 }
                 let buf = unsafe { tensor.__bindgen_anon_1.clientBuf };
@@ -712,10 +737,15 @@ unsafe extern "C" fn mock_graph_add_node(
                 }
                 // SAFETY: QNN borrows the static parameter storage for this callback.
                 let bytes = unsafe { std::slice::from_raw_parts(buf.data.cast::<u8>(), len) };
-                reduce_axes = bytes
+                let words = bytes
                     .chunks_exact(4)
-                    .map(|x| u32::from_le_bytes(x.try_into().unwrap()))
-                    .collect();
+                    .map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+                match pname.as_ref() {
+                    "axes" => reduce_axes = words.collect(),
+                    "pad_amount" => pad_amount = words.collect(),
+                    "ranges" => slice_ranges = words.map(|w| w as i32).collect(),
+                    _ => return MOCK_ERR_INVALID_ARG,
+                }
             }
         }
     }
@@ -751,6 +781,10 @@ unsafe extern "C" fn mock_graph_add_node(
         axis,
         softmax_beta,
         reduce_axes,
+        slice_ranges,
+        pad_amount,
+        pad_scheme,
+        pad_value,
         input_names,
         output_names,
     });
@@ -1052,6 +1086,57 @@ unsafe extern "C" fn mock_graph_execute(
                     values.insert(output.clone(), out);
                 }
                 shapes.insert(output.clone(), g.tensors[output].dims.clone());
+            }
+            "StridedSlice"
+                if op.slice_ranges.len() == 6
+                    && g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_32 =>
+            {
+                let input = &op.input_names[0];
+                let output = &op.output_names[0];
+                let dims = &g.tensors[output].dims;
+                let Some(data) =
+                    slice_matrix(&values[input], &shapes[input], &op.slice_ranges, dims)
+                else {
+                    return MOCK_ERR_INVALID_ARG;
+                };
+                values.insert(output.clone(), data);
+                shapes.insert(output.clone(), dims.clone());
+            }
+            "Pad"
+                if op.pad_scheme == Some(QNN_OP_PAD_SCHEME_CONSTANT)
+                    && g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_32 =>
+            {
+                let input = &op.input_names[0];
+                let output = &op.output_names[0];
+                let dims = &g.tensors[output].dims;
+                let Some(data) = pad_constant(
+                    &values[input],
+                    &shapes[input],
+                    &op.pad_amount,
+                    dims,
+                    op.pad_value,
+                ) else {
+                    return MOCK_ERR_INVALID_ARG;
+                };
+                values.insert(output.clone(), data);
+                shapes.insert(output.clone(), dims.clone());
+            }
+            "Concat"
+                if g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_32
+                    && op.input_names.iter().all(|name| values.contains_key(name)) =>
+            {
+                let output = &op.output_names[0];
+                let dims = &g.tensors[output].dims;
+                let parts: Vec<_> = op
+                    .input_names
+                    .iter()
+                    .map(|name| (values[name].as_slice(), shapes[name].as_slice()))
+                    .collect();
+                let Some(data) = concat_values(&parts, dims, op.axis as usize) else {
+                    return MOCK_ERR_INVALID_ARG;
+                };
+                values.insert(output.clone(), data);
+                shapes.insert(output.clone(), dims.clone());
             }
             "FullyConnected" => {
                 let a = &values[&op.input_names[0]];
@@ -1378,6 +1463,117 @@ fn gather_values<T: Copy>(
     Some(out)
 }
 
+fn slice_matrix(input: &[f32], shape: &[u32], ranges: &[i32], output: &[u32]) -> Option<Vec<f32>> {
+    let &[rows, cols] = shape else { return None };
+    let &[row0, row1, row_step, col0, col1, col_step] = ranges else {
+        return None;
+    };
+    let axis = |start, stop, step, extent| {
+        let start = u32::try_from(start).ok()?;
+        let stop = u32::try_from(stop).ok()?;
+        let step = usize::try_from(step).ok().filter(|&n| n != 0)?;
+        (start <= stop && stop <= extent).then(|| (start..stop).step_by(step))
+    };
+    let selected_rows = axis(row0, row1, row_step, rows)?;
+    let selected_cols = axis(col0, col1, col_step, cols)?;
+    if output
+        != [
+            selected_rows.clone().count() as u32,
+            selected_cols.clone().count() as u32,
+        ]
+        || input.len() != (rows as usize).checked_mul(cols as usize)?
+    {
+        return None;
+    }
+    Some(
+        selected_rows
+            .flat_map(|r| {
+                selected_cols
+                    .clone()
+                    .map(move |c| input[r as usize * cols as usize + c as usize])
+            })
+            .collect(),
+    )
+}
+
+fn mock_numel(dims: &[u32]) -> Option<usize> {
+    dims.iter()
+        .try_fold(1usize, |n, &d| n.checked_mul(d as usize))
+}
+
+fn pad_constant(
+    input: &[f32],
+    shape: &[u32],
+    pads: &[u32],
+    output: &[u32],
+    value: f32,
+) -> Option<Vec<f32>> {
+    if shape.len() != output.len()
+        || pads.len() != shape.len().checked_mul(2)?
+        || !shape
+            .iter()
+            .zip(pads.chunks_exact(2))
+            .zip(output)
+            .all(|((&n, pair), &m)| {
+                n.checked_add(pair[0]).and_then(|n| n.checked_add(pair[1])) == Some(m)
+            })
+        || input.len() != mock_numel(shape)?
+    {
+        return None;
+    }
+    let mut padded = vec![value; mock_numel(output)?];
+    for (i, dst) in padded.iter_mut().enumerate() {
+        let mut i = i;
+        let mut index = 0;
+        let mut stride = 1;
+        let mut inside = true;
+        for axis in (0..output.len()).rev() {
+            let extent = output[axis] as usize;
+            let actual = shape[axis] as usize;
+            let coordinate = (i % extent).checked_sub(pads[2 * axis] as usize);
+            let Some(coordinate) = coordinate.filter(|&c| c < actual) else {
+                inside = false;
+                break;
+            };
+            index = usize::checked_add(index, coordinate.checked_mul(stride)?)?;
+            stride = usize::checked_mul(stride, actual)?;
+            i /= extent;
+        }
+        if inside {
+            *dst = input[index];
+        }
+    }
+    Some(padded)
+}
+
+fn concat_values(parts: &[(&[f32], &[u32])], output: &[u32], axis: usize) -> Option<Vec<f32>> {
+    let &extent = output.get(axis)?;
+    let inner = mock_numel(&output[axis + 1..])?;
+    let outer = mock_numel(&output[..axis])?;
+    let mut total = 0u32;
+    for &(data, shape) in parts {
+        if shape.len() != output.len()
+            || shape[..axis] != output[..axis]
+            || shape[axis + 1..] != output[axis + 1..]
+            || data.len() != mock_numel(shape)?
+        {
+            return None;
+        }
+        total = total.checked_add(shape[axis])?;
+    }
+    if total != extent {
+        return None;
+    }
+    let mut result = Vec::with_capacity(mock_numel(output)?);
+    for row in 0..outer {
+        for &(data, shape) in parts {
+            let width = (shape[axis] as usize).checked_mul(inner)?;
+            result.extend_from_slice(&data[row * width..(row + 1) * width]);
+        }
+    }
+    Some(result)
+}
+
 fn broadcast_offset(mut index: usize, shape: &[u32], output: &[u32]) -> usize {
     let mut offset = 0;
     let mut stride = 1;
@@ -1410,7 +1606,7 @@ fn pointwise_compare<T: PartialOrd>(a: &[T], b: &[T], op: &str) -> Vec<i32> {
 
 // Simple deterministic binary codec for mock `QnnContext_getBinary` / `createFromBinary`
 // and `QnnSystemContext_getMetadata`.
-const MOCK_BIN_MAGIC: &[u8; 8] = b"QNNMOCK4";
+const MOCK_BIN_MAGIC: &[u8; 8] = b"QNNMOCK5";
 
 fn encode_mock_context(ctx: &MockContext) -> Vec<u8> {
     let b = unsafe { &*ctx.backend_ptr };
@@ -1447,6 +1643,16 @@ fn encode_mock_context(ctx: &MockContext) -> Vec<u8> {
             for axis in &op.reduce_axes {
                 out.extend_from_slice(&axis.to_le_bytes());
             }
+            out.extend_from_slice(&(op.slice_ranges.len() as u32).to_le_bytes());
+            for range in &op.slice_ranges {
+                out.extend_from_slice(&range.to_le_bytes());
+            }
+            out.extend_from_slice(&(op.pad_amount.len() as u32).to_le_bytes());
+            for amount in &op.pad_amount {
+                out.extend_from_slice(&amount.to_le_bytes());
+            }
+            out.extend_from_slice(&op.pad_scheme.unwrap_or(u32::MAX).to_le_bytes());
+            out.extend_from_slice(&op.pad_value.to_le_bytes());
             out.extend_from_slice(&(op.input_names.len() as u32).to_le_bytes());
             for s in &op.input_names {
                 encode_str(&mut out, s);
@@ -1612,6 +1818,17 @@ fn decode_mock_binary(bytes: &[u8]) -> Option<DecodedMockBinary> {
             let reduce_axes = (0..num_axes)
                 .map(|_| c.read_u32())
                 .collect::<Option<Vec<_>>>()?;
+            let num_ranges = c.read_u32()?;
+            let slice_ranges = (0..num_ranges)
+                .map(|_| c.read_i32())
+                .collect::<Option<Vec<_>>>()?;
+            let num_pads = c.read_u32()?;
+            let pad_amount = (0..num_pads)
+                .map(|_| c.read_u32())
+                .collect::<Option<Vec<_>>>()?;
+            let scheme = c.read_u32()?;
+            let pad_scheme = (scheme != u32::MAX).then_some(scheme);
+            let pad_value = c.read_f32()?;
             let ni = c.read_u32()? as usize;
             let mut input_names = Vec::with_capacity(ni);
             for _ in 0..ni {
@@ -1629,6 +1846,10 @@ fn decode_mock_binary(bytes: &[u8]) -> Option<DecodedMockBinary> {
                 axis,
                 softmax_beta,
                 reduce_axes,
+                slice_ranges,
+                pad_amount,
+                pad_scheme,
+                pad_value,
                 input_names,
                 output_names,
             });
@@ -2140,6 +2361,156 @@ mod tests {
             );
             assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_feature_vectorizer_assembles_declared_blocks_in_float32_on_adreno() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let make_graph = |dtype, shapes: &[&[usize]], widths: &[i64], output_shape: &[usize]| {
+            let mut graph = Graph::new();
+            graph.set_opset_import("ai.onnx.ml", 1);
+            let inputs: Vec<_> = shapes
+                .iter()
+                .enumerate()
+                .map(|(i, shape)| {
+                    let id = add_val(&mut graph, &format!("x{i}"), dtype, shape);
+                    graph.add_input(id);
+                    Some(id)
+                })
+                .collect();
+            let output = add_val(&mut graph, "y", DataType::Float32, output_shape);
+            graph.add_output(output);
+            let mut node = Node::new(NodeId(0), "FeatureVectorizer", inputs, vec![output]);
+            node.set_domain("ai.onnx.ml");
+            node.attributes
+                .insert("inputdimensions".into(), Attribute::Ints(widths.to_vec()));
+            graph.insert_node(node);
+            graph
+        };
+        let run = |graph, inputs: &[(&str, &Tensor)]| {
+            let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            let partition = session.graph().nodes().values().next().unwrap();
+            assert_eq!(
+                crate::compiled_qnn_backend(partition),
+                Some(QnnBackendKind::Gpu)
+            );
+            let output = session.run(inputs).unwrap();
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+            output
+        };
+
+        let integer_graph = make_graph(
+            DataType::Int32,
+            &[&[2, 3], &[2, 1], &[2, 2]],
+            &[2, 3, 2],
+            &[2, 7],
+        );
+        let raw_i32 = |shape, values: &[i32]| {
+            let bytes: Vec<_> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+            Tensor::from_raw(DataType::Int32, shape, &bytes).unwrap()
+        };
+        let a = raw_i32(vec![2, 3], &[16_777_217, -2, 999, 4, 5, 998]);
+        let b = raw_i32(vec![2, 1], &[7, 8]);
+        let c = raw_i32(vec![2, 2], &[10, 11, 12, 13]);
+        let output = run(integer_graph.clone(), &[("x0", &a), ("x1", &b), ("x2", &c)]);
+        assert_eq!(
+            output[0].to_vec_f32(),
+            [
+                16_777_216.,
+                -2.,
+                7.,
+                0.,
+                0.,
+                10.,
+                11.,
+                4.,
+                5.,
+                8.,
+                0.,
+                0.,
+                12.,
+                13.,
+            ]
+        );
+        for config in [
+            QnnConfig::htp(),
+            QnnConfig::gpu().with_gpu(|gpu| gpu.precision = GpuPrecision::Float16),
+        ] {
+            let (runtime, _) = mock_runtime(config, false, false, false);
+            let error = crate::lowering::lower_graph_candidates(&runtime, &integer_graph, None)
+                .into_values()
+                .next()
+                .unwrap()
+                .expect_err("FeatureVectorizer must not implicitly narrow");
+            assert!(
+                error.to_string().contains("user-provided precision"),
+                "{error}"
+            );
+        }
+
+        let (runtime, _) = mock_runtime(QnnConfig::gpu(), false, false, false);
+        let shared = QnnSharedContext::new(runtime).unwrap();
+        let parts = partition_graph(&shared, &integer_graph, None, false).unwrap();
+        assert_eq!(parts.len(), 1);
+        let _compiled = compile_partition(
+            &shared,
+            &integer_graph,
+            None,
+            &parts[0],
+            "feature_blocks".into(),
+        )
+        .unwrap();
+        let saved = QnnExecutionProvider::with_shared_context(shared, None)
+            .save_context()
+            .unwrap();
+        let (_, _, graphs) = decode_mock_binary(&saved.data).unwrap();
+        let ops = &graphs
+            .iter()
+            .find(|(name, _, _)| name == "feature_blocks")
+            .unwrap()
+            .2;
+        assert!(
+            ops.iter()
+                .any(|op| op.op_type == "StridedSlice" && op.slice_ranges == [0, 2, 1, 0, 2, 1])
+        );
+        assert!(ops.iter().any(|op| op.op_type == "Pad"
+            && op.pad_scheme == Some(QNN_OP_PAD_SCHEME_CONSTANT)
+            && op.pad_amount == [0, 0, 0, 2]
+            && op.pad_value.to_bits() == 0));
+        assert!(ops.iter().any(|op| op.op_type == "Concat" && op.axis == 1));
+
+        let bits = [0x8000_0000u32, 0x7fc0_0023, 0x3f80_0000];
+        let a = Tensor::from_raw(
+            DataType::Float32,
+            vec![2],
+            &bits[..2]
+                .iter()
+                .flat_map(|b| b.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let b = Tensor::from_raw(DataType::Float32, vec![1, 1], &bits[2].to_le_bytes()).unwrap();
+        let graph = make_graph(DataType::Float32, &[&[2], &[1, 1]], &[2, 2], &[1, 4]);
+        let output = run(graph, &[("x0", &a), ("x1", &b)]);
+        assert_eq!(output[0].shape, [1, 4]);
+        assert_eq!(
+            output[0].as_bytes(),
+            [bits[0], bits[1], bits[2], 0]
+                .map(u32::to_le_bytes)
+                .concat()
+        );
     }
 
     #[test]
