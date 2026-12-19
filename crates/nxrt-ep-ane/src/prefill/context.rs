@@ -1,5 +1,7 @@
 //! Compose a private masked attention with the projection that consumes it.
-//! The supplied host still computes attention, including all mask semantics.
+//! Only exact single-tile projections with profitable, supported masks
+//! bind a device producer. All other layouts retain the original host kernel.
+mod device;
 use super::*;
 use nxrt_ir::{NodeId, ValueId};
 
@@ -53,6 +55,7 @@ pub(super) fn split<T>(inputs: &[T], has_attention: bool) -> Result<(&[T], &[T])
 
 pub(super) struct Attention {
     pub layout: heads::Heads,
+    device: Option<Box<device::Device>>,
     kernel: Box<dyn Kernel>,
     shape: [usize; 4],
     query: [i64; 4],
@@ -115,12 +118,39 @@ impl Attention {
         let d = layout.dim as i64;
         let slab = (s * width) as i64;
         Ok(Self {
+            device: None,
             layout,
             kernel,
             shape,
             query: [slab, *s as i64 * d, d, 1],
             output: [slab, d, *width as i64, 1],
         })
+    }
+
+    pub(super) fn specialize(
+        mut self,
+        shapes: &[Vec<usize>],
+        profile: Profile,
+        counters: &Counters,
+    ) -> Result<Self> {
+        self.device = device::Device::compile(&self, shapes, profile)?.map(Box::new);
+        if self.device.is_some() {
+            counters.compiled.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(self)
+    }
+
+    pub(super) fn direct(
+        &self,
+        x: &TensorView,
+        extra: &[TensorView],
+        dst: &ane::TensorData,
+    ) -> Result<Option<usize>> {
+        self.layout.validate(x.shape)?;
+        match &self.device {
+            Some(device) => device.run(x, extra, dst),
+            None => Ok(None),
+        }
     }
 
     pub fn run(&self, x: &TensorView, extra: &[TensorView], dst: ep::DevicePtrMut) -> Result<()> {
@@ -193,19 +223,28 @@ mod tests {
         );
         n.attributes.insert(heads::HEADS.into(), Attribute::Int(4));
         n.attributes.insert(OPSET.into(), Attribute::Int(24));
-        for rows in [64, 69, 37] {
+        for (rows, keys) in [(64, 2), (69, 2), (37, 2), (64, 16)] {
             let shapes = [
                 vec![1, rows, 32],
                 vec![32, 1, 34],
                 vec![1, rows, 32],
-                vec![1, 4, 2, 8],
-                vec![1, 4, 2, 8],
-                vec![rows, 2],
+                vec![1, 4, keys, 8],
+                vec![1, 4, keys, 8],
+                vec![rows, keys],
             ];
             let counters = Arc::<Counters>::default();
             let kernel = Projection {
                 region_staging: None,
-                boundary: Boundary::Attention(Attention::compile(&cpu, &n, &shapes)?),
+                boundary: Boundary::Attention(Attention::compile(&cpu, &n, &shapes)?.specialize(
+                    &shapes,
+                    Profile {
+                        host_gflops: 0.01,
+                        dispatch_us: 1.,
+                        tile_rows: std::num::NonZeroUsize::new(64).unwrap(),
+                        ..super::super::tests::profile()
+                    },
+                    &counters,
+                )?),
                 layouts: Default::default(),
                 post: None,
                 region: Region {
@@ -229,9 +268,9 @@ mod tests {
                 ep::WorkspaceView::new(ep::DevicePtrMut(scratch.as_mut_ptr().cast()), bytes)
             });
             let q = vec![0f32; rows * 32];
-            let v = std::array::from_fn::<_, 64, _>(|i| i as f32);
+            let v = (0..4 * keys * 8).map(|i| i as f32).collect::<Vec<_>>();
             let mask: Vec<_> = (0..rows)
-                .flat_map(|i| if i % 2 == 0 { [1u8, 0] } else { [0, 1] })
+                .flat_map(|i| (0..keys).map(move |j| u8::from(j == i % 2)))
                 .collect();
             let strides = shapes
                 .each_ref()
@@ -262,10 +301,29 @@ mod tests {
                 &mut [y],
                 ep::resources::KernelExecutionContext::new(workspace, None),
             )?;
-            assert_eq!(counters.staged_bytes(), bytes);
+            if keys == 16 {
+                assert_eq!(counters.attention_calls(), 1);
+                // A fully masked row requires host semantics. It must not
+                // submit a second device attention request or keep stale data.
+                let zeros = vec![0u8; mask.len()];
+                let invalid = input(5, zeros.as_ptr().cast(), DataType::Bool);
+                let Boundary::Attention(attention) = &kernel.boundary else {
+                    unreachable!()
+                };
+                let dst = ane::TensorData::with_type([rows, 32], ane::DataType::Float32)
+                    .map_err(error)?;
+                assert!(attention.direct(&x, &[kv, kv, invalid], &dst)?.is_none());
+                assert_eq!(
+                    counters.staged_bytes(),
+                    (q.len() + 2 * v.len() + mask.len()) * 4
+                );
+            } else {
+                assert_eq!(counters.attention_calls(), 0);
+                assert_eq!(counters.staged_bytes(), bytes);
+            }
             for (i, row) in out.chunks_exact(32).enumerate() {
                 for (h, head) in row.chunks_exact(8).enumerate() {
-                    let start = (2 * h + i % 2) * 8;
+                    let start = (keys * h + i % 2) * 8;
                     assert_eq!(head, &v[start..start + 8]);
                 }
             }

@@ -196,7 +196,11 @@ impl Compiler<'_> {
             {
                 Err("Conv requires immutable weights and bias".into())
             }
-            "MatMul" if g.is_constant_initializer(input(n, 1)?) => {
+            "MatMul"
+                if n.inputs().len() == 2
+                    && n.attributes.is_empty()
+                    && g.is_constant_initializer(input(n, 1)?) =>
+            {
                 let w = input(n, 1)?;
                 let [_, width] = dims(g, w)?[..] else {
                     return Err("expected a matrix initializer".into());
@@ -220,7 +224,7 @@ impl Compiler<'_> {
             {
                 Ok(b.reverse(&x, &[-1])?)
             }
-            "Sigmoid" => logistic(b, &x),
+            "Sigmoid" if n.attributes.is_empty() && n.inputs().len() == 1 => logistic(b, &x),
             "Neg" => Ok(b.multiplication(&x, &scalar(b, -1.)?)?),
             "Exp" => Ok(b.exponent(&x)?),
             "ReduceMin" | "ReduceMax" | "ReduceMean" | "ReduceSum" => {
@@ -277,6 +281,8 @@ fn build(g: &Graph) -> Result<lower::Plan> {
         };
         if n.input_values().next().is_none()
             || !n.domain().is_empty()
+            || !n.overload.is_empty()
+            || n.has_runtime_artifact()
             || !vision::supported_opset(g, n)
             || g.value(out).dtype() != DataType::Float32
             || n.inputs().iter().any(Option::is_none)

@@ -5,6 +5,25 @@ use super::*;
 pub(super) fn supported_opset(g: &Graph, n: &Node) -> bool {
     match g.effective_opset(n) {
         Some(18) => true,
+        // These FP32 signatures retain their opset-18 semantics. The common
+        // lowering checks introduction versions for newer operators.
+        Some(19..=29) => matches!(
+            n.op_type.as_str(),
+            "Gelu"
+                | "Attention"
+                | "Swish"
+                | "MatMul"
+                | "Add"
+                | "Sub"
+                | "Mul"
+                | "Div"
+                | "LayerNormalization"
+                | "Tanh"
+                | "Sigmoid"
+                | "Relu"
+                | "Softmax"
+                | "Transpose"
+        ),
         Some(7..=17) => {
             lower::stable_since_seven(n)
                 || matches!(

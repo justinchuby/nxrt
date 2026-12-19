@@ -1,7 +1,9 @@
-//! Explicit mixed-precision placement of linear and SwiGLU regions.
+//! Explicit mixed-precision placement of projection, SwiGLU and attention regions.
 //! The supplied host EP retains ownership of the session and all unselected nodes.
 mod admission;
+mod attention;
 mod calibration;
+mod chain;
 pub use calibration::ProjectionDecision;
 mod context;
 mod heads;
@@ -94,6 +96,9 @@ impl Profile {
         }
     }
     fn candidate(self, g: &Graph, n: &Node) -> bool {
+        if n.runtime_artifact::<chain::Pair>().is_some() {
+            return g.owns_required_runtime_artifact(n);
+        }
         if n.attr(norm::POST).is_some()
             && !matches!(n.inputs().last(),Some(Some(id)) if g.is_constant_initializer(*id) && g.value(*id).dtype()==DataType::Float32)
         {
@@ -251,6 +256,7 @@ pub struct Counters {
     staged_bytes: AtomicUsize,
     region_staging: std::sync::OnceLock<HashMap<nxrt_ir::NodeId, Arc<AtomicUsize>>>,
     padding_rows: AtomicUsize,
+    attention_calls: AtomicUsize,
     packed_calls: AtomicUsize,
     host_projections: AtomicUsize,
     decisions: Mutex<HashMap<nxrt_ir::NodeId, ProjectionDecision>>,
@@ -258,6 +264,11 @@ pub struct Counters {
     rows: AtomicUsize,
 }
 impl Counters {
+    /// Successful device attention regions, including direct projection handoffs.
+    pub fn attention_calls(&self) -> usize {
+        self.attention_calls.load(Ordering::Relaxed)
+    }
+
     /// Full-tile port bytes requested from the allocator and satisfied by
     /// another bank, respectively. Excludes allocator rounding and tail views.
     pub fn surface_bytes(&self) -> (usize, usize) {
@@ -426,8 +437,17 @@ impl MixedPrecisionProvider {
 enum Operation {
     Multi(multi::Group),
     Linear(Format),
+    Activated {
+        format: Format,
+        activation: crate::lower::Activation,
+        bias: bool,
+        hidden: Option<usize>,
+    },
     Half,
-    SwiGlu { hidden: usize, formats: [Format; 3] },
+    SwiGlu {
+        hidden: usize,
+        formats: [Format; 3],
+    },
 }
 impl Operation {
     fn weight_slot(&self, bank: usize) -> usize {
@@ -439,6 +459,9 @@ impl Operation {
     }
     fn bank_count(&self) -> usize {
         match self {
+            Self::Activated { bias, hidden, .. } => {
+                1 + usize::from(*bias) + usize::from(hidden.is_some())
+            }
             Self::Half => 1,
             _ => self.packed_formats().len(),
         }
@@ -447,12 +470,13 @@ impl Operation {
         match self {
             Self::Half => &[],
             Self::Multi(group) => &group.formats,
-            Self::Linear(f) => std::slice::from_ref(f),
+            Self::Linear(f) | Self::Activated { format: f, .. } => std::slice::from_ref(f),
             Self::SwiGlu { formats, .. } => formats,
         }
     }
 }
 
+#[derive(Clone)]
 struct Region {
     rows: usize,
     k: usize,
@@ -501,6 +525,10 @@ impl Region {
     fn parameters(&self) -> usize {
         match self.op {
             Operation::Multi(_) | Operation::Linear(_) | Operation::Half => self.k * self.n,
+            Operation::Activated { bias, hidden, .. } => {
+                hidden.unwrap_or(self.n)
+                    * (self.k + usize::from(bias) + if hidden.is_some() { self.n } else { 0 })
+            }
             Operation::SwiGlu { hidden, .. } => hidden * (2 * self.k + self.n),
         }
     }
@@ -508,6 +536,7 @@ impl Region {
         let width = self.k.max(self.n);
         match self.op {
             Operation::Multi(_) | Operation::Linear(_) | Operation::Half => width,
+            Operation::Activated { hidden, .. } => width.max(hidden.unwrap_or(0)),
             Operation::SwiGlu { hidden, .. } => width.max(hidden),
         }
     }
@@ -525,6 +554,9 @@ impl Region {
     }
 
     fn parse(node: &Node, shapes: &[Vec<usize>]) -> Option<Self> {
+        if let Some(pair) = node.runtime_artifact::<chain::Pair>() {
+            return pair.region(shapes);
+        }
         if node.domain() == nxrt_ir::RUNTIME_DOMAIN && node.op_type == HALF_OP {
             let [x, w] = shapes else {
                 return None;
@@ -547,6 +579,7 @@ impl Region {
         }
         if node.domain() == nxrt_ir::RUNTIME_DOMAIN && node.op_type == "BlockQuantizedMatMul" {
             let (rows, k, n, format) = packed::matrix(node, shapes)?;
+            let activation = packed::epilogue(node)?;
             nxrt_quantization::validate_gguf_format(format).ok()?;
             if rows == 0 || rows > i32::MAX as usize || k.max(n) > MAX_CHANNELS {
                 return None;
@@ -556,7 +589,14 @@ impl Region {
                 rows,
                 k,
                 n,
-                op: if shapes.len() == 3 {
+                op: if let Some(activation) = activation {
+                    Operation::Activated {
+                        format,
+                        activation,
+                        bias: shapes.len() == 3,
+                        hidden: None,
+                    }
+                } else if shapes.len() == 3 {
                     Operation::Multi(multi::Group::biased(format, n))
                 } else {
                     Operation::Linear(format)
@@ -696,6 +736,18 @@ impl Region {
                 one: ane::Tensor,
             },
         }
+        let half_weight = |bytes: &[u8], n: usize, k: usize| {
+            if bytes.len() != n * k * 2 {
+                return Err(error(format!(
+                    "expected {} bytes for FP16 projection [{n},{k}], got {}. Check initializer storage",
+                    n * k * 2,
+                    bytes.len()
+                )));
+            }
+            g.constant_with_bytes(bytes, [n, k], ane::DataType::Float16)
+                .map_err(error)
+        };
+        let mut down = None;
         let constants = match self.op {
             Operation::Multi(ref group) => Constants::Linear(
                 group
@@ -705,25 +757,20 @@ impl Region {
                     .map(|(i, &n)| constant(i, 0..n, 0..self.k, [n, self.k]))
                     .collect::<Result<_>>()?,
             ),
-            Operation::Half => {
-                // The retained initializer already has the native [N,K] layout.
-                // Avoid allocating a second decoded bank during compilation.
-                let bytes = &weights[0];
-                if bytes.len() != self.n * self.k * 2 {
-                    return Err(error(format!(
-                        "expected {} bytes for FP16 projection [{},{}], got {}. Check initializer storage",
-                        self.n * self.k * 2,
-                        self.n,
-                        self.k,
-                        bytes.len()
-                    )));
-                }
-                Constants::Linear(vec![
-                    g.constant_with_bytes(bytes, [self.n, self.k], ane::DataType::Float16)
-                        .map_err(error)?,
-                ])
+            Operation::Half => Constants::Linear(vec![half_weight(&weights[0], self.n, self.k)?]),
+            Operation::Activated {
+                hidden: Some(hidden),
+                bias,
+                ..
+            } => {
+                down = Some(half_weight(
+                    &weights[1 + usize::from(bias)],
+                    self.n,
+                    hidden,
+                )?);
+                Constants::Linear(vec![constant(0, 0..hidden, 0..self.k, [hidden, self.k])?])
             }
-            Operation::Linear(_) => {
+            Operation::Linear(_) | Operation::Activated { .. } => {
                 Constants::Linear(vec![constant(0, 0..self.n, 0..self.k, [self.n, self.k])?])
             }
             Operation::SwiGlu { hidden, .. } => {
@@ -738,6 +785,29 @@ impl Region {
                 let one = g.constant(&[1.], [1, 1]).map_err(error)?;
                 Constants::SwiGlu { banks, half, one }
             }
+        };
+        // Retain immutable bias in the program key. Materialize it once,
+        // before the activation, including for constexpr Q4 weights.
+        let bias = if matches!(self.op, Operation::Activated { bias: true, .. }) {
+            let width = match self.op {
+                Operation::Activated {
+                    hidden: Some(hidden),
+                    ..
+                } => hidden,
+                _ => self.n,
+            };
+            if weights[1].len() != width * 4 {
+                return Err(error(
+                    "invalid packed activation bias. Supply one F32 value per output channel",
+                ));
+            }
+            let values: Vec<_> = weights[1]
+                .chunks_exact(4)
+                .map(|x| f32::from_le_bytes(x.try_into().expect("four bytes")))
+                .collect();
+            Some(g.constant(&values, [width]).map_err(error)?)
+        } else {
+            None
         };
         let exact = shared.exact_prefill;
         let widths = exact
@@ -772,6 +842,20 @@ impl Region {
                             ))
                         })?;
                         let y = project(&x, w, i).map_err(error)?;
+                        let y = match self.op {
+                            Operation::Activated { activation, .. } => {
+                                let y = match bias {
+                                    Some(ref bias) => g.addition(&y, bias).map_err(error)?,
+                                    None => y,
+                                };
+                                let y = activation.apply(&g, &y).map_err(error)?;
+                                match down {
+                                    Some(ref w) => g.linear(&y, w, None).map_err(error)?,
+                                    None => y,
+                                }
+                            }
+                            _ => y,
+                        };
                         if shape == [rows, width] {
                             Ok(y)
                         } else {
@@ -1241,6 +1325,7 @@ type SharedSurfaces = Arc<Mutex<Surfaces>>;
 
 #[derive(Default)]
 struct LocalCache {
+    attention: HashMap<attention::Key, std::sync::Weak<Mutex<attention::Bank>>>,
     banks: HashMap<BankKey, LocalProgram>,
     surfaces: SharedSurfaces,
 }
@@ -1544,7 +1629,20 @@ impl Kernel for Projection {
             let count = (r.rows - start).min(p.procedure.width);
             let values = count * r.k;
             let input_begin = timing.map(|_| std::time::Instant::now());
+            let direct_bytes = if let Boundary::Attention(a) = &self.boundary
+                && count == r.rows
+                && count == p.procedure.width
             {
+                a.direct(x, extra, &p.input)?
+            } else {
+                None
+            };
+            if direct_bytes.is_some() {
+                self.counters.calls.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .attention_calls
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
                 let src = match staged_attention {
                     Some(src) => src,
                     None => host::contiguous_f32_slice(x)?,
@@ -1650,7 +1748,8 @@ impl Kernel for Projection {
             let direct = gate.is_some()
                 || normalization.is_some()
                 || (matches!(self.boundary, Boundary::Attention(_)) && staged_attention.is_none());
-            let staged_input = if direct { 0 } else { values };
+            let staged_input =
+                direct_bytes.map_or(if direct { 0 } else { values }, |bytes| bytes / 4);
             if staged_input + staged_output > 0 {
                 let bytes = (staged_input + staged_output) * 4;
                 self.counters
@@ -1737,6 +1836,14 @@ impl ExecutionProvider for MixedPrecisionProvider {
         d: &[DataType],
         l: &[TensorLayout],
     ) -> KernelMatch {
+        if n.runtime_artifact::<chain::Pair>().is_some() {
+            return KernelMatch::Supported {
+                cost: ep::Cost::ZERO,
+                workspace_planning: ep::WorkspacePlanning::None,
+                required_input_layouts: None,
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if let Some(count) = residual::projection_inputs(n) {
             if d.get(count..n.inputs().len()).is_none_or(|suffix| {
                 if n.attr(context::OPSET).is_some() {
@@ -1790,13 +1897,22 @@ impl ExecutionProvider for MixedPrecisionProvider {
             packed: self.packed.clone(),
             direct_normalization: self.direct_normalization,
         }));
+        if self.profile.linear_prefill
+            && self.admission.is_none()
+            && self.profile.min_rows.get() > 1
+        {
+            passes.push(Box::new(chain::Fuse(self.profile)));
+        }
         passes
     }
     fn claim_graph(&self, g: &Graph) -> Result<Vec<nxrt_ir::NodeId>> {
         let mut ids = self.host.claim_graph(g)?;
         let claimed: std::collections::HashSet<_> = ids.iter().copied().collect();
         for (id, node) in g.nodes().iter() {
-            if (self.profile.candidate(g, node)
+            if ((self.profile.linear_prefill
+                && self.admission.is_none()
+                && attention::candidate(g, node))
+                || self.profile.candidate(g, node)
                 || (self.packed.is_some() && packed::candidate(g, node)))
                 && !claimed.contains(&id)
             {
@@ -1811,6 +1927,18 @@ impl ExecutionProvider for MixedPrecisionProvider {
         shapes: &[Vec<usize>],
         v: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if self.profile.linear_prefill
+            && self.admission.is_none()
+            && req.inputs == req.node.inputs()
+            && attention::candidate(req.graph, req.node)
+        {
+            // Ordinary Attention has a node kernel on the host. Graph
+            // claiming here only adds layout-aware specialization.
+            return match self.attention_kernel(req.node, shapes)? {
+                Some(kernel) => Ok(kernel),
+                None => self.host.get_kernel(req.node, shapes, v),
+            };
+        }
         if let Some(target) = &self.packed
             && packed::candidate(req.graph, req.node)
             && req.inputs == req.node.inputs()
@@ -1934,7 +2062,13 @@ impl ExecutionProvider for MixedPrecisionProvider {
                     )? {
                         Some(norm) => Boundary::Normalized(norm),
                         None if req.node.attr(context::OPSET).is_some() => {
-                            Boundary::Attention(attention()?)
+                            let context = attention()?;
+                            // Explicit grants cover the projection alone.
+                            Boundary::Attention(if self.admission.is_none() {
+                                context.specialize(shapes, self.profile, &self.counters)?
+                            } else {
+                                context
+                            })
                         }
                         None if residual.is_some() => {
                             heads.map_or(Boundary::Residual, Boundary::Heads)
