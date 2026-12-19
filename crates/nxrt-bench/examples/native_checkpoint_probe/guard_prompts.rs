@@ -134,12 +134,12 @@ pub(super) fn compare(
             }
         }
         for (i, sample) in pair.iter_mut().enumerate() {
-            let (cost, pass) = sample.summarize(config, arrival.schedule, phases[i], index);
+            let (cost, misses) = sample.summarize(config, arrival.schedule, phases[i], index);
             for check in &mut retention[i] {
                 check.observe(arrival.schedule, &mut sample.latency);
             }
             costs[i] += cost * f64::from(arrival.weight.get());
-            eligible[i] &= pass;
+            eligible[i] &= misses.is_empty();
         }
     }
     for i in 0..2 {

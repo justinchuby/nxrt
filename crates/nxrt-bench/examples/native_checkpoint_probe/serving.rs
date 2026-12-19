@@ -1583,6 +1583,12 @@ enum Schedule {
         delay_us: std::num::NonZeroU16,
     },
 }
+impl Schedule {
+    fn overlaps(self) -> bool {
+        !matches!(self, Self::Serial | Self::Isolated)
+    }
+}
+
 fn validate_mix(mix: &[Arrival], leader: Option<usize>) -> anyhow::Result<()> {
     ensure!(
         leader.is_none() && !mix.is_empty(),
@@ -1691,7 +1697,7 @@ fn trial_case(
     } else {
         start
     };
-    let serial = matches!(schedule, Schedule::Serial | Schedule::Isolated);
+    let serial = !schedule.overlaps();
     for (i, worker) in workers.iter().enumerate() {
         if Some(i) == leader {
             continue;
@@ -1894,14 +1900,14 @@ impl RoundSamples {
         schedule: Schedule,
         phase: &str,
         extra: Option<usize>,
-    ) -> (f64, bool) {
+    ) -> (f64, Vec<(usize, Limit)>) {
         let cost = median(&mut self.costs);
-        let eligible = meets_limits(config, &mut self.latency, schedule, phase, extra);
+        let misses = missed_limits(config, &mut self.latency, schedule, phase, extra);
         println!(
             "{}",
-            json!({"round_cost":phase,"schedule":schedule,"median_wall_ms":median(&mut self.wall),"median_cost_ms":cost,"eligible":eligible})
+            json!({"round_cost":phase,"schedule":schedule,"median_wall_ms":median(&mut self.wall),"median_cost_ms":cost,"eligible":misses.is_empty()})
         );
-        (cost, eligible)
+        (cost, misses)
     }
 }
 
@@ -2014,18 +2020,41 @@ impl Model {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Limit {
+    FirstToken,
+    DecodeGap,
+    DecodeRate,
+    Completion,
+}
+
+impl Limit {
+    // When several constraints fail on the same request, preserve the
+    // decode signal that can steer the next prefix trial.
+    fn missed(first: bool, gap: bool, rate: bool, completion: bool) -> Option<Self> {
+        if gap {
+            Some(Self::DecodeGap)
+        } else if rate {
+            Some(Self::DecodeRate)
+        } else if first {
+            Some(Self::FirstToken)
+        } else {
+            completion.then_some(Self::Completion)
+        }
+    }
+}
+
 impl LatencySamples {
     #[cfg(feature = "ane")]
-    fn impossible(&self, model: &Model, extra: Option<usize>, runs: usize) -> Option<&'static str> {
+    fn impossible(&self, model: &Model, extra: Option<usize>, runs: usize) -> Option<Limit> {
         let [first, gap, decode, completion] = model.latency_bounds(extra);
-        [
-            ("first_token", first, &self.first),
-            ("decode_gap", gap, &self.gaps),
-            ("decode_rate", decode, &self.decode),
-            ("completion", completion, &self.completion),
-        ]
-        .into_iter()
-        .find_map(|(name, bounds, values)| bounds.impossible(values, runs).then_some(name))
+        Limit::missed(
+            first.impossible(&self.first, runs),
+            gap.impossible(&self.gaps, runs),
+            decode.impossible(&self.decode, runs),
+            completion.impossible(&self.completion, runs),
+        )
     }
 
     fn record(&mut self, request: &Measure) {
@@ -2035,20 +2064,20 @@ impl LatencySamples {
         self.completion.push(request.completion_ms());
     }
 
-    fn meets(
+    fn missed_limit(
         &mut self,
         model: &Model,
         index: usize,
         schedule: Schedule,
         phase: &str,
         extra: Option<usize>,
-    ) -> bool {
+    ) -> Option<Limit> {
         let [first_limit, gap_limit, decode_limit, completion_limit] = model.latency_bounds(extra);
         let first = first_limit.check(&mut self.first);
         let gap = gap_limit.check(&mut self.gaps);
         let completion = completion_limit.check(&mut self.completion);
         let decode = decode_limit.check(&mut self.decode);
-        let pass = first.pass && gap.pass && decode.pass && completion.pass;
+        let miss = Limit::missed(!first.pass, !gap.pass, !decode.pass, !completion.pass);
         let rate = |ms: f64| {
             (model.decode_steps > 0 && ms > 0.).then(|| model.decode_steps as f64 * 1000. / ms)
         };
@@ -2068,10 +2097,10 @@ impl LatencySamples {
                 "observed_first_token_ms":first.peak,"max_observed_first_token_ms":first_limit.peak,
                 "observed_decode_gap_ms":gap.peak,"max_observed_decode_gap_ms":model.max_observed_decode_gap_ms,
                 "max_first_token_ms":first_limit.median,"max_decode_gap_ms":model.max_decode_gap_ms,
-                "eligible":pass
+                "eligible":miss.is_none()
             })
         );
-        pass
+        miss
     }
 }
 
@@ -2128,18 +2157,24 @@ impl DecodeRetention {
     }
 }
 
-fn meets_limits(
+fn missed_limits(
     config: &Config,
     samples: &mut [LatencySamples],
     schedule: Schedule,
     phase: &str,
     extra: Option<usize>,
-) -> bool {
-    let mut pass = true;
-    for (i, (model, stats)) in config.models.iter().zip(samples).enumerate() {
-        pass &= stats.meets(model, i, schedule, phase, extra);
-    }
-    pass
+) -> Vec<(usize, Limit)> {
+    config
+        .models
+        .iter()
+        .zip(samples)
+        .enumerate()
+        .filter_map(|(i, (model, stats))| {
+            stats
+                .missed_limit(model, i, schedule, phase, extra)
+                .map(|limit| (i, limit))
+        })
+        .collect()
 }
 
 struct Score {
@@ -2348,7 +2383,22 @@ fn score_floor(
 struct Measurement {
     score: Option<Score>,
     charge: SetupCharge,
-    missed_retention: Vec<usize>,
+    missed_decode: Vec<usize>,
+}
+
+impl Measurement {
+    fn record_misses(&mut self, schedule: Schedule, misses: &[(usize, Limit)]) {
+        if !schedule.overlaps() {
+            return;
+        }
+        for &(model, limit) in misses {
+            if matches!(limit, Limit::DecodeGap | Limit::DecodeRate)
+                && !self.missed_decode.contains(&model)
+            {
+                self.missed_decode.push(model);
+            }
+        }
+    }
 }
 
 fn measure(
@@ -2392,26 +2442,31 @@ fn measure(
             if matches!(calibration, Calibration::Guard { .. })
                 && (round + 1 < config.runs.get() || offset + 1 < schedules.len())
                 && config.arrival_mix().is_some()
-                && let Some((model, metric)) = samples[i]
+            {
+                let misses: Vec<_> = samples[i]
                     .latency
                     .iter()
                     .zip(&config.models)
                     .enumerate()
-                    .find_map(|(index, (stats, model))| {
+                    .filter_map(|(index, (stats, model))| {
                         stats
                             .impossible(model, case.extra, config.runs.get())
                             .map(|metric| (index, metric))
                     })
-            {
-                println!(
-                    "{}",
-                    json!({"pruned_schedule":schedules[i],"observations":round+1,
-                    "model":model,"unreachable_limit":metric})
-                );
-                return Ok(Measurement {
-                    charge,
-                    ..Default::default()
-                });
+                    .collect();
+                if let Some(&(model, metric)) = misses.first() {
+                    println!(
+                        "{}",
+                        json!({"pruned_schedule":schedules[i],"observations":round+1,
+                        "model":model,"unreachable_limit":metric,"misses":misses})
+                    );
+                    let mut measured = Measurement {
+                        charge,
+                        ..Default::default()
+                    };
+                    measured.record_misses(schedules[i], &misses);
+                    return Ok(measured);
+                }
             }
             if let Calibration::Probe(probes) = &mut calibration {
                 probes.record(i, &requests)?;
@@ -2449,21 +2504,26 @@ fn measure(
             check.observe(schedule, &mut sample.latency);
         }
     }
-    let (medians, eligible): (Vec<_>, Vec<_>) = schedules
-        .iter()
-        .zip(&mut samples)
-        .map(|(&schedule, sample)| sample.summarize(config, schedule, "calibration", case.extra))
-        .unzip();
     let mut measured = Measurement {
         charge,
-        missed_retention: retention
+        missed_decode: retention
             .iter()
             .filter(|check| !check.passes("calibration"))
             .map(|check| check.model)
             .collect(),
         score: None,
     };
-    if !measured.missed_retention.is_empty() {
+    let retention_failed = !measured.missed_decode.is_empty();
+    let (medians, eligible): (Vec<_>, Vec<_>) = schedules
+        .iter()
+        .zip(&mut samples)
+        .map(|(&schedule, sample)| {
+            let (cost, misses) = sample.summarize(config, schedule, "calibration", case.extra);
+            measured.record_misses(schedule, &misses);
+            (cost, misses.is_empty())
+        })
+        .unzip();
+    if retention_failed {
         return Ok(measured);
     }
     measured.score = rank_schedules(
@@ -2504,7 +2564,7 @@ fn validate_latency(
             }
         }
         ensure!(
-            meets_limits(config, &mut samples, schedule, "validation", None),
+            missed_limits(config, &mut samples, schedule, "validation", None).is_empty(),
             NoPlacement("reopened placement exceeded model latency limits")
         );
         for check in &mut retention {
@@ -5050,23 +5110,102 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(samples.impossible(&m, Some(0), 4), None);
-        assert_eq!(samples.impossible(&m, Some(0), 3), Some("first_token"));
+        assert_eq!(samples.impossible(&m, Some(0), 3), Some(Limit::FirstToken));
         assert_eq!(samples.impossible(&m, None, 3), None);
         samples.first.push(10.);
         assert_eq!(samples.impossible(&m, Some(0), 4), None);
         m.max_observed_decode_gap_ms = NonZeroU64::new(5);
         samples.gaps.push(6.);
-        assert_eq!(samples.impossible(&m, None, 10), Some("decode_gap"));
+        assert_eq!(samples.impossible(&m, None, 10), Some(Limit::DecodeGap));
         m.max_observed_decode_gap_ms = None;
         m.min_observed_decode_tps = NonZeroU32::new(100);
         samples.decode.push(41.);
-        assert_eq!(samples.impossible(&m, None, 10), Some("decode_rate"));
+        assert_eq!(samples.impossible(&m, None, 10), Some(Limit::DecodeRate));
         m.min_observed_decode_tps = None;
         m.max_completion_ms = NonZeroU64::new(50);
         samples.completion = vec![60., 50., 60.];
-        assert_eq!(samples.impossible(&m, None, 3), Some("completion"));
+        assert_eq!(samples.impossible(&m, None, 3), Some(Limit::Completion));
         check_rounds(Calibration::Guard { ceiling: Some(1.) }, 3)?;
         check_rounds(Calibration::Guard { ceiling: None }, 5)
+    }
+
+    #[cfg(feature = "ane")]
+    #[test]
+    fn pruned_and_complete_trials_keep_concurrent_decode_misses_only() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":0, "runs":2, "setup_us_per_region":0,
+            "models":[model(1),model(1),model(1)],
+            "drift_search":{"library":"test.dylib","eligible":[0,1,2],"max_sessions":3,
+                "max_candidates":8,"whole_reference":true, "require_drift_decode":true,
+                "arrival_mix":[{"schedule":{"DuringDecode":1},"weight":1}]}
+        }))?;
+        config.models[0].max_observed_first_token_ms = NonZeroU64::new(1);
+        config.models[1].max_observed_decode_gap_ms = NonZeroU64::new(10);
+        config.models[1].max_observed_completion_ms = NonZeroU64::new(10);
+        config.models[2].min_observed_decode_tps = NonZeroU32::new(200);
+        let run = |config: &Config, calibration| -> anyhow::Result<Measurement> {
+            let mut workers = vec![];
+            let mut inboxes = vec![];
+            for _ in &config.models {
+                let (_, ready) = mpsc::channel();
+                let (start, receive) = mpsc::channel();
+                let (events, results) = mpsc::channel();
+                inboxes.push(receive);
+                workers.push(Worker {
+                    ready,
+                    start,
+                    results,
+                });
+                // Serial warmup followed by at most two timed rounds.
+                for _ in 0..3 {
+                    events.send(Ok(Event::Prefilled)).unwrap();
+                    events
+                        .send(Ok(Event::Finished(Measure {
+                            guard_alternate: None,
+                            queue_ms: 0.,
+                            prefill_ms: 2.,
+                            handoff_ms: 0.,
+                            decode_ms: 21.,
+                            worst_gap_ms: 11.,
+                            predicted: vec![42],
+                        })))
+                        .unwrap();
+                }
+            }
+            let expected = if matches!(calibration, Calibration::Guard { .. }) {
+                2
+            } else {
+                3
+            };
+            let result = measure(
+                config,
+                &workers,
+                &vec![vec![]; 3],
+                &mut vec![],
+                PromptCase::default(),
+                SetupBasis::Standalone,
+                calibration,
+            )?;
+            assert!(result.score.is_none());
+            for inbox in inboxes {
+                assert_eq!(inbox.try_iter().count(), expected);
+            }
+            Ok(result)
+        };
+        let prune = || Calibration::Guard { ceiling: None };
+        assert_eq!(run(&config, prune())?.missed_decode, [1, 2]);
+        assert_eq!(run(&config, Calibration::Full)?.missed_decode, [1, 2]);
+        config
+            .drift_search
+            .as_mut()
+            .unwrap()
+            .arrival_mix
+            .as_mut()
+            .unwrap()[0]
+            .schedule = Schedule::Isolated;
+        assert!(run(&config, prune())?.missed_decode.is_empty());
+        assert!(run(&config, Calibration::Full)?.missed_decode.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -5334,12 +5473,12 @@ mod tests {
         }
         assert_eq!(
             samples.summarize(&config, Schedule::Concurrent, "calibration", None),
-            (117., true)
+            (117., vec![])
         );
         config.models[0].min_observed_decode_tps = NonZeroU32::new(170);
         assert_eq!(
             samples.summarize(&config, Schedule::Concurrent, "guard_trial", None),
-            (117., false)
+            (117., vec![(0, Limit::DecodeRate)])
         );
         config.models[0].min_observed_decode_tps = None;
         config.models[0].min_decode_tps = NonZeroU32::new(201);
@@ -5347,6 +5486,7 @@ mod tests {
             !samples
                 .summarize(&config, Schedule::Concurrent, "validation", None)
                 .1
+                .is_empty()
         );
         config.models[0].decode_steps = 0;
         assert!(config.placements().is_err());
@@ -5394,12 +5534,12 @@ mod tests {
         }
         assert_eq!(
             samples.summarize(&config, Schedule::Concurrent, "calibration", None),
-            (94., true)
+            (94., vec![])
         );
         config.models[0].max_observed_first_token_ms = NonZeroU64::new(29);
         assert_eq!(
             samples.summarize(&config, Schedule::Concurrent, "guard_trial", None),
-            (94., false)
+            (94., vec![(0, Limit::FirstToken)])
         );
         config.models[1].decode_steps = 0;
         assert!(
@@ -5445,12 +5585,12 @@ mod tests {
         }
         let mut check =
             |config: &Config| samples.summarize(config, Schedule::Concurrent, "test", None);
-        assert_eq!(check(&config), (95., true));
+        assert_eq!(check(&config), (95., vec![]));
         config.models[0].max_completion_ms = NonZeroU64::new(29);
-        assert_eq!(check(&config), (95., false));
+        assert_eq!(check(&config), (95., vec![(0, Limit::Completion)]));
         config.models[0].max_completion_ms = None;
         config.models[0].max_observed_completion_ms = NonZeroU64::new(39);
-        assert_eq!(check(&config), (95., false));
+        assert_eq!(check(&config), (95., vec![(0, Limit::Completion)]));
         config.models[0].decode_steps = 0;
         config.placements()?;
         assert_eq!(request(9., 0.).completion_ms(), 14.);
@@ -5506,7 +5646,11 @@ mod tests {
         }
         assert_eq!(m.latency_bounds(Some(0))[0].median, Some(100.));
         for phase in ["calibration", "guard_trial", "guard_whole"] {
-            let mut meets = |extra| samples.meets(&m, 0, Schedule::Concurrent, phase, extra);
+            let mut meets = |extra| {
+                samples
+                    .missed_limit(&m, 0, Schedule::Concurrent, phase, extra)
+                    .is_none()
+            };
             assert!(!meets(None));
             assert!(meets(Some(0)));
             assert!(meets(Some(1)));
@@ -5516,7 +5660,11 @@ mod tests {
         }
         // Peers always replay their base request during a guard comparison.
         m.guard_prompts.clear();
-        assert!(!samples.meets(&m, 1, Schedule::Concurrent, "guard_trial", Some(0)));
+        assert!(
+            samples
+                .missed_limit(&m, 1, Schedule::Concurrent, "guard_trial", Some(0))
+                .is_some()
+        );
         Ok(())
     }
 
@@ -5536,7 +5684,11 @@ mod tests {
                 predicted: vec![1],
             });
         }
-        let mut meets = |m: &Model| samples.meets(m, 0, Schedule::Concurrent, "test", None);
+        let mut meets = |m: &Model| {
+            samples
+                .missed_limit(m, 0, Schedule::Concurrent, "test", None)
+                .is_none()
+        };
         m.max_first_token_ms = NonZeroU64::new(17);
         assert!(meets(&m));
         m.max_observed_first_token_ms = NonZeroU64::new(29);
@@ -5565,7 +5717,9 @@ mod tests {
         model.max_first_token_ms = NonZeroU64::new(17);
         model.max_decode_gap_ms = NonZeroU64::new(8);
         let meets = |samples: &mut LatencySamples, m: &Model| {
-            samples.meets(m, 0, Schedule::Concurrent, "test", None)
+            samples
+                .missed_limit(m, 0, Schedule::Concurrent, "test", None)
+                .is_none()
         };
         assert!(meets(&mut samples, &model));
         model.max_observed_decode_gap_ms = NonZeroU64::new(19);

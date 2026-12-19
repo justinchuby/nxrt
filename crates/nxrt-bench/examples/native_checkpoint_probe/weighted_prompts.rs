@@ -435,7 +435,7 @@ impl Mix {
             let Measurement {
                 score,
                 charge,
-                missed_retention,
+                missed_decode,
             } = match result {
                 Err(e)
                     if guard
@@ -477,7 +477,7 @@ impl Mix {
                 // Only refine a measured prefix with no valid primary fallback.
                 peer_miss |= ran
                     && sample.whole_ms.is_none()
-                    && missed_retention.iter().any(|&i| i != self.model);
+                    && missed_decode.iter().any(|&i| i != self.model);
                 let staged = counters.staged_bytes() - before;
                 let staging_ok = policy.is_none_or(|s| s.accepts(staged));
                 let use_guard =
