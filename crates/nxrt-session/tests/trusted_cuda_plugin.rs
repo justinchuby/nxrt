@@ -678,14 +678,30 @@ fn configured_cuda_factory_grows_governed_backing_without_moving_data()
         },
         offload::DeviceOffloadPolicy,
     };
-    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
 
     if std::env::var_os(CUDA_EP_LIB_ENV).is_none() {
         return Err("set ONNX_GENAI_CUDA_EP_LIB to the CUDA-enabled plugin cdylib".into());
     }
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
-    let governor = GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger)))?;
+    let governor = GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger.clone())))?;
+    let Err(refusal) = CudaPluginFactoryHandle::open(
+        0,
+        Some(DeviceOffloadPolicy {
+            managed_no_spill: true,
+            dynamic_kv_weight_lending: true,
+            ..DeviceOffloadPolicy::default()
+        }),
+        Some(governor.clone()),
+    ) else {
+        panic!("a lease-only host must not receive a lending-enabled CUDA factory");
+    };
+    assert!(
+        refusal.to_string().contains("shared ProcessMemoryManager"),
+        "{refusal}"
+    );
+    assert_eq!(ledger.used(Tier::Device), 0);
     let factory = CudaPluginFactoryHandle::open(
         0,
         Some(DeviceOffloadPolicy {
@@ -752,6 +768,16 @@ fn configured_cuda_factory_grows_governed_backing_without_moving_data()
     factory.deallocate(tail)?;
     factory.deallocate(state)?;
     factory.wait_for_deferred_releases()?;
+    drop(factory);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while ledger.used(Tier::Device) != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "governed factory still charges {} Device bytes after close",
+            ledger.used(Tier::Device)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     Ok(())
 }
 

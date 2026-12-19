@@ -121,7 +121,12 @@ fn cuda_plugin_pre_factory_pairs_with(
         pairs.push(("cuda.wheel_search_paths".to_owned(), joined));
     }
     pairs.push(("cuda.device_ordinal".to_owned(), ordinal.to_string()));
-    let policy = offload_policy.unwrap_or_default();
+    let policy = offload_policy.unwrap_or(DeviceOffloadPolicy {
+        // The Native factory requires explicit authority participation to lend.
+        // Do not turn the standalone CUDA default into a Native ABI request.
+        dynamic_kv_weight_lending: false,
+        ..DeviceOffloadPolicy::default()
+    });
     pairs.extend(policy.to_configure_pairs());
     Ok(pairs)
 }
@@ -608,12 +613,6 @@ impl CudaPluginFactoryHandle {
                 memory.ordinal()
             )));
         }
-        let offload_policy = offload_policy.or_else(|| {
-            governed.as_ref().map(|_| DeviceOffloadPolicy {
-                dynamic_kv_weight_lending: false,
-                ..DeviceOffloadPolicy::default()
-            })
-        });
         let options = PluginSessionOptions::new(
             cuda_plugin_pre_factory_pairs(ordinal, offload_policy)?
                 .into_iter()
@@ -1747,6 +1746,20 @@ mod tests {
         assert!(validate_runtime_api_table(p, &bad_ver).is_err());
 
         assert!(!validate_graph_api_table(&NxrtDeviceGraphApiV1::default()));
+    }
+
+    #[test]
+    fn pre_factory_pairs_default_to_non_lending_but_preserve_explicit_requests() {
+        let configured = |policy| {
+            cuda_plugin_pre_factory_pairs_with(&[], 0, policy)
+                .unwrap()
+                .into_iter()
+                .find(|(key, _)| key == "cuda.offload.dynamic_kv_weight_lending")
+                .expect("encode the native lending policy")
+                .1
+        };
+        assert_eq!(configured(None), "0");
+        assert_eq!(configured(Some(DeviceOffloadPolicy::default())), "1");
     }
 
     #[test]

@@ -181,6 +181,69 @@ fn cuda_plugin_negotiates_the_semantic_state_abi_without_a_gpu() {
     assert!(api.is_null());
 }
 
+#[test]
+fn configured_factory_rejects_managed_lending_before_creating_an_owner() {
+    use std::{ffi::CStr, sync::OnceLock};
+
+    unsafe extern "C" fn create(
+        _: ort::OrtErrorCode,
+        message: *const std::ffi::c_char,
+    ) -> *mut ort::OrtStatus {
+        Box::into_raw(Box::new(unsafe { CStr::from_ptr(message) }.to_owned())).cast()
+    }
+
+    unsafe extern "C" fn api(_: u32) -> *const ort::OrtApi {
+        static API: OnceLock<ort::OrtApi> = OnceLock::new();
+        API.get_or_init(|| ort::OrtApi {
+            CreateStatus: Some(create),
+            ..Default::default()
+        })
+    }
+
+    let api_base = ort::OrtApiBase {
+        GetApi: Some(api),
+        GetVersionString: None,
+    };
+    for key in [
+        c"cuda.offload.managed_no_spill",
+        c"cuda.offload.dynamic_kv_weight_lending",
+    ] {
+        let mut factory = ptr::dangling_mut();
+        let status = unsafe {
+            nxrt_ep_cuda_plugin::nxrt_ep_create_configured_factory_v1(
+                ptr::null(),
+                c"cuda_ep".as_ptr(),
+                &api_base,
+                &key.as_ptr(),
+                &c"1".as_ptr(),
+                1,
+                &mut factory,
+            )
+        };
+        assert!(
+            factory.is_null(),
+            "no private or ungoverned factory may be returned"
+        );
+        assert!(
+            !status.is_null(),
+            "lending refusal must reach the Native host"
+        );
+        let message = unsafe { Box::from_raw(status.cast::<std::ffi::CString>()) };
+        assert!(
+            message
+                .to_string_lossy()
+                .contains("shared ProcessMemoryManager"),
+            "{message:?}"
+        );
+        assert!(
+            message
+                .to_string_lossy()
+                .contains("cuda.offload.dynamic_kv_weight_lending"),
+            "{message:?}"
+        );
+    }
+}
+
 // ─── B1 regression: EP outliving the MutexGuard ──────────────────────────────
 
 /// Verify that creating a shared-EP-backed allocator does not produce a

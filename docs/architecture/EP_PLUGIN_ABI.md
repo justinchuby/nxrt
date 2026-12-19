@@ -39,6 +39,8 @@ For eager caller-owned I/O, prepare a strict resident plan without aliases, allo
 
 `into_completed()` hands the completed owner to the next invocation without transferring bytes. `read_output_buffer()` explicitly copies just one completed output to Host, so a text decoder can read logits while KV remains resident.
 
+`GovernedDeviceV1` authorizes ordinary Device leases only. Native host configuration defaults to non-lending and preserves explicit policy requests. A configured Native CUDA factory refuses requested KV/weight lending instead of substituting an ungoverned factory or independent lending authority. The missing contract is a host-owned allocator registration and mapped-growth grant whose physical spend, retained failures, and release receipts settle against the same `ProcessMemoryManager`. An ordinary lease or the existing range-only backing callbacks cannot represent that transaction.
+
 The Native host marks `CreateEp` as compile-only with the reserved `nxrt.internal.compile_only` session option. The exported EP still uses its kernel descriptors to check claims and types, but does not publish an ORT kernel registry to a host that only executes compiled partitions. External ORT continues to receive its normal registry.
 
 The strict Device boundary includes only actual graph values. An omitted ONNX input or output slot remains absent inside the compiled partition; it does not add an invocation port or waive schema and kernel admission.

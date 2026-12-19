@@ -1500,6 +1500,39 @@ pub unsafe extern "C" fn nxrt_ep_create_configured_factory_v1(
         }
     };
 
+    let mut per_factory_cfg = PluginPreFactoryConfig {
+        ordinal: parsed.ordinal,
+        offload_policy: None,
+        device_owned_initializers: parsed.device_owned_initializers,
+    };
+    let explicitly_configured_lending = parsed
+        .offload_pairs
+        .iter()
+        .any(|(key, _)| key == "cuda.offload.dynamic_kv_weight_lending");
+    if !parsed.offload_pairs.is_empty() {
+        let policy = per_factory_cfg
+            .offload_policy
+            .get_or_insert_with(nxrt_ep_api::offload::DeviceOffloadPolicy::default);
+        for (k, v) in &parsed.offload_pairs {
+            if let Err(err) = policy.apply_configure_pair(k, v) {
+                return create_status_for_api_base(api_base, &err.to_string());
+            }
+        }
+    }
+    if per_factory_cfg
+        .offload_policy
+        .as_ref()
+        .is_some_and(|policy| {
+            policy.dynamic_kv_weight_lending
+                && (explicitly_configured_lending || !governed.is_null() || policy.managed_no_spill)
+        })
+    {
+        return create_status_for_api_base(
+            api_base,
+            "nxrt_ep_create_configured_factory_v1: Native CUDA lending requires the host's shared ProcessMemoryManager and mapped-growth authority; GovernedDeviceV1 only carries ordinary leases. Disable cuda.offload.dynamic_kv_weight_lending for a device-resident model, or select a backend that supports shared lending.",
+        );
+    }
+
     #[cfg(feature = "cuda")]
     if let Some(paths) = parsed.wheel_roots {
         let rc = install_wheel_search_paths(paths);
@@ -1510,22 +1543,6 @@ pub unsafe extern "C" fn nxrt_ep_create_configured_factory_v1(
                     "nxrt_ep_create_configured_factory_v1: wheel search path installation failed (code {rc})"
                 ),
             );
-        }
-    }
-
-    let mut per_factory_cfg = PluginPreFactoryConfig {
-        ordinal: parsed.ordinal,
-        offload_policy: None,
-        device_owned_initializers: parsed.device_owned_initializers,
-    };
-    if !parsed.offload_pairs.is_empty() {
-        let policy = per_factory_cfg
-            .offload_policy
-            .get_or_insert_with(nxrt_ep_api::offload::DeviceOffloadPolicy::default);
-        for (k, v) in &parsed.offload_pairs {
-            if let Err(err) = policy.apply_configure_pair(k, v) {
-                return create_status_for_api_base(api_base, &err.to_string());
-            }
         }
     }
 
