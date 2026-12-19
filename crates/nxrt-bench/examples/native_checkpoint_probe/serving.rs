@@ -366,11 +366,21 @@ impl Config {
                     && m.max_observed_decode_gap_ms.is_none()
                     && m.decode_gap_cost.is_none()
                     && m.decode_rate_cost.is_none()
+                    && m.min_decode_retention_percent.is_none()
                     && m.min_decode_tps.is_none()
                     && m.min_observed_decode_tps.is_none())
                     || m.decode_steps > 0,
                 "model {i} needs positive decode_steps to measure decode gaps or sustained rates"
             );
+            if let Some(percent) = m.min_decode_retention_percent {
+                ensure!(
+                    percent.get() <= 100
+                        && self.models.len() > 1
+                        && self.arrival_mix().is_some_and(|mix| mix.len() > 1
+                            && mix.iter().any(|a| a.schedule == Schedule::Isolated)),
+                    "model {i} requested min_decode_retention_percent={percent}. Use 1..=100 with multiple models and an arrival_mix containing Isolated and at least one overlapping schedule"
+                );
+            }
         }
         let mut plans = vec![Placement::default()];
         let Some(search) = &self.drift_search else {
@@ -786,6 +796,7 @@ struct Model {
     decode_gap_cost: Option<LatencyCost>,
     decode_rate_cost: Option<DecodeRateCost>,
     min_decode_tps: Option<NonZeroU32>,
+    min_decode_retention_percent: Option<NonZeroU32>,
     min_observed_decode_tps: Option<NonZeroU32>,
     completion_cost: Option<LatencyCost>,
     max_completion_ms: Option<NonZeroU64>,
@@ -2064,6 +2075,59 @@ impl LatencySamples {
     }
 }
 
+/// One placement and prompt at a time. Arrival weights affect cost only.
+struct DecodeRetention {
+    model: usize,
+    percent: NonZeroU32,
+    isolated: Option<f64>,
+    overlaps: Vec<(Schedule, f64)>,
+}
+
+impl DecodeRetention {
+    fn checks(config: &Config) -> Vec<Self> {
+        config
+            .models
+            .iter()
+            .enumerate()
+            .filter_map(|(model, m)| {
+                Some(Self {
+                    model,
+                    percent: m.min_decode_retention_percent?,
+                    isolated: None,
+                    overlaps: Vec::new(),
+                })
+            })
+            .collect()
+    }
+
+    fn observe(&mut self, schedule: Schedule, samples: &mut [LatencySamples]) {
+        let ms = median(&mut samples[self.model].decode);
+        if schedule == Schedule::Isolated {
+            self.isolated = Some(ms);
+        } else {
+            self.overlaps.push((schedule, ms));
+        }
+    }
+
+    fn passes(&self, phase: &str) -> bool {
+        let mut eligible = !self.overlaps.is_empty();
+        for &(schedule, ms) in &self.overlaps {
+            // Decode step counts match, so the rate ratio is the inverse duration ratio.
+            let pass = ms > 0.
+                && self.isolated.is_some_and(|base| {
+                    base > 0. && 100. * base >= ms * f64::from(self.percent.get())
+                });
+            println!(
+                "{}",
+                json!({"decode_retention_check":phase,"model":self.model,"schedule":schedule,
+                "isolated_decode_ms":self.isolated,"median_decode_ms":ms,"min_decode_retention_percent":self.percent,"eligible":pass})
+            );
+            eligible &= pass;
+        }
+        eligible
+    }
+}
+
 fn meets_limits(
     config: &Config,
     samples: &mut [LatencySamples],
@@ -2366,11 +2430,20 @@ fn measure(
             return Ok((None, charge));
         }
     }
+    let mut retention = DecodeRetention::checks(config);
+    for (&schedule, sample) in schedules.iter().zip(&mut samples) {
+        for check in &mut retention {
+            check.observe(schedule, &mut sample.latency);
+        }
+    }
     let (medians, eligible): (Vec<_>, Vec<_>) = schedules
         .iter()
         .zip(&mut samples)
         .map(|(&schedule, sample)| sample.summarize(config, schedule, "calibration", case.extra))
         .unzip();
+    if !retention.iter().all(|check| check.passes("calibration")) {
+        return Ok((None, charge));
+    }
     let score = rank_schedules(
         config.arrival_mix(),
         schedules.clone(),
@@ -2389,7 +2462,7 @@ fn measure(
 fn validate_latency(
     config: &Config,
     workers: &[Worker],
-    schedule: Schedule,
+    schedules: &[Schedule],
     reference: &mut Vec<Vec<u32>>,
 ) -> anyhow::Result<()> {
     let constrained = config
@@ -2397,17 +2470,28 @@ fn validate_latency(
         .iter()
         .flat_map(|m| m.latency_bounds(None))
         .any(|bounds| bounds.median.is_some() || bounds.peak.is_some());
-    let mut samples = vec![LatencySamples::default(); workers.len()];
-    let rounds = if constrained { config.runs.get() } else { 1 };
-    for round in 0..rounds {
-        let (_, requests) = trial(workers, schedule, "validation", round, reference)?;
-        for (stats, request) in samples.iter_mut().zip(&requests) {
-            stats.record(request);
+    let mut retention = DecodeRetention::checks(config);
+    let constrained = constrained || !retention.is_empty();
+    for &schedule in schedules {
+        let mut samples = vec![LatencySamples::default(); workers.len()];
+        let rounds = if constrained { config.runs.get() } else { 1 };
+        for round in 0..rounds {
+            let (_, requests) = trial(workers, schedule, "validation", round, reference)?;
+            for (stats, request) in samples.iter_mut().zip(&requests) {
+                stats.record(request);
+            }
+        }
+        ensure!(
+            meets_limits(config, &mut samples, schedule, "validation", None),
+            NoPlacement("reopened placement exceeded model latency limits")
+        );
+        for check in &mut retention {
+            check.observe(schedule, &mut samples);
         }
     }
     ensure!(
-        meets_limits(config, &mut samples, schedule, "validation", None),
-        NoPlacement("reopened placement exceeded model latency limits")
+        retention.iter().all(|check| check.passes("validation")),
+        NoPlacement("reopened placement missed minimum decode retention")
     );
     Ok(())
 }
@@ -2447,7 +2531,7 @@ fn verify(config: &Config, ready: &[Ready], drift: &Placement) -> anyhow::Result
 
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "{0}. Review latency_check and candidate rejections, then adjust the budgets or eligible placements"
+    "{0}. Review latency_check, decode_retention_check and candidate rejections, then adjust the budgets or eligible placements"
 )]
 struct NoPlacement(&'static str);
 
@@ -2694,7 +2778,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                     let selected = score
                         .as_ref()
                         .ok_or(NoPlacement("no schedule met the model latency limits"))?;
-                    validate_latency(&config, workers, selected.schedules[0], &mut reference)?;
+                    validate_latency(&config, workers, &selected.schedules, &mut reference)?;
                 }
                 Ok(score)
             },
@@ -2811,9 +2895,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                     selected.schedules[0]
                 };
                 trial(workers, warmup, "validation_warmup", 0, &mut reference)?;
-                for &schedule in &selected.schedules {
-                    validate_latency(&config, workers, schedule, &mut reference)?;
-                }
+                validate_latency(&config, workers, &selected.schedules, &mut reference)?;
                 #[cfg(feature = "ane")]
                 if deployed
                     .decode_only
@@ -3073,6 +3155,7 @@ mod tests {
             decode_gap_cost: None,
             decode_rate_cost: None,
             min_decode_tps: None,
+            min_decode_retention_percent: None,
             min_observed_decode_tps: None,
             completion_cost: None,
             max_completion_ms: None,
@@ -5138,6 +5221,60 @@ mod tests {
         let (second, arrival, _) = rx.recv()?;
         assert_eq!((first, second), (0, 1));
         assert!(arrival >= finish);
+        Ok(())
+    }
+
+    #[test]
+    fn decode_retention_compares_each_arrival_to_its_own_isolated_median() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":0, "runs":3, "setup_us_per_region":0,
+            "models":[model(1),model(1)],
+            "drift_search":{"library":"test.dylib","eligible":[0,1],"max_sessions":2,
+                "max_candidates":8,"whole_reference":true, "require_drift_decode":true,
+                "arrival_mix":[{"schedule":"Concurrent","weight":99},
+                    {"schedule":{"DuringDecode":1},"weight":1},{"schedule":"Isolated","weight":1}]}
+        }))?;
+        config.models[1].min_decode_retention_percent = NonZeroU32::new(65);
+        config.placements()?;
+        let observe = |check: &mut DecodeRetention, schedule, ms| {
+            let mut samples = [
+                LatencySamples::default(),
+                LatencySamples {
+                    decode: vec![ms + 10., ms - 1., ms],
+                    ..Default::default()
+                },
+            ];
+            check.observe(schedule, &mut samples);
+        };
+        let mut trial = DecodeRetention::checks(&config).remove(0);
+        observe(&mut trial, Schedule::Concurrent, 100.);
+        assert!(!trial.passes("calibration"));
+        observe(&mut trial, Schedule::Isolated, 65.);
+        assert!(trial.passes("calibration"));
+        observe(&mut trial, Schedule::DuringDecode(1), 101.);
+        assert!(!trial.passes("guard_trial"));
+        let mut replay = DecodeRetention::checks(&config).remove(0);
+        observe(&mut replay, Schedule::Isolated, 64.);
+        observe(&mut replay, Schedule::Concurrent, 100.);
+        assert!(!replay.passes("validation"));
+
+        config.models[1].min_decode_retention_percent = NonZeroU32::new(101);
+        assert!(config.placements().is_err());
+        config.models[1].min_decode_retention_percent = NonZeroU32::new(100);
+        config.models[1].decode_steps = 0;
+        assert!(config.placements().is_err());
+        config.models[1].decode_steps = 4;
+        config
+            .drift_search
+            .as_mut()
+            .unwrap()
+            .arrival_mix
+            .as_mut()
+            .unwrap()
+            .pop();
+        assert!(config.placements().is_err());
+        config.drift_search = None;
+        assert!(config.placements().is_err());
         Ok(())
     }
 
