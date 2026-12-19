@@ -2,6 +2,13 @@
 
 use nxrt_ir::Node;
 
+pub const CUDA_SOURCE: &str = include_str!("group_normalization_device.h");
+pub const HIP_SOURCE: &str = concat!(
+    "#define NXRT_GROUP_HIP 1\n",
+    include_str!("group_normalization_device.h"),
+    "\0",
+);
+
 /// Read the stage-one precision declaration, or `None` for the legacy input-typed schema.
 pub fn declared_stash_type(node: &Node, opset: u64) -> Result<Option<i64>, String> {
     if opset < 21 {

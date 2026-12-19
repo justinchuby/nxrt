@@ -1770,6 +1770,70 @@ fn strict_symbolic_rocm_routes_rms_norm_with_resident_initializers()
 
 #[test]
 #[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn strict_rocm_group_norm_uses_declared_stash_before_float64_affine()
+-> Result<(), Box<dyn std::error::Error>> {
+    let make_double = |shape, values: &[f64]| {
+        let bytes: Vec<_> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+        Tensor::from_raw(DataType::Float64, shape, &bytes)
+    };
+    let x = make_double(
+        vec![1, 2, 2],
+        &[16_777_216.0, 16_777_217.0, 16_777_216.0, 16_777_217.0],
+    )?;
+    let scale = make_double(vec![2], &[2.0, 3.0])?;
+    let bias = make_double(vec![2], &[-0.25, 16_777_217.0])?;
+    let feeds = [("x", &x), ("scale", &scale), ("bias", &bias)];
+    for (opset, expected) in [
+        (18, [-1.25, 0.75, 16_777_215.5, 16_777_218.5]),
+        (29, [-0.25, -0.25, 16_777_217.0, 16_777_217.0]),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", opset);
+        let x = graph.create_named_value("x", DataType::Float64, static_shape([1, 2, 2]));
+        let scale = graph.create_named_value("scale", DataType::Float64, static_shape([2]));
+        let bias = graph.create_named_value("bias", DataType::Float64, static_shape([2]));
+        let y = graph.create_named_value("y", DataType::Float64, static_shape([1, 2, 2]));
+        graph.set_inputs(vec![x, scale, bias]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(
+            NodeId(0),
+            "GroupNormalization",
+            vec![Some(x), Some(scale), Some(bias)],
+            vec![y],
+        );
+        node.attributes
+            .insert("num_groups".into(), Attribute::Int(2));
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(0.75));
+        graph.insert_node(node);
+        let mut rocm = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .option("optimization", "none")
+            .option("opset_conversion", "strict")
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .build()?;
+        assert_eq!(rocm.graph().opset_import(""), Some(29));
+        assert!(rocm.execution_provider_fallback_report().is_none());
+        assert_eq!(rocm.graph().nodes().len(), 1);
+        assert_eq!(
+            rocm.graph().nodes().values().next().unwrap().op_type,
+            PLUGIN_FUSED_OP
+        );
+        let output = rocm.run(&feeds)?;
+        assert_eq!(
+            output[0].as_bytes(),
+            expected.map(f64::to_le_bytes).concat(),
+            "opset {opset}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn strict_rocm_rms_norm_rounds_float_squares_before_reduction()
 -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ir::{Attribute, TensorData, WeightRef};

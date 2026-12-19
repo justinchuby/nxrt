@@ -975,6 +975,8 @@ dtype and expands the per-group affine parameters to per-channel parameters.
 CUDA lowers Float32, Float64, Float16, and BFloat16 GroupNormalization with
 these stash precisions. Low-precision statistics round between stages, and
 the affine stage uses the tensor dtype, not the stash dtype.
+ROCm uses the same reduction and affine stages for Float32/Float64 tensors
+with FLOAT or DOUBLE stashes. It does not claim packed half stashes.
 For bounded static channel counts and known affine shapes, the converter
 shares a constant Gather index table between Scale and Bias; symbolic shapes
 keep the shape-driven expansion. Drift Metal executes low-precision stashes

@@ -15,6 +15,7 @@ use nxrt_ir::{
 };
 
 use crate::attention::{self, Attention};
+use crate::group_normalization;
 use crate::hip::{CopyKind, HipDevice, HipKernel};
 use crate::hiprtc::HipRtc;
 use crate::label_encoder;
@@ -48,6 +49,7 @@ pub struct AmdGpuExecutionProvider {
     packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
+    group_normalization_module: OnceLock<Result<Arc<HipKernel>>>,
     label_lookup_module: OnceLock<Result<Arc<HipKernel>>>,
     one_hot_module: OnceLock<Result<Arc<HipKernel>>>,
     feature_extractor_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -84,6 +86,7 @@ impl AmdGpuExecutionProvider {
             packed_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
+            group_normalization_module: OnceLock::new(),
             label_lookup_module: OnceLock::new(),
             one_hot_module: OnceLock::new(),
             feature_extractor_module: OnceLock::new(),
@@ -364,6 +367,19 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
+        if group_normalization::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU GroupNormalization compiler is unavailable: {error}"
+                ));
+            }
+            return match group_normalization::Spec::parse(node, opset)
+                .and_then(|spec| spec.admit(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(3),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if rms_norm::matches(node) {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
@@ -512,6 +528,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             attention::Spec::parse(node, opset)?;
         } else if rms_norm::matches(node) {
             rms_norm::Spec::parse(node, opset)?;
+        } else if group_normalization::matches(node) {
+            group_normalization::Spec::parse(node, opset)?;
         } else if label_encoder::matches(node) {
             label_encoder::parse(node, opset)?;
         } else if one_hot_spec::matches(node) {
@@ -622,6 +640,17 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     &self.rms_norm_module,
                     concat!(include_str!("rms_norm.hip"), "\0"),
                     c"rms_norm",
+                )?,
+                device: self.device,
+            }));
+        }
+        if group_normalization::matches(node) {
+            return Ok(Box::new(group_normalization::GroupNorm {
+                spec: group_normalization::Spec::parse(node, opset)?,
+                kernel: self.hip_kernel(
+                    &self.group_normalization_module,
+                    nxrt_ep_ops::group_normalization::HIP_SOURCE,
+                    c"group_normalization",
                 )?,
                 device: self.device,
             }));
