@@ -983,6 +983,8 @@ fn assignment(
             ane_tile_rows: tile,
             ane_prefill_widths: vec![],
             ane_replicas: None,
+            ane_prefill_pipelines: None,
+            ane_pipeline_mix: vec![],
             decode_pair_us: None,
             workers: NonZeroUsize::new(if concurrent { 2 } else { 1 }),
             route,
@@ -1132,6 +1134,7 @@ fn export_preserves_the_priced_phase_and_its_banks() -> Result<()> {
                 weight_bytes: NonZeroUsize::new(4096).unwrap(),
                 prefill_saved_us: 8.,
                 decode_saved_us: 0.,
+                pipeline_saved_us: 0.,
             }],
             scope,
         };

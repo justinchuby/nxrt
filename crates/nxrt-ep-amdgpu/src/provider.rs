@@ -17,6 +17,7 @@ use nxrt_ir::{
 
 use crate::argmax;
 use crate::attention::{self, Attention};
+use crate::cache_attention;
 use crate::fp32_pair::{self, Fp32Pair};
 use crate::gather;
 use crate::group_normalization;
@@ -53,10 +54,14 @@ pub struct AmdGpuExecutionProvider {
     swish_mul_module: OnceLock<Result<Arc<HipKernel>>>,
     q8_module: OnceLock<Result<Arc<HipKernel>>>,
     q5_module: OnceLock<Result<Arc<HipKernel>>>,
+    q5_four_rows_module: OnceLock<Option<Arc<HipKernel>>>,
     q4_k_module: OnceLock<Result<Arc<HipKernel>>>,
     q6_k_module: OnceLock<Result<Arc<HipKernel>>>,
+    q6_four_rows_module: OnceLock<Option<Arc<HipKernel>>>,
     packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
+    cache_attention_module: OnceLock<Result<Arc<HipKernel>>>,
+    cache_attention_wave64_module: OnceLock<Option<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
     group_normalization_module: OnceLock<Result<Arc<HipKernel>>>,
     gather_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -98,10 +103,14 @@ impl AmdGpuExecutionProvider {
             swish_mul_module: OnceLock::new(),
             q8_module: OnceLock::new(),
             q5_module: OnceLock::new(),
+            q5_four_rows_module: OnceLock::new(),
             q4_k_module: OnceLock::new(),
             q6_k_module: OnceLock::new(),
+            q6_four_rows_module: OnceLock::new(),
             packed_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
+            cache_attention_module: OnceLock::new(),
+            cache_attention_wave64_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
             group_normalization_module: OnceLock::new(),
             gather_module: OnceLock::new(),
@@ -131,23 +140,90 @@ impl AmdGpuExecutionProvider {
         name: &CStr,
     ) -> Result<Arc<HipKernel>> {
         module
-            .get_or_init(|| {
-                let compiler = self.hiprtc.as_ref().map_err(|error| {
-                    EpError::KernelFailed(format!(
-                        "cannot initialize AMD GPU kernel {name:?}: {error}"
-                    ))
-                })?;
-                let source = CStr::from_bytes_with_nul(source.as_bytes())
-                    .expect("built-in HIP source contains no NUL");
-                let code = {
-                    let _guard = self.hip.select()?;
-                    compiler.compile_for_selected_device(source, name)?
-                };
-                HipKernel::load(self.hip.clone(), &code, name).map(Arc::new)
-            })
+            .get_or_init(|| self.compile_hip_kernel(source, name))
             .as_ref()
             .map(Arc::clone)
             .map_err(|error| EpError::KernelFailed(error.to_string()))
+    }
+
+    fn compile_hip_kernel(&self, source: &str, name: &CStr) -> Result<Arc<HipKernel>> {
+        let compiler = self.hiprtc.as_ref().map_err(|error| {
+            EpError::KernelFailed(format!(
+                "cannot initialize AMD GPU kernel {name:?}: {error}"
+            ))
+        })?;
+        let source = CStr::from_bytes_with_nul(source.as_bytes())
+            .expect("built-in HIP source contains no NUL");
+        let code = {
+            let _guard = self.hip.select()?;
+            compiler.compile_for_selected_device(source, name)?
+        };
+        HipKernel::load(self.hip.clone(), &code, name).map(Arc::new)
+    }
+
+    fn cache_attention_wave64_kernel(&self) -> Option<Arc<HipKernel>> {
+        self.cache_attention_wave64_module.get_or_init(|| {
+            let wave_width = match self.hip.wave_width() {
+                Ok(width) => width,
+                Err(error) => {
+                    tracing::warn!(%error, "AMD FP16 cache Attention is using the general kernel because wave width could not be queried");
+                    return None;
+                }
+            };
+            if wave_width != attention::WAVE64_LANES as u32 {
+                return None;
+            }
+            match self.compile_hip_kernel(
+                concat!(
+                    "#define NXRT_F16_CACHE\n",
+                    "#define NXRT_F16_CACHE_WAVE64\n",
+                    include_str!("attention.hip"),
+                    "\0",
+                ),
+                c"causal_attention_f16_cache_wave64",
+            ) {
+                Ok(kernel) => Some(kernel),
+                Err(error) => {
+                    tracing::warn!(%error, "AMD FP16 cache Attention is using the general kernel because the optional wave64 kernel could not be compiled or loaded");
+                    None
+                }
+            }
+        }).clone()
+    }
+
+    fn packed_four_rows_kernel(&self, encoding: Encoding) -> Option<Arc<HipKernel>> {
+        let (module, source, entry) = match encoding {
+            Encoding::Q5 => (
+                &self.q5_four_rows_module,
+                crate::packed_projection::Q5_FOUR_ROWS_SOURCE,
+                c"packed_projection_four_rows",
+            ),
+            Encoding::Q6K => (
+                &self.q6_four_rows_module,
+                crate::packed_projection::Q6_FOUR_ROWS_SOURCE,
+                c"packed_projection_four_rows_q6",
+            ),
+            Encoding::Q8 | Encoding::Q4K => return None,
+        };
+        module
+            .get_or_init(|| {
+                match self.hip.wave_width() {
+                    Ok(64) => {}
+                    Ok(_) => return None,
+                    Err(error) => {
+                        tracing::warn!(?entry, %error, "AMD packed projection is using the stock kernel because HIP wave width could not be queried");
+                        return None;
+                    }
+                }
+                match self.compile_hip_kernel(source, entry) {
+                    Ok(kernel) => Some(kernel),
+                    Err(error) => {
+                        tracing::warn!(?entry, %error, "AMD packed projection is using the stock kernel because the optional gfx942 four-row module is unavailable");
+                        None
+                    }
+                }
+            })
+            .clone()
     }
 
     /// Opaque HIP stream handle borrowed for the lifetime of this provider.
@@ -245,6 +321,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 Box::new(rotary_phase::Fuse),
                 Box::new(swiglu::Fuse),
                 Box::new(residual_rms::Fuse),
+                Box::new(cache_attention::Fuse),
             ]
         } else {
             Vec::new()
@@ -264,6 +341,9 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 claims.push(node.id());
             } else if residual_rms::matches(node) {
                 residual_rms::check_node(graph, node, opset)?;
+                claims.push(node.id());
+            } else if cache_attention::matches(node) {
+                cache_attention::check_node(graph, node, opset)?;
                 claims.push(node.id());
             }
         }
@@ -312,6 +392,23 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     c"residual_rms",
                 )?,
                 device: self.device,
+            }));
+        }
+        if cache_attention::matches(request.node) {
+            return Ok(Box::new(Attention {
+                spec: cache_attention::check_node(request.graph, request.node, opset)?,
+                kernel: self.hip_kernel(
+                    &self.cache_attention_module,
+                    concat!(
+                        "#define NXRT_F16_CACHE\n",
+                        include_str!("attention.hip"),
+                        "\0"
+                    ),
+                    c"causal_attention_f16_cache",
+                )?,
+                device: self.device,
+                cache: attention::Cache::Float16,
+                wave64_decode: self.cache_attention_wave64_kernel(),
             }));
         }
         rotary_phase::check_node(request.graph, request.node, opset)?;
@@ -777,6 +874,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     c"causal_attention",
                 )?,
                 device: self.device,
+                cache: attention::Cache::Float32,
+                wave64_decode: None,
             }));
         }
         if rms_norm::matches(node) {
@@ -868,6 +967,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                         self.hip_kernel(module, source, c"packed_projection")?,
                         self.device,
                         shapes,
+                        || self.packed_four_rows_kernel(geometry.encoding),
                     )?))
                 }
                 PackedGeometry::GetRows(geometry) => Ok(Box::new(GetRows::new(

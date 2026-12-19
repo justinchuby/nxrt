@@ -129,6 +129,80 @@ Explicit layer cuts and guards keep their own candidate slots. Use the
 default exhaustive mode for weighted guard prompts or to cover every
 combination. A shortlist can miss a faster combination.
 
+### Measuring parallel feed-forward programs
+
+On multi-engine hardware, set a shared program limit and a positive
+`split_pipeline_probes` count to benchmark additional programs for each
+shortlisted prefill variant. With two eligible models, one width each
+and no other variants, this reserves at most seven trials.
+
+```python
+plan["ane_max_regions"] = 96
+plan["drift_search"].update(
+    split_probes=2, split_pipeline_probes=2, max_candidates=7,
+)
+```
+
+The whole Drift reference and each ordinary split remain candidates.
+After each split runs, the provider reports how many distinct admitted
+banks could overlap adjacent tiles or execute independent hidden slices.
+Only the consecutive eligible ranks starting from the first bank can be
+funded without wasting a slot. The search spreads trials up to the smaller
+of this count and the remaining fleet slots. For example, 22 profitable banks and 30 free slots yield
+trials with 11 and 22 extra programs for two probes on one model. A
+single engine or zero spare slots adds no trials. Each trial
+uses a fresh pool and pays the configured setup cost per extra program.
+The same immutable weights fund both stages.
+
+For a weighted `decode_guard`, omit `split_probes` and set
+`split_pipeline_probes` with `ane_max_regions`. Reserve this many extra
+candidates per full guard variant and tile width in `max_candidates`.
+The probe measures each grant against the original weighted requests,
+including whole Drift fallbacks. Prefix cuts keep their own budget.
+
+Within each grant the ANE provider ranks admitted banks by estimated
+microseconds saved from overlapping tiles. With no mix it uses the
+anchor length. With a mix it subtracts extra dispatch time for every
+executed tile before averaging, including requests too short for any
+overlap. Host-only projections contribute zero. A net loss earns no
+grant. The residency planner still prices baseline prefill separately.
+A winning weighted guard exports sorted `ane_pipeline_mix` pairs of
+prompt lengths and positive relative frequencies for the retained
+lengths. Reopening rebuilds the ranking for those lengths. If validation
+drops another length, the search rejects that trial to avoid deploying
+a different program allocation.
+
+The provider resolves ties by graph node ID before lazy binding.
+A short first prompt cannot revoke an admitted bank's rank or change its
+estimated savings. Binding still checks the actual layout and memory limit.
+A single tile executes both stages of a producer/consumer pipeline without
+overlap. A wide SwiGLU already partitioned into two contraction slices can
+instead run the slices concurrently on that tile. Its estimate charges a
+second input traversal and the host reduction on shared output surfaces.
+Later requests reuse the same programs. Include short prompts when measuring
+mixed workloads.
+The measured search still decides whether the extra programs are worthwhile.
+
+Inspect `pipeline_candidates`, `pipeline_pairs` and `contraction_pairs` in
+the calibration logs. The pair counts separate adjacent-tile pipelines
+from simultaneous hidden slices. A winning grant
+appears as `ane_prefill_pipelines` in the exported model assignment.
+Retries and prefix cuts do not inherit these grants. Joint trials
+measure their own demand after shared admission.
+
+To profile a deployed plan, set `RUST_LOG=nxrt_apple_placement=debug`
+and shut down the server cleanly after a representative run. The
+`ANE paired host calls` record sums nanoseconds over successful pairs,
+excluding the first unpaired producer and last unpaired consumer.
+Divide by `pairs` for means. `worker_start_ns` measures dispatch to worker
+start and can overlap caller submission (`submit_ns`) and input preparation
+(`staging_ns`). `producer_ns` and `consumer_ns` measure synchronous calls.
+`overlap_ns` is their intersection, including driver waits. `drain_ns`
+covers the time from the later return until both branches have joined.
+Use `wall_ns` for paired calls only. Compare complete requests against
+serial execution before selecting a route. Host timing cannot establish
+physical engine residency.
+
 ### Bounded joint prefill search
 
 To test shared use after measuring independent handoffs, add a positive
@@ -155,15 +229,75 @@ For a shortlist of n eligible models reserve up to the smaller of
 `joint_split_probes` and n(n−1)/2 extra candidates. The budget counts
 attempts, including rejected combinations. Failed trials, retries with a
 different fleet limit, guarded routes and pipeline cuts cannot seed a
-combination. Joint trials do not spawn variants or retries. Calibration
+combination. Joint retries replan all owners under one reduced limit
+and cannot seed larger combinations. Calibration
 pruning stays off for full splits in this mode so slower owners remain
 available for combinations. Omit the field for independent trials only.
+
+When `split_pipeline_probes` is also set, reserve that many additional
+trials per joint combination. Two independent splits, one joint split
+and two pipeline probes per split require ten slots in `max_candidates`
+including the whole reference, assuming one variant per model.
+
+Each joint split runs first without extra programs. For each owner the
+scheduler scales the estimated time saved per extra program by measured
+prefill cost divided by duration. This includes the configured latency
+targets and arrival weights. It caps total savings at the measured phase,
+limits each estimate to the preceding one in grant order and deducts the
+per-program setup floor divided by expected requests when setup pricing
+is enabled. The largest positive gains across all owners get the slots.
+
+With at least two probes the search also tests a full-budget allocation
+proportional to measured prefill costs, capped by eligible banks. If
+multiple owners have positive gains, spare probes first test giving extra
+programs to one owner at a time. All models still serve requests together.
+This exposes contention when each model can benefit in isolation. Owners
+are ordered by the total gain of their affordable positive prefix. Even a
+single spare program can be tested on different owners. For example, if
+two owners can profitably use 22 and 28 extra programs and 50 are free,
+three probes test both together and each owner alone. Remaining probes
+sample smaller proportional grants. If no estimated gain survives, only
+proportional trials run. Identical proposals run once. Inspect
+`split_prefill_cost_ms`, `spare_slots`, `pipeline_trials` and
+`pipeline_grants` (model index and additional program count per trial).
+The search measures each proposal under contention and retains the joint
+baseline and whole Drift reference. Grants apply only to the measured
+combination.
+
+To compare the remaining packed linear projections on Metal, enable
+`drift_search.compare_packed_prefill` with `split_probes`.
+Reserve twice as many independent split variants in `max_candidates`.
+One model with one width and no extra probes needs three candidates
+including whole Drift. The comparison uses the configured decoder
+library and keeps the same ANE budget. The packed alternative does
+not spawn prefix cuts. A variant that
+ran no packed projection is discarded. Inspect `drift_calls` in each
+measurement. A winning packed split records `packed_prefill: true`.
+
+For online selection, add the model index to `drift_search.adaptive_prefill`.
+When whole Drift wins, the probe reopens the cheapest remaining measured
+split with the same topology and resource settings, if available. Only
+the packed projection choice for newly added alternates may change. The
+probe checks predictions and measures the alternate including KV handoff
+before exporting its cost. A packed alternate must execute packed work
+again during validation. Online calibration still starts on whole Drift
+and keeps separate trials for each prompt length and load condition.
+For workloads spanning multiple lengths, set the model's
+`adaptive_prefix_rows` to increasing token counts such as `[92, 222]`
+for a 365-token prompt. Each count must be at least two and shorter than
+the tokenized prompt. The probe borrows each prefix, checks predictions
+against whole Drift and records the median of three warm alternate runs
+including KV handoff. These samples only screen online trials. The screen
+interpolates between measured lengths and scales the nearest sample
+outside that range. Omitting the list keeps single-length calibration.
 
 Set `drift_search.split_retries` to a positive count to retry a shortlisted
 split when its own predictions differ from whole Drift or ANE denies a
 program load due to resource pressure. Reserve that many
-extra candidates per split variant, including proposed tiles. For example,
-one whole reference and one split with two retries need `max_candidates=4`,
+extra candidates per split variant, including proposed tiles and each
+joint combination. Two independent splits and one joint split with one
+retry each need seven candidates including the whole reference.
+One whole reference and one split with two retries need `max_candidates=4`,
 or 7 with an additional tile. Each retry targets half the funded region
 count, preferring the nearest boundary between distinct estimated net
 savings. Admission runs again under the same byte budget. Inspect

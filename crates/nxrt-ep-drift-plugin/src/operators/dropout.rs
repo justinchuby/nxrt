@@ -62,18 +62,30 @@ pub(super) struct Dropout {
 }
 
 impl Dropout {
+    pub(crate) fn legacy_identity(node: &Node, opset: u64) -> bool {
+        node.is_default_domain()
+            && node.op_type == "Dropout"
+            && (7..12).contains(&opset)
+            && matches!(node.inputs(), [Some(_)])
+            && matches!(node.outputs(), [Some(_)])
+            && node.attributes.iter().all(|(name, value)| {
+                name == "ratio" && value.as_float().is_some_and(|p| (0.0..1.0).contains(&p))
+            })
+    }
+
     pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
-        if !node.is_default_domain()
-            || node.op_type != "Dropout"
-            || opset < 13
-            || !matches!(node.inputs(), [Some(_), ..])
-            || !(1..=3).contains(&node.inputs().len())
-            || !matches!(node.outputs(), [Some(_)] | [Some(_), _])
-            || shapes.len() != node.inputs().len()
-            || node
-                .attributes
-                .iter()
-                .any(|(name, value)| name != "seed" || value.as_int().is_none())
+        if shapes.len() != node.inputs().len()
+            || !(Self::legacy_identity(node, opset)
+                || (node.is_default_domain()
+                    && node.op_type == "Dropout"
+                    && opset >= 13
+                    && matches!(node.inputs(), [Some(_), ..])
+                    && (1..=3).contains(&node.inputs().len())
+                    && matches!(node.outputs(), [Some(_)] | [Some(_), _])
+                    && node
+                        .attributes
+                        .iter()
+                        .all(|(name, value)| name == "seed" && value.as_int().is_some())))
         {
             return None;
         }
@@ -95,6 +107,11 @@ impl Dropout {
 
     pub(super) fn supports(&self, dtypes: &[DataType]) -> bool {
         cfg!(target_endian = "little")
+            && (self.opset >= 13
+                || matches!(
+                    dtypes,
+                    [DataType::Float16 | DataType::Float32 | DataType::Float64]
+                ))
             && validate_claim(
                 &self.node,
                 self.opset,

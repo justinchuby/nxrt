@@ -1012,6 +1012,14 @@ fn accepts_specialized_gguf(is_metal: bool, specialized: &Node, dtypes: &[DataTy
     false
 }
 
+fn batch_specializable(node: &Node, opset: u64) -> bool {
+    node.is_default_domain()
+        && (matches!(
+            node.op_type.as_str(),
+            "BatchNormalization" | "MaxPool" | "AveragePool" | "LpPool" | "Gemm"
+        ) || dropout::Dropout::legacy_identity(node, opset))
+}
+
 impl ExecutionProvider for DriftProvider {
     fn name(&self) -> &str {
         "ml_drift"
@@ -1123,6 +1131,7 @@ impl ExecutionProvider for DriftProvider {
                         graph,
                         graph.effective_opset(node).unwrap_or(0),
                     )
+                    || reduction::collapsible(graph, node).is_some()
                     || causal_conv::claims_dilated(node, graph)
                     || fused_matmul::claims_private(graph, node)
                     || fused_matmul::claims_onnx_matrix_product(graph, node)
@@ -1254,6 +1263,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if fused_matmul::claims_onnx_matrix_product(request.graph, request.node) {
             return Ok(fused_matmul::prepare_onnx(Arc::clone(&self.backend)));
+        }
+        if let Some(spec) = reduction::collapsible(request.graph, request.node) {
+            return spec.compile(Arc::clone(&self.backend), shapes);
         }
         if causal_conv::claims_dilated(request.node, request.graph) {
             return Ok(
@@ -2226,9 +2238,32 @@ impl ExecutionProvider for DriftProvider {
                 KernelMatch::unsupported(reason)
             };
         }
+        // A symbolic leading batch does not affect window geometry, per-channel
+        // normalization or a row-wise linear layer. Validate one representative
+        // row here and bind the actual extent in get_kernel.
+        let batch_only = batch_specializable(node, opset)
+            && shapes
+                .first()
+                .and_then(|s| s.first())
+                .is_some_and(|d| d.as_static().is_none())
+            && (node.op_type != "Gemm"
+                || (shapes[0].len() == 2
+                    && node.attr("transA").is_none_or(|v| v.as_int() == Some(0))
+                    && shapes
+                        .get(2)
+                        .is_none_or(|s| s.len() < 2 || s[0].as_static() == Some(1))));
         let shapes = shapes
             .iter()
-            .map(|shape| as_static_shape(shape))
+            .enumerate()
+            .map(|(index, shape)| {
+                if batch_only && index == 0 {
+                    let mut dims = as_static_shape(&shape[1..])?;
+                    dims.insert(0, 1);
+                    Some(dims)
+                } else {
+                    as_static_shape(shape)
+                }
+            })
             .collect::<Option<Vec<_>>>();
         let supported = shapes.as_deref().is_some_and(|shapes| {
             let float_inputs = dtypes.len() == node.inputs().len()
@@ -2487,6 +2522,35 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(compress) = compress::Compress::parse(node, opset, shapes) {
             return Ok(compress.prepare(Arc::clone(&self.backend)));
+        }
+        if batch_specializable(node, opset)
+            && shapes
+                .first()
+                .is_none_or(|s| s.is_empty() || s.contains(&0))
+        {
+            let node = node.clone();
+            let backend = Arc::clone(&self.backend);
+            return Ok(runtime_geometry::prepare(
+                "batched operator",
+                move |shapes| {
+                    if let Some(dropout) = dropout::Dropout::parse(&node, opset, shapes) {
+                        return Ok(dropout.prepare(Arc::clone(&backend)));
+                    }
+                    if let Some(gemm) = region::Gemm::new(&node, opset, shapes) {
+                        return gemm.compile(&backend, shapes);
+                    }
+                    if let Some(norm) = region::Normalization::new(&node, opset, shapes) {
+                        return norm.compile(&backend, shapes);
+                    }
+                    if let Some(pool) = region::WindowPool::new(&node, opset, shapes) {
+                        return pool.compile(&backend, shapes);
+                    }
+                    Err(EpError::KernelFailed(format!(
+                        "ML Drift {} cannot bind shapes {shapes:?}",
+                        node.op_type
+                    )))
+                },
+            ));
         }
         if let Some(dropout) = dropout::Dropout::parse(node, opset, shapes) {
             return Ok(dropout.prepare(Arc::clone(&self.backend)));

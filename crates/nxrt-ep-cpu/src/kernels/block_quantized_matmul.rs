@@ -1974,12 +1974,24 @@ impl<'a> PackedProjectionRows<'a> {
 
 fn project_packed_tile<const FEATURE_TILE: usize>(
     input: &[f32],
-    decoded: &[f32],
+    decoded: &mut [f32],
     output: &mut [f32],
     rows: usize,
     k: usize,
     features: usize,
 ) -> Result<()> {
+    #[cfg(target_arch = "aarch64")]
+    if features == 4
+        && super::matmul::project_four(input, decoded, rows, k, |start, tile| {
+            for (j, col) in output.chunks_exact_mut(rows).enumerate() {
+                for (i, row) in tile.iter().enumerate() {
+                    col[start + i] = row[j];
+                }
+            }
+        })
+    {
+        return Ok(());
+    }
     // C^T = decoded_rows * input^T writes the column-major tile directly.
     // Keep the established reference/AVX2 geometry and portable K order.
     if FEATURE_TILE == 1 {
@@ -2135,6 +2147,19 @@ pub(super) unsafe fn project_col_strip_serial(
                 decode_row(col + j, weight)?;
             }
             let offsets = bias.map(|b| &b[col..col + width]);
+            if super::matmul::project_four(input, weights, rows, in_features, |start, tile| {
+                for (i, row) in tile.into_iter().enumerate() {
+                    let base = (start + i) * dst_stride + dst_col_offset + local;
+                    for (j, value) in row.into_iter().enumerate() {
+                        let out = offsets.map_or(value, |b| value + b[j]);
+                        // SAFETY: project_four accepts only full strips. Every
+                        // store stays within the caller's exclusive columns.
+                        unsafe { dst_ptr.add(base + j).write(out) };
+                    }
+                }
+            }) {
+                continue;
+            }
             for (index, tokens) in input.chunks(window * in_features).enumerate() {
                 let count = tokens.len() / in_features;
                 let output = &mut stack_col[..count * width];
@@ -4995,6 +5020,43 @@ mod tests {
             }
         }
         (k, packed)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_decoded_projection_preserves_serial_order_and_short_strip_fallback() {
+        if !std::arch::is_aarch64_feature_detected!("neon") {
+            return;
+        }
+        for (rows, k, width) in [
+            (31, 33, 4),
+            (32, 32, 4),
+            (33, 33, 4),
+            (39, 94, 4),
+            (65, 127, 4),
+            (129, 128, 3),
+        ] {
+            let input: Vec<_> = (0..rows * k)
+                .map(|i| ((i * 17 % 101) as f32 - 37.) / 13.)
+                .collect();
+            let original: Vec<_> = (0..width * k)
+                .map(|i| ((i * 19 % 83) as f32 - 53.) / 11.)
+                .collect();
+            let mut weights = original.clone();
+            let mut result = vec![f32::NAN; rows * width];
+            project_packed_tile::<4>(&input, &mut weights, &mut result, rows, k, width).unwrap();
+            if rows < 32 || width < 4 {
+                assert_eq!(weights, original);
+            } else {
+                assert_ne!(weights, original);
+            }
+            for (w, col) in original.chunks_exact(k).zip(result.chunks_exact(rows)) {
+                for (x, value) in input.chunks_exact(k).zip(col) {
+                    let expected = x.iter().zip(w).fold(0f32, |sum, (a, b)| sum + a * b);
+                    assert_eq!(value.to_bits(), expected.to_bits());
+                }
+            }
+        }
     }
 
     #[cfg(target_arch = "aarch64")]

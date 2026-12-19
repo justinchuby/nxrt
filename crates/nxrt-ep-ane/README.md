@@ -7,6 +7,25 @@ Recheck hardware execution after OS updates.
 
 [Apple placement](../nxrt-apple-placement/README.md) owns deployment plans and mixed execution policy binding.
 
+## Parallel work within a request
+
+For an unpooled prefill graph, `ProjectionBudget::Extra` limits additional
+programs. `Target` first accounts for baseline banks and distinct attention
+programs. A symbolic attention shape prevents a reliable count and disables
+speculative splits under `Target`.
+
+Each spare program can overlap consecutive feed-forward tiles, split
+independent output channels or run the two halves of a wide SwiGLU
+contraction concurrently. The provider ranks static candidates together
+by estimated compute time saved after dispatch across all tiles, including
+padded rows. A candidate must also cover its additional surface traffic at
+host staging bandwidth. This conservative check does not charge a host copy
+for device-only traffic in the ranking. Node ID breaks ties. Lazy bindings for symbolic
+projections can draw from unreserved capacity. Two concurrent submissions
+allow the OS to distribute work across engines without requiring device
+affinity. See [shared pool grants](../nxrt-apple-placement/README.md#measuring-parallel-feed-forward-programs)
+for service deployments.
+
 ## Build and verify
 
 Run from the workspace root on Apple Silicon.
@@ -175,6 +194,16 @@ target/release/examples/native_checkpoint_probe --ane-prefill-fp16 \
   --benchmark 1 3 24 --prompt-len 256 --last-logits \
   "$MODEL" /tmp/mixed 8589934592 512 100 200 300
 ```
+
+The separate `with_packed_prefill` option offers multi-row linear banks
+to a peer after ANE admission. It compares compute and weight bandwidth
+bounds on each lane and charges the peer for dispatch and FP32 transfers.
+The Apple adapter uses an experimental 5000 GFLOP/s peer estimate for
+Q4_0, Q8_0 and Q4_K. Grouped projections retain the original packed
+initializer bytes and share one activation input. Immutable FP32 biases
+stay inside the body. Dynamic biases, fused activations, unsupported
+formats and single rows are excluded. Host RMS, rotary layouts and
+residual publication still wrap the selected projection.
 
 Use a fresh output prefix for each run. Omit `--drift-projection` and its
 path for ANE with host decode. Replace both accelerator options with
@@ -660,11 +689,23 @@ phase split below for transferring a fixed prefix to a second executor.
 The second checkpoint was Qwen2.5-1.5B-Instruct Q4_0, SHA256
 `dcd819ff094852c38faba6873d8ff0c9d51eadb2844539e52042ae5d647bbfdb`.
 Its 8960-channel SwiGLU projection exceeded a compiler stride constraint.
-The EP now partitions wide contractions on quantization block boundaries and
-sums partial down projections inside the ANE graph. This keeps the expanded
-activation off the host. With a 128-token prompt and eight decode steps, two
-warm runs measured 150–164 ms for prefill using ANE plus Drift versus
+The EP partitions wide contractions on quantization block boundaries and
+normally sums partial down projections inside the ANE graph. This keeps
+the expanded activation off the host. With a 128-token prompt and eight decode
+steps, two warm runs measured 150–164 ms for prefill using ANE plus Drift versus
 1086–1091 ms on the host. All 18 greedy choices matched.
+
+For prefill banks with exactly two existing hidden slices and a spare
+program, the provider can run both slices in parallel even for one tile.
+The two programs read one input IOSurface. Each owns its gate and up rows
+and the corresponding down columns. For dense outputs the host reads both
+surfaces once, rounds the sum to FP16, and adds any residual in F32 while
+writing the destination. Post-projection RMS or strided publication reuses
+the first surface for the rounded sum under the same lock. The serial
+compiler can fuse the last addition, so this opt-in mixed precision path
+can differ by rounding. Three or more slices
+keep the original reduction order inside a single program. Recalibrate
+saved program grants after changing builds.
 
 The table reports median wall time in milliseconds for one pair of requests
 across three calibration rounds. Both prompts had 84 tokens and each worker
@@ -1131,9 +1172,10 @@ first, even if it later fails the latency filter. Other candidates
 whose greedy predictions differ are excluded with the model and first
 divergent step. During calibration, a confirmed program capacity denial
 excludes the alternative with `rejected: ane_program_capacity` and the
-original failure in `reason`. Single-owner trials can use an already
-reserved `split_retries` slot. Failures of the reference, other execution
-errors and mismatches at final validation stop the probe. Without this
+original failure in `reason`. Independent and joint full splits can use
+a reserved `split_retries` slot to reduce the shared region limit.
+Failures of the reference, other execution errors and mismatches at
+final validation stop the probe. Without this
 option, the first candidate remains the reference and calibration stops on
 any mismatch or program denial.
 

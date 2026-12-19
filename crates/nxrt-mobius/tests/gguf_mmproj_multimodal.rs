@@ -2211,7 +2211,10 @@ fn dual_modality_dynamic_feature_splice_preserves_order_and_decode_zero_copy() {
 #[test]
 #[ignore = "set NXRT_ANE_MMPROJ to original vision GGUF paths separated by colons"]
 fn original_vision_ane_matches_native_cpu() {
-    use nxrt_ep_ane::prefill::{MixedPrecisionProvider, Profile};
+    use nxrt_ep_ane::prefill::{
+        MixedPrecisionProvider, Profile,
+        ProjectionBudget::{Extra, Target},
+    };
     use std::{num::NonZeroUsize, time::Instant};
     let paths = std::env::var_os("NXRT_ANE_MMPROJ").expect("provide vision GGUF paths");
     for path in std::env::split_paths(&paths) {
@@ -2252,12 +2255,19 @@ fn original_vision_ane_matches_native_cpu() {
         let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
         let expected = reference[0].to_vec_f32();
         let mut serial_output = None;
+        let mut baseline_programs = 0;
         let compare = nxrt_ep_ane::engine_count().unwrap().get() > 1;
         // Keep an attention-only control to isolate the marginal value
         // of spending additional program slots on projection branches.
-        for (serial, budget) in [(true, 0), (false, 0), (false, 32)]
-            .into_iter()
-            .filter(|&(serial, budget)| compare || (!serial && budget == 0))
+        for (serial, budget) in [
+            (true, Extra(0)),
+            (false, Extra(0)),
+            (false, Extra(32)),
+            (false, Target(112)),
+            (false, Target(120)),
+        ]
+        .into_iter()
+        .filter(|&(serial, budget)| compare || (!serial && budget == Extra(0)))
         {
             let ep = MixedPrecisionProvider::new(
                 cpu.clone(),
@@ -2304,7 +2314,7 @@ fn original_vision_ane_matches_native_cpu() {
                 .max(0.)
                 .sqrt();
                 eprintln!(
-                    "{size}px serial={serial} budget={budget} run {run} {elapsed:?} cosine={cosine} relative_l2={relative} cumulative programs/calls/rows={:?} attention={} parallel_pairs={} projection_pairs={} pipeline_pairs={} staged_bytes={}",
+                    "{size}px serial={serial} budget={budget:?} run {run} {elapsed:?} cosine={cosine} relative_l2={relative} cumulative programs/calls/rows={:?} attention={} parallel_pairs={} projection_pairs={} pipeline_pairs={} staged_bytes={}",
                     counters.snapshot(),
                     counters.attention_calls(),
                     counters.parallel_attention_pairs(),
@@ -2317,7 +2327,16 @@ fn original_vision_ane_matches_native_cpu() {
                     "{path:?} run {run}: cosine {cosine} relative L2 {relative}"
                 );
                 assert!(counters.snapshot().1 > 0, "no ANE work on {path:?}");
-                if budget == 0 {
+                if !serial && budget == Extra(0) {
+                    baseline_programs = counters.snapshot().0;
+                }
+                if let Target(target) = budget {
+                    assert!(
+                        counters.snapshot().0 <= baseline_programs.max(target),
+                        "{path:?}: additional projections exceeded the spare program slots"
+                    );
+                }
+                if budget == Extra(0) {
                     assert_eq!(counters.parallel_projection_pairs(), 0);
                     assert_eq!(counters.pipeline_pairs(), 0);
                 }

@@ -1,7 +1,9 @@
 //! Use measured primary work to prioritize independent prefill handoffs.
 //! A proposal still has to pass normal calibration and replay.
 use super::*;
-use nxrt_scheduler::fleet::workload::{JointSearch, phase_cost_ms, weighted_mean};
+use nxrt_scheduler::fleet::workload::{
+    JointSearch, SlotCurve, phase_cost_ms, priced_slot_trials, weighted_mean,
+};
 use std::num::NonZeroU32;
 
 fn eligible<'a>(config: &'a Config, search: &'a DriftSearch) -> impl Iterator<Item = usize> + 'a {
@@ -23,6 +25,17 @@ fn variants(
     split.decode_only.push(index);
     let mut plans = vec![split];
     config.expand_variants(search, &mut plans)?;
+    if search.compare_packed_prefill {
+        ensure!(
+            plans.len() <= search.max_candidates.get() / 2,
+            "compare_packed_prefill exceeds max_candidates. Raise the trial budget or reduce variants"
+        );
+        for i in 0..plans.len() {
+            let mut peer = plans[i].clone();
+            peer.packed_prefill.push(index);
+            plans.push(peer);
+        }
+    }
     Ok(plans)
 }
 
@@ -54,6 +67,11 @@ pub(super) fn reserve(
         .context(
             "split_probes requires a whole reference. Include every model in drift_search.eligible",
         )?;
+    // Each full split, independent or joint, owns a bounded retry chain
+    // and a separate grant budget. Neither can start the other.
+    let per_split = 1usize
+        .saturating_add(search.split_retries.map_or(0, NonZeroUsize::get))
+        .saturating_add(search.split_pipeline_probes.map_or(0, NonZeroUsize::get));
     let mut sizes = Vec::new();
     for index in eligible(config, search) {
         let count = variants(config, search, whole, index)?.len();
@@ -61,7 +79,7 @@ pub(super) fn reserve(
         let widths =
             1usize.saturating_add(model.ane_tile_search_max.map_or(0, |_| model.tile_probes()));
         // Retries and prefix probes are siblings. Neither spawns the other.
-        let trials = 1usize.saturating_add(search.split_retries.map_or(0, NonZeroUsize::get));
+        let trials = per_split;
         #[cfg(feature = "ane")]
         let trials = trials.saturating_add(
             config.models[index]
@@ -80,6 +98,7 @@ pub(super) fn reserve(
         "joint_split_probes needs two eligible splits. Increase split_probes and provide two fixed-attention models with decode steps"
     );
     sizes.sort_unstable_by(|a, b| b.cmp(a));
+    let extra = extra.saturating_mul(per_split);
     Ok(sizes
         .into_iter()
         .take(limit.get())
@@ -105,7 +124,12 @@ pub(super) fn combine(search: &mut JointSearch, scores: &[(Placement, Score)]) -
     // as an independent model option. Guards and cuts have separate searches.
     let measured = scores
         .iter()
-        .filter(|(p, _)| p.recovery.is_none() && p.cuts.is_empty() && p.decode_guard.is_none())
+        .filter(|(p, _)| {
+            p.recovery.is_none()
+                && p.pipelines.is_empty()
+                && p.cuts.is_empty()
+                && p.decode_guard.is_none()
+        })
         .map(|(p, s)| (p.decode_only.as_slice(), s.total(), p));
     search
         .propose(measured)
@@ -119,6 +143,7 @@ pub(super) fn combine(search: &mut JointSearch, scores: &[(Placement, Score)]) -
             next.staged.extend_from_slice(&extra.staged);
             next.literal.extend_from_slice(&extra.literal);
             next.swiglu_only.extend_from_slice(&extra.swiglu_only);
+            next.packed_prefill.extend_from_slice(&extra.packed_prefill);
             println!(
                 "{}",
                 json!({"joint_split_anchor":anchor,"additional_split":extra})
@@ -137,14 +162,16 @@ pub(super) struct Recovery {
 pub(super) fn retry(
     config: &Config,
     placement: &Placement,
-    model: usize,
+    mismatch: Option<usize>,
     region_limit: Option<NonZeroUsize>,
 ) -> Option<Placement> {
     let limit = config.drift_search.as_ref()?.split_retries?;
     let previous = placement.recovery.map_or(0, |r| r.attempt);
     if previous >= limit.get()
-        || placement.decode_only != [model]
-        || placement.whole.len() + 1 != config.models.len()
+        || !placement.pipelines.is_empty()
+        || placement.decode_only.is_empty()
+        || mismatch.is_some_and(|i| !placement.decode_only.contains(&i))
+        || placement.whole.len() + placement.decode_only.len() != config.models.len()
         || placement.decode_guard.is_some()
         || !placement.cuts.is_empty()
         || !placement.prefill_only.is_empty()
@@ -159,6 +186,75 @@ pub(super) fn retry(
     Some(candidate)
 }
 
+// Allocate from the *current* admission. A joint trial can change which
+// banks are funded even if it uses both owners' original tile widths.
+fn pipeline_trials(
+    placement: &Placement,
+    offers: Vec<(usize, SlotCurve)>,
+    spare: usize,
+    probes: NonZeroUsize,
+) -> Vec<Placement> {
+    let (owners, curves): (Vec<_>, Vec<_>) = offers.into_iter().unzip();
+    priced_slot_trials(&curves, spare, probes)
+        .into_iter()
+        .map(|grants| Placement {
+            pipelines: owners
+                .iter()
+                .zip(grants)
+                .filter_map(|(&i, n)| Some((i, NonZeroUsize::new(n)?)))
+                .collect(),
+            ..placement.clone()
+        })
+        .collect()
+}
+
+#[test]
+fn joint_grants_follow_local_prices_and_respect_new_admission() {
+    let nz = |n| NonZeroUsize::new(n).unwrap();
+    let joint = Placement {
+        whole: vec![1],
+        decode_only: vec![2, 0],
+        ..Default::default()
+    };
+    let trials = |prices: &[(usize, f64)], spare| {
+        let offers = prices
+            .iter()
+            .map(|&(i, price)| {
+                (
+                    i,
+                    SlotCurve {
+                        duration_ns: 100,
+                        cost_ns: (price * 100.) as u64,
+                        setup_ns: 0,
+                        saved_ns: vec![10; [2, 0, 8][i]],
+                    },
+                )
+            })
+            .collect();
+        pipeline_trials(&joint, offers, spare, nz(2))
+    };
+    let p = trials(&[(0, 1.), (2, 3.)], 4);
+    assert_eq!(p.len(), 2);
+    assert_eq!(p[0].pipelines, [(0, nz(1)), (2, nz(3))]);
+    assert_eq!(p[1].pipelines, [(2, nz(4))]);
+    assert_eq!(p[1].whole, [1]);
+    assert_eq!(p[1].decode_only, [2, 0]);
+    let p = trials(&[(0, 5.), (2, 1.)], 4);
+    // The proportional control is already optimal, leaving a probe for
+    // the most valuable owner running its extra work alone.
+    assert_eq!(p[0].pipelines, [(0, nz(2)), (2, nz(2))]);
+    assert_eq!(p[1].pipelines, [(0, nz(2))]);
+    assert!(trials(&[(0, 1.), (2, 2.)], 0).is_empty());
+    let one = trials(&[(0, 1.), (2, 9.)], 1);
+    assert_eq!(one[0].pipelines, [(2, nz(1))]);
+    assert_eq!(one[1].pipelines, [(0, nz(1))]);
+    for trial in one {
+        // Only the extra program changes hands. Both models still split.
+        assert_eq!(trial.whole, joint.whole);
+        assert_eq!(trial.decode_only, joint.decode_only);
+    }
+}
+
 pub(super) fn tile_owner(config: &Config, placement: &Placement) -> Option<usize> {
     let &[i] = placement.decode_only.as_slice() else {
         return None;
@@ -167,6 +263,7 @@ pub(super) fn tile_owner(config: &Config, placement: &Placement) -> Option<usize
     // shortlists own their own trials, even when a guard also exists.
     let guard = config.models.get(i)?.weighted_guard();
     (placement.recovery.is_none()
+        && placement.pipelines.is_empty()
         && placement.decode_guard.is_some() == guard
         && placement.tile_rows.is_empty()
         && placement.cuts.is_empty())
@@ -240,8 +337,21 @@ pub(super) struct Samples<'a> {
 impl<'a> Samples<'a> {
     pub(super) fn new(config: &'a Config, placement: &Placement) -> Option<Self> {
         let search = config.drift_search.as_ref()?;
-        let limit = search.split_probes?;
-        (placement.whole.len() == config.models.len()).then(|| Self {
+        let limit = if placement.whole.len() == config.models.len() {
+            search.split_probes?
+        } else {
+            if placement.decode_only.is_empty()
+                || placement.whole.len() + placement.decode_only.len() != config.models.len()
+                || placement.recovery.is_some()
+                || !placement.pipelines.is_empty()
+                || !placement.cuts.is_empty()
+                || placement.decode_guard.is_some()
+            {
+                return None;
+            }
+            search.split_pipeline_probes?
+        };
+        Some(Self {
             search,
             limit,
             config,
@@ -262,13 +372,17 @@ impl<'a> Samples<'a> {
 
     pub(super) fn propose(
         mut self,
-        whole: &Placement,
+        placement: &Placement,
         ready: &[Ready],
+        resident: usize,
     ) -> anyhow::Result<Vec<Placement>> {
         let config = self.config;
         let mut durations = vec![];
         let mut ranking = vec![];
         for i in eligible(config, self.search) {
+            if !placement.decode_only.is_empty() && !placement.decode_only.contains(&i) {
+                continue;
+            }
             let mut costs = Vec::new();
             let mut raw = Vec::new();
             for (s, samples) in self.times.iter_mut().enumerate() {
@@ -278,7 +392,7 @@ impl<'a> Samples<'a> {
                 let times = &mut samples[i];
                 ensure!(
                     !times.duration.is_empty(),
-                    "missing or invalid prefill time for model {i}, schedule {s}. Rerun whole calibration"
+                    "missing or invalid prefill time for model {i}, schedule {s}. Rerun placement calibration"
                 );
                 raw.push((weight, Some(median(&mut times.duration))));
                 costs.push((weight, Some(median(&mut times.price))));
@@ -294,11 +408,52 @@ impl<'a> Samples<'a> {
                     .context("invalid prefill cost. Check schedule weights and timings")?,
             ));
         }
+        if !placement.decode_only.is_empty() {
+            let spare = config
+                .ane_max_regions
+                .map_or(0, NonZeroUsize::get)
+                .saturating_sub(resident);
+            let offers = ranking
+                .iter()
+                .zip(&durations)
+                .map(|(&(i, cost), &(_, duration))| {
+                    let model = &config.models[i];
+                    let setup_ns = if self.search.amortize_setup {
+                        (model.setup_us(config) as f64 * 1000.
+                            / model.expected_requests.get() as f64) as u64
+                    } else {
+                        0
+                    };
+                    let saved_ns = ready[i]
+                        .counters
+                        .pipeline_savings_us()
+                        .into_iter()
+                        .map(|us| (us * 1000.) as u64)
+                        .collect();
+                    (
+                        i,
+                        SlotCurve {
+                            duration_ns: (duration * 1e6) as u64,
+                            cost_ns: (cost * 1e6) as u64,
+                            setup_ns,
+                            saved_ns,
+                        },
+                    )
+                })
+                .collect();
+            let trials = pipeline_trials(placement, offers, spare, self.limit);
+            println!(
+                "{}",
+                json!({"split_prefill_cost_ms":ranking, "spare_slots":spare, "pipeline_trials":trials.len(),
+                       "pipeline_grants":trials.iter().map(|t| &t.pipelines).collect::<Vec<_>>()})
+            );
+            return Ok(trials);
+        }
         durations.sort_by(|a, b| b.1.total_cmp(&a.1));
         ranking.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut plans = vec![];
         for &(index, _) in ranking.iter().take(self.limit.get()) {
-            let mut alternatives = variants(config, self.search, whole, index)?;
+            let mut alternatives = variants(config, self.search, placement, index)?;
             let model = &config.models[index];
             if let Some(cap) = model.ane_tile_search_max
                 && model.tile_probes() == 0

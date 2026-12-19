@@ -35,7 +35,11 @@ pub(super) fn proposals(
     let Some(search) = &config.drift_search else {
         return Ok(vec![]);
     };
-    if !placement.cuts.is_empty() || placement.recovery.is_some() {
+    if !placement.packed_prefill.is_empty()
+        || !placement.cuts.is_empty()
+        || placement.recovery.is_some()
+        || !placement.pipelines.is_empty()
+    {
         return Ok(vec![]);
     }
     let (i, probes) = if let Some(i) = placement.decode_guard {
@@ -207,6 +211,7 @@ mod tests {
             weight_bytes: n(10),
             prefill_saved_us: 1.,
             decode_saved_us: 0.,
+            pipeline_saved_us: 0.,
         });
         let layers = std::collections::HashMap::from([("state".to_string(), 0)]);
         assert_eq!(
@@ -234,6 +239,7 @@ mod tests {
             weight_bytes: n(10),
             prefill_saved_us: 1.,
             decode_saved_us: 0.,
+            pipeline_saved_us: 0.,
         });
         let layers =
             std::collections::HashMap::from([("late".to_string(), 4), ("early".to_string(), 0)]);

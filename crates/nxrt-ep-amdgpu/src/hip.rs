@@ -21,7 +21,7 @@ pub(crate) enum CopyKind {
 }
 
 struct HipApi {
-    _library: Library,
+    library: Library,
     get_device_count: unsafe extern "C" fn(*mut c_int) -> c_int,
     get_device: unsafe extern "C" fn(*mut c_int) -> c_int,
     set_device: unsafe extern "C" fn(c_int) -> c_int,
@@ -70,7 +70,7 @@ impl HipApi {
                 module_unload: symbol(&library, c"hipModuleUnload")?,
                 module_get_function: symbol(&library, c"hipModuleGetFunction")?,
                 module_launch_kernel: symbol(&library, c"hipModuleLaunchKernel")?,
-                _library: library,
+                library,
             })
         }
     }
@@ -186,6 +186,30 @@ impl HipDevice {
 
     pub(crate) fn stream(&self) -> Handle {
         self.stream.as_ptr()
+    }
+
+    pub(crate) fn wave_width(&self) -> Result<u32> {
+        // hipDeviceAttributeWarpSize from the AMD hipDeviceAttribute_t ABI.
+        const WARP_SIZE: c_int = 87;
+        // SAFETY: This optional capability query uses the HIP runtime C ABI,
+        // a writable output and the already validated visible device ordinal.
+        unsafe {
+            let get_attribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int =
+                symbol(&self.api.library, c"hipDeviceGetAttribute")?;
+            let mut width = 0;
+            let status = get_attribute(&mut width, WARP_SIZE, self.ordinal);
+            self.api.check(
+                status,
+                "hipDeviceGetAttribute(hipDeviceAttributeWarpSize)",
+                self.ordinal,
+            )?;
+            u32::try_from(width).ok().filter(|&width| width != 0).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "AMD GPU {} returned invalid wave width {width}; check the ROCm runtime installation",
+                    self.ordinal
+                ))
+            })
+        }
     }
 
     pub(crate) fn allocate(&self, bytes: usize) -> Result<NonNull<c_void>> {

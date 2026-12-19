@@ -25,6 +25,8 @@ pub struct ApplePlacement {
     linear_prefill: bool,
     direct_input: bool,
     decode_pair_us: Option<std::num::NonZeroU16>,
+    prefill_pipelines: Option<NonZeroUsize>,
+    pipeline_mix: Arc<[(NonZeroUsize, std::num::NonZeroU32)]>,
     tile_rows: NonZeroUsize,
     exact_prefill: Option<nxrt_ep_ane::prefill::ExactPrefill>,
     pub weight_bytes: NonZeroU64,
@@ -33,6 +35,7 @@ pub struct ApplePlacement {
     /// Compare streamed host and device projections on real single-row calls.
     pub calibrate_projection: bool,
     pub drift_projection: Option<PathBuf>,
+    drift_prefill: Option<PathBuf>,
     prefix_owner: Option<Arc<fleet::Regions>>,
     assigned: Option<Arc<fleet::Regions>>,
     replicas: NonZeroUsize,
@@ -50,6 +53,11 @@ impl Model {
     fn new(policy: &ApplePlacement) -> Self {
         let pools = (0..policy.replicas.get())
             .map(|_| {
+                if let Some(extra) = policy.prefill_pipelines {
+                    return Arc::new(nxrt_ep_ane::prefill::ProgramPool::with_prefill_pipelines(
+                        extra,
+                    ));
+                }
                 policy.decode_pair_us.map_or_else(Arc::default, |us| {
                     Arc::new(nxrt_ep_ane::prefill::ProgramPool::with_decode_pairing(us))
                 })
@@ -99,9 +107,12 @@ impl ApplePlacement {
             linear_prefill: false,
             direct_input: true,
             decode_pair_us: None,
+            prefill_pipelines: None,
+            pipeline_mix: Arc::default(),
             tile_rows: provider::profile(decode).tile_rows,
             exact_prefill: None,
             drift_projection: None,
+            drift_prefill: None,
             prefix_owner: None,
             assigned: None,
             replicas: NonZeroUsize::MIN,
@@ -127,13 +138,17 @@ impl HostPlacement for ApplePlacement {
             .siblings
             .get_or_insert_with(|| Arc::new(Model::new(self)));
         let pool = model.attach_pool();
-        let ep = provider::provider(cpu, self.profile(), self.drift_projection.as_deref())?
-            .with_direct_normalization(self.direct_input)
-            .with_admission(admission.clone())
-            .with_program_pool(match (&self.prefix_owner, &self.assigned) {
-                (Some(owner), Some(local)) => Arc::new(pool.prefix_view(&owner.0, &local.0)?),
-                _ => pool.clone(),
-            });
+        let ep = if let Some(library) = &self.drift_prefill {
+            provider::packed_prefill(cpu, self.profile(), library)?
+        } else {
+            provider::provider(cpu, self.profile(), self.drift_projection.as_deref())?
+        }
+        .with_direct_normalization(self.direct_input)
+        .with_admission(admission.clone())
+        .with_program_pool(match (&self.prefix_owner, &self.assigned) {
+            (Some(owner), Some(local)) => Arc::new(pool.prefix_view(&owner.0, &local.0)?),
+            _ => pool.clone(),
+        });
         let ep = if self.blockwise {
             ep.with_blockwise_weights()
         } else {
@@ -145,6 +160,9 @@ impl HostPlacement for ApplePlacement {
             ep
         };
         let counters = ep.counters();
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            counters.enable_timing();
+        }
         Ok((
             Arc::new(ep),
             Box::new(PlacementRun {
@@ -187,9 +205,11 @@ impl HostPlacementRun for PlacementRun {
         scope: &nxrt_engine::ProcessorAllocationScope,
     ) -> Result<()> {
         let policy = &self.worker_policy;
-        let regions = policy
-            .profile()
-            .estimate_regions(graph, policy.prompt_rows)?;
+        let regions = policy.profile().estimate_regions_with_pipeline_mix(
+            graph,
+            policy.prompt_rows,
+            &policy.pipeline_mix,
+        )?;
         let (selected, bytes) = if let Some(assigned) = &policy.assigned {
             let indices = assigned.resolve(&regions)?;
             if indices.is_empty() {
@@ -282,6 +302,11 @@ impl HostPlacementRun for PlacementRun {
 
 impl Drop for PlacementRun {
     fn drop(&mut self) {
+        if let Some(timing) = self.counters.pipeline_timing()
+            && timing.pairs > 0
+        {
+            tracing::debug!(?timing, "ANE paired host calls");
+        }
         let (compiled, calls, rows) = self.counters.snapshot();
         let (surface_bytes, reused_surface_bytes) = self.counters.surface_bytes();
         for decision in self.counters.projection_decisions() {
@@ -301,6 +326,8 @@ impl Drop for PlacementRun {
             reused_surface_bytes,
             padding_rows = self.counters.padding_rows(),
             paired_dispatches = self.counters.paired_dispatches(),
+            pipeline_pairs = self.counters.pipeline_pairs(),
+            contraction_pairs = self.counters.contraction_pairs(),
             staged_bytes = self.counters.staged_bytes(),
             host_projection_calls = self.counters.host_projections(),
             drift_calls = self.counters.packed_calls(),

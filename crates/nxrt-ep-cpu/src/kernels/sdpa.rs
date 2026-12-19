@@ -906,7 +906,24 @@ fn softmax_in_place(scores: &mut [f32], exp: SoftmaxExp) {
     }
     let (active, masked) = scores.split_at_mut(end);
     masked.fill(0.0);
-    let max = active.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    // Break the serial maximum dependency on long prefill rows. Starting
+    // each lane at -inf preserves the all-masked and NaN cases. Keep
+    // the exponential sum in its original order for identical rounding.
+    let max = if active.len() >= 32 {
+        let (chunks, tail) = active.as_chunks::<8>();
+        let mut lanes = [f32::NEG_INFINITY; 8];
+        for chunk in chunks {
+            for i in 0..8 {
+                lanes[i] = lanes[i].max(chunk[i]);
+            }
+        }
+        lanes
+            .into_iter()
+            .chain(tail.iter().copied())
+            .fold(f32::NEG_INFINITY, f32::max)
+    } else {
+        active.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+    };
     if max == f32::NEG_INFINITY {
         active.fill(0.0);
         return;
@@ -1672,22 +1689,10 @@ fn sdpa_f32_accelerate(
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn accelerate_products(
-    t: &SdpaTensors,
-    cfg: &SdpaConfig,
-    bias: &dyn AttnBias,
-    mask: &dyn KeyMask,
-    y: DenseOutput<'_>,
-    layout: ProductLayout,
-) {
-    use rayon::prelude::*;
-
-    #[cfg(test)]
-    SDPA_ACCELERATE_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
+mod apple_blas {
     #[link(name = "Accelerate", kind = "framework")]
     unsafe extern "C" {
-        fn cblas_sgemm(
+        pub(super) fn cblas_sgemm(
             order: i32,
             trans_a: i32,
             trans_b: i32,
@@ -1704,9 +1709,26 @@ fn accelerate_products(
             ldc: i32,
         );
     }
-    const CBLAS_ROW_MAJOR: i32 = 101;
-    const CBLAS_NO_TRANS: i32 = 111;
-    const CBLAS_TRANS: i32 = 112;
+    pub(super) const CBLAS_ROW_MAJOR: i32 = 101;
+    pub(super) const CBLAS_NO_TRANS: i32 = 111;
+    pub(super) const CBLAS_TRANS: i32 = 112;
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn accelerate_products(
+    t: &SdpaTensors,
+    cfg: &SdpaConfig,
+    bias: &dyn AttnBias,
+    mask: &dyn KeyMask,
+    y: DenseOutput<'_>,
+    layout: ProductLayout,
+) {
+    use rayon::prelude::*;
+
+    #[cfg(test)]
+    SDPA_ACCELERATE_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    use apple_blas::*;
 
     let SdpaTensors {
         q,
@@ -2227,6 +2249,12 @@ mod tests {
                 &[0., OFF, 1., 2., 3., 4., 5., 6., 8.],
                 &[1., 2., OFF, 0., f32::NAN, 0., 8., 2., 3.],
                 &[f32::NAN; 16],
+                &[f32::NAN; 39],
+                &[0.5; 65],
+                &[
+                    0., OFF, 1., -1., 10., OFF, 4., 2., 3., 5., 6., 7., OFF, 1., 0., 10., 0., OFF,
+                    1., -1., 11., OFF, 4., 2., 3., 5., 6., 7., OFF, 1., 0., 10., -4.,
+                ],
             ] {
                 for tail in [0, 1, 3, 7, 8, 9, 16, 513] {
                     let mut row = prefix.to_vec();

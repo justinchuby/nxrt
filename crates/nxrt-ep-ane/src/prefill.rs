@@ -15,7 +15,9 @@ mod output_heads;
 mod packed;
 mod pair;
 mod parallel;
+pub use parallel::ProjectionBudget;
 mod pipeline;
+pub use pipeline::PipelineTiming;
 mod residual;
 mod rotary;
 mod tiles;
@@ -259,6 +261,9 @@ pub struct Counters {
     region_staging: std::sync::OnceLock<HashMap<nxrt_ir::NodeId, Arc<AtomicUsize>>>,
     padding_rows: AtomicUsize,
     pipeline_pairs: AtomicUsize,
+    contraction_pairs: AtomicUsize,
+    pipeline_timing: Mutex<PipelineTiming>,
+    pipeline_candidates: Mutex<std::collections::BTreeMap<usize, f64>>,
     parallel_projection_pairs: AtomicUsize,
     parallel_attention_pairs: AtomicUsize,
     attention_calls: AtomicUsize,
@@ -269,9 +274,41 @@ pub struct Counters {
     rows: AtomicUsize,
 }
 impl Counters {
+    /// Distinct local banks eligible for two-stage execution at first
+    /// binding, before granting extra programs. Includes only admitted
+    /// banks on multi-engine hosts.
+    pub fn pipeline_candidates(&self) -> usize {
+        self.pipeline_candidates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+    /// Estimated incremental microseconds in the order a pool will grant
+    /// programs. Stop at the first missing rank. A runtime-ineligible bank
+    /// cannot be skipped by increasing a prefix limit by one.
+    pub fn pipeline_savings_us(&self) -> Vec<f64> {
+        self.pipeline_candidates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .enumerate()
+            .take_while(|(i, (rank, _))| *i == **rank)
+            .map(|(_, (_, gain))| *gain)
+            .collect()
+    }
+    /// Successful paired submissions since timing was enabled. Excludes
+    /// the unpaired first producer and last consumer of each bank.
+    pub fn pipeline_timing(&self) -> Option<PipelineTiming> {
+        self.timing.get()?;
+        Some(*self.pipeline_timing.lock().ok()?)
+    }
     /// Overlapping upper and lower projections from adjacent prefill tiles.
     pub fn pipeline_pairs(&self) -> usize {
         self.pipeline_pairs.load(Ordering::Relaxed)
+    }
+    /// Wide feed-forward tiles reduced from two independently executed hidden slices.
+    pub fn contraction_pairs(&self) -> usize {
+        self.contraction_pairs.load(Ordering::Relaxed)
     }
     /// Grouped projection tiles dispatched as two disjoint sets of outputs.
     pub fn parallel_projection_pairs(&self) -> usize {
@@ -308,6 +345,7 @@ impl Counters {
     /// Multi-row then single-row inputs. Each reports tile count, input
     /// preparation ns, synchronous evaluation ns and output publication ns.
     /// Pipeline evaluation includes overlapped input preparation.
+    /// Contraction reduction is included in output publication.
     pub fn timings(&self) -> Option<[[u64; 4]; 2]> {
         self.timing
             .get()
@@ -320,7 +358,8 @@ impl Counters {
     }
 
     /// Logical F32 bytes copied between tensors and IOSurfaces. Excludes padding
-    /// and surface reads consumed directly by residual, bias or rotation.
+    /// and surface reads consumed directly by residual, bias, rotation or
+    /// contraction into the destination.
     pub fn staged_bytes(&self) -> usize {
         self.staged_bytes.load(Ordering::Relaxed)
     }
@@ -378,13 +417,14 @@ pub struct MixedPrecisionProvider {
     host: Arc<dyn ExecutionProvider>,
     profile: Profile,
     packed: Option<PackedTarget>,
+    peer_prefill: Option<packed::Prefill>,
     calibrate: bool,
     direct_normalization: bool,
     blockwise: bool,
     admission: Option<Arc<Admission>>,
     pool: Option<Arc<ProgramPool>>,
     parallel: bool,
-    projection_budget: usize,
+    projection_budget: ProjectionBudget,
     programs: Mutex<LocalCache>,
     counters: Arc<Counters>,
 }
@@ -400,10 +440,11 @@ impl MixedPrecisionProvider {
         let parallel = crate::engine_count()?.get() > 1;
         Ok(Self {
             parallel,
-            projection_budget: 0,
+            projection_budget: ProjectionBudget::Extra(0),
             host,
             profile,
             packed: None,
+            peer_prefill: None,
             calibrate: false,
             direct_normalization: true,
             blockwise: false,
@@ -413,12 +454,12 @@ impl MixedPrecisionProvider {
             counters: Arc::default(),
         })
     }
-    /// Allow up to this many additional resident projection programs for
-    /// parallel prefill. Static FFN pipelines get first use of the slots
-    /// before independent output splits. Defaults to zero. Explicit admission and pooled
-    /// models retain their own grants. macOS owns physical placement.
-    pub fn with_parallel_projection_budget(mut self, extra_programs: usize) -> Self {
-        self.projection_budget = extra_programs;
+    /// Set the budget for parallel projections within one prefill request.
+    /// Static projections compete on estimated savings per extra program.
+    /// Defaults to no extra programs. Explicit admission and pooled models
+    /// retain their own grants. macOS owns physical placement.
+    pub fn with_parallel_projection_budget(mut self, budget: ProjectionBudget) -> Self {
+        self.projection_budget = budget;
         self
     }
     /// Disable intra-request parallelism for multi-request serving.
@@ -456,6 +497,32 @@ impl MixedPrecisionProvider {
         }
         self.calibrate = true;
         Ok(self)
+    }
+    /// Offer unfunded multi-row linear projections to a packed peer.
+    /// Its format set and compute rate are explicit placement inputs.
+    pub fn with_packed_prefill(
+        mut self,
+        target: PackedTarget,
+        gflops: f64,
+        formats: &'static [Format],
+    ) -> Result<Self> {
+        target.validate()?;
+        if !gflops.is_finite() || gflops <= 0. || formats.is_empty() {
+            return Err(error(
+                "packed prefill needs a positive finite compute rate and at least one supported weight format",
+            ));
+        }
+        self.peer_prefill = Some(packed::Prefill {
+            target,
+            gflops,
+            formats,
+        });
+        Ok(self)
+    }
+    fn projection_candidate(&self, g: &Graph, n: &Node) -> bool {
+        self.profile.candidate(g, n)
+            || (self.peer_prefill.is_some()
+                && (packed::prefill_candidate(g, n) || multi::candidate(g, n)))
     }
     pub fn with_packed_target(mut self, target: PackedTarget) -> Result<Self> {
         target.validate()?;
@@ -786,7 +853,11 @@ impl Region {
         let split_columns = matches!(schedule, Some(parallel::Schedule::Outputs(_)))
             && self.output_widths().len() == 1;
         let halves = [self.n / 2; 2];
-        let physical = if split_columns {
+        let contraction = matches!(schedule, Some(parallel::Schedule::Contraction));
+        let partials = [self.n; 2];
+        let physical = if contraction {
+            &partials[..]
+        } else if split_columns {
             &halves[..]
         } else {
             self.output_widths()
@@ -897,7 +968,7 @@ impl Region {
                 g.placeholder([rows, width], ane::DataType::Float16)
                     .map_err(error)
             };
-            let y = match &constants {
+            let mut y = match &constants {
                 Constants::Linear(weights) => weights
                     .iter()
                     .enumerate()
@@ -931,7 +1002,7 @@ impl Region {
                     })
                     .collect::<Result<Vec<_>>>()?,
                 Constants::SwiGlu { banks, half, one } => {
-                    let mut sum = None;
+                    let mut results = Vec::new();
                     for (gate, up, down) in banks {
                         let a = project(&x, gate, 0).map_err(error)?;
                         let b = project(&x, up, 1).map_err(error)?;
@@ -945,26 +1016,34 @@ impl Region {
                             .map_err(error)?;
                         let activation = g.multiplication(&activated, &b).map_err(error)?;
                         let partial = project(&link(activation)?, down, 2).map_err(error)?;
-                        sum = Some(match sum {
-                            None => partial,
-                            Some(previous) => g.addition(&previous, &partial).map_err(error)?,
-                        });
+                        if !contraction && let Some(previous) = results.pop() {
+                            results.push(g.addition(&previous, &partial).map_err(error)?);
+                        } else {
+                            results.push(partial);
+                        }
                     }
-                    vec![sum.ok_or_else(|| error("empty SwiGLU contraction"))?]
+                    if results.len() != physical.len() {
+                        return Err(error(
+                            "unexpected SwiGLU partial count. Recompile for the active contraction width",
+                        ));
+                    }
+                    results
                 }
             };
             if let Some(mid) = handoff {
-                return pipeline::compile(&g, x, mid, y[0], rows, counters);
+                y.push(mid);
             }
             feeds.push(x);
             outputs.push(y);
         }
-        let compile = |range: std::ops::Range<usize>| -> Result<Vec<ane::Executable>> {
+        let compile = |range: std::ops::Range<usize>,
+                       desc: Option<&ane::CompilationDescriptor>|
+         -> Result<Vec<ane::Executable>> {
             let targets: Vec<_> = outputs
                 .iter()
                 .map(|out| (&out[range.clone()], [].as_slice()))
                 .collect();
-            let programs = g.compile_shared(&targets, None).map_err(|e| {
+            let programs = g.compile_shared(&targets, desc).map_err(|e| {
                 let action = if program_capacity_error(&e) {
                     counters.program_denials.fetch_add(1, Ordering::Relaxed);
                     "insufficient ANE program resources. Reduce resident regions or release competing programs and retry"
@@ -988,17 +1067,30 @@ impl Region {
         // MIL compilation walks only the dependencies of each target set.
         // The input is shared read-only, each weight belongs to one set.
         let count = physical.len();
-        let cut = match schedule {
-            Some(parallel::Schedule::Outputs(cut)) => cut,
-            _ => count,
+        // Pipelined banks append their private activation after the public
+        // outputs. Only the producer exports FP16. Each stage shares one
+        // set of constants across all its procedures.
+        let (programs, peers, cut) = match schedule {
+            Some(parallel::Schedule::Pipeline) => {
+                let desc = ane::CompilationDescriptor {
+                    output_types: Some(vec![ane::DataType::Float16]),
+                    ..Default::default()
+                };
+                (
+                    compile(count..count + 1, Some(&desc))?,
+                    compile(0..count, None)?,
+                    0,
+                )
+            }
+            Some(parallel::Schedule::Contraction) => {
+                (compile(0..1, None)?, compile(1..2, None)?, 1)
+            }
+            Some(parallel::Schedule::Outputs(cut)) => {
+                (compile(0..cut, None)?, compile(cut..count, None)?, cut)
+            }
+            None => (compile(0..count, None)?, Vec::new(), count),
         };
-        let programs = compile(0..cut)?;
-        let mut peers = if cut < count {
-            compile(cut..count)?
-        } else {
-            Vec::new()
-        }
-        .into_iter();
+        let mut peers = peers.into_iter();
         programs
             .into_iter()
             .zip(feeds)
@@ -1009,6 +1101,7 @@ impl Region {
                 let peer = peers.next();
                 let outputs = ys
                     .into_iter()
+                    .take(count)
                     .enumerate()
                     .map(|(i, y)| {
                         let owner = if i < cut {
@@ -1110,20 +1203,27 @@ impl SharedProgram {
                     error("ANE projection branch needs an input. Recompile the grouped projection")
                 })?;
                 let spec = peer.input(x).map_err(error)?;
+                let branch = |cut: usize| -> Result<_> {
+                    spec.validate(&input).map_err(error)?;
+                    Ok(Arc::new(parallel::Branch {
+                        executable: peer.clone(),
+                        input: input.clone(),
+                        outputs: outputs[cut..].into(),
+                    }))
+                };
                 match split.schedule {
                     parallel::Schedule::Outputs(cut) => {
-                        spec.validate(&input).map_err(error)?;
-                        Path::Outputs(
-                            Arc::new(parallel::Branch {
-                                executable: peer.clone(),
-                                input: input.clone(),
-                                outputs: outputs[cut..].into(),
-                            }),
-                            split.worker.clone(),
-                        )
+                        Path::Outputs(branch(cut)?, split.worker.clone())
+                    }
+                    parallel::Schedule::Contraction => {
+                        Path::Contraction(branch(1)?, split.worker.clone())
                     }
                     parallel::Schedule::Pipeline => {
-                        let buffers = [surface(2, spec, None)?, surface(3, spec, None)?];
+                        let full = |lane| match &compiled.first()?.path {
+                            Path::Pipeline(pipe) => Some(pipe.buffer(lane)),
+                            _ => None,
+                        };
+                        let buffers = [surface(2, spec, full(0))?, surface(3, spec, full(1))?];
                         Path::Pipeline(pipeline::Pipeline::bind(
                             procedure,
                             peer,
@@ -1310,6 +1410,7 @@ struct Program {
 enum Path {
     Single,
     Outputs(Arc<parallel::Branch>, Arc<Mutex<parallel::Worker>>),
+    Contraction(Arc<parallel::Branch>, Arc<Mutex<parallel::Worker>>),
     Pipeline(pipeline::Pipeline),
 }
 
@@ -1321,14 +1422,15 @@ impl Program {
             Path::Pipeline(_) => Err(error(
                 "missing ANE pipeline row schedule. Execute the entire prefill region",
             )),
-            Path::Outputs(peer, worker) => {
+            Path::Outputs(peer, worker) | Path::Contraction(peer, worker) => {
                 let cut = self.outputs.len() - peer.outputs.len();
                 worker
                     .lock()
                     .map_err(|_| error("ANE projection worker poisoned. Reload the session"))?
                     .join(peer, || {
                         parallel::run(exe, &self.input, &self.outputs[..cut])
-                    })
+                    })?;
+                Ok(())
             }
         }
     }
@@ -1360,13 +1462,19 @@ struct LocalProgram {
     program: Arc<SharedProgram>,
 }
 
-type PoolEntries = Mutex<HashMap<nxrt_ir::NodeId, (BankKey, Arc<SharedProgram>)>>;
+#[derive(Default)]
+struct PoolEntries {
+    banks: HashMap<nxrt_ir::NodeId, (BankKey, Arc<SharedProgram>)>,
+    pipeline_limit: usize,
+    pipelines: usize,
+    worker: Option<Arc<Mutex<parallel::Worker>>>,
+}
 
 /// Scope to one model and tile policy. No process-global pointers or KV.
 #[derive(Default)]
 pub struct ProgramPool {
     pairing: Option<Pairing>,
-    entries: Arc<PoolEntries>,
+    entries: Arc<Mutex<PoolEntries>>,
     aliases: Option<HashMap<nxrt_ir::NodeId, nxrt_ir::NodeId>>,
 }
 
@@ -1375,7 +1483,28 @@ struct Pairing {
     wait: std::time::Duration,
     active: Arc<AtomicUsize>,
 }
+enum PoolMode {
+    Serial,
+    Shared,
+    Pipeline {
+        rank: usize,
+        schedule: parallel::Schedule,
+    },
+}
+
 impl ProgramPool {
+    /// Reserve up to this many extra programs for profitable prefill FFNs
+    /// across all siblings and prefix views. One worker per program set.
+    pub fn with_prefill_pipelines(extra: std::num::NonZeroUsize) -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(PoolEntries {
+                pipeline_limit: extra.get(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
     /// A shorter optimized prefix may renumber its final projection.
     /// Positions propose a correspondence only. Binding still verifies
     /// the actual immutable banks, geometry and phase before sharing.
@@ -1433,6 +1562,7 @@ impl ProgramPool {
         node: nxrt_ir::NodeId,
         key: &BankKey,
         mut candidate: SharedProgram,
+        mode: PoolMode,
     ) -> Result<Arc<SharedProgram>> {
         let node = match &self.aliases {
             Some(map) => *map.get(&node).ok_or_else(|| {
@@ -1446,7 +1576,12 @@ impl ProgramPool {
             .entries
             .lock()
             .map_err(|_| error("ANE program pool poisoned; reload the model"))?;
-        if let Some((prior, program)) = entries.get(&node) {
+        if let Some((prior, program)) = entries.banks.get(&node) {
+            if matches!(mode, PoolMode::Serial) && program.compiled.split.is_some() {
+                return Err(error(
+                    "serial ANE worker cannot reuse a pipelined program. Use a separate program pool",
+                ));
+            }
             // Compare bytes at most once per local mapping, never per token.
             if prior.dimensions != key.dimensions
                 || prior.op != key.op
@@ -1469,8 +1604,28 @@ impl ProgramPool {
             }
             return Ok(program.clone());
         }
+        // Freeze the schedule on first binding, under the same lock as
+        // weight identity. Siblings cannot consume a second slot or compile
+        // another copy when their first prompt has a different length.
+        if let PoolMode::Pipeline { rank, schedule } = mode
+            && rank < entries.pipeline_limit
+            && entries.pipelines < entries.pipeline_limit
+        {
+            let worker = match &entries.worker {
+                Some(w) => w.clone(),
+                None => entries
+                    .worker
+                    .insert(Arc::new(Mutex::new(parallel::Worker::new()?)))
+                    .clone(),
+            };
+            candidate.compiled = Arc::new(CompiledBank {
+                split: Some(parallel::Split { schedule, worker }),
+                ..Default::default()
+            });
+            entries.pipelines += 1;
+        }
         let program = Arc::new(candidate);
-        entries.insert(node, (key.clone(), program.clone()));
+        entries.banks.insert(node, (key.clone(), program.clone()));
         Ok(program)
     }
 }
@@ -1480,8 +1635,9 @@ type SharedSurfaces = Arc<Mutex<Surfaces>>;
 struct LocalCache {
     attention: HashMap<attention::Key, std::sync::Weak<Mutex<attention::Banks>>>,
     worker: Option<Arc<Mutex<parallel::Worker>>>,
+    split_budget: usize,
     split_banks: usize,
-    pending_pipelines: usize,
+    pending_splits: std::collections::HashSet<nxrt_ir::NodeId>,
     banks: HashMap<BankKey, LocalProgram>,
     surfaces: SharedSurfaces,
 }
@@ -1773,20 +1929,29 @@ impl Kernel for Projection {
             .get()
             .map(|t| &t[usize::from(r.rows == 1)]);
         let mut start = 0;
-        let (mut counts, _) = shared.exact_prefill.map_or_else(
-            || tiles::schedule(r.rows, shared.tile, shared.decode),
-            |shapes| shapes.schedule(r.rows),
-        );
-        // A pipeline compiles a single full-width procedure. A later
-        // specialization of the same bank may need a padded last tile.
-        if programs.len() == 1 {
-            counts[0] = r.rows.div_ceil(shared.tile);
-        }
-        for p in programs
-            .iter()
-            .zip(counts)
-            .flat_map(|(p, n)| std::iter::repeat_n(p, n))
-        {
+        let (counts, narrow_first) =
+            if matches!(programs.first().map(|p| &p.path), Some(Path::Pipeline(_))) {
+                let plan = pipeline::schedule(r, shared.tile);
+                (plan.counts, plan.narrow_first)
+            } else if let Some(shapes) = shared.exact_prefill {
+                (shapes.schedule(r.rows).0, false)
+            } else {
+                (tiles::schedule(r.rows, shared.tile, shared.decode).0, false)
+            };
+        // Keep bindings widest-first for surface sharing. Only the order
+        // of launches changes. The last launch owns any padded suffix.
+        let mut groups = programs.iter().zip(counts);
+        let mut schedule = std::iter::from_fn(|| {
+            if narrow_first {
+                groups.next_back()
+            } else {
+                groups.next()
+            }
+        })
+        .flat_map(|(p, n)| std::iter::repeat_n(p, n))
+        .enumerate()
+        .peekable();
+        while let Some((index, p)) = schedule.next() {
             let count = (r.rows - start).min(p.procedure.width);
             let values = count * r.k;
             let input_begin = timing.map(|_| std::time::Instant::now());
@@ -1798,7 +1963,7 @@ impl Kernel for Projection {
             } else {
                 None
             };
-            let stage = |start: usize| -> Result<()> {
+            let stage = |p: &Program, start: usize| -> Result<()> {
                 let count = (r.rows - start).min(p.procedure.width);
                 let values = count * r.k;
                 let src = match staged_attention {
@@ -1842,7 +2007,13 @@ impl Kernel for Projection {
             let run_begin = if let Path::Pipeline(pipe) = &p.path {
                 // Staging of the next tile overlaps the preceding down
                 // projection and is included in the pipeline wall time.
-                pipe.step(p, stage, start, r.rows, &self.counters)?;
+                pipe.step(
+                    (index, p),
+                    schedule.peek().map(|&(_, next)| next),
+                    stage,
+                    start,
+                    &self.counters,
+                )?;
                 input_begin
             } else {
                 if direct_bytes.is_some() {
@@ -1851,7 +2022,7 @@ impl Kernel for Projection {
                         .attention_calls
                         .fetch_add(1, Ordering::Relaxed);
                 } else {
-                    stage(start)?;
+                    stage(p, start)?;
                 }
                 let begin = timing.map(|_| std::time::Instant::now());
                 p.run().map_err(|e| {
@@ -1862,10 +2033,13 @@ impl Kernel for Projection {
                 })?;
                 begin
             };
-            if matches!(p.path, Path::Outputs(..)) {
-                self.counters
-                    .parallel_projection_pairs
-                    .fetch_add(1, Ordering::Relaxed);
+            let paired = match p.path {
+                Path::Outputs(..) => Some(&self.counters.parallel_projection_pairs),
+                Path::Contraction(..) => Some(&self.counters.contraction_pairs),
+                _ => None,
+            };
+            if let Some(counter) = paired {
+                counter.fetch_add(1, Ordering::Relaxed);
                 self.counters.calls.fetch_add(1, Ordering::Relaxed);
             }
             let output_begin = timing.map(|_| std::time::Instant::now());
@@ -1873,7 +2047,41 @@ impl Kernel for Projection {
             for (i, ((y, &n), surface)) in
                 outputs.iter_mut().zip(widths).zip(&p.outputs).enumerate()
             {
-                let result = surface.as_f32_slice().map_err(error)?;
+                // Contraction slices are two physical outputs for one logical
+                // tile. Never read or round the padded rows.
+                let read;
+                let mut reduced;
+                let result: &[f32] = if matches!(p.path, Path::Contraction(..)) {
+                    let right = p.outputs[1].as_f32_slice().map_err(error)?;
+                    let len = count * n;
+                    let mismatch = || {
+                        error(format!(
+                            "ANE contraction needs {len} values per partial. Recompile both branches for {count} rows of width {n}"
+                        ))
+                    };
+                    if right.len() < len {
+                        return Err(mismatch());
+                    }
+                    if post.is_none() && y.is_contiguous() {
+                        let left = surface.as_f32_slice().map_err(error)?;
+                        if left.len() != right.len() {
+                            return Err(mismatch());
+                        }
+                        residual::contract(y, start * n, &left[..len], &right[..len], skip)?;
+                        continue;
+                    }
+                    // Post RMS needs the full reduced input. Keep the first
+                    // surface locked through normalization or strided scatter.
+                    reduced = surface.as_f32_slice_mut().map_err(error)?;
+                    if reduced.len() != right.len() {
+                        return Err(mismatch());
+                    }
+                    residual::reduce_in_place(&mut reduced[..len], &right[..len])?;
+                    &reduced
+                } else {
+                    read = surface.as_f32_slice().map_err(error)?;
+                    &read
+                };
                 let split_columns = widths.len() == 1 && matches!(p.path, Path::Outputs(..));
                 let valid = &result[..count * if split_columns { n / 2 } else { n }];
                 if let Some(Some(layout)) = self.layouts.banks.get(i) {
@@ -2094,19 +2302,22 @@ impl ExecutionProvider for MixedPrecisionProvider {
     }
     fn claim_graph(&self, g: &Graph) -> Result<Vec<nxrt_ir::NodeId>> {
         if self.parallel
-            && self.projection_budget > 0
+            && !matches!(
+                self.projection_budget,
+                ProjectionBudget::Extra(0) | ProjectionBudget::Target(0)
+            )
             && self.admission.is_none()
             && self.pool.is_none()
         {
-            // Reserve profitable two-stage banks before individual outputs
-            // can consume the entire grant in graph traversal order.
-            let count = self.profile.static_pipelines(g, self.projection_budget);
+            // Reserve static winners before any lazy kernel binding.
+            let (budget, pending) = self.profile.parallel_plan(g, self.projection_budget);
             let mut cache = self
                 .programs
                 .lock()
                 .map_err(|_| error("ANE cache poisoned. Recreate the provider"))?;
             if cache.banks.is_empty() {
-                cache.pending_pipelines = count;
+                cache.split_budget = budget;
+                cache.pending_splits = pending;
             }
         }
         let mut ids = self.host.claim_graph(g)?;
@@ -2115,7 +2326,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
             if ((self.profile.linear_prefill
                 && self.admission.is_none()
                 && attention::candidate(g, node))
-                || self.profile.candidate(g, node)
+                || self.projection_candidate(g, node)
                 || (self.packed.is_some() && packed::candidate(g, node)))
                 && !claimed.contains(&id)
             {
@@ -2164,23 +2375,33 @@ impl ExecutionProvider for MixedPrecisionProvider {
                 }
                 return Ok(kernel);
             }
-            if !self.profile.linear_prefill {
+            if !self.profile.linear_prefill && self.peer_prefill.is_none() {
                 return self.host.get_kernel(req.node, shapes, v);
             }
         }
-        if self.profile.candidate(req.graph, req.node) && req.inputs == req.node.inputs() {
+        if self.projection_candidate(req.graph, req.node) && req.inputs == req.node.inputs() {
             let residual = residual::projection_inputs(req.node);
             let heads = heads::Heads::compile(req.node, shapes)?;
             let attention = || context::Attention::compile(self.host.as_ref(), req.node, shapes);
             let host = || -> Result<Box<dyn Kernel>> {
+                let peer = self
+                    .peer_prefill
+                    .as_ref()
+                    .map(|p| p.compile(&req, shapes, self.profile, self.counters.clone()))
+                    .transpose()?
+                    .flatten();
                 if let Some(count) = residual {
-                    let projection = self.host.get_kernel(
-                        &residual::plain(req.node),
-                        shapes
-                            .get(..count)
-                            .ok_or_else(|| error("missing residual projection weight shapes"))?,
-                        v,
-                    )?;
+                    let projection = if let Some(kernel) = peer {
+                        kernel
+                    } else {
+                        self.host.get_kernel(
+                            &residual::plain(req.node),
+                            shapes.get(..count).ok_or_else(|| {
+                                error("missing residual projection weight shapes")
+                            })?,
+                            v,
+                        )?
+                    };
                     let transform = if req.node.attr(context::OPSET).is_some() {
                         Some(HostInput::Attention(attention()?))
                     } else if let Some(layout) = heads {
@@ -2195,6 +2416,8 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         transform,
                         post: norm::Post::compile(self.host.as_ref(), req.node, shapes)?,
                     }))
+                } else if let Some(kernel) = peer {
+                    Ok(kernel)
                 } else if req.node.op_type == HALF_OP {
                     self.host
                         .get_graph_kernel(ep::GraphKernelRequest { ..req }, shapes, v)
@@ -2209,11 +2432,15 @@ impl ExecutionProvider for MixedPrecisionProvider {
                     .map(|i| retained(&req, region.op.weight_slot(i)))
                     .collect::<Result<_>>()?;
                 let key = BankKey::new(&region, &banks);
-                if let Some(plan) = &self.admission
-                    && !plan.permits(req.node.id(), region.parameters() * 2, &key)?
-                {
-                    return host();
-                }
+                let admitted = if let Some(plan) = &self.admission {
+                    let Some(slot) = plan.bind(req.node.id(), region.parameters() * 2, &key)?
+                    else {
+                        return host();
+                    };
+                    Some(slot)
+                } else {
+                    None
+                };
                 let mut cache = self
                     .programs
                     .lock()
@@ -2231,7 +2458,11 @@ impl ExecutionProvider for MixedPrecisionProvider {
                     // Explicit grants and pools own their program count.
                     let split = if self.parallel && self.admission.is_none() && self.pool.is_none()
                     {
-                        cache.reserve_split(self.profile, &region, self.projection_budget)?
+                        let budget = match self.projection_budget {
+                            ProjectionBudget::Extra(n) => n,
+                            ProjectionBudget::Target(_) => cache.split_budget,
+                        };
+                        cache.reserve_split(self.profile, req.node.id(), &region, budget)?
                     } else {
                         None
                     };
@@ -2250,8 +2481,24 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         decode: self.profile.decode(&region),
                         blockwise: self.blockwise,
                     };
+                    let mode = if !self.parallel {
+                        PoolMode::Serial
+                    } else if let Some(slot) = admitted {
+                        slot.pool_mode(self.profile, &region, &self.counters)?
+                    } else if self.pool.is_some()
+                        && let Some(split) = self.profile.feed_forward(&region)
+                        && self.profile.pipeline_saved_us(&region) > 0.
+                    {
+                        // Unplanned pools have no ranking. The shared cap still applies.
+                        PoolMode::Pipeline {
+                            rank: 0,
+                            schedule: split.schedule(),
+                        }
+                    } else {
+                        PoolMode::Shared
+                    };
                     let program = match &self.pool {
-                        Some(pool) => pool.bind(req.node.id(), &key, candidate)?,
+                        Some(pool) => pool.bind(req.node.id(), &key, candidate, mode)?,
                         None => Arc::new(candidate),
                     };
                     cache.banks.insert(
@@ -2460,6 +2707,179 @@ mod tests {
         )
     }
     #[test]
+    fn pipeline_savings_follow_grant_order_and_stop_at_unbound_ranks() {
+        let counters = Counters::default();
+        let record = |rank, gain| {
+            counters
+                .pipeline_candidates
+                .lock()
+                .unwrap()
+                .insert(rank, gain);
+        };
+        record(2, 3.);
+        assert!(counters.pipeline_savings_us().is_empty());
+        record(0, 5.);
+        assert_eq!(counters.pipeline_savings_us(), [5.]);
+        assert_eq!(counters.pipeline_candidates(), 2);
+        record(1, 4.);
+        assert_eq!(counters.pipeline_savings_us(), [5., 4., 3.]);
+    }
+
+    #[test]
+    fn static_and_admitted_banks_rank_incremental_savings_before_binding() -> Result<()> {
+        use nxrt_ir::{TensorData, WeightRef, static_shape};
+        use std::num::NonZeroUsize;
+        let p = Profile {
+            min_rows: NonZeroUsize::new(2).unwrap(),
+            dispatch_us: 1.,
+            staging_gb_s: 100.,
+            ..profile()
+        };
+        let mut g = Graph::new();
+        g.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+        let x = g.create_value(DataType::Float32, static_shape([512, 512]));
+        g.add_input(x);
+        let mut ids = Vec::new();
+        for hidden in [512, 1024, 1024, 2048] {
+            let (mut node, _) = fixture();
+            node.attributes
+                .insert("N_ff".into(), Attribute::Int(hidden as i64));
+            let mut inputs = vec![Some(x)];
+            for dims in [[hidden, 16, 18], [hidden, 16, 18], [512, hidden / 32, 18]] {
+                let w = g.create_value(DataType::Uint8, static_shape(dims));
+                g.set_initializer(
+                    w,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        DataType::Uint8,
+                        dims.to_vec(),
+                        vec![0; dims.iter().product()],
+                    ))),
+                );
+                inputs.push(Some(w));
+            }
+            let out = g.create_value(DataType::Float32, static_shape([512, 512]));
+            node.set_inputs(inputs);
+            node.set_outputs(vec![Some(out)]);
+            ids.push(g.insert_node(node));
+            g.add_output(out);
+        }
+        for budget in [ProjectionBudget::Extra(2), ProjectionBudget::Target(6)] {
+            let (spare, winners) = p.parallel_plan(&g, budget);
+            assert_eq!(spare, 2);
+            assert_eq!(winners, [ids[1], ids[3]].into());
+            let mut cache = LocalCache {
+                pending_splits: winners,
+                ..Default::default()
+            };
+            for i in [0, 2, 3, 1] {
+                let region = Region::from_graph(&g, g.node(ids[i]), 512).unwrap();
+                assert_eq!(
+                    cache.reserve_split(p, ids[i], &region, spare)?.is_some(),
+                    matches!(i, 1 | 3)
+                );
+            }
+        }
+        let offers = p.estimate_regions(&g, NonZeroUsize::new(512).unwrap())?;
+        assert_eq!(offers.len(), 4);
+        assert!(offers[0].pipeline_saved_us > 0.);
+        assert!(offers[1].pipeline_saved_us > offers[0].pipeline_saved_us);
+        assert!(offers[3].pipeline_saved_us > offers[1].pipeline_saved_us);
+        // One tile cannot overlap, but still pays for a second launch.
+        // Keep that negative delta until after weighting and never charge
+        // a length that the host executes instead.
+        let priced = |short, weight| {
+            p.estimate_regions_with_pipeline_mix(
+                &g,
+                NonZeroUsize::new(512).unwrap(),
+                &[
+                    (
+                        NonZeroUsize::new(short).unwrap(),
+                        std::num::NonZeroU32::new(weight).unwrap(),
+                    ),
+                    (NonZeroUsize::new(512).unwrap(), std::num::NonZeroU32::MIN),
+                ],
+            )
+        };
+        let mixed = priced(128, 1)?;
+        for (a, b) in offers.iter().zip(&mixed) {
+            assert_eq!(a.prefill_saved_us, b.prefill_saved_us);
+            assert_eq!(
+                b.pipeline_saved_us,
+                (a.pipeline_saved_us - p.dispatch_us) / 2.
+            );
+        }
+        assert!(priced(128, 1000)?.iter().all(|o| o.pipeline_saved_us == 0.));
+        assert!(
+            priced(1, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("pipeline prompt length")
+        );
+        let gated = Profile {
+            min_rows: NonZeroUsize::new(129).unwrap(),
+            ..p
+        };
+        let sparse = gated.estimate_regions_with_pipeline_mix(
+            &g,
+            NonZeroUsize::new(512).unwrap(),
+            &[128, 512].map(|n| (NonZeroUsize::new(n).unwrap(), std::num::NonZeroU32::MIN)),
+        )?;
+        assert_eq!(
+            sparse[0].pipeline_saved_us,
+            offers[0].pipeline_saved_us / 2.
+        );
+        // Omit the most profitable bank. Rank the remaining banks
+        // independently of both the offer order and lazy binding order.
+        let admission = Admission::default();
+        admission.commit(offers[..3].iter().rev())?;
+        let pool = ProgramPool::with_prefill_pipelines(NonZeroUsize::MIN);
+        let counters = Counters::default();
+        for i in [0, 2, 1, 3] {
+            let id = ids[i];
+            // A one-tile request binds first. It has no local overlap,
+            // but cannot revoke the grant for later long prompts.
+            let region = Region::from_graph(&g, g.node(id), 128).unwrap();
+            assert_eq!(p.pipeline_saved_us(&region), 0.);
+            let banks: [_; 3] = std::array::from_fn(|_| nxrt_ir::TensorBytes::from(vec![1; 16]));
+            let key = BankKey::new(&region, &banks);
+            let Some(slot) = admission.bind(id, offers[i].weight_bytes.get(), &key)? else {
+                assert_eq!(i, 3);
+                continue;
+            };
+            let insufficient = Profile {
+                max_program_bytes: 1,
+                ..p
+            };
+            assert!(matches!(
+                slot.pool_mode(insufficient, &region, &counters)?,
+                PoolMode::Shared
+            ));
+            let bank = pool.bind(
+                id,
+                &key,
+                SharedProgram {
+                    exact_prefill: None,
+                    banks: banks.into(),
+                    surfaces: Some(Arc::default()),
+                    compiled: Arc::default(),
+                    programs: Default::default(),
+                    pairing: None,
+                    tile: p.tile_rows.get(),
+                    blockwise: false,
+                    decode: false,
+                },
+                slot.pool_mode(p, &region, &counters)?,
+            )?;
+            assert_eq!(bank.compiled.split.is_some(), i == 1);
+        }
+        assert_eq!(
+            counters.pipeline_savings_us(),
+            [1, 2, 0].map(|i| offers[i].pipeline_saved_us)
+        );
+        admission.verify_bindings()
+    }
+
+    #[test]
     fn split_columns_read_each_original_row_without_repacking() {
         assert_eq!(
             hidden_slices(8960, Format::Q4_0).collect::<Vec<_>>(),
@@ -2580,6 +3000,7 @@ mod tests {
                     blockwise,
                     decode: true,
                 },
+                PoolMode::Serial,
             )
         };
         let bind = |v, tile, blockwise| bind_at(&pool, 3, v, tile, blockwise);
@@ -2603,6 +3024,63 @@ mod tests {
         assert!(bind(2, 128, false).is_err());
         assert!(bind(1, 64, false).is_err());
         assert!(bind(1, 128, true).is_err());
+    }
+
+    #[test]
+    fn pipeline_grant_is_shared_across_siblings_and_prefixes() -> Result<()> {
+        use std::num::NonZeroUsize;
+        let pool = ProgramPool::with_prefill_pipelines(NonZeroUsize::MIN);
+        let mut p = profile();
+        p.min_rows = NonZeroUsize::new(2).unwrap();
+        let r = Region {
+            k: 2048,
+            n: 2048,
+            rows: 512,
+            op: Operation::SwiGlu {
+                hidden: 4096,
+                formats: [Format::Q4_0; 3],
+            },
+        };
+        let bind = |pool: &ProgramPool, id, parallel: bool| {
+            let banks: [_; 3] = std::array::from_fn(|_| nxrt_ir::TensorBytes::from(vec![1; 16]));
+            let key = BankKey::new(&r, &banks);
+            pool.bind(
+                nxrt_ir::NodeId(id),
+                &key,
+                SharedProgram {
+                    exact_prefill: None,
+                    banks: banks.into(),
+                    surfaces: Some(Arc::default()),
+                    compiled: Arc::default(),
+                    programs: Default::default(),
+                    pairing: None,
+                    tile: p.tile_rows.get(),
+                    blockwise: false,
+                    decode: false,
+                },
+                if parallel {
+                    PoolMode::Pipeline {
+                        rank: 0,
+                        schedule: parallel::Schedule::Pipeline,
+                    }
+                } else {
+                    PoolMode::Serial
+                },
+            )
+        };
+        let bytes = NonZeroUsize::new(48).unwrap();
+        let view = pool.prefix_view(&[(1, bytes)], &[(9, bytes)])?;
+        let first = bind(&view, 9, true)?;
+        assert!(first.compiled.split.is_some());
+        let sibling = bind(&pool, 1, true)?;
+        assert!(Arc::ptr_eq(&first.compiled, &sibling.compiled));
+        assert!(!Arc::ptr_eq(
+            first.surfaces.as_ref().unwrap(),
+            sibling.surfaces.as_ref().unwrap()
+        ));
+        assert!(bind(&pool, 1, false).is_err());
+        assert!(bind(&pool, 2, true)?.compiled.split.is_none());
+        Ok(())
     }
 
     #[test]
@@ -2668,6 +3146,7 @@ mod tests {
                         blockwise: false,
                         decode: false,
                     },
+                    PoolMode::Serial,
                 )?;
                 let bound = program.bind_procedures(&region, &counters)?;
                 bindings.push(bound);
@@ -2737,17 +3216,11 @@ mod tests {
             }
         }
         let bank = nxrt_ir::TensorBytes::from(bytes);
-        let shared = Arc::new(SharedProgram {
+        let candidate = SharedProgram {
             exact_prefill: None,
             banks: vec![bank.clone(); 3].into(),
             surfaces: None,
-            compiled: Arc::new(CompiledBank {
-                split: pipeline.then(|| parallel::Split {
-                    schedule: parallel::Schedule::Pipeline,
-                    worker: Arc::new(Mutex::new(parallel::Worker::new().unwrap())),
-                }),
-                ..Default::default()
-            }),
+            compiled: Arc::default(),
             programs: Default::default(),
             pairing: pair.then(|| Pairing {
                 active: Arc::default(),
@@ -2756,20 +3229,53 @@ mod tests {
             tile: 128,
             blockwise,
             decode: !pipeline,
-        });
+        };
         let counters = Arc::<Counters>::default();
-        assert!(counters.timings().is_none());
-        counters.enable_timing();
-        for rows in [32, 1, 33, 65, 31, 34, 1, 128, 129, 182, 257] {
-            let region = Region {
-                rows,
-                k: K,
-                n: K,
-                op: Operation::SwiGlu {
-                    hidden: K,
-                    formats: [Format::Q4_0; 3],
-                },
+        let region_for = |rows| Region {
+            rows,
+            k: K,
+            n: K,
+            op: Operation::SwiGlu {
+                hidden: K,
+                formats: [Format::Q4_0; 3],
+            },
+        };
+        let lengths = [32, 1, 33, 65, 31, 34, 1, 128, 129, 182, 257];
+        let shared = if pipeline {
+            use std::num::NonZeroUsize;
+            let first = region_for(lengths[0]);
+            let key = BankKey::new(&first, &candidate.banks);
+            let profile = Profile {
+                min_rows: NonZeroUsize::new(2).unwrap(),
+                ..profile()
             };
+            let offer = RegionEstimate {
+                node: nxrt_ir::NodeId(0),
+                weight_bytes: NonZeroUsize::new(first.parameters() * 2).unwrap(),
+                prefill_saved_us: 2.,
+                decode_saved_us: 0.,
+                pipeline_saved_us: 1.,
+            };
+            let admission = Admission::default();
+            admission.commit([&offer])?;
+            let slot = admission
+                .bind(offer.node, offer.weight_bytes.get(), &key)?
+                .unwrap();
+            let pool = ProgramPool::with_prefill_pipelines(NonZeroUsize::MIN);
+            pool.bind(
+                offer.node,
+                &key,
+                candidate,
+                slot.pool_mode(profile, &first, &counters)?,
+            )?
+        } else {
+            Arc::new(candidate)
+        };
+        assert!(counters.timings().is_none());
+        assert!(counters.pipeline_timing().is_none());
+        counters.enable_timing();
+        for rows in lengths {
+            let region = region_for(rows);
             let mut projection = Projection {
                 region_staging: None,
                 layouts: Default::default(),
@@ -2836,9 +3342,29 @@ mod tests {
         }
         let guard = shared.programs.lock(false).unwrap();
         let programs = guard.value.as_ref().unwrap();
+        let stats = counters.pipeline_timing().unwrap();
+        assert_eq!(stats.pairs, counters.pipeline_pairs() as u64);
+        assert!(stats.overlap_ns <= stats.producer_ns.min(stats.consumer_ns));
         if pipeline {
-            assert_eq!(programs.len(), 1);
+            assert!(stats.producer_ns > 0 && stats.consumer_ns > 0);
+            assert_eq!(programs.len(), 4);
             assert_eq!(counters.pipeline_pairs(), 8);
+            let full = &programs[0];
+            let Path::Pipeline(pipe) = &full.path else {
+                panic!("expected a pipelined SwiGLU bank");
+            };
+            assert_eq!(
+                counters.surface_bytes().0,
+                full.input.allocation_size()
+                    + full.outputs[0].allocation_size()
+                    + 2 * pipe.buffer(0).allocation_size(),
+                "narrow procedures must reuse both FP16 handoffs and F32 boundaries"
+            );
+            let padded: usize = lengths
+                .into_iter()
+                .map(|rows| executed_rows(rows, 128, false) - rows)
+                .sum();
+            assert_eq!(counters.padding_rows(), 2 * padded);
             assert_eq!(counters.snapshot(), (2, 60, 1786));
             assert_eq!(counters.staged_bytes(), 893 * K * (8 + 4));
             return Ok(());

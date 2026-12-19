@@ -15,7 +15,7 @@ const THREADS: u32 = 256;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Op {
-    Cast,
+    Cast(DataType),
     Add,
     Sub,
     Mul,
@@ -58,6 +58,8 @@ enum Kind {
     CastF64,
     CastI32,
     CastI64,
+    CastF32ToF16,
+    CastF16ToF32,
     AddF32,
     AddF64,
     DivF32,
@@ -116,6 +118,8 @@ impl Module {
             ("NXRT_CAST_F64", Kind::CastF64),
             ("NXRT_CAST_I32", Kind::CastI32),
             ("NXRT_CAST_I64", Kind::CastI64),
+            ("NXRT_CAST_F32_TO_F16", Kind::CastF32ToF16),
+            ("NXRT_CAST_F16_TO_F32", Kind::CastF16ToF32),
             ("NXRT_ADD_F32", Kind::AddF32),
             ("NXRT_ADD_F64", Kind::AddF64),
             ("NXRT_DIV_F32", Kind::DivF32),
@@ -150,7 +154,7 @@ impl Module {
 }
 
 pub(crate) fn matches(node: &Node) -> bool {
-    named_op(node).is_some()
+    (node.is_default_domain() && node.op_type == "Cast") || named_op(node).is_some()
 }
 
 fn named_op(node: &Node) -> Option<Op> {
@@ -158,7 +162,6 @@ fn named_op(node: &Node) -> Option<Op> {
         return None;
     }
     Some(match node.op_type.as_str() {
-        "Cast" => Op::Cast,
         "Add" => Op::Add,
         "Sub" => Op::Sub,
         "Mul" => Op::Mul,
@@ -182,7 +185,7 @@ impl Op {
     pub(crate) fn module(self) -> Module {
         match self {
             Self::Sigmoid | Self::Log | Self::Sqrt => Module::DeviceMath,
-            Self::Cast
+            Self::Cast(_)
             | Self::Add
             | Self::Sub
             | Self::Mul
@@ -195,7 +198,28 @@ impl Op {
     }
 
     pub(crate) fn parse(node: &Node, opset: u64) -> Result<Self> {
-        let Some(op) = named_op(node) else {
+        let op = if node.is_default_domain() && node.op_type == "Cast" {
+            let target = node
+                .attr("to")
+                .and_then(Attribute::as_int)
+                .and_then(|value| i32::try_from(value).ok())
+                .and_then(DataType::from_onnx);
+            match target {
+                Some(target @ (DataType::Float16 | DataType::Float32))
+                    if node.attributes.len() == 1 =>
+                {
+                    Self::Cast(target)
+                }
+                _ => {
+                    return Err(invalid(format_args!(
+                        "Cast requires to=Float16 or to=Float32 with no other attributes, got {:?}; use another provider for other Cast targets or options",
+                        node.attributes
+                    )));
+                }
+            }
+        } else if let Some(op) = named_op(node) {
+            op
+        } else {
             return Err(invalid(format_args!(
                 "{} is not a supported standard pointwise operator",
                 node.op_type
@@ -217,16 +241,7 @@ impl Op {
                 op.arity()
             )));
         }
-        if matches!(op, Self::Cast) {
-            if node.attr("to").and_then(Attribute::as_int)
-                != Some(i64::from(DataType::Float32.to_onnx()))
-                || node.attributes.keys().any(|key| key != "to")
-            {
-                return Err(invalid(
-                    "Cast only supports to=Float32 with no other attributes",
-                ));
-            }
-        } else if !node.attributes.is_empty() {
+        if !matches!(op, Self::Cast(_)) && !node.attributes.is_empty() {
             return Err(invalid(format_args!(
                 "{} does not accept attributes at opset 29",
                 node.op_type
@@ -236,11 +251,13 @@ impl Op {
     }
 
     fn kind(self, dtypes: &[DataType]) -> Result<(Kind, DataType)> {
-        use DataType::{Bool, Float32, Float64, Int32, Int64};
+        use DataType::{Bool, Float16, Float32, Float64, Int32, Int64};
         let binding = match (self, dtypes) {
-            (Self::Cast, [Float64]) => (Kind::CastF64, Float32),
-            (Self::Cast, [Int32]) => (Kind::CastI32, Float32),
-            (Self::Cast, [Int64]) => (Kind::CastI64, Float32),
+            (Self::Cast(Float32), [Float64]) => (Kind::CastF64, Float32),
+            (Self::Cast(Float32), [Int32]) => (Kind::CastI32, Float32),
+            (Self::Cast(Float32), [Int64]) => (Kind::CastI64, Float32),
+            (Self::Cast(Float32), [Float16]) => (Kind::CastF16ToF32, Float32),
+            (Self::Cast(Float16), [Float32]) => (Kind::CastF32ToF16, Float16),
             (Self::Add, [Float32, Float32]) => (Kind::AddF32, Float32),
             (Self::Add, [Float64, Float64]) => (Kind::AddF64, Float64),
             (Self::Div, [Float32, Float32]) => (Kind::DivF32, Float32),
@@ -263,9 +280,9 @@ impl Op {
             (Self::Equal, [Float64, Float64]) => (Kind::EqualF64, Bool),
             (Self::Where, [Bool, Float32, Float32]) => (Kind::WhereF32, Float32),
             (Self::Where, [Bool, Float64, Float64]) => (Kind::WhereF64, Float64),
-            (Self::Cast, _) => {
+            (Self::Cast(target), _) => {
                 return Err(invalid(format_args!(
-                    "Cast to Float32 needs one Float64, Int32, or Int64 input, got {dtypes:?}",
+                    "Cast to {target:?} does not support input types {dtypes:?}; bind Float32 for Float16 output or Float16, Float64, Int32, or Int64 for Float32 output",
                 )));
             }
             (_, _) => {
@@ -279,7 +296,7 @@ impl Op {
 
     fn arity(self) -> usize {
         match self {
-            Self::Cast | Self::Abs | Self::Sigmoid | Self::Log | Self::Sqrt => 1,
+            Self::Cast(_) | Self::Abs | Self::Sigmoid | Self::Log | Self::Sqrt => 1,
             Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Less | Self::Equal => 2,
             Self::Where => 3,
         }
@@ -507,6 +524,26 @@ impl Kernel for Pointwise {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cast_to_binary16_does_not_admit_other_inputs_or_options() {
+        let mut node = Node::new(
+            nxrt_ir::NodeId(0),
+            "Cast",
+            vec![Some(nxrt_ir::ValueId(0))],
+            vec![nxrt_ir::ValueId(1)],
+        );
+        node.attributes.insert(
+            "to".into(),
+            Attribute::Int(i64::from(DataType::Float16.to_onnx())),
+        );
+        let op = Op::parse(&node, 29).unwrap();
+        assert!(op.kind(&[DataType::Float32]).is_ok());
+        assert!(op.kind(&[DataType::Float64]).is_err());
+        assert!(op.kind(&[DataType::Int32]).is_err());
+        node.attributes.insert("saturate".into(), Attribute::Int(0));
+        assert!(Op::parse(&node, 29).is_err());
+    }
 
     #[test]
     fn broadcast_encodes_interleaved_and_scalar_expansion() {

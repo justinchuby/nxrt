@@ -616,6 +616,28 @@ impl Mask<'_> {
         data[Self::offset(shape, b, h, i, j)] != 0
     }
 
+    /// Resolve the broadcast axes once per row. A hole requires the full
+    /// bias hook. Only a scalar mask broadcasts over the entire key axis.
+    fn boolean_run(
+        data: &[u8],
+        shape: &[usize],
+        b: usize,
+        i: usize,
+        lo: usize,
+        hi: usize,
+    ) -> Option<(usize, usize)> {
+        if shape.is_empty() {
+            return Some(if data[0] == 0 { (0, 0) } else { (lo, hi) });
+        }
+        let base = Self::offset(shape, b, 0, i, 0);
+        let row = &data[base + lo..base + hi];
+        let Some(end) = nonzero_end(row) else {
+            return Some((0, 0));
+        };
+        let start = row[..end].iter().position(|&x| x != 0)?;
+        (!row[start..end].contains(&0)).then_some((lo + start, lo + end))
+    }
+
     /// Row-major offset into a mask broadcastable to `[b, h, i, j]`. The mask
     /// may have rank 1..=4; missing leading dims broadcast, and any size-1 dim
     /// broadcasts.
@@ -631,6 +653,16 @@ impl Mask<'_> {
         }
         off
     }
+}
+
+/// Skip fixed-capacity padding in cache-line chunks.
+fn nonzero_end(mut row: &[u8]) -> Option<usize> {
+    while let Some((rest, chunk)) = row.split_last_chunk::<64>()
+        && *chunk == [0; 64]
+    {
+        row = rest;
+    }
+    row.iter().rposition(|&x| x != 0).map(|last| last + 1)
 }
 
 /// Combines `ai.onnx::Attention`'s stage-3 masking — per-batch padding
@@ -691,15 +723,8 @@ impl AttnBias for AttnMaskBias<'_> {
                 .chunks_exact(width)
                 .rev()
         }) {
-            // Compare 64 bytes at a time over long stretches of padding.
-            let mut suffix = &row[end..limit];
-            while let Some((rest, chunk)) = suffix.split_last_chunk::<64>()
-                && *chunk == [0; 64]
-            {
-                suffix = rest;
-            }
-            if let Some(last) = suffix.iter().rposition(|&x| x != 0) {
-                end += last + 1;
+            if let Some(last) = nonzero_end(&row[end..limit]) {
+                end += last;
                 if end == limit {
                     break;
                 }
@@ -1155,32 +1180,11 @@ impl AttentionKernel {
                                 tightened[b * q_seq + i] = (0, 0);
                                 continue;
                             }
-                            let mut first_true = None;
-                            let mut last_true = 0usize;
-                            let mut seen_false_after_true = false;
-                            let mut hole = false;
-                            for j in lo..hi {
-                                if Mask::lookup_bool(data, shape, b, 0, i, j) {
-                                    if seen_false_after_true {
-                                        hole = true;
-                                        break;
-                                    }
-                                    if first_true.is_none() {
-                                        first_true = Some(j);
-                                    }
-                                    last_true = j;
-                                } else if first_true.is_some() {
-                                    seen_false_after_true = true;
-                                }
-                            }
-                            if hole {
+                            let Some(run) = Mask::boolean_run(data, shape, b, i, lo, hi) else {
                                 all_contiguous = false;
                                 break;
-                            }
-                            tightened[b * q_seq + i] = match first_true {
-                                Some(start) => (start, last_true + 1),
-                                None => (0, 0),
                             };
+                            tightened[b * q_seq + i] = run;
                         }
                         if !all_contiguous {
                             break;
@@ -1670,6 +1674,20 @@ mod tests {
         let strided = crate::dtype::borrow_dense_bool("Attention", &view).unwrap();
         assert!(matches!(strided, Cow::Owned(_)));
         assert_eq!(&*strided, &[1, 1]);
+    }
+
+    #[test]
+    fn boolean_run_respects_windows_broadcast_padding_and_holes() {
+        let mut data = [0u8; 512];
+        data[257..330].fill(2);
+        let run = |i, lo, hi| Mask::boolean_run(&data, &[1, 1, 2, 256], 3, i, lo, hi);
+        assert_eq!(run(0, 0, 256), Some((0, 0)));
+        assert_eq!(run(1, 0, 256), Some((1, 74)));
+        assert_eq!(run(1, 5, 64), Some((5, 64)));
+        data[300] = 0;
+        assert_eq!(Mask::boolean_run(&data, &[2, 256], 0, 1, 1, 256), None);
+        assert_eq!(Mask::boolean_run(&[1], &[], 0, 1, 8, 90), Some((8, 90)));
+        assert_eq!(Mask::boolean_run(&[0], &[], 0, 1, 8, 90), Some((0, 0)));
     }
 
     #[test]

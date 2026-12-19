@@ -12,6 +12,9 @@ pub struct RegionEstimate {
     pub weight_bytes: NonZeroUsize,
     pub prefill_saved_us: f64,
     pub decode_saved_us: f64,
+    /// Incremental benefit of one extra resident program over the planned
+    /// prompt mix. Excludes the baseline projection savings.
+    pub pipeline_saved_us: f64,
 }
 
 impl Profile {
@@ -276,7 +279,29 @@ impl Profile {
     /// Estimate independent, immutable regions from the actual optimized graph.
     /// The request supplies the concrete row count for a single prefill.
     pub fn estimate_regions(self, g: &Graph, rows: NonZeroUsize) -> Result<Vec<RegionEstimate>> {
+        self.estimate_regions_with_pipeline_mix(g, rows, &[])
+    }
+
+    /// Keep baseline admission tied to the anchor graph. Price a shared
+    /// second program across requests routed to this provider, counting
+    /// host-only regions as zero and charging unpaired launches. Empty
+    /// demand means only the anchor length is known.
+    pub fn estimate_regions_with_pipeline_mix(
+        self,
+        g: &Graph,
+        rows: NonZeroUsize,
+        mix: &[(NonZeroUsize, std::num::NonZeroU32)],
+    ) -> Result<Vec<RegionEstimate>> {
         self.validate()?;
+        if let Some((bad, _)) = mix
+            .iter()
+            .find(|(n, _)| n.get() < 2 || n.get() > i32::MAX as usize)
+        {
+            return Err(error(format!(
+                "invalid pipeline prompt length {bad}. Supply multi-token lengths within the signed 32-bit row limit"
+            )));
+        }
+        let mass: f64 = mix.iter().map(|(_, w)| f64::from(w.get())).sum();
         let mut regions = Vec::new();
         for (id, node) in g.nodes().iter() {
             if !self.candidate(g, node) {
@@ -286,6 +311,21 @@ impl Profile {
                 continue;
             };
             let prefill_saved_us = self.savings_us(node, &region);
+            let pipeline_saved_us =
+                if prefill_saved_us <= 0. || self.feed_forward(&region).is_none() {
+                    0.
+                } else if mix.is_empty() {
+                    self.pipeline_saved_us(&region)
+                } else {
+                    let mut total = 0.;
+                    for &(length, weight) in mix {
+                        region.rows = length.get();
+                        if self.select(node, &region) {
+                            total += f64::from(weight.get()) * self.pipeline_delta_us(&region);
+                        }
+                    }
+                    (total / mass).max(0.)
+                };
             region.rows = 1;
             let decode_saved_us = self.savings_us(node, &region);
             if prefill_saved_us > 0. || decode_saved_us > 0. {
@@ -296,6 +336,7 @@ impl Profile {
                     weight_bytes,
                     prefill_saved_us,
                     decode_saved_us,
+                    pipeline_saved_us,
                 });
             }
         }
@@ -310,18 +351,60 @@ impl Profile {
 pub struct Admission {
     selected: OnceLock<HashMap<NodeId, Slot>>,
 }
-struct Slot {
+#[derive(Clone, Copy)]
+struct PipelineOffer {
+    pub rank: usize,
+    pub saved_us: f64,
+}
+
+pub(super) struct Slot {
+    pipeline: Option<PipelineOffer>,
     bytes: usize,
     binding: OnceLock<BankKey>,
 }
+impl Slot {
+    pub(super) fn pool_mode(
+        &self,
+        profile: Profile,
+        region: &Region,
+        counters: &Counters,
+    ) -> Result<PoolMode> {
+        // Binding fixes the executable for all later lengths and siblings.
+        // Recheck physical eligibility, but keep the committed workload price.
+        let Some((offer, split)) = self.pipeline.zip(profile.feed_forward(region)) else {
+            return Ok(PoolMode::Shared);
+        };
+        counters
+            .pipeline_candidates
+            .lock()
+            .map_err(|_| error("ANE pipeline estimates poisoned. Reload the session"))?
+            .insert(offer.rank, offer.saved_us);
+        Ok(PoolMode::Pipeline {
+            rank: offer.rank,
+            schedule: split.schedule(),
+        })
+    }
+}
+
 impl Admission {
     pub fn commit<'a>(&self, selected: impl IntoIterator<Item = &'a RegionEstimate>) -> Result<()> {
         let mut slots = HashMap::new();
+        let mut candidates = Vec::new();
         for region in selected {
+            if !region.pipeline_saved_us.is_finite() || region.pipeline_saved_us < 0. {
+                return Err(error(format!(
+                    "invalid ANE pipeline saving {} us for {:?}. Recompute offers with a finite nonnegative estimate",
+                    region.pipeline_saved_us, region.node
+                )));
+            }
+            if region.pipeline_saved_us > 0. {
+                candidates.push((region.node, region.pipeline_saved_us));
+            }
             if slots
                 .insert(
                     region.node,
                     Slot {
+                        pipeline: None,
                         bytes: region.weight_bytes.get(),
                         binding: OnceLock::new(),
                     },
@@ -333,6 +416,14 @@ impl Admission {
                     region.node
                 )));
             }
+        }
+        // Rank only funded banks. A replay can bind nodes in a different
+        // order than calibration without changing which grants they get.
+        for (rank, (id, gain)) in parallel::ranked(candidates).enumerate() {
+            slots.get_mut(&id).expect("selected candidate").pipeline = Some(PipelineOffer {
+                rank,
+                saved_us: gain,
+            });
         }
         self.selected.set(slots).map_err(|_| {
             error("ANE placement is already committed; open another session to change it")
@@ -354,19 +445,19 @@ impl Admission {
         }
         Ok(())
     }
-    pub(super) fn permits(&self, node: NodeId, bytes: usize, key: &BankKey) -> Result<bool> {
+    pub(super) fn bind(&self, node: NodeId, bytes: usize, key: &BankKey) -> Result<Option<&Slot>> {
         let slots = self.selected.get().ok_or_else(|| {
             error("ANE placement is pending; commit the selected regions before forwarding")
         })?;
         let Some(slot) = slots.get(&node) else {
-            return Ok(false);
+            return Ok(None);
         };
         if slot.bytes != bytes || slot.binding.get_or_init(|| key.clone()) != key {
             return Err(error(format!(
                 "ANE placement for {node:?} no longer matches its immutable bank; replan for this graph"
             )));
         }
-        Ok(true)
+        Ok(Some(slot))
     }
 }
 
@@ -849,12 +940,35 @@ mod tests {
                     (1024, 512, 1024 * 1536)
                 );
                 assert!(Region::from_graph(&g, g.node(up), 127).is_none());
-                assert_eq!(p.static_pipelines(&g, 1), 0);
+                assert_eq!(
+                    p.parallel_plan(&g, ProjectionBudget::Extra(1)),
+                    (1, Default::default())
+                );
                 p.tile_rows = NonZeroUsize::new(32).unwrap();
                 p.dispatch_us = 1.;
                 p.staging_gb_s = 100.;
-                assert_eq!(p.static_pipelines(&g, 1), 1);
-                assert_eq!(p.static_pipelines(&g, 0), 0);
+                assert_eq!(
+                    p.parallel_plan(&g, ProjectionBudget::Extra(1)),
+                    (1, [up].into())
+                );
+                assert_eq!(
+                    p.parallel_plan(&g, ProjectionBudget::Extra(0)),
+                    (0, Default::default())
+                );
+                for target in [0usize, 1, 2, 3] {
+                    let spare = target.saturating_sub(1usize);
+                    assert_eq!(
+                        p.parallel_plan(&g, ProjectionBudget::Target(target)),
+                        (
+                            spare,
+                            if spare > 0 {
+                                [up].into()
+                            } else {
+                                Default::default()
+                            }
+                        )
+                    );
+                }
                 assert_eq!(g.node(up).outputs(), [Some(y)]);
             }
         }
@@ -991,6 +1105,7 @@ mod tests {
             weight_bytes: NonZeroUsize::new(32).unwrap(),
             prefill_saved_us: 1.,
             decode_saved_us: 1.,
+            pipeline_saved_us: 0.,
         };
         let mut key = BankKey {
             banks: Box::new([(1, 16); 3]),
@@ -1000,16 +1115,29 @@ mod tests {
             },
             dimensions: [2, 4],
         };
-        assert!(handle.permits(offer.node, 32, &key).is_err());
+        assert!(handle.bind(offer.node, 32, &key).is_err());
+        for pipeline_saved_us in [f64::NAN, f64::INFINITY, -1.] {
+            let invalid = RegionEstimate {
+                pipeline_saved_us,
+                ..offer.clone()
+            };
+            assert!(
+                handle
+                    .commit([&invalid])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid ANE pipeline saving")
+            );
+        }
         assert!(handle.commit([&offer, &offer]).is_err());
         handle.commit([&offer]).unwrap();
         assert!(handle.verify_bindings().is_err());
         assert!(handle.commit([]).is_err());
-        assert!(!handle.permits(NodeId(0), 32, &key).unwrap());
-        assert!(handle.permits(offer.node, 64, &key).is_err());
-        assert!(handle.permits(offer.node, 32, &key).unwrap());
+        assert!(handle.bind(NodeId(0), 32, &key).unwrap().is_none());
+        assert!(handle.bind(offer.node, 64, &key).is_err());
+        assert!(handle.bind(offer.node, 32, &key).unwrap().is_some());
         handle.verify_bindings().unwrap();
         key.banks[0].0 = 7;
-        assert!(handle.permits(offer.node, 32, &key).is_err());
+        assert!(handle.bind(offer.node, 32, &key).is_err());
     }
 }

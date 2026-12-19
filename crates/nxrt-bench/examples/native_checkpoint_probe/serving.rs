@@ -66,8 +66,10 @@ struct DriftSearch {
     split_probes: Option<NonZeroUsize>,
     /// Additional measured trials combining qualified independent splits.
     joint_split_probes: Option<NonZeroUsize>,
-    /// Additional smaller admissions per shortlisted split on prediction mismatch.
+    /// Smaller admissions per full split on program pressure or prediction mismatch.
     split_retries: Option<NonZeroUsize>,
+    /// Additional measured FFN grants per shortlisted split and tile width.
+    split_pipeline_probes: Option<NonZeroUsize>,
     /// Omit Host-only routes when every eligible model needs a plugin decoder.
     #[serde(default)]
     require_drift_decode: bool,
@@ -84,6 +86,9 @@ struct DriftSearch {
     /// Also measure the baseline without linear prefill for opted-in models.
     #[serde(default)]
     compare_swiglu_only: bool,
+    /// Compare a packed peer for remaining multi-row projection banks.
+    #[serde(default)]
+    compare_packed_prefill: bool,
     /// Replay an external arrival pattern. Other clients start when this
     /// model publishes its first token. The server does not enforce this order.
     arrival_after_prefill: Option<usize>,
@@ -145,6 +150,8 @@ struct Placement {
     decode_only: Vec<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recovery: Option<split_probes::Recovery>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pipelines: Vec<(usize, NonZeroUsize)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     decode_guard: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -155,6 +162,8 @@ struct Placement {
     staged: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     swiglu_only: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    packed_prefill: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tile_rows: Vec<(usize, NonZeroUsize)>,
 }
@@ -169,6 +178,12 @@ impl Placement {
                     .iter()
                     .all(|r| self.guarded_rows.binary_search(r).is_ok()),
             NoPlacement("replayed guard needs a nonempty subset of its calibrated lengths")
+        );
+        ensure!(
+            self.pipelines.is_empty() || rows == self.guarded_rows,
+            NoPlacement(
+                "pipeline replay lost a calibrated length. Reprice the remaining prompt mix before exporting"
+            )
         );
         let mut result = self.clone();
         if let Some(combo) = &mut result.combination {
@@ -205,6 +220,38 @@ impl Placement {
         self.cuts
             .iter()
             .find_map(|&(i, c)| (i == model).then_some(c))
+    }
+
+    /// When the primary wins, retain the cheapest measured alternate with
+    /// identical funding and topology. Never synthesize a joint winner from
+    /// isolated probes or retry an already rejected validation candidate.
+    #[cfg(feature = "ane")]
+    fn adaptive_replay<'a>(
+        &self,
+        indices: &[usize],
+        remaining: impl IntoIterator<Item = &'a Placement>,
+    ) -> Self {
+        let deployed = self.with_adaptive(indices);
+        if deployed == *self {
+            return deployed;
+        }
+        let mut matched = deployed.clone();
+        for candidate in remaining {
+            if candidate.packed_prefill.iter().any(|i| {
+                !self.packed_prefill.contains(i) && !(self.whole.contains(i) && indices.contains(i))
+            }) || !self
+                .packed_prefill
+                .iter()
+                .all(|i| candidate.packed_prefill.contains(i))
+            {
+                continue;
+            }
+            matched.packed_prefill.clone_from(&candidate.packed_prefill);
+            if &matched == candidate {
+                return matched;
+            }
+        }
+        deployed
     }
 
     #[cfg(feature = "ane")]
@@ -297,6 +344,17 @@ impl Config {
                     || self.drift_search.as_ref().and_then(|s| s.decode_guard) == Some(i),
                 "model {i} guard_prompts require the same decode_guard index. Configure the guard or remove these prompts"
             );
+            #[cfg(feature = "ane")]
+            if !m.adaptive_prefix_rows.is_empty() {
+                ensure!(
+                    self.drift_search
+                        .as_ref()
+                        .is_some_and(|s| s.adaptive_prefill.contains(&i))
+                        && m.adaptive_prefix_rows[0].get() > 1
+                        && m.adaptive_prefix_rows.windows(2).all(|p| p[0] < p[1]),
+                    "model {i} adaptive_prefix_rows requires adaptive_prefill and strictly increasing token counts starting at 2 or higher"
+                );
+            }
             #[cfg(feature = "ane")]
             if let Some(weights) = &m.guard_prompt_weights {
                 ensure!(
@@ -406,7 +464,18 @@ impl Config {
             !search.eligible.is_empty(),
             "drift_search needs eligible model indices"
         );
+        ensure!(
+            search.split_pipeline_probes.is_none()
+                || (self.ane_max_regions.is_some()
+                    && (search.split_probes.is_some()
+                        || self.models.iter().any(Model::weighted_guard))),
+            "split_pipeline_probes requires ane_max_regions and either split_probes or a weighted decode_guard. Supply a shared program limit and a workload"
+        );
         if search.split_probes.is_none() {
+            ensure!(
+                !search.compare_packed_prefill,
+                "compare_packed_prefill requires split_probes. Set a full split shortlist or omit the comparison"
+            );
             ensure!(
                 search.joint_split_probes.is_none(),
                 "joint_split_probes requires split_probes. Set a shortlist of at least two models or omit joint_split_probes"
@@ -604,9 +673,14 @@ impl Config {
                 "guard_banks needs measured prefixes. Set guard_cut_probes or prefill_cuts"
             );
             // Every additional full width can propose its own prefix cuts.
+            let pipelines = if model.weighted_guard() {
+                search.split_pipeline_probes.map_or(0, NonZeroUsize::get)
+            } else {
+                0
+            };
             let total = tiles
                 .checked_add(1)
-                .and_then(|widths| widths.checked_mul(cuts.checked_add(1)?))
+                .and_then(|widths| widths.checked_mul(cuts.checked_add(pipelines)?.checked_add(1)?))
                 .and_then(|count| (count - 1).checked_mul(variants))
                 .and_then(|extra| extra.checked_add(usize::from(search.combine_guard_cuts)))
                 .and_then(|extra| {
@@ -615,7 +689,7 @@ impl Config {
                 .and_then(|extra| (plans.len() + reserved).checked_add(extra));
             ensure!(
                 total.is_some_and(|n| n <= search.max_candidates.get()),
-                "guard_cut_probes={cuts}, ane_tile_probes={tiles} for {variants} guard variants and guard_banks.probes={} exceed max_candidates={}. Reduce probes or raise the search limit",
+                "guard_cut_probes={cuts}, split_pipeline_probes={pipelines}, ane_tile_probes={tiles} for {variants} guard variants and guard_banks.probes={} exceed max_candidates={}. Reduce probes or raise the search limit",
                 search.guard_banks.map_or(0, |s| s.probes.get()),
                 search.max_candidates
             );
@@ -709,6 +783,9 @@ impl Config {
         if let Some(retry) = placement.recovery {
             config.to_mut().ane_max_regions = Some(retry.region_limit);
         }
+        for &(owner, extra) in &placement.pipelines {
+            config.to_mut().models[owner].pipelines = Some(extra);
+        }
         for &i in &placement.prefill_only {
             config.to_mut().models[i].ane_decode = false;
         }
@@ -784,6 +861,8 @@ impl Prompt {
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Model {
+    #[serde(skip)]
+    pipelines: Option<NonZeroUsize>,
     #[cfg(feature = "ane")]
     id: Option<String>,
     path: PathBuf,
@@ -831,6 +910,9 @@ struct Model {
     #[cfg(feature = "ane")]
     #[serde(default)]
     guard_prompts: Vec<Prompt>,
+    #[cfg(feature = "ane")]
+    #[serde(default)]
+    adaptive_prefix_rows: Vec<NonZeroUsize>,
     #[cfg(feature = "ane")]
     guard_prompt_weights: Option<Vec<std::num::NonZeroU32>>,
     drift_projection: Option<PathBuf>,
@@ -995,6 +1077,7 @@ struct Target<'a> {
     approved: &'a [NonZeroUsize],
     drift: Option<&'a Path>,
     split: bool,
+    packed_prefill: bool,
     tile_search: Option<NonZeroUsize>,
     cut: Option<NonZeroUsize>,
 }
@@ -1004,6 +1087,7 @@ fn serve(
     Target {
         drift,
         split,
+        packed_prefill,
         tile_search,
         cut,
         #[cfg(feature = "ane")]
@@ -1079,6 +1163,15 @@ fn serve(
         .collect::<anyhow::Result<Vec<_>>>()?;
     #[cfg(feature = "ane")]
     guard_prompts::check_lengths(model, prompt.len(), &extra_rows)?;
+    #[cfg(feature = "ane")]
+    if let Some(rows) = model.adaptive_prefix_rows.last() {
+        ensure!(
+            rows.get() < prompt.len(),
+            "adaptive_prefix_rows includes {rows} tokens. Choose prefixes shorter than the {} token prompt for {}",
+            prompt.len(),
+            model.path.display()
+        );
+    }
     let base = NonZeroUsize::new(prompt.len()).context("provide a nonempty serving prompt")?;
     let demand = fleet_prefix::Demand::single(base);
     #[cfg(feature = "ane")]
@@ -1200,13 +1293,28 @@ fn serve(
             };
             let mut counters = None;
             host = prepared.open_host_staged_decoder(&[], |fallback| {
-                let provider = apple::provider(
-                    fallback,
-                    profile,
-                    model.drift_projection.as_deref().filter(|_| !split),
-                )?
+                let provider = if packed_prefill {
+                    apple::packed_prefill(
+                        fallback,
+                        profile,
+                        drift.context("packed prefill requires the split decoder plugin")?,
+                    )?
+                } else {
+                    apple::provider(
+                        fallback,
+                        profile,
+                        model.drift_projection.as_deref().filter(|_| !split),
+                    )?
+                }
                 .with_direct_normalization(model.ane_direct_input)
                 .with_admission(admission.clone());
+                let provider = if let Some(extra) = model.pipelines {
+                    provider.with_program_pool(Arc::new(
+                        nxrt_ep_ane::prefill::ProgramPool::with_prefill_pipelines(extra),
+                    ))
+                } else {
+                    provider
+                };
                 let provider = if model.ane_blockwise {
                     provider.with_blockwise_weights()
                 } else {
@@ -1250,11 +1358,7 @@ fn serve(
     } else if drift.is_some() && !split {
         (vec![], counters)
     } else {
-        (
-            demand
-                .estimates(|rows| Ok(profile.estimate_regions(native.compiled_graph(), rows)?))?,
-            counters,
-        )
+        (demand.offers(profile, native.compiled_graph())?, counters)
     };
     let mut tile_offers = Vec::new();
     if let Some(max) = tile_search
@@ -1273,9 +1377,7 @@ fn serve(
             };
             tile_offers.push((
                 tile_rows,
-                demand.estimates(|rows| {
-                    Ok(alternative.estimate_regions(native.compiled_graph(), rows)?)
-                })?,
+                demand.offers(alternative, native.compiled_graph())?,
             ));
         }
     }
@@ -1330,6 +1432,17 @@ fn serve(
     {
         return Ok(());
     }
+    let extra: Vec<_> = extra.iter().map(Vec::as_slice).collect();
+    #[cfg(feature = "ane")]
+    let extra = if model.adaptive_prefix_rows.is_empty() {
+        extra
+    } else {
+        model
+            .adaptive_prefix_rows
+            .iter()
+            .map(|r| &prompt[..r.get()])
+            .collect()
+    };
     let mut forwards = [0u64; 3];
     while let Ok(Start {
         arrival,
@@ -1340,11 +1453,11 @@ fn serve(
         let prompt = if let Some(index) = case.extra
             && !extra.is_empty()
         {
-            extra
+            *extra
                 .get(index)
-                .context("unknown guard prompt index. Reopen the calibration workers")?
+                .context("unknown calibration prompt index. Reopen the calibration workers")?
         } else {
-            &prompt
+            prompt.as_slice()
         };
         let active_peer = match &replay {
             Replay::Peer(load) => Some(load.primary_request()),
@@ -1367,7 +1480,7 @@ fn serve(
         let mut worst_gap_ms = 0f64;
         for step in 0..=model.decode_steps {
             let input = if step == 0 {
-                prompt.as_slice()
+                prompt
             } else {
                 std::slice::from_ref(&token)
             };
@@ -1486,11 +1599,22 @@ fn residency<'a>(
             regions.push((i, r));
         }
     }
+    // Reserve extra programs again when adaptive replay adds host owners.
+    // Keep the exported fleet limit intact and charge weight bytes only once.
+    let mut max_regions = config.ane_max_regions;
+    for extra in config.models.iter().filter_map(|m| m.pipelines) {
+        max_regions = Some(
+            max_regions
+                .and_then(|limit| limit.get().checked_sub(extra.get()))
+                .and_then(NonZeroUsize::new)
+                .context("pipeline grant leaves no baseline slots. Increase ane_max_regions")?,
+        );
+    }
     let plan = plan_residency(
         &offers,
         ResidencyBudget {
             bytes: config.ane_weight_bytes,
-            max_regions: config.ane_max_regions,
+            max_regions,
         },
     );
     Ok(Allocation {
@@ -1660,6 +1784,43 @@ fn trial(
     )
 }
 
+#[cfg(feature = "ane")]
+fn measure_prefix_cost(worker: &Worker, index: usize) -> anyhow::Result<NonZeroU64> {
+    let mut reference = vec![];
+    let mut run = |phase, round, force_whole| {
+        trial_case(
+            std::slice::from_ref(worker),
+            Schedule::Serial,
+            phase,
+            round,
+            &mut reference,
+            PromptCase {
+                extra: Some(index),
+                force_whole,
+            },
+        )
+        .map_err(|error| {
+            if error.is::<PredictionMismatch>() {
+                error.context(NoPlacement(
+                    "prefix predictions differ from the primary. Try the next ranked placement",
+                ))
+            } else {
+                error
+            }
+        })
+    };
+    run("prefix_reference", 0, true)?;
+    run("prefix_warmup", 0, false)?;
+    let mut samples = [0; 3];
+    for (round, sample) in samples.iter_mut().enumerate() {
+        let (_, results) = run("prefix_cost", round, false)?;
+        *sample = results[0].prefill_with_handoff_ns();
+    }
+    samples.sort_unstable();
+    NonZeroU64::new(samples[1])
+        .context("zero prefill latency. Repeat calibration with a longer prefix")
+}
+
 fn trial_case(
     workers: &[Worker],
     schedule: Schedule,
@@ -1755,6 +1916,11 @@ fn trial_case(
 }
 
 impl Measure {
+    #[cfg(feature = "ane")]
+    fn prefill_with_handoff_ns(&self) -> u64 {
+        ((self.prefill_ms + self.handoff_ms) * 1e6) as u64
+    }
+
     // Both intervals contain prefill. Gaps between decode tokens do not.
     fn prefill_latencies(&self, model: &Model) -> [Option<LatencySample>; 2] {
         [
@@ -1823,7 +1989,8 @@ fn setup_charge(
             continue;
         }
         let excess = (cold[i].service_ms() - warm[i].service_ms()).max(0.);
-        let floor = model.setup_us(config) as f64 * assigned[i].len() as f64 / 1000.;
+        let programs = assigned[i].len() + model.pipelines.map_or(0, NonZeroUsize::get);
+        let floor = model.setup_us(config) as f64 * programs as f64 / 1000.;
         let requests = model.expected_requests.get() as f64;
         let cost = excess.max(floor) / requests;
         #[cfg(feature = "ane")]
@@ -2188,7 +2355,7 @@ struct Score {
 fn ranked_placements(
     mut scores: Vec<(Placement, Score)>,
     margin: f64,
-) -> impl Iterator<Item = (Placement, Score)> {
+) -> std::vec::IntoIter<(Placement, Score)> {
     // Compare each more expensive execution strategy with the best
     // surviving alternative. Reopening a runner-up never relaxes a gate.
     let mut require_gain = |baseline: fn(&Placement) -> bool, candidate: fn(&Placement) -> bool| {
@@ -2215,13 +2382,14 @@ fn ranked_placements(
 }
 
 fn validate_ranked(
-    ranked: impl Iterator<Item = (Placement, Score)>,
+    ranked: std::vec::IntoIter<(Placement, Score)>,
     limit: NonZeroUsize,
-    mut validate: impl FnMut(&Placement, &Score) -> anyhow::Result<()>,
+    mut validate: impl FnMut(&Placement, &Score, &[(Placement, Score)]) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let mut last = NoPlacement("no measured placement passed all constraints. Check the calibration log for prediction, latency and staging rejections").into();
-    for (index, (placement, score)) in ranked.take(limit.get()).enumerate() {
-        match validate(&placement, &score) {
+    let ranked = ranked.as_slice();
+    for (index, (placement, score)) in ranked.iter().take(limit.get()).enumerate() {
+        match validate(placement, score, &ranked[index + 1..]) {
             Err(error)
                 if error.is::<NoPlacement>()
                     || error.is::<ProgramPressure>()
@@ -2594,10 +2762,18 @@ fn verify(config: &Config, ready: &[Ready], drift: &Placement) -> anyhow::Result
             drift.cut(i).is_none() || calls > 0,
             "model {i} ran no ANE work on the funded prefix. Check the cut and prompt shape"
         );
+        if let Some(extra) = config.models[i].pipelines {
+            ensure!(
+                entry.counters.pipeline_candidates() >= extra.get()
+                    && (entry.counters.pipeline_pairs() > 0
+                        || entry.counters.contraction_pairs() > 0),
+                NoPlacement("reopened split did not execute the funded ANE pipelines")
+            );
+        }
         let packed = entry.counters.packed_calls();
         println!(
             "{}",
-            json!({"model":i,"whole_drift":drift.whole.contains(&i),"pipeline_cut":drift.cut(i),"split":drift.decode_only.contains(&i),"compiled":compiled,"calls":calls,"rows":rows,"drift_calls":packed,"padding_rows":entry.counters.padding_rows(),"staged_bytes":entry.counters.staged_bytes()})
+            json!({"model":i,"whole_drift":drift.whole.contains(&i),"pipeline_cut":drift.cut(i),"split":drift.decode_only.contains(&i),"compiled":compiled,"pipeline_candidates":entry.counters.pipeline_candidates(),"pipeline_pairs":entry.counters.pipeline_pairs(),"contraction_pairs":entry.counters.contraction_pairs(),"calls":calls,"rows":rows,"drift_calls":packed,"padding_rows":entry.counters.padding_rows(),"staged_bytes":entry.counters.staged_bytes()})
         );
         ensure!(
             drift.whole.contains(&i)
@@ -2700,27 +2876,24 @@ fn rejected_candidate(
     {
         return Err(err);
     }
-    let owner = if err.is::<ProgramPressure>() {
+    let mismatch = if err.is::<ProgramPressure>() {
         println!(
             "{}",
             json!({"candidate":drift,"rejected":"ane_program_capacity","reason":format!("{err:#}")})
         );
-        // Only single-owner trials have reserved smaller admissions.
-        let [i] = drift.decode_only.as_slice() else {
-            return Ok(None);
-        };
-        *i
+        // Program pressure applies to the combined admission.
+        None
     } else if let Some(mismatch) = err.downcast_ref::<PredictionMismatch>() {
         println!(
             "{}",
             json!({"candidate":drift,"rejected":"prediction_mismatch",
             "model":mismatch.model,"step":mismatch.step,"reason":err.to_string()})
         );
-        mismatch.model
+        Some(mismatch.model)
     } else {
         return Err(err);
     };
-    Ok(split_probes::retry(config, drift, owner, smaller))
+    Ok(split_probes::retry(config, drift, mismatch, smaller))
 }
 
 fn run_budget(config: Config) -> anyhow::Result<()> {
@@ -2825,6 +2998,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                 #[cfg(feature = "ane")]
                 if let Some(mix) = &mut weighted {
                     let result = mix.evaluate(&config, &drift, workers, assigned, _ready, None)?;
+                    pending.extend(mix.pipeline_trials(&config, &drift, assigned, _ready));
                     approved = result.1;
                     rejection = "no_feasible_prompt_mix";
                     return Ok(result.0);
@@ -2850,8 +3024,20 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                         Calibration::Full
                     },
                 )?;
+                if drift
+                    .packed_prefill
+                    .iter()
+                    .any(|&i| _ready[i].counters.packed_calls() == 0)
+                {
+                    rejection = "no_packed_prefill";
+                    return Ok(None);
+                }
                 if let Some(probes) = probes {
-                    pending.extend(probes.propose(&drift, _ready)?);
+                    pending.extend(probes.propose(
+                        &drift,
+                        _ready,
+                        assigned.iter().map(Vec::len).sum(),
+                    )?);
                 }
                 if drift.whole.len() == config.models.len() {
                     primary_setup_ms = charge.total_ms;
@@ -2914,7 +3100,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
     }
     let ranked = ranked_placements(scores, margin);
     let limit = search.validation_limit();
-    let reopen = |drift: &Placement, selected: &Score| {
+    let reopen = |drift: &Placement, selected: &Score, _remaining: &[(Placement, Score)]| {
         println!(
             "{}",
             selected.report(
@@ -2926,7 +3112,8 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
         // Reopen only the chosen sessions. No candidate KV or program pool
         // may leak into the validation workload.
         #[cfg(feature = "ane")]
-        let deployed = drift.with_adaptive(&search.adaptive_prefill);
+        let deployed =
+            drift.adaptive_replay(&search.adaptive_prefill, _remaining.iter().map(|(p, _)| p));
         #[cfg(not(feature = "ane"))]
         let deployed = drift.clone();
         if &deployed != drift {
@@ -2996,12 +3183,29 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                             &mut reference,
                         )?;
                         for (sample, result) in samples.iter_mut().zip(results) {
-                            sample[round] = ((result.prefill_ms + result.handoff_ms) * 1e6) as u64;
+                            sample[round] = result.prefill_with_handoff_ns();
                         }
                     }
                     for (cost, mut sample) in _validation.host_ns.iter_mut().zip(samples) {
                         sample.sort_unstable();
                         *cost = NonZeroU64::new(sample[1]);
+                    }
+                    for &i in &deployed.decode_only {
+                        for (index, &rows) in
+                            config.models[i].adaptive_prefix_rows.iter().enumerate()
+                        {
+                            let ns =
+                                measure_prefix_cost(&workers[i], index).with_context(|| {
+                                    format!(
+                                        "measuring model {i} at {rows} tokens against whole prefill"
+                                    )
+                                })?;
+                            _validation.prefix_costs[i].push((rows, ns));
+                            println!(
+                                "{}",
+                                json!({"model":i,"prefix_rows":rows,"prefill_with_handoff_ns":ns})
+                            );
+                        }
                     }
                 }
                 Ok(())
@@ -3015,6 +3219,8 @@ struct Validation {
     smaller: Option<NonZeroUsize>,
     #[cfg(feature = "ane")]
     host_ns: Vec<Option<NonZeroU64>>,
+    #[cfg(feature = "ane")]
+    prefix_costs: Vec<Vec<(NonZeroUsize, NonZeroU64)>>,
     #[cfg(feature = "ane")]
     guard: Option<Placement>,
 }
@@ -3066,6 +3272,7 @@ fn with_workers<T>(
                         },
                         drift: library,
                         split: drift.decode_only.contains(&i),
+                        packed_prefill: drift.packed_prefill.contains(&i),
                         tile_search: model.ane_tile_search_max.filter(|_| {
                             !validated && split_probes::tile_owner(config, drift) == Some(i)
                         }),
@@ -3113,10 +3320,21 @@ fn with_workers<T>(
             #[cfg(feature = "ane")]
             host_ns: vec![None; workers.len()],
             #[cfg(feature = "ane")]
+            prefix_costs: vec![vec![]; workers.len()],
+            #[cfg(feature = "ane")]
             guard: None,
         };
         let result = run(&workers, &assigned, &mut validation, &ready)?;
         verify(config, &ready, drift)?;
+        if validated {
+            ensure!(
+                drift
+                    .packed_prefill
+                    .iter()
+                    .all(|&i| ready[i].counters.packed_calls() > 0),
+                NoPlacement("reopened split ran no packed prefill projections")
+            );
+        }
         #[cfg(feature = "ane")]
         if validated && config.models.iter().any(|m| m.id.is_some()) {
             use nxrt_apple_placement::fleet::{Assignment, FleetPlan, Regions, Route};
@@ -3165,11 +3383,16 @@ fn with_workers<T>(
                     {
                         Route::Adaptive {
                             regions,
+                            packed_prefill: drift.packed_prefill.contains(&i),
+                            prefix_costs: std::mem::take(&mut validation.prefix_costs[i]),
                             host_ns: validation.host_ns[i]
                                 .context("adaptive route needs a positive measured prefill cost")?,
                         }
                     } else {
-                        Route::Split { regions }
+                        Route::Split {
+                            regions,
+                            packed_prefill: drift.packed_prefill.contains(&i),
+                        }
                     }
                 } else {
                     Route::Host {
@@ -3181,6 +3404,21 @@ fn with_workers<T>(
                 models.push(Assignment {
                     workers: drift.cut(i).map(|_| NonZeroUsize::MIN),
                     ane_replicas: None,
+                    ane_prefill_pipelines: m.pipelines,
+                    ane_pipeline_mix: if let Some(weights) = &m.guard_prompt_weights
+                        && m.pipelines.is_some()
+                    {
+                        fleet_prefix::Demand::weighted(
+                            NonZeroUsize::new(ready[i].tokens)
+                                .context("missing base prompt for pipeline export")?,
+                            &ready[i].extra_rows,
+                            weights,
+                            &drift.guarded_rows,
+                        )?
+                        .pipeline_mix()
+                    } else {
+                        vec![]
+                    },
                     decode_pair_us: None,
                     identity: ready[i]
                         .identity
@@ -3226,6 +3464,7 @@ mod tests {
 
     fn model(expected_requests: u64) -> Model {
         Model {
+            pipelines: None,
             #[cfg(feature = "ane")]
             id: None,
             path: PathBuf::new(),
@@ -3264,9 +3503,53 @@ mod tests {
             #[cfg(feature = "ane")]
             guard_prompts: vec![],
             #[cfg(feature = "ane")]
+            adaptive_prefix_rows: vec![],
+            #[cfg(feature = "ane")]
             guard_prompt_weights: None,
             drift_projection: None,
         }
+    }
+
+    #[cfg(feature = "ane")]
+    #[test]
+    fn prefix_cost_checks_whole_then_times_warm_handoffs() -> anyhow::Result<()> {
+        for mismatch in [false, true] {
+            let (_, ready) = mpsc::channel();
+            let (start, receive) = mpsc::channel();
+            let (events, results) = mpsc::channel();
+            let worker = Worker {
+                ready,
+                start,
+                results,
+            };
+            let handle = std::thread::spawn(move || {
+                for (i, prefill_ms) in [90., 80., 1., 9., 3.].into_iter().enumerate() {
+                    let case = receive.recv().unwrap().case;
+                    assert_eq!(case.extra, Some(1));
+                    assert_eq!(case.force_whole, i == 0);
+                    events.send(Ok(Event::Prefilled)).unwrap();
+                    events
+                        .send(Ok(Event::Finished(Measure {
+                            guard_alternate: None,
+                            queue_ms: 11.,
+                            prefill_ms,
+                            handoff_ms: 2.,
+                            decode_ms: 12.,
+                            worst_gap_ms: 1.,
+                            predicted: vec![42 + u32::from(mismatch && i == 4)],
+                        })))
+                        .unwrap();
+                }
+            });
+            let result = measure_prefix_cost(&worker, 1);
+            if mismatch {
+                assert!(result.unwrap_err().is::<NoPlacement>());
+            } else {
+                assert_eq!(result?.get(), 5_000_000);
+            }
+            handle.join().unwrap();
+        }
+        Ok(())
     }
 
     #[cfg(feature = "ane")]
@@ -3307,6 +3590,7 @@ mod tests {
                 weight_bytes: NonZeroUsize::new(100).unwrap(),
                 prefill_saved_us: 5.,
                 decode_saved_us: 1.,
+                pipeline_saved_us: 0.,
             }],
             admission: Arc::default(),
             counters: Arc::default(),
@@ -3328,6 +3612,7 @@ mod tests {
             weight_bytes: nz(100),
             prefill_saved_us,
             decode_saved_us: 1.,
+            pipeline_saved_us: 0.,
         };
         let estimate = |rows| {
             Ok(if rows == nz(80) {
@@ -3354,6 +3639,21 @@ mod tests {
         assert_eq!(winner(Demand::single(nz(80)))?, (0, 2, 99_000));
         let mix =
             |approved: &[NonZeroUsize]| Demand::weighted(nz(8), &[nz(80)], &weights, approved);
+        assert_eq!(
+            mix(&[])?.pipeline_mix(),
+            [(nz(8), weights[0]), (nz(80), weights[1])]
+        );
+        assert_eq!(mix(&[nz(80)])?.pipeline_mix(), [(nz(80), weights[1])]);
+        let pipeline = Placement {
+            guarded_rows: vec![nz(8), nz(80)],
+            pipelines: vec![(0, nz(1))],
+            ..Default::default()
+        };
+        assert!(pipeline.replayed_guard(vec![nz(80)]).is_err());
+        assert_eq!(
+            pipeline.replayed_guard(pipeline.guarded_rows.clone())?,
+            pipeline
+        );
         let offers = mix(&[])?.estimates(estimate)?;
         assert_eq!(offers.len(), 2);
         assert_eq!(
@@ -3793,6 +4093,15 @@ mod tests {
                 "whole_reference":true,"include_split":true,"require_drift_decode":true,
                 "split_probes":2,"split_retries":1,"joint_split_probes":1,"max_candidates":6}
         }))?;
+        // One reference plus two singles and one pair, each with a retry.
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("max_candidates")
+        );
+        config.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(7).unwrap();
         let whole = config.placements()?.remove(0);
         let single = Placement {
             whole: vec![0],
@@ -3810,7 +4119,15 @@ mod tests {
         };
         let smaller = NonZeroUsize::new(3);
         assert!(rejected_candidate(&config, &whole, smaller, pressure()).is_err());
-        assert!(rejected_candidate(&config, &joint, smaller, pressure())?.is_none());
+        let reduced = rejected_candidate(&config, &joint, smaller, pressure())?.unwrap();
+        assert_eq!(reduced.decode_only, joint.decode_only);
+        assert_eq!(config.for_candidate(&reduced).ane_max_regions, smaller);
+        assert!(split_probes::Samples::new(&config, &reduced).is_none());
+        assert!(
+            rejected_candidate(&config, &reduced, NonZeroUsize::MIN.into(), pressure())?.is_none()
+        );
+        assert!(split_probes::retry(&config, &joint, Some(0), smaller).is_some());
+        assert!(split_probes::retry(&config, &joint, Some(1), smaller).is_some());
         let retry = rejected_candidate(&config, &single, smaller, pressure())?.unwrap();
         assert_eq!(config.for_candidate(&retry).ane_max_regions, smaller);
         assert!(
@@ -3837,7 +4154,7 @@ mod tests {
             )
         };
         let mut attempts = vec![];
-        let mut validate = |p: &Placement, _: &Score| {
+        let mut validate = |p: &Placement, _: &Score, _: &[(Placement, Score)]| {
             attempts.push(p.cut(0));
             if p.cuts.is_empty() {
                 Ok(())
@@ -3852,7 +4169,7 @@ mod tests {
         );
         validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), validate).unwrap();
         assert_eq!(attempts, [NonZeroUsize::new(1), NonZeroUsize::new(1), None]);
-        validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |p, _| {
+        validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |p, _, _| {
             if p.cuts.is_empty() {
                 Ok(())
             } else {
@@ -3862,7 +4179,7 @@ mod tests {
         .unwrap();
         // Losing traffic on replay can leave no prefix with enough
         // expected savings to recover setup. Try the next measured plan.
-        validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |p, _| {
+        validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |p, _, _| {
             if p.cuts.is_empty() {
                 Ok(())
             } else {
@@ -3871,7 +4188,7 @@ mod tests {
         })
         .unwrap();
         let mut count = 0;
-        let error = validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |_, _| {
+        let error = validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |_, _, _| {
             count += 1;
             anyhow::bail!("device failure")
         })
@@ -3945,6 +4262,99 @@ mod tests {
     }
 
     #[test]
+    fn split_pipeline_trials_reserve_search_and_residency_once() -> anyhow::Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":1024, "ane_max_regions":3, "setup_us_per_region":0, "runs":3,
+            "models":[model(1),model(1)],
+            "drift_search":{
+                "library":"test.dylib", "eligible":[0,1], "max_sessions":2,
+                "include_split":true, "require_drift_decode":true, "whole_reference":true,
+                "split_probes":1, "split_pipeline_probes":2, "split_retries":1, "max_candidates":4
+            }
+        }))?;
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("max_candidates")
+        );
+        config.drift_search.as_mut().unwrap().max_candidates = nz(5);
+        config.placements()?;
+        let trial = Placement {
+            whole: vec![1],
+            decode_only: vec![0],
+            pipelines: vec![(0, nz(1))],
+            ..Default::default()
+        };
+        let applied = config.for_candidate(&trial);
+        assert_eq!(applied.models[0].pipelines, Some(nz(1)));
+        assert_eq!(applied.models[1].pipelines, None);
+        assert_eq!(applied.ane_max_regions, Some(nz(3)));
+        let offers = vec![ready().offers.remove(0); 3];
+        let count =
+            |c| residency(c, [offers.as_slice(), &[]].into_iter()).map(|a| a.plan.selected.len());
+        assert_eq!(count(&config)?, 3);
+        assert_eq!(count(&applied)?, 2);
+        assert!(split_probes::retry(&applied, &trial, Some(0), Some(nz(1))).is_none());
+        assert!(split_probes::tile_owner(&applied, &trial).is_none());
+        assert!(split_probes::Samples::new(&applied, &trial).is_none());
+        config.ane_max_regions = None;
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("ane_max_regions")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn joint_pipeline_search_prices_each_combination_once() -> anyhow::Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":1024, "ane_max_regions":6, "setup_us_per_region":0, "runs":3,
+            "models":[model(1),model(1)],
+            "drift_search":{
+                "library":"test.dylib", "eligible":[0,1], "max_sessions":2,
+                "include_split":true, "require_drift_decode":true, "whole_reference":true,
+                "split_probes":2, "split_pipeline_probes":2, "joint_split_probes":1, "max_candidates":9
+            }
+        }))?;
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("max_candidates")
+        );
+        config.drift_search.as_mut().unwrap().max_candidates = nz(10);
+        config.placements()?;
+        let mut trial = Placement {
+            decode_only: vec![0, 1],
+            ..Default::default()
+        };
+        assert!(split_probes::Samples::new(&config, &trial).is_some());
+        trial.pipelines = vec![(1, nz(2)), (0, nz(1))];
+        let applied = config.for_candidate(&trial);
+        assert!(split_probes::Samples::new(&applied, &trial).is_none());
+        assert_eq!(applied.models[0].pipelines, Some(nz(1)));
+        assert_eq!(applied.models[1].pipelines, Some(nz(2)));
+        assert_eq!(applied.ane_max_regions, Some(nz(6)));
+        let offers = vec![ready().offers.remove(0); 3];
+        assert_eq!(
+            residency(&applied, [offers.as_slice(); 2].into_iter())?
+                .plan
+                .selected
+                .len(),
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
     fn split_retries_reserve_each_variant_and_only_reduce_the_failed_owner() -> anyhow::Result<()> {
         let nz = |n| NonZeroUsize::new(n).unwrap();
         let mut config: Config = serde_json::from_value(json!({
@@ -3971,7 +4381,8 @@ mod tests {
             decode_only: vec![0],
             ..Default::default()
         };
-        let retry = |p: &Placement, i, n| split_probes::retry(&config, p, i, NonZeroUsize::new(n));
+        let retry =
+            |p: &Placement, i, n| split_probes::retry(&config, p, Some(i), NonZeroUsize::new(n));
         assert!(retry(&split, 1, 5).is_none());
         assert!(retry(&split, 0, 0).is_none());
         let first = retry(&split, 0, 5).unwrap();
@@ -4105,7 +4516,7 @@ mod tests {
             for i in 0..config.schedules().len() {
                 probes.record(i, &[request(1.), request(2.)])?;
             }
-            probes.propose(&whole, &inputs)
+            probes.propose(&whole, &inputs, 0)
         };
         for (tokens, expected) in [(150, 150), (84, 84), (96, 128)] {
             let plans = propose(tokens)?;
@@ -4252,7 +4663,7 @@ mod tests {
         assert_eq!(cut.tile_rows, split.tile_rows);
         assert!(!config.for_candidate(cut).models[1].ane_decode);
         assert!(propose(&config, cut, &inputs).is_empty());
-        split = split_probes::retry(&config, &split, 1, Some(nz(1))).unwrap();
+        split = split_probes::retry(&config, &split, Some(1), Some(nz(1))).unwrap();
         assert!(propose(&config, &split, &inputs).is_empty());
         split.recovery = None;
         config.models[1].prefill_cuts.push(nz(3));
@@ -4316,6 +4727,7 @@ mod tests {
         next.literal.push(2);
         next.staged.push(2);
         next.swiglu_only.push(2);
+        next.packed_prefill.push(2);
         let mut guard = single(1);
         guard.decode_guard = Some(1);
         let score = |ms, setup| scored_cut(0, ms, setup).1;
@@ -4347,6 +4759,7 @@ mod tests {
         assert_eq!(best.literal, [2]);
         assert_eq!(best.staged, [2]);
         assert_eq!(best.swiglu_only, [2]);
+        assert_eq!(best.packed_prefill, [2]);
         // Only the second pair qualified for further measurement.
         scores.push((pairs[1].clone(), score(9., 0.)));
         let triple = split_probes::combine(&mut search, &scores);
@@ -4394,7 +4807,7 @@ mod tests {
             for (prefill, queue) in [1., 10., 11.].into_iter().zip(queues) {
                 probes.record(0, &[request(15., 0.), request(prefill, queue)])?;
             }
-            let plans = probes.propose(&base, &[])?;
+            let plans = probes.propose(&base, &[], 0)?;
             assert_eq!(plans.len(), 1);
             Ok(plans[0].decode_only[0])
         };
@@ -4407,6 +4820,72 @@ mod tests {
         config.models[1].first_token_cost = None;
         config.models[1].completion_cost = Some(cost);
         assert_eq!(winner(&config, [0.; 3])?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_prefill_requires_budget_and_preserves_plain_control() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":1024,"setup_us_per_region":0,"runs":1,"models":[model(1)],
+            "drift_search":{"library":"test.dylib","eligible":[0],"max_sessions":1,
+                "include_split":true,"require_drift_decode":true,"whole_reference":true,
+                "compare_packed_prefill":true,"max_candidates":2}
+        }))?;
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("compare_packed_prefill")
+        );
+        config.drift_search.as_mut().unwrap().split_probes = Some(NonZeroUsize::MIN);
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("max_candidates")
+        );
+        config.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(3).unwrap();
+        let whole = config.placements()?.remove(0);
+        let propose = |config: &Config, primary: &Placement| -> anyhow::Result<Vec<Placement>> {
+            let mut probes = split_probes::Samples::new(config, primary).unwrap();
+            probes.record(
+                0,
+                &[Measure {
+                    guard_alternate: None,
+                    queue_ms: 0.,
+                    prefill_ms: 4.,
+                    handoff_ms: 0.,
+                    decode_ms: 1.,
+                    worst_gap_ms: 1.,
+                    predicted: vec![],
+                }],
+            )?;
+            probes.propose(primary, &[], 0)
+        };
+        let plans = propose(&config, &whole)?;
+        assert_eq!(plans.len(), 2);
+        assert!(plans[0].packed_prefill.is_empty());
+        assert_eq!(plans[1].packed_prefill, [0]);
+        assert_eq!(plans[0].decode_only, plans[1].decode_only);
+        #[cfg(feature = "ane")]
+        {
+            config.models[0].id = Some("adaptive".into());
+            config.drift_search.as_mut().unwrap().adaptive_prefill = vec![0];
+            let primary = config.placements()?.remove(0);
+            let variants = propose(&config, &primary)?;
+            assert_eq!(variants, plans);
+            assert_eq!(variants[1].with_adaptive(&[0]), variants[1]);
+            assert!(primary.with_adaptive(&[0]).packed_prefill.is_empty());
+            assert_eq!(primary.adaptive_replay(&[0], &variants), variants[0]);
+            let mut incompatible = variants[1].clone();
+            incompatible.tile_rows.push((0, NonZeroUsize::MIN));
+            let ranked = [incompatible, variants[1].clone(), variants[0].clone()];
+            assert_eq!(primary.adaptive_replay(&[0], &ranked), variants[1]);
+            assert_eq!(primary.adaptive_replay(&[0], &ranked[2..]), variants[0]);
+            assert_eq!(variants[0].adaptive_replay(&[0], &ranked), variants[0]);
+        }
         Ok(())
     }
 
@@ -4459,7 +4938,7 @@ mod tests {
                 &[request(50.), request(1.), request(300.), request(400.)],
             )?;
         }
-        let plans = probes.propose(&base, &[])?;
+        let plans = probes.propose(&base, &[], 0)?;
         assert_eq!(plans.len(), 2);
         for plan in &plans {
             assert_eq!(plan.decode_only, [1]);
@@ -4471,7 +4950,7 @@ mod tests {
         for s in 0..2 {
             tied.record(s, &[request(1.), request(1.), request(1.), request(1.)])?;
         }
-        assert_eq!(tied.propose(&base, &[])?[0].decode_only, [0]);
+        assert_eq!(tied.propose(&base, &[], 0)?[0].decode_only, [0]);
         config.drift_search.as_mut().unwrap().include_split = false;
         assert!(config.placements().is_err());
         Ok(())
@@ -4681,11 +5160,13 @@ mod tests {
                 split_probes: None,
                 joint_split_probes: None,
                 split_retries: None,
+                split_pipeline_probes: None,
                 require_drift_decode: false,
                 min_pipeline_gain_percent: None,
                 amortize_setup: false,
                 compare_literal: false,
                 compare_swiglu_only: false,
+                compare_packed_prefill: false,
                 compare_staged: false,
                 arrival_after_prefill: None,
                 arrival_mix: None,
@@ -4751,6 +5232,18 @@ mod tests {
             assert!(weighted.placements().is_err());
             weighted.models[0].guard_prompt_weights = weights(json!([1, 7]));
             assert_eq!(weighted.placements().unwrap(), plans);
+            let mut piped = weighted.clone();
+            piped.ane_max_regions = NonZeroUsize::new(8);
+            piped.drift_search.as_mut().unwrap().split_pipeline_probes = NonZeroUsize::new(2);
+            assert!(
+                piped
+                    .placements()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("max_candidates")
+            );
+            piped.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(11).unwrap();
+            assert_eq!(piped.placements().unwrap(), plans);
             weighted.drift_search.as_mut().unwrap().combine_guard_cuts = true;
             assert!(weighted.placements().is_err());
             weighted.drift_search.as_mut().unwrap().guard_cut_probes = NonZeroUsize::new(2);
@@ -4941,7 +5434,14 @@ mod tests {
             config.drift_search.as_mut().unwrap().adaptive_prefill = vec![0];
             assert!(config.placements().is_err());
             config.models[0].id = Some("first".into());
+            for lengths in [[1, 2], [3, 2], [2, 2]] {
+                config.models[0].adaptive_prefix_rows =
+                    lengths.map(|r| NonZeroUsize::new(r).unwrap()).to_vec();
+                assert!(config.placements().is_err());
+            }
+            config.models[0].adaptive_prefix_rows = vec![NonZeroUsize::new(2).unwrap()];
             assert_eq!(config.placements().unwrap().len(), 9);
+            config.models[0].adaptive_prefix_rows.clear();
             let selected = Placement {
                 whole: vec![0],
                 decode_only: vec![2],

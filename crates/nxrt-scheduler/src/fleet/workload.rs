@@ -1,7 +1,7 @@
 //! Select among measured, mutually compatible executors. The caller owns
 //! admission, resource sharing and replay. A case can represent any workload
 //! class, provided every route uses the same case order and time horizon.
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 /// One metric measured in the same round as the completion time.
 /// A weight of 100 charges one millisecond per millisecond beyond target.
@@ -205,6 +205,161 @@ fn marginal(fallback: &[(NonZeroU32, Option<f64>)], routes: &[RouteCost]) -> Opt
     })
 }
 
+/// Upper bound and relative cost of one owner's work. All owners
+/// compete for interchangeable slots from the same resource.
+#[derive(Clone, Copy)]
+pub struct SlotDemand {
+    pub capacity: usize,
+    pub weight: NonZeroU64,
+}
+
+/// Propose distinct total grants up to the affordable maximum. Divide each
+/// total in proportion to cost, satisfying capped owners first and passing
+/// unused capacity to the rest. Results follow input order. Re-measure
+/// each proposal before choosing a deployment.
+pub fn slot_trials(
+    demands: &[SlotDemand],
+    spare: usize,
+    probes: NonZeroUsize,
+) -> impl Iterator<Item = Vec<usize>> {
+    // Sort by capacity / weight without lossy conversions. Work scales
+    // with owner and trial counts even for very large slot budgets.
+    let mut order: Vec<_> = (0..demands.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ratio =
+            |i: usize, j: usize| demands[i].capacity as u128 * u128::from(demands[j].weight.get());
+        ratio(a, b).cmp(&ratio(b, a))
+    });
+    let capacity: u128 = demands.iter().map(|d| d.capacity as u128).sum();
+    let weight: u128 = demands.iter().map(|d| u128::from(d.weight.get())).sum();
+    let limit = capacity.min(spare as u128);
+    let count = limit.min(probes.get() as u128);
+    (1..=count).map(move |step| {
+        let mut left = step * limit / count;
+        let mut slots = vec![0; demands.len()];
+        let mut remaining_weight = weight;
+        let mut remaining_capacity = capacity;
+        for &i in &order {
+            let cap = demands[i].capacity as u128;
+            let cost = u128::from(demands[i].weight.get());
+            remaining_capacity -= cap;
+            let numerator = left * cost;
+            let nearest = numerator / remaining_weight
+                + u128::from(numerator % remaining_weight >= remaining_weight.div_ceil(2));
+            let grant = nearest.clamp(left.saturating_sub(remaining_capacity), cap);
+            slots[i] = grant as usize;
+            left -= grant;
+            remaining_weight -= cost;
+        }
+        slots
+    })
+}
+
+/// One phase and the reductions available in binding order. Cost includes
+/// the caller's latency penalties. Setup is amortized per additional slot.
+pub struct SlotCurve {
+    pub duration_ns: u64,
+    pub cost_ns: u64,
+    pub setup_ns: u64,
+    pub saved_ns: Vec<u64>,
+}
+
+impl SlotCurve {
+    // Scale phase savings into objective units. Restrict credit to the
+    // measured phase and a nonincreasing prefix, even when a runtime
+    // shape changes the caller's original ranking.
+    fn marginal_values(&self) -> impl Iterator<Item = u64> + '_ {
+        let mut remaining = self.duration_ns;
+        let mut previous = u64::MAX;
+        self.saved_ns.iter().map(move |&estimate| {
+            let saved = estimate.min(remaining).min(previous);
+            remaining -= saved;
+            previous = saved;
+            let value =
+                u128::from(saved) * u128::from(self.cost_ns) / u128::from(self.duration_ns.max(1));
+            (value as u64).saturating_sub(self.setup_ns)
+        })
+    }
+}
+
+/// The highest positive marginal values maximize additive savings for
+/// interchangeable slots with diminishing returns. Spend a probe on this
+/// allocation when it differs from proportional sharing. Keep the full
+/// proportional control whenever the trial budget permits. For competing
+/// owners also isolate one profitable prefix at a time. This tests whether
+/// running additional work concurrently across owners defeats the predicted
+/// speedup. The caller must measure contention before accepting a proposal.
+pub fn priced_slot_trials(
+    owners: &[SlotCurve],
+    spare: usize,
+    probes: NonZeroUsize,
+) -> Vec<Vec<usize>> {
+    if spare == 0 || owners.is_empty() {
+        return vec![];
+    }
+    let demands: Vec<_> = owners
+        .iter()
+        .map(|owner| SlotDemand {
+            capacity: owner.saved_ns.len(),
+            weight: NonZeroU64::new(owner.cost_ns).unwrap_or(NonZeroU64::MIN),
+        })
+        .collect();
+    let mut values = Vec::new();
+    let mut isolated = Vec::new();
+    for (i, owner) in owners.iter().enumerate() {
+        let mut gain = 0u128;
+        let start = values.len();
+        for value in owner.marginal_values().take(spare).take_while(|&v| v > 0) {
+            values.push((std::cmp::Reverse(value), i));
+            gain += u128::from(value);
+        }
+        if gain > 0 {
+            isolated.push((std::cmp::Reverse(gain), i, values.len() - start));
+        }
+    }
+    values.sort_unstable();
+    let mut best = vec![0; owners.len()];
+    for &(_, i) in values.iter().take(spare) {
+        best[i] += 1;
+    }
+    let mut proportional: Vec<_> = slot_trials(&demands, spare, probes).collect();
+    let Some(full) = proportional.pop() else {
+        return vec![];
+    };
+    let mut trials = Vec::new();
+    if values.is_empty() || full == best || probes.get() > 1 {
+        trials.push(full);
+    }
+    if !values.is_empty() && !trials.contains(&best) {
+        trials.push(best);
+    }
+    let controls = trials.len();
+    if isolated.len() > 1 && controls < probes.get() {
+        // Rank by the full affordable prefix, not just its first slot.
+        // Even one spare slot can have several distinct placements.
+        isolated.sort_unstable();
+        for (_, i, count) in isolated {
+            let mut solo = vec![0; owners.len()];
+            solo[i] = count;
+            // Different owners cannot generate the same nonzero prefix.
+            if !trials[..controls].contains(&solo) {
+                trials.push(solo);
+                if trials.len() == probes.get() {
+                    break;
+                }
+            }
+        }
+    }
+    if trials.len() == probes.get() {
+        return trials;
+    }
+    // Fill the remaining budget with the smaller proportional controls.
+    proportional.retain(|p| !trials.contains(p));
+    proportional.truncate(probes.get() - trials.len());
+    proportional.extend(trials);
+    proportional
+}
+
 /// Bounded forward selection over independently calibrated alternatives.
 /// Each round adds one owner to the best measured combination of the
 /// previous width. A proposal must be measured before it can seed a round.
@@ -266,6 +421,150 @@ impl JointSearch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn marginal_grants_price_the_phase_and_keep_a_measured_control() {
+        let curve = |cost_ns, setup_ns, saved_ns: &[u64]| SlotCurve {
+            duration_ns: 100,
+            cost_ns,
+            setup_ns,
+            saved_ns: saved_ns.to_vec(),
+        };
+        let owners = [curve(300, 5, &[10, 2, 1]), curve(100, 0, &[24, 23, 22])];
+        let trials = |owners: &[SlotCurve], spare, n| {
+            priced_slot_trials(owners, spare, NonZeroUsize::new(n).unwrap())
+        };
+        assert_eq!(trials(&owners, 3, 1), [vec![1, 2]]);
+        assert_eq!(trials(&owners, 3, 2), [vec![2, 1], vec![1, 2]]);
+        assert!(trials(&owners, 0, 2).is_empty());
+        assert_eq!(trials(&owners, usize::MAX, 2), [vec![3, 3], vec![2, 3]]);
+        // Late gains cannot jump the queue or claim more than a whole phase.
+        assert_eq!(
+            curve(200, 1, &[40, 70, 30, 10])
+                .marginal_values()
+                .collect::<Vec<_>>(),
+            [79, 79, 39, 0]
+        );
+        assert_eq!(
+            trials(&[curve(100, 0, &[1]), curve(100, 0, &[1])], 1, 1),
+            [vec![1, 0]]
+        );
+        assert_eq!(trials(&[curve(100, 0, &[2, 1])], 2, 2), [vec![1], vec![2]]);
+    }
+
+    #[test]
+    fn isolate_profitable_prefixes_when_shared_work_can_contend() {
+        let curve = |setup_ns, saved_ns: &[u64]| SlotCurve {
+            duration_ns: 100,
+            cost_ns: 100,
+            setup_ns,
+            saved_ns: saved_ns.to_vec(),
+        };
+        let trials = |owners: &[SlotCurve], spare, n| {
+            priced_slot_trials(owners, spare, NonZeroUsize::new(n).unwrap())
+        };
+        // Full and priced coincide. The second owner has higher total
+        // value despite a smaller first gain.
+        let owners = [curve(0, &[20, 1]), curve(0, &[15, 14])];
+        assert_eq!(trials(&owners, 4, 2), [vec![2, 2], vec![0, 2]]);
+        assert_eq!(trials(&owners, 4, 3), [vec![2, 2], vec![0, 2], vec![2, 0]]);
+        // A single scarce slot still has multiple useful placements.
+        assert_eq!(trials(&owners, 1, 3), [vec![1, 0], vec![0, 1]]);
+        let capped = [curve(5, &[30, 4]), curve(2, &[20, 2]), curve(9, &[8])];
+        assert_eq!(
+            trials(&capped, 4, 4),
+            [vec![2, 1, 1], vec![1, 1, 0], vec![1, 0, 0], vec![0, 1, 0],]
+        );
+        assert!(trials(&[], 1, 2).is_empty());
+        assert!(trials(&[curve(0, &[])], 1, 2).is_empty());
+    }
+
+    #[test]
+    fn priced_grants_match_exhaustive_prefix_search() {
+        let owner = |saved_ns| SlotCurve {
+            duration_ns: 100,
+            cost_ns: 100,
+            setup_ns: 0,
+            saved_ns,
+        };
+        let owners = [
+            owner(vec![9, 7, 2]),
+            owner(vec![8, 7, 6, 1]),
+            owner(vec![12, 3]),
+        ];
+        let score = |grants: &[usize]| {
+            owners
+                .iter()
+                .zip(grants)
+                .map(|(o, &n)| o.saved_ns[..n].iter().sum::<u64>())
+                .sum::<u64>()
+        };
+        for spare in 1..=10 {
+            let mut optimum = 0;
+            for a in 0..=3 {
+                for b in 0..=4 {
+                    for c in 0..=2 {
+                        if a + b + c <= spare {
+                            optimum = optimum.max(score(&[a, b, c]));
+                        }
+                    }
+                }
+            }
+            for probes in 1..=5 {
+                let trials = priced_slot_trials(&owners, spare, NonZeroUsize::new(probes).unwrap());
+                assert!(trials.len() <= probes);
+                assert_eq!(trials.iter().map(|t| score(t)).max(), Some(optimum));
+                for (i, trial) in trials.iter().enumerate() {
+                    assert!(!trials[..i].contains(trial));
+                    assert!(trial.iter().sum::<usize>() <= spare);
+                }
+            }
+        }
+        let empty = SlotCurve {
+            duration_ns: 0,
+            cost_ns: u64::MAX,
+            setup_ns: 0,
+            saved_ns: vec![u64::MAX],
+        };
+        assert_eq!(empty.marginal_values().next(), Some(0));
+        let saturated = SlotCurve {
+            duration_ns: u64::MAX,
+            ..empty
+        };
+        assert_eq!(saturated.marginal_values().next(), Some(u64::MAX));
+    }
+
+    #[test]
+    fn slot_trials_respect_capacity_prices_and_total_budget() {
+        let demand = |capacity, weight| SlotDemand {
+            capacity,
+            weight: NonZeroU64::new(weight).unwrap(),
+        };
+        let trials = |owners: &[SlotDemand], slots, n| {
+            slot_trials(owners, slots, NonZeroUsize::new(n).unwrap()).collect::<Vec<_>>()
+        };
+        assert!(trials(&[], 8, 2).is_empty());
+        assert!(trials(&[demand(7, 1)], 0, 1).is_empty());
+        assert_eq!(
+            trials(&[demand(7, 1)], 3, usize::MAX),
+            [vec![1], vec![2], vec![3]]
+        );
+        assert_eq!(
+            trials(&[demand(7, 1)], usize::MAX, 3),
+            [vec![2], vec![4], vec![7]]
+        );
+        assert_eq!(trials(&[demand(7, 1)], 5, 1), [vec![5]]);
+        let owners = [demand(10, 1), demand(0, 99), demand(6, 3)];
+        assert_eq!(
+            trials(&owners, 12, 3),
+            [vec![1, 0, 3], vec![2, 0, 6], vec![6, 0, 6]]
+        );
+        let huge = demand(usize::MAX, u64::MAX);
+        assert_eq!(
+            trials(&[huge, huge], usize::MAX, 1),
+            [vec![usize::MAX / 2 + 1, usize::MAX / 2]]
+        );
+    }
+
     #[test]
     fn joint_search_uses_measured_winners_and_bounds_each_round() {
         let mut search = super::JointSearch::new(4, 4);

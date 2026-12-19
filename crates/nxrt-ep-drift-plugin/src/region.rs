@@ -136,7 +136,7 @@ impl Instruction {
     }
 }
 
-fn constant_i64(graph: &Graph, parameter: ValueId) -> Option<Vec<i64>> {
+pub(super) fn constant_i64(graph: &Graph, parameter: ValueId) -> Option<Vec<i64>> {
     if !graph.is_constant_initializer(parameter) {
         return None;
     }
@@ -1540,6 +1540,10 @@ pub(super) struct Normalization {
 }
 
 impl Normalization {
+    pub(crate) fn batch_parameters(&self) -> Option<([i32; 4], f32)> {
+        (self.kind == NormKind::Batch).then_some((self.channel_shape, self.epsilon))
+    }
+
     pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
         let simplified = node.op_type == "SimplifiedLayerNormalization";
         let kind = match node.op_type.as_str() {
@@ -1594,6 +1598,7 @@ impl Normalization {
                     if matches!(kind, NormKind::Layer | NormKind::Rms)
                         && value.as_int() == Some(1) => {}
                 "training_mode" if kind == NormKind::Batch && value.as_int() == Some(0) => {}
+                "spatial" if kind == NormKind::Batch && opset < 9 && value.as_int() == Some(1) => {}
                 "momentum" if kind == NormKind::Batch => {
                     value.as_float()?;
                 }
@@ -3399,10 +3404,24 @@ impl WindowPool {
         let output = bhwc(&self.output).ok_or_else(|| {
             EpError::KernelFailed("ML Drift Pool output exceeds backend capacity".into())
         })?;
+        let (op, geometry) = self.geometry();
+        let result = program.emit(op, 0, 0, output, geometry);
+        program.compile(backend, shapes, self.output, result, "compile Pool")
+    }
+
+    pub(crate) fn graph_source(&self, input: [i32; 4], output: [i32; 4]) -> Option<String> {
+        if self.input != input || bhwc(&self.output)? != output {
+            return None;
+        }
+        let (op, geometry) = self.geometry();
+        Some(spatial::pool_source(geometry, op))
+    }
+
+    fn geometry(&self) -> (u32, [i32; 8]) {
         let [kh, kw] = self.spec.kernel;
         let [sh, sw] = self.spec.strides;
         let [pt, pl, pb, pr] = self.spec.pads;
-        let (op, geometry) = if let Some(power) = self.spec.lp_power {
+        if let Some(power) = self.spec.lp_power {
             (70, [kh, kw, sh, sw, pt, pl, power, 0])
         } else {
             let op = if self.spec.max {
@@ -3413,9 +3432,7 @@ impl WindowPool {
                 44
             };
             (op, [kh, kw, sh, sw, pt, pl, pb, pr])
-        };
-        let result = program.emit(op, 0, 0, output, geometry);
-        program.compile(backend, shapes, self.output, result, "compile Pool")
+        }
     }
 }
 

@@ -301,6 +301,53 @@ impl Mix {
         ))
     }
 
+    // Only the full guard owns a second-stage pool. Prefix cuts and tile
+    // probes are siblings. Each proposal must pass measured replay.
+    pub(super) fn pipeline_trials(
+        &self,
+        config: &Config,
+        placement: &Placement,
+        assigned: &Assigned,
+        ready: &[Ready],
+    ) -> Vec<Placement> {
+        use nxrt_scheduler::fleet::workload::{SlotDemand, slot_trials};
+        let Some(probes) = config
+            .drift_search
+            .as_ref()
+            .and_then(|s| s.split_pipeline_probes)
+        else {
+            return vec![];
+        };
+        if placement.decode_guard != Some(self.model)
+            || !placement.cuts.is_empty()
+            || !placement.pipelines.is_empty()
+        {
+            return vec![];
+        }
+        let spare = config
+            .ane_max_regions
+            .map_or(0, NonZeroUsize::get)
+            .saturating_sub(assigned.iter().map(Vec::len).sum());
+        let savings = ready[self.model].counters.pipeline_savings_us();
+        let owner = SlotDemand {
+            capacity: savings.len(),
+            weight: NonZeroU64::MIN,
+        };
+        let trials = slot_trials(&[owner], spare, probes)
+            .filter_map(|grant| {
+                Some(Placement {
+                    pipelines: vec![(self.model, NonZeroUsize::new(grant[0])?)],
+                    ..placement.clone()
+                })
+            })
+            .collect::<Vec<_>>();
+        println!(
+            "{}",
+            json!({"weighted_pipeline_model":self.model,"spare_slots":spare,"pipeline_savings_us":savings,"pipeline_trials":trials.len()})
+        );
+        trials
+    }
+
     pub(super) fn evaluate(
         &mut self,
         config: &Config,
@@ -679,6 +726,7 @@ fn retention_retry_removes_the_smallest_prefill_gain_and_keeps_bank_order() {
         weight_bytes: n(bytes),
         prefill_saved_us: gain,
         decode_saved_us: 0.,
+        pipeline_saved_us: 0.,
     };
     let offers = [
         offer(1, 1, 0.), // not funded

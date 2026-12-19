@@ -1977,6 +1977,8 @@ fn gemm_bt_block(a: &[f32], bt: &[f32], c: &mut [f32], rows: usize, k: usize, n:
 #[cfg(target_arch = "aarch64")]
 #[path = "matmul_neon.rs"]
 mod gemm_bt_neon;
+#[cfg(target_arch = "aarch64")]
+pub(super) use gemm_bt_neon::project_four;
 
 /// Portable NT micro-tiles vectorize across independent outputs, not K.
 /// Each output retains the original left-to-right f32 accumulation order.
@@ -11248,6 +11250,23 @@ mod weight_cache_accounting {
             | "CompressedSparseAttention"
             | "SparseKvGather" => {
                 NoWeightCache("GEMM operands are activations, never constant weights")
+            }
+
+            "ArrayFeatureExtractor"
+            | "Binarizer"
+            | "CategoryMapper"
+            | "FeatureVectorizer"
+            | "Imputer"
+            | "LabelEncoder"
+            | "LinearClassifier"
+            | "LinearRegressor"
+            | "Normalizer"
+            | "OneHotEncoder"
+            | "SVMClassifier"
+            | "SVMRegressor"
+            | "Scaler"
+            | "TreeEnsemble" => {
+                NoWeightCache("shared ai.onnx.ml kernels do not use the CPU MatMulPrepack cache")
             }
 
             // Everything else: elementwise, shape, reduction, normalization,

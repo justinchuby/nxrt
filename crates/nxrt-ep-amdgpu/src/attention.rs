@@ -1,14 +1,15 @@
 use std::{ffi::c_void, sync::Arc};
 
 use nxrt_ep_api::{
-    EpError, Kernel, Result, TensorMut, TensorView,
+    EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView,
     attention_window::{AttentionWindow, validate_attention_head_attributes},
 };
-use nxrt_ir::{DataType, DeviceId, Node, Shape, TensorLayout};
+use nxrt_ir::{DataType, DeviceId, Dim, Node, Shape, TensorLayout};
 
 use crate::hip::{HipKernel, overlaps, ptr_arg};
 
 const THREADS: u32 = 128;
+pub(crate) const WAVE64_LANES: usize = 64;
 const INPUT_SLOTS: [usize; 5] = [0, 1, 2, 4, 5];
 
 fn unavailable(detail: impl std::fmt::Display) -> EpError {
@@ -19,10 +20,34 @@ pub(crate) fn matches(node: &Node) -> bool {
     node.is_default_domain() && node.op_type == "Attention"
 }
 
+#[derive(Clone)]
 pub(crate) struct Spec {
     q_heads: usize,
     kv_heads: usize,
     scale: Option<f32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cache {
+    Float32,
+    Float16,
+}
+
+impl Cache {
+    fn dtype(self) -> DataType {
+        match self {
+            Self::Float32 => DataType::Float32,
+            Self::Float16 => DataType::Float16,
+        }
+    }
+
+    fn input_dtype(self, slot: usize) -> DataType {
+        if slot < 3 {
+            DataType::Float32
+        } else {
+            self.dtype()
+        }
+    }
 }
 
 impl Spec {
@@ -103,6 +128,16 @@ impl Spec {
         dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> Result<()> {
+        self.supports_storage(shapes, dtypes, layouts, Cache::Float32)
+    }
+
+    pub(crate) fn supports_storage(
+        &self,
+        shapes: &[Shape],
+        dtypes: &[DataType],
+        layouts: &[TensorLayout],
+        cache: Cache,
+    ) -> Result<()> {
         if shapes.len() != 6
             || dtypes.len() != 6
             || layouts.len() != 6
@@ -110,16 +145,17 @@ impl Spec {
                 .iter()
                 .zip([3, 3, 3, 4, 4])
                 .any(|(&slot, rank)| {
-                    dtypes[slot] != DataType::Float32
+                    dtypes[slot] != cache.input_dtype(slot)
                         || shapes[slot].len() != rank
                         || !(layouts[slot].strides.is_none()
                             || nxrt_ir::as_static_shape(&shapes[slot])
                                 .is_some_and(|s| layouts[slot].is_contiguous(&s)))
                 })
         {
-            return Err(unavailable(
-                "bind dense FP32 rank-3 Q/K/V and rank-4 past K/V",
-            ));
+            return Err(unavailable(format!(
+                "bind dense FP32 rank-3 Q/K/V and rank-4 {:?} past K/V",
+                cache.dtype()
+            )));
         }
         if (0..3).any(|slot| !shapes[slot][2].is_static()) {
             return Err(unavailable("declare concrete Q/K/V hidden widths"));
@@ -137,6 +173,55 @@ impl Spec {
                 &concrete[3],
                 &concrete[4],
             ])?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn supports_known_outputs(
+        &self,
+        inputs: &[Shape; 6],
+        outputs: [&[Dim]; 3],
+    ) -> Result<()> {
+        let [q, k, v, _, past_key, past_value] = inputs;
+        let batch = [q, k, v, past_key, past_value]
+            .into_iter()
+            .find_map(|s| s[0].as_static());
+        let seq = [q, k, v].into_iter().find_map(|s| s[1].as_static());
+        let key_width = k[2].as_static().map(|width| width / self.kv_heads);
+        let value_width = v[2].as_static().map(|width| width / self.kv_heads);
+        let value_hidden = value_width
+            .map(|width| {
+                width.checked_mul(self.q_heads).ok_or_else(|| {
+                    unavailable("value width times query heads exceeds the output extent limit")
+                })
+            })
+            .transpose()?;
+        let present = match (past_key[2].as_static().or(past_value[2].as_static()), seq) {
+            (Some(past), Some(seq)) => Some(past.checked_add(seq).ok_or_else(|| {
+                unavailable("past plus current sequence exceeds the cache extent limit")
+            })?),
+            _ => None,
+        };
+        let key = [batch, Some(self.kv_heads), present, key_width];
+        let value = [batch, Some(self.kv_heads), present, value_width];
+        let y = [batch, seq, value_hidden];
+        for (shape, known) in
+            outputs
+                .into_iter()
+                .zip([y.as_slice(), key.as_slice(), value.as_slice()])
+        {
+            if shape.len() != known.len()
+                || shape.iter().zip(known).any(|(actual, known)| {
+                    actual
+                        .as_static()
+                        .zip(*known)
+                        .is_some_and(|(actual, known)| actual != known)
+                })
+            {
+                return Err(unavailable(format!(
+                    "declared output {shape:?} contradicts known Attention dimensions {known:?}"
+                )));
+            }
         }
         Ok(())
     }
@@ -278,13 +363,56 @@ struct Geometry {
     blocks: u32,
 }
 
+impl Geometry {
+    fn is_wave64_decode(&self) -> bool {
+        self.seq == 1 && self.key_width == WAVE64_LANES && self.value_width == WAVE64_LANES
+    }
+}
+
 pub(crate) struct Attention {
     pub(crate) spec: Spec,
     pub(crate) kernel: Arc<HipKernel>,
     pub(crate) device: DeviceId,
+    pub(crate) cache: Cache,
+    pub(crate) wave64_decode: Option<Arc<HipKernel>>,
 }
 
 impl Kernel for Attention {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        self.cache == Cache::Float16
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if self.cache == Cache::Float32 {
+            return Ok(None);
+        }
+        let [q, k, v, mask, pk, pv] = inputs else {
+            return Err(unavailable(
+                "bind six positional inputs with the mask omitted",
+            ));
+        };
+        let source = [q, k, v, pk, pv];
+        if mask.present
+            || INPUT_SLOTS.iter().zip(source).any(|(&slot, input)| {
+                input.dtype != self.cache.input_dtype(slot)
+                    || (!input.present && (slot < 4 || !input.shape.contains(&0)))
+            })
+        {
+            return Err(unavailable(
+                "bind FP32 current Q/K/V and FP16 past K/V with no mask",
+            ));
+        }
+        let geometry = self.spec.geometry(source.map(|view| view.shape))?;
+        Ok(Some(vec![
+            geometry.y.to_vec(),
+            geometry.present_key.to_vec(),
+            geometry.present_value.to_vec(),
+        ]))
+    }
+
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
         let ([q, k, v, mask, pk, pv], [y, k_out, v_out]) = (inputs, outputs) else {
             return Err(unavailable("bind six positional inputs and three outputs"));
@@ -295,39 +423,54 @@ impl Kernel for Attention {
         let source = [q, k, v, pk, pv];
         let geometry = self.spec.geometry(source.map(|view| view.shape))?;
         let mut destinations = [y, k_out, v_out];
-        for (out, expected) in destinations.iter().zip([
-            geometry.y.as_slice(),
-            geometry.present_key.as_slice(),
-            geometry.present_value.as_slice(),
-        ]) {
+        for ((out, expected), dtype) in destinations
+            .iter()
+            .zip([
+                geometry.y.as_slice(),
+                geometry.present_key.as_slice(),
+                geometry.present_value.as_slice(),
+            ])
+            .zip([DataType::Float32, self.cache.dtype(), self.cache.dtype()])
+        {
             out.validate()?;
-            if out.dtype != DataType::Float32
+            if out.dtype != dtype
                 || out.device != self.device
                 || out.is_absent()
                 || !out.is_contiguous()
                 || out.shape != expected
             {
                 return Err(unavailable(format!(
-                    "bind dense FP32 output {expected:?} on {:?}; present logical length must equal past plus current length",
+                    "bind dense {dtype:?} output {expected:?} on {:?}; present logical length must equal past plus current length",
                     self.device
                 )));
             }
         }
-        for view in source {
+        for (&slot, view) in INPUT_SLOTS.iter().zip(source) {
             view.validate()?;
-            if view.dtype != DataType::Float32
+            if view.dtype != self.cache.input_dtype(slot)
                 || view.device != self.device
                 || !view.is_contiguous()
                 || (view.is_absent() && view.numel() != 0)
             {
                 return Err(unavailable(format!(
-                    "bind dense FP32 inputs on {:?}",
+                    "bind dense {:?} input {slot} on {:?}",
+                    self.cache.input_dtype(slot),
                     self.device
                 )));
             }
         }
         let mut src = source.map(|v| v.data_ptr::<c_void>());
         let mut dst = destinations.each_mut().map(|v| v.data_ptr_mut::<c_void>());
+        if self.cache == Cache::Float16
+            && (source.iter().zip(src).any(|(view, ptr)| {
+                view.numel() != 0 && !ptr.addr().is_multiple_of(view.dtype.byte_size())
+            }) || destinations
+                .iter()
+                .zip(dst)
+                .any(|(view, ptr)| !ptr.addr().is_multiple_of(view.dtype.byte_size())))
+        {
+            return Err(unavailable("bind element-aligned inputs and outputs"));
+        }
         let out_sizes = destinations.map(|v| v.byte_size());
         for (index, out) in dst.iter().enumerate() {
             if source
@@ -392,10 +535,15 @@ impl Kernel for Attention {
             ptr_arg(&mut copy_blocks),
             ptr_arg(&mut root_scale),
         ];
+        let kernel = if geometry.is_wave64_decode() {
+            self.wave64_decode.as_ref().unwrap_or(&self.kernel)
+        } else {
+            &self.kernel
+        };
         // SAFETY: Geometry proves each addressable extent, validates disjoint
         // destinations, and all views stay borrowed until HIP finishes.
         unsafe {
-            self.kernel.launch_with_shared(
+            kernel.launch_with_shared(
                 geometry.blocks,
                 THREADS,
                 THREADS * size_of::<f32>() as u32,
@@ -409,6 +557,41 @@ impl Kernel for Attention {
 mod tests {
     use super::*;
     use nxrt_ir::{Dim, SymbolId, static_shape};
+
+    #[test]
+    fn wave64_decode_requires_single_query_and_full_key_and_value_heads() {
+        let spec = Spec {
+            q_heads: 6,
+            kv_heads: 2,
+            scale: None,
+        };
+        let geometry = |s, p, k, v| {
+            spec.geometry([
+                &[2, s, 6 * k],
+                &[2, s, 2 * k],
+                &[2, s, 2 * v],
+                &[2, 2, p, k],
+                &[2, 2, p, v],
+            ])
+            .unwrap()
+        };
+        for past in [0, 1, 516] {
+            let g = geometry(1, past, 64, 64);
+            assert!(g.is_wave64_decode());
+            assert_eq!(g.present_key, [2, 2, past + 1, 64]);
+            assert_eq!(g.present_value, g.present_key);
+        }
+        for (s, k, v) in [
+            (2, 64, 64),
+            (1, 63, 64),
+            (1, 64, 63),
+            (1, 65, 64),
+            (1, 64, 65),
+            (1, 128, 64),
+        ] {
+            assert!(!geometry(s, 516, k, v).is_wave64_decode(), "{s} {k} {v}");
+        }
+    }
 
     #[test]
     fn claim_checks_known_constraints_with_symbolic_past_and_sequence() {

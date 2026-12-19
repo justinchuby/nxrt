@@ -60,6 +60,62 @@ impl Dft {
             )
     }
 
+    fn plan(
+        &self,
+        shape: &[usize],
+        length: Option<i64>,
+        axis: Option<i64>,
+    ) -> Result<(Vec<usize>, Transform)> {
+        let Some((&components, signal_shape)) = shape.split_last() else {
+            return Err(failure(
+                "expected a signal axis and trailing real/imag dimension",
+            ));
+        };
+        let mode = self.mode;
+        mode.validate_components(components)
+            .map_err(EpError::KernelFailed)?;
+        let axis = axis.unwrap_or(self.default_axis);
+        let axis = dft::normalize_axis(axis, shape.len()).map_err(EpError::KernelFailed)?;
+        let signal_length = signal_shape[axis];
+        let length = match length {
+            Some(length) => dft::explicit_length(length),
+            None => mode.default_length(signal_length),
+        }
+        .map_err(EpError::KernelFailed)?;
+        let mut expected = shape.to_vec();
+        expected[axis] = mode.output_length(length);
+        *expected.last_mut().expect("trailing component dimension") = mode.output_components();
+
+        checked_elements(shape)?;
+        checked_elements(&expected)?;
+        let outer = checked_elements(&signal_shape[..axis])?;
+        let inner = checked_elements(&signal_shape[axis + 1..])?;
+        Ok((
+            expected,
+            Transform {
+                outer,
+                inner,
+                signal_length,
+                components,
+                length,
+            },
+        ))
+    }
+    pub(crate) fn emit_graph(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        input: &crate::drift::builder::Value,
+        shape: &[usize],
+        length: Option<i64>,
+        axis: Option<i64>,
+        output: &[usize],
+    ) -> Result<crate::drift::builder::Value> {
+        let (expected, transform) = self.plan(shape, length, axis)?;
+        if expected != output || output.contains(&0) || shape.contains(&0) {
+            return Err(failure("invalid graph DFT geometry"));
+        }
+        super::fourier::emit_graph(builder, input, transform, self.mode)
+    }
     pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
         let fourier = Fourier::new(self.mode, backend);
         Box::new(DftKernel {
@@ -131,25 +187,11 @@ impl Kernel for DftKernel {
             input.validate()?;
         }
         output.validate()?;
-        let Some((&components, signal_shape)) = signal.shape.split_last() else {
-            return Err(failure(
-                "expected a signal axis and trailing real/imag dimension",
-            ));
-        };
-        let mode = self.spec.mode;
-        mode.validate_components(components)
-            .map_err(EpError::KernelFailed)?;
-        let axis = scalar(controls.get(1), "DFT", "axis", false)?.unwrap_or(self.spec.default_axis);
-        let axis = dft::normalize_axis(axis, signal.shape.len()).map_err(EpError::KernelFailed)?;
-        let signal_length = signal_shape[axis];
-        let length = match scalar(controls.first(), "DFT", "dft_length", true)? {
-            Some(length) => dft::explicit_length(length),
-            None => mode.default_length(signal_length),
-        }
-        .map_err(EpError::KernelFailed)?;
-        let mut expected = signal.shape.to_vec();
-        expected[axis] = mode.output_length(length);
-        *expected.last_mut().expect("trailing component dimension") = mode.output_components();
+        let (expected, transform) = self.spec.plan(
+            signal.shape,
+            scalar(controls.first(), "DFT", "dft_length", true)?,
+            scalar(controls.get(1), "DFT", "axis", false)?,
+        )?;
         if output.shape != expected {
             return Err(failure(format_args!(
                 "output shape {:?}, expected {expected:?}",
@@ -159,22 +201,6 @@ impl Kernel for DftKernel {
         if expected.contains(&0) {
             return Ok(());
         }
-        checked_elements(signal.shape)?;
-        checked_elements(output.shape)?;
-        let outer = checked_elements(&signal_shape[..axis])?;
-        let inner = checked_elements(&signal_shape[axis + 1..])?;
-        self.fourier.run(
-            Transform {
-                outer,
-                inner,
-                signal_length,
-                components,
-                length,
-            },
-            None,
-            signal,
-            None,
-            output,
-        )
+        self.fourier.run(transform, None, signal, None, output)
     }
 }

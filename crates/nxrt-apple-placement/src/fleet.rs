@@ -20,7 +20,7 @@ pub struct FleetPlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_cores: Option<NonZeroUsize>,
     pub ane_weight_bytes: u64,
-    /// Count each owner's resident regions once, including shared worker banks.
+    /// Count resident programs once per replica, including extra pipeline stages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ane_max_regions: Option<NonZeroUsize>,
     pub models: Vec<Assignment>,
@@ -59,6 +59,12 @@ pub struct Assignment {
     /// Independent compiled program sets. Unspecified workers share one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ane_replicas: Option<NonZeroUsize>,
+    /// Extra resident FFN programs per replica, shared by sibling workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ane_prefill_pipelines: Option<NonZeroUsize>,
+    /// Sorted (prompt rows, relative frequency) pairs for a measured grant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ane_pipeline_mix: Vec<(NonZeroUsize, std::num::NonZeroU32)>,
     /// Maximum rendezvous per shared SwiGLU bank for one-row calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_pair_us: Option<std::num::NonZeroU16>,
@@ -90,10 +96,17 @@ pub enum Route {
     },
     Adaptive {
         host_ns: std::num::NonZeroU64,
+        /// Additional (prefix length, warm prefill and transfer ns) measurements.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prefix_costs: Vec<(NonZeroUsize, std::num::NonZeroU64)>,
         regions: Regions,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        packed_prefill: bool,
     },
     Split {
         regions: Regions,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        packed_prefill: bool,
     },
     Host {
         regions: Regions,
@@ -103,6 +116,19 @@ pub enum Route {
 }
 
 impl Route {
+    fn uses_packed_prefill(&self) -> bool {
+        matches!(
+            self,
+            Self::Split {
+                packed_prefill: true,
+                ..
+            } | Self::Adaptive {
+                packed_prefill: true,
+                ..
+            }
+        )
+    }
+
     fn whole_drift(&self) -> bool {
         matches!(self, Self::Drift | Self::DynamicDrift)
     }
@@ -214,6 +240,39 @@ impl FleetPlan {
                     m.id
                 );
             }
+            if !m.ane_pipeline_mix.is_empty() {
+                let lengths = m.ane_pipeline_mix.iter().map(|&(n, _)| n);
+                ensure!(
+                    m.ane_prefill_pipelines.is_some()
+                        && m.ane_pipeline_mix.windows(2).all(|w| w[0].0 < w[1].0)
+                        && lengths.clone().all(|n| n.get() > 1 && n <= m.context)
+                        && lengths.clone().any(|n| n == m.prompt_rows)
+                        && match &m.route {
+                            Route::DecodeGuard {
+                                extra_rows, cut, ..
+                            } =>
+                                cut.is_none()
+                                    && lengths
+                                        .filter(|&n| n != m.prompt_rows)
+                                        .eq(extra_rows.iter().copied()),
+                            Route::Split { .. } | Route::Host { .. } | Route::Adaptive { .. } =>
+                                true,
+                            _ => false,
+                        },
+                    "model '{}' needs ane_pipeline_mix with sorted distinct prefill lengths including prompt_rows, a pipeline grant and matching full-model routes. Recalibrate the assignment",
+                    m.id
+                );
+            }
+            if m.ane_prefill_pipelines.is_some() {
+                ensure!(
+                    !m.route.whole_drift()
+                        && m.decode_pair_us.is_none()
+                        && m.ane_prefill_widths.is_empty()
+                        && m.prompt_rows.get() > 1,
+                    "model '{}' needs an unpaired ANE prefill with general tile widths for ane_prefill_pipelines. Recalibrate or remove the grant",
+                    m.id
+                );
+            }
             let copies = m.ane_replicas.unwrap_or(NonZeroUsize::MIN).get();
             if m.ane_replicas.is_some() {
                 ensure!(
@@ -252,11 +311,21 @@ impl FleetPlan {
             let (Route::Pipeline { regions, .. }
             | Route::Host { regions, .. }
             | Route::DecodeGuard { regions, .. }
-            | Route::Split { regions }
+            | Route::Split { regions, .. }
             | Route::Adaptive { regions, .. }) = &m.route
             else {
                 continue;
             };
+            if let Route::Adaptive { prefix_costs, .. } = &m.route {
+                ensure!(
+                    prefix_costs
+                        .iter()
+                        .all(|&(n, _)| n.get() > 1 && n < m.prompt_rows)
+                        && prefix_costs.windows(2).all(|p| p[0].0 < p[1].0),
+                    "invalid adaptive prefix costs for '{}'. Recalibrate with distinct increasing lengths between 2 and prompt_rows - 1",
+                    m.id
+                );
+            }
             if matches!(m.route, Route::DecodeGuard { cut: Some(_), .. }) {
                 ensure!(
                     m.workers == Some(NonZeroUsize::MIN),
@@ -315,7 +384,14 @@ impl FleetPlan {
                     m.id
                 );
             }
-            let total = regions.0.len().saturating_mul(copies);
+            let extra = m.ane_prefill_pipelines.map_or(0, NonZeroUsize::get);
+            ensure!(
+                extra <= regions.0.len(),
+                "model '{}' requests {extra} extra pipelines for only {} regions. Reduce ane_prefill_pipelines",
+                m.id,
+                regions.0.len()
+            );
+            let total = (regions.0.len() + extra).saturating_mul(copies);
             remaining_regions = remaining_regions.checked_sub(total).with_context(|| format!(
                 "model '{}' needs {total} ANE regions across {copies} program sets but only {remaining_regions} remain in the shared region budget. Re-run --serve-plan", m.id
             ))?;
@@ -406,10 +482,13 @@ impl FleetPlan {
             p.direct_input = m.ane_direct_input;
             p.replicas = m.ane_replicas.unwrap_or(NonZeroUsize::MIN);
             p.decode_pair_us = m.decode_pair_us;
+            p.prefill_pipelines = m.ane_prefill_pipelines;
+            p.pipeline_mix = m.ane_pipeline_mix.clone().into();
             if let Some(rows) = m.ane_tile_rows {
                 p.tile_rows = rows;
             }
             p.drift_projection = projection.then(|| library.clone());
+            p.drift_prefill = m.route.uses_packed_prefill().then(|| library.clone());
             p.assigned = Some(Arc::new(Regions(regions.0.clone())));
             Arc::new(p)
         };
@@ -435,12 +514,15 @@ impl FleetPlan {
                     _ => vec![],
                 },
                 estimate: match &m.route {
-                    Route::Adaptive { host_ns, .. } => {
-                        Some(nxrt_engine::native_decode::PrefillCost {
-                            rows: m.prompt_rows,
-                            ns: *host_ns,
-                        })
-                    }
+                    Route::Adaptive {
+                        host_ns,
+                        prefix_costs,
+                        ..
+                    } => Some(nxrt_engine::native_decode::PrefillCost::new(
+                        m.prompt_rows,
+                        *host_ns,
+                        prefix_costs,
+                    )?),
                     _ => None,
                 },
             }));
@@ -501,7 +583,7 @@ impl FleetPlan {
                 config.host_placement = Some(policy(regions, *decode, *drift_projection));
                 "host"
             }
-            Route::Split { regions }
+            Route::Split { regions, .. }
             | Route::Adaptive { regions, .. }
             | Route::DecodeGuard { regions, .. } => {
                 let adaptive = matches!(m.route, Route::Adaptive { .. });
@@ -527,6 +609,7 @@ impl FleetPlan {
             route,
             workers = ?m.workers,
             ane_replicas = ?m.ane_replicas,
+            ane_prefill_pipelines = ?m.ane_prefill_pipelines,
             ane_blockwise = m.ane_blockwise,
             ane_linear = m.ane_linear,
             ane_direct_input = m.ane_direct_input,
@@ -548,6 +631,8 @@ mod tests {
             id: id.into(),
             workers: None,
             ane_replicas: None,
+            ane_prefill_pipelines: None,
+            ane_pipeline_mix: vec![],
             decode_pair_us: None,
             ane_blockwise: false,
             ane_linear: false,
@@ -564,6 +649,141 @@ mod tests {
                 drift_projection: false,
             },
         }
+    }
+
+    #[test]
+    fn only_explicit_alternates_replay_packed_prefill() -> Result<()> {
+        let ordinary: Route = serde_json::from_str(r#"{"split":{"regions":[]}}"#)?;
+        assert!(matches!(
+            ordinary,
+            Route::Split {
+                packed_prefill: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_string(&ordinary)?,
+            r#"{"split":{"regions":[]}}"#
+        );
+        let peer = Route::Split {
+            regions: Regions(vec![]),
+            packed_prefill: true,
+        };
+        let loaded: Route = serde_json::from_str(&serde_json::to_string(&peer)?)?;
+        assert!(matches!(
+            loaded,
+            Route::Split {
+                packed_prefill: true,
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn pipeline_mix_roundtrips_and_rejects_inconsistent_lengths() -> Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut m = assignment("mixed");
+        m.route = Route::Split {
+            packed_prefill: false,
+            regions: Regions(vec![(1, nz(10))]),
+        };
+        m.prompt_rows = nz(8);
+        m.ane_prefill_pipelines = Some(nz(1));
+        let mix = [
+            (nz(4), std::num::NonZeroU32::MIN),
+            (nz(8), std::num::NonZeroU32::MAX),
+        ];
+        m.ane_pipeline_mix = mix.to_vec();
+        let plan = FleetPlan {
+            cpu_cores: None,
+            load: Default::default(),
+            ane_weight_bytes: 20,
+            ane_max_regions: Some(nz(2)),
+            models: vec![m],
+        };
+        let mut plan: FleetPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+        plan.validate()?;
+        assert_eq!(plan.models[0].ane_pipeline_mix, mix);
+        for rows in [[1, 8], [8, 8], [8, 4], [4, 7], [8, 17]] {
+            plan.models[0].ane_pipeline_mix =
+                rows.map(|n| (nz(n), std::num::NonZeroU32::MIN)).to_vec();
+            assert!(
+                plan.validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("ane_pipeline_mix")
+            );
+        }
+        plan.models[0].ane_pipeline_mix = mix.to_vec();
+        plan.models[0].ane_prefill_pipelines = None;
+        assert!(plan.validate().is_err());
+        plan.models[0].ane_prefill_pipelines = Some(nz(1));
+        let mut peer = assignment("peer");
+        peer.route = Route::Drift;
+        plan.models.push(peer);
+        plan.models[0].route = Route::DecodeGuard {
+            cut: None,
+            prefixes: vec![],
+            extra_rows: vec![nz(4)],
+            peer_wait_us: None,
+            regions: Regions(vec![(1, nz(10))]),
+        };
+        plan.validate()?;
+        plan.models[0].ane_pipeline_mix[0].0 = nz(3);
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("ane_pipeline_mix")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pipeline_slots_charge_each_replica_without_charging_weights_twice() -> Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut m = assignment("prefill");
+        m.prompt_rows = nz(8);
+        m.workers = Some(nz(2));
+        m.ane_prefill_pipelines = Some(nz(1));
+        m.route = Route::Pipeline {
+            scope: PipelineScope::All,
+            cut: nz(1),
+            regions: Regions(vec![(1, nz(10))]),
+        };
+        let mut plan = FleetPlan {
+            cpu_cores: None,
+            load: Default::default(),
+            ane_weight_bytes: 20,
+            ane_max_regions: Some(nz(2)),
+            models: vec![m],
+        };
+        plan.validate()?;
+        plan.models[0].ane_replicas = Some(nz(2));
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("shared region budget")
+        );
+        plan.ane_max_regions = Some(nz(4));
+        plan.validate()?;
+        plan.models[0].ane_prefill_pipelines = Some(nz(2));
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("extra pipelines")
+        );
+        plan.models[0].route = Route::Drift;
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("ane_prefill_pipelines")
+        );
+        Ok(())
     }
 
     #[test]
@@ -648,6 +868,7 @@ mod tests {
         assert!(plan.validate().is_err());
         plan.models.pop();
         plan.models[0].route = Route::Split {
+            packed_prefill: false,
             regions: Regions(vec![(1, NonZeroUsize::MIN); 2]),
         };
         assert!(
@@ -665,6 +886,7 @@ mod tests {
             weight_bytes: NonZeroUsize::MIN,
             prefill_saved_us: 1.,
             decode_saved_us: 0.,
+            pipeline_saved_us: 0.,
         });
         let mut regions = Regions(vec![(2, NonZeroUsize::MIN)]);
         assert_eq!(regions.resolve(&offers).unwrap(), [1]);
@@ -801,6 +1023,7 @@ mod tests {
         assert!(plan.validate().is_err());
         assert!(whole.gguf_import.fixed_attention && whole.host_prefill.is_none());
         plan.models[0].route = Route::Split {
+            packed_prefill: false,
             regions: Regions(vec![]),
         };
         let mut split = base.clone();
@@ -809,6 +1032,7 @@ mod tests {
         assert!(split.prefill_load.is_none());
         assert_eq!(split.host_prefill.unwrap().warmup_rows, None);
         plan.models[0].route = Route::Split {
+            packed_prefill: false,
             regions: Regions(vec![(7, NonZeroUsize::MIN)]),
         };
         let mut funded = base.clone();
@@ -820,7 +1044,20 @@ mod tests {
         plan.models[0].route = Route::Adaptive {
             regions: Regions(vec![]),
             host_ns: std::num::NonZeroU64::MIN,
+            prefix_costs: vec![(NonZeroUsize::new(2).unwrap(), std::num::NonZeroU64::MIN)],
+            packed_prefill: true,
         };
+        plan.validate()?;
+        for invalid in [2, 4] {
+            let mut bad: FleetPlan = serde_json::from_value(serde_json::to_value(&plan)?)?;
+            if let Route::Adaptive { prefix_costs, .. } = &mut bad.models[0].route {
+                prefix_costs.push((
+                    NonZeroUsize::new(invalid).unwrap(),
+                    std::num::NonZeroU64::MIN,
+                ));
+            }
+            assert!(bad.validate().is_err());
+        }
         let mut other = assignment("other");
         other.route = Route::Drift;
         plan.models.push(other);
@@ -835,6 +1072,11 @@ mod tests {
         assert!(Arc::ptr_eq(&a.load, &b.load));
         let loaded: FleetPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
         assert!(!Arc::ptr_eq(&loaded.load, &a.load));
+        assert!(loaded.models[0].route.uses_packed_prefill());
+        assert!(!loaded.models[1].route.uses_packed_prefill());
+        let plain: Route = serde_json::from_str(r#"{"adaptive":{"host_ns":1,"regions":[]}}"#)?;
+        assert!(!plain.uses_packed_prefill());
+        assert!(!serde_json::to_string(&plain)?.contains("packed_prefill"));
         plan.models[0].route = Route::DecodeGuard {
             cut: None,
             prefixes: vec![],
