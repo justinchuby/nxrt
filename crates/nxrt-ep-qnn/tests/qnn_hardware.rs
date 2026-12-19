@@ -68,6 +68,1728 @@ fn add_f16_init(g: &mut Graph, name: &str, dims: &[usize], vals: &[f32]) -> Valu
 }
 
 #[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_one_hot_converts_and_runs_without_host_fallback_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let edge = -(i64::MIN as f32);
+    let wide_edge = -(i64::MIN as f64);
+    for (dtype, categories, bytes) in [
+        (
+            DataType::Int32,
+            vec![16_777_217, i64::from(i32::MIN), 16_777_217, i64::MAX],
+            [16_777_217, 16_777_216, i32::MIN, 0]
+                .map(i32::to_le_bytes)
+                .concat(),
+        ),
+        (
+            DataType::Int64,
+            vec![i64::MAX, i64::MIN, i64::MAX, 0],
+            [i64::MAX, i64::MAX - 1, i64::MIN, 1 << 32]
+                .map(i64::to_le_bytes)
+                .concat(),
+        ),
+        (
+            DataType::Float32,
+            vec![-1, i64::MIN, -1, i64::MAX],
+            [-1.75, f32::NAN, -edge, edge]
+                .map(f32::to_le_bytes)
+                .concat(),
+        ),
+        (
+            DataType::Float64,
+            vec![-1, i64::MIN, -1, i64::MAX],
+            [
+                (-1.0f64).next_down(),
+                (-1.0f64).next_up(),
+                -wide_edge,
+                wide_edge,
+            ]
+            .map(f64::to_le_bytes)
+            .concat(),
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = add_val(&mut graph, "x", dtype, &[2, 2]);
+        let y = add_val(&mut graph, "y", DataType::Float32, &[2, 2, 4]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "OneHotEncoder", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes
+            .insert("cats_int64s".into(), Attribute::Ints(categories));
+        graph.insert_node(node);
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        let x = Tensor::from_raw(dtype, vec![2, 2], &bytes).unwrap();
+        let output = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(output[0].shape, [2, 2, 4]);
+        assert_eq!(
+            output[0].to_vec_f32(),
+            [
+                0., 0., 1., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0.
+            ],
+            "{dtype:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_one_hot_strict_categories_reject_unknown_values_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = add_val(&mut graph, "x", DataType::Float32, &[2]);
+    let y = add_val(&mut graph, "y", DataType::Float32, &[2, 2]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "OneHotEncoder", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes
+        .insert("cats_int64s".into(), Attribute::Ints(vec![-1, 0]));
+    node.attributes.insert("zeros".into(), Attribute::Int(0));
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        compiled_qnn_backend(session.graph().nodes().values().next().unwrap()),
+        Some(backend)
+    );
+    let unknown = Tensor::from_f32(&[2], &[-1.875, f32::NAN]).unwrap();
+    let error = session.run(&[("x", &unknown)]).unwrap_err().to_string();
+    assert!(
+        error.contains("zeros=0 received an unknown category"),
+        "{error}"
+    );
+    let known = Tensor::from_f32(&[2], &[-1.875, 0.75]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &known)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 0., 1.]
+    );
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_feature_vectorizer_converts_and_runs_without_host_fallback_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let midpoint = (1_i64 << 60) + (1_i64 << 36);
+    let float_midpoint = 1.0 + 2.0f64.powi(-24);
+    for (dtype, a_bytes, b_bytes, first) in [
+        (
+            DataType::Int32,
+            [16_777_217i32, -2, 99, 4, 5, 98]
+                .map(i32::to_le_bytes)
+                .concat(),
+            [7i32, 8].map(i32::to_le_bytes).concat(),
+            16_777_216.0,
+        ),
+        (
+            DataType::Int64,
+            [midpoint + 1, -2, 99, 4, 5, 98]
+                .map(i64::to_le_bytes)
+                .concat(),
+            [7i64, 8].map(i64::to_le_bytes).concat(),
+            ((1_i64 << 60) + (1_i64 << 37)) as f32,
+        ),
+        (
+            DataType::Float64,
+            [
+                float_midpoint.next_up(),
+                -2.0,
+                f64::NAN,
+                4.0,
+                5.0,
+                f64::INFINITY,
+            ]
+            .map(f64::to_le_bytes)
+            .concat(),
+            [7.0f64, 8.0].map(f64::to_le_bytes).concat(),
+            1.0f32.next_up(),
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let a = add_val(&mut graph, "a", dtype, &[2, 3]);
+        let b = add_val(&mut graph, "b", dtype, &[2, 1]);
+        let y = add_val(&mut graph, "y", DataType::Float32, &[2, 5]);
+        graph.set_inputs(vec![a, b]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(
+            NodeId(0),
+            "FeatureVectorizer",
+            vec![Some(a), Some(b)],
+            vec![y],
+        );
+        node.set_domain("ai.onnx.ml");
+        node.attributes
+            .insert("inputdimensions".into(), Attribute::Ints(vec![2, 3]));
+        graph.insert_node(node);
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        assert!(session.execution_provider_fallback_report().is_none());
+        let a = Tensor::from_raw(dtype, vec![2, 3], &a_bytes).unwrap();
+        let b = Tensor::from_raw(dtype, vec![2, 1], &b_bytes).unwrap();
+        let output = session.run(&[("a", &a), ("b", &b)]).unwrap();
+        assert_eq!(output[0].shape, [2, 5]);
+        assert_eq!(
+            output[0].to_vec_f32(),
+            [first, -2., 7., 0., 0., 4., 5., 8., 0., 0.]
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and HTP or Adreno GPU hardware"]
+fn ml_array_feature_extractor_runs_exact_gather_without_host_fallback() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    for (dtype, values, config, constant) in [
+        (
+            DataType::Int32,
+            [i32::MIN, 16_777_217, i32::MAX].map(i64::from),
+            QnnConfig::htp(),
+            true,
+        ),
+        (
+            DataType::Int32,
+            [i32::MIN, 16_777_217, i32::MAX].map(i64::from),
+            QnnConfig::gpu(),
+            true,
+        ),
+        (
+            DataType::Int64,
+            [i64::MIN + 7, (1 << 60) + 1, i64::MAX],
+            QnnConfig::gpu(),
+            true,
+        ),
+        (
+            DataType::Int64,
+            [i64::MIN + 7, (1 << 60) + 1, i64::MAX],
+            QnnConfig::gpu(),
+            false,
+        ),
+        (
+            DataType::Float64,
+            [
+                (-0.0f64).to_bits() as i64,
+                1.0f64.next_up().to_bits() as i64,
+                0x7ff8_0000_0000_0042,
+            ],
+            QnnConfig::gpu(),
+            false,
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = add_val(&mut graph, "x", dtype, &[3]);
+        let indices = add_val(&mut graph, "indices", DataType::Int64, &[2, 2]);
+        let y = add_val(&mut graph, "y", dtype, &[1, 4]);
+        let keys = [2i64, 0, 2, 1].map(i64::to_le_bytes).concat();
+        if constant {
+            graph.set_inputs(vec![x]);
+            set_inline_init(
+                &mut graph,
+                indices,
+                DataType::Int64,
+                vec![2, 2],
+                keys.clone(),
+            );
+        } else {
+            graph.set_inputs(vec![x, indices]);
+        }
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(
+            NodeId(0),
+            "ArrayFeatureExtractor",
+            vec![Some(x), Some(indices)],
+            vec![y],
+        );
+        node.set_domain("ai.onnx.ml");
+        graph.insert_node(node);
+        let encode = |values: &[i64]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|key| key.to_le_bytes().into_iter().take(dtype.byte_size()))
+                .collect()
+        };
+        let input = Tensor::from_raw(dtype, vec![3], &encode(&values)).unwrap();
+        let expected = encode(&[values[2], values[0], values[2], values[1]]);
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(
+                config.with_library_dir(qnn_lib_dir()),
+            )))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        assert!(session.execution_provider_fallback_report().is_none());
+        let output = if constant {
+            session.run(&[("x", &input)]).unwrap()
+        } else {
+            let bad_keys = [2, 1_i64 << 32, 2, 1].map(i64::to_le_bytes).concat();
+            let bad = Tensor::from_raw(DataType::Int64, vec![2, 2], &bad_keys).unwrap();
+            let err = session
+                .run(&[("x", &input), ("indices", &bad)])
+                .unwrap_err();
+            assert!(err.to_string().contains("outside 0..3"), "{err}");
+            let keys = Tensor::from_raw(DataType::Int64, vec![2, 2], &keys).unwrap();
+            session.run(&[("x", &input), ("indices", &keys)]).unwrap()
+        };
+        assert_eq!(output[0].shape, [1, 4]);
+        assert_eq!(output[0].as_bytes(), expected);
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn gather_preserves_negative_runtime_int64_indices_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 11);
+    let x = add_val(&mut graph, "x", DataType::Int32, &[3]);
+    let indices = add_val(&mut graph, "indices", DataType::Int64, &[2]);
+    let y = add_val(&mut graph, "y", DataType::Int32, &[2]);
+    graph.set_inputs(vec![x, indices]);
+    graph.set_outputs(vec![y]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Gather",
+        vec![Some(x), Some(indices)],
+        vec![y],
+    ));
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import(""), Some(29));
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        compiled_qnn_backend(session.graph().nodes().values().next().unwrap()),
+        Some(backend)
+    );
+    let x = Tensor::from_raw(
+        DataType::Int32,
+        vec![3],
+        &[16_777_217, 1, i32::MIN].map(i32::to_le_bytes).concat(),
+    )
+    .unwrap();
+    let indices = |keys: [i64; 2]| {
+        Tensor::from_raw(
+            DataType::Int64,
+            vec![2],
+            &keys.map(i64::to_le_bytes).concat(),
+        )
+        .unwrap()
+    };
+    let invalid = indices([-3, 1_i64 << 32]);
+    let err = session
+        .run(&[("x", &x), ("indices", &invalid)])
+        .unwrap_err();
+    assert!(err.to_string().contains("outside -3..3"), "{err}");
+    let valid = indices([-3, -1]);
+    let output = session.run(&[("x", &x), ("indices", &valid)]).unwrap();
+    assert_eq!(
+        output[0].as_bytes(),
+        [16_777_217, i32::MIN].map(i32::to_le_bytes).concat()
+    );
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn group_norm_converts_float16_and_expands_affine_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 18);
+    let dtype = DataType::Float16;
+    let x = add_val(&mut graph, "x", dtype, &[1, 2, 1]);
+    let scale = add_val(&mut graph, "scale", dtype, &[1]);
+    let bias = add_val(&mut graph, "bias", dtype, &[1]);
+    let y = add_val(&mut graph, "y", dtype, &[1, 2, 1]);
+    graph.set_inputs(vec![x, scale, bias]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(
+        NodeId(0),
+        "GroupNormalization",
+        vec![Some(x), Some(scale), Some(bias)],
+        vec![y],
+    );
+    node.attributes
+        .insert("num_groups".into(), Attribute::Int(1));
+    node.attributes
+        .insert("epsilon".into(), Attribute::Float(0.75));
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import(""), Some(29));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let nodes = session.graph().nodes();
+    assert!(!nodes.is_empty());
+    assert!(
+        nodes
+            .values()
+            .all(|node| compiled_qnn_backend(node) == Some(backend))
+    );
+    let tensor = |shape, values: &[f32]| {
+        let bytes: Vec<_> = values
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect();
+        Tensor::from_raw(dtype, shape, &bytes).unwrap()
+    };
+    let x = tensor(vec![1, 2, 1], &[0.0, 300.0]);
+    let scale = tensor(vec![1], &[1.0]);
+    let bias = tensor(vec![1], &[0.25]);
+    let output = session
+        .run(&[("x", &x), ("scale", &scale), ("bias", &bias)])
+        .unwrap();
+    assert_eq!(
+        output[0].as_bytes(),
+        tensor(vec![1, 2, 1], &[0.25, 0.25]).as_bytes()
+    );
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_tree_min_max_keep_sparse_targets_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let x = add_val(&mut graph, "x", DataType::Float32, &[2, 1]);
+    let y = add_val(&mut graph, "y", DataType::Float32, &[2, 2]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut tree = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+    tree.set_domain("ai.onnx.ml");
+    tree.attributes
+        .insert("n_targets".into(), Attribute::Int(2));
+    for (name, data) in [
+        ("tree_roots", vec![0, 1, 2]),
+        ("nodes_featureids", vec![0; 3]),
+        ("nodes_truenodeids", vec![0, 2, 3]),
+        ("nodes_falsenodeids", vec![1, 2, 4]),
+        ("nodes_trueleafs", vec![1; 3]),
+        ("nodes_falseleafs", vec![1; 3]),
+        ("leaf_targetids", vec![0, 0, 0, 1, 1]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Tensor(TensorData::from_raw(DataType::Uint8, vec![3], vec![0; 3])),
+    );
+    for (name, values) in [
+        ("nodes_splits", &[0.0f32; 3][..]),
+        ("leaf_weights", &[-0.0f32, 2.0, 0.0, f32::NAN, -3.0][..]),
+    ] {
+        tree.attributes.insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float32,
+                vec![values.len()],
+                values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            )),
+        );
+    }
+    let id = graph.insert_node(tree);
+    let x = Tensor::from_f32(&[2, 1], &[-1.0, 1.0]).unwrap();
+    for (aggregate, expected) in [
+        (2, [-0.0f32, f32::MAX, 0.0, -3.0]),
+        (3, [-0.0, -f32::MAX, 2.0, -3.0]),
+    ] {
+        let mut graph = graph.clone();
+        graph
+            .node_mut(id)
+            .attributes_mut()
+            .insert("aggregate_function".into(), Attribute::Int(aggregate));
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        let output = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(
+            output[0].as_bytes(),
+            expected.map(f32::to_le_bytes).concat(),
+            "aggregation {aggregate}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_legacy_float64_tree_average_and_score_transforms_execute_on_adreno_without_fallback() {
+    use legacy_float64_tree::{LegacyScores, check_scores, legacy_float64_tree};
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::InferenceSession;
+
+    for scores in LegacyScores::ALL {
+        let (graph, input, expected) = legacy_float64_tree(scores);
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import(""), Some(29));
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        let output = session.run(&[("x", &input)]).unwrap();
+        check_scores(scores, &output[0], &expected);
+    }
+}
+
+#[path = "common/constant_ml.rs"]
+mod constant_ml;
+#[path = "common/large_label_encoder.rs"]
+mod large_label_encoder;
+#[path = "common/tree_average.rs"]
+mod tree_average;
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_constant_results_run_without_host_fallback_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::InferenceSession;
+
+    for (graph, input, expected) in constant_ml::fixtures() {
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        let output = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(output[0].as_bytes(), expected);
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_tree_average_rounds_wide_votes_per_root_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::InferenceSession;
+
+    for dtype in [DataType::Float16, DataType::Float32] {
+        let (graph, input, expected) = tree_average::average_fixture(dtype);
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        let output = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(output[0].as_bytes(), expected, "{dtype:?}");
+    }
+}
+#[path = "common/legacy_float64_tree.rs"]
+mod legacy_float64_tree;
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and both HTP and Adreno GPU hardware"]
+fn ml_large_label_encoder_runs_without_host_fallback_on_qnn() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::InferenceSession;
+
+    let (graph, input, expected) = large_label_encoder::int32_lookup();
+    for config in [QnnConfig::htp(), QnnConfig::gpu()] {
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(
+                config.with_library_dir(qnn_lib_dir()),
+            )))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap_or_else(|error| {
+                panic!("{backend:?} could not build the large LabelEncoder: {error}")
+            });
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        let result = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(result[0].shape, [2, 1, 3]);
+        assert_eq!(result[0].as_bytes(), expected);
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_legacy_float64_classifier_selects_exact_labels_on_adreno() {
+    use legacy_float64_tree::{ClassifierScores, check_classifier, legacy_float64_classifier};
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::InferenceSession;
+
+    for case in ClassifierScores::ALL {
+        let (graph, input) = legacy_float64_classifier(case);
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        check_classifier(case, &session.run(&[("x", &input)]).unwrap());
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_linear_classifier_and_host_zip_map_run_without_fallback_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::map_sequence::MapKeys;
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = add_val(&mut graph, "x", DataType::Float32, &[2, 2]);
+    let labels = add_val(&mut graph, "labels", DataType::Int64, &[2]);
+    let scores = add_val(&mut graph, "scores", DataType::Float32, &[2, 3]);
+    let maps = add_val(&mut graph, "maps", DataType::Undefined, &[]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![labels, scores, maps]);
+    let mut node = Node::new(
+        NodeId(0),
+        "LinearClassifier",
+        vec![Some(x)],
+        vec![labels, scores],
+    );
+    node.set_domain("ai.onnx.ml");
+    for (name, value) in [
+        (
+            "coefficients",
+            Attribute::Floats(vec![1.0, 0.0, 1.0, 1.0, -1.0, 0.0]),
+        ),
+        (
+            "classlabels_ints",
+            Attribute::Ints(vec![i64::MAX, i64::MAX - 1, i64::MIN + 7]),
+        ),
+    ] {
+        node.attributes.insert(name.into(), value);
+    }
+    graph.insert_node(node);
+    let mut zip = Node::new(NodeId(0), "ZipMap", vec![Some(scores)], vec![maps]);
+    zip.set_domain("ai.onnx.ml");
+    zip.attributes.insert(
+        "classlabels_int64s".into(),
+        Attribute::Ints(vec![i64::MAX, i64::MAX - 1, i64::MIN + 7]),
+    );
+    graph.insert_node(zip);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    let nodes = session.graph().nodes();
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(
+        nodes
+            .values()
+            .filter(|node| compiled_qnn_backend(node) == Some(backend))
+            .count(),
+        1
+    );
+    assert!(session.execution_provider_fallback_report().is_none());
+    let x = Tensor::from_f32(&[2, 2], &[2.0, 0.0, 0.0, 2.0]).unwrap();
+    let output = session.run_outputs(&[("x", &x)]).unwrap();
+    assert_eq!(output[0].as_tensor().unwrap().shape, [2]);
+    assert_eq!(output[1].as_tensor().unwrap().shape, [2, 3]);
+    assert_eq!(
+        output[0].as_tensor().unwrap().as_bytes(),
+        [i64::MAX, i64::MAX - 1].map(i64::to_le_bytes).concat()
+    );
+    assert_eq!(
+        output[1].as_tensor().unwrap().to_vec_f32(),
+        [2.0, 2.0, -2.0, 0.0, 2.0, 0.0]
+    );
+    let maps = output[2].as_map_sequence().unwrap();
+    assert!(
+        matches!(maps.keys(), MapKeys::Int64(keys) if keys == &[i64::MIN + 7, i64::MAX - 1, i64::MAX])
+    );
+    assert_eq!(maps.values_at(0), Some([-2.0, 2.0, 2.0].as_slice()));
+    assert_eq!(maps.values_at(1), Some([0.0, 2.0, 0.0].as_slice()));
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_svm_direct_classifier_converts_and_keeps_raw_label_threshold_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = add_val(&mut graph, "x", DataType::Float32, &[2, 1]);
+    let labels = add_val(&mut graph, "labels", DataType::Int64, &[2]);
+    let scores = add_val(&mut graph, "scores", DataType::Float32, &[2, 2]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![labels, scores]);
+    let mut node = Node::new(
+        NodeId(0),
+        "SVMClassifier",
+        vec![Some(x)],
+        vec![labels, scores],
+    );
+    node.set_domain("ai.onnx.ml");
+    node.attributes.extend([
+        ("coefficients".into(), Attribute::Floats(vec![1.0, 0.0])),
+        ("rho".into(), Attribute::Floats(vec![0.25])),
+        (
+            "classlabels_ints".into(),
+            Attribute::Ints(vec![i64::MAX, i64::MIN]),
+        ),
+        (
+            "post_transform".into(),
+            Attribute::String("LOGISTIC".into()),
+        ),
+    ]);
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    let nodes = session.graph().nodes();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        compiled_qnn_backend(nodes.values().next().unwrap()),
+        Some(backend)
+    );
+    let x = Tensor::from_f32(&[2, 1], &[0.0, 0.25]).unwrap();
+    let output = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(output[0].shape, [2]);
+    assert_eq!(output[1].shape, [2, 2]);
+    assert_eq!(
+        output[0].as_bytes(),
+        [i64::MAX, i64::MIN].map(i64::to_le_bytes).concat()
+    );
+    for (actual, raw) in output[1]
+        .to_vec_f32()
+        .into_iter()
+        .zip([0.25f32, 0.25, 0.5, 0.25])
+    {
+        assert!((actual - 1.0 / (1.0 + (-raw).exp())).abs() < 1e-5);
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_int64_preprocessing_runs_without_narrowing_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let wide = 1_i64 << 40;
+    for (op, attrs, expected) in [
+        (
+            "Binarizer",
+            vec![("threshold", Attribute::Float(wide as f32))],
+            [1_i64, 0, 1, 1],
+        ),
+        (
+            "Imputer",
+            vec![
+                ("replaced_value_int64", Attribute::Int(wide + 1)),
+                (
+                    "imputed_value_int64s",
+                    Attribute::Ints(vec![i64::MAX, i64::MIN]),
+                ),
+            ],
+            [i64::MAX, wide, wide + 2, i64::MIN],
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = add_val(&mut graph, "x", DataType::Int64, &[2, 2]);
+        let y = add_val(&mut graph, "y", DataType::Int64, &[2, 2]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes
+            .extend(attrs.into_iter().map(|(name, attr)| (name.into(), attr)));
+        graph.insert_node(node);
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        assert!(session.execution_provider_fallback_report().is_none());
+        let input = [wide + 1, wide, wide + 2, wide + 1]
+            .map(i64::to_le_bytes)
+            .concat();
+        let x = Tensor::from_raw(DataType::Int64, vec![2, 2], &input).unwrap();
+        let output = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(
+            output[0].as_bytes(),
+            expected.map(i64::to_le_bytes).concat(),
+            "{op}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_svm_linear_support_votes_preserve_margin_precision_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let labels = [i64::MAX, i64::MIN + 1];
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = add_val(&mut graph, "x", DataType::Float32, &[3, 1]);
+    let y = add_val(&mut graph, "labels", DataType::Int64, &[3]);
+    let z = add_val(&mut graph, "scores", DataType::Float32, &[3, 2]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y, z]);
+    let mut node = Node::new(NodeId(0), "SVMClassifier", vec![Some(x)], vec![y, z]);
+    node.set_domain("ai.onnx.ml");
+    let huge = 2.0f32.powi(60);
+    node.attributes.extend([
+        ("classlabels_ints".into(), Attribute::Ints(labels.to_vec())),
+        ("vectors_per_class".into(), Attribute::Ints(vec![1, 2])),
+        ("support_vectors".into(), Attribute::Floats(vec![1.0; 3])),
+        (
+            "coefficients".into(),
+            Attribute::Floats(vec![huge, -huge, 1.0]),
+        ),
+        ("rho".into(), Attribute::Floats(vec![0.0])),
+    ]);
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        compiled_qnn_backend(session.graph().nodes().values().next().unwrap()),
+        Some(backend)
+    );
+    let input = Tensor::from_f32(&[3, 1], &[1.0, -1.0, 0.0]).unwrap();
+    let result = session.run(&[("x", &input)]).unwrap();
+    assert_eq!(result[0].to_vec_i64(), [labels[0], labels[1], labels[1]]);
+    assert_eq!(result[1].to_vec_f32(), [-1.0, 1.0, 1.0, -1.0, -0.0, 0.0]);
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_svm_binary_calibration_matches_native_cpu_on_adreno() {
+    check_ml_svm_calibration_on_adreno(2);
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_svm_multiclass_calibration_matches_native_cpu_on_adreno() {
+    check_ml_svm_calibration_on_adreno(3);
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_svm_six_class_calibration_matches_native_cpu_on_adreno() {
+    check_ml_svm_calibration_on_adreno(6);
+}
+
+fn check_ml_svm_calibration_on_adreno(classes: usize) {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let rows = [0.0, 0.01, 1.0, -20.0];
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = add_val(&mut graph, "x", DataType::Float32, &[rows.len(), 1]);
+    let y = add_val(&mut graph, "labels", DataType::Int64, &[rows.len()]);
+    let z = add_val(
+        &mut graph,
+        "scores",
+        DataType::Float32,
+        &[rows.len(), classes],
+    );
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y, z]);
+    let mut node = Node::new(NodeId(0), "SVMClassifier", vec![Some(x)], vec![y, z]);
+    node.set_domain("ai.onnx.ml");
+    let pairs = classes * (classes - 1) / 2;
+    node.attributes.extend([
+        (
+            "classlabels_ints".into(),
+            Attribute::Ints([i64::MAX - 3, i64::MIN + 7, -99, 41, -105, 117][..classes].to_vec()),
+        ),
+        (
+            "vectors_per_class".into(),
+            Attribute::Ints(vec![1; classes]),
+        ),
+        (
+            "support_vectors".into(),
+            Attribute::Floats([1.0, -1.0, 0.25, 0.5, -0.75, 2.0][..classes].to_vec()),
+        ),
+        (
+            "coefficients".into(),
+            Attribute::Floats(
+                [1.0, -1.0, 0.5, 1.5, -2.0, 0.25]
+                    .into_iter()
+                    .cycle()
+                    .take(pairs * 2)
+                    .collect(),
+            ),
+        ),
+        ("rho".into(), Attribute::Floats(vec![0.0; pairs])),
+        (
+            "prob_a".into(),
+            Attribute::Floats([1.0, 0.5, -0.5].into_iter().cycle().take(pairs).collect()),
+        ),
+        (
+            "prob_b".into(),
+            Attribute::Floats([0.005, -0.2, 0.4].into_iter().cycle().take(pairs).collect()),
+        ),
+    ]);
+    graph.insert_node(node);
+    let x = Tensor::from_f32(&[rows.len(), 1], &rows).unwrap();
+    let expected = InferenceSession::builder()
+        .model_graph(graph.clone(), Default::default())
+        .option("opset_conversion", "off")
+        .build()
+        .unwrap()
+        .run(&[("x", &x)])
+        .unwrap();
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        compiled_qnn_backend(session.graph().nodes().values().next().unwrap()),
+        Some(backend)
+    );
+    let actual = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(actual[0].as_bytes(), expected[0].as_bytes());
+    assert_eq!(actual[1].shape, expected[1].shape);
+    for (got, want) in actual[1]
+        .to_vec_f32()
+        .into_iter()
+        .zip(expected[1].to_vec_f32())
+    {
+        assert!((got - want).abs() <= 1e-6, "probability {got} != {want}");
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_svm_rbf_support_votes_use_centered_distances_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let labels = [i64::MAX, i64::MIN + 1];
+    for (dtype, bytes) in [
+        (
+            DataType::Int32,
+            [16_777_217i32, 16_777_218].map(i32::to_le_bytes).concat(),
+        ),
+        (
+            DataType::Float64,
+            [16_777_217.0f64, 16_777_218.0]
+                .map(f64::to_le_bytes)
+                .concat(),
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = add_val(&mut graph, "x", dtype, &[2, 1]);
+        let y = add_val(&mut graph, "labels", DataType::Int64, &[2]);
+        let z = add_val(&mut graph, "scores", DataType::Float32, &[2, 2]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y, z]);
+        let mut node = Node::new(NodeId(0), "SVMClassifier", vec![Some(x)], vec![y, z]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes.extend([
+            ("classlabels_ints".into(), Attribute::Ints(labels.to_vec())),
+            ("vectors_per_class".into(), Attribute::Ints(vec![1, 1])),
+            (
+                "support_vectors".into(),
+                Attribute::Floats(vec![16_777_216.0; 2]),
+            ),
+            ("coefficients".into(), Attribute::Floats(vec![1.0, 0.0])),
+            ("rho".into(), Attribute::Floats(vec![-0.75])),
+            ("kernel_type".into(), Attribute::String("RBF".into())),
+            (
+                "kernel_params".into(),
+                Attribute::Floats(vec![0.5, 0.0, 0.0]),
+            ),
+        ]);
+        graph.insert_node(node);
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        assert_eq!(
+            compiled_qnn_backend(session.graph().nodes().values().next().unwrap()),
+            Some(backend)
+        );
+        let input = Tensor::from_raw(dtype, vec![2, 1], &bytes).unwrap();
+        let result = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(result[0].as_bytes(), labels.map(i64::to_le_bytes).concat());
+        let far_margin = ((-2.0f64).exp() as f32) - 0.75;
+        for (got, expected) in
+            result[1]
+                .to_vec_f32()
+                .into_iter()
+                .zip([-0.25, 0.25, -far_margin, far_margin])
+        {
+            assert!((got - expected).abs() < 1e-6, "{got} != {expected}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_regression_preserves_wide_numeric_features_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let wide_key = (1_i64 << 60) + (1_i64 << 36) + 1;
+    let huge = 2.0f64.powi(200);
+    for (dtype, bytes, weights, expected) in [
+        (
+            DataType::Int64,
+            wide_key.to_le_bytes().to_vec(),
+            vec![2.0f32.powi(-60)],
+            1.0f32.next_up(),
+        ),
+        (
+            DataType::Float64,
+            [huge, huge, 1.0].map(f64::to_le_bytes).concat(),
+            vec![1.0, -1.0, 1.0],
+            1.0,
+        ),
+    ] {
+        let shape = [1, weights.len()];
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 1);
+        let x = add_val(&mut graph, "x", dtype, &shape);
+        let y = add_val(&mut graph, "y", DataType::Float32, &[1, 1]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "LinearRegressor", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes
+            .insert("coefficients".into(), Attribute::Floats(weights));
+        graph.insert_node(node);
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        assert_eq!(
+            compiled_qnn_backend(session.graph().nodes().values().next().unwrap()),
+            Some(backend)
+        );
+        let input = Tensor::from_raw(dtype, shape.to_vec(), &bytes).unwrap();
+        let output = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(output[0].as_bytes(), expected.to_le_bytes(), "{dtype:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_float64_svm_rbf_uses_wide_distances_before_the_one_class_threshold() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = add_val(&mut graph, "x", DataType::Float64, &[3, 1]);
+    let y = add_val(&mut graph, "y", DataType::Float32, &[3, 1]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "SVMRegressor", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes.extend([
+        ("coefficients".into(), Attribute::Floats(vec![1.0])),
+        (
+            "support_vectors".into(),
+            Attribute::Floats(vec![16_777_216.0]),
+        ),
+        ("n_supports".into(), Attribute::Int(1)),
+        ("kernel_type".into(), Attribute::String("RBF".into())),
+        (
+            "kernel_params".into(),
+            Attribute::Floats(vec![0.5, 0.0, 0.0]),
+        ),
+        ("rho".into(), Attribute::Floats(vec![-0.75])),
+        ("one_class".into(), Attribute::Int(1)),
+    ]);
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        compiled_qnn_backend(session.graph().nodes().values().next().unwrap()),
+        Some(backend)
+    );
+    let input = Tensor::from_raw(
+        DataType::Float64,
+        vec![3, 1],
+        &[16_777_217.0f64, 16_777_216.0, 16_777_218.0]
+            .map(f64::to_le_bytes)
+            .concat(),
+    )
+    .unwrap();
+    let outputs = session.run(&[("x", &input)]).unwrap();
+    assert_eq!(outputs[0].to_vec_f32(), [-1.0, 1.0, -1.0]);
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_float64_probit_preserves_center_and_tails_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let probabilities = [1.0e-20f64, 0.5f64.next_down(), 0.5, 1.0f64.next_down()];
+    let shape = [probabilities.len(), 1];
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = add_val(&mut graph, "x", DataType::Float64, &shape);
+    let y = add_val(&mut graph, "y", DataType::Float32, &shape);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "LinearRegressor", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes.extend([
+        ("coefficients".into(), Attribute::Floats(vec![1.0])),
+        ("post_transform".into(), Attribute::String("PROBIT".into())),
+    ]);
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        compiled_qnn_backend(session.graph().nodes().values().next().unwrap()),
+        Some(backend)
+    );
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        shape.to_vec(),
+        &probabilities.map(f64::to_le_bytes).concat(),
+    )
+    .unwrap();
+    let outputs = session.run(&[("x", &x)]).unwrap();
+    let actual = outputs[0].to_vec_f32();
+    assert!(actual[1] < 0.0 && actual[3].is_finite());
+    for (got, probability) in actual.into_iter().zip(probabilities) {
+        let expected = nxrt_ep_ops::score_transform::probit(probability) as f32;
+        assert!(
+            (got - expected).abs() <= 2e-6 * expected.abs(),
+            "{got} != {expected}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_float64_preprocessing_runs_without_host_fallback_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let shape = [3, 2];
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = add_val(&mut graph, "x", DataType::Float64, &shape);
+    graph.set_inputs(vec![x]);
+    let mut outputs = Vec::new();
+    for (index, (op, dtype, attrs)) in [
+        (
+            "Binarizer",
+            DataType::Float64,
+            vec![("threshold", Attribute::Float(1.0))],
+        ),
+        (
+            "Imputer",
+            DataType::Float64,
+            vec![
+                ("replaced_value_float", Attribute::Float(f32::NAN)),
+                ("imputed_value_floats", Attribute::Floats(vec![3.0])),
+            ],
+        ),
+        (
+            "Scaler",
+            DataType::Float32,
+            vec![
+                ("offset", Attribute::Floats(vec![1.0])),
+                ("scale", Attribute::Floats(vec![0.5])),
+            ],
+        ),
+        (
+            "Normalizer",
+            DataType::Float32,
+            vec![("norm", Attribute::String("MAX".into()))],
+        ),
+        (
+            "Normalizer",
+            DataType::Float32,
+            vec![("norm", Attribute::String("L2".into()))],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = add_val(&mut graph, &format!("y{index}"), dtype, &shape);
+        outputs.push(y);
+        let mut node = Node::new(NodeId(index as u32), op, vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes
+            .extend(attrs.into_iter().map(|(key, attr)| (key.into(), attr)));
+        graph.insert_node(node);
+    }
+    graph.set_outputs(outputs);
+    let huge = 2.0f64.powi(200);
+    let input = Tensor::from_raw(
+        DataType::Float64,
+        shape.to_vec(),
+        &[1.0, 1.0f64.next_up(), f64::NAN, -0.0, huge, -2.0 * huge]
+            .map(f64::to_le_bytes)
+            .concat(),
+    )
+    .unwrap();
+    let expected = InferenceSession::builder()
+        .model_graph(graph.clone(), Default::default())
+        .option("opset_conversion", "off")
+        .build()
+        .unwrap()
+        .run(&[("x", &input)])
+        .unwrap();
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut actual = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(actual.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(actual.execution_provider_fallback_report().is_none());
+    assert!(!actual.graph().nodes().is_empty());
+    for node in actual.graph().nodes().values() {
+        assert_eq!(compiled_qnn_backend(node), Some(backend));
+    }
+    let actual = actual.run(&[("x", &input)]).unwrap();
+    assert_eq!(actual.len(), expected.len());
+    for (got, want) in actual.iter().zip(&expected) {
+        assert_eq!(got.dtype, want.dtype);
+        assert_eq!(got.shape, want.shape);
+        if want.dtype == DataType::Float64 {
+            assert_eq!(got.as_bytes(), want.as_bytes());
+        } else {
+            for (got, want) in got.to_vec_f32().into_iter().zip(want.to_vec_f32()) {
+                assert!(
+                    got.to_bits() == want.to_bits()
+                        || (got.is_nan() && want.is_nan())
+                        || (want.is_finite()
+                            && want != 0.0
+                            && (got - want).abs() <= 2e-6 * want.abs()),
+                    "{got} != {want}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_linear_regressor_converts_and_runs_without_host_fallback_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let input = add_val(&mut graph, "x", DataType::Int32, &[2]);
+    let output = add_val(&mut graph, "y", DataType::Float32, &[1, 2]);
+    graph.set_inputs(vec![input]);
+    graph.set_outputs(vec![output]);
+    let mut node = Node::new(
+        NodeId(0),
+        "LinearRegressor",
+        vec![Some(input)],
+        vec![output],
+    );
+    node.set_domain("ai.onnx.ml");
+    for (name, value) in [
+        ("coefficients", Attribute::Floats(vec![1.0, -1.0, 0.0, 0.0])),
+        ("intercepts", Attribute::Floats(vec![0.25, 0.0])),
+        ("targets", Attribute::Int(2)),
+        ("post_transform", Attribute::String("SOFTMAX".into())),
+    ] {
+        node.attributes.insert(name.into(), value);
+    }
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    let nodes = session.graph().nodes();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        compiled_qnn_backend(nodes.values().next().unwrap()),
+        Some(backend)
+    );
+    // Both integers are exact in Float32, but rounding them to FP16 changes their difference.
+    let bytes = [2049i32, 2048].map(i32::to_le_bytes).concat();
+    let input = Tensor::from_raw(DataType::Int32, vec![2], &bytes).unwrap();
+    let output = session.run(&[("x", &input)]).unwrap();
+    assert_eq!(output[0].shape, [1, 2]);
+    let scores = output[0].to_vec_f32();
+    let expected = 1.0 / (1.0 + (-1.25f32).exp());
+    assert!((scores[0] - expected).abs() < 1e-5, "{scores:?}");
+    assert!((scores[0] + scores[1] - 1.0).abs() < 1e-5, "{scores:?}");
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_svm_rbf_converts_and_runs_without_host_fallback_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let x = add_val(&mut graph, "x", DataType::Float32, &[2, 2]);
+    let y = add_val(&mut graph, "y", DataType::Float32, &[2, 1]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "SVMRegressor", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    for (name, value) in [
+        ("coefficients", Attribute::Floats(vec![1.0, -0.5])),
+        ("rho", Attribute::Floats(vec![0.125])),
+        (
+            "support_vectors",
+            Attribute::Floats(vec![8192.0, 8192.0, 8194.0, 8192.0]),
+        ),
+        ("n_supports", Attribute::Int(2)),
+        ("kernel_type", Attribute::String("RBF".into())),
+        ("kernel_params", Attribute::Floats(vec![0.5, 0.0, 0.0])),
+    ] {
+        node.attributes.insert(name.into(), value);
+    }
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    let nodes = session.graph().nodes();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        compiled_qnn_backend(nodes.values().next().unwrap()),
+        Some(backend)
+    );
+    let x = Tensor::from_f32(&[2, 2], &[8193.0, 8192.0, 8192.0, 8192.0]).unwrap();
+    let output = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(output[0].shape, [2, 1]);
+    let expected = [0.5 * (-0.5f32).exp() + 0.125, 1.125 - 0.5 * (-2.0f32).exp()];
+    for (actual, expected) in output[0].to_vec_f32().into_iter().zip(expected) {
+        assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_label_encoder_matches_canonical_float_keys_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let keys32 = [1.0f32, 1.0f32.next_up(), f32::NAN, f32::NEG_INFINITY];
+    let keys64 = [1.0f64, 1.0f64.next_up(), f64::NAN, f64::NEG_INFINITY];
+    for (key_dtype, keys, input, value_dtype, values, fallback) in [
+        (
+            DataType::Float32,
+            keys32.map(f32::to_le_bytes).concat(),
+            [
+                keys32[0],
+                keys32[1],
+                f32::from_bits(1),
+                f32::from_bits(0xffc0_0042),
+                keys32[3],
+                -0.0,
+            ]
+            .map(f32::to_le_bytes)
+            .concat(),
+            DataType::Int16,
+            [1i16, -4, i16::MIN, i16::MAX]
+                .map(i16::to_le_bytes)
+                .concat(),
+            (-31i16).to_le_bytes().to_vec(),
+        ),
+        (
+            DataType::Float64,
+            keys64.map(f64::to_le_bytes).concat(),
+            [
+                keys64[0],
+                keys64[1],
+                f64::from_bits(1),
+                f64::from_bits(0xfff8_0000_0000_0042),
+                keys64[3],
+                -0.0,
+            ]
+            .map(f64::to_le_bytes)
+            .concat(),
+            DataType::Float64,
+            [
+                -0.0f64,
+                1.0f64.next_up(),
+                f64::from_bits(0x7ff8_0000_0000_0042),
+                f64::MAX,
+            ]
+            .map(f64::to_le_bytes)
+            .concat(),
+            1u64.to_le_bytes().to_vec(),
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("ai.onnx.ml", 4);
+        let x = add_val(&mut graph, "x", key_dtype, &[6]);
+        let y = add_val(&mut graph, "y", value_dtype, &[6]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        let labels: Vec<_> = values.chunks_exact(value_dtype.byte_size()).collect();
+        let expected = [
+            labels[0], labels[1], &fallback, labels[2], labels[3], &fallback,
+        ]
+        .concat();
+        for (attr, dtype, dims, bytes) in [
+            ("keys_tensor", key_dtype, vec![4], keys),
+            ("values_tensor", value_dtype, vec![4], values),
+            ("default_tensor", value_dtype, vec![1], fallback),
+        ] {
+            node.attributes.insert(
+                attr.into(),
+                Attribute::Tensor(TensorData::from_raw(dtype, dims, bytes)),
+            );
+        }
+        graph.insert_node(node);
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        let x = Tensor::from_raw(key_dtype, vec![6], &input).unwrap();
+        let output = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(output[0].as_bytes(), expected);
+    }
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
+fn ml_label_encoder_converts_exact_int64_on_adreno() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 2);
+    let x = add_val(&mut graph, "x", DataType::Int64, &[2, 2]);
+    let y = add_val(&mut graph, "y", DataType::Int64, &[2, 2]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    node.attributes.insert(
+        "keys_int64s".into(),
+        Attribute::Ints(vec![0, 1 << 32, i64::MAX]),
+    );
+    node.attributes.insert(
+        "values_int64s".into(),
+        Attribute::Ints(vec![i64::MAX, i64::MAX - 1, i64::MIN + 7]),
+    );
+    node.attributes
+        .insert("default_int64".into(), Attribute::Int(i64::MIN));
+    graph.insert_node(node);
+    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+    let backend = config.backend;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let nodes = session.graph().nodes();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        compiled_qnn_backend(nodes.values().next().unwrap()),
+        Some(backend)
+    );
+    let x = Tensor::from_raw(
+        DataType::Int64,
+        vec![2, 2],
+        &[0, 1 << 32, i64::MAX, -(1 << 32)]
+            .map(i64::to_le_bytes)
+            .concat(),
+    )
+    .unwrap();
+    let output = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(
+        output[0].as_bytes(),
+        [i64::MAX, i64::MAX - 1, i64::MIN + 7, i64::MIN]
+            .map(i64::to_le_bytes)
+            .concat()
+    );
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and both HTP and Adreno GPU hardware"]
+fn ml_label_encoder_converts_and_runs_exact_int32_without_host_fallback() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("ai.onnx.ml", 4);
+    let x = add_val(&mut graph, "x", DataType::Int32, &[1, 4]);
+    let y = add_val(&mut graph, "y", DataType::Int32, &[1, 4]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "LabelEncoder", vec![Some(x)], vec![y]);
+    node.set_domain("ai.onnx.ml");
+    let bytes = |values: &[i32]| {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    for (name, values) in [
+        ("keys_tensor", &[16_777_217, i32::MIN][..]),
+        ("values_tensor", &[i32::MAX, i32::MIN + 7][..]),
+        ("default_tensor", &[-19][..]),
+    ] {
+        node.attributes.insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Int32,
+                vec![values.len()],
+                bytes(values),
+            )),
+        );
+    }
+    graph.insert_node(node);
+    let input = Tensor::from_raw(
+        DataType::Int32,
+        vec![1, 4],
+        &bytes(&[16_777_216, 16_777_217, i32::MIN, 0]),
+    )
+    .unwrap();
+    for config in [QnnConfig::htp(), QnnConfig::gpu()] {
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(
+                config.with_library_dir(qnn_lib_dir()),
+            )))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap_or_else(|error| {
+                panic!("{backend:?} could not build converted LabelEncoder: {error}")
+            });
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].as_bytes(),
+            bytes(&[-19, i32::MAX, i32::MIN + 7, -19])
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires Qualcomm QAIRT libraries and both HTP and Adreno GPU hardware"]
 fn legacy_add_converts_and_runs_without_host_fallback() {
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};

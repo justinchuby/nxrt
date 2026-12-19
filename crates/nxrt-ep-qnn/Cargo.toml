@@ -12,6 +12,7 @@ categories = ["science", "hardware-support"]
 nxrt-qnn-sys = { workspace = true }
 nxrt-ir = { workspace = true }
 nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.8", default-features = false }
+nxrt-ep-ops = { workspace = true }
 nxrt-cost-model = { workspace = true }
 nxrt-memory-api = { workspace = true }
 nxrt-optimizer = { workspace = true }

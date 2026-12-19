@@ -12,9 +12,9 @@ use nxrt_ir::{
 };
 
 use crate::{
-    add, fp32_pair,
+    fp32_pair,
     hip::{HipKernel, overlaps, ptr_arg},
-    rms_norm,
+    pointwise, rms_norm,
 };
 
 const DOMAIN: &str = "pkg.nxrt._private.amdgpu";
@@ -90,8 +90,10 @@ impl OptimizationPass for Fuse {
                     .producer()
                     .expect("pattern RMS producer"),
             );
-            if add::check_operator(add, graph.effective_opset(add).unwrap_or(0)).is_err()
-                || !observed(graph, outputs[0], Some(norm.id()))
+            if !matches!(
+                pointwise::Op::parse(add, graph.effective_opset(add).unwrap_or(0)),
+                Ok(pointwise::Op::Add)
+            ) || !observed(graph, outputs[0], Some(norm.id()))
                 || !observed(graph, outputs[1], None)
             {
                 continue;

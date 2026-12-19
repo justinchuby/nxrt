@@ -582,6 +582,7 @@ impl Executor {
         // Sequence values and their zero-copy element-backed tensors are equally
         // run-scoped (element Arcs from a prior run must not leak in).
         self.sequences.clear();
+        self.map_sequences.clear();
         self.optionals.clear();
         self.seq_elem_values.clear();
         self.string_values.clear();
@@ -594,7 +595,9 @@ impl Executor {
         value: ValueId,
         external: &ExternalBindings<'_>,
     ) -> bool {
-        self.supplied_host_inputs.contains(value) || external.inputs.contains_key(&value)
+        self.supplied_host_inputs.contains(value)
+            || external.inputs.contains_key(&value)
+            || external.map_input(value).is_some()
     }
 
     pub(super) fn validate_required_inputs<I>(
@@ -602,8 +605,9 @@ impl Executor {
         inputs: &[(&str, I)],
         external: &ExternalBindings<'_>,
     ) -> Result<()> {
-        self.supplied_host_inputs
-            .validate(inputs, |value| external.inputs.contains_key(&value))?;
+        self.supplied_host_inputs.validate(inputs, |value| {
+            external.inputs.contains_key(&value) || external.map_input(value).is_some()
+        })?;
 
         // Every required input must be supplied.
         for &vid in &self.required_inputs {
@@ -615,6 +619,14 @@ impl Executor {
                     .name
                     .clone()
                     .unwrap_or_else(|| format!("value#{}", vid.0));
+                if self.map_values.contains(&vid) {
+                    return Err(RuntimeError::SequenceOp {
+                        op: "<graph input>".into(),
+                        reason: format!(
+                            "map input '{name}' is missing; supply it via run_outputs_with_maps"
+                        ),
+                    });
+                }
                 return Err(RuntimeError::InputNotFound { name });
             }
         }
@@ -1440,7 +1452,21 @@ impl Executor {
                 results.push(None);
                 continue;
             }
+            if self.map_values.contains(&vid) {
+                let map = external.map_input(vid).cloned().ok_or_else(|| {
+                    RuntimeError::Internal(format!(
+                        "map graph output value#{} has no live runtime value",
+                        vid.0
+                    ))
+                })?;
+                results.push(Some(SessionOutput::Map(map)));
+                continue;
+            }
             if self.sequence_values.contains(&vid) {
+                if let Some(maps) = self.map_sequences.remove(&vid) {
+                    results.push(Some(SessionOutput::MapSequence(maps)));
+                    continue;
+                }
                 let sequence = self.sequences.get(&vid).cloned().ok_or_else(|| {
                     RuntimeError::Internal(format!(
                         "sequence graph output value#{} has no live runtime value",

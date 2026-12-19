@@ -1,7 +1,7 @@
 //! Native host-only execution for kernels consuming managed string tensors.
 
 use super::*;
-use nxrt_ep_api::{HostKernelData, HostKernelInput, HostStringInput};
+use nxrt_ep_api::{HostKernelData, HostKernelInput, HostKernelOutput, HostStringInput};
 use nxrt_ir::{checked_expected_bytes, compute_contiguous_strides};
 
 use super::geometry::{gather_view, view_bounds};
@@ -96,7 +96,7 @@ impl Executor {
         let string_values = &self.string_values;
         let string_initializers = &self.string_initializers;
         let graph = &self.graph;
-        let bool_inputs = plan
+        let raw_inputs = plan
             .inputs
             .iter()
             .enumerate()
@@ -107,11 +107,11 @@ impl Executor {
                 let shape = &input_shapes[index];
                 match plan.input_dtypes[index] {
                     DataType::String => Ok(None),
-                    DataType::Bool => self
-                        .host_bool_bytes(value, shape, external)
+                    dtype if dtype.byte_size() != 0 => self
+                        .managed_host_input_bytes(value, shape, dtype, external)
                         .map(Some),
                     dtype => Err(EpError::KernelFailed(format!(
-                        "{op}: managed host input {index} has unsupported dtype {dtype:?}; expected tensor(string) or tensor(bool)"
+                        "{op}: managed host input {index} has unsupported dtype {dtype:?}; supply strings or a fixed-width tensor"
                     ))
                     .into()),
                 }
@@ -122,8 +122,9 @@ impl Executor {
             .iter()
             .enumerate()
             .map(|(index, slot)| {
-                if let Some(bytes) = &bool_inputs[index] {
-                    return Ok(HostKernelInput::Bool {
+                if let Some(bytes) = &raw_inputs[index] {
+                    return Ok(HostKernelInput::Raw {
+                        dtype: plan.input_dtypes[index],
                         shape: &input_shapes[index],
                         bytes,
                     });
@@ -183,82 +184,89 @@ impl Executor {
             .copied()
             .collect::<smallvec::SmallVec<[_; 2]>>();
         for (value, output) in slots.into_iter().zip(outputs) {
-            let dtype = match &output.data {
-                HostKernelData::Strings(_) => DataType::String,
-                HostKernelData::Raw { dtype, .. } if *dtype != DataType::String => *dtype,
-                HostKernelData::Raw { .. } => {
-                    return Err(fail("kernel returned raw bytes for tensor(string)").into());
-                }
-            };
-            let declared = self.value_dtypes[&value];
-            if declared != dtype {
-                return Err(EpError::KernelFailed(format!(
-                    "{op}: output value#{} is {dtype:?}, but the graph declares {declared:?}",
-                    value.0
-                ))
-                .into());
+            self.store_managed_host_output(&op, value, output, resolved, external)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn store_managed_host_output(
+        &mut self,
+        op: &str,
+        value: ValueId,
+        output: HostKernelOutput,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
+        external: &ExternalBindings<'_>,
+    ) -> Result<()> {
+        let fail = |detail| EpError::KernelFailed(format!("{op}: {detail}"));
+        let dtype = match &output.data {
+            HostKernelData::Strings(_) => DataType::String,
+            HostKernelData::Raw { dtype, .. } if *dtype != DataType::String => *dtype,
+            HostKernelData::Raw { .. } => {
+                return Err(fail("kernel returned raw bytes for tensor(string)").into());
             }
-            if let Some(shape) = self.value_shapes.get(&value).and_then(Option::as_ref)
-                && (shape.len() != output.shape.len()
-                    || shape.iter().zip(&output.shape).any(
-                        |(dim, actual)| matches!(dim, Dim::Static(declared) if declared != actual),
-                    ))
-            {
-                return Err(EpError::KernelFailed(format!(
-                    "{op}: output value#{} has shape {:?}, but the graph declares {shape:?}",
-                    value.0, output.shape
+        };
+        let declared = self.value_dtypes[&value];
+        if declared != dtype {
+            return Err(EpError::KernelFailed(format!(
+                "{op}: output value#{} is {dtype:?}, but the graph declares {declared:?}",
+                value.0
+            ))
+            .into());
+        }
+        if let Some(shape) = self.value_shapes.get(&value).and_then(Option::as_ref)
+            && (shape.len() != output.shape.len()
+                || shape.iter().zip(&output.shape).any(
+                    |(dim, actual)| matches!(dim, Dim::Static(declared) if declared != actual),
                 ))
-                .into());
+        {
+            return Err(EpError::KernelFailed(format!(
+                "{op}: output value#{} has shape {:?}, but the graph declares {shape:?}",
+                value.0, output.shape
+            ))
+            .into());
+        }
+        match output.data {
+            HostKernelData::Strings(strings) => {
+                if external.outputs.contains_key(&value) {
+                    return Err(fail("tensor(string) cannot bind a raw external output; use the returned host tensor").into());
+                }
+                let tensor = Tensor::from_strings(output.shape, strings)?;
+                resolved.insert(value, tensor.shape.clone());
+                self.string_values.insert(value, tensor);
             }
-            match output.data {
-                HostKernelData::Strings(strings) => {
-                    if external.outputs.contains_key(&value) {
-                        return Err(fail("tensor(string) cannot bind a raw external output; use the returned host tensor").into());
-                    }
-                    let tensor = Tensor::from_strings(output.shape, strings)?;
-                    resolved.insert(value, tensor.shape.clone());
-                    self.string_values.insert(value, tensor);
+            HostKernelData::Raw { bytes, .. } => {
+                if checked_expected_bytes(dtype, &output.shape) != Some(bytes.len()) {
+                    return Err(fail("native host kernel returned a byte count incompatible with its dtype and shape").into());
                 }
-                HostKernelData::Raw { bytes, .. } => {
-                    if checked_expected_bytes(dtype, &output.shape) != Some(bytes.len()) {
-                        return Err(fail("native host kernel returned a byte count incompatible with its dtype and shape").into());
-                    }
-                    self.store_output_bytes(
-                        value,
-                        dtype,
-                        output.shape,
-                        &bytes,
-                        resolved,
-                        external,
-                    )?;
-                }
+                self.store_output_bytes(value, dtype, output.shape, &bytes, resolved, external)?;
             }
         }
         Ok(())
     }
 
-    fn host_bool_bytes(
+    pub(super) fn managed_host_input_bytes(
         &self,
         value: ValueId,
         shape: &[usize],
+        dtype: DataType,
         external: &ExternalBindings<'_>,
     ) -> Result<Vec<u8>> {
         let Some(binding) = external.inputs.get(&value) else {
-            return self.contiguous_bytes(value, shape, DataType::Bool);
+            return self.contiguous_bytes(value, shape, dtype);
         };
         let strides = match binding.strides.as_deref() {
             Some(strides) => strides.to_vec(),
             None => compute_contiguous_strides(shape)?,
         };
-        view_bounds(shape, &strides, 0, DataType::Bool, binding.len).map_err(|cause| {
+        view_bounds(shape, &strides, 0, dtype, binding.len).map_err(|cause| {
             RuntimeError::Internal(format!(
-                "managed host BOOL input value#{} cannot read shape {shape:?} from its external binding: {cause}; bind storage that covers the input layout",
+                "managed host {dtype:?} input value#{} cannot read shape {shape:?} from its external binding: {cause}; bind storage that covers the input layout",
                 value.0
             ))
         })?;
         let buffer = binding.readable_buffer()?;
         let mut bytes = vec![0; buffer.len()];
         self.ep.copy_to_host(&buffer, &mut bytes)?;
-        Ok(gather_view(&bytes, shape, &strides, 0, 1))
+        Ok(gather_view(&bytes, shape, &strides, 0, dtype.byte_size()))
     }
 }

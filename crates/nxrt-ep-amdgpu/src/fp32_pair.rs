@@ -17,25 +17,6 @@ pub(crate) fn check_inputs(
     dtypes: &[DataType],
     layouts: &[TensorLayout],
 ) -> Result<()> {
-    check_inputs_with(op, shapes, dtypes, layouts, false)
-}
-
-pub(crate) fn check_add_inputs(
-    op: &str,
-    shapes: &[Shape],
-    dtypes: &[DataType],
-    layouts: &[TensorLayout],
-) -> Result<()> {
-    check_inputs_with(op, shapes, dtypes, layouts, true)
-}
-
-fn check_inputs_with(
-    op: &str,
-    shapes: &[Shape],
-    dtypes: &[DataType],
-    layouts: &[TensorLayout],
-    allow_trailing_vector: bool,
-) -> Result<()> {
     let ([lhs, rhs], [lhs_layout, rhs_layout]) = (shapes, layouts) else {
         return Err(unsupported(
             op,
@@ -48,70 +29,30 @@ fn check_inputs_with(
             format!("input types {dtypes:?} are unsupported; bind two FP32 inputs"),
         ));
     }
-    let mode = if allow_trailing_vector {
-        PairMode::for_add(lhs, rhs)
-    } else {
-        Some(PairMode::Equal)
-    };
-    let result = mode
-        .and_then(|mode| mode.output_shape(lhs, rhs))
-        .ok_or_else(|| {
-            let expected = if allow_trailing_vector {
-                "equal non-scalar shapes or one trailing-axis vector with a matching extent"
-            } else {
-                "equal non-scalar shapes"
-            };
-            unsupported(
-                op,
-                format!("cannot bind input shapes {lhs:?} and {rhs:?}; use {expected}"),
-            )
-        })?;
-    if [(lhs, lhs_layout), (rhs, rhs_layout)]
-        .iter()
-        .any(|(shape, layout)| {
-            layout.strides.is_some()
-                && !nxrt_ir::as_static_shape(shape)
-                    .as_ref()
-                    .is_some_and(|shape| layout.is_contiguous(shape))
-        })
-    {
+    if lhs.is_empty() || lhs != rhs {
+        return Err(unsupported(
+            op,
+            format!(
+                "input shapes {lhs:?} and {rhs:?} must have equal, known nonzero rank and identical extents or symbols; use another provider for broadcasting"
+            ),
+        ));
+    }
+    let concrete = nxrt_ir::as_static_shape(lhs);
+    if [lhs_layout, rhs_layout].iter().any(|layout| {
+        layout.strides.is_some()
+            && !concrete
+                .as_ref()
+                .is_some_and(|shape| layout.is_contiguous(shape))
+    }) {
         return Err(unsupported(
             op,
             "materialize noncontiguous inputs before binding",
         ));
     }
-    if let Some(shape) = nxrt_ir::as_static_shape(result) {
+    if let Some(shape) = concrete {
         geometry(op, &shape)?;
     }
     Ok(())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PairMode {
-    Equal,
-    LeftVector,
-    RightVector,
-}
-
-impl PairMode {
-    pub(crate) fn for_add<T: PartialEq>(lhs: &[T], rhs: &[T]) -> Option<Self> {
-        [Self::Equal, Self::LeftVector, Self::RightVector]
-            .into_iter()
-            .find(|mode| mode.output_shape(lhs, rhs).is_some())
-    }
-
-    fn output_shape<'a, T: PartialEq>(self, lhs: &'a [T], rhs: &'a [T]) -> Option<&'a [T]> {
-        match self {
-            Self::Equal if !lhs.is_empty() && lhs == rhs => Some(lhs),
-            Self::LeftVector if lhs.len() == 1 && rhs.len() > 1 && lhs.last() == rhs.last() => {
-                Some(rhs)
-            }
-            Self::RightVector if rhs.len() == 1 && lhs.len() > 1 && lhs.last() == rhs.last() => {
-                Some(lhs)
-            }
-            _ => None,
-        }
-    }
 }
 
 pub(crate) fn check_values(op: &str, lhs: &Value, rhs: &Value) -> Result<()> {
@@ -146,7 +87,6 @@ pub(crate) struct Fp32Pair {
     pub(crate) op: &'static str,
     pub(crate) kernel: Arc<HipKernel>,
     pub(crate) device: DeviceId,
-    pub(crate) mode: PairMode,
 }
 
 impl Kernel for Fp32Pair {
@@ -165,29 +105,28 @@ impl Kernel for Fp32Pair {
             || !rhs.present
             || lhs.dtype != DataType::Float32
             || rhs.dtype != DataType::Float32
+            || lhs.shape.is_empty()
+            || lhs.shape != rhs.shape
         {
             return Err(unsupported(
                 self.op,
-                format!("bind two present FP32 inputs; got {lhs:?} and {rhs:?}"),
+                format!("bind equal non-scalar FP32 inputs; got {lhs:?} and {rhs:?}"),
             ));
         }
-        let shape = self.mode.output_shape(lhs.shape, rhs.shape).ok_or_else(|| {
-            unsupported(self.op, format!("shapes {:?} and {:?} do not match compiled {:?} operands; rebind compatible FP32 inputs", lhs.shape, rhs.shape, self.mode))
-        })?;
-        geometry(self.op, shape)?;
-        Ok(Some(vec![shape.to_vec()]))
+        geometry(self.op, lhs.shape)?;
+        Ok(Some(vec![lhs.shape.to_vec()]))
     }
 
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
         let ([lhs, rhs], [out]) = (inputs, outputs) else {
             return Err(unsupported(self.op, "bind two inputs and one output"));
         };
-        if self.mode.output_shape(lhs.shape, rhs.shape) != Some(out.shape) {
+        if lhs.shape.is_empty() || lhs.shape != rhs.shape || lhs.shape != out.shape {
             return Err(unsupported(
                 self.op,
                 format!(
-                    "bind input and output shapes for compiled {:?} operands; got {:?}, {:?} and {:?}",
-                    self.mode, lhs.shape, rhs.shape, out.shape
+                    "bind equal non-scalar input and output shapes; got {:?}, {:?} and {:?}",
+                    lhs.shape, rhs.shape, out.shape
                 ),
             ));
         }
@@ -245,27 +184,7 @@ impl Kernel for Fp32Pair {
         ];
         // SAFETY: Tensor geometry, device, and disjointness were checked above;
         // these borrows last through the synchronized launch.
-        unsafe {
-            if self.mode == PairMode::Equal {
-                self.kernel.launch(blocks, THREADS, &mut args)
-            } else {
-                let mut width = *out.shape.last().expect("non-scalar output") as u64;
-                let mut vector_on_left = i32::from(self.mode == PairMode::LeftVector);
-                let [a, b, y, n] = args;
-                self.kernel.launch(
-                    blocks,
-                    THREADS,
-                    &mut [
-                        a,
-                        b,
-                        y,
-                        n,
-                        ptr_arg(&mut width),
-                        ptr_arg(&mut vector_on_left),
-                    ],
-                )
-            }
-        }
+        unsafe { self.kernel.launch(blocks, THREADS, &mut args) }
     }
 }
 
@@ -275,7 +194,7 @@ mod tests {
     use nxrt_ir::{Dim, SymbolId};
 
     #[test]
-    fn fp32_pair_requires_proven_equal_shapes() {
+    fn residual_add_requires_proven_equal_fp32_shapes() {
         let shape = vec![
             Dim::Symbolic(SymbolId(0)),
             Dim::Symbolic(SymbolId(1)),
@@ -298,39 +217,5 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn add_admits_only_proven_equal_or_trailing_vector_shapes() {
-        let x = vec![
-            Dim::Symbolic(SymbolId(0)),
-            Dim::Symbolic(SymbolId(1)),
-            Dim::Static(19),
-        ];
-        let vector = vec![Dim::Static(19)];
-        let layouts = [TensorLayout::contiguous(), TensorLayout::contiguous()];
-        let fp32 = [DataType::Float32; 2];
-        for (lhs, rhs, mode) in [
-            (&x, &vector, PairMode::RightVector),
-            (&vector, &x, PairMode::LeftVector),
-        ] {
-            assert_eq!(PairMode::for_add(lhs, rhs), Some(mode));
-            assert_eq!(mode.output_shape(lhs, rhs), Some(x.as_slice()));
-            assert!(check_add_inputs("Add", &[lhs.clone(), rhs.clone()], &fp32, &layouts).is_ok());
-        }
-        for bias in [
-            vec![Dim::Static(1)],
-            vec![Dim::Static(1), Dim::Static(19)],
-            vec![Dim::Symbolic(SymbolId(2))],
-            vec![],
-        ] {
-            assert!(check_add_inputs("Add", &[x.clone(), bias], &fp32, &layouts).is_err());
-        }
-        let concrete = [2, 0, 19];
-        assert_eq!(
-            PairMode::RightVector.output_shape(&concrete, &[19]),
-            Some(concrete.as_slice())
-        );
-        assert_eq!(geometry("Add", &concrete).unwrap(), (0, 0));
     }
 }

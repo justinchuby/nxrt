@@ -965,7 +965,33 @@ deprecated `Upsample`/`Scatter`, recurrent defaults, `GridSample` mode names,
 `MeanVarianceNormalization`. Decompositions remain convertible through later
 revisions; their helper nodes use the target import and preserve original output
 identities. The converter runs permissive shape inference before adapters so
-rank/type-dependent rewrites can use inferred facts. Scan opset 8 is rejected
+rank/type-dependent rewrites can use inferred facts. For Float64
+`GroupNormalization`, CPU executes the converted model with `stash_type=11`
+and preserves its original precision. The default `stash_type=1` instead
+normalizes in Float32, then applies scale and bias in Float64. CPU also
+supports Float16 and BFloat16 stashes with rounding between normalization
+stages. Opset 18 uses the input dtype for the stash; upgrading preserves that
+dtype and expands the per-group affine parameters to per-channel parameters.
+CUDA lowers Float32, Float64, Float16, and BFloat16 GroupNormalization with
+these stash precisions. Low-precision statistics round between stages, and
+the affine stage uses the tensor dtype, not the stash dtype.
+ROCm uses the same reduction and affine stages for Float32, Float64, Float16,
+and BFloat16 tensors. Its half and bfloat casts round directly to the target
+format, including values adjacent to a rounding midpoint.
+For bounded static channel counts and known affine shapes, the converter
+shares a constant Gather index table between Scale and Bias; symbolic shapes
+keep the shape-driven expansion. Drift Metal executes low-precision stashes
+with Float16, BFloat16, or Float32 input and applies affine in the input dtype.
+ROCm also lowers Gather for fixed-width 16-, 32-, or 64-bit data, so bounded
+static group expansions can run on device with the following normalization.
+QNN Adreno in user-provided precision mode lowers static Float16 and Float32
+GroupNormalization with FLOAT or FLOAT16 stashes, subject to backend validation.
+It bounds-checks immutable Int64 Gather indices before encoding Int32 indices.
+ANE lowers static FP16 GroupNormalization with FP16 statistics at opset 18–20
+or explicit FLOAT16 stash at opset 21+. For a constant-index Gather that repeats
+each affine value the same number of times in order, ANE emits a reshape and Tile
+instead of binding an integer indices tensor to the device.
+Scan opset 8 is rejected
 because its batch/time ABI differs from opset 9; retain the source or rewrite
 the body explicitly. Legacy Cast string `to` names are translated to the
 integer tensor enum. BatchNormalization and Dropout at opset 6 require
@@ -1005,6 +1031,340 @@ assert!(report.is_success(), "{}", report.diagnostics());
 Native sessions use `opset_conversion=auto` under full optimization: a proven
 upgrade is committed, otherwise the source graph is retained with a diagnostic.
 `opset_conversion=strict` rejects unproven upgrades; `none` disables conversion.
+The standard domain targets 29 and the separately versioned `ai.onnx.ml`
+domain targets 5. Rust callers can choose `OpsetDomain::Ml` with
+`convert_domain`, and Python callers can specify `domain="ai.onnx.ml"`.
+An explicit conversion changes only the selected domain. A legacy
+`LabelEncoder` with implicit string classes is converted to explicit parallel
+key/value attributes. If legacy NaN or signed-zero keys require bitwise
+matching, the converter uses integer keys with a standard ONNX `BitCast` when
+the graph imports standard opset 26 or newer. Legacy tree rewrites
+preserve the order of multiple votes at each leaf. Regressors support `SUM`,
+`MIN`, `MAX`, and `AVERAGE`; averaging divides once by the original tree
+count. Regressor base values and averaging use standard-domain operators
+and require an `ai.onnx` import of at least 13. Multi-target regressors
+with `LOGISTIC` or `SOFTMAX` apply it after aggregation and base values.
+For Float32 score accumulation, legacy `SUM` regressors without base values
+can also convert `PROBIT` and multi-target `SOFTMAX_ZERO` when bounds over the
+leaf votes and Float32 roundoff prove that their score ranges avoid the
+legacy endpoint and near-zero ambiguities. `SOFTMAX_ZERO` additionally needs
+a guaranteed positive unmasked score in every row.
+Multiclass classifiers with multiple observed class IDs become `TreeEnsemble` and
+`ArgMax`, followed by `Gather` for INT64 labels or `LabelEncoder-4` for
+string labels. A nonzero classifier base value is admitted only if it can
+meet at most one nonzero vote per sample, so seeding the sum and adding it
+afterwards give the same result. `LOGISTIC` and `SOFTMAX` transform the scores,
+not the label ranking; they require explicit base values or a guaranteed
+vote for every class. Classifier `SOFTMAX_ZERO` uses `Equal`, `Where`, and
+`Softmax` to exclude exact zeros when the same score-range proof succeeds,
+including any admitted base offsets. It keeps label selection on the
+untransformed scores and does not repeat the tree traversal. Classifier
+`PROBIT` uses the portable arithmetic decomposition when every raw class
+score is provably interior after legacy Float32 rounding. Binary classifiers with two explicit
+labels and only nonnegative votes for class ID 0 expand the single accumulated
+probability `p` to `[1 - p, p]` before choosing a label. Both classifiers
+require a standard import of at least 13. Other binary layouts and
+classifier score profiles that fail validation are not converted.
+String labels require managed Host storage.
+Legacy INT32 and INT64 feature inputs are cast to Float32 before traversal.
+Classifier conversion preserves the legacy Float32 comparison behavior;
+regressor conversion requires every finite split threshold to lie strictly inside
+`(-16777216, 16777216)` so cast rounding cannot change which leaf an integer
+reaches. This cast also requires a standard-domain import of at least 13.
+Float64 regressors without a post-transform retain Float64 thresholds,
+weights, aggregation, and base values before the final Float32 cast.
+`SUM` and `AVERAGE` are supported; `MIN` and `MAX` require a guaranteed vote
+for every target and reject ambiguous legacy weights (such as NaN or negative
+zero). Multi-target legacy `SOFTMAX`, `LOGISTIC`, proven `SOFTMAX_ZERO`,
+and proven `PROBIT` explicitly cast Float64 logits to Float32 before
+the score transform (`PROBIT` also supports one target).
+`LOGISTIC` retains the legacy
+`1 - sigmoid(abs(logit))` rule for negative scores, including zeros caused by
+Float32 rounding. `SOFTMAX_ZERO` requires `SUM` without base values, excludes
+exact zeros, and rejects models whose scores could enter the near-zero interval
+or lack a positive active score. `PROBIT` keeps the legacy Float32
+inverse-erf approximation, including cancellation near the center, and
+requires `SUM` without base values and provably interior probabilities after
+the cast. Other supported transforms with base values require a guaranteed
+vote per target. Float64 legacy classifiers convert when every class score is
+backed by a guaranteed vote or an explicit base value, and partial scores
+are provably exact in both Float32 and Float64. This covers the binary
+one-probability layout without a base value or a transform, and multiclass
+`NONE`, `LOGISTIC`, `SOFTMAX`, `SOFTMAX_ZERO`, and bounded `PROBIT`. The multiclass transforms
+also require a score grid whose spacing cannot turn a strict winner into
+a rounded tie. The conversion retains Float64 feature comparisons and
+selects labels from the exact untransformed scores. Float64 classifier
+`PROBIT` requires interior probabilities on a dyadic grid with at most
+256 steps across `[0, 1]`; conversion checks that the intervals for adjacent
+transformed values cannot overlap with Float32 rounding and an eight-ULP
+allowance on `Log` and `Sqrt`. Ambiguous layouts or finer grids remain at the
+source opset.
+Binary one-margin `LOGISTIC` also converts without base values when both
+legacy evaluators select the same label. The converter emits complementary
+logits and the legacy Float32 sigmoid; the margins must accumulate exactly
+and leave enough separation between the two sigmoid scores. With nonnegative
+weights, every margin must be zero or provably above 0.5, since the evaluators
+otherwise use different label thresholds.
+Binary score expansion uses broadcast `Where` for both layouts, so it does
+not require `Concat`. Native CPU, strict Metal, and the QNN mock cover exact
+label selection for binary and multiclass conversion, including ties and
+Int64 labels. Strict CUDA and ROCm fixtures require their corresponding
+GPU and plugin.
+Generated numeric constants are inline initializers in model graphs; within a
+`FunctionProto` body they become `Constant` nodes because ONNX functions have
+no initializer table.
+Native CPU supports `LabelEncoder` on numeric and managed string tensors and
+`TreeEnsemble-5` with `NONE`, `LOGISTIC`, or `SOFTMAX` post-transform.
+`ZipMap` retains its opset-1 schema at ML import 5. The selected executor
+handles it as a Host container operation: `run_outputs` can return a typed
+sequence of Int64 or String maps to Float32, sharing the key table across
+rows. Its input scores can come from compiled accelerator partitions. QNN
+keeps Host map operators outside its partitions even when tensor CPU fallback
+is disabled; a statically shaped numeric result from `CastMap` or
+`DictVectorizer` can likewise feed a QNN partition. The last column wins
+for duplicate keys. Rust callers can borrow a row without copying its
+storage and feed it to a separately declared map
+input with `run_outputs_with_maps`. Standard ONNX sequence operators do not
+accept sequences of maps. `DictVectorizer` produces a `[1, vocabulary width]`
+tensor in vocabulary order and retains the map's Float32, Float64, Int64, or
+String value type, with the key/value combinations allowed by its schema.
+Repeated vocabulary entries repeat values;
+vocabulary entries with no value are zero, and input keys absent from the
+vocabulary are errors. `CastMap` consumes Int64-keyed Float32 or String maps
+and returns a Float32, Int64, or String tensor with a declared `[width]`
+or legacy `[1, width]` shape. Dense packing
+uses sorted keys; sparse packing uses nonnegative keys as indices up to
+`max_map - 1`. Invalid sparse keys and out-of-range Float32-to-Int64
+conversions are rejected, as are invalid or out-of-range numeric strings.
+CPU, CUDA, and ROCm execute `Binarizer`, `Imputer`, `Normalizer`, and `Scaler` on
+Float32, Float64, Int32, and Int64 tensors. These operators keep their ML
+opset-1 schemas at import 5, so conversion needs no adapter. CPU, CUDA, ROCm,
+and Drift share their attribute and feature-width validation. On little-endian
+systems Drift also handles Float64 `Binarizer` and `Imputer` using two-word
+comparisons, without narrowing features or rewriting untouched values.
+Float64 `Scaler` on Drift uses binary64 subtraction and multiplication
+before the Float32 output cast. Drift also keeps `Normalizer` MAX, L1, and
+L2 norms and quotients in binary64, for widths up to 65,536. L2 rounds each
+square and each addition in input order before computing the binary64 square root.
+CUDA and ROCm share the device kernels, including
+exact integer threshold comparisons and bit-preserving imputation.
+QNN lowers static Int32 `Binarizer` and `Imputer` on HTP and Adreno and
+Int64 on Adreno, subject to backend validation of wide comparisons and
+selection. In user-provided precision mode, Adreno also lowers Float32
+preprocessing and Int32/Int64 `Normalizer` and `Scaler` with a Float32 cast.
+Float64 preprocessing is lowered in user-provided precision mode when
+QAIRT validates the wide operators. `Binarizer` and `Imputer` keep Float64
+input/output; `Scaler` and `Normalizer` compute in Float64 before the
+Float32 output cast. Ordered Float64 L1/L2 normalization admits up to
+512 features.
+ANE's current Float16 graph ABI does not admit these ML schemas' input types.
+CPU and Drift also execute ML opset-1 `ArrayFeatureExtractor` (last-axis,
+zero-based selection) and `FeatureVectorizer` (declared-width concatenation,
+truncation, and zero padding). CPU supports managed string feature extraction
+and Float64 vectorizer input; the Drift paths claim fixed-width numeric
+extraction and Float32, Int32, or little-endian Int64/Float64 vectorization.
+Float64 feature blocks round once to Float32, including at the normal,
+subnormal, and overflow boundaries.
+CUDA and ROCm also execute fixed-width numeric `ArrayFeatureExtractor` with
+device-resident Int64 indices. They preserve the selected bits and read back
+only a scalar validation status for invalid indices.
+QNN lowers `ArrayFeatureExtractor` to Gather with static tensor shapes.
+It proves immutable Int64 indices at compile time. On Adreno in
+user-provided precision mode, it checks runtime indices in Int64, substitutes
+a safe in-range value before narrowing to Int32, and reports invalid indices
+via a device status scalar. QNN accepts Int32 data on both backends and
+Float32/Float64/Int64 on Adreno in user-provided precision mode, subject to backend
+validation of the comparison, Cast, and Gather operations.
+Standard ONNX `Gather` on Adreno uses the same device check for runtime Int64
+indices, but accepts negative indices within the axis extent and wraps them
+before the Gather. `ArrayFeatureExtractor` does not wrap negative indices.
+CUDA and ROCm execute `FeatureVectorizer` on Float32, Float64, Int32, and
+Int64 inputs. As on CPU, each declared `inputdimensions` block is truncated or
+zero-padded independently before concatenation into a Float32 result.
+QNN lowers nonempty static Float32, Float64, Int32, or Int64 blocks on
+Adreno in user-provided precision mode. Inputs cast directly to Float32
+without intermediate rounding, subject to backend validation of the Cast
+dtype.
+Native CPU also executes ML opset-1 `CategoryMapper` in both Int64/String
+directions and `OneHotEncoder` on String, Int32, Int64, Float32, and Float64
+inputs. Numeric `OneHotEncoder` truncates in-range floats to Int64 category
+keys; unknown keys produce all-zero rows or an error when `zeros=0`.
+Drift supports numeric `OneHotEncoder` on Float32, Int32, and little-endian
+Float64 and Int64. CUDA and ROCm support the same numeric dtypes. For
+`zeros=0`, the device backends report unknown categories via a scalar status
+readback, without copying features back to Host. QNN Adreno lowers nonempty
+static Int32, Int64, Float32, or Float64 `OneHotEncoder` in user-provided
+precision mode, subject to backend validation of comparisons and reductions.
+For `zeros=0`, QNN reduces unknown-row flags on device and reads a scalar
+status even if the one-hot result is internal to the partition. Int64
+categories are compared without narrowing. Floating-point comparisons use
+truncation-to-Int64 ranges in the input precision, so nonfinite and
+out-of-range values are unknown. All paths preserve the last duplicate's column
+and leave unreachable categories as zero columns. Both operators retain their
+opset-1 contracts under ML import 5.
+Native CPU executes `LinearRegressor` and `LinearClassifier` under ML import 5.
+They accept rank-one or rank-two Float32, Float64, Int32 and Int64 features and
+return Float32 scores. Float64 regression computes in Float64 before output
+rounding. Classifiers use Float32 projection, support Int64 and String labels,
+and select them from raw scores before post-transform. Drift also accepts
+little-endian Float64 `LinearClassifier` features and rounds them to Float32
+before projection. For `LinearRegressor` and `SVMRegressor`, Drift keeps
+products, ordered sums, bias, and `LINEAR`, `POLY`, `RBF`, or `SIGMOID` support
+responses in Float64 for up to 65,536 features and supports. RBF uses squared
+feature differences; POLY retains the declared degree, including fractional
+values. Drift applies `LOGISTIC`, `SOFTMAX`, `SOFTMAX_ZERO`, and `PROBIT` in
+Float64 before the final Float32 cast, or the one-class SVM threshold before
+narrowing.
+Drift also supports omitted classifier intercepts, resolving the binary
+one- versus two-score layout from the actual feature width.
+The legacy one-margin
+binary layout uses a zero label threshold and complementary scores (or sigmoid
+scores for `LOGISTIC`); native CPU rejects one-margin `PROBIT` rather than
+returning untransformed scores.
+CUDA and ROCm execute `LinearRegressor` on the same numeric input types and
+apply score transforms before writing Float32 output. `SOFTMAX` and
+`SOFTMAX_ZERO` use up to 16 KiB of shared storage per block for a row of
+double-precision scores (at most 2048 targets). Other transforms do not need
+a row workspace.
+CUDA and ROCm also execute `LinearClassifier` with exact Int64 labels and
+Float32 projection on the same feature types. They pick labels from the raw
+scores before post-transform, use the same bound for normalized multiclass
+scores, and keep the legacy single-margin binary score layout. Managed string
+labels require a provider with string support.
+QNN Adreno in user-provided precision mode lowers static Float32, Int32,
+Int64, or Float64 `LinearClassifier` with two to 32 complete score rows and Int64 labels,
+subject to backend validation of Int64 Gather. It chooses the first maximum
+from raw scores before the Float32 post-transform and gathers labels without
+narrowing. The two-label single-margin layout uses a zero label threshold and
+returns complementary margins, or paired sigmoid scores for `LOGISTIC`.
+That layout does not support `PROBIT`. Managed string labels require another provider.
+Under the same device, precision, and dtype constraints, QNN also lowers
+direct (zero-support-vector) `SVMClassifier`. It applies the legacy binary
+threshold to raw scores only when probability attributes are absent, before
+any score transform. Adreno also lowers bounded, uncalibrated `LINEAR`,
+`POLY`, `RBF`, and `SIGMOID` support-vector classifiers when QAIRT validates
+the Float64 operations. Nonlinear functions use the same wide evaluation
+followed by Float32 rounding as the CPU reference.
+Int64 and Float64 features cast directly to Float32, including for RBF
+distances. The input conversion matches the native CPU classifier and
+ONNX Runtime; Float64 regression uses a separate wide path.
+Float32 products are accumulated in support-vector order in Float64; pair
+votes compare the widened margin before it is narrowed to Float32. Calibrated
+binary and small multiclass support-vector models use the same bounded
+coupling iterations as the CPU reference, including row-specific convergence.
+Adreno combines class updates into vector operations without reordering
+the accumulation within a dot product. It admits up to six classes for
+calibration, with a batch limit governed by the unrolled graph budget.
+QNN lowers static `LinearRegressor` and `SVMRegressor` on Adreno in
+user-provided precision mode. Float32, Int32, and Int64 inputs use Float32
+projection and score transforms. Float64 inputs use ordered Float64
+projections, all four SVM support-vector kernels, one-class thresholds,
+and `LOGISTIC`, `SOFTMAX`, `SOFTMAX_ZERO`, or `PROBIT`, within a 512-term
+feature/support/ordered-reduction budget and subject to QAIRT validation.
+Softmax keeps its logits, cutoff, exponential, and ordered denominator in
+Float64, and reports invalid rows as NaNs. Probit retains the Float64
+inverse-normal approximation through the last cast, including the center
+and tails. For the Float32 path,
+support-vector kernels compute each `LINEAR`,
+`POLY`, `RBF`, or `SIGMOID` response before applying its coefficient. RBF
+reduces squared feature differences rather than expanding squared norms.
+HTP and forced FP16 modes are not claimed by this path.
+Native CPU, CUDA, and ROCm `SVMRegressor` cover the same numeric input types, direct linear
+projection, and support vectors with `LINEAR`, `POLY`, `RBF`, or `SIGMOID`
+kernels. Float64 features retain double precision through the margin. A
+one-class model emits `1` for positive margins and `-1` otherwise, without
+applying the score transform. Like the linear operators, it keeps its
+opset-1 schema under ML import 5.
+Native CPU `SVMClassifier` supports Int64 and String labels, direct linear
+models, binary and multiclass support-vector voting, and pairwise probability
+calibration. Votes determine the label before probability calibration and
+score transforms. Without calibration, multiclass output is ordered by
+class pairs; with calibration, it has one column per class. Drift accepts
+Int64 labels and calibrates up to 21 classes on-device within its 2 KiB
+per-row private array budget. It sums Float32 pairwise products in
+support-vector order using binary64 and votes before narrowing the margin.
+Drift rounds little-endian Float64 features to Float32 before all SVM
+classification kernels, including RBF. Thus labels do not change between
+CPU and Drift just because features lie between adjacent Float32 values.
+CUDA and ROCm also support numeric labels,
+direct classifiers, pairwise voting, and probability calibration; support
+responses, votes, and calibration must fit a 16 KiB shared row workspace.
+These paths reject uncalibrated one-margin `PROBIT` rather than returning an
+undefined binary score pair.
+Drift supports numeric label tables with 16-bit integers and 32- or 64-bit
+keys and values. On Metal, Int16 lookup uses packed words without rounding,
+including an odd final element. CUDA and ROCm use the same
+device-side lookup for 16-, 32-, and 64-bit numeric tables. QNN lowers static
+tables with Int32 on both backends, Int16/Int64 on Adreno, and Float32/Float64
+on Adreno in user-provided precision mode, subject to backend validation.
+Above 32 distinct keys it compares keys in a batch and reduces exact Int32
+row indices, with a limit of 1,048,576 input-element/key pairs. Floating-point
+keys use the canonical NaN rule and cannot include zero
+or subnormal values, since device comparisons can flush subnormals. Gather
+uses the original value dtype and preserves its bits. An empty numeric
+dictionary instead broadcasts its default on device, without inspecting keys.
+These execution capabilities are independent of the
+ability to convert the ML opset import.
+ANE lowers bounded, static FP16 `TreeEnsemble-5` forests with multiple trees
+and targets for `SUM`, `MIN`, and `MAX`. It merges roots in their declared
+order. The generic ANE plugin also admits its supported standard FP16 schemas at
+opset 29, including Sigmoid and unit-alpha Swish.
+CUDA, ROCm, and Drift share native FP32 `TreeEnsemble-5` traversal. CUDA and
+ROCm also accept FP16 features and scores, rounding after each tree and
+normalizing in Float64 without rounding exponentials early. They also
+traverse Float64 trees without narrowing features, thresholds,
+membership sets, or scores. Drift uses the same program for Float64 trees,
+comparing packed binary64 features and accumulating scores in binary64.
+The Metal fixture covers membership, missing values, signed-zero ties, and
+Float64-only threshold distinctions without Host fallback.
+Drift and ROCm both support the Float64 `Div` and `Add` emitted for converted
+legacy averages and base values, plus the final Float64-to-Float32 `Cast`.
+Both also support the standard Float32 `Softmax` after that cast for legacy
+`SOFTMAX` regressors. The Float64 average-with-base and legacy softmax graphs
+have opt-in Metal and ROCm plugin hardware fixtures.
+Drift, ANE, and QNN also accept `AVERAGE` when every reachable vote divided
+by the original tree count is exactly representable in the tree dtype.
+They prescale these votes and retain the original accumulation order; other
+native `AVERAGE` profiles require wider intermediates. Drift supports wide
+votes for Float32 trees; Adreno in user-provided precision mode supports
+them for Float16 and Float32 trees. They add each vote in Float64 and round
+the running score to the tree dtype before the next root. Drift uses packed
+binary64 arithmetic and QNN requires QAIRT validation. A converted legacy
+`AVERAGE` instead uses `SUM` followed by `Div`. The Drift Metal and trusted
+ROCm plugin suites cover conversion from a legacy regressor without Host fallback.
+QNN lowers small static `SUM`, `MIN`, and `MAX` forests to feature gathers,
+comparisons, selections, and ordered accumulation. For constant-only forests,
+it accumulates one score row and broadcasts it to the static batch.
+It admits FP16 tree tensors on
+HTP and FP32/FP64 on Adreno in user-provided precision mode, subject to backend
+validation. Adreno validates the FP64
+`Div`, `Add`, and final FP32 `Cast` in a converted legacy average regressor
+without narrowing the intermediates. Mock execution does not establish
+hardware parity. The Adreno fixtures also cover converted Float64 legacy
+`SOFTMAX` and `LOGISTIC` graphs, including the Float32 cast before the
+score transform.
+The tree execution profiles above accept `LOGISTIC` and `SOFTMAX` after
+aggregation. `SOFTMAX` normalizes across targets independently for each sample.
+CPU, CUDA, ROCm, Drift, ANE, and QNN also support `PROBIT` using the portable
+inverse-normal approximation. It returns negative/positive infinity at
+probabilities 0/1 and NaN outside `[0, 1]`. ANE and QNN lower the calculation to
+native arithmetic, comparisons, and selections; their Float16 form keeps small
+nonzero quantiles near probability 0.5. Drift's Float64 path also preserves
+quantiles for probabilities adjacent to 0.5 and in the binary64 tails.
+CPU, CUDA, ROCm, Drift, QNN, and ANE also accept
+native `SOFTMAX_ZERO`. It excludes scores with magnitude at most `1e-7` from
+normalization, returns zero for masked scores in a valid row, and returns NaNs
+when the entire row is masked. QNN explicitly guards invalid rows before
+dispatching Softmax and applies the same cutoff to FP16 scores. Drift and QNN
+retain FP64 logits, normalization, and outputs with ordered binary64 sums.
+
+The device-only ML lookup regressions are
+`label_encoder_ml5_cuda_tensor_values_preserve_exact_bits` in `indexing_gpu`,
+`ml_opset_conversion_routes_label_lookup_to_the_rocm_plugin` in
+`trusted_amdgpu_plugin`, and
+`ml_label_encoder_converts_and_runs_exact_int32_without_host_fallback` in
+`qnn_hardware`. Enable `gpu-tests` for CUDA, or run the ignored ROCm and QNN
+tests on their respective hardware.
 EPContext export retains its existing single-opset policy in automatic mode.
 Rewritten nodes are checked against the selected providers' kernel capability
 and, when needed, their source-graph partition claims before compilation. The

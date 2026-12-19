@@ -159,6 +159,7 @@ mod sample_logits;
 mod sampler;
 #[path = "operators/scatter.rs"]
 mod scatter;
+mod score_shader;
 mod select_shader;
 mod semantic_state;
 #[path = "operators/slice.rs"]
@@ -175,6 +176,8 @@ mod tfidf;
 mod top_k;
 #[path = "operators/transpose.rs"]
 mod transpose;
+#[path = "operators/tree_ensemble.rs"]
+mod tree_ensemble;
 mod trilu_shader;
 mod unary_shader;
 #[path = "operators/unique.rs"]
@@ -1816,6 +1819,17 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
+        if tree_ensemble::matches(node) {
+            if let Err(error) = tree_ensemble::admit(node, opset, shapes, dtypes) {
+                return KernelMatch::unsupported(error.to_string());
+            }
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::Metadata,
+                cost: nxrt_ep_api::Cost::ZERO,
+                required_input_layouts: Some(vec![TensorLayout::contiguous()]),
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
+        }
         if node.is_default_domain() && node.op_type == tfidf::OP {
             if let Err(error) = tfidf::admit(node, opset, shapes, dtypes) {
                 return KernelMatch::unsupported(error.to_string());
@@ -2039,13 +2053,14 @@ impl ExecutionProvider for DriftProvider {
         {
             return contiguous_matmul();
         }
-        let dynamic_support = if bitwise::integer_arithmetic(node, opset).is_some()
-            && dtypes == [DataType::Int64; 2]
+        let dynamic_support = if let [left, right] = dtypes
+            && left == right
+            && bitwise::word_arithmetic(node, opset)
+                .is_some_and(|operation| operation.paired_opcode(*left).is_some())
         {
             Some((
-                shapes.iter().all(|shape| shape.len() <= 4)
-                    && elementwise::supports(2, shapes, &[DataType::Float32; 2]),
-                "ML Drift INT64 arithmetic needs compatible broadcast shapes of rank at most four",
+                bitwise::supports_paired_shapes(shapes),
+                "ML Drift paired-word arithmetic needs compatible broadcast shapes of rank at most four within the GPU word capacity",
             ))
         } else if bitwise::Bitwise::opcode(node, opset).is_some()
             && shapes.iter().flatten().any(|dim| dim.as_static().is_none())
@@ -2054,7 +2069,7 @@ impl ExecutionProvider for DriftProvider {
                 bitwise::Bitwise::supports_shapes(node, opset, shapes, dtypes),
                 "ML Drift bitwise and Mod need supported dtypes and compatible rank at most four",
             ))
-        } else if bitwise::integer_arithmetic(node, opset).is_some()
+        } else if bitwise::word_arithmetic(node, opset).is_some()
             && dtypes == [DataType::Float32; 2]
         {
             Some((
@@ -2144,7 +2159,7 @@ impl ExecutionProvider for DriftProvider {
         } else if node.is_default_domain() && node.op_type == "Gather" {
             Some((
                 GatherShape::admit(node, opset, shapes, dtypes),
-                "ML Drift Gather needs whole-word data and signed integer indices",
+                "ML Drift Gather needs whole-word or little-endian packed byte/halfword data and signed integer indices",
             ))
         } else if node.is_default_domain() && node.op_type == "GatherND" {
             Some((
@@ -2420,7 +2435,7 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
-        if let Some(arithmetic) = bitwise::integer_arithmetic(node, opset) {
+        if let Some(arithmetic) = bitwise::word_arithmetic(node, opset) {
             return Ok(elementwise::prepare_word_arithmetic(
                 Arc::clone(&self.backend),
                 node.op_type.clone(),
@@ -2594,6 +2609,9 @@ impl ExecutionProvider for DriftProvider {
         }
         if label_encoder::matches(node, opset) {
             return label_encoder::prepare(node, opset, Arc::clone(&self.backend));
+        }
+        if tree_ensemble::matches(node) {
+            return tree_ensemble::prepare(node, opset, Arc::clone(&self.backend));
         }
         if node.is_default_domain() && node.op_type == tfidf::OP && opset >= 9 {
             return tfidf::prepare(node, Arc::clone(&self.backend));

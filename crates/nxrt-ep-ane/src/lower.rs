@@ -3,6 +3,9 @@ use ane::{DataType::Float16, Graph as Builder, Tensor};
 use nxrt_ir::{ValueId, WeightRef, as_static_shape};
 use std::collections::HashMap;
 
+mod group_normalization;
+mod tree;
+
 pub(super) struct Plan {
     pub graph: Builder,
     pub inputs: HashMap<Tensor, usize>,
@@ -52,6 +55,61 @@ pub(super) fn source(b: &Builder, dims: &[usize], bytes: Option<&[u8]>) -> Resul
     .map_err(build)
 }
 
+fn gather_repeats(g: &Graph, node: &Node, version: u64) -> Result<usize> {
+    let invalid = || {
+        error(
+            "ANE Gather requires a rank-one FP16 source and immutable Int64 indices repeating every source item equally in order on axis 0",
+        )
+    };
+    if !(13..=29).contains(&version)
+        || !node.overload.is_empty()
+        || node.attributes.keys().any(|key| key != "axis")
+        || node
+            .attr("axis")
+            .is_some_and(|axis| !matches!(axis.as_int(), Some(0 | -1)))
+    {
+        return Err(invalid());
+    }
+    let [Some(data), Some(indices)] = node.inputs() else {
+        return Err(invalid());
+    };
+    let dims = shape(g, *data)?;
+    let &[extent] = dims.as_slice() else {
+        return Err(invalid());
+    };
+    if !g.is_constant_initializer(*indices) {
+        return Err(invalid());
+    }
+    let Some(WeightRef::Inline(table)) = g.initializer(*indices) else {
+        return Err(error(
+            "resolve the ANE Gather index initializer to inline bytes before compiling",
+        ));
+    };
+    let &[count] = table.dims.as_slice() else {
+        return Err(invalid());
+    };
+    let indices = g.value(*indices);
+    if table.dtype != DataType::Int64
+        || indices.tensor_dtype() != Some(DataType::Int64)
+        || !matches!(indices.tensor_shape().map(Vec::as_slice), Some([n]) if n.as_static() == Some(count))
+        || table.checked_expected_bytes() != Some(table.data.len())
+        || count == 0
+        || count > i32::MAX as usize
+        || !count.is_multiple_of(extent)
+    {
+        return Err(invalid());
+    }
+    let repeats = count / extent;
+    for (i, bytes) in table.data.chunks_exact(8).enumerate() {
+        let raw = i64::from_le_bytes(bytes.try_into().expect("checked Gather index element size"));
+        let index = nxrt_ep_ops::gather::normalize_index(raw, extent)?;
+        if index != i / repeats {
+            return Err(invalid());
+        }
+    }
+    Ok(repeats)
+}
+
 // Capability checks run the same shape and operator checks, without copying weights.
 pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
     if g.outputs().is_empty() {
@@ -75,6 +133,12 @@ pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
         let &[Some(out)] = node.outputs() else {
             return Err(error(format!("node {id:?} requires one output")));
         };
+        let version = g.effective_opset(node).unwrap_or(0);
+        let repeats = if node.is_default_domain() && node.op_type == "Gather" {
+            Some(gather_repeats(g, node, version)?)
+        } else {
+            None
+        };
         let mut args = Vec::new();
         if node.op_type == "Conv"
             && node
@@ -87,7 +151,10 @@ pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
                 "Conv at {id:?} requires immutable weights and bias"
             )));
         }
-        for slot in node.inputs() {
+        for (index, slot) in node.inputs().iter().enumerate() {
+            if repeats.is_some() && index == 1 {
+                continue;
+            }
             let Some(value) = *slot else {
                 return Err(error(format!("missing operand of {id:?}")));
             };
@@ -123,8 +190,21 @@ pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
             };
             args.push(tensor);
         }
-        let version = g.effective_opset(node).unwrap_or(0);
-        let result = op(&b, node, version, &args, materialize).map_err(|e| {
+        let result = if let Some(repeats) = repeats {
+            let source = &args[0];
+            let width = source.shape()[0];
+            if repeats == 1 {
+                Ok(*source)
+            } else {
+                b.reshape(source, [width, 1])
+                    .and_then(|v| b.tile(&v, &[1, repeats]))
+                    .and_then(|v| b.reshape(&v, [width * repeats]))
+                    .map_err(error)
+            }
+        } else {
+            op(&b, node, version, &args, materialize)
+        }
+        .map_err(|e| {
             error(format!(
                 "node {id:?} {}::{} opset {version}: {e}",
                 node.domain(),
@@ -228,14 +308,19 @@ pub(super) fn op(
     args: &[Tensor],
     materialize: bool,
 ) -> Result<Tensor> {
+    if n.domain() == "ai.onnx.ml" && n.op_type == "TreeEnsemble" && n.overload.is_empty() {
+        return tree::lower(b, n, version, args);
+    }
     let unsupported = || {
         error(format!(
             "unsupported FP16 signature or attributes {:?}; use standard ONNX static operators",
             n.attributes.keys()
         ))
     };
+    // The FP16 schemas lowered below do not change between their most recent
+    // revisions and opset 29. Do not equate the model import with a new schema.
     let compatible = (7..13).contains(&version) && stable_since_seven(n);
-    if !n.domain().is_empty() || !(compatible || (13..=25).contains(&version)) {
+    if !n.is_default_domain() || !(compatible || (13..=29).contains(&version)) {
         return Err(unsupported());
     }
     let only = |names: &[&str]| n.attributes.keys().all(|s| names.contains(&s.as_str()));
@@ -244,6 +329,7 @@ pub(super) fn op(
             .map_or(Ok(-1), |a| a.as_int().ok_or_else(unsupported))
     };
     match (n.op_type.as_str(), args) {
+        ("GroupNormalization", _) => return group_normalization::lower(b, n, version, args),
         ("Conv", [x, w, rest @ ..]) if rest.len() <= 1 => {
             return convolution(b, n, x, w, rest.first(), materialize);
         }
@@ -288,7 +374,6 @@ pub(super) fn op(
         ("Div", [x, y]) if only(&[]) => b.division(x, y),
         ("Pow", [x, y]) if only(&[]) => b.power(x, y),
         ("Max", [x, y]) if only(&[]) => b.maximum(x, y),
-        ("Sigmoid", [x]) if only(&[]) => b.sigmoid(x),
         ("Abs", [x]) if only(&[]) => b.absolute(x),
         ("Log", [x]) if only(&[]) => b.logarithm(x, 0.),
         ("Sqrt", [x]) if only(&[]) => b.square_root(x),
@@ -297,6 +382,14 @@ pub(super) fn op(
         ("Add", [x, y]) if only(&[]) => b.addition(x, y),
         ("Mul", [x, y]) if only(&[]) => b.multiplication(x, y),
         ("Relu", [x]) if only(&[]) => b.relu(x),
+        ("Sigmoid", [x]) if only(&[]) => b.sigmoid(x),
+        ("Swish", [x])
+            if version >= 24
+                && only(&["alpha"])
+                && n.attr("alpha").is_none_or(|a| a.as_float() == Some(1.0)) =>
+        {
+            b.sigmoid(x).and_then(|gate| b.multiplication(x, &gate))
+        }
         ("Softmax", [x]) if only(&["axis"]) => b.soft_max(x, axis()?),
         ("Transpose", [x]) if only(&["perm"]) => {
             let perm = match n.attr("perm") {
@@ -373,6 +466,98 @@ mod tests {
             assert!(err.contains(reason), "{err}");
         }
     }
+
+    fn group_graph(opset: u64) -> (Graph, Option<ValueId>, NodeId) {
+        let mut g = Graph::new();
+        g.set_opset_import("", opset);
+        let x = g.create_named_value("x", DataType::Float16, static_shape([1, 4, 1]));
+        let scale = g.create_named_value("scale", DataType::Float16, static_shape([2]));
+        let bias = g.create_named_value("bias", DataType::Float16, static_shape([2]));
+        let y = g.create_named_value("y", DataType::Float16, static_shape([1, 4, 1]));
+        g.set_inputs(vec![x, scale, bias]);
+        g.set_outputs(vec![y]);
+        let (affine, indices) = if opset >= 21 {
+            let indices = g.create_named_value("indices", DataType::Int64, static_shape([4]));
+            g.set_initializer(
+                indices,
+                WeightRef::Inline(
+                    TensorData::from_raw(
+                        DataType::Int64,
+                        vec![4],
+                        [0i64, 0, 1, 1].map(i64::to_le_bytes).concat(),
+                    )
+                    .into(),
+                ),
+            );
+            let affine = [scale, bias].map(|input| {
+                let out = g.create_value(DataType::Float16, static_shape([4]));
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Gather",
+                    vec![Some(input), Some(indices)],
+                    vec![out],
+                ));
+                out
+            });
+            (affine, Some(indices))
+        } else {
+            ([scale, bias], None)
+        };
+        let mut node = Node::new(
+            NodeId(0),
+            "GroupNormalization",
+            vec![Some(x), Some(affine[0]), Some(affine[1])],
+            vec![y],
+        );
+        node.attributes
+            .insert("num_groups".into(), Attribute::Int(2));
+        if opset >= 21 {
+            node.attributes
+                .insert("stash_type".into(), Attribute::Int(10));
+        }
+        let normalization = g.insert_node(node);
+        (g, indices, normalization)
+    }
+
+    #[test]
+    fn group_norm_plans_legacy_and_converted_fp16_affine() {
+        for opset in [18, 29] {
+            let (g, _, _) = group_graph(opset);
+            for materialize in [false, true] {
+                let p = plan(&g, materialize).unwrap();
+                assert_eq!(p.outputs[0].shape(), [1, 4, 1]);
+                let program = p.graph.program(&p.outputs, &[Float16]).unwrap();
+                assert_eq!(program.feed_tensors().len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn group_norm_does_not_narrow_the_stash_or_guess_at_gather_indices() {
+        let (mut g, indices, normalization) = group_graph(29);
+        g.node_mut(normalization)
+            .attributes_mut()
+            .remove("stash_type");
+        reject(&g, "requires input-typed FP16 statistics");
+        g.node_mut(normalization)
+            .attributes_mut()
+            .insert("stash_type".into(), Attribute::Int(10));
+        let indices = indices.unwrap();
+        g.set_initializer(
+            indices,
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Int64,
+                    vec![4],
+                    [0i64, 1, 0, 1].map(i64::to_le_bytes).concat(),
+                )
+                .into(),
+            ),
+        );
+        reject(&g, "repeating every source item equally in order");
+        g.add_input(indices);
+        reject(&g, "immutable Int64 indices");
+    }
     #[test]
     fn weights_are_embedded_only_when_immutable() {
         let mut g = graph();
@@ -423,6 +608,187 @@ mod tests {
             .insert("transpose".into(), Attribute::Int(1));
         reject(&g, "transpose");
     }
+
+    #[test]
+    fn static_fp16_partitions_admit_latest_audited_opset() {
+        let mut g = graph();
+        g.set_opset_import("", 29);
+        assert!(plan(&g, false).is_ok());
+        g.set_opset_import("", 30);
+        reject(&g, "opset 30");
+    }
+
+    #[test]
+    fn fp16_sigmoid_and_unit_swish_lower_at_opset_29() {
+        let b = Builder::new();
+        let x = b.placeholder([1, 16], Float16).unwrap();
+        for kind in ["Sigmoid", "Swish"] {
+            let mut n = Node::new(NodeId(0), kind, vec![None], vec![]);
+            let result = op(&b, &n, 29, &[x], true).unwrap();
+            assert_eq!(result.shape(), x.shape());
+            assert_eq!(
+                b.program(&[result], &[Float16])
+                    .unwrap()
+                    .feed_tensors()
+                    .len(),
+                1
+            );
+            if kind == "Swish" {
+                assert!(op(&b, &n, 23, &[x], true).is_err());
+                n.attributes.insert("alpha".into(), Attribute::Float(2.0));
+                assert!(op(&b, &n, 29, &[x], true).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn ml_tree_lowers_to_an_input_bound_fp16_program() {
+        let mut g = Graph::new();
+        g.set_opset_import("ai.onnx.ml", 5);
+        let x = g.create_named_value("x", DataType::Float16, static_shape([3, 2]));
+        let y = g.create_named_value("y", DataType::Float16, static_shape([3, 1]));
+        g.add_input(x);
+        g.add_output(y);
+        let mut n = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+        n.set_domain("ai.onnx.ml");
+        n.attributes.insert("n_targets".into(), Attribute::Int(1));
+        for (name, data) in [
+            ("tree_roots", vec![0]),
+            ("nodes_featureids", vec![1]),
+            ("nodes_truenodeids", vec![0]),
+            ("nodes_falsenodeids", vec![1]),
+            ("nodes_trueleafs", vec![1]),
+            ("nodes_falseleafs", vec![1]),
+            ("nodes_missing_value_tracks_true", vec![1]),
+            ("leaf_targetids", vec![0, 0]),
+        ] {
+            n.attributes.insert(name.into(), Attribute::Ints(data));
+        }
+        n.attributes.insert(
+            "nodes_modes".into(),
+            Attribute::Tensor(TensorData::from_raw(DataType::Uint8, vec![1], vec![0])),
+        );
+        for (name, values) in [
+            ("nodes_splits", &[0.5f32][..]),
+            ("leaf_weights", &[3.0f32, -2.0][..]),
+        ] {
+            n.attributes.insert(
+                name.into(),
+                Attribute::Tensor(TensorData::from_raw(
+                    DataType::Float16,
+                    vec![values.len()],
+                    values
+                        .iter()
+                        .flat_map(|&f| half::f16::from_f32(f).to_le_bytes())
+                        .collect(),
+                )),
+            );
+        }
+        let id = g.insert_node(n);
+        for transform in [0, 1, 2, 3, 4] {
+            g.node_mut(id)
+                .attributes_mut()
+                .insert("post_transform".into(), Attribute::Int(transform));
+            let p = plan(&g, true).unwrap();
+            assert_eq!(p.outputs.len(), 1);
+            assert_eq!(p.outputs[0].shape(), [3, 1]);
+            assert_eq!(
+                p.graph
+                    .program(&p.outputs, &[Float16])
+                    .unwrap()
+                    .feed_tensors()
+                    .len(),
+                1
+            );
+        }
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("nodes_featureids".into(), Attribute::Ints(vec![2]));
+        reject(&g, "input width is 2");
+    }
+    #[test]
+    fn ml_forest_compiles_multiple_fp16_roots_and_sparse_targets() {
+        let mut g = Graph::new();
+        g.set_opset_import("ai.onnx.ml", 5);
+        let x = g.create_named_value("x", DataType::Float16, static_shape([2, 1]));
+        let y = g.create_named_value("y", DataType::Float16, static_shape([2, 2]));
+        g.set_inputs(vec![x]);
+        g.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "TreeEnsemble", vec![Some(x)], vec![y]);
+        node.set_domain("ai.onnx.ml");
+        node.attributes
+            .insert("n_targets".into(), Attribute::Int(2));
+        for (name, data) in [
+            ("tree_roots", vec![0, 1, 2]),
+            ("nodes_featureids", vec![0, 0, 0]),
+            ("nodes_truenodeids", vec![0, 1, 3]),
+            ("nodes_falsenodeids", vec![0, 2, 3]),
+            ("nodes_trueleafs", vec![1; 3]),
+            ("nodes_falseleafs", vec![1; 3]),
+            ("leaf_targetids", vec![0, 0, 1, 0]),
+        ] {
+            node.attributes.insert(name.into(), Attribute::Ints(data));
+        }
+        node.attributes.insert(
+            "nodes_modes".into(),
+            Attribute::Tensor(TensorData::from_raw(DataType::Uint8, vec![3], vec![0; 3])),
+        );
+        for (name, values) in [
+            ("nodes_splits", &[0.0, 0.5, 0.0][..]),
+            ("leaf_weights", &[2048.0, 1.0, 2.0, -2048.0][..]),
+        ] {
+            node.attributes.insert(
+                name.into(),
+                Attribute::Tensor(TensorData::from_raw(
+                    DataType::Float16,
+                    vec![values.len()],
+                    values
+                        .iter()
+                        .flat_map(|&f| half::f16::from_f32(f).to_le_bytes())
+                        .collect(),
+                )),
+            );
+        }
+        let id = g.insert_node(node);
+        for aggregate in [1, 2, 3] {
+            g.node_mut(id)
+                .attributes_mut()
+                .insert("aggregate_function".into(), Attribute::Int(aggregate));
+            for transform in [0, 1, 2, 3, 4] {
+                g.node_mut(id)
+                    .attributes_mut()
+                    .insert("post_transform".into(), Attribute::Int(transform));
+                let p = plan(&g, true).unwrap();
+                assert_eq!(p.outputs[0].shape(), [2, 2]);
+                assert_eq!(
+                    p.graph
+                        .program(&p.outputs, &[Float16])
+                        .unwrap()
+                        .feed_tensors()
+                        .len(),
+                    1
+                );
+            }
+        }
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("aggregate_function".into(), Attribute::Int(0));
+        reject(&g, "not exactly representable");
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("tree_roots".into(), Attribute::Ints(vec![0, 1, 2, 2]));
+        let p = plan(&g, true).unwrap();
+        assert_eq!(p.outputs[0].shape(), [2, 2]);
+        p.graph.program(&p.outputs, &[Float16]).unwrap();
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("aggregate_function".into(), Attribute::Int(1));
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("tree_roots".into(), Attribute::Ints(vec![0; 257]));
+        reject(&g, "MIL budget");
+    }
+
     #[test]
     fn convolution_preserves_output_order_and_requires_static_weights() {
         let mut g = Graph::new();

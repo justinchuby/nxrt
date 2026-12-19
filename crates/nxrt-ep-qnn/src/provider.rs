@@ -20,7 +20,7 @@ use nxrt_ir::{
 use crate::config::{HtpPrecision, QnnBackendKind, QnnConfig};
 use crate::error::{QnnError, Result};
 use crate::kernel::QnnCompiledGraphKernel;
-use crate::partition::{compile_partition, partition_graph};
+use crate::partition::{compile_partition, is_executor_map, partition_graph};
 use crate::runtime::QnnRuntime;
 use crate::shared_context::{QnnSharedContext, QnnSharedContextArtifact, SharedContextStats};
 
@@ -835,8 +835,14 @@ impl OptimizationPass for QnnCompilePass {
     }
 
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> nxrt_ir::graph_rewrite::Result<()> {
-        // Skip if graph is already lowered to QNN fused nodes belonging to this provider.
-        if !graph.nodes().is_empty() && graph.nodes().values().all(is_qnn_fused_node) {
+        // Host map boundaries remain in the graph even after all tensor work
+        // has been compiled into QNN nodes.
+        if !graph.nodes().is_empty()
+            && graph
+                .nodes()
+                .values()
+                .all(|node| is_qnn_fused_node(node) || is_executor_map(node))
+        {
             return Ok(());
         }
 

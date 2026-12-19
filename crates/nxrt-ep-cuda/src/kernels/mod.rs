@@ -75,6 +75,14 @@ mod grid_sample_ort;
 pub mod group_normalization;
 pub mod group_query_attention;
 mod grouped_matmul;
+pub mod label_encoder;
+mod ml_feature_extractor;
+mod ml_feature_vectorizer;
+mod ml_linear;
+mod ml_one_hot;
+mod ml_preprocess;
+mod status_flag;
+pub mod tree_ensemble;
 pub use grouped_matmul::PACKED_GROUPED_CAPTURE_ERROR_ROUTE;
 pub mod hardmax;
 pub mod index_share;
@@ -625,6 +633,12 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
             DataType::Int64,
         ],
         ("Unique", "") => CUDA_UNIQUE_DTYPES,
+        ("LabelEncoder", "ai.onnx.ml") => label_encoder::DTYPES,
+        ("OneHotEncoder", "ai.onnx.ml") => nxrt_ep_ops::one_hot_encoder::device::DTYPES,
+        ("ArrayFeatureExtractor" | "FeatureVectorizer", "ai.onnx.ml") => nxrt_ep_ops::ml_features::VECTOR_DTYPES,
+        ("LinearRegressor" | "LinearClassifier" | "SVMRegressor" | "SVMClassifier", "ai.onnx.ml") => nxrt_ep_ops::ml_linear::DTYPES,
+        ("Binarizer" | "Normalizer" | "Scaler" | "Imputer", "ai.onnx.ml") => nxrt_ep_ops::ml_preprocess::DTYPES,
+        ("TreeEnsemble", "ai.onnx.ml") => &[DataType::Float16, DataType::Float32, DataType::Float64],
         ("NonMaxSuppression", "") => CUDA_NMS_DTYPES,
         ("Einsum", "") => CUDA_EINSUM_DTYPES,
         ("DeformConv", "") => nxrt_ir::deform_conv::DTYPES,
@@ -945,6 +959,50 @@ pub(crate) fn build_cuda_registry_for_contract(
     conv_transpose_contract: conv_transpose::Contract,
 ) -> OpRegistry {
     let mut reg = OpRegistry::new();
+    reg.register(
+        OpKey::new("LabelEncoder", "ai.onnx.ml", 2),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(label_encoder::LabelEncoderFactory(runtime.clone())),
+    );
+    reg.register(
+        OpKey::new("OneHotEncoder", "ai.onnx.ml", 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(ml_one_hot::OneHotFactory(runtime.clone())),
+    );
+    reg.register(
+        OpKey::new("ArrayFeatureExtractor", "ai.onnx.ml", 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(ml_feature_extractor::ExtractFactory(runtime.clone())),
+    );
+    reg.register(
+        OpKey::new("FeatureVectorizer", "ai.onnx.ml", 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(ml_feature_vectorizer::VectorizeFactory(runtime.clone())),
+    );
+    for op in [
+        "LinearRegressor",
+        "LinearClassifier",
+        "SVMRegressor",
+        "SVMClassifier",
+    ] {
+        reg.register(
+            OpKey::new(op, "ai.onnx.ml", 1),
+            nxrt_ep_api::WorkspacePlanning::None,
+            Box::new(ml_linear::LinearFactory(runtime.clone())),
+        );
+    }
+    reg.register(
+        OpKey::new("TreeEnsemble", "ai.onnx.ml", 5),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(tree_ensemble::TreeEnsembleFactory(runtime.clone())),
+    );
+    for &op in nxrt_ep_ops::ml_preprocess::OPS {
+        reg.register(
+            OpKey::new(op, "ai.onnx.ml", 1),
+            nxrt_ep_api::WorkspacePlanning::None,
+            Box::new(ml_preprocess::PreprocessFactory(runtime.clone())),
+        );
+    }
     reg.register(
         OpKey::new(nxrt_ir::quantized_grouped::OP, nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::Metadata,

@@ -88,6 +88,7 @@ pub(super) fn cast_supported(source: DataType, target: DataType) -> bool {
         (source, target),
         (
             DataType::Float32
+                | DataType::Float64
                 | DataType::Int64
                 | DataType::Int32
                 | DataType::Bool
@@ -344,6 +345,8 @@ MAIN_FUNCTION($0) {
 }
 "#,
             )?
+        } else if source == DataType::Float64 {
+            builder.f64_import([1, 1, 1, count])?
         } else {
             builder.flat_float_input(count, packed(source))?
         };

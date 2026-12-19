@@ -1,4 +1,4 @@
-//! Pure standard ONNX opset 21–29 -> Qualcomm QNN (`qti.aisw`) operator lowering.
+//! Standard ONNX and ONNX ML -> Qualcomm QNN (`qti.aisw`) operator lowering.
 //!
 //! Deliberately supports **zero** `com.microsoft::MatMulNBits` and **zero**
 //! `com.microsoft::GroupQueryAttention` operators: models use standard ONNX opset 21–29
@@ -6,6 +6,17 @@
 //! quantized projections are fused internally inside [`qdq_fusion`].
 
 pub mod attention;
+mod checked_indices;
+mod group_normalization;
+mod ml_feature_extractor;
+mod ml_feature_vectorizer;
+mod ml_label_encoder;
+mod ml_linear;
+mod ml_linear_classifier;
+mod ml_one_hot;
+mod ml_preprocess;
+mod ml_scores;
+mod ml_tree_ensemble;
 pub mod multimodal;
 pub mod qdq_fusion;
 
@@ -15,19 +26,20 @@ use std::ffi::CString;
 use nxrt_ir::graph_rewrite::InitializerResolver;
 use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, ValueId, WeightRef, as_static_shape};
 
-use crate::config::{HtpPrecision, QnnBackendKind};
+use crate::config::{GpuPrecision, HtpPrecision, QnnBackendKind, QnnConfig};
 use crate::error::{QnnError, Result};
 use crate::ffi::{
-    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_16, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_4,
-    QNN_DATATYPE_INT_8, QNN_DATATYPE_INT_16, QNN_DATATYPE_INT_32, QNN_DATATYPE_INT_64,
-    QNN_DATATYPE_SFIXED_POINT_4, QNN_DATATYPE_SFIXED_POINT_8, QNN_DATATYPE_SFIXED_POINT_16,
-    QNN_DATATYPE_UFIXED_POINT_4, QNN_DATATYPE_UFIXED_POINT_8, QNN_DATATYPE_UFIXED_POINT_16,
-    QNN_DATATYPE_UINT_4, QNN_DATATYPE_UINT_8, QNN_DATATYPE_UINT_16, QNN_DATATYPE_UINT_32,
-    QNN_DATATYPE_UINT_64, QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OPCONFIG_VERSION_1,
-    QNN_PARAMTYPE_SCALAR, QNN_PARAMTYPE_TENSOR, QNN_TENSOR_TYPE_NATIVE, QNN_TENSOR_TYPE_STATIC,
-    Qnn_DataType_t, Qnn_OpConfig_t, Qnn_OpConfig_t__bindgen_ty_1, Qnn_OpConfigV1_t, Qnn_Param_t,
-    Qnn_Param_t__bindgen_ty_1, Qnn_Scalar_t, Qnn_Tensor_t, qnn_scalar_bool, qnn_scalar_f32,
-    qnn_scalar_i32, qnn_scalar_u32, qnn_tensor_id,
+    QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_16, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_FLOAT_64,
+    QNN_DATATYPE_INT_4, QNN_DATATYPE_INT_8, QNN_DATATYPE_INT_16, QNN_DATATYPE_INT_32,
+    QNN_DATATYPE_INT_64, QNN_DATATYPE_SFIXED_POINT_4, QNN_DATATYPE_SFIXED_POINT_8,
+    QNN_DATATYPE_SFIXED_POINT_16, QNN_DATATYPE_UFIXED_POINT_4, QNN_DATATYPE_UFIXED_POINT_8,
+    QNN_DATATYPE_UFIXED_POINT_16, QNN_DATATYPE_UINT_4, QNN_DATATYPE_UINT_8, QNN_DATATYPE_UINT_16,
+    QNN_DATATYPE_UINT_32, QNN_DATATYPE_UINT_64, QNN_OP_PACKAGE_NAME_QTI_AISW,
+    QNN_OPCONFIG_VERSION_1, QNN_PARAMTYPE_SCALAR, QNN_PARAMTYPE_TENSOR, QNN_TENSOR_TYPE_APP_READ,
+    QNN_TENSOR_TYPE_NATIVE, QNN_TENSOR_TYPE_STATIC, Qnn_DataType_t, Qnn_OpConfig_t,
+    Qnn_OpConfig_t__bindgen_ty_1, Qnn_OpConfigV1_t, Qnn_Param_t, Qnn_Param_t__bindgen_ty_1,
+    Qnn_Scalar_t, Qnn_Tensor_t, qnn_scalar_bool, qnn_scalar_f32, qnn_scalar_i32, qnn_scalar_u32,
+    qnn_tensor_id,
 };
 use crate::runtime::QnnRuntime;
 use crate::shared_context::{OwnedQnnTensor, QuantEncoding};
@@ -81,6 +93,8 @@ pub enum LoweredTensor {
         dims: Vec<u32>,
         quant: QuantEncoding,
     },
+    /// Scalar Float32 status copied back from the QNN graph, not an ONNX output.
+    RuntimeStatus { node: NodeId, check: RuntimeCheck },
     /// Static weight or constant tensor (eligible for `QnnSharedContext` `WeightId` deduplication).
     StaticConstant {
         name: String,
@@ -97,6 +111,7 @@ impl LoweredTensor {
             Self::OnnxValue { data_type, .. }
             | Self::Internal { data_type, .. }
             | Self::StaticConstant { data_type, .. } => *data_type,
+            Self::RuntimeStatus { .. } => QNN_DATATYPE_FLOAT_32,
         }
     }
 
@@ -105,6 +120,7 @@ impl LoweredTensor {
             Self::OnnxValue { dims, .. }
             | Self::Internal { dims, .. }
             | Self::StaticConstant { dims, .. } => dims,
+            Self::RuntimeStatus { .. } => &[1, 1],
         }
     }
 
@@ -113,7 +129,65 @@ impl LoweredTensor {
             Self::OnnxValue { quant, .. }
             | Self::Internal { quant, .. }
             | Self::StaticConstant { quant, .. } => quant,
+            Self::RuntimeStatus { .. } => &QuantEncoding::None,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeCheck {
+    OneHotUnknown,
+    FeatureIndexOutOfBounds { features: u32 },
+    GatherIndexOutOfBounds { extent: u32 },
+}
+
+impl RuntimeCheck {
+    // The QNN context format retains tensor names but not custom output metadata.
+    const PREFIX: &str = "_nxrt_check_";
+
+    pub(crate) fn tensor_name(self, graph: &str, node: NodeId) -> String {
+        let tag = match self {
+            Self::OneHotUnknown => format!("v1_one_hot_v{}", node.0),
+            Self::FeatureIndexOutOfBounds { features } => {
+                format!("v1_feature_index_v{}_{features}", node.0)
+            }
+            Self::GatherIndexOutOfBounds { extent } => {
+                format!("v1_gather_index_v{}_{extent}", node.0)
+            }
+        };
+        format!("{graph}{}{tag}", Self::PREFIX)
+    }
+
+    pub(crate) fn from_tensor_name(graph: &str, name: &str) -> Result<Option<Self>> {
+        let Some(tag) = name
+            .strip_prefix(graph)
+            .and_then(|suffix| suffix.strip_prefix(Self::PREFIX))
+        else {
+            return Ok(None);
+        };
+        if tag
+            .strip_prefix("v1_one_hot_v")
+            .is_some_and(|id| id.parse::<u32>().is_ok())
+        {
+            return Ok(Some(Self::OneHotUnknown));
+        }
+        let indexed = |kind| {
+            let (id, extent) = tag.strip_prefix(kind)?.split_once('_')?;
+            id.parse::<u32>().ok()?;
+            extent.parse::<u32>().ok().filter(|&extent| extent != 0)
+        };
+        if let Some(features) = indexed("v1_feature_index_v") {
+            return Ok(Some(Self::FeatureIndexOutOfBounds { features }));
+        }
+        if let Some(extent) = indexed("v1_gather_index_v") {
+            return Ok(Some(Self::GatherIndexOutOfBounds { extent }));
+        }
+        Err(QnnError::InvalidConfig {
+            field: "graph.validation_output",
+            reason: format!(
+                "unknown QNN runtime check '{name}'; recompile graph '{graph}' with this nxrt version"
+            ),
+        })
     }
 }
 
@@ -167,6 +241,14 @@ pub fn onnx_to_qnn_fixed_point_dtype(dtype: DataType) -> Option<Qnn_DataType_t> 
         DataType::Uint16 => Some(QNN_DATATYPE_UFIXED_POINT_16),
         _ => None,
     }
+}
+
+pub(super) fn tile_multiples(values: Vec<u32>) -> Vec<QnnParamSpec> {
+    vec![QnnParamSpec::TensorU32 {
+        name: "multiples",
+        dims: vec![values.len() as u32],
+        values,
+    }]
 }
 
 /// Extract static `Vec<u32>` dimensions for an ONNX `ValueId`, rejecting dynamic shapes
@@ -700,6 +782,15 @@ pub fn validate_single_lowered_op(
                     quant,
                     None,
                 ),
+                LoweredTensor::RuntimeStatus { .. } => OwnedQnnTensor::new(
+                    0,
+                    &format!("{}_{prefix}_{idx}", op.name),
+                    QNN_TENSOR_TYPE_APP_READ,
+                    t.data_type(),
+                    t.dims(),
+                    t.quant(),
+                    None,
+                ),
                 LoweredTensor::StaticConstant {
                     name,
                     data_type,
@@ -736,6 +827,25 @@ pub fn validate_single_lowered_op(
         // SAFETY: `owned` keeps all buffers pinned for the synchronous `validate_op_config` call.
         unsafe { runtime.validate_op_config(raw_cfg) }
     })
+    .map_err(|mut error| {
+        if let QnnError::ApiFailed { detail, .. } = &mut error {
+            let describe = |tensors: &[LoweredTensor]| {
+                tensors
+                    .iter()
+                    .map(|tensor| format!("0x{:04x} {:?}", tensor.data_type(), tensor.dims()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            *detail = format!(
+                "{} ({}) with QNN inputs [{}] and outputs [{}]: {detail}; use a backend or precision mode supporting these operands",
+                op.name,
+                op.qnn_op_type,
+                describe(&op.inputs),
+                describe(&op.outputs),
+            );
+        }
+        error
+    })
 }
 
 /// Lower an ONNX `Graph` into a map of candidate [`LoweredUnit`]s (anchored at each
@@ -747,7 +857,6 @@ pub fn lower_graph_candidates(
     graph: &Graph,
     resolver: Option<&dyn InitializerResolver>,
 ) -> HashMap<NodeId, Result<LoweredUnit>> {
-    let backend = runtime.backend();
     let mut results: HashMap<NodeId, Result<LoweredUnit>> = HashMap::new();
     let mut claimed_by_fusion: HashSet<NodeId> = HashSet::new();
 
@@ -870,7 +979,30 @@ pub fn lower_graph_candidates(
             continue;
         }
         let node = graph.node(node_id);
-        let lowered = lower_standard_node(backend, graph, node, resolver);
+        let lowered = if node.is_default_domain() && node.op_type == "GroupNormalization" {
+            group_normalization::lower(runtime, graph, node)
+        } else if ml_tree_ensemble::matches(node) {
+            ml_tree_ensemble::lower(runtime, graph, node)
+        } else if ml_linear::matches(node) {
+            ml_linear::lower(runtime, graph, node)
+        } else if ml_linear_classifier::matches(node) {
+            ml_linear_classifier::lower(runtime, graph, node)
+        } else if ml_label_encoder::matches(node) {
+            ml_label_encoder::lower(runtime, graph, node)
+        } else if nxrt_ep_ops::ml_features::device::matches_extractor(node) {
+            ml_feature_extractor::lower(runtime, graph, node, resolver)
+        } else if nxrt_ep_ops::ml_features::device::matches_vectorizer(node) {
+            ml_feature_vectorizer::lower(runtime, graph, node)
+        } else if nxrt_ep_ops::one_hot_encoder::device::matches(node) {
+            ml_one_hot::lower(runtime, graph, node)
+        } else if nxrt_ep_ops::ml_preprocess::matches(
+            node,
+            graph.effective_opset(node).unwrap_or(0),
+        ) {
+            ml_preprocess::lower(runtime, graph, node)
+        } else {
+            lower_standard_node(runtime.config(), graph, node, resolver)
+        };
         let validated = lowered.and_then(|unit| {
             validate_lowered_unit(runtime, graph, resolver, &unit)?;
             Ok(unit)
@@ -883,11 +1015,12 @@ pub fn lower_graph_candidates(
 
 /// Lower one standalone standard ONNX opset 21/23 node to `qti.aisw` QNN operation(s).
 pub fn lower_standard_node(
-    backend: QnnBackendKind,
+    config: &QnnConfig,
     graph: &Graph,
     node: &Node,
     resolver: Option<&dyn InitializerResolver>,
 ) -> Result<LoweredUnit> {
+    let backend = config.backend;
     let domain = node.domain();
     let op = node.op_type.as_str();
     let node_name = if node.name.is_empty() {
@@ -916,21 +1049,40 @@ pub fn lower_standard_node(
             node: node_name,
             domain: domain.to_string(),
             op_type: op.to_string(),
-            reason: "only standard ONNX default-domain operators are lowered natively by QNN EP"
-                .into(),
+            reason: "QNN lowers only registered standard ONNX and ONNX ML operators".into(),
         });
     }
 
-    let make_tensor = |vid: ValueId| -> Result<LoweredTensor> {
+    let unsupported = |reason| QnnError::UnsupportedOp {
+        backend,
+        node: node_name.clone(),
+        domain: domain.to_string(),
+        op_type: op.to_string(),
+        reason,
+    };
+    let tensor = |vid: ValueId, allow_wide: bool| -> Result<LoweredTensor> {
         let val = graph.value(vid);
-        let qnn_dt = onnx_to_qnn_dtype(val.dtype()).ok_or_else(|| QnnError::UnsupportedOp {
-            backend,
-            node: node_name.clone(),
-            domain: domain.to_string(),
-            op_type: op.to_string(),
-            reason: format!("unsupported ONNX dtype {:?}", val.dtype()),
-        })?;
+        let qnn_dt = if allow_wide && val.dtype() == DataType::Float64 {
+            if backend != QnnBackendKind::Gpu || config.gpu.precision != GpuPrecision::UserProvided
+            {
+                return Err(unsupported("Float64 requires Adreno in user-provided precision mode; choose that mode or another provider".into()));
+            }
+            QNN_DATATYPE_FLOAT_64
+        } else {
+            onnx_to_qnn_dtype(val.dtype())
+                .ok_or_else(|| unsupported(format!("unsupported ONNX dtype {:?}", val.dtype())))?
+        };
         let dims = require_static_dims(backend, graph, vid)?;
+        if qnn_dt == QNN_DATATYPE_FLOAT_64
+            && dims
+                .iter()
+                .try_fold(8u32, |bytes, &n| bytes.checked_mul(n))
+                .is_none()
+        {
+            return Err(unsupported(format!(
+                "reduce Float64 tensor {vid:?} with shape {dims:?} to fit QNN's 32-bit buffer size"
+            )));
+        }
         Ok(LoweredTensor::OnnxValue {
             value_id: vid,
             data_type: qnn_dt,
@@ -938,6 +1090,7 @@ pub fn lower_standard_node(
             quant: QuantEncoding::None,
         })
     };
+    let make_tensor = |vid| tensor(vid, false);
 
     let req_input = |slot: usize| -> Result<ValueId> {
         node.inputs()
@@ -983,11 +1136,11 @@ pub fn lower_standard_node(
         })
     };
 
-    let elementwise = |qnn_op, input_count| {
-        let y = make_tensor(req_output(0)?)?;
+    let elementwise = |qnn_op, input_count, allow_wide| {
+        let y = tensor(req_output(0)?, allow_wide)?;
         let inputs = (0..input_count)
             .map(|slot| {
-                let tensor = make_tensor(req_input(slot)?)?;
+                let tensor = tensor(req_input(slot)?, allow_wide)?;
                 Ok(broadcast_scalar_constant(
                     graph,
                     resolver,
@@ -996,6 +1149,11 @@ pub fn lower_standard_node(
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
+        if inputs.iter().any(|x| {
+            (x.data_type() == QNN_DATATYPE_FLOAT_64) != (y.data_type() == QNN_DATATYPE_FLOAT_64)
+        }) {
+            return Err(unsupported("Float64 arithmetic requires matching Float64 inputs and output; insert an explicit Cast".into()));
+        }
         single_op(qnn_op, Vec::new(), inputs, vec![y])
     };
 
@@ -1105,12 +1263,12 @@ pub fn lower_standard_node(
         }
 
         // ── Elementwise binary ────────────────────────────────────────────────
-        "Add" => elementwise("ElementWiseAdd", 2),
-        "Sub" => elementwise("ElementWiseSubtract", 2),
-        "Mul" => elementwise("ElementWiseMultiply", 2),
-        "Div" => elementwise("ElementWiseDivide", 2),
-        "Pow" => elementwise("ElementWisePower", 2),
-        "Where" => elementwise("ElementWiseSelect", 3),
+        "Add" => elementwise("ElementWiseAdd", 2, true),
+        "Sub" => elementwise("ElementWiseSubtract", 2, false),
+        "Mul" => elementwise("ElementWiseMultiply", 2, false),
+        "Div" => elementwise("ElementWiseDivide", 2, true),
+        "Pow" => elementwise("ElementWisePower", 2, false),
+        "Where" => elementwise("ElementWiseSelect", 3, false),
 
         // ── Unary math & activations ──────────────────────────────────────────
         "Sigmoid" => single_op(
@@ -1184,6 +1342,17 @@ pub fn lower_standard_node(
             vec![make_tensor(req_input(0)?)?],
             vec![make_tensor(req_output(0)?)?],
         ),
+        "Log" => {
+            let x = make_tensor(req_input(0)?)?;
+            let y = make_tensor(req_output(0)?)?;
+            if !matches!(x.data_type(), QNN_DATATYPE_FLOAT_32 | QNN_DATATYPE_FLOAT_16)
+                || x.data_type() != y.data_type()
+                || x.dims() != y.dims()
+            {
+                return Err(unsupported("Log requires matching Float32 or Float16 input and output tensors; insert an explicit Cast or choose another provider".into()));
+            }
+            single_op("ElementWiseLog", Vec::new(), vec![x], vec![y])
+        }
         "Neg" => single_op(
             "ElementWiseNeg",
             Vec::new(),
@@ -1353,11 +1522,71 @@ pub fn lower_standard_node(
         // ── Indexing & movement ───────────────────────────────────────────────
         "Gather" => {
             let data = make_tensor(req_input(0)?)?;
-            let indices = make_tensor(req_input(1)?)?;
+            let index_id = req_input(1)?;
+            let mut indices = make_tensor(index_id)?;
             let y = make_tensor(req_output(0)?)?;
             let axis = node.attr("axis").and_then(Attribute::as_int).unwrap_or(0);
             let norm_axis = normalize_axis(axis, data.dims().len(), &node_name)?;
-            single_op(
+            let mut index_ops = Vec::new();
+            if indices.data_type() == QNN_DATATYPE_INT_64 && graph.is_constant_initializer(index_id)
+            {
+                let invalid_indices = |reason| QnnError::UnsupportedOp {
+                    backend,
+                    node: node_name.clone(),
+                    domain: domain.into(),
+                    op_type: op.into(),
+                    reason,
+                };
+                let dims = indices.dims().to_vec();
+                let shape: Vec<_> = dims.iter().map(|&dim| dim as usize).collect();
+                let bytes = read_initializer_bytes(graph, index_id, resolver)
+                    .filter(|bytes| {
+                        nxrt_ir::checked_expected_bytes(DataType::Int64, &shape)
+                            == Some(bytes.len())
+                    })
+                    .ok_or_else(|| {
+                        invalid_indices(
+                            "resolve one Int64 value per element of the constant Gather indices"
+                                .into(),
+                        )
+                    })?;
+                let extent = data.dims()[norm_axis as usize] as usize;
+                let capacity = bytes.len() / 2;
+                if u32::try_from(capacity).is_err() {
+                    return Err(invalid_indices(
+                        "reduce Gather indices to fit the QNN 32-bit buffer size".into(),
+                    ));
+                }
+                let mut normalized = Vec::new();
+                normalized.try_reserve_exact(capacity).map_err(|error| {
+                    invalid_indices(format!("cannot encode {capacity} bytes of Gather indices: {error}; reduce the index count"))
+                })?;
+                for word in bytes.chunks_exact(8) {
+                    let raw = i64::from_le_bytes(word.try_into().expect("checked index width"));
+                    let index = nxrt_ep_ops::gather::normalize_index(raw, extent)
+                        .map_err(|error| invalid_indices(error.to_string()))?;
+                    let index = i32::try_from(index).map_err(|_| invalid_indices(format!(
+                        "Gather index {raw} resolves to {index}, which exceeds the QNN Int32 index range"
+                    )))?;
+                    normalized.extend_from_slice(&index.to_le_bytes());
+                }
+                indices = LoweredTensor::StaticConstant {
+                    name: format!("qnn_{}_gather_indices", node.id().0),
+                    data_type: QNN_DATATYPE_INT_32,
+                    dims,
+                    quant: QuantEncoding::None,
+                    bytes: normalized,
+                };
+            } else if indices.data_type() == QNN_DATATYPE_INT_64 && backend == QnnBackendKind::Gpu {
+                (indices, index_ops) = checked_indices::lower(
+                    backend,
+                    node,
+                    indices,
+                    data.dims()[norm_axis as usize],
+                    checked_indices::IndexContract::Gather,
+                )?;
+            }
+            let mut unit = single_op(
                 "Gather",
                 vec![QnnParamSpec::ScalarI32 {
                     name: "axis",
@@ -1365,7 +1594,12 @@ pub fn lower_standard_node(
                 }],
                 vec![data, indices],
                 vec![y],
-            )
+            )?;
+            if !index_ops.is_empty() {
+                index_ops.append(&mut unit.ops);
+                unit.ops = index_ops;
+            }
+            Ok(unit)
         }
         "Reshape" | "Unsqueeze" | "Squeeze" => {
             let x = make_tensor(req_input(0)?)?;
@@ -1576,23 +1810,23 @@ pub fn lower_standard_node(
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            single_op(
-                "Tile",
-                vec![QnnParamSpec::TensorU32 {
-                    name: "multiples",
-                    dims: vec![multiples.len() as u32],
-                    values: multiples,
-                }],
-                vec![x],
-                vec![y],
-            )
+            single_op("Tile", tile_multiples(multiples), vec![x], vec![y])
         }
-        "Cast" => single_op(
-            "Cast",
-            Vec::new(),
-            vec![make_tensor(req_input(0)?)?],
-            vec![make_tensor(req_output(0)?)?],
-        ),
+        "Cast" => {
+            let x = tensor(req_input(0)?, true)?;
+            let y = tensor(req_output(0)?, true)?;
+            let pair = (x.data_type(), y.data_type());
+            if (pair.0 == QNN_DATATYPE_FLOAT_64 || pair.1 == QNN_DATATYPE_FLOAT_64)
+                && !matches!(
+                    pair,
+                    (QNN_DATATYPE_FLOAT_64, QNN_DATATYPE_FLOAT_32)
+                        | (QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_FLOAT_64)
+                )
+            {
+                return Err(unsupported("QNN Float64 Cast supports Float32 in either direction; choose a provider supporting this dtype pair".into()));
+            }
+            single_op("Cast", Vec::new(), vec![x], vec![y])
+        }
         "ScatterElements" => {
             let data = make_tensor(req_input(0)?)?;
             let indices = make_tensor(req_input(1)?)?;

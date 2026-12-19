@@ -240,6 +240,102 @@ impl HipDevice {
     }
 }
 
+pub(crate) struct StatusFlag {
+    device: Arc<HipDevice>,
+    address: NonNull<c_void>,
+}
+
+// SAFETY: the flag is an opaque allocation on the retained HIP device;
+// mutation requires exclusive access and every use synchronizes.
+unsafe impl Send for StatusFlag {}
+
+impl StatusFlag {
+    pub(crate) fn new(device: Arc<HipDevice>) -> Result<Self> {
+        let address = device.allocate(size_of::<u32>())?;
+        Ok(Self { device, address })
+    }
+
+    pub(crate) fn reset(&mut self) -> Result<*mut c_void> {
+        let address = self.address.as_ptr();
+        // SAFETY: the flag is live and exclusively borrowed; the host value
+        // outlives the synchronous copy.
+        unsafe {
+            self.device.copy(
+                ptr::from_ref(&0u32).cast(),
+                address,
+                size_of::<u32>(),
+                CopyKind::HostToDevice,
+            )?;
+        }
+        Ok(address)
+    }
+
+    pub(crate) fn is_set(&mut self) -> Result<bool> {
+        let mut value = 0u32;
+        // SAFETY: the synchronized launch has completed and the borrowed
+        // allocation and host destination both cover a u32.
+        unsafe {
+            self.device.copy(
+                self.address.as_ptr(),
+                ptr::from_mut(&mut value).cast(),
+                size_of::<u32>(),
+                CopyKind::DeviceToHost,
+            )?;
+        }
+        Ok(value != 0)
+    }
+}
+
+impl Drop for StatusFlag {
+    fn drop(&mut self) {
+        // SAFETY: this flag uniquely owns the allocation; its uses are synchronous.
+        if let Err(error) = unsafe { self.device.free(self.address.as_ptr()) } {
+            tracing::error!(%error, "AMD GPU status flag release failed");
+        }
+    }
+}
+
+pub(crate) struct ImmutableAllocation {
+    device: Arc<HipDevice>,
+    address: NonNull<c_void>,
+}
+
+// SAFETY: the opaque allocation is initialized before publication, and
+// launches synchronize before relinquishing their borrow of the owner.
+unsafe impl Send for ImmutableAllocation {}
+// SAFETY: shared borrowers can only read the allocation.
+unsafe impl Sync for ImmutableAllocation {}
+
+impl ImmutableAllocation {
+    pub(crate) fn upload(device: Arc<HipDevice>, bytes: &[u8]) -> Result<Self> {
+        let address = device.allocate(bytes.len())?;
+        let allocation = Self { device, address };
+        // SAFETY: fresh, disjoint storage and live host bytes through completion.
+        unsafe {
+            allocation.device.copy(
+                bytes.as_ptr().cast(),
+                address.as_ptr(),
+                bytes.len(),
+                CopyKind::HostToDevice,
+            )
+        }?;
+        Ok(allocation)
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const c_void {
+        self.address.as_ptr().cast_const()
+    }
+}
+
+impl Drop for ImmutableAllocation {
+    fn drop(&mut self) {
+        // SAFETY: no synchronized launch can still borrow this allocation.
+        if let Err(error) = unsafe { self.device.free(self.address.as_ptr()) } {
+            tracing::error!(%error, "AMD GPU immutable allocation release failed");
+        }
+    }
+}
+
 pub(crate) struct HipKernel {
     device: Arc<HipDevice>,
     module: NonNull<c_void>,

@@ -422,7 +422,7 @@ fn from_parts(
     name: String,
     program: Program,
     arity: usize,
-    integer: Option<Mutex<Box<dyn Kernel>>>,
+    paired: Option<Mutex<Box<dyn Kernel>>>,
 ) -> Box<dyn Kernel> {
     Box::new(Elementwise {
         backend,
@@ -430,7 +430,7 @@ fn from_parts(
         program,
         arity,
         compiled: Mutex::new(None),
-        integer,
+        paired,
     })
 }
 
@@ -440,7 +440,7 @@ struct Elementwise {
     program: Program,
     arity: usize,
     compiled: Mutex<Option<Compiled>>,
-    integer: Option<Mutex<Box<dyn Kernel>>>,
+    paired: Option<Mutex<Box<dyn Kernel>>>,
 }
 
 enum Compiled {
@@ -508,16 +508,16 @@ impl Kernel for Elementwise {
     }
 
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
-        if let Some(integer) = &self.integer
+        if let Some(paired) = &self.paired
             && inputs
                 .first()
-                .is_some_and(|input| input.dtype == DataType::Int64)
+                .is_some_and(|input| matches!(input.dtype, DataType::Int64 | DataType::Float64))
         {
-            return integer
+            return paired
                 .lock()
                 .map_err(|_| {
                     EpError::KernelFailed(format!(
-                        "ML Drift {} integer dispatch lock is poisoned",
+                        "ML Drift {} paired-word dispatch lock is poisoned",
                         self.name
                     ))
                 })?

@@ -6,6 +6,8 @@ use nxrt_ep_api::tensor::host::{
 use nxrt_ep_api::{EpError, Result, TensorMut, TensorView};
 use nxrt_ir::DataType;
 
+pub mod device;
+
 /// Normalize one ONNX Gather index without overflowing for signed extrema.
 pub fn normalize_index(raw: i64, extent: usize) -> Result<usize> {
     let normalized = if raw < 0 {

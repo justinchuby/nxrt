@@ -1,5 +1,10 @@
 use super::*;
 
+fn packed_bits(dtype: DataType) -> Option<usize> {
+    let bits = dtype.bit_size();
+    (cfg!(target_endian = "little") && matches!(bits, 8 | 16)).then_some(bits)
+}
+
 pub(super) struct GatherShape {
     pub(super) outer: i32,
     pub(super) rows: i32,
@@ -29,7 +34,8 @@ impl GatherShape {
     }
     pub(super) fn admit(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataType]) -> bool {
         matches!((shapes, dtypes), ([data, _], [dtype, DataType::Int32 | DataType::Int64])
-            if Self::axis(node, opset, data.len()).is_some() && words_per_element(*dtype).is_some())
+            if Self::axis(node, opset, data.len()).is_some()
+                && (packed_bits(*dtype).is_some() || words_per_element(*dtype).is_some()))
     }
 
     pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
@@ -59,7 +65,7 @@ impl GatherShape {
     }
 
     pub(super) fn geometry(&self, dtype: DataType) -> Option<[i32; 4]> {
-        let columns = if cfg!(target_endian = "little") && matches!(dtype.bit_size(), 8 | 16) {
+        let columns = if packed_bits(dtype).is_some() {
             self.columns
         } else {
             self.columns.checked_mul(words_per_element(dtype)?)?
@@ -604,7 +610,7 @@ impl Kernel for GatherKernel {
         let embedding = self.shape.embedding && table.dtype == DataType::Float32;
         let immutable = embedding && self.immutable_table;
         let bits = table.dtype.bit_size();
-        let packed = matches!(bits, 8 | 16);
+        let packed = packed_bits(table.dtype).is_some();
         let key = (embedding, immutable, geometry[2], bits);
         let source = table.data_ptr::<u8>();
         let dest = output.data_ptr_mut::<u8>();

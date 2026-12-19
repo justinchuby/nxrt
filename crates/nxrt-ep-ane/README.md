@@ -29,15 +29,19 @@ variable pointing to trusted native code.
 ## Admission and execution
 
 - One or more computed outputs, statically shaped FP16 tensors of rank 1–4 with
-  positive dimensions, standard ONNX opsets 13–25. Conv, MaxPool,
+  positive dimensions, standard ONNX opsets 13–29. Conv, MaxPool,
   AveragePool, Concat, Add and Relu also accept the same signatures
   starting at opset 7.
 - MatMul with rank at least two, Add, Sub, Mul, Div, Pow, binary Max,
-  Relu, Softmax, Sigmoid, Abs, Log, Sqrt, Transpose, Concat, NCHW Conv with
+  Relu, Softmax, Sigmoid, unit-alpha Swish (opset 24+), Abs, Log, Sqrt,
+  Transpose, Concat, NCHW Conv with
   inline immutable weights, 2D MaxPool, unpadded AveragePool, and
   single-output LayerNormalization (opset 17+, last axis, vector scale and
   optional vector bias). The compiler makes the final hardware feasibility
   check. Compilation errors propagate to the caller.
+- `ai.onnx.ml::TreeEnsemble-5` lowers one FP16 tree with one target and `SUM`
+  into static feature slices, comparisons, and selections. Larger forests
+  and other aggregate functions need a traversal-based EP.
 - Host tensors cross the plugin boundary. The kernel stages inputs and outputs
   through reusable IOSurfaces and waits for completion on every call. Inline
   immutable weights become constants. Session-certified immutable boundary

@@ -7,22 +7,37 @@ use nxrt_ep_api::{
     Cost, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, GraphKernelRequest,
     GraphKernelScope, Kernel, KernelMatch, NodeRunState, Result, WorkspacePlanning,
 };
+use nxrt_ep_ops::gather::device as gather_spec;
+use nxrt_ep_ops::ml_features::device as ml_features;
+use nxrt_ep_ops::ml_linear::device as linear_spec;
+use nxrt_ep_ops::one_hot_encoder::device as one_hot_spec;
 use nxrt_ir::{
     DataType, DeviceId, DeviceType, Graph, GraphView, Node, NodeId, NodeIndex, Shape, TensorLayout,
 };
 
-use crate::add;
+use crate::argmax;
 use crate::attention::{self, Attention};
-use crate::fp32_pair::{self, Fp32Pair, PairMode};
+use crate::fp32_pair::{self, Fp32Pair};
+use crate::gather;
+use crate::group_normalization;
 use crate::hip::{CopyKind, HipDevice, HipKernel};
 use crate::hiprtc::HipRtc;
+use crate::label_encoder;
 use crate::matmul::{self, MatMul};
 use crate::migraphx::Migraphx;
+use crate::ml_feature_extractor;
+use crate::ml_feature_vectorizer;
+use crate::ml_linear;
+use crate::ml_one_hot;
+use crate::ml_preprocess;
+use crate::pointwise;
 use crate::residual_rms::{self, ResidualRms};
 use crate::rms_norm::{self, RmsNorm};
 use crate::rotary_embedding::{self, RotaryEmbedding};
 use crate::rotary_phase::{self, RotaryPhase};
+use crate::softmax;
 use crate::swiglu;
+use crate::tree_ensemble;
 use crate::{
     PackedGeometry,
     packed_get_rows::GetRows,
@@ -35,8 +50,6 @@ pub struct AmdGpuExecutionProvider {
     hip: Arc<HipDevice>,
     migraphx: Arc<Migraphx>,
     hiprtc: Result<HipRtc>,
-    add_module: OnceLock<Result<Arc<HipKernel>>>,
-    add_vector_module: OnceLock<Result<Arc<HipKernel>>>,
     swish_mul_module: OnceLock<Result<Arc<HipKernel>>>,
     q8_module: OnceLock<Result<Arc<HipKernel>>>,
     q5_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -45,9 +58,23 @@ pub struct AmdGpuExecutionProvider {
     packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
+    group_normalization_module: OnceLock<Result<Arc<HipKernel>>>,
+    gather_module: OnceLock<Result<Arc<HipKernel>>>,
+    label_lookup_module: OnceLock<Result<Arc<HipKernel>>>,
+    one_hot_module: OnceLock<Result<Arc<HipKernel>>>,
+    feature_extractor_module: OnceLock<Result<Arc<HipKernel>>>,
+    feature_vectorizer_module: OnceLock<Result<Arc<HipKernel>>>,
+    ml_linear_module: OnceLock<Result<Arc<HipKernel>>>,
+    ml_preprocess_module: OnceLock<Result<Arc<HipKernel>>>,
     residual_rms_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_embedding_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_phase_module: OnceLock<Result<Arc<HipKernel>>>,
+    tree_module: OnceLock<Result<Arc<HipKernel>>>,
+    tree_double_module: OnceLock<Result<Arc<HipKernel>>>,
+    tree_half_module: OnceLock<Result<Arc<HipKernel>>>,
+    pointwise_module: OnceLock<Result<Arc<HipKernel>>>,
+    softmax_module: OnceLock<Result<Arc<HipKernel>>>,
+    argmax_module: OnceLock<Result<Arc<HipKernel>>>,
 }
 
 impl AmdGpuExecutionProvider {
@@ -67,8 +94,6 @@ impl AmdGpuExecutionProvider {
             hip,
             migraphx,
             hiprtc,
-            add_module: OnceLock::new(),
-            add_vector_module: OnceLock::new(),
             swish_mul_module: OnceLock::new(),
             q8_module: OnceLock::new(),
             q5_module: OnceLock::new(),
@@ -77,9 +102,23 @@ impl AmdGpuExecutionProvider {
             packed_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
+            group_normalization_module: OnceLock::new(),
+            gather_module: OnceLock::new(),
+            label_lookup_module: OnceLock::new(),
+            one_hot_module: OnceLock::new(),
+            feature_extractor_module: OnceLock::new(),
+            feature_vectorizer_module: OnceLock::new(),
+            ml_linear_module: OnceLock::new(),
+            ml_preprocess_module: OnceLock::new(),
             residual_rms_module: OnceLock::new(),
             rotary_embedding_module: OnceLock::new(),
             rotary_phase_module: OnceLock::new(),
+            tree_module: OnceLock::new(),
+            tree_double_module: OnceLock::new(),
+            tree_half_module: OnceLock::new(),
+            pointwise_module: OnceLock::new(),
+            softmax_module: OnceLock::new(),
+            argmax_module: OnceLock::new(),
         })
     }
 
@@ -256,7 +295,6 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     c"swish_mul",
                 )?,
                 device: self.device,
-                mode: PairMode::Equal,
             }));
         }
         if residual_rms::matches(request.node) {
@@ -293,6 +331,115 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
+        if linear_spec::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU {} compiler is unavailable: {error}",
+                    node.op_type
+                ));
+            }
+            return match linear_spec::LinearProgram::parse(node, opset)
+                .and_then(|program| program.geometry()?.admit(shapes, input_dtypes))
+                .and_then(|()| linear_spec::LinearGeometry::check_layouts(node, shapes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
+        if ml_features::matches_vectorizer(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU FeatureVectorizer compiler is unavailable: {error}"
+                ));
+            }
+            return match ml_features::read_vectorizer(node, opset)
+                .and_then(|widths| widths.admit(shapes, input_dtypes))
+                .and_then(|()| ml_features::check_dense_vectorizer_layouts(shapes, layouts))
+            {
+                Ok(()) => dense_output_match(node.inputs().len()),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
+        if ml_features::matches_extractor(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU ArrayFeatureExtractor compiler is unavailable: {error}"
+                ));
+            }
+            return match ml_features::admit_device_extractor(node, opset, shapes, input_dtypes)
+                .and_then(|()| ml_features::check_dense_layouts(shapes, layouts))
+            {
+                Ok(()) => dense_output_match(2),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
+        if one_hot_spec::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU OneHotEncoder compiler is unavailable: {error}"
+                ));
+            }
+            return match one_hot_spec::NumericSpec::parse(node, opset)
+                .and_then(|_| ml_one_hot::admit(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
+        if nxrt_ep_ops::ml_preprocess::matches(node, opset) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU {} compiler is unavailable: {error}",
+                    node.op_type
+                ));
+            }
+            return match nxrt_ep_ops::ml_preprocess::Operation::parse(node)
+                .and_then(|op| ml_preprocess::admit(&op, shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
+        if pointwise::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU {} compiler is unavailable: {error}",
+                    node.op_type,
+                ));
+            }
+            return match pointwise::Op::parse(node, opset)
+                .and_then(|op| op.admit(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
+        if softmax::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU Softmax compiler is unavailable: {error}"
+                ));
+            }
+            return match softmax::Spec::parse(node, opset)
+                .and_then(|spec| spec.admit(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
+        if argmax::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU ArgMax compiler is unavailable: {error}"
+                ));
+            }
+            return match argmax::Spec::parse(node, opset)
+                .and_then(|spec| spec.admit(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if attention::matches(node) {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
@@ -301,6 +448,32 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             }
             return match attention::Spec::parse(node, opset)
                 .and_then(|spec| spec.supports_inputs(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(3),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
+        if gather_spec::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU Gather compiler is unavailable: {error}"
+                ));
+            }
+            return match gather_spec::Spec::parse(node, opset)
+                .and_then(|spec| spec.admit(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(2),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
+        if group_normalization::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU GroupNormalization compiler is unavailable: {error}"
+                ));
+            }
+            return match group_normalization::Spec::parse(node, opset)
+                .and_then(|spec| spec.admit(shapes, input_dtypes, layouts))
             {
                 Ok(()) => dense_output_match(3),
                 Err(error) => KernelMatch::unsupported(error.to_string()),
@@ -332,6 +505,40 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
+        if tree_ensemble::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU TreeEnsemble compiler is unavailable: {error}"
+                ));
+            }
+            if let ([shape], [layout]) = (shapes, layouts)
+                && layout.strides.is_some()
+                && !nxrt_ir::as_static_shape(shape).is_some_and(|s| layout.is_contiguous(&s))
+            {
+                return KernelMatch::unsupported(
+                    "AMD GPU TreeEnsemble requires dense row-major inputs; materialize noncontiguous input before binding",
+                );
+            }
+            return match tree_ensemble::parse(node, opset)
+                .and_then(|forest| forest.geometry().admit(shapes, input_dtypes))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
+        if label_encoder::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU LabelEncoder compiler is unavailable: {error}"
+                ));
+            }
+            return match label_encoder::parse(node, opset)
+                .and_then(|table| label_encoder::admit(&table, shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
@@ -351,19 +558,6 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 return KernelMatch::unsupported(error.to_string());
             }
             return dense_output_match(1);
-        }
-        if add::matches(node) {
-            if let Err(error) = &self.hiprtc {
-                return KernelMatch::unsupported(format!(
-                    "AMD GPU Add compiler is unavailable: {error}"
-                ));
-            }
-            return match add::check_operator(node, opset).and_then(|()| {
-                fp32_pair::check_add_inputs(add::NAME, shapes, input_dtypes, layouts)
-            }) {
-                Ok(()) => dense_output_match(1),
-                Err(error) => KernelMatch::unsupported(error.to_string()),
-            };
         }
         if let Err(error) = matmul::check_operator(node, opset) {
             return KernelMatch::unsupported(error.to_string());
@@ -405,34 +599,6 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
 
     fn supports_node(&self, view: &GraphView<'_>, index: NodeIndex, opset: u64) -> KernelMatch {
         let node = view.node(index);
-        if attention::matches(node) || rotary_embedding::matches(node) {
-            let inputs = view.node_inputs(index);
-            return self.supports_op(
-                node,
-                opset,
-                &inputs
-                    .iter()
-                    .map(|slot| {
-                        slot.map(|id| view.value(id).shape().to_vec())
-                            .unwrap_or_default()
-                    })
-                    .collect::<Vec<_>>(),
-                &inputs
-                    .iter()
-                    .map(|slot| {
-                        slot.map(|id| view.value(id).dtype())
-                            .unwrap_or(DataType::Undefined)
-                    })
-                    .collect::<Vec<_>>(),
-                &inputs
-                    .iter()
-                    .map(|slot| {
-                        slot.map(|id| view.value(id).layout.clone())
-                            .unwrap_or_default()
-                    })
-                    .collect::<Vec<_>>(),
-            );
-        }
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN
             && view.graph().opset_import("") != Some(crate::ONNX_OPSET)
         {
@@ -440,18 +606,28 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 "AMD GPU packed operators require an ONNX opset-29 model; use the standard conversion policy",
             );
         }
-        let [Some(a), Some(b)] = view.node_inputs(index) else {
-            return KernelMatch::unsupported(
-                "AMD GPU operator requires exactly two present inputs",
-            );
-        };
-        let inputs = [view.value(*a), view.value(*b)];
+        let inputs = view.node_inputs(index);
         self.supports_op(
             node,
             opset,
-            &inputs.map(|v| v.shape().to_vec()),
-            &inputs.map(|v| v.dtype()),
-            &inputs.map(|v| v.layout.clone()),
+            &inputs
+                .iter()
+                .map(|slot| {
+                    slot.map(|id| view.value(id).shape().to_vec())
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>(),
+            &inputs
+                .iter()
+                .map(|slot| slot.map_or(DataType::Undefined, |id| view.value(id).dtype()))
+                .collect::<Vec<_>>(),
+            &inputs
+                .iter()
+                .map(|slot| {
+                    slot.map(|id| view.value(id).layout.clone())
+                        .unwrap_or_else(TensorLayout::contiguous)
+                })
+                .collect::<Vec<_>>(),
         )
     }
 
@@ -466,10 +642,32 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             rms_norm::Spec::parse(node, opset)?;
         } else if rotary_embedding::matches(node) {
             rotary_embedding::Spec::parse(node, opset)?;
+        } else if group_normalization::matches(node) {
+            group_normalization::Spec::parse(node, opset)?;
+        } else if gather_spec::matches(node) {
+            gather_spec::Spec::parse(node, opset)?;
+        } else if label_encoder::matches(node) {
+            label_encoder::parse(node, opset)?;
+        } else if one_hot_spec::matches(node) {
+            one_hot_spec::NumericSpec::parse(node, opset)?;
+        } else if ml_features::matches_extractor(node) {
+            ml_features::check_extractor(node, opset)?;
+        } else if ml_features::matches_vectorizer(node) {
+            ml_features::read_vectorizer(node, opset)?;
+        } else if linear_spec::matches(node) {
+            linear_spec::LinearProgram::parse(node, opset)?.geometry()?;
+        } else if tree_ensemble::matches(node) {
+            tree_ensemble::parse(node, opset)?;
+        } else if nxrt_ep_ops::ml_preprocess::matches(node, opset) {
+            nxrt_ep_ops::ml_preprocess::Operation::parse(node)?;
+        } else if pointwise::matches(node) {
+            pointwise::Op::parse(node, opset)?;
+        } else if softmax::matches(node) {
+            softmax::Spec::parse(node, opset)?;
+        } else if argmax::matches(node) {
+            argmax::Spec::parse(node, opset)?;
         } else if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             PackedGeometry::from_node(node, opset)?;
-        } else if add::matches(node) {
-            add::check_operator(node, opset)?;
         } else {
             matmul::check_operator(node, opset)?;
         }
@@ -482,6 +680,90 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if gather_spec::matches(node) {
+            return Ok(Box::new(gather::Gather::new(
+                gather_spec::Spec::parse(node, opset)?,
+                self.hip_kernel(&self.gather_module, &gather::SOURCE, c"gather_dense")?,
+                self.hip.clone(),
+                self.device,
+            )?));
+        }
+        if linear_spec::matches(node) {
+            return Ok(Box::new(ml_linear::Linear::new(
+                linear_spec::LinearProgram::parse(node, opset)?,
+                self.hip_kernel(&self.ml_linear_module, &ml_linear::SOURCE, c"ml_linear")?,
+                self.hip.clone(),
+                self.device,
+            )?));
+        }
+        if ml_features::matches_vectorizer(node) {
+            return Ok(Box::new(ml_feature_vectorizer::Vectorize {
+                widths: ml_features::read_vectorizer(node, opset)?,
+                kernel: self.hip_kernel(
+                    &self.feature_vectorizer_module,
+                    &ml_feature_vectorizer::SOURCE,
+                    c"ml_vectorize_features",
+                )?,
+                device: self.device,
+            }));
+        }
+        if ml_features::matches_extractor(node) {
+            ml_features::check_extractor(node, opset)?;
+            return Ok(Box::new(ml_feature_extractor::Extract::new(
+                self.hip_kernel(
+                    &self.feature_extractor_module,
+                    &ml_feature_extractor::SOURCE,
+                    c"ml_extract_features",
+                )?,
+                self.hip.clone(),
+                self.device,
+            )?));
+        }
+        if one_hot_spec::matches(node) {
+            return Ok(Box::new(ml_one_hot::OneHot::new(
+                one_hot_spec::NumericSpec::parse(node, opset)?,
+                self.hip_kernel(&self.one_hot_module, &ml_one_hot::SOURCE, c"ml_one_hot")?,
+                self.hip.clone(),
+                self.device,
+            )?));
+        }
+        if nxrt_ep_ops::ml_preprocess::matches(node, opset) {
+            return Ok(Box::new(ml_preprocess::Preprocess::new(
+                nxrt_ep_ops::ml_preprocess::Operation::parse(node)?,
+                self.hip_kernel(
+                    &self.ml_preprocess_module,
+                    &ml_preprocess::SOURCE,
+                    c"ml_preprocess",
+                )?,
+                self.hip.clone(),
+                self.device,
+            )?));
+        }
+        if pointwise::matches(node) {
+            return Ok(Box::new(pointwise::Pointwise {
+                op: pointwise::Op::parse(node, opset)?,
+                kernel: self.hip_kernel(
+                    &self.pointwise_module,
+                    &pointwise::SOURCE,
+                    c"pointwise",
+                )?,
+                device: self.device,
+            }));
+        }
+        if softmax::matches(node) {
+            return Ok(Box::new(softmax::Softmax {
+                spec: softmax::Spec::parse(node, opset)?,
+                kernel: self.hip_kernel(&self.softmax_module, softmax::SOURCE, c"softmax")?,
+                device: self.device,
+            }));
+        }
+        if argmax::matches(node) {
+            return Ok(Box::new(argmax::ArgMax {
+                spec: argmax::Spec::parse(node, opset)?,
+                kernel: self.hip_kernel(&self.argmax_module, argmax::SOURCE, c"argmax")?,
+                device: self.device,
+            }));
+        }
         if attention::matches(node) {
             return Ok(Box::new(Attention {
                 spec: attention::Spec::parse(node, opset)?,
@@ -514,6 +796,48 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 )?,
                 device: self.device,
             }));
+        }
+        if group_normalization::matches(node) {
+            return Ok(Box::new(group_normalization::GroupNorm {
+                spec: group_normalization::Spec::parse(node, opset)?,
+                kernel: self.hip_kernel(
+                    &self.group_normalization_module,
+                    nxrt_ep_ops::group_normalization::HIP_SOURCE,
+                    c"group_normalization",
+                )?,
+                device: self.device,
+            }));
+        }
+        if label_encoder::matches(node) {
+            return Ok(Box::new(label_encoder::Lookup::new(
+                label_encoder::parse(node, opset)?,
+                self.hip_kernel(
+                    &self.label_lookup_module,
+                    &label_encoder::SOURCE,
+                    c"label_encoder",
+                )?,
+                self.hip.clone(),
+                self.device,
+            )?));
+        }
+        if tree_ensemble::matches(node) {
+            let forest = tree_ensemble::parse(node, opset)?;
+            let (module, source) = match forest.geometry().dtype() {
+                DataType::Float16 => (&self.tree_half_module, &tree_ensemble::HALF_SOURCE),
+                DataType::Float32 => (&self.tree_module, &tree_ensemble::FLOAT_SOURCE),
+                DataType::Float64 => (&self.tree_double_module, &tree_ensemble::DOUBLE_SOURCE),
+                dtype => {
+                    return Err(EpError::KernelFailed(format!(
+                        "AMD GPU TreeEnsemble cannot launch for {dtype:?}; use Float16, Float32, or Float64"
+                    )));
+                }
+            };
+            return Ok(Box::new(tree_ensemble::Traversal::new(
+                forest,
+                self.hip_kernel(module, source, c"tree_ensemble")?,
+                self.hip.clone(),
+                self.device,
+            )?));
         }
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             return match PackedGeometry::from_node(node, opset)? {
@@ -557,40 +881,6 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     self.device,
                 )?)),
             };
-        }
-        if add::matches(node) {
-            add::check_operator(node, opset)?;
-            let [lhs, rhs] = shapes else {
-                return Err(fp32_pair::unsupported(
-                    add::NAME,
-                    "supply both input shapes",
-                ));
-            };
-            let mode = PairMode::for_add(lhs, rhs).ok_or_else(|| {
-                fp32_pair::unsupported(
-                    add::NAME,
-                    format!("compile equal non-scalar shapes or one matching trailing-axis vector, got {lhs:?} and {rhs:?}"),
-                )
-            })?;
-            let kernel = if mode == PairMode::Equal {
-                self.hip_kernel(
-                    &self.add_module,
-                    concat!(include_str!("add.hip"), "\0"),
-                    c"add_fp32",
-                )?
-            } else {
-                self.hip_kernel(
-                    &self.add_vector_module,
-                    concat!("#define NXRT_ADD_VECTOR\n", include_str!("add.hip"), "\0"),
-                    c"add_fp32_vector",
-                )?
-            };
-            return Ok(Box::new(Fp32Pair {
-                op: add::NAME,
-                kernel,
-                device: self.device,
-                mode,
-            }));
         }
         matmul::check_operator(node, opset)?;
         let [lhs, rhs] = shapes else {

@@ -1,0 +1,108 @@
+    {
+      uint lhs_lo = ucl::Reinterpret<int, uint>(words.x);
+      uint lhs_bits = ucl::Reinterpret<int, uint>(words.y);
+      uint rhs_lo = ucl::Reinterpret<int, uint>(factor.x);
+      uint rhs_bits = ucl::Reinterpret<int, uint>(factor.y);
+      uint lhs_mag = lhs_bits & 0x7fffffffu;
+      uint rhs_mag = rhs_bits & 0x7fffffffu;
+      bool lhs_zero = (lhs_mag | lhs_lo) == 0u;
+      bool rhs_zero = (rhs_mag | rhs_lo) == 0u;
+      bool lhs_inf = lhs_mag == 0x7ff00000u && lhs_lo == 0u;
+      bool rhs_inf = rhs_mag == 0x7ff00000u && rhs_lo == 0u;
+      bool lhs_nan = lhs_mag >= 0x7ff00000u && !lhs_inf;
+      bool rhs_nan = rhs_mag >= 0x7ff00000u && !rhs_inf;
+      uint product_lo = 0u;
+      uint product_hi = (lhs_bits ^ rhs_bits) & 0x80000000u;
+      if (lhs_nan || rhs_nan || (lhs_inf && rhs_zero) || (rhs_inf && lhs_zero)) {
+        product_hi |= 0x7ff80000u;
+      } else if (lhs_inf || rhs_inf) {
+        product_hi |= 0x7ff00000u;
+      } else if (!lhs_zero && !rhs_zero) {
+        int lhs_exp = ucl::Convert<int>(lhs_mag >> 20u) - 1023;
+        int rhs_exp = ucl::Convert<int>(rhs_mag >> 20u) - 1023;
+        uint lhs_hi = lhs_mag & 0x000fffffu;
+        uint rhs_hi = rhs_mag & 0x000fffffu;
+        if (lhs_exp == -1023) {
+          lhs_exp = -1022;
+          while (lhs_hi < 0x00100000u) {
+            lhs_hi = (lhs_hi << 1u) | (lhs_lo >> 31u);
+            lhs_lo <<= 1u;
+            lhs_exp -= 1;
+          }
+        } else {
+          lhs_hi |= 0x00100000u;
+        }
+        if (rhs_exp == -1023) {
+          rhs_exp = -1022;
+          while (rhs_hi < 0x00100000u) {
+            rhs_hi = (rhs_hi << 1u) | (rhs_lo >> 31u);
+            rhs_lo <<= 1u;
+            rhs_exp -= 1;
+          }
+        } else {
+          rhs_hi |= 0x00100000u;
+        }
+        int exponent = lhs_exp + rhs_exp;
+        if (exponent > 1023) {
+          product_hi |= 0x7ff00000u;
+        } else if (exponent >= -1076) {
+          // Four base-2^16 digits give a full significand product with 32-bit carries.
+          uint lhs[4] = {lhs_lo & 0xffffu, lhs_lo >> 16u, lhs_hi & 0xffffu, lhs_hi >> 16u};
+          uint rhs[4] = {rhs_lo & 0xffffu, rhs_lo >> 16u, rhs_hi & 0xffffu, rhs_hi >> 16u};
+          uint product[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+          for (int i = 0; i < 4; ++i) {
+            uint carry = 0u;
+            for (int j = 0; j < 4; ++j) {
+              uint digit = lhs[i] * rhs[j] + product[i + j] + carry;
+              product[i + j] = digit & 0xffffu;
+              carry = digit >> 16u;
+            }
+            product[i + 4] = carry;
+          }
+          uint product_words[6] = {
+            product[0] | (product[1] << 16u), product[2] | (product[3] << 16u),
+            product[4] | (product[5] << 16u), product[6] | (product[7] << 16u), 0u, 0u,
+          };
+          uint shift = 52u;
+          if (product_words[3] >= 0x0200u) {
+            exponent += 1;
+            shift += 1u;
+          }
+          if (exponent > 1023) {
+            product_hi |= 0x7ff00000u;
+          } else if (exponent >= -1075) {
+            shift += ucl::Convert<uint>(max(0, -1022 - exponent));
+            int word = ucl::Convert<int>(shift >> 5u);
+            uint offset = shift & 31u;
+            uint lo = product_words[word] >> offset;
+            uint hi = product_words[word + 1] >> offset;
+            if (offset != 0u) {
+              lo |= product_words[word + 1] << (32u - offset);
+              hi |= product_words[word + 2] << (32u - offset);
+            }
+            int guard_word = ucl::Convert<int>((shift - 1u) >> 5u);
+            uint guard_offset = (shift - 1u) & 31u;
+            uint guard = (product_words[guard_word] >> guard_offset) & 1u;
+            uint sticky = product_words[guard_word] & ((1u << guard_offset) - 1u);
+            for (int i = 0; i < guard_word; ++i) sticky |= product_words[i];
+            if (guard != 0u && (sticky != 0u || (lo & 1u) != 0u)) {
+              lo += 1u;
+              if (lo == 0u) hi += 1u;
+            }
+            if (hi >= 0x00200000u) {
+              exponent += 1;
+              hi = 0x00100000u;
+            }
+            if (exponent > 1023) {
+              product_hi |= 0x7ff00000u;
+            } else {
+              uint encoded_exp = hi < 0x00100000u ? 0u : ucl::Convert<uint>(max(-1022, exponent) + 1023);
+              product_hi |= (encoded_exp << 20u) | (hi & 0x000fffffu);
+              product_lo = lo;
+            }
+          }
+        }
+      }
+      words.x = ucl::Reinterpret<uint, int>(product_lo);
+      words.y = ucl::Reinterpret<uint, int>(product_hi);
+    }

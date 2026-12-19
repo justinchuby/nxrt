@@ -50,11 +50,17 @@ onnx_std.save_model(model_from_textproto, Path("roundtrip.onnx"))
 # Return a converted copy, leaving the input model untouched.
 converted = onnx_std.convert_version(model, target_opset=onnx_std.TARGET_OPSET)
 onnx_std.save_model(converted, "opset29.onnx")
+
+# Upgrade the separately versioned ONNX ML domain to its latest opset.
+# The standard-domain import stays as declared.
+ml_converted = onnx_std.convert_version(model, domain="ai.onnx.ml")
 ```
 
 Conversion is transactional: an operator whose semantics cannot be proven
 compatible raises `ValueError` with its scope, operator and revision. Custom
-domains retain their own opset imports; downgrades are not supported.
+domains retain their own opset imports; downgrades are not supported. The
+supported conversion targets are the default domain (`ai.onnx`, latest 29) and
+`ai.onnx.ml` (latest 5).
 
 The readable text DSL describes graph structure but intentionally replaces
 initializer payloads with typed placeholders. Use JSON, TextProto, or binary

@@ -446,7 +446,7 @@ impl ChildExecutor {
                 })?;
                 match output {
                     SessionOutput::Tensor(tensor) => Ok(tensor),
-                    SessionOutput::Sequence(_) => Err(RuntimeError::SequenceOp {
+                    SessionOutput::Sequence(_) | SessionOutput::MapSequence(_) | SessionOutput::Map(_) => Err(RuntimeError::SequenceOp {
                         op: "<control-flow output>".to_string(),
                         reason: format!(
                             "subgraph '{}' produced a Sequence output where this control-flow path requires a tensor",
