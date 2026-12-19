@@ -13868,6 +13868,8 @@ fn check_ml_preprocess(
 fn check_one_hot_encoder(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
+    let edge = 9_223_372_036_854_775_808.0f64;
+    let exact = (1i64 << 53) + 2;
     let categories = [
         4_294_968_321i64,
         -3,
@@ -13882,6 +13884,14 @@ fn check_one_hot_encoder(
         (f32::from_bits(0x5effffff) as i64),
         -16_777_216,
         -4_294_968_320,
+        1 << 20,
+        1 << 21,
+        1 << 51,
+        1 << 52,
+        exact - 1,
+        exact,
+        -exact,
+        edge.next_down() as i64,
     ];
     let make_graph = |shape: &[usize], dtype, zeros| {
         let mut graph = Graph::new();
@@ -13962,6 +13972,32 @@ fn check_one_hot_encoder(
         (value >= i64::MIN as f32 && value < -(i64::MIN as f32)).then_some(value as i64)
     });
     check(Tensor::from_f32(&[2, 2, 3], &fvalues)?, &expected, None)?;
+    let doubles = [
+        -3.25,
+        -0.75,
+        ((1i64 << 20) as f64) + 0.125,
+        ((1i64 << 21) as f64) + 0.125,
+        ((1i64 << 51) as f64) + 0.5,
+        (1i64 << 52) as f64,
+        exact as f64,
+        -exact as f64,
+        edge.next_down(),
+        -edge,
+        edge,
+        (-edge).next_down(),
+        f64::INFINITY,
+        f64::NAN,
+        -0.0,
+    ];
+    let make_double = |values: &[f64]| {
+        let bytes = values
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>();
+        Tensor::from_raw(DataType::Float64, vec![values.len()], &bytes)
+    };
+    let expected = doubles.map(|value| (-edge..edge).contains(&value).then_some(value as i64));
+    check(make_double(&doubles)?, &expected, Some(1))?;
     let ivals = [i32::MIN, -3, 0, 7, 999];
     let ibytes: Vec<_> = ivals.iter().flat_map(|n| n.to_ne_bytes()).collect();
     check(
@@ -13980,16 +14016,53 @@ fn check_one_hot_encoder(
     check(Tensor::from_i64(&[2, 3], &wide)?, &wide.map(Some), Some(1))?;
     check(Tensor::from_f32(&[], &[7.5])?, &[Some(7)], None)?;
     check(
+        Tensor::from_raw(DataType::Float64, vec![], &(exact as f64).to_le_bytes())?,
+        &[Some(exact)],
+        Some(0),
+    )?;
+    check(
         Tensor::from_raw(DataType::Int32, vec![0, 3], &[])?,
         &[],
         None,
     )?;
+    check(
+        Tensor::from_raw(DataType::Int32, vec![0], &[])?,
+        &[],
+        Some(0),
+    )?;
+    let rows = 1025;
+    let mut strict = build(make_graph(&[rows], DataType::Float64, Some(0)))?;
+    let mut values = vec![exact as f64; rows];
+    let valid = make_double(&values)?;
+    let expected_column = categories.iter().position(|&value| value == exact).unwrap();
+    let expected: Vec<_> = (0..categories.len())
+        .map(|i| if i == expected_column { 1.0 } else { 0.0 })
+        .collect();
+    let check_valid = |session: &mut InferenceSession| -> anyhow::Result<()> {
+        let output = session.run(&[("x", &valid)])?;
+        assert_eq!(output[0].shape, [rows, categories.len()]);
+        assert!(
+            output[0]
+                .to_vec_f32()
+                .chunks_exact(categories.len())
+                .all(|row| row == expected)
+        );
+        Ok(())
+    };
+    check_valid(&mut strict)?;
+    values[rows - 1] = f64::NAN;
+    let unknown = make_double(&values)?;
+    let error = strict
+        .run(&[("x", &unknown)])
+        .expect_err("zeros=0 rejects unknown categories");
     anyhow::ensure!(
-        build(make_graph(&[1], DataType::Int64, Some(0))).is_err(),
-        "strict OneHotEncoder accepted unsupported zeros=0"
+        format!("{error:#}").contains("unknown category with zeros=0"),
+        "{error:#}"
     );
+    drop(strict);
+    check_valid(&mut build(make_graph(&[rows], DataType::Float64, Some(0)))?)?;
     println!(
-        "PASS: strict numeric OneHotEncoder maps truncated FP32 and exact INT32/INT64 categories"
+        "PASS: strict numeric OneHotEncoder maps all four numeric dtypes and detects unknown categories on device"
     );
     Ok(())
 }
