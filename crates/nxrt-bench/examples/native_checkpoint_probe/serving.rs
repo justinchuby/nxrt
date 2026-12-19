@@ -2344,6 +2344,13 @@ fn score_floor(
     .map(|s| s.total())
 }
 
+#[derive(Default)]
+struct Measurement {
+    score: Option<Score>,
+    charge: SetupCharge,
+    missed_retention: Vec<usize>,
+}
+
 fn measure(
     config: &Config,
     workers: &[Worker],
@@ -2352,7 +2359,7 @@ fn measure(
     case: PromptCase,
     basis: SetupBasis,
     mut calibration: Calibration<'_, '_>,
-) -> anyhow::Result<(Option<Score>, SetupCharge)> {
+) -> anyhow::Result<Measurement> {
     let (_, cold) = trial_case(workers, Schedule::Serial, "warmup", 0, reference, case)?;
     let charge = if case.extra.is_none()
         && config
@@ -2401,7 +2408,10 @@ fn measure(
                     json!({"pruned_schedule":schedules[i],"observations":round+1,
                     "model":model,"unreachable_limit":metric})
                 );
-                return Ok((None, charge));
+                return Ok(Measurement {
+                    charge,
+                    ..Default::default()
+                });
             }
             if let Calibration::Probe(probes) = &mut calibration {
                 probes.record(i, &requests)?;
@@ -2427,7 +2437,10 @@ fn measure(
                 "{}",
                 json!({"pruned_after_rounds":round+1, "score_floor_ms":floor, "ceiling_ms":ceiling})
             );
-            return Ok((None, charge));
+            return Ok(Measurement {
+                charge,
+                ..Default::default()
+            });
         }
     }
     let mut retention = DecodeRetention::checks(config);
@@ -2441,22 +2454,31 @@ fn measure(
         .zip(&mut samples)
         .map(|(&schedule, sample)| sample.summarize(config, schedule, "calibration", case.extra))
         .unzip();
-    if !retention.iter().all(|check| check.passes("calibration")) {
-        return Ok((None, charge));
+    let mut measured = Measurement {
+        charge,
+        missed_retention: retention
+            .iter()
+            .filter(|check| !check.passes("calibration"))
+            .map(|check| check.model)
+            .collect(),
+        score: None,
+    };
+    if !measured.missed_retention.is_empty() {
+        return Ok(measured);
     }
-    let score = rank_schedules(
+    measured.score = rank_schedules(
         config.arrival_mix(),
         schedules.clone(),
         &medians,
         &eligible,
-        charge.total_ms,
+        measured.charge.total_ms,
     );
     println!(
         "{}",
         json!({"schedules":schedules,"median_ms":medians,"eligible":eligible,
-        "selected_schedule":score.as_ref().filter(|_| config.arrival_mix().is_none()).map(|s|s.schedules[0])})
+        "selected_schedule":measured.score.as_ref().filter(|_| config.arrival_mix().is_none()).map(|s|s.schedules[0])})
     );
-    Ok((score, charge))
+    Ok(measured)
 }
 
 fn validate_latency(
@@ -2748,7 +2770,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                     return Ok(result.0);
                 }
                 let mut probes = split_probes::Samples::new(&config, &drift);
-                let (score, charge) = measure(
+                let Measurement { score, charge, .. } = measure(
                     &config,
                     workers,
                     assigned,
@@ -5097,7 +5119,11 @@ mod tests {
             }
         });
         let mut reference = vec![];
-        let (score, setup) = measure(
+        let Measurement {
+            score,
+            charge: setup,
+            ..
+        } = measure(
             &config,
             &[worker],
             &vec![vec![]],
