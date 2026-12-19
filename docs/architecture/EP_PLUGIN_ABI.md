@@ -91,6 +91,17 @@ Referenced provider-owned initializers stay in the Compile projection, not in
 the invocation input list. Unused initializers are not projected or uploaded.
 The plugin still routes its internal kernel slots.
 
+For an explicitly selected Native strict Device partition, the session option
+`nxrt.pre_factory.amdgpu.masked_flash_graph=1` opts into the gfx942 masked
+Flash region profile. It accepts a closed opset-29 FP16 cache round trip
+around causal Attention, including a dense INT64 `[batch, past + query]`
+mask's Cast to BOOL and Unsqueeze with immutable axes `[1, 2]`. Each call
+launches one HIP graph with mask conversion and dependent Flash nodes and
+waits for completion. Unsupported regions fail rather than launching
+eagerly or falling back. This profile does not admit a mask conversion
+shared with another region, select ordinary ROCm graphs, or retain graph
+addresses across invocations.
+
 ### Closed rewrites with strict Device initializers
 
 A Native strict Device factory that already owns immutable initializers can

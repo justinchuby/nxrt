@@ -14,10 +14,9 @@ use crate::{attention, pointwise};
 
 const DOMAIN: &str = "pkg.nxrt._private.amdgpu";
 const OP: &str = "AttentionF16Cache";
+const MASKED_OP: &str = "MaskedFlashF16Cache";
 
-static PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
-    Pattern::parse_ort(
-        r"
+const SOURCE_PATTERN: &str = r"
     (q, k, v, pk, pv) => {
         kh = Cast(k)
         vh = Cast(v)
@@ -29,9 +28,22 @@ static PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
         nk = Cast(nkf)
         nv = Cast(nvf)
         return y, nk, nv
-    }",
+    }";
+
+static PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
+    Pattern::parse_ort(SOURCE_PATTERN).expect("AMD FP16 cache Attention pattern must compile")
+});
+static MASKED_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
+    Pattern::parse_ort(
+        &SOURCE_PATTERN
+            .replace("(q, k, v, pk, pv)", "(q, k, v, raw, axes, pk, pv)")
+            .replace(
+                "kh = Cast(k)",
+                "converted = Cast(raw)\n        mask = Unsqueeze(converted, axes)\n        kh = Cast(k)",
+            )
+            .replace("vf, None,", "vf, mask,"),
     )
-    .expect("AMD FP16 cache Attention pattern must compile")
+    .expect("AMD masked FP16 cache Attention pattern must compile")
 });
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,7 +62,11 @@ fn unsupported(reason: impl std::fmt::Display) -> EpError {
 }
 
 pub(crate) fn matches(node: &Node) -> bool {
-    node.domain() == DOMAIN && node.op_type == OP
+    node.domain() == DOMAIN && matches!(node.op_type.as_str(), OP | MASKED_OP)
+}
+
+pub(crate) fn is_masked(node: &Node) -> bool {
+    node.op_type == MASKED_OP
 }
 
 fn check_slots(graph: &Graph, slots: Slots, spec: &attention::Spec) -> Result<()> {
@@ -67,6 +83,14 @@ fn check_slots(graph: &Graph, slots: Slots, spec: &attention::Spec) -> Result<()
             .unwrap_or_default()
     });
     spec.supports_storage(&shapes, &dtypes, &layouts, attention::Cache::Float16)?;
+    if slots.inputs[3].is_some() {
+        if dtypes[3] != DataType::Int64 || !dense(&shapes[3], &layouts[3]) {
+            return Err(unsupported(
+                "bind the original dense INT64 mask for masked Flash",
+            ));
+        }
+        spec.supports_flash_mask(&shapes)?;
+    }
     spec.supports_known_outputs(&shapes, slots.outputs.map(|id| graph.value(id).shape()))?;
     for (id, (dtype, rank)) in slots.outputs.into_iter().zip([
         (DataType::Float32, 3),
@@ -84,6 +108,51 @@ fn check_slots(graph: &Graph, slots: Slots, spec: &attention::Spec) -> Result<()
         }
     }
     Ok(())
+}
+
+fn mask_source(
+    graph: &Graph,
+    raw: ValueId,
+    axes: ValueId,
+    converted: ValueId,
+    mask: ValueId,
+) -> bool {
+    let raw = graph.value(raw);
+    let converted = graph.value(converted);
+    let mask = graph.value(mask);
+    let Some(cast) = converted.producer().map(|id| graph.node(id)) else {
+        return false;
+    };
+    let Some(view) = mask.producer().map(|id| graph.node(id)) else {
+        return false;
+    };
+    let [batch, total] = raw.shape() else {
+        return false;
+    };
+    let Some(nxrt_ir::WeightRef::Inline(axes)) = graph
+        .initializer(axes)
+        .filter(|_| graph.is_constant_initializer(axes))
+    else {
+        return false;
+    };
+    const AXES: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0];
+    raw.dtype() == DataType::Int64
+        && converted.dtype() == DataType::Bool
+        && mask.dtype() == DataType::Bool
+        && converted.shape() == raw.shape()
+        && mask.shape() == [*batch, 1.into(), 1.into(), *total]
+        && axes.dtype == DataType::Int64
+        && axes.dims == [2]
+        && axes.data.as_ref() == AXES
+        && [raw, converted, mask]
+            .iter()
+            .all(|v| dense(v.shape(), &v.layout))
+        && graph.effective_opset(cast) == Some(29)
+        && graph.effective_opset(view) == Some(29)
+        && cast.attributes.len() == 1
+        && cast.attr("to").and_then(nxrt_ir::Attribute::as_int)
+            == Some(i64::from(DataType::Bool.to_onnx()))
+        && view.attributes.is_empty()
 }
 
 fn dense(shape: &[nxrt_ir::Dim], layout: &TensorLayout) -> bool {
@@ -114,6 +183,22 @@ fn plain_cast(graph: &Graph, from: ValueId, to: ValueId, src: DataType, dst: Dat
 }
 
 pub(crate) struct Fuse;
+pub(crate) struct MaskedFuse;
+
+impl OptimizationPass for MaskedFuse {
+    fn name(&self) -> &str {
+        "amdgpu-fuse-graph-masked-f16-cache-attention"
+    }
+
+    fn run(&self, _: &mut Graph, _: &PassContext) -> graph_rewrite::Result<()> {
+        Ok(())
+    }
+
+    fn closed_replacements(&self, graph: &Graph) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
+        replacements(graph, true)
+    }
+}
+
 impl OptimizationPass for Fuse {
     fn name(&self) -> &str {
         "amdgpu-fuse-f16-cache-attention"
@@ -125,104 +210,124 @@ impl OptimizationPass for Fuse {
     }
 
     fn closed_replacements(&self, graph: &Graph) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
-        let session = MatchSession::new(graph)?;
-        let mut claimed = HashSet::new();
-        let mut replacements = Vec::new();
-        for matched in session.find_matches(
-            &PATTERN,
-            MatchOptions {
-                boundary: BoundaryPolicy::OrtBoundary,
-                budget_scope: MatchBudgetScope::Root,
-                ..Default::default()
-            },
-        )? {
-            if matched.nodes().iter().any(|id| {
-                let node = graph.node(*id);
-                claimed.contains(id) || node.has_runtime_artifact() || !node.overload.is_empty()
-            }) {
-                continue;
-            }
-            let capture = |name| {
-                matched
-                    .value(name)
-                    .map(|v| v.expect("fixed Attention pattern slot").id())
-            };
-            let (q, k, v, pk, pv) = (
-                capture("q")?,
-                capture("k")?,
-                capture("v")?,
-                capture("pk")?,
-                capture("pv")?,
-            );
-            let (kh, vh, kf, vf) = (
-                capture("kh")?,
-                capture("vh")?,
-                capture("kf")?,
-                capture("vf")?,
-            );
-            let (pkf, pvf, nkf, nvf) = (
-                capture("pkf")?,
-                capture("pvf")?,
-                capture("nkf")?,
-                capture("nvf")?,
-            );
-            let (y, nk, nv) = (capture("y")?, capture("nk")?, capture("nv")?);
-            use DataType::{Float16 as Half, Float32 as Float};
-            if ![
-                (k, kh, Float, Half),
-                (v, vh, Float, Half),
-                (kh, kf, Half, Float),
-                (vh, vf, Half, Float),
-                (pk, pkf, Half, Float),
-                (pv, pvf, Half, Float),
-                (nkf, nk, Float, Half),
-                (nvf, nv, Float, Half),
-            ]
-            .into_iter()
-            .all(|(from, to, src, dst)| plain_cast(graph, from, to, src, dst))
-            {
-                continue;
-            }
-            let attention = graph.node(
-                graph
-                    .value(y)
-                    .producer()
-                    .expect("pattern Attention producer"),
-            );
-            let Ok(spec) =
-                attention::Spec::parse(attention, graph.effective_opset(attention).unwrap_or(0))
-            else {
-                continue;
-            };
-            let slots = Slots {
-                inputs: [Some(q), Some(k), Some(v), None, Some(pk), Some(pv)],
-                outputs: [y, nk, nv],
-            };
-            if check_slots(graph, slots, &spec).is_err() {
-                continue;
-            }
-            let mut replacement = Node::new(
-                attention.id(),
-                OP,
-                slots.inputs.to_vec(),
-                slots.outputs.to_vec(),
-            );
-            replacement.name = attention.name.clone();
-            replacement.set_domain(DOMAIN);
-            replacement.version = Some(1);
-            replacement.set_required_runtime_artifact(Arc::new(Proof { slots, spec }));
-            claimed.extend(matched.nodes().iter().copied());
-            replacements.push(ClosedReplacement {
-                source_nodes: matched.nodes().to_vec(),
-                replacement,
-            });
-        }
-        Ok(replacements)
+        replacements(graph, false)
     }
 }
 
+fn replacements(graph: &Graph, is_masked: bool) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
+    let session = MatchSession::new(graph)?;
+    let mut claimed = HashSet::new();
+    let mut replacements = Vec::new();
+    let options = MatchOptions {
+        boundary: BoundaryPolicy::OrtBoundary,
+        budget_scope: MatchBudgetScope::Root,
+        ..Default::default()
+    };
+    let pattern = if is_masked { &MASKED_PATTERN } else { &PATTERN };
+    for matched in session.find_matches(pattern, options)? {
+        if matched.nodes().iter().any(|id| {
+            let node = graph.node(*id);
+            claimed.contains(id) || node.has_runtime_artifact() || !node.overload.is_empty()
+        }) {
+            continue;
+        }
+        let capture = |name| {
+            matched
+                .value(name)
+                .map(|v| v.expect("fixed Attention pattern slot").id())
+        };
+        let (q, k, v, pk, pv) = (
+            capture("q")?,
+            capture("k")?,
+            capture("v")?,
+            capture("pk")?,
+            capture("pv")?,
+        );
+        let (kh, vh, kf, vf) = (
+            capture("kh")?,
+            capture("vh")?,
+            capture("kf")?,
+            capture("vf")?,
+        );
+        let (pkf, pvf, nkf, nvf) = (
+            capture("pkf")?,
+            capture("pvf")?,
+            capture("nkf")?,
+            capture("nvf")?,
+        );
+        let (y, nk, nv) = (capture("y")?, capture("nk")?, capture("nv")?);
+        use DataType::{Float16 as Half, Float32 as Float};
+        if ![
+            (k, kh, Float, Half),
+            (v, vh, Float, Half),
+            (kh, kf, Half, Float),
+            (vh, vf, Half, Float),
+            (pk, pkf, Half, Float),
+            (pv, pvf, Half, Float),
+            (nkf, nk, Float, Half),
+            (nvf, nv, Float, Half),
+        ]
+        .into_iter()
+        .all(|(from, to, src, dst)| plain_cast(graph, from, to, src, dst))
+        {
+            continue;
+        }
+        let attention = graph.node(
+            graph
+                .value(y)
+                .producer()
+                .expect("pattern Attention producer"),
+        );
+        let Ok(spec) = attention::Spec::parse_with_mask(
+            attention,
+            graph.effective_opset(attention).unwrap_or(0),
+            is_masked,
+        ) else {
+            continue;
+        };
+        let mask = if is_masked {
+            let raw = capture("raw")?;
+            if !mask_source(
+                graph,
+                raw,
+                capture("axes")?,
+                capture("converted")?,
+                capture("mask")?,
+            ) {
+                continue;
+            }
+            Some(raw)
+        } else {
+            None
+        };
+        let slots = Slots {
+            inputs: [Some(q), Some(k), Some(v), mask, Some(pk), Some(pv)],
+            outputs: [y, nk, nv],
+        };
+        if check_slots(graph, slots, &spec).is_err() {
+            continue;
+        }
+        let mut replacement = Node::new(
+            attention.id(),
+            if is_masked { MASKED_OP } else { OP },
+            slots.inputs.to_vec(),
+            slots.outputs.to_vec(),
+        );
+        replacement.name = attention.name.clone();
+        replacement.set_domain(DOMAIN);
+        replacement.version = Some(1);
+        replacement.set_required_runtime_artifact(Arc::new(Proof { slots, spec }));
+        claimed.extend(matched.nodes().iter().copied());
+        replacements.push(ClosedReplacement {
+            source_nodes: matched.nodes().to_vec(),
+            replacement,
+        });
+    }
+    Ok(replacements)
+}
+
 pub(crate) fn check_node(graph: &Graph, node: &Node, opset: u64) -> Result<attention::Spec> {
-    let ([Some(q), Some(k), Some(v), None, Some(pk), Some(pv)], [Some(y), Some(nk), Some(nv)]) =
+    let ([Some(q), Some(k), Some(v), mask, Some(pk), Some(pv)], [Some(y), Some(nk), Some(nv)]) =
         (node.inputs(), node.outputs())
     else {
         return Err(unsupported(
@@ -230,7 +335,7 @@ pub(crate) fn check_node(graph: &Graph, node: &Node, opset: u64) -> Result<atten
         ));
     };
     let slots = Slots {
-        inputs: [Some(*q), Some(*k), Some(*v), None, Some(*pk), Some(*pv)],
+        inputs: [Some(*q), Some(*k), Some(*v), *mask, Some(*pk), Some(*pv)],
         outputs: [*y, *nk, *nv],
     };
     let Some(proof) = node
@@ -238,6 +343,7 @@ pub(crate) fn check_node(graph: &Graph, node: &Node, opset: u64) -> Result<atten
         .filter(|proof| proof.slots == slots)
         .filter(|_| {
             matches(node)
+                && is_masked(node) == mask.is_some()
                 && opset == 1
                 && node.overload.is_empty()
                 && node.attributes.is_empty()
@@ -355,7 +461,7 @@ mod tests {
         let mut inputs = masked.node(attention).inputs().to_vec();
         inputs[3] = Some(mask);
         masked.set_node_inputs(attention, inputs);
-        assert!(Fuse.closed_replacements(&masked).unwrap().is_empty());
+        assert!(MaskedFuse.closed_replacements(&masked).unwrap().is_empty());
 
         let mut bad_output = graph.clone();
         let y = bad_output.outputs()[0];
@@ -363,6 +469,66 @@ mod tests {
         shape[2] = 14.into();
         bad_output.value_mut(y).set_shape(shape);
         assert!(Fuse.closed_replacements(&bad_output).unwrap().is_empty());
+    }
+
+    #[test]
+    fn masked_flash_owns_the_closed_mask_program_and_exact_state_ports() {
+        let (mut graph, attention, kh, _) = region();
+        let ids = graph.values().keys().collect::<Vec<_>>();
+        for id in ids {
+            let shape = graph.value(id).shape();
+            let [_, _, .., Dim::Static(width)] = shape else {
+                continue;
+            };
+            let width = if matches!(*width, 9 | 15) { 192 } else { 64 };
+            let axis = shape.len() - 1;
+            graph.value_mut(id).set_dim(axis, Dim::Static(width));
+        }
+        let total = graph.value(graph.outputs()[1]).shape()[2];
+        let raw = graph.create_value(DataType::Int64, vec![2.into(), total]);
+        let converted = cast(&mut graph, raw, DataType::Bool);
+        let axes = graph.create_value(DataType::Int64, vec![2.into()]);
+        graph.set_initializer(
+            axes,
+            nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                DataType::Int64,
+                vec![2],
+                [1i64.to_le_bytes(), 2i64.to_le_bytes()].concat(),
+            ))),
+        );
+        let mask = graph.create_value(DataType::Bool, vec![2.into(), 1.into(), 1.into(), total]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Unsqueeze",
+            vec![Some(converted), Some(axes)],
+            vec![mask],
+        ));
+        graph.insert_input(3, raw);
+        graph.replace_input(attention, 3, Some(mask));
+        assert!(Fuse.closed_replacements(&graph).unwrap().is_empty());
+        let mut rewrites = MaskedFuse.closed_replacements(&graph).unwrap();
+        assert_eq!(rewrites.len(), 1);
+        let rewrite = rewrites.pop().unwrap();
+        assert_eq!(rewrite.source_nodes.len(), 11);
+        assert_eq!(rewrite.replacement.inputs()[3], Some(raw));
+        assert_eq!(
+            rewrite.replacement.output_values().collect::<Vec<_>>(),
+            graph.outputs()
+        );
+        assert!(check_node(&graph, &rewrite.replacement, 1).is_err());
+        let mut escaped = graph.clone();
+        escaped.insert_output(3, kh);
+        assert!(MaskedFuse.closed_replacements(&escaped).unwrap().is_empty());
+        let mut shared_mask = graph.clone();
+        shared_mask.insert_output(3, mask);
+        assert!(
+            MaskedFuse
+                .closed_replacements(&shared_mask)
+                .unwrap()
+                .is_empty()
+        );
+        graph.value_mut(mask).set_dim(1, Dim::Static(3));
+        assert!(MaskedFuse.closed_replacements(&graph).unwrap().is_empty());
     }
 
     #[test]

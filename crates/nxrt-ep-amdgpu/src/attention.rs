@@ -6,7 +6,7 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::{DataType, DeviceId, Dim, Node, Shape, TensorLayout};
 
-use crate::hip::{HipKernel, overlaps, ptr_arg};
+use crate::hip::{GraphApi, HipKernel, overlaps, ptr_arg};
 
 const THREADS: u32 = 128;
 pub(crate) const WAVE64_LANES: usize = 64;
@@ -52,17 +52,21 @@ impl Cache {
 
 impl Spec {
     pub(crate) fn parse(node: &Node, opset: u64) -> Result<Self> {
+        Self::parse_with_mask(node, opset, false)
+    }
+
+    pub(crate) fn parse_with_mask(node: &Node, opset: u64, masked: bool) -> Result<Self> {
         if !matches(node)
             || opset != crate::ONNX_OPSET
             || !node.overload.is_empty()
             || !matches!(
                 node.inputs(),
-                [Some(_), Some(_), Some(_), None, Some(_), Some(_)]
+                [Some(_), Some(_), Some(_), mask, Some(_), Some(_)] if mask.is_some() == masked
             )
             || !matches!(node.outputs(), [Some(_), Some(_), Some(_)])
         {
             return Err(unavailable(
-                "requires standard opset 29 with Q/K/V, an omitted mask, explicit past K/V, and Y/present K/present V; use another provider for other port layouts",
+                "requires standard opset 29 with Q/K/V, explicit past K/V, and Y/present K/present V; bind a BOOL mask only for the closed masked FP16-cache region",
             ));
         }
         validate_attention_head_attributes(
@@ -86,7 +90,7 @@ impl Spec {
             })
         {
             return Err(unavailable(
-                "supports causal unmasked attention without window, softcap, or extra score outputs; use another provider for those modes",
+                "supports causal attention without window, softcap, or extra score outputs; use another provider for those modes",
             ));
         }
         let heads = |name| {
@@ -224,6 +228,82 @@ impl Spec {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn supports_flash_mask(&self, shapes: &[Shape; 6]) -> Result<()> {
+        let [q, k, v, mask, pk, pv] = shapes;
+        if q[2].as_static().and_then(|n| n.checked_div(self.q_heads)) != Some(64)
+            || [k, v]
+                .iter()
+                .any(|x| x[2].as_static().and_then(|n| n.checked_div(self.kv_heads)) != Some(64))
+            || [pk, pv]
+                .iter()
+                .any(|x| x[3].as_static().is_some_and(|n| n != 64))
+            || mask.len() != 2
+        {
+            return Err(unavailable(
+                "masked Flash requires 64-element heads and a dense INT64 [B,P+S] source mask",
+            ));
+        }
+        Self::check_mask_extents(
+            q[0].as_static(),
+            q[1].as_static(),
+            pk[2].as_static(),
+            mask[0].as_static(),
+            mask[1].as_static(),
+        )
+    }
+
+    fn check_mask_extents(
+        batch: Option<usize>,
+        seq: Option<usize>,
+        past: Option<usize>,
+        mask_batch: Option<usize>,
+        mask_total: Option<usize>,
+    ) -> Result<()> {
+        let total = past
+            .zip(seq)
+            .map(|(p, s)| {
+                p.checked_add(s)
+                    .ok_or_else(|| unavailable("mask length P+S exceeds addressable storage"))
+            })
+            .transpose()?;
+        if batch.zip(mask_batch).is_some_and(|(b, m)| b != m)
+            || total.zip(mask_total).is_some_and(|(t, m)| t != m)
+        {
+            return Err(unavailable(
+                "bind the mask for the current batch and logical present length P+S",
+            ));
+        }
+        Ok(())
+    }
+
+    fn flash_grid(&self, geometry: &Geometry) -> Result<(u32, u32, u32)> {
+        if geometry.key_width != 64 || geometry.value_width != 64 {
+            return Err(unavailable("masked Flash requires 64-element K/V heads"));
+        }
+        let threads = if geometry.seq == 1 { 64 } else { 256 };
+        let overflow =
+            || unavailable("masked Flash grid exceeds HIP launch limits; reduce batch or sequence");
+        let copies = geometry
+            .key_elements
+            .checked_add(geometry.value_elements)
+            .ok_or_else(overflow)?
+            .div_ceil(threads);
+        let rows_per_group = geometry
+            .seq
+            .checked_mul(self.q_heads / self.kv_heads)
+            .ok_or_else(overflow)?;
+        let flash = geometry.y[0]
+            .checked_mul(self.kv_heads)
+            .and_then(|n| n.checked_mul(rows_per_group.div_ceil(threads / 64)))
+            .ok_or_else(overflow)?;
+        let grid = copies
+            .checked_add(flash)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n.checked_mul(threads as u32).is_some())
+            .ok_or_else(overflow)?;
+        Ok((grid, threads as u32, copies as u32))
     }
 
     fn validate_known_dimensions(
@@ -375,6 +455,28 @@ pub(crate) struct Attention {
     pub(crate) device: DeviceId,
     pub(crate) cache: Cache,
     pub(crate) wave64_decode: Option<Arc<HipKernel>>,
+    pub(crate) masked_graph: Option<GraphApi>,
+}
+
+impl Attention {
+    fn check_mask(
+        &self,
+        present: bool,
+        dtype: DataType,
+        shape: &[usize],
+        g: &Geometry,
+    ) -> Result<()> {
+        if self.masked_graph.is_some() {
+            if !present || dtype != DataType::Int64 || shape != [g.y[0], g.present_key[2]] {
+                return Err(unavailable(
+                    "masked Flash requires an INT64 [B,P+S] source mask matching the logical KV length",
+                ));
+            }
+        } else if present {
+            return Err(unavailable("mask must be omitted for unmasked Attention"));
+        }
+        Ok(())
+    }
 }
 
 impl Kernel for Attention {
@@ -395,17 +497,14 @@ impl Kernel for Attention {
             ));
         };
         let source = [q, k, v, pk, pv];
-        if mask.present
-            || INPUT_SLOTS.iter().zip(source).any(|(&slot, input)| {
-                input.dtype != self.cache.input_dtype(slot)
-                    || (!input.present && (slot < 4 || !input.shape.contains(&0)))
-            })
-        {
-            return Err(unavailable(
-                "bind FP32 current Q/K/V and FP16 past K/V with no mask",
-            ));
+        if INPUT_SLOTS.iter().zip(source).any(|(&slot, input)| {
+            input.dtype != self.cache.input_dtype(slot)
+                || (!input.present && (slot < 4 || !input.shape.contains(&0)))
+        }) {
+            return Err(unavailable("bind FP32 current Q/K/V and FP16 past K/V"));
         }
         let geometry = self.spec.geometry(source.map(|view| view.shape))?;
+        self.check_mask(mask.present, mask.dtype, mask.shape, &geometry)?;
         Ok(Some(vec![
             geometry.y.to_vec(),
             geometry.present_key.to_vec(),
@@ -417,11 +516,29 @@ impl Kernel for Attention {
         let ([q, k, v, mask, pk, pv], [y, k_out, v_out]) = (inputs, outputs) else {
             return Err(unavailable("bind six positional inputs and three outputs"));
         };
-        if !mask.is_absent() {
-            return Err(unavailable("mask must be omitted"));
-        }
         let source = [q, k, v, pk, pv];
         let geometry = self.spec.geometry(source.map(|view| view.shape))?;
+        self.check_mask(!mask.is_absent(), mask.dtype, mask.shape, &geometry)?;
+        let flash = self
+            .masked_graph
+            .as_ref()
+            .map(|api| {
+                mask.validate()?;
+                if mask.device != self.device
+                    || !mask.is_contiguous()
+                    || !mask
+                        .data_ptr::<c_void>()
+                        .addr()
+                        .is_multiple_of(align_of::<i64>())
+                {
+                    return Err(unavailable(
+                        "bind a dense, aligned INT64 mask on the same AMD GPU as Q/K/V",
+                    ));
+                }
+                Ok((api, self.spec.flash_grid(&geometry)?))
+            })
+            .transpose()?;
+        let mask_ptr = mask.data_ptr::<c_void>();
         let mut destinations = [y, k_out, v_out];
         for ((out, expected), dtype) in destinations
             .iter()
@@ -481,6 +598,13 @@ impl Kernel for Attention {
                     .iter()
                     .zip(out_sizes)
                     .any(|(ptr, bytes)| overlaps(ptr.addr(), bytes, out.addr(), out_sizes[index]))
+                || (flash.is_some()
+                    && overlaps(
+                        mask_ptr.addr(),
+                        mask.byte_size(),
+                        out.addr(),
+                        out_sizes[index],
+                    ))
             {
                 return Err(unavailable(
                     "bind disjoint outputs; this kernel does not update KV in place",
@@ -497,7 +621,7 @@ impl Kernel for Attention {
             geometry.key_elements as u64,
             geometry.value_elements as u64,
         ];
-        let mut copy_blocks = geometry.copy_blocks;
+        let mut copy_blocks = flash.map_or(geometry.copy_blocks, |(_, (_, _, copies))| copies);
         let mut root_scale = self
             .spec
             .scale
@@ -535,6 +659,20 @@ impl Kernel for Attention {
             ptr_arg(&mut copy_blocks),
             ptr_arg(&mut root_scale),
         ];
+        if let Some((api, (blocks, threads, _))) = flash {
+            // SAFETY: In strict Device execution the checked operands stay
+            // bound through the fence, or are quarantined on unknown completion.
+            return unsafe {
+                self.kernel.launch_masked_graph(
+                    api,
+                    blocks,
+                    threads,
+                    args,
+                    mask_ptr.cast(),
+                    mask.numel(),
+                )
+            };
+        }
         let kernel = if geometry.is_wave64_decode() {
             self.wave64_decode.as_ref().unwrap_or(&self.kernel)
         } else {

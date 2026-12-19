@@ -12,6 +12,71 @@ use crate::ffi::{load_library, symbol};
 
 pub(crate) type Handle = *mut c_void;
 
+// ROCm's hipKernelNodeParams uses dim3 (three unsigned ints), not a pointer.
+#[repr(C)]
+struct GraphKernelParams {
+    block_dim: [c_uint; 3],
+    extra: *mut Handle,
+    function: Handle,
+    grid_dim: [c_uint; 3],
+    args: *mut Handle,
+    shared_bytes: c_uint,
+}
+
+pub(crate) struct GraphApi {
+    create: unsafe extern "C" fn(*mut Handle, c_uint) -> c_int,
+    add_kernel: unsafe extern "C" fn(
+        *mut Handle,
+        Handle,
+        *const Handle,
+        usize,
+        *const GraphKernelParams,
+    ) -> c_int,
+    instantiate:
+        unsafe extern "C" fn(*mut Handle, Handle, *mut Handle, *mut c_char, usize) -> c_int,
+    launch: unsafe extern "C" fn(Handle, Handle) -> c_int,
+    destroy_exec: unsafe extern "C" fn(Handle) -> c_int,
+    destroy_graph: unsafe extern "C" fn(Handle) -> c_int,
+}
+
+struct InvocationGraph<'a> {
+    graph_api: &'a GraphApi,
+    kernel: Arc<HipKernel>,
+    graph: Handle,
+    exec: Handle,
+    mask: NonNull<c_void>,
+}
+
+impl Drop for InvocationGraph<'_> {
+    fn drop(&mut self) {
+        let device = &self.kernel.device;
+        // SAFETY: The caller holds the device selection and either never
+        // submitted this graph or received successful stream completion.
+        for (handle, destroy, label) in [
+            (
+                self.exec,
+                self.graph_api.destroy_exec,
+                "hipGraphExecDestroy",
+            ),
+            (self.graph, self.graph_api.destroy_graph, "hipGraphDestroy"),
+        ] {
+            if !handle.is_null()
+                && let Err(error) =
+                    device
+                        .api
+                        .check(unsafe { destroy(handle) }, label, device.ordinal)
+            {
+                tracing::error!(%error, "AMD invocation HIP graph teardown failed");
+            }
+        }
+        // SAFETY: The scratch owner is private to the completed or
+        // unsubmitted graph and is released exactly once.
+        if let Err(error) = unsafe { device.free(self.mask.as_ptr()) } {
+            tracing::error!(%error, "AMD invocation HIP mask release failed");
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 #[repr(i32)]
 pub(crate) enum CopyKind {
@@ -373,6 +438,140 @@ unsafe impl Send for HipKernel {}
 unsafe impl Sync for HipKernel {}
 
 impl HipKernel {
+    pub(crate) fn graph_api(&self) -> Result<GraphApi> {
+        let library = &self.device.api.library;
+        // SAFETY: All entries come from the same retained HIP image and
+        // match the graph-management ABI. Only the graph path requires them.
+        unsafe {
+            Ok(GraphApi {
+                create: symbol(library, c"hipGraphCreate")?,
+                add_kernel: symbol(library, c"hipGraphAddKernelNode")?,
+                instantiate: symbol(library, c"hipGraphInstantiate")?,
+                launch: symbol(library, c"hipGraphLaunch")?,
+                destroy_exec: symbol(library, c"hipGraphExecDestroy")?,
+                destroy_graph: symbol(library, c"hipGraphDestroy")?,
+            })
+        }
+    }
+
+    /// Submit only a HIP graph. Device buffers must be owned by the strict
+    /// invocation, which quarantines its bindings if completion is unknown.
+    /// Argument types must match this module function's kernel ABI.
+    pub(crate) unsafe fn launch_masked_graph(
+        self: &Arc<Self>,
+        graph_api: &GraphApi,
+        blocks: u32,
+        threads: u32,
+        flash_args: [Handle; 18],
+        mut raw_mask: *const i64,
+        elements: usize,
+    ) -> Result<()> {
+        let device = &self.device;
+        let _guard = device.select()?;
+        let check = |status, name| device.api.check(status, name, device.ordinal);
+        let convert_grid = u32::try_from(elements.div_ceil(256))
+            .ok().filter(|n| *n != 0 && n.checked_mul(256).is_some())
+            .ok_or_else(|| EpError::KernelFailed(
+                "AMD masked Flash mask conversion exceeds HIP launch limits; reduce batch or sequence".into()
+            ))?;
+        let mut converter = ptr::null_mut();
+        // SAFETY: The converter symbol is in the same retained module.
+        check(
+            unsafe {
+                (device.api.module_get_function)(
+                    &mut converter,
+                    self.module.as_ptr(),
+                    c"nxrt_flash_mask_cast_i64_bool".as_ptr(),
+                )
+            },
+            "hipModuleGetFunction(mask converter)",
+        )?;
+        let mask = device.allocate(elements)?;
+        let mut invocation = InvocationGraph {
+            graph_api,
+            kernel: self.clone(),
+            graph: ptr::null_mut(),
+            exec: ptr::null_mut(),
+            mask,
+        };
+        let mut bool_mask = mask.as_ptr();
+        let mut elements = elements as u64;
+        let mut converter_args = [
+            ptr_arg(&mut raw_mask),
+            ptr_arg(&mut bool_mask),
+            ptr_arg(&mut elements),
+        ];
+        let converter_params = GraphKernelParams {
+            block_dim: [256, 1, 1],
+            extra: ptr::null_mut(),
+            function: converter,
+            grid_dim: [convert_grid, 1, 1],
+            args: converter_args.as_mut_ptr(),
+            shared_bytes: 0,
+        };
+        let mut mask_node = ptr::null_mut();
+        let mut node = ptr::null_mut();
+        let mut args = [ptr::null_mut(); 19];
+        args[..18].copy_from_slice(&flash_args);
+        args[18] = ptr_arg(&mut bool_mask);
+        let params = GraphKernelParams {
+            block_dim: [threads, 1, 1],
+            extra: ptr::null_mut(),
+            function: self.function.as_ptr(),
+            grid_dim: [blocks, 1, 1],
+            args: args.as_mut_ptr(),
+            shared_bytes: 0,
+        };
+        // SAFETY: No executable reaches the stream until the graph and its
+        // two dependent kernel nodes are completely instantiated. BOOL
+        // Unsqueeze is a shape-only view over the conversion destination.
+        unsafe {
+            check(
+                (graph_api.create)(&mut invocation.graph, 0),
+                "hipGraphCreate",
+            )?;
+            check(
+                (graph_api.add_kernel)(
+                    &mut mask_node,
+                    invocation.graph,
+                    ptr::null(),
+                    0,
+                    &converter_params,
+                ),
+                "hipGraphAddKernelNode(mask converter)",
+            )?;
+            check(
+                (graph_api.add_kernel)(&mut node, invocation.graph, &mask_node, 1, &params),
+                "hipGraphAddKernelNode(masked Flash)",
+            )?;
+            check(
+                (graph_api.instantiate)(
+                    &mut invocation.exec,
+                    invocation.graph,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                ),
+                "hipGraphInstantiate",
+            )?;
+        }
+        // SAFETY: The invocation pins the module, graph and stream. The
+        // strict Device caller pins the ordered tensor bindings.
+        let launch = check(
+            unsafe { (graph_api.launch)(invocation.exec, device.stream()) },
+            "hipGraphLaunch",
+        );
+        if let Err(fence) = device.synchronize_selected() {
+            // A failed launch can still have submitted work. Do not unload
+            // any graph or code object that unconfirmed work could reference.
+            let _retained = std::mem::ManuallyDrop::new(invocation);
+            return Err(EpError::KernelFailed(format!(
+                "AMD HIP graph completion is unknown ({fence}); its bindings must be quarantined and the process restarted"
+            )));
+        }
+        launch
+    }
+
     pub(crate) fn load(device: Arc<HipDevice>, code: &[u8], name: &CStr) -> Result<Self> {
         let guard = device.select()?;
         let mut module = ptr::null_mut();
