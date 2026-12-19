@@ -45,6 +45,9 @@ Int64 indices, which must be nonnegative and within the feature axis.
 `ai.onnx.ml::FeatureVectorizer` concatenates declared-width blocks on-device,
 truncating or zero-padding each Float32, Float64, Int32, or Int64 input block
 into the Float32 output.
+`ai.onnx.ml::LinearRegressor` supports those same input types, keeping Float64
+projections in double precision until it writes Float32 scores. Softmax
+transforms support up to 2048 targets within a 16 KiB shared row workspace.
 The strict dynamic AMD Device plugin can fuse a closed opset-29 rotary phase
 into one HIP dispatch when both cosine and sine are used. It accepts rank-2
 INT64 positions with symbolic batch/sequence and a dense FP32 frequency

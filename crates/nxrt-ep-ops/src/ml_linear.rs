@@ -14,6 +14,7 @@ use nxrt_ir::{
 
 use crate::score_transform::{SOFTMAX_ZERO_EPSILON, logistic, probit, softmax};
 
+pub mod device;
 mod svm_classification;
 use svm_classification::SvmClassifier;
 

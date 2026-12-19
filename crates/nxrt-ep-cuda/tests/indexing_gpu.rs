@@ -32,6 +32,61 @@ use nxrt_loader::Model;
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn linear_regressor_ml5_cuda_preserves_double_precision_and_normalizes_complete_rows() {
+    let ep = common::require_cuda();
+    let output = common::run_cuda(
+        &ep,
+        "LinearRegressor",
+        "ai.onnx.ml",
+        5,
+        &[common::input(
+            DataType::Float64,
+            &[2],
+            &[16_777_217.0f64, 16_777_216.0],
+        )],
+        &[(DataType::Float32, vec![1, 2])],
+        &[
+            (
+                "coefficients",
+                Attribute::Floats(vec![1.0, -1.0, -1.0, 1.0]),
+            ),
+            ("intercepts", Attribute::Floats(vec![0.25, 2.0])),
+            ("targets", Attribute::Int(2)),
+        ],
+    );
+    assert_eq!(output, [common::raw(&[1.25f32, 1.0])]);
+
+    let targets = 129;
+    let mut weights = vec![0.0; targets];
+    weights[..2].copy_from_slice(&[-1000.0, -1001.0]);
+    let output = common::run_cuda(
+        &ep,
+        "LinearRegressor",
+        "ai.onnx.ml",
+        5,
+        &[common::input(DataType::Int32, &[2, 1], &[1i32, 0])],
+        &[(DataType::Float32, vec![2, targets])],
+        &[
+            ("coefficients", Attribute::Floats(weights)),
+            ("targets", Attribute::Int(targets as i64)),
+            ("post_transform", Attribute::String("SOFTMAX_ZERO".into())),
+        ],
+    );
+    let scores = output[0]
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    assert!((scores[0] - 0.731_058_6).abs() < 1e-6);
+    assert!((scores[1] - 0.268_941_4).abs() < 1e-6);
+    assert!(scores[2..targets].iter().all(|&score| score == 0.0));
+    assert!(scores[targets..].iter().all(|score| score.is_nan()));
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn feature_vectorizer_ml5_cuda_copies_truncates_pads_and_casts_declared_segments() {
     let ep = common::require_cuda();
     let output = common::run_cuda(

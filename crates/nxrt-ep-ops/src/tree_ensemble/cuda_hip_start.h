@@ -34,6 +34,8 @@ using uint = unsigned int;
 #define NXRT_SCORE_VALUE NXRT_TREE_VALUE
 #define NXRT_SCORE_ISNAN(x) NXRT_TREE_NAN(x)
 #define NXRT_SCORE_INF (-NXRT_TREE_NEG_INF)
+#define NXRT_SCORE_DEVICE __device__ __forceinline__
+#define NXRT_SCORE_EXP(x) NXRT_TREE_EXP(x)
 
 __device__ __forceinline__ NXRT_TREE_VALUE nxrt_tree_score(
     const NXRT_TREE_VALUE* sample, const uint* program, unsigned long long target) {

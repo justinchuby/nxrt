@@ -23,16 +23,6 @@ extern "C" __global__ void tree_ensemble(
       const bool masked = zero_mask && score >= -NXRT_TREE_ZERO_EPS && score <= NXRT_TREE_ZERO_EPS;
       if (!masked && score > maximum) maximum = score;
     }
-    NXRT_TREE_VALUE sum = 0.0f;
-    for (unsigned long long target = 0; target < targets; ++target) {
-      const NXRT_TREE_VALUE score = scores[target];
-      const bool masked = zero_mask && score >= -NXRT_TREE_ZERO_EPS && score <= NXRT_TREE_ZERO_EPS;
-      const NXRT_TREE_VALUE value = masked ? 0.0f : NXRT_TREE_EXP(score - maximum);
-      scores[target] = value;
-      sum += value;
-    }
-    for (unsigned long long target = 0; target < targets; ++target) {
-      scores[target] /= sum;
-    }
+    nxrt_score_softmax(scores, targets, maximum, zero_mask, NXRT_TREE_ZERO_EPS);
   }
 }

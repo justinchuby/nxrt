@@ -1092,6 +1092,11 @@ and select them from raw scores before post-transform. The legacy one-margin
 binary layout uses a zero label threshold and complementary scores (or sigmoid
 scores for `LOGISTIC`); native CPU rejects one-margin `PROBIT` rather than
 returning untransformed scores.
+CUDA and ROCm execute `LinearRegressor` on the same numeric input types and
+apply score transforms before writing Float32 output. `SOFTMAX` and
+`SOFTMAX_ZERO` use up to 16 KiB of shared storage per block for a row of
+double-precision scores (at most 2048 targets). Other transforms do not need
+a row workspace.
 Native CPU `SVMRegressor` covers the same numeric input types, direct linear
 projection, and support vectors with `LINEAR`, `POLY`, `RBF`, or `SIGMOID`
 kernels. Float64 features retain double precision through the margin. A

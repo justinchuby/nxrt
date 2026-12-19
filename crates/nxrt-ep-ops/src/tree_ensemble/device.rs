@@ -17,6 +17,8 @@ macro_rules! traversal_source {
             "\n",
             include_str!("traversal.h"),
             "\n  return result;\n}\n",
+            include_str!("../score_transform/softmax.h"),
+            "\n",
             include_str!("cuda_hip_dispatch.h"),
         )
     };
