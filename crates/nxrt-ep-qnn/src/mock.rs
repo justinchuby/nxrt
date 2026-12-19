@@ -696,7 +696,7 @@ unsafe extern "C" fn mock_graph_add_node(
                     && sc.dataType == QNN_DATATYPE_INT_32
                 {
                     axis = unsafe { sc.__bindgen_anon_1.int32Value } as u32;
-                } else if matches!(op_type.as_str(), "Softmax" | "Concat")
+                } else if matches!(op_type.as_str(), "Softmax" | "Concat" | "Argmax" | "Argmin")
                     && pname == "axis"
                     && sc.dataType == QNN_DATATYPE_UINT_32
                 {
@@ -981,6 +981,12 @@ unsafe extern "C" fn mock_graph_execute(
                 bytes
                     .chunks_exact(4)
                     .map(|c| i64::from(i32::from_le_bytes(c.try_into().unwrap())))
+                    .collect(),
+            ),
+            QNN_DATATYPE_UINT_32 => Some(
+                bytes
+                    .chunks_exact(4)
+                    .map(|c| i64::from(u32::from_le_bytes(c.try_into().unwrap())))
                     .collect(),
             ),
             QNN_DATATYPE_INT_64 => Some(
@@ -1540,6 +1546,30 @@ unsafe extern "C" fn mock_graph_execute(
                 shapes.insert(op.output_names[0].clone(), dims.clone());
                 values.insert(op.output_names[0].clone(), out);
             }
+            "Argmax" | "Argmin" => {
+                let input = &op.input_names[0];
+                let output = &op.output_names[0];
+                let axis = op.axis as usize;
+                let input_dims = &shapes[input];
+                let minimize = op.op_type == "Argmin";
+                let indices = if let Some(data) = int_values.get(input) {
+                    mock_arg_extrema(data, input_dims, axis, minimize)
+                } else if let Some(data) = wide_values.get(input) {
+                    mock_arg_extrema(data, input_dims, axis, minimize)
+                } else if let Some(data) = values.get(input) {
+                    mock_arg_extrema(data, input_dims, axis, minimize)
+                } else {
+                    return MOCK_ERR_INVALID_ARG;
+                };
+                let Some(indices) = indices else {
+                    return MOCK_ERR_INVALID_ARG;
+                };
+                if mock_numel(&g.tensors[output].dims) != Some(indices.len()) {
+                    return MOCK_ERR_INVALID_ARG;
+                }
+                int_values.insert(output.clone(), indices);
+                shapes.insert(output.clone(), g.tensors[output].dims.clone());
+            }
             "Sigmoid" => {
                 let a = &values[&op.input_names[0]];
                 let out: Vec<f32> = a.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
@@ -1567,6 +1597,15 @@ unsafe extern "C" fn mock_graph_execute(
                     .map(|&x| x as f32)
                     .collect();
                 values.insert(output.clone(), converted);
+                shapes.insert(output.clone(), g.tensors[output].dims.clone());
+            }
+            "Cast"
+                if int_values.contains_key(&op.input_names[0])
+                    && g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_INT_64 =>
+            {
+                let output = &op.output_names[0];
+                let data = int_values[&op.input_names[0]].clone();
+                int_values.insert(output.clone(), data);
                 shapes.insert(output.clone(), g.tensors[output].dims.clone());
             }
             "Cast"
@@ -1651,7 +1690,10 @@ unsafe extern "C" fn mock_graph_execute(
             let bytes = if let Some(vals) = int_values.get(&name)
                 && matches!(
                     v1.dataType,
-                    QNN_DATATYPE_INT_16 | QNN_DATATYPE_INT_32 | QNN_DATATYPE_INT_64
+                    QNN_DATATYPE_INT_16
+                        | QNN_DATATYPE_INT_32
+                        | QNN_DATATYPE_UINT_32
+                        | QNN_DATATYPE_INT_64
                 ) {
                 if v1.dataType == QNN_DATATYPE_INT_64 {
                     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -1659,6 +1701,15 @@ unsafe extern "C" fn mock_graph_execute(
                     let mut bytes = Vec::new();
                     for &value in vals {
                         let Ok(value) = i16::try_from(value) else {
+                            return MOCK_ERR_INVALID_ARG;
+                        };
+                        bytes.extend(value.to_le_bytes());
+                    }
+                    bytes
+                } else if v1.dataType == QNN_DATATYPE_UINT_32 {
+                    let mut bytes = Vec::new();
+                    for &value in vals {
+                        let Ok(value) = u32::try_from(value) else {
                             return MOCK_ERR_INVALID_ARG;
                         };
                         bytes.extend(value.to_le_bytes());
@@ -1697,6 +1748,37 @@ unsafe extern "C" fn mock_graph_execute(
     }
 
     QNN_SUCCESS
+}
+
+fn mock_arg_extrema<T: PartialOrd>(
+    data: &[T],
+    dims: &[u32],
+    axis: usize,
+    minimize: bool,
+) -> Option<Vec<i64>> {
+    let width = *dims.get(axis)? as usize;
+    if width == 0 || mock_numel(dims)? != data.len() {
+        return None;
+    }
+    let inner = mock_numel(&dims[axis + 1..])?;
+    let mut result = Vec::with_capacity(data.len() / width);
+    for row in 0..data.len() / width {
+        let base = row / inner * width * inner + row % inner;
+        let mut winner = 0;
+        for column in 1..width {
+            let candidate = &data[base + column * inner];
+            let best = &data[base + winner * inner];
+            if if minimize {
+                candidate < best
+            } else {
+                candidate > best
+            } {
+                winner = column;
+            }
+        }
+        result.push(winner as i64);
+    }
+    Some(result)
 }
 
 fn gather_values<T: Copy>(
@@ -5774,6 +5856,35 @@ mod tests {
                 assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
             }
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn ml_legacy_float64_classifier_stays_in_qnn_with_exact_labels() {
+        use super::legacy_float64_tree::{check_classifier, legacy_float64_classifier};
+        use nxrt_session::InferenceSession;
+
+        let (graph, input) = legacy_float64_classifier();
+        let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                QnnSharedContext::new(runtime).unwrap(),
+                None,
+            )))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(QnnBackendKind::Gpu)
+        );
+        check_classifier(&session.run(&[("x", &input)]).unwrap());
+        assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
     }
 
     #[test]

@@ -183,3 +183,82 @@ pub fn check_scores(scores: LegacyScores, output: &Tensor, expected: &[f32]) {
         );
     }
 }
+
+pub fn legacy_float64_classifier() -> (Graph, Tensor) {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("ai.onnx.ml", 3);
+    let x = graph.create_named_value("x", DataType::Float64, static_shape([3, 1]));
+    let labels = graph.create_named_value("labels", DataType::Int64, static_shape([3]));
+    let scores = graph.create_named_value("scores", DataType::Float32, static_shape([3, 3]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![labels, scores]);
+    let mut tree = Node::new(
+        NodeId(0),
+        "TreeEnsembleClassifier",
+        vec![Some(x)],
+        vec![labels, scores],
+    );
+    tree.set_domain("ai.onnx.ml");
+    for (name, data) in [
+        ("nodes_treeids", vec![0; 3]),
+        ("nodes_nodeids", vec![0, 1, 2]),
+        ("nodes_featureids", vec![0; 3]),
+        ("nodes_truenodeids", vec![1, 0, 0]),
+        ("nodes_falsenodeids", vec![2, 0, 0]),
+        ("nodes_missing_value_tracks_true", vec![1, 0, 0]),
+        ("class_treeids", vec![0; 6]),
+        ("class_nodeids", vec![1, 1, 1, 2, 2, 2]),
+        ("class_ids", vec![0, 1, 2, 0, 1, 2]),
+        ("classlabels_int64s", vec![i64::MAX - 3, i64::MIN + 5, 19]),
+    ] {
+        tree.attributes.insert(name.into(), Attribute::Ints(data));
+    }
+    let threshold = 1.0f64.next_up();
+    tree.attributes.insert(
+        "nodes_modes".into(),
+        Attribute::Strings(
+            ["BRANCH_LEQ", "LEAF", "LEAF"]
+                .map(|s| s.as_bytes().to_vec())
+                .into(),
+        ),
+    );
+    for (name, data) in [
+        ("nodes_values_as_tensor", &[threshold, 0.0, 0.0][..]),
+        (
+            "class_weights_as_tensor",
+            &[0.25, 0.5, 0.25, 0.5, 0.25, 0.5][..],
+        ),
+        ("base_values_as_tensor", &[0.125, 0.25, 0.125][..]),
+    ] {
+        tree.attributes.insert(
+            name.into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float64,
+                vec![data.len()],
+                data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            )),
+        );
+    }
+    graph.insert_node(tree);
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![3, 1],
+        &[threshold, threshold.next_up(), f64::NAN]
+            .map(f64::to_le_bytes)
+            .concat(),
+    )
+    .unwrap();
+    (graph, x)
+}
+
+pub fn check_classifier(outputs: &[Tensor]) {
+    assert_eq!(
+        outputs[0].to_vec_i64(),
+        [i64::MIN + 5, i64::MAX - 3, i64::MIN + 5]
+    );
+    assert_eq!(
+        outputs[1].to_vec_f32(),
+        [0.375, 0.75, 0.375, 0.625, 0.5, 0.625, 0.375, 0.75, 0.375]
+    );
+}
