@@ -282,7 +282,14 @@ probe checks predictions and measures the alternate including KV handoff
 before exporting its cost. A packed alternate must execute packed work
 again during validation. Online calibration still starts on whole Drift
 and keeps separate trials for each prompt length and load condition.
-Recalibrate for the intended prompt length.
+For workloads spanning multiple lengths, set the model's
+`adaptive_prefix_rows` to increasing token counts such as `[92, 222]`
+for a 365-token prompt. Each count must be at least two and shorter than
+the tokenized prompt. The probe borrows each prefix, checks predictions
+against whole Drift and records the median of three warm alternate runs
+including KV handoff. These samples only screen online trials. The screen
+interpolates between measured lengths and scales the nearest sample
+outside that range. Omitting the list keeps single-length calibration.
 
 Set `drift_search.split_retries` to a positive count to retry a shortlisted
 split when its own predictions differ from whole Drift or ANE denies a
