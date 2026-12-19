@@ -5,6 +5,8 @@ mod argmax;
 #[cfg(target_os = "linux")]
 mod attention;
 #[cfg(target_os = "linux")]
+mod cache_attention;
+#[cfg(target_os = "linux")]
 mod ffi;
 #[cfg(target_os = "linux")]
 mod fp32_pair;
