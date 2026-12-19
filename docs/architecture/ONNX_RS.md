@@ -987,6 +987,10 @@ static group expansions can run on device with the following normalization.
 QNN Adreno in user-provided precision mode lowers static Float16 and Float32
 GroupNormalization with FLOAT or FLOAT16 stashes, subject to backend validation.
 It bounds-checks immutable Int64 Gather indices before encoding Int32 indices.
+ANE lowers static FP16 GroupNormalization with FP16 statistics at opset 18–20
+or explicit FLOAT16 stash at opset 21+. For a constant-index Gather that repeats
+each affine value the same number of times in order, ANE emits a reshape and Tile
+instead of binding an integer indices tensor to the device.
 Scan opset 8 is rejected
 because its batch/time ABI differs from opset 9; retain the source or rewrite
 the body explicitly. Legacy Cast string `to` names are translated to the

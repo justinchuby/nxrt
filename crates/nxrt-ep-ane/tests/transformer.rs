@@ -141,6 +141,70 @@ fn strict_opset_upgrade_executes_activations_on_ane() -> Result<(), Box<dyn std:
 
 #[test]
 #[ignore = "requires Apple Silicon, IOSurface access and NXRT_ANE_PLUGIN"]
+fn strict_group_normalization_upgrade_executes_on_ane() -> Result<(), Box<dyn std::error::Error>> {
+    let provider = Arc::new(PluginExecutionProvider::new(
+        NativePluginSpec::host(
+            std::env::var("NXRT_ANE_PLUGIN")?.into(),
+            Some("ane".into()),
+            "ane",
+            "ane",
+            Default::default(),
+            HostPluginPlacement::Exclusive,
+        )?,
+        Arc::new(CpuExecutionProvider::new()?),
+    )?);
+    let mut g = Graph::new();
+    g.set_opset_import("", 18);
+    let x = g.create_named_value("x", Float16, static_shape([1, 4, 1]));
+    let scale = g.create_named_value("scale", Float16, static_shape([2]));
+    let bias = g.create_named_value("bias", Float16, static_shape([2]));
+    let y = g.create_named_value("y", Float16, static_shape([1, 4, 1]));
+    g.set_inputs(vec![x, scale, bias]);
+    g.set_outputs(vec![y]);
+    let mut node = Node::new(
+        NodeId(0),
+        "GroupNormalization",
+        vec![Some(x), Some(scale), Some(bias)],
+        vec![y],
+    );
+    node.attributes
+        .insert("num_groups".into(), nxrt_ir::Attribute::Int(2));
+    node.attributes
+        .insert("epsilon".into(), nxrt_ir::Attribute::Float(0.0));
+    g.insert_node(node);
+    let mut session = InferenceSession::builder()
+        .model_graph(g, Default::default())
+        .execution_provider(provider)
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import(""), Some(29));
+    assert!(session.graph().nodes().values().all(is_plugin_fused_node));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let tensor = |shape, values: &[f32]| {
+        let bytes: Vec<_> = values
+            .iter()
+            .flat_map(|&v| f16::from_f32(v).to_le_bytes())
+            .collect();
+        Tensor::from_raw(Float16, shape, &bytes)
+    };
+    let x = tensor(vec![1, 4, 1], &[1.0, 3.0, 5.0, 9.0])?;
+    let scale = tensor(vec![2], &[2.0, 3.0])?;
+    let bias = tensor(vec![2], &[0.25, 0.5])?;
+    let output = session.run(&[("x", &x), ("scale", &scale), ("bias", &bias)])?;
+    assert_eq!(output[0].shape, [1, 4, 1]);
+    for (actual, expected) in output[0]
+        .as_bytes()
+        .chunks_exact(2)
+        .zip([-1.75, 2.25, -2.5, 3.5])
+    {
+        let actual = f16::from_le_bytes([actual[0], actual[1]]).to_f32();
+        assert!((actual - expected).abs() <= 0.01, "{actual} != {expected}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Apple Silicon, IOSurface access and NXRT_ANE_PLUGIN"]
 fn strict_ml_tree_ensemble_executes_on_ane() -> Result<(), Box<dyn std::error::Error>> {
     let provider = Arc::new(PluginExecutionProvider::new(
         NativePluginSpec::host(
