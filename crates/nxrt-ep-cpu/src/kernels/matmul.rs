@@ -1977,6 +1977,8 @@ fn gemm_bt_block(a: &[f32], bt: &[f32], c: &mut [f32], rows: usize, k: usize, n:
 #[cfg(target_arch = "aarch64")]
 #[path = "matmul_neon.rs"]
 mod gemm_bt_neon;
+#[cfg(target_arch = "aarch64")]
+pub(super) use gemm_bt_neon::project_four;
 
 /// Portable NT micro-tiles vectorize across independent outputs, not K.
 /// Each output retains the original left-to-right f32 accumulation order.
