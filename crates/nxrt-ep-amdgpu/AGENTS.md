@@ -7,6 +7,7 @@ Follow the repository [`RULES.md`](../../RULES.md).
 - Direct bindings for compatible device buffers. Keep transfers explicit when layouts, residency, or ownership require them.
 - Pointwise Add specializes equal FP32 shapes and a matching trailing vector; other admitted broadcasts use the general dense-stride kernel.
 - HIPRTC pointwise arithmetic and operations using OCML device math compile independently; arithmetic does not depend on device math symbols.
+- Standard FP32/FP16 Cast preserves declared storage and rounding at attention cache boundaries; the FP32 Attention path still consumes FP32 operands.
 - The EP may select graph regions and rewrite, fuse, lower, or compile them in its claim/compile path rather than interpret them op by op. Reuse shared IR/optimizer mechanisms for common patterns; keep provider-specific optimizations out of the generic runtime.
 - Where applicable, the EP chooses physical KV layout and storage and schedules updates internally. Preserve observable ONNX semantics and declared state, device, and ABI contracts: physical capacity must not change logical KV extents or token visibility under masking.
 
