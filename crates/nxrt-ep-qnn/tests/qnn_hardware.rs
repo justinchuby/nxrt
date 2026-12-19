@@ -628,28 +628,30 @@ mod legacy_float64_tree;
 #[test]
 #[ignore = "requires Qualcomm QAIRT libraries and Adreno GPU hardware"]
 fn ml_legacy_float64_classifier_selects_exact_labels_on_adreno() {
-    use legacy_float64_tree::{check_classifier, legacy_float64_classifier};
+    use legacy_float64_tree::{CLASSIFIER_TRANSFORMS, check_classifier, legacy_float64_classifier};
     use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
     use nxrt_session::InferenceSession;
 
-    let (graph, input) = legacy_float64_classifier();
-    let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
-    let backend = config.backend;
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
-        .option("opset_conversion", "strict")
-        .build()
-        .unwrap();
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
-    assert!(session.execution_provider_fallback_report().is_none());
-    let nodes = session.graph().nodes();
-    assert_eq!(nodes.len(), 1);
-    assert_eq!(
-        compiled_qnn_backend(nodes.values().next().unwrap()),
-        Some(backend)
-    );
-    check_classifier(&session.run(&[("x", &input)]).unwrap());
+    for transform in CLASSIFIER_TRANSFORMS {
+        let (graph, input) = legacy_float64_classifier(transform);
+        let config = QnnConfig::gpu().with_library_dir(qnn_lib_dir());
+        let backend = config.backend;
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(QnnExecutionProvider::new(config)))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        check_classifier(transform, &session.run(&[("x", &input)]).unwrap());
+    }
 }
 
 #[test]

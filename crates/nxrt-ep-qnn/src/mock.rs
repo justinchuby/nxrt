@@ -5861,30 +5861,34 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession")]
     fn ml_legacy_float64_classifier_stays_in_qnn_with_exact_labels() {
-        use super::legacy_float64_tree::{check_classifier, legacy_float64_classifier};
+        use super::legacy_float64_tree::{
+            CLASSIFIER_TRANSFORMS, check_classifier, legacy_float64_classifier,
+        };
         use nxrt_session::InferenceSession;
 
-        let (graph, input) = legacy_float64_classifier();
-        let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
-        let mut session = InferenceSession::builder()
-            .model_graph(graph, Default::default())
-            .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
-                QnnSharedContext::new(runtime).unwrap(),
-                None,
-            )))
-            .option("opset_conversion", "strict")
-            .build()
-            .unwrap();
-        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
-        assert!(session.execution_provider_fallback_report().is_none());
-        let nodes = session.graph().nodes();
-        assert_eq!(nodes.len(), 1);
-        assert_eq!(
-            crate::compiled_qnn_backend(nodes.values().next().unwrap()),
-            Some(QnnBackendKind::Gpu)
-        );
-        check_classifier(&session.run(&[("x", &input)]).unwrap());
-        assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        for transform in CLASSIFIER_TRANSFORMS {
+            let (graph, input) = legacy_float64_classifier(transform);
+            let (runtime, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Default::default())
+                .execution_provider(Arc::new(QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+            assert!(session.execution_provider_fallback_report().is_none());
+            let nodes = session.graph().nodes();
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(
+                crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+                Some(QnnBackendKind::Gpu)
+            );
+            check_classifier(transform, &session.run(&[("x", &input)]).unwrap());
+            assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+        }
     }
 
     #[test]

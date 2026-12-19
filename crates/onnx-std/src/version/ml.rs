@@ -717,7 +717,7 @@ fn tree_attributes(
     } = scores
     {
         if precision == TreePrecision::Float64 {
-            validate_wide_classifier_scores(&trees, &votes, classes, base)?;
+            validate_wide_classifier_scores(&trees, &votes, classes, base, transform)?;
         } else if let Some(base) = base {
             validate_class_base_order(&trees, &votes, base)?;
         } else if matches!(
@@ -728,7 +728,7 @@ fn tree_attributes(
         }
     }
     if precision == TreePrecision::Float64 && matches!(scores, TreeScores::BinaryProbability) {
-        validate_wide_classifier_scores(&trees, &votes, 1, None)?;
+        validate_wide_classifier_scores(&trees, &votes, 1, None, None)?;
     }
     if precision == TreePrecision::Float64
         && let TreeScores::Regressor {
@@ -1163,6 +1163,7 @@ fn validate_wide_classifier_scores(
     votes: &[Vec<(i64, f64)>],
     classes: i64,
     base: Option<&[f32]>,
+    transform: Option<ClassifierTransform>,
 ) -> Result<(), String> {
     if base.is_none() && i64::try_from(guaranteed_targets(trees, votes).len()).ok() != Some(classes)
     {
@@ -1210,6 +1211,43 @@ fn validate_wide_classifier_scores(
                 ))?;
             update(&mut forest, target as i64, bound, false)?;
         }
+    }
+    if let Some(transform) = transform {
+        validate_wide_classifier_label_order(&forest, transform)?;
+    }
+    Ok(())
+}
+
+fn validate_wide_classifier_label_order(
+    bounds: &HashMap<i64, ExactF32Sum>,
+    transform: ClassifierTransform,
+) -> Result<(), String> {
+    let active = bounds.values().filter(|bound| bound.units != 0);
+    let spacing = active
+        .clone()
+        .map(|bound| bound.exponent)
+        .min()
+        .map_or(f64::INFINITY, |exponent| 2f64.powi(exponent));
+    // At least this much separation survives the transform before rounding.
+    // Softmax compares each term to the maximum term of one, with a shared
+    // denominator. Logistic needs an absolute separation across its range.
+    let separation = match transform {
+        ClassifierTransform::Logistic => {
+            let magnitude = active
+                .map(|bound| (bound.units as f64) * 2f64.powi(bound.exponent))
+                .fold(0.0, f64::max);
+            spacing * (-magnitude).exp() * 0.25
+        }
+        ClassifierTransform::Softmax | ClassifierTransform::SoftmaxZero => {
+            -(-spacing).exp_m1()
+        }
+        ClassifierTransform::Probit => return Err("Float64 classifier PROBIT can collapse distinct legacy scores near the center; retain ML opset 3 when the winning label cannot be proved".into()),
+    };
+    // Leave headroom for Float32 primitive errors, including the final divide
+    // or the legacy negative-logistic subtraction.
+    let rounding_margin = 32.0 * f64::from(f32::EPSILON);
+    if separation < rounding_margin {
+        return Err("Float64 classifier post-transform can round distinct class scores to a tie and change the legacy label; retain ML opset 3".into());
     }
     Ok(())
 }
@@ -1285,9 +1323,6 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
             ),
         },
     };
-    if precision == TreePrecision::Float64 && transform.is_some() {
-        return Err("Float64 classifier conversion requires post_transform=NONE; retain ML opset 3 for other legacy label or score layouts".into());
-    }
     let layout = match class_count {
         2 if base.is_none() && transform.is_none() => TreeScores::BinaryProbability,
         2 => return Err("binary probability conversion requires no base values or post-transform; retain ML opset 3 for other binary score layouts".into()),
@@ -1374,15 +1409,24 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
             vec![logits],
         ));
     }
-    match transform {
-        None => {}
-        Some(ClassifierTransform::Logistic) => replacement_nodes.push(Node::new(
+    match (precision, transform) {
+        (TreePrecision::Float64, Some(kind)) => {
+            let transform = match kind {
+                ClassifierTransform::Logistic => RegressorTransform::LegacyLogistic,
+                ClassifierTransform::Softmax => RegressorTransform::Softmax,
+                ClassifierTransform::SoftmaxZero => RegressorTransform::MaskedSoftmax,
+                ClassifierTransform::Probit => RegressorTransform::LegacyProbit,
+            };
+            transform.append(graph, logits, *scores, &mut replacement_nodes);
+        }
+        (_, None) => {}
+        (_, Some(ClassifierTransform::Logistic)) => replacement_nodes.push(Node::new(
             NodeId(0),
             "Sigmoid",
             vec![Some(logits)],
             vec![*scores],
         )),
-        Some(kind @ (ClassifierTransform::Softmax | ClassifierTransform::SoftmaxZero)) => {
+        (_, Some(kind @ (ClassifierTransform::Softmax | ClassifierTransform::SoftmaxZero))) => {
             let score_input = if kind == ClassifierTransform::SoftmaxZero {
                 let mask = typed_like(graph, logits, DataType::Bool);
                 let masked_scores = typed_like(graph, logits, DataType::Float32);
@@ -1411,7 +1455,7 @@ fn classifier_replacement(node: &Node, graph: &mut Graph) -> Result<AdaptResult,
                 .insert("axis".into(), Attribute::Int(1));
             replacement_nodes.push(score_transform);
         }
-        Some(ClassifierTransform::Probit) => {
+        (_, Some(ClassifierTransform::Probit)) => {
             let mut builder = ProbitOnnx {
                 graph,
                 logits,

@@ -21775,7 +21775,7 @@ fn strict_ml_tree_legacy_float64_classifier_keeps_thresholds_and_exact_votes() -
             )),
         );
     }
-    graph.insert_node(tree);
+    let tree = graph.insert_node(tree);
     let x = Tensor::from_raw(
         DataType::Float64,
         vec![3, 1],
@@ -21783,12 +21783,42 @@ fn strict_ml_tree_legacy_float64_classifier_keeps_thresholds_and_exact_votes() -
             .map(f64::to_le_bytes)
             .concat(),
     )?;
-    let result = build(graph)?.run(&[("x", &x)])?;
-    assert_eq!(result[0].to_vec_i64(), [classes[1], classes[0], classes[1]]);
-    assert_eq!(
-        result[1].to_vec_f32(),
-        [0.375, 0.75, 0.375, 0.625, 0.5, 0.625, 0.375, 0.75, 0.375]
-    );
+    let rows = [
+        [0.375f32, 0.75, 0.375],
+        [0.625, 0.5, 0.625],
+        [0.375, 0.75, 0.375],
+    ];
+    for kind in ["NONE", "SOFTMAX", "LOGISTIC", "SOFTMAX_ZERO"] {
+        let mut graph = graph.clone();
+        graph
+            .node_mut(tree)
+            .attributes_mut()
+            .insert("post_transform".into(), Attribute::String(kind.into()));
+        let result = build(graph)?.run(&[("x", &x)])?;
+        assert_eq!(
+            result[0].to_vec_i64(),
+            [classes[1], classes[0], classes[1]],
+            "{kind}"
+        );
+        let scores = result[1].to_vec_f32();
+        if kind == "NONE" {
+            assert_eq!(scores, rows.concat());
+        } else {
+            let expected = rows.map(|row| {
+                if kind == "LOGISTIC" {
+                    row.map(|x| 1.0 / (1.0 + (-x).exp()))
+                } else {
+                    let max = row.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                    let terms = row.map(|x| (x - max).exp());
+                    let sum: f32 = terms.into_iter().sum();
+                    terms.map(|term| term / sum)
+                }
+            });
+            for (got, want) in scores.into_iter().zip(expected.into_iter().flatten()) {
+                assert!((got - want).abs() <= 1e-6, "{kind}: {got} != {want}");
+            }
+        }
+    }
     Ok(())
 }
 

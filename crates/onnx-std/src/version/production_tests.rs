@@ -914,34 +914,74 @@ fn float64_legacy_regressor(targets: usize, ids: [i64; 4], weights: [f64; 4]) ->
 }
 
 #[test]
-fn float64_legacy_multiclass_conversion_requires_order_independent_float32_sums() {
+fn float64_legacy_multiclass_conversion_requires_exact_sums_and_preserved_label_order() {
     let scores = [0.25f64, 0.5, 0.25, 0.5, 0.25, 0.5];
-    for (ids, weights, base, rejection) in [
-        ([0, 1, 2, 0, 1, 2], scores, None, None),
+    for (ids, weights, base, transform, rejection) in [
+        ([0, 1, 2, 0, 1, 2], scores, None, "NONE", None),
         (
             [0, 1, 2, 0, 1, 1],
             scores,
             None,
+            "NONE",
             Some("guaranteed vote for every class"),
         ),
         (
             [0, 1, 2, 0, 1, 2],
             [0.25f64.next_up(), 0.5, 0.25, 0.5, 0.25, 0.5],
             None,
+            "NONE",
             Some("exact Float32 normal score grid"),
         ),
         (
             [0, 1, 2, 0, 1, 2],
             scores,
             Some([16_777_216.0, 0.0, 0.0]),
+            "NONE",
             Some("rounding during Float32 accumulation"),
         ),
-        ([0, 1, 2, 0, 1, 1], scores, Some([0.125; 3]), None),
+        ([0, 1, 2, 0, 1, 1], scores, Some([0.125; 3]), "NONE", None),
         (
             [0; 6],
             scores,
             Some([0.125; 3]),
+            "NONE",
             Some("multiple observed class IDs"),
+        ),
+        (
+            [0, 1, 2, 0, 1, 2],
+            scores,
+            Some([0.125; 3]),
+            "LOGISTIC",
+            None,
+        ),
+        ([0, 1, 2, 0, 1, 2], scores, None, "SOFTMAX", None),
+        (
+            [0, 1, 2, 0, 1, 2],
+            [0.25, 0.5, 0.0, 0.5, 0.25, 0.0],
+            None,
+            "SOFTMAX_ZERO",
+            None,
+        ),
+        (
+            [0, 1, 2, 0, 1, 2],
+            [0.25, f64::from(0.25f32.next_up()), 0.125, 0.5, 0.25, 0.5],
+            None,
+            "SOFTMAX",
+            Some("can round distinct class scores to a tie"),
+        ),
+        (
+            [0, 1, 2, 0, 1, 2],
+            [30.0, 31.0, 32.0, 33.0, 34.0, 35.0],
+            None,
+            "LOGISTIC",
+            Some("can round distinct class scores to a tie"),
+        ),
+        (
+            [0, 1, 2, 0, 1, 2],
+            scores,
+            None,
+            "PROBIT",
+            Some("PROBIT can collapse distinct legacy scores"),
         ),
     ] {
         let mut graph = graph(29);
@@ -971,6 +1011,7 @@ fn float64_legacy_multiclass_conversion_requires_order_independent_float32_sums(
         }
         tree.attributes.extend([
             ("nodes_values".into(), Attribute::Floats(vec![0.0; 3])),
+            ("post_transform".into(), Attribute::String(transform.into())),
             (
                 "nodes_modes".into(),
                 Attribute::Strings(
@@ -1026,6 +1067,18 @@ fn float64_legacy_multiclass_conversion_requires_order_independent_float32_sums(
                 DataType::Float32
             );
             assert_eq!(argmax.inputs(), logits.outputs());
+            match transform {
+                "LOGISTIC" => assert_eq!(find(&graph, "Abs").inputs(), logits.outputs()),
+                "SOFTMAX" => assert_eq!(find(&graph, "Softmax").inputs(), logits.outputs()),
+                "SOFTMAX_ZERO" => {
+                    assert_eq!(find(&graph, "Abs").inputs(), logits.outputs());
+                    assert_eq!(
+                        find(&graph, "Softmax").inputs(),
+                        find(&graph, "Where").outputs()
+                    );
+                }
+                _ => {}
+            }
         }
     }
 }

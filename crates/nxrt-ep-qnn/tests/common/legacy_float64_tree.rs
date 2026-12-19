@@ -184,7 +184,9 @@ pub fn check_scores(scores: LegacyScores, output: &Tensor, expected: &[f32]) {
     }
 }
 
-pub fn legacy_float64_classifier() -> (Graph, Tensor) {
+pub const CLASSIFIER_TRANSFORMS: [&str; 4] = ["NONE", "LOGISTIC", "SOFTMAX", "SOFTMAX_ZERO"];
+
+pub fn legacy_float64_classifier(transform: &str) -> (Graph, Tensor) {
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     graph.set_opset_import("ai.onnx.ml", 3);
@@ -200,6 +202,8 @@ pub fn legacy_float64_classifier() -> (Graph, Tensor) {
         vec![labels, scores],
     );
     tree.set_domain("ai.onnx.ml");
+    tree.attributes
+        .insert("post_transform".into(), Attribute::String(transform.into()));
     for (name, data) in [
         ("nodes_treeids", vec![0; 3]),
         ("nodes_nodeids", vec![0, 1, 2]),
@@ -252,13 +256,33 @@ pub fn legacy_float64_classifier() -> (Graph, Tensor) {
     (graph, x)
 }
 
-pub fn check_classifier(outputs: &[Tensor]) {
+pub fn check_classifier(transform: &str, outputs: &[Tensor]) {
     assert_eq!(
         outputs[0].to_vec_i64(),
         [i64::MIN + 5, i64::MAX - 3, i64::MIN + 5]
     );
-    assert_eq!(
-        outputs[1].to_vec_f32(),
-        [0.375, 0.75, 0.375, 0.625, 0.5, 0.625, 0.375, 0.75, 0.375]
-    );
+    let rows = [
+        [0.375f32, 0.75, 0.375],
+        [0.625, 0.5, 0.625],
+        [0.375, 0.75, 0.375],
+    ];
+    let scores = outputs[1].to_vec_f32();
+    assert_eq!(outputs[1].shape, [3, 3]);
+    if transform == "NONE" {
+        assert_eq!(scores, rows.concat());
+        return;
+    }
+    let expected = rows.map(|row| {
+        if transform == "LOGISTIC" {
+            row.map(|x| 1.0 / (1.0 + (-x).exp()))
+        } else {
+            let max = row.into_iter().fold(f32::NEG_INFINITY, f32::max);
+            let terms = row.map(|x| (x - max).exp());
+            let sum: f32 = terms.into_iter().sum();
+            terms.map(|term| term / sum)
+        }
+    });
+    for (got, want) in scores.into_iter().zip(expected.into_iter().flatten()) {
+        assert!((got - want).abs() <= 1e-6, "{transform}: {got} != {want}");
+    }
 }

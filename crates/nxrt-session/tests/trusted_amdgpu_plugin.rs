@@ -1072,23 +1072,7 @@ fn ml_fp64_legacy_classifier_runs_exact_label_selection_on_rocm()
             )),
         );
     }
-    graph.insert_node(tree);
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .device(DevicePreference::Explicit {
-            device_type: DeviceType::Rocm,
-            index: 0,
-        })
-        .option("opset_conversion", "strict")
-        .build()?;
-    assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
-    assert!(session.execution_provider_fallback_report().is_none());
-    for partition in session.graph().nodes().values() {
-        let artifact = partition
-            .runtime_artifact::<PluginPartitionArtifact>()
-            .expect("all converted operators must run on ROCm");
-        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-    }
+    let tree = graph.insert_node(tree);
     let x = Tensor::from_raw(
         DataType::Float64,
         vec![3, 1],
@@ -1096,12 +1080,50 @@ fn ml_fp64_legacy_classifier_runs_exact_label_selection_on_rocm()
             .map(f64::to_le_bytes)
             .concat(),
     )?;
-    let result = session.run(&[("x", &x)])?;
-    assert_eq!(result[0].to_vec_i64(), [classes[1], classes[0], classes[1]]);
-    assert_eq!(
-        result[1].to_vec_f32(),
-        [0.25, 0.5, 0.25, 0.5, 0.25, 0.5, 0.25, 0.5, 0.25]
-    );
+    for kind in ["NONE", "LOGISTIC", "SOFTMAX", "SOFTMAX_ZERO"] {
+        let mut graph = graph.clone();
+        graph
+            .node_mut(tree)
+            .attributes_mut()
+            .insert("post_transform".into(), Attribute::String(kind.into()));
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .option("opset_conversion", "strict")
+            .build()?;
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
+        assert!(session.execution_provider_fallback_report().is_none());
+        for partition in session.graph().nodes().values() {
+            let artifact = partition
+                .runtime_artifact::<PluginPartitionArtifact>()
+                .expect("all converted operators must run on ROCm");
+            assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+        }
+        let result = session.run(&[("x", &x)])?;
+        assert_eq!(result[0].to_vec_i64(), [classes[1], classes[0], classes[1]]);
+        let logits = [[0.25f32, 0.5, 0.25], [0.5, 0.25, 0.5], [0.25, 0.5, 0.25]];
+        let scores = result[1].to_vec_f32();
+        if kind == "NONE" {
+            assert_eq!(scores, logits.concat());
+        } else {
+            let expected = logits.map(|row| {
+                if kind == "LOGISTIC" {
+                    row.map(|value| 1.0 / (1.0 + (-value).exp()))
+                } else {
+                    let max = row.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                    let terms = row.map(|value| (value - max).exp());
+                    let sum: f32 = terms.into_iter().sum();
+                    terms.map(|value| value / sum)
+                }
+            });
+            for (got, want) in scores.into_iter().zip(expected.into_iter().flatten()) {
+                assert!((got - want).abs() <= 1e-6, "{kind}: {got} != {want}");
+            }
+        }
+    }
     Ok(())
 }
 
