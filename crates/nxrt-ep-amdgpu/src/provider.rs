@@ -15,6 +15,7 @@ use nxrt_ir::{
     DataType, DeviceId, DeviceType, Graph, GraphView, Node, NodeId, NodeIndex, Shape, TensorLayout,
 };
 
+use crate::argmax;
 use crate::attention::{self, Attention};
 use crate::fp32_pair::{self, Fp32Pair};
 use crate::gather;
@@ -72,6 +73,7 @@ pub struct AmdGpuExecutionProvider {
     tree_double_module: OnceLock<Result<Arc<HipKernel>>>,
     pointwise_module: OnceLock<Result<Arc<HipKernel>>>,
     softmax_module: OnceLock<Result<Arc<HipKernel>>>,
+    argmax_module: OnceLock<Result<Arc<HipKernel>>>,
 }
 
 impl AmdGpuExecutionProvider {
@@ -114,6 +116,7 @@ impl AmdGpuExecutionProvider {
             tree_double_module: OnceLock::new(),
             pointwise_module: OnceLock::new(),
             softmax_module: OnceLock::new(),
+            argmax_module: OnceLock::new(),
         })
     }
 
@@ -422,6 +425,19 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
+        if argmax::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU ArgMax compiler is unavailable: {error}"
+                ));
+            }
+            return match argmax::Spec::parse(node, opset)
+                .and_then(|spec| spec.admit(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if attention::matches(node) {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
@@ -646,6 +662,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             pointwise::Op::parse(node, opset)?;
         } else if softmax::matches(node) {
             softmax::Spec::parse(node, opset)?;
+        } else if argmax::matches(node) {
+            argmax::Spec::parse(node, opset)?;
         } else if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             PackedGeometry::from_node(node, opset)?;
         } else {
@@ -734,6 +752,13 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             return Ok(Box::new(softmax::Softmax {
                 spec: softmax::Spec::parse(node, opset)?,
                 kernel: self.hip_kernel(&self.softmax_module, softmax::SOURCE, c"softmax")?,
+                device: self.device,
+            }));
+        }
+        if argmax::matches(node) {
+            return Ok(Box::new(argmax::ArgMax {
+                spec: argmax::Spec::parse(node, opset)?,
+                kernel: self.hip_kernel(&self.argmax_module, argmax::SOURCE, c"argmax")?,
                 device: self.device,
             }));
         }

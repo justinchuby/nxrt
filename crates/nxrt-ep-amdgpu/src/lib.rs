@@ -1,6 +1,8 @@
 //! Native AMD GPU execution through HIP and MIGraphX on Linux.
 
 #[cfg(target_os = "linux")]
+mod argmax;
+#[cfg(target_os = "linux")]
 mod attention;
 #[cfg(target_os = "linux")]
 mod ffi;
@@ -82,6 +84,7 @@ pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
         || kernel.as_any().is::<tree_ensemble::Traversal>()
         || kernel.as_any().is::<pointwise::Pointwise>()
         || kernel.as_any().is::<softmax::Softmax>()
+        || kernel.as_any().is::<argmax::ArgMax>()
         || kernel.as_any().is::<ml_preprocess::Preprocess>()
 }
 

@@ -43,6 +43,9 @@ Standard opset-29 `Abs`, `Sigmoid`, `Sub`, `Mul`, `Log`, `Sqrt`, `Less`,
 `Equal`, and `Where` also run on dense Float32 and Float64 data. These
 keep the converted legacy `LOGISTIC` and `PROBIT` score programs on the
 device, including their Boolean selections.
+Standard opset-29 `ArgMax` supports dense Float32 or Float64 input, arbitrary
+axes, and either tie order. A converted numeric tree classifier uses it
+with Int64 `Gather` to select labels without transferring scores to Host.
 `Binarizer`, `Imputer`, `Normalizer`, and `Scaler` also run through HIPRTC,
 with Float32, Float64, Int32, and Int64 tensor inputs.
 Numeric `ai.onnx.ml::OneHotEncoder` uses the same input dtypes, writing Float32
