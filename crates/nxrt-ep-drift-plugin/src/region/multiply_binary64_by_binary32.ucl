@@ -1,0 +1,85 @@
+      {
+        uint lhs_lo = ucl::Reinterpret<int, uint>(words.x);
+        uint lhs_hi = ucl::Reinterpret<int, uint>(words.y);
+        uint lhs_mag = lhs_hi & 0x7fffffffu;
+        uint rhs_mag = multiplier & 0x7fffffffu;
+        bool lhs_zero = (lhs_mag | lhs_lo) == 0u;
+        bool rhs_zero = rhs_mag == 0u;
+        bool lhs_inf = lhs_mag == 0x7ff00000u && lhs_lo == 0u;
+        bool rhs_inf = rhs_mag == 0x7f800000u;
+        bool lhs_nan = lhs_mag >= 0x7ff00000u && !lhs_inf;
+        bool rhs_nan = rhs_mag > 0x7f800000u;
+        uint product_hi = (lhs_hi ^ multiplier) & 0x80000000u;
+        uint product_lo = 0u;
+        if (lhs_nan || rhs_nan || (lhs_inf && rhs_zero) || (rhs_inf && lhs_zero)) {
+          product_hi |= 0x7ff80000u;
+        } else if (lhs_inf || rhs_inf) {
+          product_hi |= 0x7ff00000u;
+        } else if (!lhs_zero && !rhs_zero) {
+          int lhs_exp = ucl::Convert<int>(lhs_mag >> 20u) - 1023;
+          int rhs_exp = ucl::Convert<int>(rhs_mag >> 23u) - 127;
+          lhs_hi = lhs_mag & 0x000fffffu;
+          uint rhs_sig = rhs_mag & 0x007fffffu;
+          if (lhs_exp == -1023) {
+            lhs_exp = -1022;
+            while (lhs_hi < 0x00100000u) {
+              lhs_hi = (lhs_hi << 1u) | (lhs_lo >> 31u);
+              lhs_lo <<= 1u;
+              lhs_exp -= 1;
+            }
+          } else {
+            lhs_hi |= 0x00100000u;
+          }
+          if (rhs_exp == -127) {
+            rhs_exp = -126;
+            while (rhs_sig < 0x00800000u) {
+              rhs_sig <<= 1u;
+              rhs_exp -= 1;
+            }
+          } else {
+            rhs_sig |= 0x00800000u;
+          }
+          int product_exp = lhs_exp + rhs_exp;
+          if (product_exp >= -151 && product_exp <= 127) {
+            uint lhs[4] = {lhs_lo & 0xffffu, lhs_lo >> 16u, lhs_hi & 0xffffu, lhs_hi >> 16u};
+            uint rhs[2] = {rhs_sig & 0xffffu, rhs_sig >> 16u};
+            uint product[6] = {0u, 0u, 0u, 0u, 0u, 0u};
+            for (int i = 0; i < 4; ++i) {
+              uint carry = 0u;
+              for (int j = 0; j < 2; ++j) {
+                uint digit = lhs[i] * rhs[j] + product[i + j] + carry;
+                product[i + j] = digit & 0xffffu;
+                carry = digit >> 16u;
+              }
+              product[i + 2] = carry;
+            }
+            uint bottom = product[0] | (product[1] << 16u);
+            uint middle = product[2] | (product[3] << 16u);
+            uint top = product[4] | (product[5] << 16u);
+            uint shift = 23u;
+            if (top >= 0x1000u) {
+              product_exp += 1;
+              shift += 1u;
+            }
+            uint lo = (middle << (32u - shift)) | (bottom >> shift);
+            uint hi = (top << (32u - shift)) | (middle >> shift);
+            uint halfway = 1u << (shift - 1u);
+            uint discarded = bottom & ((1u << shift) - 1u);
+            if (discarded > halfway || (discarded == halfway && (lo & 1u) != 0u)) {
+              lo += 1u;
+              if (lo == 0u) hi += 1u;
+            }
+            if (hi >= 0x00200000u) {
+              product_exp += 1;
+              hi = 0x00100000u;
+            }
+            product_hi |= (ucl::Convert<uint>(product_exp + 1023) << 20u) | (hi & 0x000fffffu);
+            product_lo = lo;
+          } else if (product_exp > 127) {
+            product_hi |= 0x7ff00000u;
+          }
+          // A smaller exponent can only narrow to signed zero in Float32.
+        }
+        words.x = ucl::Reinterpret<uint, int>(product_lo);
+        words.y = ucl::Reinterpret<uint, int>(product_hi);
+      }

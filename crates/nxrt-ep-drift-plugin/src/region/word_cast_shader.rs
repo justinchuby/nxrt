@@ -130,6 +130,15 @@ MAIN_FUNCTION($0) {
 }
 "#;
 
+// Add two binary64 values from `a_words.xy` and `b_words.xy` into `words.xy`.
+// Alignment retains guard/round/sticky bits for one binary64 rounding.
+pub(crate) const ADD_BINARY64: &str = include_str!("add_binary64.ucl");
+
+// Multiply binary64 `words.xy` by the binary32 bit pattern `multiplier`.
+// Round to binary64 first, except for results already outside the Float32 range.
+pub(crate) const MULTIPLY_BINARY64_BY_BINARY32: &str =
+    include_str!("multiply_binary64_by_binary32.ucl");
+
 // Read the FP64 bit pattern from `words.xy` and produce `narrowed` FP32 bits.
 // Guard/sticky rounding happens once, including at the subnormal boundary.
 pub(crate) const F64_WORDS_TO_F32_BITS: &str = r#"

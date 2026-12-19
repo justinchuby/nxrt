@@ -7,7 +7,10 @@ use nxrt_ir::{DataType, Node, Shape};
 use super::{
     Backend, DeviceGraph, as_static_shape, diagnostic,
     lowering_binary::ElementwiseOperation as Binary,
-    region::builder::{Api, Builder, ReductionPrimitive as Reduce, UnaryPrimitive as Unary, Value},
+    region::{
+        builder::{Api, Builder, ReductionPrimitive as Reduce, UnaryPrimitive as Unary, Value},
+        word_cast_shader::{ADD_BINARY64, F64_WORDS_TO_F32_BITS, MULTIPLY_BINARY64_BY_BINARY32},
+    },
     word_buffer::with_word_buffers,
 };
 
@@ -52,7 +55,10 @@ fn geometry(
         DataType::Int64 if cfg!(target_endian = "little") => 2,
         DataType::Float64
             if cfg!(target_endian = "little")
-                && matches!(operation, Operation::Binarizer(_) | Operation::Imputer(_)) =>
+                && matches!(
+                    operation,
+                    Operation::Binarizer(_) | Operation::Imputer(_) | Operation::Scaler { .. }
+                ) =>
         {
             3
         }
@@ -60,7 +66,7 @@ fn geometry(
             return Err(failure(
                 op,
                 format_args!(
-                    "expected FP32 or INT32, little-endian INT64, or little-endian FP64 for Binarizer/Imputer, got {dtype:?}"
+                    "expected FP32 or INT32, little-endian INT64, or little-endian FP64 for Binarizer/Imputer/Scaler, got {dtype:?}"
                 ),
             ));
         }
@@ -467,13 +473,39 @@ fn compile(
             )?
         }
         Operation::Scaler { offset, scale } => {
-            let input = feature_input(&mut builder, rows, features, storage)?;
-            let offset = builder.float_constant([1, 1, 1, offset.len() as i32], offset)?;
-            let scale = builder.float_constant([1, 1, 1, scale.len() as i32], scale)?;
-            let offset = builder.tile(offset, matrix)?;
-            let scale = builder.tile(scale, matrix)?;
-            let centered = builder.elementwise(Binary::Sub, input, offset, matrix)?;
-            builder.elementwise(Binary::Mul, centered, scale, matrix)?
+            if storage == 3 {
+                let input = builder.word_input(wire)?;
+                let offset_words: Vec<_> = offset
+                    .iter()
+                    .flat_map(|&value| wide_words((-f64::from(value)).to_bits()))
+                    .collect();
+                let scale_words: Vec<_> =
+                    scale.iter().map(|value| value.to_bits() as i32).collect();
+                let offset =
+                    builder.word_constant([1, 1, offset.len() as i32, 2], &offset_words)?;
+                let scale = builder.word_constant([1, 1, scale.len() as i32, 1], &scale_words)?;
+                let code = [
+                    SCALER_DOUBLE_START,
+                    ADD_BINARY64,
+                    MULTIPLY_BINARY64_BY_BINARY32,
+                    F64_WORDS_TO_F32_BITS,
+                    SCALER_DOUBLE_END,
+                ]
+                .concat();
+                builder.named_shader(
+                    [(c"source", input), (c"offset", offset), (c"scale", scale)],
+                    matrix,
+                    &code,
+                )?
+            } else {
+                let input = feature_input(&mut builder, rows, features, storage)?;
+                let offset = builder.float_constant([1, 1, 1, offset.len() as i32], offset)?;
+                let scale = builder.float_constant([1, 1, 1, scale.len() as i32], scale)?;
+                let offset = builder.tile(offset, matrix)?;
+                let scale = builder.tile(scale, matrix)?;
+                let centered = builder.elementwise(Binary::Sub, input, offset, matrix)?;
+                builder.elementwise(Binary::Mul, centered, scale, matrix)?
+            }
         }
         Operation::Normalizer(norm) => {
             let input = feature_input(&mut builder, rows, features, storage)?;
@@ -494,6 +526,28 @@ fn compile(
     };
     builder.finish(&[output])
 }
+
+const SCALER_DOUBLE_START: &str = r#"
+MAIN_FUNCTION($0) {
+  int row = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+  float4 result = ucl::Init<float4>(0.0f);
+  int features = args.output.Channels();
+  for (int lane = 0; lane < 4; ++lane) {
+    int feature = 4 * slice + lane;
+    if (feature >= features) continue;
+    int4 a_words = args.source.Read(row * features + feature, 0, 0);
+    int4 b_words = args.offset.Read(args.offset.Width() == 1 ? 0 : feature, 0, 0);
+    uint multiplier = ucl::Reinterpret<int, uint>(args.scale.Read(args.scale.Width() == 1 ? 0 : feature, 0, 0).x);
+"#;
+
+const SCALER_DOUBLE_END: &str = r#"
+    result[lane] = ucl::Reinterpret<uint, float>(narrowed);
+  }
+  args.output.Write(result, row, 0, slice);
+}
+"#;
 
 const CAST_I32: &str = r#"
 MAIN_FUNCTION($0) {

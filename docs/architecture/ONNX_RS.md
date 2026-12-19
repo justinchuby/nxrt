@@ -1086,7 +1086,8 @@ opset-1 schemas at import 5, so conversion needs no adapter. CPU, CUDA, ROCm,
 and Drift share their attribute and feature-width validation. On little-endian
 systems Drift also handles Float64 `Binarizer` and `Imputer` using two-word
 comparisons, without narrowing features or rewriting untouched values.
-Drift does not claim Float64 `Normalizer` or `Scaler`.
+Float64 `Scaler` on Drift uses binary64 subtraction and multiplication
+before the Float32 output cast. Drift does not claim Float64 `Normalizer`.
 CUDA and ROCm share the device kernels, including
 exact integer threshold comparisons and bit-preserving imputation.
 QNN lowers static Int32 `Binarizer` and `Imputer` on HTP and Adreno. In

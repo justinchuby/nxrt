@@ -13989,6 +13989,59 @@ fn check_ml_preprocess(
         );
     }
 
+    let scale_inputs = [
+        16_777_217.0,
+        16_777_216.0,
+        f64::MAX,
+        -0.0,
+        f64::INFINITY,
+        f64::NAN,
+        16_777_218.0,
+        0.500_000_000_000_000_1,
+        0.5,
+        0.0,
+        -42.0,
+        -2.0,
+    ];
+    let x = Tensor::from_raw(
+        DataType::Float64,
+        vec![2, 6],
+        &scale_inputs.map(f64::to_le_bytes).concat(),
+    )?;
+    for (offset, scale) in [
+        (
+            vec![16_777_216.0, 0.0, 0.0, -0.0, 0.0, 0.0],
+            vec![1.0, f32::from_bits(1), f32::MAX, -0.0, 0.0, -3.0],
+        ),
+        (vec![1.0], vec![f32::from_bits(1)]),
+    ] {
+        let output = session(
+            "Scaler",
+            DataType::Float64,
+            DataType::Float32,
+            &[2, 6],
+            vec![
+                ("offset", Attribute::Floats(offset.clone())),
+                ("scale", Attribute::Floats(scale.clone())),
+            ],
+        )?
+        .run(&[("x", &x)])?;
+        assert_eq!(output[0].shape, [2, 6]);
+        for (i, (source, actual)) in scale_inputs
+            .into_iter()
+            .zip(output[0].to_vec_f32())
+            .enumerate()
+        {
+            let column = i % 6;
+            let centered = source - f64::from(offset[column % offset.len()]);
+            let expected = (centered * f64::from(scale[column % scale.len()])) as f32;
+            anyhow::ensure!(
+                actual.to_bits() == expected.to_bits() || (actual.is_nan() && expected.is_nan()),
+                "strict FP64 Scaler at {i}: got {actual:?}, expected {expected:?}"
+            );
+        }
+    }
+
     let normal = Tensor::from_f32(&[2, 3], &[-6., -3., -2., -10., 0., -5.])?;
     let output = session("Normalizer", f32, f32, &[2, 3], vec![])?.run(&[("x", &normal)])?;
     anyhow::ensure!(
