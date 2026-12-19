@@ -1235,7 +1235,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        416,
+        417,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -5745,9 +5745,9 @@ fn rms_norm_passthrough() {
 }
 
 #[test]
-fn batch_norm_inference_passthrough_opsets_9_14_15() {
+fn batch_norm_inference_preserves_shape_across_opsets() {
     let n = node("BatchNormalization", 5, 1);
-    for opset in [9, 14, 15] {
+    for opset in [7, 8, 9, 14, 15] {
         let outs = run(
             &n,
             vec![
@@ -9253,6 +9253,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "Attention", 23),
     ("", "AveragePool", 1),
     ("", "AveragePool", 22),
+    ("", "BatchNormalization", 7),
     ("", "BatchNormalization", 9),
     ("", "BatchNormalization", 14),
     ("", "BatchNormalization", 15),

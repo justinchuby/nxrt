@@ -29,10 +29,12 @@ variable pointing to trusted native code.
 ## Admission and execution
 
 - One or more computed outputs, statically shaped FP16 tensors of rank 1–4 with
-  positive dimensions, standard ONNX opsets 13–25.
+  positive dimensions, standard ONNX opsets 13–25. Conv, MaxPool,
+  AveragePool, Concat, Add and Relu also accept the same signatures
+  starting at opset 7.
 - MatMul with rank at least two, Add, Sub, Mul, Div, Pow, binary Max,
   Relu, Softmax, Sigmoid, Abs, Log, Sqrt, Transpose, Concat, NCHW Conv with
-  inline immutable weights, unpadded 2D MaxPool and AveragePool, and
+  inline immutable weights, 2D MaxPool, unpadded AveragePool, and
   single-output LayerNormalization (opset 17+, last axis, vector scale and
   optional vector bias). The compiler makes the final hardware feasibility
   check. Compilation errors propagate to the caller.
@@ -47,11 +49,25 @@ variable pointing to trusted native code.
 ## In-process FP32 graphs with FP16 compute
 
 Call `AneExecutionProvider::compile_fp32_with_fp16_compute` explicitly on a
-loaded opset 18 graph with inline weights. This opt-in path compiles one ANE
+loaded graph with inline weights. This opt-in path compiles one ANE
 program and keeps FP32 input and output ports. A symbolic leading batch
 specializes to one. The default FP16 plugin admission contract stays separate.
 The in-process compiler needs full immutable weight payloads for Conv and
 constant projections. It does not obtain them through plugin shape metadata.
+
+The general FP32 specialization targets opset 18. The convolutional
+subset also accepts opsets 7–17. It supports spatial inference
+BatchNormalization with four immutable channel vectors, padded MaxPool,
+GlobalAveragePool, axis-one Flatten and unit-coefficient Gemm with
+transposed immutable weights and optional channel bias. Single-output
+Dropout with only an activation input is an identity at opsets 7–11.
+Training and non-spatial normalization are excluded.
+
+The ignored `strict_graph` test accepts `NXRT_ANE_PROTO_ITEMS` to configure
+the loader's protobuf item limit for files with large repeated float
+fields. For example, the ONNX Model Zoo ResNet-18 v1 opset 8 file needs
+a higher bound than the loader default. Use `16000000` for that file.
+Production callers can set `OnnxLoadLimits::proto_items` at load time.
 
 The EP matches regular Gather windows, real and complex spectral projections,
 one-sided DFT with identity framing, spatial reductions and grouped classifier
