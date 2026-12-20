@@ -4354,55 +4354,73 @@ fn metal_v5_whole_graph_int64_unit_range_checks_extent() -> anyhow::Result<()> {
 
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
-    let mut graph = ir();
-    let start = graph.create_value(DataType::Int64, static_shape([]));
-    let end = graph.create_value(DataType::Int64, static_shape([]));
-    let delta = graph.create_value(DataType::Int64, static_shape([]));
-    graph.set_initializer(
-        delta,
-        WeightRef::Inline(Arc::new(TensorData::from_raw(
-            DataType::Int64,
-            vec![],
-            1_i64.to_le_bytes().to_vec(),
-        ))),
-    );
-    let output = graph.create_value(DataType::Int64, static_shape([3]));
-    graph.add_input(start);
-    graph.add_input(end);
-    graph.add_output(output);
-    graph.insert_node(Node::new(
-        NodeId(0),
-        "Range",
-        vec![Some(start), Some(end), Some(delta)],
-        vec![output],
-    ));
-    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
-    for lower in [-1_i64, (1_i64 << 32) - 1] {
-        let mut actual = [0_i64; 3];
-        let step = |end, actual: &mut [i64; 3]| {
-            let scalar = |value: &i64| {
-                TensorView::new(
-                    DevicePtr(std::ptr::from_ref(value).cast()),
-                    DataType::Int64,
-                    &[],
-                    &[],
-                    DeviceId::cpu(),
+    for stride in [1_i64, -1] {
+        let mut graph = ir();
+        let start = graph.create_value(DataType::Int64, static_shape([]));
+        let end = graph.create_value(DataType::Int64, static_shape([]));
+        let delta = graph.create_value(DataType::Int64, static_shape([]));
+        graph.set_initializer(
+            delta,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![],
+                stride.to_le_bytes().to_vec(),
+            ))),
+        );
+        let output = graph.create_value(DataType::Int64, static_shape([3]));
+        graph.add_input(start);
+        graph.add_input(end);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Range",
+            vec![Some(start), Some(end), Some(delta)],
+            vec![output],
+        ));
+        let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+        for lower in [
+            -1_i64,
+            0,
+            (1_i64 << 32) - 1,
+            1_i64 << 32,
+            i64::MAX - 3,
+            i64::MIN + 3,
+            if stride > 0 {
+                i64::MAX - 1
+            } else {
+                i64::MIN + 1
+            },
+        ] {
+            let mut actual = [0_i64; 3];
+            let step = |end, actual: &mut [i64; 3]| {
+                let scalar = |value: &i64| {
+                    TensorView::new(
+                        DevicePtr(std::ptr::from_ref(value).cast()),
+                        DataType::Int64,
+                        &[],
+                        &[],
+                        DeviceId::cpu(),
+                    )
+                };
+                kernel.execute(
+                    &[scalar(&lower), scalar(&end)],
+                    &mut [TensorMut::new(
+                        DevicePtrMut(actual.as_mut_ptr().cast()),
+                        DataType::Int64,
+                        &[3],
+                        &[1],
+                        DeviceId::cpu(),
+                    )],
                 )
             };
-            kernel.execute(
-                &[scalar(&lower), scalar(&end)],
-                &mut [TensorMut::new(
-                    DevicePtrMut(actual.as_mut_ptr().cast()),
-                    DataType::Int64,
-                    &[3],
-                    &[1],
-                    DeviceId::cpu(),
-                )],
-            )
-        };
-        step(lower + 3, &mut actual)?;
-        assert_eq!(actual, [lower, lower + 1, lower + 2]);
-        assert!(step(lower + 2, &mut actual).is_err());
+            let Some(bound) = lower.checked_add(3 * stride) else {
+                assert!(step(lower.wrapping_add(3 * stride), &mut actual).is_err());
+                continue;
+            };
+            step(bound, &mut actual)?;
+            assert_eq!(actual, [lower, lower + stride, lower + 2 * stride]);
+            assert!(step(lower + 2 * stride, &mut actual).is_err());
+        }
     }
     Ok(())
 }
