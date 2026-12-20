@@ -4121,6 +4121,16 @@ fn gemma4_kv_shared_layers_run_only_the_output_row_suffix() {
                     gguf::HybridExportExtras::default(),
                 )
                 .unwrap();
+            if indices.is_some() {
+                assert!(
+                    built
+                        .graph
+                        .nodes()
+                        .values()
+                        .any(|node| node.op_type == "CumSum"
+                            && node.attr("exclusive").and_then(|v| v.as_int()) == Some(1))
+                );
+            }
             InferenceSession::builder()
                 .model_graph_with_keyed_weights(
                     built.graph,

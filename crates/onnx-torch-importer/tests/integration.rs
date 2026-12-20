@@ -2801,6 +2801,14 @@ fn math_alpha_empty_dims_int8_scatter_gn_and_complex_copy() {
     let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
     assert_eq!(imported.signature.user_outputs[13].dtype, DataType::Float64);
 
+    let src = imported.graph.inputs()[9];
+    assert!(
+        imported
+            .graph
+            .nodes()
+            .values()
+            .any(|n| n.op_type == "ScatterElements" && n.inputs()[2] == Some(src))
+    );
     let mut session = native_cpu_session(imported);
 
     let f_special = Tensor::from_f32(&[2], &[f32::INFINITY, -0.0]).unwrap();
@@ -3182,4 +3190,126 @@ fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
         msg.contains("logsumexp") && msg.contains("32-element"),
         "unexpected error: {msg}"
     );
+}
+
+#[test]
+fn embedding_renorm_keeps_index_width_and_prefix() {
+    for (dtype, shape) in [(4, vec![1, 2]), (5, vec![2])] {
+        let tensor = |name: &str| json!({"as_tensor":{"name":name}});
+        let ep = wrap_ep(
+            json!({
+                "inputs":[tensor("w"),tensor("i")], "outputs":[tensor("y")],
+                "nodes":[{"target":"torch.ops.aten.embedding_renorm.default","inputs":[
+                    {"name":"self","arg":tensor("w"),"kind":1},
+                    {"name":"indices","arg":tensor("i"),"kind":1},
+                    {"name":"max_norm","arg":{"as_float":1.0},"kind":1}],
+                    "outputs":[tensor("y")],"metadata":{},"name":"renorm"}],
+                "tensor_values":{"w":dense_meta(7,&[3,2]),"i":dense_meta(dtype,&shape),"y":dense_meta(7,&[3,2])},
+                "sym_int_values":{}, "sym_bool_values":{}
+            }),
+            json!({
+                "input_specs":(["w","i"].map(|n| json!({"user_input":{"arg":tensor(n)}}))),
+                "output_specs":[{"user_output":{"arg":tensor("y")}}]
+            }),
+            Some(vec!["w", "i"]),
+        );
+        let mut b = Pt2FixtureBuilder::new("package/");
+        b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
+        let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+        let nodes = imported.graph.nodes();
+        assert!(nodes.values().any(|n| n.op_type == "ScatterND"));
+        assert!(
+            !nodes
+                .values()
+                .any(|n| matches!(n.op_type.as_str(), "Cast" | "Reshape"))
+        );
+        let mut session = native_cpu_session(imported);
+        let w = Tensor::from_f32(&[3, 2], &[3., 4., 2., 3., 0., 0.5]).unwrap();
+        let i = if dtype == 4 {
+            Tensor::from_raw(
+                DataType::Int32,
+                vec![1, 2],
+                &[0_i32, 2].map(i32::to_le_bytes).concat(),
+            )
+            .unwrap()
+        } else {
+            Tensor::from_i64(&[2], &[0, 2]).unwrap()
+        };
+        let outs = session.run(&[("w", &w), ("i", &i)]).unwrap();
+        for (v, e) in outs[0].to_vec_f32().iter().zip([0.6, 0.8, 2., 3., 0., 0.5]) {
+            assert!((v - e).abs() < 1e-6, "{v} vs {e}");
+        }
+    }
+}
+
+#[test]
+fn advanced_indexing_broadcasts_only_missing_dimensions() {
+    for (rows, cols, output, col_dtype, expected) in [
+        (vec![2], vec![2], vec![2], 4, vec![2., 3.]),
+        (vec![2, 1], vec![2], vec![2, 2], 4, vec![2., 1., 4., 3.]),
+        (vec![2], vec![1], vec![2], 5, vec![2., 4.]),
+    ] {
+        let tensor = |n: &str| json!({"as_tensor":{"name":n}});
+        let indices = json!({"name":"indices","arg":{"as_optional_tensors":[tensor("r"),tensor("c")]},"kind":1});
+        let x = json!({"name":"self","arg":tensor("x"),"kind":1});
+        let ep = wrap_ep(
+            json!({
+                "inputs":[tensor("x"),tensor("r"),tensor("c"),tensor("v")],"outputs":[tensor("y"),tensor("z")],
+                "nodes":[
+                    {"target":"torch.ops.aten.index.Tensor","inputs":[x,indices],"outputs":[tensor("y")],"metadata":{},"name":"read"},
+                    {"target":"torch.ops.aten.index_put.default","inputs":[x,indices,{"name":"values","arg":tensor("v"),"kind":1}],"outputs":[tensor("z")],"metadata":{},"name":"write"}
+                ],
+                "tensor_values":{"x":dense_meta(7,&[2,2]),"r":dense_meta(4,&rows),"c":dense_meta(col_dtype,&cols),"v":dense_meta(7,&[1]),"y":dense_meta(7,&output),"z":dense_meta(7,&[2,2])},
+                "sym_int_values":{},"sym_bool_values":{}
+            }),
+            json!({
+                "input_specs":(["x","r","c","v"].map(|n| json!({"user_input":{"arg":tensor(n)}}))),
+                "output_specs":(["y","z"].map(|n| json!({"user_output":{"arg":tensor(n)}})))
+            }),
+            Some(vec!["x", "r", "c", "v"]),
+        );
+        let mut b = Pt2FixtureBuilder::new("package/");
+        b.add_model("model", &ep, &json!({"config":{}}), &json!({"config":{}}));
+        let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+        let nodes = imported.graph.nodes();
+        assert!(
+            !nodes
+                .values()
+                .any(|n| matches!(n.op_type.as_str(), "Mul" | "Add"))
+        );
+        if col_dtype == 4 {
+            assert!(!nodes.values().any(|n| n.op_type == "Cast"));
+        }
+        if rows == cols {
+            assert_eq!(nodes.values().filter(|n| n.op_type == "Expand").count(), 1);
+        }
+        let mut session = native_cpu_session(imported);
+        let x = Tensor::from_f32(&[2, 2], &[1., 2., 3., 4.]).unwrap();
+        let v = Tensor::from_f32(&[1], &[9.]).unwrap();
+        let r = Tensor::from_raw(
+            DataType::Int32,
+            rows.iter().map(|&n| n as usize).collect(),
+            &[0i32, 1].map(i32::to_le_bytes).concat(),
+        )
+        .unwrap();
+        let c = if col_dtype == 4 {
+            Tensor::from_raw(
+                DataType::Int32,
+                vec![2],
+                &[1i32, 0].map(i32::to_le_bytes).concat(),
+            )
+            .unwrap()
+        } else {
+            Tensor::from_i64(&[1], &[1]).unwrap()
+        };
+        let out = session
+            .run(&[("x", &x), ("r", &r), ("c", &c), ("v", &v)])
+            .unwrap();
+        assert_eq!(out[0].to_vec_f32(), expected);
+        let mut written = [1., 2., 3., 4.];
+        for item in expected {
+            written[item as usize - 1] = 9.;
+        }
+        assert_eq!(out[1].to_vec_f32(), written);
+    }
 }

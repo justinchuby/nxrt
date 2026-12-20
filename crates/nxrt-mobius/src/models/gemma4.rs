@@ -125,10 +125,13 @@ fn output_row_block(
     let last_start = op.onnx("Max", &[(&last_start).into(), Input::I64(0)], &[])?;
     let start = op.onnx("Max", &[(&first).into(), Input::I64(0)], &[])?;
     let start = op.onnx("Min", &[(&start).into(), (&last_start).into()], &[])?;
-    let zeros = op.onnx("Mul", &[indices.into(), Input::I64(0)], &[])?;
-    let ones = op.onnx("Add", &[(&zeros).into(), Input::I64(1)], &[])?;
-    let counts = op.onnx("CumSum", &[(&ones).into(), Input::I64(0)], &[])?;
-    let offsets = op.onnx("Sub", &[(&counts).into(), Input::I64(1)], &[])?;
+    // Keep the declared row dimension even when the request length is symbolic.
+    let ones = op.onnx("Expand", &[Input::I64(1), (&index_shape).into()], &[])?;
+    let offsets = op.onnx(
+        "CumSum",
+        &[(&ones).into(), Input::I64(0)],
+        &[("exclusive", Attribute::Int(1))],
+    )?;
     let rows = op.add(&offsets, &start)?;
     let relative = op.sub(&absolute, &start)?;
     let before = op.onnx("Less", &[(&relative).into(), Input::I64(0)], &[])?;
