@@ -1,0 +1,426 @@
+//! Native 16-bit projections. The graph transports two elements per I32 word.
+//! Matrix strides are logical element strides, independent of the BHWC axes.
+use super::*;
+use nxrt_ir::gemm::GemmGeometry;
+
+pub(super) fn is_product(graph: &Graph, node: &Node) -> bool {
+    node.is_default_domain()
+        && matches!(node.op_type.as_str(), "Gemm" | "MatMul")
+        && node.input_values().next().is_some_and(|x| {
+            matches!(
+                graph.value(x).dtype(),
+                DataType::Float16 | DataType::BFloat16
+            )
+        })
+}
+
+pub(super) struct Projection {
+    dtype: DataType,
+    trans_b: bool,
+    bias: bool,
+}
+
+impl Projection {
+    pub(super) fn parse(g: &Graph, node: &Node) -> Option<Self> {
+        if !cfg!(target_endian = "little")
+            || !is_product(g, node)
+            || !node.overload.is_empty()
+            || node.has_runtime_artifact()
+        {
+            return None;
+        }
+        let trans_b = match node.op_type.as_str() {
+            "Gemm" => nxrt_ir::gemm::linear_trans_b(g, node)?,
+            "MatMul"
+                if g.effective_opset(node)? >= 13
+                    && node.attributes.is_empty()
+                    && node.inputs().len() == 2 =>
+            {
+                false
+            }
+            _ => return None,
+        };
+        let ([Some(x), Some(w), ..], [Some(y)]) = (node.inputs(), node.outputs()) else {
+            return None;
+        };
+        let dtype = g.value(*x).dtype();
+        if node
+            .input_values()
+            .chain([*y])
+            .any(|id| g.value(id).dtype() != dtype)
+        {
+            return None;
+        }
+        let a = g.value(*x).tensor_shape()?;
+        let b = g.value(*w).tensor_shape()?;
+        let axes = nxrt_ir::gemm::GemmAxes::new(a.len(), b.len(), false, trans_b, true).ok()?;
+        let k = a[axes.a_k].as_static()?;
+        let n = b[1 - axes.b_k].as_static()?;
+        if k == 0
+            || n == 0
+            || b[axes.b_k].as_static() != Some(k)
+            || !axes
+                .output_dims(a, b)
+                .eq(g.value(*y).tensor_shape()?.iter())
+        {
+            return None;
+        }
+        let bias = node.inputs().get(2).copied().flatten();
+        if let Some(c) = bias {
+            let dims = g.value(c).tensor_shape()?;
+            if dims.len() > a.len()
+                || dims.last()?.as_static() != Some(n)
+                || dims[..dims.len() - 1]
+                    .iter()
+                    .any(|d| d.as_static() != Some(1))
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            dtype,
+            trans_b,
+            bias: bias.is_some(),
+        })
+    }
+
+    pub(super) fn emit(
+        self,
+        g: &Graph,
+        node: &Node,
+        builder: &mut Builder,
+        inputs: &[Value],
+        output: ValueId,
+        subgroup: bool,
+    ) -> Result<Value> {
+        let a = logical_shape(g, node.inputs()[0].unwrap())?;
+        let b = logical_shape(g, node.inputs()[1].unwrap())?;
+        let geo = GemmGeometry::new(&a, &b, false, self.trans_b, true)
+            .map_err(|e| unsupported(node, e))?;
+        geo.validate_output(&a, &b, &logical_shape(g, output)?)
+            .map_err(|e| unsupported(node, e))?;
+        let GemmGeometry {
+            rows,
+            k,
+            n,
+            elements,
+            ..
+        } = geo;
+        if inputs.len() != 2 + usize::from(self.bias)
+            || rows == 0
+            || [rows * k, n * k, elements]
+                .into_iter()
+                .any(|size| size > i32::MAX as usize)
+        {
+            return Err(unsupported(
+                node,
+                "16-bit matrix ports require nonempty tensors within signed index limits",
+            ));
+        }
+        let mut ports = Vec::new();
+        for ((name, value), count) in
+            [c"x", c"weights", c"bias"]
+                .into_iter()
+                .zip(inputs)
+                .zip([rows * k, n * k, n])
+        {
+            if value.shape() != [1, 1, 1, count.div_ceil(2) as i32] {
+                return Err(unsupported(node, "expected a flat packed matrix port"));
+            }
+            ports.push((name, value));
+        }
+        let tensor_ops = rows >= 4
+            && k.is_multiple_of(8)
+            && n.is_multiple_of(8)
+            && builder.supports_tensor_ops()?
+            && builder.supports_x_workgroup(128)?
+            && builder.max_workgroup_bytes()? >= 4096;
+        let reduce = !tensor_ops
+            && self.trans_b
+            && subgroup
+            && k >= 32
+            && builder.supports_x_workgroup(32)?;
+        let (source, grid, group) = self.shader(geo, tensor_ops, reduce);
+        // SAFETY: all handles span ceil(numel/2) words. Each result element
+        // has one writer. Only the final lane initializes an odd padding half.
+        let result = unsafe {
+            builder.shader(
+                &source,
+                &ports,
+                &[(c"output", tensor(g, output)?)],
+                Some(grid),
+                group,
+            )
+        }?;
+        Ok(result[0].clone())
+    }
+
+    fn shader(
+        &self,
+        geo: GemmGeometry,
+        tensor_ops: bool,
+        reduce: bool,
+    ) -> (String, [u32; 3], Option<[u32; 3]>) {
+        let GemmGeometry {
+            rows,
+            k,
+            n,
+            elements,
+            ..
+        } = geo;
+        let elem = if self.dtype == DataType::Float16 {
+            "half"
+        } else {
+            "bfloat"
+        };
+        let bias = if self.bias {
+            format!(" + float(reinterpret_cast<device const {elem}*>(args.bias.GetHandle())[col])")
+        } else {
+            String::new()
+        };
+        let prefix = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  device {elem}* x = reinterpret_cast<device {elem}*>(args.x.GetHandle());
+  device {elem}* w = reinterpret_cast<device {elem}*>(args.weights.GetHandle());
+  device {elem}* y = reinterpret_cast<device {elem}*>(args.output.GetHandle());
+"#
+        );
+        if tensor_ops {
+            let rhs = if self.trans_b {
+                format!(
+                    "auto rhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(w + col0 * {k}, dextents<int32_t, 2>({k}, min(32, {n} - col0)));"
+                )
+            } else {
+                format!(
+                    "auto bank = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(w, dextents<int32_t, 2>({n}, {k})); auto rhs = bank.slice(col0, 0);"
+                )
+            };
+            let trans = self.trans_b;
+            let src = format!(
+                r#"{prefix}
+  int row0 = ucl::GetGroupId<1>() * 32;
+  int col0 = ucl::GetGroupId<2>() * 32;
+  auto lhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
+      x + row0 * {k}, dextents<int32_t, 2>({k}, min(32, {rows} - row0)));
+  {rhs}
+  mpp::tensor_ops::matmul2d<
+      mpp::tensor_ops::matmul2d_descriptor(32, 32, mpp::tensor_ops::dynamic_length_v<int>, false, {trans}, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+      execution_simdgroups<4>> mm;
+  auto acc = mm.get_destination_cooperative_tensor<decltype(lhs), decltype(rhs), float>();
+  mm.run(lhs, rhs, acc);
+  threadgroup float tile[1024];
+  auto dst = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
+      tile, dextents<int32_t, 2>(32, 32));
+  acc.store(dst);
+  ucl::SyncThreads<WorkGroup, Local>();
+  for (int i = ucl::GetLocalId<0>(); i < 1024; i += 128) {{
+    int row = row0 + i / 32;
+    int col = col0 + i % 32;
+    if (row < {rows} && col < {n}) y[row * {n} + col] = {elem}(tile[i]{bias});
+  }}
+}}
+"#
+            );
+            return (
+                src,
+                [128, rows.div_ceil(32) as u32, n.div_ceil(32) as u32],
+                Some([128, 1, 1]),
+            );
+        }
+        let (id, first, step, finish, grid, group) = if reduce {
+            (
+                "ucl::GetGroupId<1>()",
+                "ucl::GetLocalId<0>()",
+                32,
+                "acc = simd_sum(acc); if (ucl::GetLocalId<0>() != 0) return;",
+                [32, elements as u32, 1],
+                Some([32, 1, 1]),
+            )
+        } else {
+            (
+                "ucl::GetGlobalId<0>()",
+                "0",
+                1,
+                "",
+                [elements as u32, 1, 1],
+                None,
+            )
+        };
+        let index = if self.trans_b {
+            format!("col * {k} + d")
+        } else {
+            format!("d * {n} + col")
+        };
+        let padding = if elements % 2 == 1 {
+            format!("if (idx == {}) y[{elements}] = {elem}(0);", elements - 1)
+        } else {
+            String::new()
+        };
+        let src = format!(
+            r#"{prefix}
+  uint idx = {id};
+  if (idx >= {elements}u) return;
+  uint row = idx / {n}u;
+  uint col = idx % {n}u;
+  float acc = 0.0f;
+  for (uint d = {first}; d < {k}u; d += {step}u)
+    acc = fma(float(x[row * {k} + d]), float(w[{index}]), acc);
+  {finish}
+  y[idx] = {elem}(acc{bias});
+  {padding}
+}}
+"#
+        );
+        (src, grid, group)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::{Attribute, DeviceId, compute_contiguous_strides, static_shape};
+    fn graph(dtype: DataType, rows: usize, k: usize, n: usize, trans: bool, bias: bool) -> Graph {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(dtype, static_shape([1, rows, k]));
+        let w = g.create_value(dtype, static_shape(if trans { [n, k] } else { [k, n] }));
+        let y = g.create_value(dtype, static_shape([1, rows, n]));
+        let mut inputs = vec![x, w];
+        if bias {
+            inputs.push(g.create_value(dtype, static_shape([n])));
+        }
+        let mut node = Node::new(
+            NodeId(0),
+            if trans || bias { "Gemm" } else { "MatMul" },
+            inputs.iter().copied().map(Some).collect(),
+            vec![y],
+        );
+        if trans {
+            node.attributes.insert("transB".into(), Attribute::Int(1));
+        }
+        g.set_inputs(inputs);
+        g.set_outputs(vec![y]);
+        g.insert_node(node);
+        g
+    }
+
+    #[test]
+    fn half_projection_checks_attributes_and_geometry() {
+        let mut g = graph(DataType::Float16, 3, 8, 16, true, true);
+        assert!(admits_source(&g));
+        assert!(admits_default_whole_partition(&g));
+        g.node_mut(NodeId(0))
+            .attributes_mut()
+            .insert("alpha".into(), Attribute::Float(0.5));
+        assert!(!admits_source(&g));
+        g.node_mut(NodeId(0)).attributes_mut().remove("alpha");
+        g.set_opset_import("", 28);
+        assert!(!admits_source(&g));
+        g.set_opset_import("", 29);
+        g.node_mut(NodeId(0)).attributes_mut().clear();
+        assert!(!admits_source(&g));
+    }
+
+    #[test]
+    #[ignore = "requires the native Drift Metal backend"]
+    fn metal_direct_half_projection() -> anyhow::Result<()> {
+        let path = std::env::var_os(crate::BACKEND_PATH)
+            .ok_or_else(|| anyhow::anyhow!("select a Metal backend"))?;
+        let backend = crate::Backend::load(std::path::Path::new(&path))?;
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let bits = |x: f32| {
+                if dtype == DataType::Float16 {
+                    half::f16::from_f32(x).to_bits()
+                } else {
+                    half::bf16::from_f32(x).to_bits()
+                }
+            };
+            for (rows, k, n, trans, bias) in [
+                (1, 128, 32, true, false),
+                (1, 65, 7, true, true),
+                (3, 7, 5, true, true),
+                (2, 9, 11, false, false),
+                (37, 64, 40, true, true),
+                (37, 64, 40, false, false),
+                (8, 32, 24, false, true),
+            ] {
+                let g = graph(dtype, rows, k, n, trans, bias);
+                assert!(admits_source(&g));
+                let mut kernel = prepare_graph_kernel(
+                    Device::open_device(backend.primitive_api.clone(), 0)?,
+                    &g,
+                    crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
+                    &[],
+                    None,
+                )?;
+                kernel.set_profile_constants(&[false, true, false])?;
+                assert_eq!(kernel.is_mapped_slot[1], (n * k) % 2 == 0);
+                let input = |i: usize| ((i * 7 % 13) as f32 - 6.) / 8.;
+                let weight = |i: usize| ((i * 3 % 17) as f32 - 8.) / 8.;
+                let offset = |i: usize| if bias { ((i % 7) as f32 - 3.) / 4. } else { 0. };
+                let data = [
+                    (0..rows * k).map(|i| bits(input(i))).collect::<Vec<_>>(),
+                    (0..n * k).map(|i| bits(weight(i))).collect(),
+                    (0..n).map(|i| bits(offset(i))).collect(),
+                ];
+                let layouts = g
+                    .inputs()
+                    .iter()
+                    .map(|id| {
+                        let shape = logical_shape(&g, *id).unwrap();
+                        let strides = compute_contiguous_strides(&shape).unwrap();
+                        (shape, strides)
+                    })
+                    .collect::<Vec<_>>();
+                let feeds = layouts
+                    .iter()
+                    .zip(&data)
+                    .map(|((shape, strides), d)| {
+                        TensorView::new(
+                            DevicePtr(d.as_ptr().cast()),
+                            dtype,
+                            shape,
+                            strides,
+                            DeviceId::cpu(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let mut out = vec![0xdead_u16; rows * n + 1];
+                kernel.execute(
+                    &feeds,
+                    &mut [TensorMut::new(
+                        DevicePtrMut(out.as_mut_ptr().cast()),
+                        dtype,
+                        &[1, rows, n],
+                        &[(rows * n) as i64, n as i64, 1],
+                        DeviceId::cpu(),
+                    )],
+                )?;
+                let port = kernel
+                    .bindings
+                    .iter()
+                    .position(|(slot, _)| *slot == 1)
+                    .unwrap();
+                assert!(kernel.execution.lock().unwrap().resident[port]);
+                for (i, &actual) in out[..rows * n].iter().enumerate() {
+                    let (r, c) = (i / n, i % n);
+                    let expected = (0..k)
+                        .map(|d| {
+                            input(r * k + d) * weight(if trans { c * k + d } else { d * n + c })
+                        })
+                        .sum::<f32>()
+                        + offset(c);
+                    assert_eq!(
+                        actual,
+                        bits(expected),
+                        "{dtype:?} {rows}x{k}x{n} trans={trans} index={i} expected={expected}"
+                    );
+                }
+                assert_eq!(out[rows * n], 0xdead);
+            }
+        }
+        Ok(())
+    }
+}

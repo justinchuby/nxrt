@@ -35,6 +35,7 @@ use super::{
 
 mod append;
 mod flat_swiglu;
+mod half_projection;
 mod snake;
 mod transfer;
 
@@ -682,6 +683,10 @@ fn admits_source_node<'g>(
     if effective.op_type == "Pad" {
         return matches!(effective.outputs(), [Some(output)] if constant_pad_schema(graph,effective,*output,version));
     }
+    if half_projection::is_product(graph, effective) {
+        return half_projection::Projection::parse(graph, effective).is_some()
+            || (effective.op_type == "MatMul" && matmul_result_is_shape_only(graph, effective));
+    }
     if effective.op_type == "MatMul" {
         return graph_float_matmul_fits_primitive(graph, effective)
             || matmul_result_is_shape_only(graph, effective);
@@ -913,6 +918,7 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
             || crate::causal_conv::matches(effective, version)
             || crate::linear_attention::matches(effective, version)
             || nxrt_ir::standard_math::gated(effective, version).is_some()
+            || half_projection::Projection::parse(graph, effective).is_some()
             || direct_gemm(graph, effective)
             || nxrt_ir::packed_matmul::is_transposed_gemm(graph, effective)
             || is_graph_conv_or_transpose(graph, effective)
@@ -2730,7 +2736,9 @@ fn compile_graph(
         .nodes()
         .values()
         .filter(|node| {
-            direct_gemm(graph, node) || nxrt_ir::packed_matmul::is_transposed_gemm(graph, node)
+            !half_projection::is_product(graph, node)
+                && (direct_gemm(graph, node)
+                    || nxrt_ir::packed_matmul::is_transposed_gemm(graph, node))
         })
         .map(|node| node.id())
         .collect();
@@ -7244,6 +7252,7 @@ MAIN_FUNCTION($0) {{
             if slot.is_none()
                 && node.is_default_domain()
                 && (node.op_type == "Clip"
+                    || (node.op_type == "Gemm" && index == 2)
                     || (node.op_type == "RotaryEmbedding" && index == 3)
                     || (matches!(
                         node.op_type.as_str(),
@@ -10489,6 +10498,12 @@ fn emit(
             order,
             None,
         );
+    }
+    if half_projection::is_product(graph, node) {
+        let projection = half_projection::Projection::parse(graph, node).ok_or_else(|| {
+            unsupported(node, "expected matching FP16 or BF16 projections with rank-two weights and optional channel bias")
+        })?;
+        return projection.emit(graph, node, builder, inputs, output, subgroup);
     }
     if crate::packed_matmul::accepts_graph(node) {
         let ([activation, weights], [Some(x), Some(w)]) = (inputs, node.inputs()) else {
@@ -14666,9 +14681,12 @@ impl GraphKernel {
         // mapping eligible only if every port for that slot can consume it.
         // The backend can still decline direct binding, so reserve the full
         // fallback repack cost against the inactive profile budget.
+        // Half tensors already use flat word ports. Keep their existing import
+        // eligibility, including the padding exclusion set at compilation.
         for ((slot, _), port) in self.bindings.iter().zip(&exec.executable.inputs) {
             if self.constants[*slot] && !direct_weight_layout(port.shape()) {
-                if !port.matrix_import_candidate {
+                if self.input_shapes[*slot].0 == DataType::Float32 && !port.matrix_import_candidate
+                {
                     self.is_mapped_slot[*slot] = false;
                 }
                 let channels = port.shape()[3] as usize;
@@ -14729,7 +14747,10 @@ impl Kernel for GraphKernel {
         // metadata alone includes overridable graph inputs.
         for (slot, flag) in self.constants.iter_mut().enumerate() {
             *flag = constants.get(slot) == Some(&true)
-                && self.input_shapes[slot].0 == DataType::Float32
+                && matches!(
+                    self.input_shapes[slot].0,
+                    DataType::Float32 | DataType::Float16 | DataType::BFloat16
+                )
                 && !self.is_compact_bank[slot];
         }
     }
@@ -15807,7 +15828,7 @@ fn whole_partition_admits_shape_derived_reshape_cast_like_and_prunes_empty_branc
 
 #[cfg(test)]
 #[test]
-fn whole_graph_only_admits_narrow_matmul_when_its_result_is_shape_metadata() {
+fn narrow_matmul_admits_both_shape_metadata_and_direct_projection() {
     use nxrt_ir::{Dim, static_shape};
     let mut graph = Graph::new();
     graph.set_opset_import("", 18);
@@ -15837,8 +15858,12 @@ fn whole_graph_only_admits_narrow_matmul_when_its_result_is_shape_metadata() {
         vec![shape],
     ));
     assert!(admits_source(&graph));
+    graph.value_mut(right).set_shape(static_shape([1, 6, 8]));
+    assert!(admits_source(&graph));
     graph.add_output(product);
     assert!(!admits_source(&graph));
+    graph.value_mut(right).set_shape(static_shape([6, 8]));
+    assert!(admits_source(&graph));
 }
 
 #[cfg(test)]

@@ -22662,6 +22662,105 @@ fn strict_rotary_position_lowering() -> anyhow::Result<()> {
     check_rotary(strict_test_builder()?)
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native Metal backend libraries"]
+fn strict_mapped_half_projection() -> anyhow::Result<()> {
+    use nxrt_ep_api::{
+        ExecutionProvider as _, resources::ExecutionResources, sources::ResourceMappingAdmission,
+    };
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    let plugin = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the Drift Metal plugin")?,
+    );
+    let manager = ProcessMemoryManager::new()?;
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        64 << 20,
+        0,
+    )));
+    let memory = CpuBufferMemory::governed(&manager, books)?;
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        CpuMemoryResources::default().with_buffer_memory(memory)?,
+    )?);
+    let domain = cpu.resource_domain().context("governed Host domain")?;
+    let mapping = Arc::new(ResourceMappingAdmission::new(
+        domain.funding(DeviceKey::HOST)?,
+    )?);
+    let provider = strict_provider_with_cpu(&plugin, "metal", cpu.clone())?;
+    let (n, k) = (128, 256);
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let encode = |x: f32| {
+            if dtype == DataType::Float16 {
+                half::f16::from_f32(x).to_bits().to_le_bytes()
+            } else {
+                half::bf16::from_f32(x).to_bits().to_le_bytes()
+            }
+        };
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+        let x = graph.create_named_value("x", dtype, vec![rows, Dim::Static(k)]);
+        let w = graph.create_named_value("w", dtype, static_shape([n, k]));
+        let y = graph.create_named_value("y", dtype, vec![rows, Dim::Static(n)]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("weights.bin");
+        // Only four-byte alignment, with unrelated bytes on both sides.
+        let offset = 36;
+        let bytes = (0..n * k)
+            .flat_map(|i| encode(if i % k == i / k { 2. } else { 0. }))
+            .collect::<Vec<_>>();
+        let mut backing = vec![0x55; bytes.len() + (64 << 10)];
+        backing[offset..offset + bytes.len()].copy_from_slice(&bytes);
+        std::fs::write(&path, backing)?;
+        let mut store = nxrt_loader::WeightStore::with_mapping_admission(mapping.clone());
+        store.map_external(&path)?;
+        graph.set_initializer(
+            w,
+            WeightRef::External {
+                path,
+                offset,
+                length: bytes.len(),
+                dtype,
+                dims: vec![n, k],
+            },
+        );
+        let mut gemm = Node::new(NodeId(0), "Gemm", vec![Some(x), Some(w)], vec![y]);
+        gemm.attributes.insert("transB".into(), Attribute::Int(1));
+        graph.insert_node(gemm);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(store))
+            .execution_provider(provider.clone())
+            .execution_resources(Arc::new(ExecutionResources::new(domain.clone(), vec![])?))
+            .build()?;
+        assert!(session.execution_provider_fallback_report().is_none());
+        assert_eq!(session.graph().nodes().len(), 1);
+        assert_eq!(
+            session.graph().nodes().values().next().unwrap().op_type,
+            "NativePluginFused"
+        );
+        for (step, rows) in [1, 37, 1].into_iter().enumerate() {
+            let sample = |i: usize| ((i + step) % 29) as f32 - 14.;
+            let input = (0..rows * k)
+                .flat_map(|i| encode(sample(i)))
+                .collect::<Vec<_>>();
+            let expected = (0..rows * n)
+                .flat_map(|i| encode(2. * sample(i / n * k + i % n)))
+                .collect::<Vec<_>>();
+            let feed = Tensor::from_raw(dtype, vec![rows, k], &input)?;
+            let outputs = session.run(&[("x", &feed)])?;
+            assert_eq!(outputs[0].dtype, dtype);
+            assert_eq!(outputs[0].shape, [rows, n]);
+            assert_eq!(outputs[0].as_bytes(), expected);
+        }
+    }
+    Ok(())
+}
+
 fn resident_projection_graph() -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import("", 14);

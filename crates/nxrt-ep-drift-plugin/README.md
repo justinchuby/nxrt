@@ -96,6 +96,18 @@ overwrite it. Use a separate `NXRT_DRIFT_METAL_TIMING=1` run to compare
 on the host. The `in_copies` and `out_copies` counters alone cannot
 establish that all weights stayed mapped.
 
+Whole-graph Metal projections accept matching FP16 or BF16 activations,
+weights and outputs. MatMul uses a rank-two right operand. Unscaled
+Gemm-29 also accepts stored [N, K] weights via `transB=1` and an optional
+per-channel bias of the same type. Both paths read two 16-bit elements
+per I32 transport word, accumulate in FP32 and round once on output.
+They need no separate transpose or FP32 weight buffer. An odd final
+element requires staging with padding. Certified, word-aligned weight
+mappings can be reused across changes in the leading dimensions.
+Run the ignored `strict_mapped_half_projection` test with Metal timing
+enabled to check weight uploads and mapped fallback bytes for 1, 37
+and 1 rows in sequence.
+
 The optional `nxrt_drift_matrix_input_v1` entry lets Drift request dense
 rows for a private FP32 matrix used as the right operand of MatMul. Metal
 can bind an existing shared buffer directly when every row contains whole
