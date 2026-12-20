@@ -91,7 +91,7 @@ and `--steps` (default 16). Rebuild just the workflow graphs and metadata with
 full-vocabulary LM. Re-export the LM to restrict the projection to music codes.
 
 The [package variants](../../../docs/genai/AUTHORING_GUIDE.md#sharing-graphs-and-weights-between-execution-modes)
-select full generation, reusable codes, rendering or PCM chunk delivery via
+select full generation, reusable codes, rendering or raw PCM output via
 `EngineConfig::package_variant`. See the [Native round-trip test](../../../crates/nxrt-engine/tests/ace_music_v1_flash_e2e.rs)
 for moving a code row between engines.
 

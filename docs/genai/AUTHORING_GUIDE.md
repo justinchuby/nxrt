@@ -335,11 +335,23 @@ files using `external_data` location, offset and length. Share only identical
 dtype, layout and contents. Keep references inside the package. Separate
 per-request KV, recurrent state, noise, cursor and output buffers.
 
+For serving several variants, resolve the workflow first and then bind each
+component to a compatible implementation. A shared weight cache should key
+immutable storage by package revision, shard identity, byte range, dtype and
+layout. Include provider, device, precision and packing format when caching
+derived buffers. Keep compiled programs keyed by graph identity, shape
+profile and compilation options. Pin resources until outstanding work
+finishes and account for shared storage only once. This is a serving design,
+not a cross-engine cache provided by the exporter.
+
 #### Streaming and batching
 
-The current `stream` schedule publishes trimmed decoder chunks after the LM
-and denoising loops. A consumer must drain publications as they arrive. An
-aggregate call still waits for completion. Streaming PCM cannot use the
+The `stream` metadata declares raw PCM and appends trimmed decoder chunks
+after the LM and denoising loops. `run_generation_outputs` returns the complete
+waveform. The Native committed PCM sink requires a Native decoder session.
+Selecting the variant alone does not provide a live transport for an
+interpreted workflow. An incremental sink must preserve the commit boundary,
+honor backpressure and stop on cancellation. Streaming PCM cannot use the
 offline WAV encoder's whole-song peak measurement.
 
 For lower first-audio latency, a future workflow can trigger denoising when
