@@ -161,35 +161,49 @@ fn half_cache_graph(key: usize, value: usize) -> (Graph, [SymbolId; 3], ValueId)
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
 -> Result<(), Box<dyn std::error::Error>> {
-    run_masked_flash_with_growing_cache(false, false, false, false)
+    run_masked_flash_with_growing_cache(false, false, false, FlashKey::Host)
 }
 
 #[test]
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_shared_mask_flash_graph_matches_cpu_with_growing_cache()
 -> Result<(), Box<dyn std::error::Error>> {
-    run_masked_flash_with_growing_cache(true, false, false, false)
+    run_masked_flash_with_growing_cache(true, false, false, FlashKey::Host)
 }
 
 #[test]
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_aggregate_masked_flash_matches_cpu_with_growing_cache()
 -> Result<(), Box<dyn std::error::Error>> {
-    run_masked_flash_with_growing_cache(true, true, false, false)
+    run_masked_flash_with_growing_cache(true, true, false, FlashKey::Host)
 }
 
 #[test]
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_retained_masked_flash_replays_growing_device_kv()
 -> Result<(), Box<dyn std::error::Error>> {
-    run_masked_flash_with_growing_cache(true, true, true, false)
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::Host)
 }
 
 #[test]
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_retained_sealed_get_rows_feeds_masked_flash()
 -> Result<(), Box<dyn std::error::Error>> {
-    run_masked_flash_with_growing_cache(true, true, true, true)
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::Packed)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_rms_norm_between_get_rows_and_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedRmsNorm)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlashKey {
+    Host,
+    Packed,
+    PackedRmsNorm,
 }
 
 #[test]
@@ -457,8 +471,17 @@ fn run_masked_flash_with_growing_cache(
     shared: bool,
     aggregate: bool,
     retained: bool,
-    packed: bool,
+    key_source: FlashKey,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let packed = key_source != FlashKey::Host;
+    let normalize = key_source == FlashKey::PackedRmsNorm;
+    let rms_scale = |col: usize| {
+        if col.is_multiple_of(2) {
+            0.5_f32
+        } else {
+            1.25_f32
+        }
+    };
     // SAFETY: Use the trusted local plugin in Native strict Device mode,
     // which owns each invocation's buffers until completion or quarantine.
     let spec = unsafe {
@@ -631,7 +654,21 @@ fn run_masked_flash_with_growing_cache(
             }
             .function()
             .ok_or("invalid packed GetRows fixture geometry")?;
-            let mut call = Node::new(NodeId(0), &fun.name, vec![Some(table), Some(ids)], vec![k]);
+            let gathered = if normalize {
+                graph.create_named_value(
+                    "gathered",
+                    DataType::Float32,
+                    graph.value(k).shape().to_vec(),
+                )
+            } else {
+                k
+            };
+            let mut call = Node::new(
+                NodeId(0),
+                &fun.name,
+                vec![Some(table), Some(ids)],
+                vec![gathered],
+            );
             call.set_domain(&fun.domain);
             call.overload = fun.overload.clone();
             call.version = Some(gguf_functions::VERSION);
@@ -642,6 +679,29 @@ fn run_masked_flash_with_growing_cache(
                 nxrt_loader::build_model_function(&fun, Some(12), Arc::from([]))?,
             );
             graph.refresh_model_function_specializations();
+            if normalize {
+                let scale =
+                    graph.create_named_value("norm_scale", DataType::Float32, vec![64.into()]);
+                graph.set_initializer(
+                    scale,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        DataType::Float32,
+                        vec![64],
+                        (0..64)
+                            .flat_map(|col| rms_scale(col).to_le_bytes())
+                            .collect(),
+                    ))),
+                );
+                let mut rms = Node::new(
+                    NodeId(0),
+                    "RMSNormalization",
+                    vec![Some(gathered), Some(scale)],
+                    vec![k],
+                );
+                rms.attributes
+                    .insert("epsilon".into(), Attribute::Float(1e-5));
+                graph.insert_node(rms);
+            }
         }
         let build = |g| {
             InferenceSession::builder()
@@ -673,6 +733,25 @@ fn run_masked_flash_with_growing_cache(
                     .build()
                     .is_err(),
                 "strict retained GetRows must reject indices produced by a Device node"
+            );
+        }
+        if normalize {
+            let mut live_scale = graph.clone();
+            let scale = live_scale
+                .nodes()
+                .values()
+                .find(|node| node.op_type == "RMSNormalization")
+                .unwrap()
+                .inputs()[1]
+                .unwrap();
+            live_scale.remove_initializer(scale).unwrap();
+            live_scale.add_input(scale);
+            assert!(
+                build(live_scale)
+                    .execution_provider(provider.clone())
+                    .build()
+                    .is_err(),
+                "retained RMSNorm must reject a replaceable scale"
             );
         }
         let mut all_live = graph.clone();
@@ -875,9 +954,21 @@ fn run_masked_flash_with_growing_cache(
                 assert_eq!(value, expected[2].as_bytes());
                 if packed && branch == 0 {
                     let row = if ids[p] < 0 { ids[p] + 7 } else { ids[p] };
-                    let selected = (0..64).map(|col| (row * 7 + col) % 19 - 9);
-                    for (word, scalar) in key[key.len() - 128..].chunks_exact(2).zip(selected) {
-                        let scalar = scalar as f32 * 0.25;
+                    let selected = (0..64)
+                        .map(|col| ((row * 7 + col) % 19 - 9) as f32 * 0.25)
+                        .collect::<Vec<_>>();
+                    let divisor =
+                        (selected.iter().map(|x| x * x).sum::<f32>() / 64.0 + 1e-5).sqrt();
+                    for (col, (word, scalar)) in key[key.len() - 128..]
+                        .chunks_exact(2)
+                        .zip(selected)
+                        .enumerate()
+                    {
+                        let scalar = if normalize {
+                            scalar / divisor * rms_scale(col)
+                        } else {
+                            scalar
+                        };
                         assert_eq!(word, half::f16::from_f32(scalar).to_bits().to_ne_bytes());
                     }
                 }
