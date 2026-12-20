@@ -278,6 +278,7 @@ pub(super) fn build_decision_workflow(
     source_bytes: u64,
     options_fingerprint: &str,
     base_hash_inputs: &[[u8; 32]],
+    arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference,
 ) -> anyhow::Result<(
     nxrt_ir::Graph,
     InferenceMetadata,
@@ -286,9 +287,10 @@ pub(super) fn build_decision_workflow(
     usize,
 )> {
     let resolved = resolve_head(cfg, tokenizer)?;
-    let built = module
+    let mut built = module
         .build_decision(&resolved.head, limits)
         .context("construct prefill-only Native decision graph from admitted GGUF source")?;
+    arithmetic.stamp_model_metadata(&mut built.graph);
     let tokenizer_vocab = tokenizer.inner().get_vocab_size(true);
     ensure!(
         tokenizer

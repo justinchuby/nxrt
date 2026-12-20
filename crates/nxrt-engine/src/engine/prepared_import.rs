@@ -1235,6 +1235,7 @@ impl PreparedImport {
                         options.cache_dtype, policy.kv_storage, options.context_limit, device
                     ),
                     &digests,
+                    policy.packed_activation_arithmetic,
                 )?;
             drop(module);
             drop(group);
@@ -1268,8 +1269,6 @@ impl PreparedImport {
                 fixed_attention: policy.fixed_attention,
                 residuals: Vec::new(),
                 kv_storage: policy.kv_storage,
-                // Decision and embedding graphs keep float32 activations; the
-                // requested policy still identifies the prepared capability.
                 packed_activation_arithmetic: policy.packed_activation_arithmetic,
                 source_context,
                 effective_context,
@@ -1316,6 +1315,7 @@ impl PreparedImport {
                         options.cache_dtype, policy.kv_storage, options.context_limit, device
                     ),
                     &digests,
+                    policy.packed_activation_arithmetic,
                 )?;
             drop(module);
             drop(group);
@@ -1349,8 +1349,6 @@ impl PreparedImport {
                 fixed_attention: policy.fixed_attention,
                 residuals: Vec::new(),
                 kv_storage: policy.kv_storage,
-                // Decision and embedding graphs keep float32 activations; the
-                // requested policy still identifies the prepared capability.
                 packed_activation_arithmetic: policy.packed_activation_arithmetic,
                 source_context,
                 effective_context,

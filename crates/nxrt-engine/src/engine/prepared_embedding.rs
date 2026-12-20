@@ -41,6 +41,7 @@ pub(super) fn build_embedding_workflow(
     source_bytes: u64,
     options_fingerprint: &str,
     base_hash_inputs: &[[u8; 32]],
+    arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference,
 ) -> anyhow::Result<(
     nxrt_ir::Graph,
     InferenceMetadata,
@@ -48,9 +49,10 @@ pub(super) fn build_embedding_workflow(
     [u8; 32],
     usize,
 )> {
-    let built = module
+    let mut built = module
         .build_encoder(limits)
         .context("construct Native non-causal encoder graph from admitted GGUF source")?;
+    arithmetic.stamp_model_metadata(&mut built.graph);
     let tokenizer_vocab = tokenizer.inner().get_vocab_size(true);
     ensure!(
         tokenizer
