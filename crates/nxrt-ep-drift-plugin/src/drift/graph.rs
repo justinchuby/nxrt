@@ -36,6 +36,7 @@ use super::{
 mod append;
 mod flat_swiglu;
 mod half_attention;
+mod half_causal;
 mod half_layout;
 mod half_projection;
 mod half_rms;
@@ -653,6 +654,9 @@ fn admits_source_node<'g>(
     }
     if half_layout::indexed_rotary(graph, effective) {
         return true;
+    }
+    if half_causal::matches(graph, effective) {
+        return half_causal::admits(graph, effective);
     }
     if half_attention::is_half(graph, effective) {
         return half_attention::admits(graph, effective);
@@ -6563,6 +6567,10 @@ MAIN_FUNCTION($0) {{
         {
             let spec = crate::causal_conv::Spec::parse(node, opset)
                 .map_err(|error| unsupported(node, error))?;
+            if half_causal::matches(graph, node) {
+                half_causal::emit(graph, node, &spec, &mut builder, &mut values)?;
+                continue;
+            }
             if node
                 .input_values()
                 .chain(node.output_values())
@@ -10923,14 +10931,20 @@ fn emit(
     }
     if node.op_type == "Concat" && version >= 4 && node.attributes.len() == 1 {
         let dtype = graph.value(output).dtype();
-        if !matches!(dtype, DataType::Float32 | DataType::Int64 | DataType::Bool)
-            || node
-                .input_values()
-                .any(|id| graph.value(id).dtype() != dtype)
+        if !matches!(
+            dtype,
+            DataType::Float32
+                | DataType::Float16
+                | DataType::BFloat16
+                | DataType::Int64
+                | DataType::Bool
+        ) || node
+            .input_values()
+            .any(|id| graph.value(id).dtype() != dtype)
         {
             return Err(unsupported(
                 node,
-                "Concat requires a common FP32, INT64, or BOOL type",
+                "Concat requires a common FP32, FP16, BF16, INT64, or BOOL type",
             ));
         }
         let shapes = node
@@ -10947,6 +10961,16 @@ fn emit(
                 node,
                 "Concat result differs from the declared shape",
             ));
+        }
+        if matches!(dtype, DataType::Float16 | DataType::BFloat16) {
+            return half_layout::concat(
+                builder,
+                inputs,
+                &shapes,
+                axis,
+                &shape,
+                tensor(graph, output)?,
+            );
         }
         if shape.len() <= 4 {
             return builder.concat(inputs, 4 - shape.len() + axis);

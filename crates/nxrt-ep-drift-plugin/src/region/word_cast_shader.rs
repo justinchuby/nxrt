@@ -2,6 +2,13 @@
 
 use super::builder::WordFormat;
 
+/// Extract a raw FP16/BF16 lane from a flat word buffer without rounding.
+pub(crate) fn half_bits(port: &str, idx: &str) -> String {
+    format!(
+        "(ucl::Reinterpret<int, uint>(args.{port}.Read(0, 0, ({idx}) / 8)[(({idx}) / 2) % 4]) >> ucl::Convert<uint>(16 * (({idx}) % 2))) & 65535u"
+    )
+}
+
 pub(crate) fn packed(width: i32, format: WordFormat, unpack: bool) -> ([i32; 3], String) {
     let slices = (width - 1) / 4 + 1;
     let grid_x = slices.min(1024);
@@ -296,10 +303,10 @@ const UNPACK: &str = r#"
     uint bits = (packed_bits >> ucl::Convert<uint>(16 * (i % 2))) & 0xffffu;
 "#;
 
-const UNPACK_BF16: &str = r#"    uint widened = bits << 16u;
+pub(crate) const UNPACK_BF16: &str = r#"    uint widened = bits << 16u;
 "#;
 
-const UNPACK_F16: &str = r#"
+pub(crate) const UNPACK_F16: &str = r#"
     uint fraction = bits & 0x03ffu;
     uint sign = (bits & 0x8000u) << 16u;
     uint exponent = (bits >> 10u) & 31u;
@@ -338,18 +345,18 @@ const PACK: &str = r#"
       if (index >= args.src.Channels()) continue;
 "#;
 
-const PACK_VALUE: &str = r#"
+pub(crate) const PACK_VALUE: &str = r#"
       uint bits = ucl::Reinterpret<float, uint>(args.src.Read(0, 0, index / 4)[index % 4]);
       uint exponent = (bits >> 23u) & 0xffu;
       uint fraction = bits & 0x007fffffu;
 "#;
 
-const PACK_BF16: &str = r#"
+pub(crate) const PACK_BF16: &str = r#"
       uint narrowed = (bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u;
       if (exponent == 255u && fraction != 0u) { narrowed = (bits >> 16u) | 0x0040u; }
 "#;
 
-const PACK_F16: &str = r#"
+pub(crate) const PACK_F16: &str = r#"
       uint sign = (bits >> 16u) & 0x8000u;
       uint narrowed = sign;
       int power = ucl::Convert<int>(exponent) - 127;

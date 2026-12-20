@@ -86,6 +86,101 @@ pub(super) fn rotary_view(g: &Graph, n: &Node) -> Option<(ValueId, ValueId)> {
     Some((n.inputs()[0]?, *y))
 }
 
+/// Concatenate contiguous runs without treating the spare half of an odd
+/// source as data. Inputs and output are always flat pairs of logical elements.
+pub(super) fn concat(
+    builder: &mut Builder,
+    inputs: &[Value],
+    shapes: &[Vec<usize>],
+    axis: usize,
+    shape: &[usize],
+    output: Tensor,
+) -> Result<Value> {
+    let fail =
+        || invalid("packed Concat needs positive extents and matching 32-bit addressable inputs");
+    let count = nxrt_ir::checked_numel(shape)
+        .filter(|&n| n > 0 && n <= i32::MAX as usize)
+        .ok_or_else(fail)?;
+    if inputs.len() != shapes.len()
+        || inputs.is_empty()
+        || output.shape() != [1, 1, 1, count.div_ceil(2) as i32]
+    {
+        return Err(fail());
+    }
+    let width = shape[axis..].iter().product::<usize>();
+    let mut names = Vec::new();
+    let mut branches = String::new();
+    let mut start = 0;
+    for (slot, (input, dims)) in inputs.iter().zip(shapes).enumerate() {
+        let size = nxrt_ir::checked_numel(dims)
+            .filter(|&n| n > 0 && n <= count)
+            .ok_or_else(fail)?;
+        if input.shape() != [1, 1, 1, size.div_ceil(2) as i32] {
+            return Err(fail());
+        }
+        let run = dims[axis..].iter().product::<usize>();
+        let end = start + run;
+        let name = format!("src{slot}");
+        names.push(std::ffi::CString::new(name.as_str()).map_err(|_| fail())?);
+        let raw = crate::region::word_cast_shader::half_bits(&name, "src");
+        branches.push_str(&format!(
+            r#"
+      if (col >= {start} && col < {end}) {{
+        int src = row * {run} + (col - {start});
+        uint bits = {raw};
+        pair |= bits << ucl::Convert<uint>(16 * part);
+      }}
+"#
+        ));
+        start = end;
+    }
+    if start != width {
+        return Err(fail());
+    }
+    if inputs.len() == 1 {
+        return Ok(inputs[0].clone());
+    }
+    let ports = names
+        .iter()
+        .map(|s| s.as_c_str())
+        .zip(inputs)
+        .collect::<Vec<_>>();
+    let grid = crate::region::builder::word_grid(count.div_ceil(2));
+    let source = crate::packed_codecs::flat_program(
+        grid,
+        &[&format!(
+            r#"
+  int4 out_data = ucl::Init<int4>(0);
+  for (int lane=0; lane<4; ++lane) {{
+    uint pair = 0u;
+    for (int part=0; part<2; ++part) {{
+      int index = slice * 8 + lane * 2 + part;
+      if (index >= {count}) continue;
+      int row = index / {width};
+      int col = index % {width};
+      {branches}
+    }}
+    out_data[lane] = ucl::Reinterpret<uint, int>(pair);
+  }}
+  args.output.Write(out_data, 0, 0, slice);
+}}
+"#
+        )],
+    );
+    // SAFETY: output_shape checked every non-axis extent. Each thread owns
+    // one packed slice and reads the same outer row of each selected input.
+    let results = unsafe {
+        builder.shader(
+            &source,
+            &ports,
+            &[(c"output", output)],
+            Some(grid.map(|n| n as u32)),
+            None,
+        )
+    }?;
+    Ok(results[0].clone())
+}
+
 pub(super) fn transpose(
     g: &Graph,
     n: &Node,
@@ -171,6 +266,30 @@ mod tests {
     use super::*;
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};
     use nxrt_ir::{Attribute, DeviceId, static_shape};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn packed_concat_lowers_odd_runs_without_float_intermediates() -> anyhow::Result<()> {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let inputs = [1, 3, 5].map(|n| g.create_value(dtype, nxrt_ir::static_shape([3, n, 3])));
+            let y = g.create_value(dtype, nxrt_ir::static_shape([3, 9, 3]));
+            g.set_inputs(inputs.to_vec());
+            g.set_outputs(vec![y]);
+            let mut node = Node::new(
+                NodeId(0),
+                "Concat",
+                inputs.into_iter().map(Some).collect(),
+                vec![y],
+            );
+            node.attributes
+                .insert("axis".into(), nxrt_ir::Attribute::Int(-2));
+            g.insert_node(node);
+            crate::drift::tests::assert_single_shader(&g)?;
+        }
+        Ok(())
+    }
 
     fn graph(dtype: DataType, interleaved: bool, visible: bool) -> Graph {
         let mut g = Graph::new();
