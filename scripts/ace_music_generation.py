@@ -402,6 +402,17 @@ def _publish_variants(out_dir, package, program):
             "audio": {**pcm, "media": {**pcm["media"], "delivery": "streaming"}},
         },
     }
+    # The converter stores each learned graph's weights in one adjacent
+    # .onnx.data shard. Use file sizes without loading weights into Python.
+    learned = set(audio.audio_models()) | {
+        "lm_prelude",
+        "lm_recurrent_block",
+        "lm_coda",
+    }
+    shards = {
+        key: out_dir / (components[key]["implementation"]["artifact"] + ".data")
+        for key in learned
+    }
     variants = {}
     for name, workflow, entry in (
         ("generate", root, "lm_prelude"),
@@ -415,6 +426,16 @@ def _publish_variants(out_dir, package, program):
             if name == "generate"
             else {**package, "pipeline": {"workflow": workflow}}
         )
+        weights = {shards[key] for key in learned.intersection(workflow["components"])}
+        hardware = dict(package["hardware_requirements"])
+        if all(path.is_file() for path in weights):
+            hardware["weight_memory_mb"] = (
+                sum(path.stat().st_size for path in weights) / 2**20
+            )
+        else:
+            # Metadata-only fixtures need not have the model shards.
+            hardware.pop("weight_memory_mb", None)
+        doc = {**doc, "hardware_requirements": hardware}
         (out_dir / filename).write_text(json.dumps(doc, indent=2), encoding="utf-8")
         variants[name] = {
             # The default Host session selects by provider before loading the

@@ -159,6 +159,14 @@ class PackageTest(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            import ace_music_audio_workflow as audio
+
+            for key in set(audio.audio_models()) | {
+                "lm_prelude",
+                "lm_recurrent_block",
+                "lm_coda",
+            }:
+                (root / f"{key}.onnx.data").write_bytes(bytes(1024))
             _publish_variants(
                 root,
                 package,
@@ -172,9 +180,12 @@ class PackageTest(unittest.TestCase):
                 self.assertEqual(spec["ep"], "CPUExecutionProvider")
                 self.assertEqual(spec["variant_directory"], ".")
                 info = spec["executor_info"]["nxrt"]
-                workflows[name] = json.loads(
-                    (root / info["inference_metadata"]).read_text()
-                )["pipeline"]["workflow"]
+                doc = json.loads((root / info["inference_metadata"]).read_text())
+                count = {"generate": 8, "stream": 8, "codes": 3, "render": 5}[name]
+                self.assertEqual(
+                    doc["hardware_requirements"]["weight_memory_mb"], count / 1024
+                )
+                workflows[name] = doc["pipeline"]["workflow"]
             full = workflows["generate"]
             self.assertEqual(full["components"], workflows["stream"]["components"])
             self.assertEqual(full["steps"], workflows["stream"]["steps"])
