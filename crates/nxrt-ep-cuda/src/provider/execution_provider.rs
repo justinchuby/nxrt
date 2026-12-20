@@ -55,6 +55,49 @@ pub(crate) fn specialize_cuda_gguf_op(
     lowered
 }
 
+/// Why CUDA declines a `PackedGroupedMatMul`, given its activation rank and
+/// dtype when known. Claim and kernel creation share one arithmetic gate, so
+/// an integer grouped projection is declined at placement instead of failing
+/// after assignment.
+pub(crate) fn packed_grouped_unsupported_reason(
+    op: &Node,
+    activation_rank: Option<usize>,
+    activation_dtype: Option<DataType>,
+) -> Option<String> {
+    if let Err(error) = crate::kernels::validate_packed_arithmetic(op) {
+        return Some(error.to_string());
+    }
+    if nxrt_ir::quantized_grouped::skips_negative_one(op) {
+        return Some(
+            "CUDA PackedGroupedMatMul does not implement negative-one skipped routes; use the opset-29 model-local lowering".into(),
+        );
+    }
+    match nxrt_ir::dequantize_packed::Metadata::from_node(op) {
+        Err(detail) => return Some(format!("CUDA PackedGroupedMatMul: {detail}")),
+        Ok(meta) if meta.dtype() != DataType::Float32 => {
+            return Some(format!(
+                "CUDA PackedGroupedMatMul requires FLOAT output_dtype, got {:?}; use the opset-29 model-local lowering",
+                meta.dtype()
+            ));
+        }
+        Ok(_) => {}
+    }
+    if let Some(rank) = activation_rank
+        && rank != 0
+        && rank != 2
+    {
+        return Some(format!(
+            "CUDA PackedGroupedMatMul requires a rank-2 [M, K] activation, got rank {rank}; per-slot activations use the opset-29 model-local lowering"
+        ));
+    }
+    if activation_dtype.is_some_and(|dt| dt != DataType::Undefined && dt != DataType::Float32) {
+        return Some(
+            "CUDA PackedGroupedMatMul requires FLOAT activation; use the opset-29 model-local lowering".into(),
+        );
+    }
+    None
+}
+
 impl CudaExecutionProvider {
     /// Retain only canonical packed FP32 projections that use CUDA's packed kernel.
     #[doc(hidden)]
@@ -681,46 +724,13 @@ impl ExecutionProvider for CudaExecutionProvider {
         }
         if op.op_type == nxrt_ir::quantized_grouped::PACKED_OP
             && op.domain() == nxrt_ir::RUNTIME_DOMAIN
+            && let Some(reason) = packed_grouped_unsupported_reason(
+                op,
+                shapes.first().map(|shape| shape.len()),
+                input_dtypes.first().copied(),
+            )
         {
-            // Claim and kernel creation share one arithmetic gate, so an
-            // integer grouped projection is declined at placement instead of
-            // failing after assignment.
-            if let Err(error) = crate::kernels::validate_packed_arithmetic(op) {
-                return KernelMatch::unsupported(error.to_string());
-            }
-            if nxrt_ir::quantized_grouped::skips_negative_one(op) {
-                return KernelMatch::unsupported(
-                    "CUDA PackedGroupedMatMul does not implement negative-one skipped routes; use the opset-29 model-local lowering",
-                );
-            }
-            match nxrt_ir::dequantize_packed::Metadata::from_node(op) {
-                Err(detail) => {
-                    return KernelMatch::unsupported(format!("CUDA PackedGroupedMatMul: {detail}"));
-                }
-                Ok(meta) if meta.dtype() != DataType::Float32 => {
-                    return KernelMatch::unsupported(format!(
-                        "CUDA PackedGroupedMatMul requires FLOAT output_dtype, got {:?}; use the opset-29 model-local lowering",
-                        meta.dtype()
-                    ));
-                }
-                Ok(_) => {}
-            }
-            if let Some(rank) = shapes.first().map(|shape| shape.len())
-                && rank != 0
-                && rank != 2
-            {
-                return KernelMatch::unsupported(format!(
-                    "CUDA PackedGroupedMatMul requires a rank-2 [M, K] activation, got rank {rank}; per-slot activations use the opset-29 model-local lowering"
-                ));
-            }
-            if input_dtypes
-                .first()
-                .is_some_and(|&dt| dt != DataType::Undefined && dt != DataType::Float32)
-            {
-                return KernelMatch::unsupported(
-                    "CUDA PackedGroupedMatMul requires FLOAT activation; use the opset-29 model-local lowering",
-                );
-            }
+            return KernelMatch::unsupported(reason);
         }
         if op.op_type == "GroupQueryAttention"
             && op.domain() == "com.microsoft"

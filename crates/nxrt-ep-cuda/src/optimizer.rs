@@ -573,9 +573,33 @@ impl OptimizationPass for CudaGgufPackedArithmetic {
             .filter_map(|(id, node)| {
                 let spec = nxrt_ir::gguf_functions::parse_verified(node)?;
                 let lowered = crate::provider::specialize_cuda_gguf_op(node, spec, Some(&policy));
-                (nxrt_ir::packed_arithmetic::ActivationArithmetic::from_node(&lowered).ok()?
-                    != nxrt_ir::packed_arithmetic::ActivationArithmetic::Float32)
-                    .then_some((id, lowered))
+                if nxrt_ir::packed_arithmetic::ActivationArithmetic::from_node(&lowered).ok()?
+                    == nxrt_ir::packed_arithmetic::ActivationArithmetic::Float32
+                {
+                    return None;
+                }
+                // Keep a call CUDA would decline, so legalization can still
+                // expand its portable body.
+                let activation = node
+                    .inputs()
+                    .first()
+                    .copied()
+                    .flatten()
+                    .map(|value| graph.value(value));
+                let supported = if lowered.op_type == "BlockQuantizedMatMul" {
+                    crate::kernels::block_quantized_matmul::unsupported_reason(&lowered).is_none()
+                } else {
+                    lowered.op_type == nxrt_ir::quantized_grouped::PACKED_OP
+                        && crate::provider::packed_grouped_unsupported_reason(
+                            &lowered,
+                            activation
+                                .and_then(|value| value.tensor_shape())
+                                .map(|shape| shape.len()),
+                            activation.map(|value| value.dtype()),
+                        )
+                        .is_none()
+                };
+                supported.then_some((id, lowered))
             })
             .collect();
         for (id, node) in lowered {
@@ -10594,6 +10618,71 @@ mod gguf_packed_arithmetic_tests {
             assert_eq!(node.domain(), nxrt_ir::RUNTIME_DOMAIN);
             assert_eq!(ActivationArithmetic::from_node(node).unwrap(), expected);
             assert!(crate::kernels::block_quantized_matmul::unsupported_reason(node).is_none());
+        }
+    }
+
+    /// A verified Q4_K `pkg.gguf::MulMatId` over a rank-2 activation.
+    fn packed_routed(skip_minus_one: bool) -> (Graph, NodeId) {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 29);
+        let x = graph.create_named_value(
+            "x",
+            DataType::Float32,
+            vec![Dim::Static(1), Dim::Static(256)],
+        );
+        let ids =
+            graph.create_named_value("ids", DataType::Int64, vec![Dim::Static(1), Dim::Static(1)]);
+        graph.add_input(x);
+        graph.add_input(ids);
+        let bytes = 2 * 2 * 144;
+        let weight = graph.create_named_value("w", DataType::Uint8, vec![Dim::Static(bytes)]);
+        graph.set_initializer(
+            weight,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Uint8, vec![bytes], vec![0; bytes]).into(),
+            ),
+        );
+        let y = graph.create_named_value(
+            "y",
+            DataType::Float32,
+            vec![Dim::Static(1), Dim::Static(1), Dim::Static(2)],
+        );
+        graph.add_output(y);
+        let function = nxrt_ir::gguf_functions::PackedRouted {
+            gate: Format::Q4K,
+            up: None,
+            shape: [2, 2, 256],
+            skip_minus_one,
+        }
+        .function()
+        .unwrap();
+        let mut node = Node::new(
+            NodeId(0),
+            &function.name,
+            vec![Some(x), Some(weight), Some(ids)],
+            vec![y],
+        );
+        node.set_domain(&function.domain);
+        node.overload = function.overload.clone();
+        let tag = nxrt_ir::gguf_functions::verify_tag(&function).unwrap();
+        node.set_verified_function_specialization(std::num::NonZeroU8::new(tag));
+        let id = graph.insert_node(node);
+        (graph, id)
+    }
+
+    #[test]
+    fn declined_grouped_calls_stay_legalizable() {
+        for (skip_minus_one, expected) in [
+            (false, nxrt_ir::quantized_grouped::PACKED_OP),
+            // CUDA declines skipped routes; keep the call for legalization.
+            (true, "MulMatId"),
+        ] {
+            let (mut graph, id) = packed_routed(skip_minus_one);
+            ArithmeticPreference::Q8.stamp_model_metadata(&mut graph);
+            CudaGgufPackedArithmetic
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert_eq!(graph.node(id).op_type, expected, "skip={skip_minus_one}");
         }
     }
 

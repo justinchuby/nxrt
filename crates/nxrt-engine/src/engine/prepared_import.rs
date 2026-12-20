@@ -235,6 +235,7 @@ impl PreparedModel {
             scope,
             imported.mapping.clone(),
             imported.onnx_load_limits,
+            imported.packed_activation_arithmetic,
         )?;
         self.checkpoint(ModelLoadPhase::PublishModel)?;
         Ok(decoder)
@@ -1445,9 +1446,14 @@ impl PreparedImport {
                 .map(|model| (model, Vec::new()))
         }
         .context("construct the actual Native task graph from the admitted GGUF source")?;
-        policy
-            .packed_activation_arithmetic
-            .stamp_model_metadata(&mut product.graph);
+        // Startup adapters overlay packed bases whose contract keeps Float32
+        // activations, so adapted imports keep float32 arithmetic.
+        if config.startup_lora.is_empty() {
+            policy.packed_activation_arithmetic
+        } else {
+            nxrt_ir::packed_arithmetic::ArithmeticPreference::FLOAT32
+        }
+        .stamp_model_metadata(&mut product.graph);
         let effective_context = product.max_sequence_length;
         drop(module); // The task owns its graph/constants; release construction scratch before companion preparation.
         checkpoint(ModelLoadPhase::BuildGraph)?;

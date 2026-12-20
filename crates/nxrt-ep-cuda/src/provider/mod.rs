@@ -346,7 +346,7 @@ pub use allocation_settlement::{
 pub(crate) use allocation_settlement::{
     CudaAllocationDomain, CudaMappedAttribution, CudaSealedAllocation,
 };
-pub(crate) use execution_provider::specialize_cuda_gguf_op;
+pub(crate) use execution_provider::{packed_grouped_unsupported_reason, specialize_cuda_gguf_op};
 
 /// CUDA execution provider.
 ///

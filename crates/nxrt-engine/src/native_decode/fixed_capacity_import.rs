@@ -21,6 +21,7 @@ impl FixedCapacityHostDecoder {
         scope: crate::ProcessorAllocationScope,
         mapping: Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>,
         load_limits: nxrt_loader::OnnxLoadLimits,
+        arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference,
     ) -> anyhow::Result<Self> {
         let pair = CapacityPair::build_sources(sources, options, initial, larger)
             .and_then(CapacityPair::with_logical_prefix)
@@ -41,8 +42,10 @@ impl FixedCapacityHostDecoder {
             nxrt_session::HostExecutorFunding::new(scope.host_resource_funding()?)?,
         );
         let (plan, active, target) = PairedImport::prepare(&pair, |model, weights| {
+            let mut graph = model.graph.clone();
+            arithmetic.stamp_model_metadata(&mut graph);
             let builder = InferenceSession::builder()
-                .model_graph_with_keyed_weights(model.graph.clone(), weights.to_vec())
+                .model_graph_with_keyed_weights(graph, weights.to_vec())
                 .load_limits(load_limits)
                 .runtime_policy(crate::native_decode_device::session_runtime_policy())
                 .option("optimization", "none")

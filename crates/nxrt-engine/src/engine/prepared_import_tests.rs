@@ -93,10 +93,12 @@ mod oracle {
 }
 
 fn config() -> EngineConfig {
-    // The legacy independent fixture oracles compute unrounded F32 history.
+    // The legacy independent fixture oracles compute unrounded F32 history
+    // and F32 projection activations.
     EngineConfig {
         gguf_import: crate::GgufImportPolicy {
             kv_storage: ImportedKvStorage::Float32,
+            packed_activation_arithmetic: crate::ArithmeticPreference::FLOAT32,
             ..Default::default()
         },
         decode_backend: EngineDecodeBackend::Native,
@@ -647,7 +649,10 @@ fn bare_gguf_packed_q4_engine_frontdoor_matches_authored_scalar_levels_and_kv() 
         std::fs::write(&path, fixture.bare_container()).unwrap();
         let mut policy = config();
         if storage == ImportedKvStorage::Float16 {
-            policy.gguf_import = Default::default();
+            policy.gguf_import = crate::GgufImportPolicy {
+                packed_activation_arithmetic: crate::ArithmeticPreference::FLOAT32,
+                ..Default::default()
+            };
             assert_eq!(policy.gguf_import.kv_storage, storage);
         } else {
             policy.gguf_import.kv_storage = storage;
