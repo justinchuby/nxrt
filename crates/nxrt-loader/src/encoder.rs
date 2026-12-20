@@ -74,13 +74,11 @@ use crate::proto::onnx::{
 use crate::weights::WeightStore;
 
 /// Default ONNX `ir_version` stamped when [`ModelMetadata`] does not override it
-/// (IR version 11, matching the maintained-fixture floor enforced by
-/// `onnx-std`'s `fixture_ir_opset_guard` and paired with default opset 24).
-pub const DEFAULT_IR_VERSION: i64 = 11;
+/// (IR 14, the revision of the bundled ONNX schema).
+pub const DEFAULT_IR_VERSION: i64 = onnx::Version::IrVersion as i64;
 
 /// Default `ai.onnx` opset stamped for a graph that declares no default-domain
-/// opset import (IR >= 3 requires one). Kept in lock-step with
-/// [`DEFAULT_IR_VERSION`] and the maintained-fixture opset floor (24).
+/// opset import (IR >= 3 requires one). Independent of [`DEFAULT_IR_VERSION`].
 pub const DEFAULT_OPSET_VERSION: i64 = 24;
 
 /// Model-level metadata that the IR [`Graph`] does not itself carry.

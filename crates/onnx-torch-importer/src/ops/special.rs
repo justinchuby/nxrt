@@ -9,11 +9,11 @@ use std::f64::consts::{FRAC_2_PI, LN_2, PI, SQRT_2};
 
 use nxrt_ir::{DataType, Graph, ValueId};
 
+use crate::DEFAULT_IMPORT_OPSET_VERSION;
 use crate::builder::IrBuilder;
 use crate::error::Result;
 use crate::ops::{DispatchOutcome, LoweringCtx};
 use crate::promotion::PromotionKind;
-use crate::{DEFAULT_IMPORT_IR_VERSION, DEFAULT_IMPORT_OPSET_VERSION};
 
 pub fn supports(target: &str) -> bool {
     matches!(
@@ -1255,7 +1255,6 @@ fn run_zeta_shift_loop(
 ) -> Result<(ValueId, ValueId)> {
     let mut body = Graph::new();
     body.name = ctx.builder.fresh_name("zeta_shift_body");
-    body.ir_version = Some(DEFAULT_IMPORT_IR_VERSION);
     body.set_opset_import("", DEFAULT_IMPORT_OPSET_VERSION);
 
     let visible = ctx.builder.visible_value_names();
@@ -1618,7 +1617,6 @@ fn run_igamma_series_loop(
 ) -> Result<(ValueId, ValueId, ValueId)> {
     let mut body = Graph::new();
     body.name = ctx.builder.fresh_name("igamma_series_body");
-    body.ir_version = Some(DEFAULT_IMPORT_IR_VERSION);
     body.set_opset_import("", DEFAULT_IMPORT_OPSET_VERSION);
 
     let visible = ctx.builder.visible_value_names();
@@ -1696,7 +1694,6 @@ fn run_igamma_cf_loop(
 ) -> Result<ValueId> {
     let mut body = Graph::new();
     body.name = ctx.builder.fresh_name("igamma_cf_body");
-    body.ir_version = Some(DEFAULT_IMPORT_IR_VERSION);
     body.set_opset_import("", DEFAULT_IMPORT_OPSET_VERSION);
 
     let visible = ctx.builder.visible_value_names();

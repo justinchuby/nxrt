@@ -87,10 +87,13 @@ A source claim is a set of source nodes and SSA input/output IDs. Providers
 must still validate executable support and order ports according to the
 source ABI. Inline subgraphs must be indexed before partition projection.
 
-`upgrade_ir` supports inference graphs from IR 3 through 13. Crossing IR 4
-removes immutable initializer declarations from formal inputs. Modern
-overridable defaults remain inputs. This API operates on private in-memory
-graphs. It does not rewrite serialized model metadata or training graphs.
+New runtime graphs do not need an ONNX IR version; they still declare the opsets
+that define their operators. Exporting a new ONNX model defaults to IR 14. ONNX
+ingress retains the source version for legacy interpretation and round trips.
+`upgrade_ir` is opt-in and supports inference graphs from IR 3 through 14.
+Crossing IR 4 removes immutable initializer declarations from formal inputs;
+modern overridable defaults remain inputs. This API does not rewrite model
+files or training graphs.
 
 ## Native provider integration
 

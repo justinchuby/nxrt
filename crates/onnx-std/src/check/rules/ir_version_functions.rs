@@ -12,8 +12,7 @@ use super::{arity_message, model_violation, normalize_domain};
 use crate::model::Model;
 use crate::schema::{AttributeType, OpSchema};
 
-/// The ONNX IR version is required and must not exceed the version implemented
-/// by this v1.20-bound checker (IR 13).
+/// Require a positive ONNX IR version, without a version ceiling.
 pub struct IrVersionSupportedRule;
 
 impl ValidationRule for IrVersionSupportedRule {
@@ -26,24 +25,14 @@ impl ValidationRule for IrVersionSupportedRule {
     }
 
     fn check(&self, model: &Model, _ctx: &ValidationContext) -> Vec<Violation> {
-        if (1..=13).contains(&model.metadata.ir_version) {
+        let version = model.metadata.ir_version;
+        if version > 0 {
             return Vec::new();
         }
-        let message = if model.metadata.ir_version < 1 {
-            format!(
-                "ir_version {} is invalid; ONNX IR versions start at 1",
-                model.metadata.ir_version
-            )
-        } else {
-            format!(
-                "ir_version {} is newer than this ONNX v1.20 checker (IR 13)",
-                model.metadata.ir_version
-            )
-        };
         vec![Violation {
             rule_id: self.id().to_string(),
             severity: self.severity(),
-            message,
+            message: format!("ir_version {version} is invalid; ONNX IR versions start at 1"),
             location: ViolationLocation::Model,
         }]
     }
@@ -426,6 +415,7 @@ fn check_dtype_ir_feature(
         Some(tensor_proto::DataType::Float4e2m1) => 11,
         Some(tensor_proto::DataType::Float8e8m0) => 12,
         Some(tensor_proto::DataType::Uint2 | tensor_proto::DataType::Int2) => 13,
+        Some(tensor_proto::DataType::Float6e2m3 | tensor_proto::DataType::Float6e3m2) => 14,
         _ => return,
     };
     if ir_version < required {

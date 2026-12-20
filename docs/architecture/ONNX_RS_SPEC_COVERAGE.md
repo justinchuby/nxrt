@@ -1,15 +1,17 @@
 # `onnx-std` ONNX IR v13 specification coverage
 
-This audit binds `onnx-std` to **ONNX v1.20.0 / IR version 13**. The vendored
-schema declares IR 13 and the `UINT2`/`INT2` additions
-([`onnx.proto3:115-125`](../../crates/nxrt-ir/proto/onnx.proto3#L115-L125)).
-The authoritative comparison inputs are:
+This audit uses **ONNX v1.20.0 / IR version 13** as its reference baseline.
+The current [vendored schema](../../crates/nxrt-ir/proto/onnx.proto3) includes
+the IR 14 types `FLOAT6E2M3` and `FLOAT6E3M2`. The checker requires a positive
+IR version and checks the minimum revision for known features; it does not
+reject models solely for declaring a newer version.
+The authoritative comparison inputs for the IR 13 audit are:
 
 - `onnx/onnx.proto` and `onnx/onnx.proto3` at tag `v1.20.0`;
 - `onnx/onnx-ml.proto` and `onnx/onnx-ml.proto3` at tag `v1.20.0`;
 - the normative multi-device section of `docs/IR.md` at tag `v1.20.0`.
 
-The vendored proto has the same standard-ONNX fields and numbers as v1.20.0
+The audited schema had the same standard-ONNX fields and numbers as v1.20.0
 (with proto3 presence semantics and updated IR-13 publication comments).
 The bound schema includes the ONNX-ML type delta:
 `TypeProto.Opaque { domain = 1; name = 2; }` and `opaque_type = 7`.

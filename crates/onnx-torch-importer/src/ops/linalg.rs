@@ -10,11 +10,11 @@ use std::collections::HashSet;
 use nxrt_ir::linalg_ops::{OPSET as ATEN_LINALG_OPSET, TORCH_ATEN_DOMAIN};
 use nxrt_ir::{Attribute, DataType, Graph, ModelFunctionKey, ValueId};
 
+use crate::DEFAULT_IMPORT_OPSET_VERSION;
 use crate::builder::IrBuilder;
 use crate::error::Result;
 use crate::ops::{DispatchOutcome, LoweringCtx, ScalarOrTensor};
 use crate::promotion::PromotionKind;
-use crate::{DEFAULT_IMPORT_IR_VERSION, DEFAULT_IMPORT_OPSET_VERSION};
 
 pub fn supports(target: &str) -> bool {
     matches!(
@@ -985,7 +985,6 @@ fn build_perm_matrix_from_pivots(
     // Loop `k = 0..K`: swap entries at positions `k` and `piv_2d[:, k]` in `perm[B, M]`.
     let mut body = Graph::new();
     body.name = ctx.builder.fresh_name("lu_perm_body");
-    body.ir_version = Some(DEFAULT_IMPORT_IR_VERSION);
     body.set_opset_import("", DEFAULT_IMPORT_OPSET_VERSION);
 
     let visible = ctx.builder.visible_value_names();
@@ -1499,7 +1498,6 @@ fn lower_slogdet(ctx: &mut LoweringCtx<'_, '_>, is_internal: bool) -> Result<Vec
 
         let mut body = Graph::new();
         body.name = ctx.builder.fresh_name("slogdet_cplx_prod_body");
-        body.ir_version = Some(DEFAULT_IMPORT_IR_VERSION);
         body.set_opset_import("", DEFAULT_IMPORT_OPSET_VERSION);
 
         let visible = ctx.builder.visible_value_names();
@@ -2241,11 +2239,9 @@ fn lower_lstsq(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
 
             let mut then_g = Graph::new();
             then_g.name = ctx.builder.fresh_name("lstsq_res_then");
-            then_g.ir_version = Some(DEFAULT_IMPORT_IR_VERSION);
             then_g.set_opset_import("", DEFAULT_IMPORT_OPSET_VERSION);
             let mut else_g = Graph::new();
             else_g.name = ctx.builder.fresh_name("lstsq_res_else");
-            else_g.ir_version = Some(DEFAULT_IMPORT_IR_VERSION);
             else_g.set_opset_import("", DEFAULT_IMPORT_OPSET_VERSION);
 
             let vis = ctx.builder.visible_value_names();
