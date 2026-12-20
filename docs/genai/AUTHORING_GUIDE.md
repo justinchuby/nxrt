@@ -343,9 +343,41 @@ external effects. The worker serializes these entry points. Applications
 opening separate engines or worker processes still get independent sessions.
 
 The exporter includes `codes`, `render` and `render_audio` as resident
-programs. Select them with `Engine::run_named_pipeline_outputs` on the
-default package. The standalone variants still support loading just the
-components needed for one task.
+programs. Use `Engine::run_named_generation_outputs` with text captions.
+The standalone variants still support loading just the components needed
+for one task. The following example keeps the music codes in caller-owned
+memory and renders them twice on the same worker.
+
+```rust
+use nxrt_engine::{Engine, GeneratePrompt, GenerateRequest, PipelineGenerateRequest};
+use nxrt_model_io::Value;
+
+fn replay(engine: &mut Engine, caption: &str, frames: usize) -> anyhow::Result<()> {
+    let request = || {
+        let mut req = GenerateRequest::new(GeneratePrompt::Text(caption.into()));
+        req.options.max_new_tokens = frames;
+        PipelineGenerateRequest::new(req)
+    };
+    let codes = engine.run_named_generation_outputs("codes", request())?
+        .into_tensors().remove("music_codes").expect("exported code row");
+    let shared = Value::into_alias_with_shape(codes, &[1, frames as i64])?;
+    for _ in 0..2 {
+        let row = shared.try_alias_clone().expect("shared storage")?;
+        let audio = engine.run_named_generation_outputs(
+            "render", request().with_input("music_codes", row),
+        )?;
+        // Consume audio["audio"] before the next render.
+        assert_eq!(audio["audio"].shape()[2], frames as i64 * 1920);
+    }
+    Ok(())
+}
+```
+
+This reuses the complete score. It skips the LM and reruns the renderer.
+The row does not include recurrent state for continuing the LM. Preserve
+the caption, package revision, duration and generation settings with the
+row when reproducing a previous request. Use `run_named_pipeline_outputs`
+for raw tensor inputs such as the conditioning tensors of `render_audio`.
 
 #### Streaming and batching
 

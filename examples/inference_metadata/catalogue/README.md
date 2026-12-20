@@ -95,7 +95,7 @@ select full generation, reusable codes, rendering or raw PCM output via
 `EngineConfig::package_variant`. See the [Native round-trip test](../../../crates/nxrt-engine/tests/ace_music_v1_flash_e2e.rs)
 for moving a code row between engines. Newly exported default packages can
 also keep one worker resident for all modes. Select `codes` or `render` with
-`run_named_pipeline_outputs`, or request `stream: true` with raw PCM on
+`run_named_generation_outputs` for plain text captions, or request `stream: true` with raw PCM on
 the same speech model ID used for WAV. The stream runs the LM, denoiser
 and decoder concurrently over stable prefixes.
 

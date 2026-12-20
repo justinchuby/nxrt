@@ -3322,6 +3322,10 @@ impl WorkflowRuntime {
         if let Some(control) = &request.generation_control {
             control.check(GenerationBoundary::BeforeWorkflowNode)?;
         }
+        self.named_program(name)?.run_workflow_outputs(request)
+    }
+
+    pub(crate) fn named_program(&self, name: &str) -> anyhow::Result<Rc<Self>> {
         let cached = self.worker.named_programs.borrow().get(name).cloned();
         let runtime = match cached {
             Some(runtime) => runtime,
@@ -3340,7 +3344,7 @@ impl WorkflowRuntime {
         runtime
             .reject_candidate_tree_raw_execution("WorkflowRuntime::run_named_program_outputs")?;
         runtime.reject_dflash_raw_execution("WorkflowRuntime::run_named_program_outputs")?;
-        runtime.run_workflow_outputs(request)
+        Ok(runtime)
     }
     pub(crate) fn streaming_program(&self) -> Option<Rc<Self>> {
         let name = self.plan.workflow.manifest.streaming_program.as_ref()?;

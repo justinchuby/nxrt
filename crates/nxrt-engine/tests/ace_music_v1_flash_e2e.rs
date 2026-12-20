@@ -254,7 +254,24 @@ fn music_variants_preserve_code_rows_and_pcm() -> anyhow::Result<()> {
     let expected = {
         let mut default = open(None)?;
         let outputs = default.run_generation_outputs(request(frames))?;
-        outputs["audio"].to_vec_f32()?
+        let pcm = outputs["audio"].to_vec_f32()?;
+        let codes = default
+            .run_named_generation_outputs("codes", request(frames))?
+            .into_tensors()
+            .remove("music_codes")
+            .expect("resident music codes");
+        assert_eq!(codes.shape(), [1, frames as i64]);
+        let shared = Value::into_alias_with_shape(codes, &[1, frames as i64])?;
+        for _ in 0..2 {
+            let row = shared.try_alias_clone().expect("shared code storage")?;
+            assert_eq!(row.data_ptr_addr()?, shared.data_ptr_addr()?);
+            let cached = default.run_named_generation_outputs(
+                "render",
+                request(1).with_input("music_codes", row),
+            )?;
+            assert!(cached["audio"].to_vec_f32()? == pcm);
+        }
+        pcm
     };
     let codes = {
         let mut lm = open(Some("codes"))?;
