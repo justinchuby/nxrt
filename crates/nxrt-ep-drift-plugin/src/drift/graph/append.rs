@@ -251,6 +251,15 @@ impl Bucket {
             kernel,
         }))
     }
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.ports
+            .iter()
+            .fold(self.kernel.repack_bytes, |sum, port| {
+                // Build checked this extent including the one-token output.
+                sum.saturating_add(port.rows * (self.cap + 1) * port.depth * 4)
+            })
+    }
+
     pub(super) fn matches(&self, inputs: &[TensorMetadata<'_>]) -> Option<usize> {
         let past = *inputs.get(self.ports[0].input)?.shape.get(2)?;
         if history_capacity(past)? != self.cap || inputs.len() + 2 != self.kernel.input_shapes.len()
@@ -503,6 +512,7 @@ fn metal_append_padding_keeps_logical_cache_and_resets() -> anyhow::Result<()> {
     let mut kernel = prepare(backend.primitive_api.clone(), &g)?;
     kernel.set_constant_inputs(&[false, true, false, false]);
     let mut constant_handle = None;
+    let mut alternate_hits = 0;
     let symbolic = kernel
         .as_ref()
         .as_any()
@@ -522,6 +532,8 @@ fn metal_append_padding_keeps_logical_cache_and_resets() -> anyhow::Result<()> {
         (0, 0),
         (1024, 2047),
         (3, 1023),
+        (1050, 2047),
+        (1, 1023),
     ]
     .into_iter()
     .enumerate()
@@ -579,6 +591,19 @@ fn metal_append_padding_keeps_logical_cache_and_resets() -> anyhow::Result<()> {
             kernel.resolve_output_shapes(&metadata)?.unwrap(),
             [one.to_vec(), next.to_vec(), next.to_vec()]
         );
+        let alternate_handle = {
+            let cache = symbolic.specializations.lock().unwrap();
+            cache
+                .alternate
+                .as_ref()
+                .filter(|b| b.cap == expected_cap)
+                .map(|b| {
+                    let exec = b.kernel.execution.lock().unwrap();
+                    assert!(exec.inputs.iter().all(Option::is_none));
+                    assert!(exec.mappings.is_empty());
+                    exec.executable.handle.ptr()
+                })
+        };
         kernel.execute(&feeds, &mut outs)?;
         {
             let cache = symbolic.specializations.lock().unwrap();
@@ -595,6 +620,10 @@ fn metal_append_padding_keeps_logical_cache_and_resets() -> anyhow::Result<()> {
                 .position(|(slot, _)| *slot == 1)
                 .unwrap();
             let execution = active.execution.lock().unwrap();
+            if let Some(handle) = alternate_handle {
+                assert_eq!(execution.executable.handle.ptr(), handle);
+                alternate_hits += 1;
+            }
             assert!(execution.resident[port]);
             assert!(active.mapped_slots.contains(&1));
             if step > 0 {
@@ -623,5 +652,13 @@ fn metal_append_padding_keeps_logical_cache_and_resets() -> anyhow::Result<()> {
             assert_eq!(dst[2][idx], 2. * a);
         }
     }
+    assert_eq!(alternate_hits, 3);
+    // Simulate a large pack without allocating it. The active bucket's
+    // retained history would push this over the shared inactive budget.
+    let mut cache = symbolic.specializations.lock().unwrap();
+    cache.bucket.as_mut().unwrap().kernel.repack_bytes = MAX_INACTIVE_PROFILE_BYTES;
+    let next = cache.alternate.take().unwrap();
+    cache.activate_bucket(next)?;
+    assert!(cache.alternate.is_none());
     Ok(())
 }
