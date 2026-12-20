@@ -3,8 +3,10 @@
 //! snapshots, never provider buffers or writable request values.
 use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorExternalAdmission};
 use nxrt_model_io::{DataType, Value};
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashSet, VecDeque};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 type Outputs = Vec<(String, Value)>;
 
@@ -80,7 +82,54 @@ impl Entry {
     }
 }
 
+// Fingerprints only coordinate overlapping requests. A collision can delay
+// an unrelated call but can never authorize reuse without Entry::matches.
+#[derive(Default)]
+struct Pending {
+    hasher: RandomState,
+    keys: Mutex<HashSet<u64>>,
+    changed: Condvar,
+}
+
+struct Claim<'a>(&'a Pending, u64);
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut keys) = self.0.keys.lock() {
+            keys.remove(&self.1);
+        }
+        self.0.changed.notify_all();
+    }
+}
+
+impl Pending {
+    fn claim(&self, component: &str, inputs: &[(&str, &Value)]) -> Option<Claim<'_>> {
+        let mut h = self.hasher.build_hasher();
+        component.hash(&mut h);
+        for (name, value) in inputs {
+            name.hash(&mut h);
+            value.dtype().hash(&mut h);
+            value.shape().hash(&mut h);
+            value.as_raw_bytes().ok()?.hash(&mut h);
+        }
+        let key = h.finish();
+        let mut keys = self.keys.lock().ok()?;
+        if keys.contains(&key) {
+            // Never tie worker availability indefinitely to another request.
+            (keys, _) = self
+                .changed
+                .wait_timeout_while(keys, Duration::from_secs(3), |active| active.contains(&key))
+                .ok()?;
+        }
+        if !keys.insert(key) {
+            return None;
+        }
+        Some(Claim(self, key))
+    }
+}
+
 pub(super) struct PrefillCache {
+    pending: Pending,
     budget: u64,
     scope: ProcessorAllocationScope,
     entries: Mutex<VecDeque<Arc<Entry>>>,
@@ -91,6 +140,7 @@ impl PrefillCache {
         Self {
             budget,
             scope,
+            pending: Pending::default(),
             entries: Mutex::default(),
         }
     }
@@ -104,6 +154,9 @@ impl PrefillCache {
         if self.budget == 0 || !inputs.iter().any(|(_, v)| v.shape().contains(&0)) {
             return execute();
         }
+        // Claim before lookup so a late arrival sees the previous publication.
+        // Only the owner may publish. Timeouts still check the ready cache.
+        let claim = self.pending.claim(component, inputs);
         // Compare exact names, dtypes, extents and bytes. Never hold the lock
         // across provider, tensor access or memory authority callbacks.
         let candidates = self
@@ -116,6 +169,7 @@ impl PrefillCache {
             .iter()
             .find(|entry| entry.matches(component, inputs))
         {
+            drop(claim);
             let replay = hit.replay(&self.scope);
             if let Ok(mut entries) = self.entries.lock()
                 && let Some(index) = entries.iter().position(|e| Arc::ptr_eq(e, hit))
@@ -134,7 +188,9 @@ impl PrefillCache {
         }
         drop(candidates);
         let outputs = execute()?;
-        self.remember(component, inputs, &outputs);
+        if claim.is_some() {
+            self.remember(component, inputs, &outputs);
+        }
         Ok(outputs)
     }
 
@@ -194,6 +250,58 @@ impl PrefillCache {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn concurrent_first_calls_share_one_publication() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = PrefillCache::new(4096, ProcessorAllocationScope::standalone(8192));
+        let calls = AtomicUsize::new(0);
+        let ready = Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let empty = Value::from_slice_i64(&[], &[0]).unwrap();
+                    ready.wait();
+                    let outputs = cache
+                        .run("a", &[("past", &empty)], || {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(20));
+                            Ok(vec![("out".into(), Value::from_slice_i64(&[7], &[1])?)])
+                        })
+                        .unwrap();
+                    assert_eq!(outputs[0].1.to_vec_i64().unwrap(), [7]);
+                });
+            }
+        });
+        assert_eq!(calls.into_inner(), 1);
+        assert!(cache.pending.keys.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn timeout_cannot_release_another_claim_or_publish() -> anyhow::Result<()> {
+        let cache = PrefillCache::new(4096, ProcessorAllocationScope::standalone(8192));
+        let empty = Value::from_slice_i64(&[], &[0])?;
+        let inputs = [("past", &empty)];
+        let owner = cache.pending.claim("a", &inputs).unwrap();
+        let other = Value::from_slice_i64(&[], &[1, 0])?;
+        let distinct = cache.pending.claim("a", &[("past", &other)]).unwrap();
+        drop(distinct);
+        cache.run("a", &inputs, || {
+            Ok(vec![("out".into(), Value::from_slice_i64(&[5], &[1])?)])
+        })?;
+        assert!(cache.entries.lock().unwrap().is_empty());
+        assert!(cache.pending.keys.lock().unwrap().contains(&owner.1));
+        drop(owner);
+        assert!(cache.run("a", &inputs, || anyhow::bail!("failed")).is_err());
+        assert!(cache.pending.keys.lock().unwrap().is_empty());
+        cache.run("a", &inputs, || {
+            Ok(vec![("out".into(), Value::from_slice_i64(&[7], &[1])?)])
+        })?;
+        assert_eq!(cache.entries.lock().unwrap().len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn exact_inputs_and_private_outputs_survive_eviction() -> anyhow::Result<()> {
