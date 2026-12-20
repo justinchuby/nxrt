@@ -1,5 +1,18 @@
 # EP-owned graph preparation
 
+## Authored graphs
+
+First-party importers and graph builders use `nxrt_ir::TARGET_ONNX_OPSET`
+(29) for the standard ONNX domain. This covers Mobius, its GGUF function
+bodies, PyTorch import and generated expert subgraphs. Dense Linear layers
+use Gemm with the original weight layout. Custom domains keep their own
+versions.
+
+An external ONNX model retains its declared operator semantics at ingress.
+A missing import on a newly authored graph gets the authoring default when
+serialized. This default does not convert an existing model. Use the
+conversion policies below to upgrade imported models.
+
 ## Session options
 
 Use `SessionBuilder::option` to limit portable graph rewrites. The defaults

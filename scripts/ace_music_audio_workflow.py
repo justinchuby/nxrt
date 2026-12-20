@@ -7,10 +7,11 @@ from onnxscript import GraphBuilder
 
 if __package__:
     from . import export_precision
+    from .onnx_projections import OPSET
 else:
     import export_precision
+    from onnx_projections import OPSET
 
-OPSET = 29
 LATENT_WIDTH = 128
 AUDIO_RATE_HZ = 48_000
 CHANNELS = 2

@@ -2,11 +2,14 @@
 
 import onnx_ir as ir
 
+OPSET = 29
+
 
 def use_linear_gemm(graph: ir.Graph) -> None:
     """Lower floating Linear projections, preserving every leading axis of A."""
-    if graph.opset_imports.get("", 0) < 29:
-        return
+    version = graph.opset_imports.get("")
+    if version != OPSET:
+        raise ValueError(f"Linear export requires ONNX opset {OPSET}, got {version}. Convert the graph before export.")
     for node in list(graph):
         if node.domain or node.overload or node.op_type != "MatMul":
             continue
@@ -28,7 +31,7 @@ def use_linear_gemm(graph: ir.Graph) -> None:
         if weight.dtype not in (ir.DataType.FLOAT, ir.DataType.DOUBLE, ir.DataType.FLOAT16, ir.DataType.BFLOAT16):
             continue
         node.op_type = "Gemm"
-        node.version = 29
+        node.version = OPSET
         if transpose is not None:
             node.replace_input_with(1, weight)
             if trans_b:

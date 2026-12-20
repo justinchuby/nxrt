@@ -60,7 +60,7 @@ node { op_type: "Add" input: {{ (output ~ '.unbiased') | tojson }} input: {{ wre
 {% endif %}
 {%- endmacro %}
 ir_version: {{ onnx_ir_version }}
-opset_import { version: 29 }
+opset_import { version: {{ onnx_opset }} }
 producer_name: "nxrt GGUF graph recipes"
 graph {
  name: "declared dense causal RMS/SwiGLU decoder"

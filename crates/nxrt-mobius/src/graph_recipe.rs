@@ -71,6 +71,7 @@ pub fn render_graph_recipe_into(
     env.set_auto_escape_callback(|_| AutoEscape::None);
     env.set_fuel(Some(max_operations.get()));
     env.add_global("onnx_ir_version", nxrt_loader::DEFAULT_IR_VERSION);
+    env.add_global("onnx_opset", nxrt_ir::TARGET_ONNX_OPSET);
     env.add_function(
         "exact_div",
         |field: &str, numerator: u64, denominator: u64| -> std::result::Result<u64, Error> {
@@ -139,7 +140,7 @@ mod tests {
     fn recipe_renders_arbitrary_per_port_geometry_through_the_canonical_onnx_parser() {
         let source = r#"
           ir_version: {{ onnx_ir_version }}
-          opset_import { version: 24 }
+          opset_import { version: {{ onnx_opset }} }
           graph {
             name: {{ graph_name | tojson }}
             {% for port in ports %}
@@ -172,6 +173,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(model.ir_version, 14);
+        assert_eq!(model.opset_import[0].version, 29);
         let graph = model.graph.unwrap();
         assert_eq!(graph.name, facts["graph_name"].as_str().unwrap());
         let io = crate::io::model_graph_info_from_bytes(

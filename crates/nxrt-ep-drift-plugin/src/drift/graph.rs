@@ -487,21 +487,7 @@ fn private_matrix_rhs(graph: &Graph, id: ValueId) -> bool {
 
 // A Gemm-29 projection stored as [K,N] already has the primitive's RHS layout.
 fn direct_gemm(graph: &Graph, node: &Node) -> bool {
-    node.op_type == "Gemm"
-        && node.is_default_domain()
-        && node.overload.is_empty()
-        && !node.has_runtime_artifact()
-        && graph
-            .effective_opset(node)
-            .is_some_and(|v| v >= nxrt_ir::gemm::ND_GEMM_OPSET)
-        && node
-            .attributes
-            .iter()
-            .all(|(key, value)| match key.as_str() {
-                "transA" | "transB" => value.as_int() == Some(0),
-                "alpha" | "beta" => value.as_float() == Some(1.0),
-                _ => false,
-            })
+    nxrt_ir::gemm::projection_trans_b(graph, node) == Some(false)
         && matches!(node.inputs(), [Some(_), Some(b)] if graph.value(*b).tensor_shape().is_some_and(|s| s.len() == 2))
         && float_product_fits(graph, node)
 }

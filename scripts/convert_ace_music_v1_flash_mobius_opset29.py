@@ -48,14 +48,13 @@ from mobius.models.qwen35 import Qwen35DecoderLayer
 
 if __package__:
     from . import ace_music_generation, export_precision, safetensor_export
-    from .onnx_projections import use_linear_gemm
+    from .onnx_projections import OPSET, use_linear_gemm
     from .safetensor_export import map_safetensors
 else:
     import ace_music_generation, export_precision, safetensor_export
-    from onnx_projections import use_linear_gemm
+    from onnx_projections import OPSET, use_linear_gemm
     from safetensor_export import map_safetensors
 
-OPSET = 29
 IR_VERSION = 14
 STANDARD_OPSET29_CAPS = EpCapabilities(name="standard_opset29", supports_fused_moe=False)
 

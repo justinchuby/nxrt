@@ -161,25 +161,16 @@ pub fn packed_mul_mat_typed(
             dtype_tag(output_dtype)?,
         )
     };
-    let mut nodes = vec![
-        NodeProto {
-            op_type: "DequantizePacked".into(),
-            input: vec!["W".into()],
-            output: vec!["decoded".into()],
-            attribute: vec![
-                string_attr("format", format.name()),
-                ints("shape", vec![width, depth]),
-            ],
-            ..Default::default()
-        },
-        NodeProto {
-            op_type: "Transpose".into(),
-            input: vec!["decoded".into()],
-            output: vec!["transposed".into()],
-            attribute: vec![ints("perm", vec![1, 0])],
-            ..Default::default()
-        },
-    ];
+    let mut nodes = vec![NodeProto {
+        op_type: "DequantizePacked".into(),
+        input: vec!["W".into()],
+        output: vec!["decoded".into()],
+        attribute: vec![
+            string_attr("format", format.name()),
+            ints("shape", vec![width, depth]),
+        ],
+        ..Default::default()
+    }];
     let x_name = if activation_dtype == DataType::Float32 {
         "X"
     } else {
@@ -198,8 +189,9 @@ pub fn packed_mul_mat_typed(
         "y_f32"
     };
     nodes.push(NodeProto {
-        op_type: "MatMul".into(),
-        input: vec![x_name.into(), "transposed".into()],
+        op_type: "Gemm".into(),
+        input: vec![x_name.into(), "decoded".into()],
+        attribute: vec![int_attr("transB", 1)],
         output: vec![mm_out.into()],
         ..Default::default()
     });
@@ -220,7 +212,7 @@ pub fn packed_mul_mat_typed(
         output: vec!["Y".into()],
         opset_import: vec![OperatorSetIdProto {
             domain: String::new(),
-            version: 29,
+            version: crate::TARGET_ONNX_OPSET as i64,
         }],
         node: nodes,
         ..Default::default()
@@ -476,7 +468,7 @@ impl PackedExpertMlp {
             node: nodes,
             opset_import: vec![OperatorSetIdProto {
                 domain: String::new(),
-                version: 29,
+                version: crate::TARGET_ONNX_OPSET as i64,
             }],
             ..Default::default()
         })
@@ -719,7 +711,7 @@ impl PackedRouted {
             node: nodes,
             opset_import: vec![OperatorSetIdProto {
                 domain: String::new(),
-                version: 29,
+                version: crate::TARGET_ONNX_OPSET as i64,
             }],
             ..Default::default()
         })
@@ -880,7 +872,7 @@ impl PackedGetRows {
             node: nodes,
             opset_import: vec![OperatorSetIdProto {
                 domain: String::new(),
-                version: 29,
+                version: crate::TARGET_ONNX_OPSET as i64,
             }],
             ..Default::default()
         })
@@ -956,7 +948,7 @@ impl PackedDequantize {
             }],
             opset_import: vec![OperatorSetIdProto {
                 domain: String::new(),
-                version: 29,
+                version: crate::TARGET_ONNX_OPSET as i64,
             }],
             ..Default::default()
         })
@@ -983,7 +975,7 @@ pub fn verifies_packed_dequantize(function: &FunctionProto) -> bool {
             .is_some_and(|canonical| canonical_sorted_equal(canonical, function.clone()))
 }
 
-/// Dense F16/BF16 weight projection `[width, depth]` with portable Cast+Transpose+MatMul body.
+/// Dense F16/BF16 weight projection `[width, depth]` with portable Cast+Gemm body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HalfMulMat {
     pub weight_dtype: DataType,
@@ -1003,22 +995,13 @@ impl HalfMulMat {
         {
             return None;
         }
-        let mut nodes = vec![
-            NodeProto {
-                op_type: "Cast".into(),
-                input: vec!["W".into()],
-                output: vec!["w_f32".into()],
-                attribute: vec![int_attr("to", i64::from(DataType::Float32.to_onnx()))],
-                ..Default::default()
-            },
-            NodeProto {
-                op_type: "Transpose".into(),
-                input: vec!["w_f32".into()],
-                output: vec!["transposed".into()],
-                attribute: vec![ints("perm", vec![1, 0])],
-                ..Default::default()
-            },
-        ];
+        let mut nodes = vec![NodeProto {
+            op_type: "Cast".into(),
+            input: vec!["W".into()],
+            output: vec!["w_f32".into()],
+            attribute: vec![int_attr("to", i64::from(DataType::Float32.to_onnx()))],
+            ..Default::default()
+        }];
         let x_eff = if self.activation_dtype == DataType::Float32 {
             "X"
         } else {
@@ -1037,8 +1020,9 @@ impl HalfMulMat {
             "y_f32"
         };
         nodes.push(NodeProto {
-            op_type: "MatMul".into(),
-            input: vec![x_eff.into(), "transposed".into()],
+            op_type: "Gemm".into(),
+            input: vec![x_eff.into(), "w_f32".into()],
+            attribute: vec![int_attr("transB", 1)],
             output: vec![mm_out.into()],
             ..Default::default()
         });
@@ -1067,7 +1051,7 @@ impl HalfMulMat {
             node: nodes,
             opset_import: vec![OperatorSetIdProto {
                 domain: String::new(),
-                version: 29,
+                version: crate::TARGET_ONNX_OPSET as i64,
             }],
             ..Default::default()
         })
@@ -1675,11 +1659,6 @@ mod tests {
             DataType::Float32,
             vec![crate::Dim::Static(n), crate::Dim::Static(k)],
         );
-        let transposed = body.create_named_value(
-            "transposed",
-            DataType::Float32,
-            vec![crate::Dim::Static(k), crate::Dim::Static(n)],
-        );
         let y = body.create_named_value("Y", DataType::Float32, vec![]);
         body.add_output(y);
 
@@ -1694,22 +1673,11 @@ mod tests {
         );
         body.insert_node(dq);
 
-        let mut tr = Node::new(
-            NodeId(0),
-            "Transpose",
-            vec![Some(decoded)],
-            vec![transposed],
-        );
-        tr.attributes
-            .insert("perm".into(), crate::Attribute::Ints(vec![1, 0]));
-        body.insert_node(tr);
-
-        body.insert_node(Node::new(
-            NodeId(0),
-            "MatMul",
-            vec![Some(x), Some(transposed)],
-            vec![y],
-        ));
+        let mut projection = Node::new(NodeId(0), "Gemm", vec![Some(x), Some(decoded)], vec![y]);
+        projection
+            .attributes
+            .insert("transB".into(), crate::Attribute::Int(1));
+        body.insert_node(projection);
         body
     }
 
@@ -1723,17 +1691,15 @@ mod tests {
         };
         assert!(body_matches_declaration(&canonical));
 
-        // Swapping the value names so `Y` names the Transpose output instead of
-        // the MatMul output keeps positional topology identical but changes
-        // name-based legalization semantics; verification must reject it.
+        // Swapping decoded and projected names changes name-based legalization.
         let mut aliased = canonical.clone();
-        let tr_out = aliased.body.node(NodeId(1)).outputs()[0].unwrap();
-        let mm_out = aliased.body.node(NodeId(2)).outputs()[0].unwrap();
-        aliased.body.value_mut(tr_out).set_name(Some("Y".into()));
+        let decoded = aliased.body.node(NodeId(0)).outputs()[0].unwrap();
+        let projected = aliased.body.node(NodeId(1)).outputs()[0].unwrap();
+        aliased.body.value_mut(decoded).set_name(Some("Y".into()));
         aliased
             .body
-            .value_mut(mm_out)
-            .set_name(Some("transposed".into()));
+            .value_mut(projected)
+            .set_name(Some("decoded".into()));
         assert!(!body_matches_declaration(&aliased));
 
         // Overriding a body node's local opset version (e.g. DequantizePacked @ 28)

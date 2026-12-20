@@ -3,7 +3,7 @@
 use crate::{MobiusError, Result, component::TensorBinding};
 use nxrt_ir::{
     AI_ONNX_DOMAIN, Attribute, DataType, Dim, Graph, Node, NodeId, Shape, SymbolConstraints,
-    TensorData, ValueId, WeightRef,
+    TARGET_ONNX_OPSET as ONNX_OPSET, TensorData, ValueId, WeightRef,
 };
 use nxrt_shape_inference::{
     DimExpr, InferenceRegistry, MergePolicy, NodeIo, ShapeData, SymbolInterner, TypeInfo,
@@ -17,7 +17,6 @@ use std::{
 fn invalid(detail: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("model graph construction: {detail}"))
 }
-const ONNX_OPSET: u64 = 29;
 const INFERENCE_FLOOR: u32 = 0x8000_0000;
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
