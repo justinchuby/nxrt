@@ -466,7 +466,6 @@ pub struct NxrtDriftApiV5 {
 unsafe extern "C" {
     pub fn nxrt_drift_api_v5() -> *const NxrtDriftApiV5;
 }
-
 unsafe extern "C" {
     pub fn nxrt_drift_borrow_host_buffer_v1(
         arg1: *mut NxrtDriftDevice,
@@ -475,5 +474,13 @@ unsafe extern "C" {
         writable: u32,
         out: *mut *mut NxrtDriftBuffer,
         arg2: NxrtDriftError,
+    ) -> NxrtDriftStatus;
+}
+unsafe extern "C" {
+    pub fn nxrt_drift_matrix_input_v1(
+        builder: *mut NxrtDriftBuilder,
+        desc: *const NxrtDriftTensorDesc,
+        out: *mut NxrtDriftValue,
+        error: NxrtDriftError,
     ) -> NxrtDriftStatus;
 }

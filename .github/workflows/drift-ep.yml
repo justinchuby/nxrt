@@ -137,7 +137,7 @@ jobs:
         run: |
           nm -gU drift-artifacts/libnxrt_drift_metal.dylib > drift-backend-symbols.txt
           nm -gU drift-artifacts/libnxrt_ep_drift_plugin.dylib > drift-plugin-symbols.txt
-          test "$(awk '/ _nxrt_drift_/ { print $NF }' drift-backend-symbols.txt | sort)" = "$(printf '%s\n' _nxrt_drift_api_v5 _nxrt_drift_borrow_host_buffer_v1)"
+          test "$(awk '/ _nxrt_drift_/ { print $NF }' drift-backend-symbols.txt | sort)" = "$(printf '%s\n' _nxrt_drift_api_v5 _nxrt_drift_borrow_host_buffer_v1 _nxrt_drift_matrix_input_v1)"
           grep -E ' _CreateEpFactories$' drift-plugin-symbols.txt
           grep -E ' _ReleaseEpFactory$' drift-plugin-symbols.txt
           grep -E ' _nxrt_drift_compiled_regions$' drift-plugin-symbols.txt
@@ -156,6 +156,11 @@ jobs:
           test "$metal" = available
           export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/drift-artifacts/libnxrt_drift_metal.dylib"
           export NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/drift-artifacts/libnxrt_ep_drift_plugin.dylib"
+          cargo test --locked --release -p nxrt-ep-drift-plugin --lib -- --ignored --exact \
+            drift::graph::metal_matrix_right_operand_preserves_dense_rows_and_tails \
+            drift::tests::decoder_block::metal_matrix_input_rebinds_shared_rows \
+            | tee drift-artifacts/matrix-input-metal.log
+          grep -F '2 passed; 0 failed' drift-artifacts/matrix-input-metal.log
           for mode in 0 1; do
             NXRT_DRIFT_COMPILE_PARTITION="$mode" cargo test --locked --release \
               -p nxrt-ep-drift-plugin --test strict_session -- \
@@ -191,9 +196,10 @@ jobs:
           $reader = Join-Path $env:ProgramFiles 'LLVM\bin\llvm-readobj.exe'
           $symbols = & $reader --coff-exports 'drift-artifacts/nxrt_drift_opencl.dll'
           $backendExports = @($symbols -match 'Name: nxrt_drift_')
-          if ($LASTEXITCODE -ne 0 -or $backendExports.Count -ne 2 -or
+          if ($LASTEXITCODE -ne 0 -or $backendExports.Count -ne 3 -or
               !($backendExports -match 'Name: nxrt_drift_api_v5$') -or
-              !($backendExports -match 'Name: nxrt_drift_borrow_host_buffer_v1$')) {
+              !($backendExports -match 'Name: nxrt_drift_borrow_host_buffer_v1$') -or
+              !($backendExports -match 'Name: nxrt_drift_matrix_input_v1$')) {
             throw 'Unexpected Drift OpenCL DLL exports.'
           }
           $symbols = & $reader --coff-exports 'drift-artifacts/nxrt_ep_drift_plugin.dll'

@@ -96,6 +96,16 @@ overwrite it. Use a separate `NXRT_DRIFT_METAL_TIMING=1` run to compare
 on the host. The `in_copies` and `out_copies` counters alone cannot
 establish that all weights stayed mapped.
 
+The optional `nxrt_drift_matrix_input_v1` entry lets Drift request dense
+rows for a private FP32 matrix used as the right operand of MatMul. Metal
+can bind an existing shared buffer directly when every row contains whole
+four-word slices. Other consumers, channel tails and backends without this
+entry retain the ordinary input path. This avoids repeated input packing
+for eligible resident matrices. The initial upload and any conversions
+internal to the matrix multiplication are separate. Inspect `shared_inputs`
+and `in_copies` with `NXRT_DRIFT_METAL_TIMING=1` and compare input GPU
+time with `NXRT_DRIFT_METAL_TRANSFER_TIMING=1` in the same diagnostic run.
+
 For host inputs requiring layout conversion, `direct_pack_bytes` counts the
 logical bytes within `repacked_bytes` written directly into shared Metal
 storage. Eligible single-batch FP32 and INT32 planes below the staging

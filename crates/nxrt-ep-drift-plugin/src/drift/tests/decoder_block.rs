@@ -7976,6 +7976,43 @@ fn check_router_packed_grouped(device: Option<Device>) -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_matrix_input_rebinds_shared_rows() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    let mut builder = device.builder()?;
+    let a = builder.input(Tensor::new([1, 1, 2, 32], Scalar::F32)?)?;
+    let b = builder.matrix_input(Tensor::new([1, 1, 32, 512], Scalar::F32)?)?;
+    let product = builder.matmul(&a, &b)?;
+    let executable = builder.compile(&[product])?;
+    // Select two distant rows. Changing the binding must invalidate both.
+    let mut selectors = [0.; 64];
+    selectors[1] = 1.;
+    selectors[63] = 1.;
+    let left = shared(&device, &selectors)?;
+    let weights: Vec<_> = (0..32 * 512).map(|i| i as f32).collect();
+    let first = shared(&device, &weights)?;
+    let second = shared(&device, &weights.iter().map(|x| -x).collect::<Vec<_>>())?;
+    let mut output = device.allocate(1024 * size_of::<f32>(), true)?;
+    for (rhs, sign) in [(&first, 1.), (&second, -1.), (&first, 1.)] {
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[
+                left.span(0..std::mem::size_of_val(&selectors))?,
+                rhs.span(0..std::mem::size_of_val(weights.as_slice()))?,
+            ],
+            outputs: &[output.span(0..1024 * size_of::<f32>())?],
+        }])?;
+        let expected: Vec<_> = weights[512..1024]
+            .iter()
+            .chain(&weights[31 * 512..])
+            .map(|x| x * sign)
+            .collect();
+        assert_eq!(max_abs_difference(output.host_bytes()?, &expected), 0.);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_rebinds_flat_shared_input() -> anyhow::Result<()> {
     use crate::drift::builder::Unary;
 

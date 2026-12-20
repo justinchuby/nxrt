@@ -281,7 +281,22 @@ MAIN_FUNCTION($0) {{
     }
 
     pub(crate) fn input(&mut self, tensor: Tensor) -> Result<Value> {
-        let input = entry(self.device.table().input, "input")?;
+        self.declare_input(tensor, self.device.table().input)
+    }
+
+    pub(super) fn matrix_input(&mut self, tensor: Tensor) -> Result<Value> {
+        self.declare_input(
+            tensor,
+            self.device.0.api.matrix_input.or(self.device.table().input),
+        )
+    }
+
+    fn declare_input(
+        &mut self,
+        tensor: Tensor,
+        input: Option<super::DeclareInput>,
+    ) -> Result<Value> {
+        let input = entry(input, "input")?;
         let mut id = 0;
         self.mutate("declare graph input", |handle, error| {
             // SAFETY: the builder is live and the input descriptor and result remain valid.
