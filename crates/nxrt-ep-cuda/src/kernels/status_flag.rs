@@ -33,8 +33,8 @@ impl StatusFlag {
         // throughout both copies and until the device launch completes.
         unsafe { runtime.htod(&bytes, flag.ptr()) }?;
         launch(flag.ptr())?;
-        runtime.synchronize()?;
-        // SAFETY: synchronization completed, and the locked flag remains live.
+        // SAFETY: the locked flag remains live and dtoh drains the compute
+        // stream before copying its bytes, even when eager sync is deferred.
         unsafe { runtime.dtoh(&mut bytes, flag.ptr()) }?;
         Ok(u32::from_ne_bytes(bytes) != 0)
     }
