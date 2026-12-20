@@ -67,3 +67,67 @@ source ABI. Inline subgraphs must be indexed before partition projection.
 removes immutable initializer declarations from formal inputs. Modern
 overridable defaults remain inputs. This API operates on private in-memory
 graphs. It does not rewrite serialized model metadata or training graphs.
+
+## Native provider integration
+
+P0 [#4049](https://github.com/justinchuby/nxrt/pull/4049), P1
+[#4051](https://github.com/justinchuby/nxrt/pull/4051) and P2
+[#4054](https://github.com/justinchuby/nxrt/pull/4054) established the
+ownership rules, generated schema facts and private graph pipeline.
+P3–P5 share one placement change so no intermediate build runs both a
+global and a provider-selected optimization pipeline.
+
+| Entry point | Default behavior |
+| --- | --- |
+| Native CPU | Select `GraphPreparation::STANDARD` for automatic per-domain conversion, folding and portable fusions. Refresh inferred facts through `GraphPipeline`. |
+| Native CUDA and AMD GPU | Select the same recipe and separately allow accelerator weight precomputation. CUDA fallback restores the pre-rewrite graph and asks the replacement provider for its recipe. |
+| Drift plugin | Keep source opsets and physical arities. Match GGUF and projection patterns before applying literal attribute defaults to the private region. The plugin checks the resulting executable partition against the original boundary. |
+| QNN, ANE and providers without a recipe | Keep source versions and topology for their own matching and compilation. A provider can still request custom passes. |
+| External plugin | No new C ABI dependency. Preserve the existing composite contract for dedicated fallback boundary passes. Keep fallback compute fusions after plugin claims. Never inherit the fallback's portable recipe. |
+| Ordered and heterogeneous placement | Give each ordered probe an independent source candidate. Plan mixed placement in source IDs and prepare extracted partitions after assignment. Copy IR and domain imports into each scope. |
+
+`ExecutionProvider::graph_preparation` defaults to all fields off. A native
+provider can select just folding with `GraphPreparation { fold_constants:
+true, ..Default::default() }`. Providers needing other targets can use the
+ONNX tooling directly. `Canonicalization` also implements the IR
+`OptimizationPass` interface for existing provider pass lists. Apply it to a
+private scope. Optional input and output padding remain independent because
+some kernels inspect physical operand counts.
+
+The host validates source structure before placement. Versioned checks run
+after automatic conversion and before folding. An ordered raw candidate may
+decline BF16 TopK-23 while a later candidate can safely upgrade it. An explicit
+strict conversion still runs against the configured order before placement.
+Export suppresses automatic upgrades even in mixed partitions. The host
+optimization level caps portable passes. Provider-specific compilation,
+required boundary handling and state legalization keep their own contracts.
+
+## P6 verification and retained paths
+
+Keep source-version checks for direct kernels, unconverted plugins,
+unproven conversions and callers selecting `opset_conversion=none`. The
+automatic converter checks only the current candidate. Only explicit strict
+conversion can report changes across the configured provider order.
+Prepared siblings and the mixed coordinator skip repeat portable preparation.
+No graph conversion runs in token execution.
+
+The ignored `graph_preparation_cost` release test builds a 64-node opset-11
+Relu/Softmax chain and checks its outputs against the legacy flattening
+semantics. The reference was 3b06eb036 with the identical test. The candidate
+used the native CPU migration before the final export and accelerator policy
+guards. The machine reported Apple M5 Ultra (Virtual). ORT was unavailable.
+Both graphs compiled to 72 nodes. After a pilot, five ABBA blocks ran
+serially under the default `tq run` queue. Each of ten processes per arm
+used five warmups and 30 builds with 20 timed executions per build. Values
+are medians of process medians, with ranges. RSS uses macOS `/usr/bin/time -l`.
+
+| Metric | Reference | Provider-selected |
+| --- | --- | --- |
+| Build, ms | 2.553 (2.538–2.717) | 2.590 (2.514–2.670) |
+| Execution, µs | 23.534 (23.143–25.052) | 23.627 (23.364–24.727) |
+| Median process maximum RSS, bytes | 17,563,648 | 17,473,536 |
+
+The timing ranges overlap. This small CPU test cannot establish a throughput
+gain or predict GPU behavior, large-model memory or multi-provider placement
+cost. Projection, normalization and routed MoE tests cover fusion behavior
+separately. Hardware-specific kernels require their respective device suites.

@@ -972,8 +972,8 @@ pub fn validate_model(graph: &Graph) -> Result<(), LoaderError> {
 /// dtype extensions whose operator semantics are unchanged may differ from
 /// [`validate_model`]'s official schema boundary.
 pub fn validate_model_for_native_execution(graph: &Graph) -> Result<(), LoaderError> {
-    validate_model_structure(graph, EinsumValidationPolicy::NativeRuntime)?;
-    validate_shape_only_types(graph, graph.opset_imports().get("").copied())
+    validate_native_source(graph)?;
+    validate_native_operators(graph)
 }
 
 #[derive(Clone, Copy)]
@@ -982,19 +982,38 @@ enum EinsumValidationPolicy {
     NativeRuntime,
 }
 
+/// Check the shared source before offering it to any provider. Versioned
+/// operator checks must follow on each candidate before folding or execution.
+pub fn validate_native_source(graph: &Graph) -> Result<(), LoaderError> {
+    validate_opset_imports(graph)?;
+    validate_no_control_flow(graph)?;
+    validate_no_dangling_refs(graph)?;
+    validate_no_initializer_producer(graph)
+}
+
+/// Check the operator contracts at the versions chosen for this provider.
+/// Use after [`validate_native_source`] and any transactional opset conversion.
+pub fn validate_native_operators(graph: &Graph) -> Result<(), LoaderError> {
+    validate_operator_types(graph, EinsumValidationPolicy::NativeRuntime)?;
+    validate_shape_only_types(graph, graph.opset_import(""))
+}
+
 fn validate_model_structure(
     graph: &Graph,
     einsum_policy: EinsumValidationPolicy,
 ) -> Result<(), LoaderError> {
-    validate_opset_imports(graph)?;
+    validate_native_source(graph)?;
+    validate_operator_types(graph, einsum_policy)
+}
+
+fn validate_operator_types(
+    graph: &Graph,
+    einsum_policy: EinsumValidationPolicy,
+) -> Result<(), LoaderError> {
     validate_einsum_nodes_with_policy(graph, einsum_policy)?;
     validate_topk_nodes(graph)?;
     validate_split_to_sequence_nodes(graph)?;
-    validate_no_control_flow(graph)?;
-    validate_no_dangling_refs(graph)?;
-    validate_no_initializer_producer(graph)?;
-    validate_compress_dtypes(graph)?;
-    Ok(())
+    validate_compress_dtypes(graph)
 }
 
 fn validate_compress_dtypes(graph: &Graph) -> Result<(), LoaderError> {

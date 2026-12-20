@@ -738,19 +738,10 @@ pub enum DecodePrecision {
 /// (`docs/architecture/ORT2.md` §18). Selected via the generic `"optimization"` session
 /// option (see [`SessionBuilder::option`]).
 ///
-/// The default is [`OptimizationLevel::All`], running the device-independent
-/// optimization stage (constant folding, dead-node elimination, pre-EP
-/// `com.microsoft` lowering via
-/// [`nxrt_optimizer::MicrosoftDomainLowering`], and portable
-/// standard-ONNX `ai.onnx` opset 17–29 fusion via
-/// [`nxrt_optimizer::StandardOpFusion`]). Set `"optimization"` to
-/// `"none"` to make the device-independent `optimize` stage a no-op, or
-/// `"basic"` to skip device-independent lowering and fusion. Provider-scoped
-/// preparation and custom passes still run separately during executor
-/// compilation.
-///
-/// This is a generic, model-agnostic knob — no level ever special-cases a model
-/// name or op. Provider-private fused operators remain EP-scoped.
+/// The default allows the selected provider to request the portable ONNX
+/// pipeline. A source provider keeps its input graph. Explicit strict
+/// conversion and required ingress lowering run before provider selection.
+/// Provider-private compilation passes remain separate.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OptimizationLevel {
@@ -760,13 +751,7 @@ pub enum OptimizationLevel {
     /// elimination. No operator lowering or fusion, so the op set the executor
     /// sees is a subset of the loaded graph's.
     Basic,
-    /// The full device-independent pipeline (default): constant folding,
-    /// dead-node elimination, pre-EP `com.microsoft` lowering via
-    /// [`nxrt_optimizer::MicrosoftDomainLowering`], and portable
-    /// standard-ONNX (`ai.onnx` opset 17–29) operator fusion via
-    /// [`nxrt_optimizer::StandardOpFusion`]. Provider-scoped fusion
-    /// still runs later through
-    /// [`nxrt_ep_api::ExecutionProvider::custom_passes`].
+    /// Permit provider-requested upgrades, folding and portable fusion.
     #[default]
     All,
 }
@@ -883,7 +868,14 @@ impl SessionRuntimePolicy {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct PreparationOptions {
+    level: OptimizationLevel,
+    conversion: OpsetConversionPolicy,
+}
+
 struct SessionExecutionConfig {
+    preparation: PreparationOptions,
     load_limits: nxrt_loader::OnnxLoadLimits,
     runtime_policy: SessionRuntimePolicy,
     sibling_storage: Option<SiblingStoragePolicy>,
@@ -1241,18 +1233,14 @@ impl SessionBuilder {
     /// | `"ep.context_file_path"`| any path                     | `<orig>_ctx.onnx` | Output path for the generated context model. |
     /// | `"ep.context_embed_mode"`| `"0"` (external) / `"1"` (embed) | `"1"` | How the compiled blob is stored in each EPContext node. |
     ///
-    /// `"optimization"` = `"all"` (the default) runs constant folding,
-    /// dead-node elimination, and portable standard-ONNX (`ai.onnx` opset
-    /// 17–29) operator fusion. `"basic"` runs constant folding + dead-node
-    /// elimination without fusion; `"none"` leaves the loaded graph untouched
-    /// as a strict no-op escape hatch. When any pass runs, the session re-runs
-    /// shape inference on the rewritten graph before compiling so
-    /// fused/introduced nodes get inferred shapes.
-    /// `"opset_conversion" = "strict"` requires a complete conversion; `"none"`
-    /// retains the source versions. `"auto"` accepts later operand types when
-    /// the upgrade preserves semantics and the provider supports them. It
-    /// retains source versions when conversion is unproven and skips upgrades
-    /// for EPContext export models.
+    /// The level bounds the provider's portable preparation recipe.
+    /// `"all"` permits upgrades, folding, dead-node elimination and fusion.
+    /// `"basic"` permits folding and dead-node elimination. `"none"` skips
+    /// the recipe. Provider compilation and partition passes still run.
+    /// Strict conversion requires a complete upgrade before placement.
+    /// Automatic conversion upgrades only opted-in candidates and accepts
+    /// later operand types when semantics and provider support permit it.
+    /// Export suppresses automatic upgrades. Use `"none"` for authored versions.
     pub fn option(mut self, key: &str, value: &str) -> Self {
         self.options.insert(key.to_string(), value.to_string());
         self
@@ -1325,26 +1313,10 @@ impl SessionBuilder {
         Ok((level, ctx, conversion))
     }
 
-    /// Build the session: load → detect device → optimize → compile → allocate.
-    ///
-    /// The `optimize` stage is driven by the `"optimization"` session option and
-    /// defaults to [`OptimizationLevel::All`]. Set `"optimization"` to `"none"`
-    /// to make the device-independent `optimize` stage a no-op, or `"basic"` to
-    /// run only constant folding and dead-node elimination; provider-scoped
-    /// preparation and custom passes still run during executor compilation. When
-    /// device-independent optimization is enabled the pipeline is:
-    ///
-    /// ```text
-    /// load (+ loader shape inference)
-    ///   → run optimizer passes (constant-fold / DCE / fusion)
-    ///   → re-run shape inference on the rewritten graph
-    ///   → compile (kernel per node) → allocate
-    /// ```
-    ///
-    /// The re-inference step is essential: fusion can replace a multi-op
-    /// decomposition (e.g. the 9-op LayerNorm) with a single fused node whose
-    /// output has no inferred shape yet, and the compile/execute stages require
-    /// every value to carry a resolved shape.
+    /// Load and validate the source, then prepare a private candidate
+    /// for each selected provider or partition. Portable passes refresh
+    /// shape information before the provider compiles new fused nodes.
+    /// A declined ordered candidate leaves the next provider's source intact.
     ///
     /// Device selection keeps CPU as the default and selects CUDA only when
     /// explicitly requested in a CUDA-enabled build. "Compile" resolves a
@@ -1568,20 +1540,19 @@ impl SessionBuilder {
             }
         }
 
-        // Optimize stage (defaults to OptimizationLevel::All; "none" is a no-op).
-        // When EPContext export is enabled, keep the graph at one serializable
-        // opset per domain so export_ep_context never sees mixed Node.version values.
-        optimize_graph(
+        // Provider probes and explicit placement must agree on source IDs.
+        // Only caller-mandated conversion and ingress legalization precede them.
+        prepare_ingress(
             &mut graph,
             &weights,
             level,
             !ep_context_config.enable,
             opset_conversion,
-            Some(ConversionProviders {
+            ConversionProviders {
                 order: &providers,
                 cpu_fallback: self.cpu_fallback_provider.as_deref(),
                 require_cuda: self.runtime_policy.require_cuda,
-            }),
+            },
         )?;
 
         let mut providers = providers;
@@ -1820,6 +1791,10 @@ impl SessionBuilder {
             ep_context_config,
             model_metadata,
             SessionExecutionConfig {
+                preparation: PreparationOptions {
+                    level,
+                    conversion: opset_conversion,
+                },
                 load_limits: self.load_limits,
                 runtime_policy: self.runtime_policy,
                 sibling_storage: self.sibling_storage,
@@ -2065,18 +2040,152 @@ struct ConversionProviders<'a> {
     require_cuda: bool,
 }
 
-/// Run the optimizer passes selected by `level`, then re-run shape inference so
-/// any rewritten values get a fully inferred shape/dtype before compile.
-///
-/// A no-op when `level` is [`OptimizationLevel::None`] — the graph is returned
-/// untouched and no re-inference runs.
-fn optimize_graph(
+fn lower_ingress(
+    graph: &mut nxrt_ir::Graph,
+    weights: &std::sync::Arc<nxrt_loader::WeightStore>,
+    allow_opset_bump: bool,
+) -> Result<()> {
+    if !graph
+        .nodes()
+        .values()
+        .any(|n| n.domain() == "com.microsoft" && n.op_type != "EPContext")
+        || graph.validate().is_err()
+    {
+        return Ok(());
+    }
+    let pass = nxrt_optimizer::MicrosoftDomainLowering::with_config(
+        nxrt_optimizer::MicrosoftDomainLoweringConfig {
+            allow_opset_bump,
+            ..Default::default()
+        },
+    );
+    let ctx =
+        nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(std::sync::Arc::new(
+            nxrt_executor::WeightStoreInitializerResolver(weights.clone()),
+        ));
+    nxrt_optimizer::run_passes(graph, &[Box::new(pass)], &ctx)?;
+    Ok(())
+}
+
+fn prepare_ingress(
     graph: &mut nxrt_ir::Graph,
     weights: &std::sync::Arc<nxrt_loader::WeightStore>,
     level: OptimizationLevel,
     allow_opset_bump: bool,
     conversion: OpsetConversionPolicy,
-    providers: Option<ConversionProviders<'_>>,
+    providers: ConversionProviders<'_>,
+) -> Result<()> {
+    if conversion == OpsetConversionPolicy::Strict {
+        convert_opsets(
+            graph,
+            weights,
+            level,
+            allow_opset_bump,
+            conversion,
+            providers,
+        )?;
+    }
+    if level == OptimizationLevel::All {
+        lower_ingress(
+            graph,
+            weights,
+            allow_opset_bump && conversion != OpsetConversionPolicy::None,
+        )?;
+    }
+    Ok(())
+}
+
+impl PreparationOptions {
+    const DISABLED: Self = Self {
+        level: OptimizationLevel::None,
+        conversion: OpsetConversionPolicy::None,
+    };
+    fn prepare(
+        self,
+        graph: &mut nxrt_ir::Graph,
+        weights: &std::sync::Arc<nxrt_loader::WeightStore>,
+        provider: &Provider,
+        export: bool,
+    ) -> Result<()> {
+        if self.level == OptimizationLevel::None {
+            return Ok(());
+        }
+        let recipe = provider.graph_preparation(graph);
+        let allow_bump =
+            recipe.upgrade_opsets && !export && self.conversion != OpsetConversionPolicy::None;
+        if self.conversion == OpsetConversionPolicy::Auto
+            && allow_bump
+            && self.level == OptimizationLevel::All
+        {
+            // Only this provider may authorize changes to its own candidate.
+            // A lower-priority provider accepting a new node is irrelevant.
+            let order = ExecutionProviderOrder::new(provider.clone());
+            convert_opsets(
+                graph,
+                weights,
+                self.level,
+                allow_bump,
+                self.conversion,
+                ConversionProviders {
+                    order: &order,
+                    cpu_fallback: None,
+                    require_cuda: false,
+                },
+            )?;
+        }
+        if self.level == OptimizationLevel::All
+            && self.conversion == OpsetConversionPolicy::Auto
+            && !export
+        {
+            nxrt_loader::validate_native_operators(graph)?;
+        }
+        let level = if self.level == OptimizationLevel::All && recipe.standard_fusions {
+            OptimizationLevel::All
+        } else if recipe.fold_constants {
+            OptimizationLevel::Basic
+        } else {
+            return Ok(());
+        };
+        run_portable_passes(graph, weights, level, allow_bump)
+    }
+}
+
+#[cfg(test)]
+fn prepare_cpu_graph(
+    graph: &mut nxrt_ir::Graph,
+    weights: &std::sync::Arc<nxrt_loader::WeightStore>,
+    level: OptimizationLevel,
+    allow_opset_bump: bool,
+    conversion: OpsetConversionPolicy,
+) -> Result<()> {
+    let order = ExecutionProviderOrder::new(session_build::auto_detect_cpu_ep()?);
+    prepare_ingress(
+        graph,
+        weights,
+        level,
+        allow_opset_bump,
+        conversion,
+        ConversionProviders {
+            order: &order,
+            cpu_fallback: None,
+            require_cuda: false,
+        },
+    )?;
+    PreparationOptions { level, conversion }.prepare(
+        graph,
+        weights,
+        &order.primary,
+        !allow_opset_bump,
+    )
+}
+
+fn convert_opsets(
+    graph: &mut nxrt_ir::Graph,
+    weights: &std::sync::Arc<nxrt_loader::WeightStore>,
+    level: OptimizationLevel,
+    allow_opset_bump: bool,
+    conversion: OpsetConversionPolicy,
+    providers: ConversionProviders<'_>,
 ) -> Result<()> {
     if conversion == OpsetConversionPolicy::Strict && level != OptimizationLevel::All {
         return Err(SessionError::OpsetConversion {
@@ -2101,11 +2210,7 @@ fn optimize_graph(
             {
                 Ok((candidate, report)) if report.is_success() => {
                     let decline = candidate.as_ref().and_then(|candidate| {
-                        providers.as_ref().and_then(|providers| {
-                            changed_provider_decline(
-                                candidate, graph, weights, &report, providers, conversion,
-                            )
-                        })
+                        changed_provider_decline(candidate, graph, weights, &report, &providers)
                     });
                     if let Some(decline) = decline {
                         if conversion == OpsetConversionPolicy::Strict {
@@ -2151,6 +2256,15 @@ fn optimize_graph(
             }
         }
     }
+    Ok(())
+}
+
+fn run_portable_passes(
+    graph: &mut nxrt_ir::Graph,
+    weights: &std::sync::Arc<nxrt_loader::WeightStore>,
+    level: OptimizationLevel,
+    allow_opset_bump: bool,
+) -> Result<()> {
     let passes = level.passes_for(allow_opset_bump);
     if passes.is_empty() {
         return Ok(());
@@ -2162,7 +2276,6 @@ fn optimize_graph(
         return Ok(());
     }
 
-    let registry = nxrt_shape_inference::InferenceRegistry::native_runtime_registry();
     let pass_ctx =
         nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(std::sync::Arc::new(
             nxrt_executor::WeightStoreInitializerResolver(std::sync::Arc::clone(weights)),
@@ -2200,16 +2313,11 @@ fn optimize_graph(
         {
             let opset_imports = graph.opset_imports().clone();
             let mut span = trace_span("session.optimize_shape_inference", "session");
-            let mut refreshed = graph.clone();
-            if registry
-                .infer_graph(
-                    &mut refreshed,
-                    &opset_imports,
-                    nxrt_shape_inference::MergePolicy::Permissive,
-                )
-                .is_ok()
+            if let Ok(refreshed) = onnx_std::pipeline::GraphPipeline::new(graph)
+                .infer_shapes()
+                .and_then(|pipeline| pipeline.finish())
             {
-                *graph = refreshed;
+                *graph = refreshed.into_graph();
             }
             if let Some(span) = span.as_mut() {
                 span.set_args(
@@ -2284,7 +2392,6 @@ fn changed_provider_decline(
     weights: &std::sync::Arc<nxrt_loader::WeightStore>,
     report: &onnx_std::ConvertReport,
     providers: &ConversionProviders<'_>,
-    conversion: OpsetConversionPolicy,
 ) -> Option<String> {
     let order = providers.order;
     let alternatives_allowed =
@@ -2384,11 +2491,6 @@ fn changed_provider_decline(
                             provider.name(),
                             reasons.join("; ")
                         );
-                        if conversion == OpsetConversionPolicy::Auto {
-                            return Some(format!(
-                                "{movement}; use strict conversion to allow this provider change"
-                            ));
-                        }
                         tracing::warn!(diagnostics = %movement, "strict ONNX opset conversion changes provider support");
                     }
                 }
@@ -2705,18 +2807,7 @@ impl InferenceSession {
     pub fn from_graph(mut graph: nxrt_ir::Graph) -> Result<Self> {
         let weights = std::sync::Arc::new(nxrt_loader::WeightStore::new());
         let providers = ExecutionProviderOrder::new(session_build::auto_detect_cpu_ep()?);
-        optimize_graph(
-            &mut graph,
-            &weights,
-            OptimizationLevel::All,
-            true,
-            OpsetConversionPolicy::Auto,
-            Some(ConversionProviders {
-                order: &providers,
-                cpu_fallback: None,
-                require_cuda: false,
-            }),
-        )?;
+        lower_ingress(&mut graph, &weights, true)?;
         // No on-disk model: `embed_mode=0` external EPContext blobs resolve
         // relative to the current directory (consistent with the loader's
         // in-memory `base_dir` default).
@@ -2727,6 +2818,7 @@ impl InferenceSession {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                preparation: PreparationOptions::default(),
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
@@ -2777,18 +2869,7 @@ impl InferenceSession {
         providers: ExecutionProviderOrder,
         fallback: Option<Provider>,
     ) -> Result<Self> {
-        optimize_graph(
-            &mut graph,
-            &weights,
-            OptimizationLevel::All,
-            true,
-            OpsetConversionPolicy::Auto,
-            Some(ConversionProviders {
-                order: &providers,
-                cpu_fallback: fallback.as_deref(),
-                require_cuda: false,
-            }),
-        )?;
+        lower_ingress(&mut graph, &weights, true)?;
         Self::from_parts(
             graph,
             weights,
@@ -2796,6 +2877,7 @@ impl InferenceSession {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                preparation: PreparationOptions::default(),
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
@@ -2837,6 +2919,7 @@ impl InferenceSession {
         execution: SessionExecutionConfig,
     ) -> Result<Self> {
         let SessionExecutionConfig {
+            preparation,
             load_limits,
             runtime_policy,
             sibling_storage,
@@ -2856,7 +2939,14 @@ impl InferenceSession {
             let mut span = trace_span("session.normalize_validate", "session");
             graph.normalize_domains();
 
-            nxrt_loader::validate_model_for_native_execution(&graph)?;
+            if preparation.level == OptimizationLevel::All
+                && preparation.conversion == OpsetConversionPolicy::Auto
+                && !ep_context_config.enable
+            {
+                nxrt_loader::validate_native_source(&graph)?;
+            } else {
+                nxrt_loader::validate_model_for_native_execution(&graph)?;
+            }
             if let Some(span) = span.as_mut() {
                 span.set_args(
                     Args::new()
@@ -2911,6 +3001,7 @@ impl InferenceSession {
                 fallback_provider,
                 execution_resources,
                 runtime_policy,
+                preparation,
                 ep_context_config.enable,
                 &load_limits,
                 model_path,
@@ -3992,6 +4083,7 @@ mod device_binding_tests {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                preparation: PreparationOptions::default(),
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
@@ -4080,6 +4172,7 @@ mod device_binding_tests {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                preparation: PreparationOptions::default(),
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
@@ -4198,6 +4291,7 @@ mod device_binding_tests {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                preparation: PreparationOptions::default(),
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
@@ -4365,6 +4459,7 @@ mod device_binding_tests {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                preparation: PreparationOptions::default(),
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
@@ -4569,13 +4664,12 @@ mod option_tests {
         ));
 
         let weights = std::sync::Arc::new(nxrt_loader::WeightStore::new());
-        optimize_graph(
+        prepare_cpu_graph(
             &mut graph,
             &weights,
             OptimizationLevel::Basic,
             true,
             OpsetConversionPolicy::Auto,
-            None,
         )
         .unwrap();
 
@@ -4697,80 +4791,73 @@ mod option_tests {
         }
         let weights = std::sync::Arc::new(nxrt_loader::WeightStore::new());
         let mut graph = model("Relu");
-        optimize_graph(
+        prepare_cpu_graph(
             &mut graph,
             &weights,
             OptimizationLevel::All,
             true,
             OpsetConversionPolicy::Auto,
-            None,
         )
         .unwrap();
         assert_eq!(graph.opset_import(""), Some(29));
         let mut graph = model("Relu");
-        optimize_graph(
+        prepare_cpu_graph(
             &mut graph,
             &weights,
             OptimizationLevel::All,
             true,
             OpsetConversionPolicy::None,
-            None,
         )
         .unwrap();
         assert_eq!(graph.opset_import(""), Some(11));
         let mut graph = model("Relu");
-        optimize_graph(
+        prepare_cpu_graph(
             &mut graph,
             &weights,
             OptimizationLevel::All,
             false,
             OpsetConversionPolicy::Auto,
-            None,
         )
         .unwrap();
         assert_eq!(graph.opset_import(""), Some(11));
         let mut graph = model("Relu");
-        optimize_graph(
+        prepare_cpu_graph(
             &mut graph,
             &weights,
             OptimizationLevel::All,
             false,
             OpsetConversionPolicy::Strict,
-            None,
         )
         .unwrap();
         assert_eq!(graph.opset_import(""), Some(29));
         let mut graph = model("FutureOp");
-        optimize_graph(
+        prepare_cpu_graph(
             &mut graph,
             &weights,
             OptimizationLevel::All,
             true,
             OpsetConversionPolicy::Auto,
-            None,
         )
         .unwrap();
         assert_eq!(graph.opset_import(""), Some(11));
-        let error = optimize_graph(
+        let error = prepare_cpu_graph(
             &mut graph,
             &weights,
             OptimizationLevel::All,
             true,
             OpsetConversionPolicy::Strict,
-            None,
         )
         .unwrap_err();
         assert!(
             matches!(error, SessionError::OpsetConversion { diagnostics } if diagnostics.contains("FutureOp"))
         );
         assert!(matches!(
-            optimize_graph(
+            prepare_cpu_graph(
                 &mut graph,
                 &weights,
                 OptimizationLevel::None,
                 true,
                 OpsetConversionPolicy::Strict,
-                None,
             ),
             Err(SessionError::OpsetConversion { .. })
         ));

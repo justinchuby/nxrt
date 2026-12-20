@@ -914,7 +914,16 @@ fn fixed_host_child_compiler() -> ChildCompiler {
 /// needs a constant-weight subgraph and no Host provider was configured.
 pub type DefaultHostProvider = fn() -> Result<Arc<dyn ExecutionProvider>>;
 
+/// Host-supplied graph tools run after provider selection, before capability
+/// checks. The executor owns the rollback point and never chooses the recipe.
+pub type PrepareCandidate = Box<
+    dyn Fn(&mut Graph, &Arc<WeightStore>, &Arc<dyn ExecutionProvider>) -> Result<()> + Send + Sync,
+>;
+
 pub struct SelectedBuildOptions {
+    pub prepare_candidate: Option<PrepareCandidate>,
+    /// Allow the extra accelerator weight pass only when the host and EP both opt in.
+    pub allow_weight_precomputation: bool,
     pub require_cuda: bool,
     pub log_growing_symbols: bool,
     pub ordered_probe: bool,
@@ -1043,6 +1052,8 @@ impl Executor {
                 shared_weights: None,
             },
             SelectedBuildOptions {
+                allow_weight_precomputation: true,
+                prepare_candidate: None,
                 require_cuda: false,
                 log_growing_symbols: false,
                 ordered_probe: false,

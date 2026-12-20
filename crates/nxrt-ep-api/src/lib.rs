@@ -114,7 +114,7 @@ pub use provider::{
     DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken, DeviceValidationCompletion,
     DeviceValidationOwner, DeviceValidationRegistration, DeviceValidationToken, EpConfig, EpId,
     ExecutionProvider, ExternalDeviceAllocation, Fence, GraphKernelClaims, GraphKernelCompiler,
-    GraphKernelRequest, GraphKernelScope, HostPayloadFunding, HostToDeviceCopier,
+    GraphKernelRequest, GraphKernelScope, GraphPreparation, HostPayloadFunding, HostToDeviceCopier,
     HostWorkspaceExecutionProof, NestedGraphPolicy, RawDeviceAllocationSiteStats,
     SealedDeviceAllocation, StableInputBacking, StructuralCaptureDecline, SynchronousHostWorkspace,
     TensorBodyOutputStorage, TensorBodyRequest, WorkspaceAllocation, WorkspaceUpgradeAttempts,
