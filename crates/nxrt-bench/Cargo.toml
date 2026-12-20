@@ -60,7 +60,7 @@ gemv-probe = [
 #
 # Pairs with `native-cuda` below: both pull their own backend, so either one
 # alone is a complete, runnable arm of an A/B.
-ort-cuda = ["bench-ort", "nxrt-ort/cuda", "nxrt-engine/ort-cuda"]
+ort-cuda = ["bench-ort", "nxrt-ort/cuda", "nxrt-engine/cuda-workflow"]
 cuda-12060 = [
     "nxrt-engine/cuda-12060",
     "nxrt-ort?/cuda-12060",

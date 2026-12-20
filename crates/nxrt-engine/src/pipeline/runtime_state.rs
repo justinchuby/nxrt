@@ -29,9 +29,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::pipeline::WorkflowModels;
 use nxrt_metadata::decoder_workflow::IterationPolicy;
 use nxrt_metadata::{PreprocessingSpec, WorkflowSpec, lowering::CompiledWorkflow};
-use nxrt_ort::PipelineModels;
 
 use crate::{EngineDecodeBackend, MemoryStrategyPlan};
 
@@ -147,7 +147,7 @@ assert_impl_all!(WorkflowPlan: Send, Sync);
 ///
 pub(crate) struct WorkerBackend {
     /// Component sessions and the package directory they were loaded from.
-    pub(crate) models: PipelineModels,
+    pub(crate) models: WorkflowModels,
     /// Fused multi-component subgraphs, each owning its own `Arc<Session>`.
     /// Native (pure-Rust) component sessions, present only when the engine was
     /// built for `EngineDecodeBackend::Native`. The universal interpreter drives
@@ -163,7 +163,7 @@ assert_not_impl_all!(WorkerBackend: Sync);
 
 impl WorkerBackend {
     pub(crate) fn new(
-        models: PipelineModels,
+        models: WorkflowModels,
         native_components: Option<RefCell<super::native_component::NativeComponentSet>>,
     ) -> Self {
         Self {

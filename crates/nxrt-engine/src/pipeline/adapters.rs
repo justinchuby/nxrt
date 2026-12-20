@@ -1823,7 +1823,7 @@ mod tests {
                 native_device: Some(crate::NativeDecodeDevice::Cpu),
                 ..Default::default()
             },
-            nxrt_ort::SessionOptions::default(),
+            crate::engine::LoadOptions::default(),
         )
         .err()
         .expect("raw workflow must not advertise unresolved Native discovery intent");

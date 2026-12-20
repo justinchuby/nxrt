@@ -2216,8 +2216,8 @@ fn workflow_file_explicit_limits_and_io_errors_refund_without_publication() -> a
 }
 
 #[test]
-fn workflow_file_policy_refuses_disabled_and_ort_without_reading_or_changing_streams()
--> anyhow::Result<()> {
+fn workflow_file_policy_refuses_disabled_without_reading_or_changing_streams() -> anyhow::Result<()>
+{
     let package = native_random_component_package()?;
     let expected = native_component_stream_reference(package.path())?;
     let mut source = portable_component_engine(package.path())?;
@@ -2257,27 +2257,11 @@ fn workflow_file_policy_refuses_disabled_and_ort_without_reading_or_changing_str
             .token_ids,
         &[expected[1]]
     );
-    let result = Engine::from_dir(
-        package.path(),
-        EngineConfig {
-            decode_backend: EngineDecodeBackend::Ort,
-            native_state_files: nxrt_engine::NativeStateFilePolicy::Required,
-            ..EngineConfig::default()
-        },
-    );
-    let error = match result {
-        Ok(_) => {
-            anyhow::bail!("ORT reference must refuse required Native workflow file participants")
-        }
-        Err(error) => error,
-    };
-    assert!(format!("{error:#}").contains("backend=native"));
     Ok(())
 }
 
 #[test]
-fn workflow_file_schema_refuses_absent_unsupported_carriers_and_ort_when_supported_infers()
--> anyhow::Result<()> {
+fn workflow_file_schema_refuses_absent_unsupported_carriers() -> anyhow::Result<()> {
     use nxrt_engine::NativeStateFilePolicy;
     let package = native_random_component_package()?;
     let path = package.path().join("inference_metadata.yaml");
@@ -2319,37 +2303,6 @@ fn workflow_file_schema_refuses_absent_unsupported_carriers_and_ort_when_support
         );
     }
     std::fs::write(&path, original)?;
-    // A valid ORT reference profile really can infer under WhenSupported,
-    // while it has no admitted Native workflow-file participant.
-    let mut reference = Engine::from_dir(
-        package.path(),
-        EngineConfig {
-            decode_backend: EngineDecodeBackend::Ort,
-            native_state_files: NativeStateFilePolicy::WhenSupported,
-            ..EngineConfig::default()
-        },
-    )?;
-    let owner = reference.create_session()?;
-    assert_eq!(
-        reference
-            .generate_in_session(owner, tokens(&[2, 4, 3], 1))?
-            .token_ids
-            .len(),
-        1
-    );
-    let mut output = Vec::new();
-    let error = reference
-        .write_workflow_session_state(owner, &mut output, Default::default())
-        .unwrap_err();
-    assert!(format!("{error:#}").contains("Native CPU"));
-    assert!(output.is_empty());
-    let mut input = std::io::Cursor::new([0u8; 56]);
-    assert!(
-        reference
-            .restore_workflow_session_state(owner, &mut input, Default::default())
-            .is_err()
-    );
-    assert_eq!(input.position(), 0);
     Ok(())
 }
 

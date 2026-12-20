@@ -161,7 +161,7 @@ impl Engine {
             .metadata
             .clone()
             .unwrap_or_default();
-        // The package's tokenizer stays owned by `PipelineModels`; text
+        // The package's tokenizer stays owned by `PipelineAssets`; text
         // tokenization for a workflow package is served from there rather than
         // duplicated into the decode core.
         Ok(Box::new(Engine {

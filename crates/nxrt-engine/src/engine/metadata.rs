@@ -246,7 +246,7 @@ fn metadata_mebibytes_to_bytes(key: &str, value: i64) -> anyhow::Result<u64> {
 /// selection, pin/priority, overlap, and prefetch require planner-level consumer
 /// APIs. The validated hints remain available through `Engine::metadata_hints`.
 pub(crate) fn apply_model_placement_hints(
-    options: &mut SessionOptions,
+    options: &mut LoadOptions,
     hints: &MetadataHints,
     options_are_programmatic: bool,
 ) -> anyhow::Result<()> {
@@ -283,18 +283,17 @@ pub(crate) fn apply_model_placement_hints(
     }
 
     let selection = match target {
-        MetadataDevice::Cpu => nxrt_ort::ep_selection("cpu"),
+        MetadataDevice::Cpu => nxrt_runtime_config::EpSelection::new("cpu"),
         MetadataDevice::Cuda(index) => {
-            let mut selection = nxrt_ort::ep_selection("cuda");
+            let mut selection = nxrt_runtime_config::EpSelection::new("cuda");
             selection
                 .options
                 .insert("device_id".to_string(), index.to_string());
             selection
         }
     };
-    let selected = SessionOptions::with_execution_provider(selection);
+    let selected = LoadOptions::with_execution_provider(selection);
     options.execution_providers = selected.execution_providers;
-    options.auto_selected = false;
     Ok(())
 }
 
@@ -352,7 +351,7 @@ fn parse_metadata_device(value: &str) -> anyhow::Result<MetadataDevice> {
     )
 }
 
-fn session_options_match_device(options: &SessionOptions, target: MetadataDevice) -> bool {
+fn session_options_match_device(options: &LoadOptions, target: MetadataDevice) -> bool {
     options
         .execution_providers
         .iter()
@@ -370,7 +369,7 @@ fn session_options_match_device(options: &SessionOptions, target: MetadataDevice
         })
 }
 
-fn selected_session_device_name(options: &SessionOptions) -> String {
+fn selected_session_device_name(options: &LoadOptions) -> String {
     options
         .execution_providers
         .first()
@@ -457,7 +456,7 @@ pub(crate) fn ir_dtype_name(dtype: nxrt_ir::DataType) -> &'static str {
 /// Preserve explicit ORT graph settings and warn about known-unsafe opt-ins.
 #[cfg(test)]
 pub(crate) fn configure_ort_cuda_graph(
-    options: &mut SessionOptions,
+    options: &mut nxrt_ort::SessionOptions,
     model_path: &Path,
     limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<()> {
@@ -1495,7 +1494,7 @@ mod metadata_hint_tests {
             node_hint("attention", "onnx_runtime.device", "gpu:3"),
             node_hint("attention", "onnx_runtime.device.strength", "force"),
         ]);
-        let mut options = SessionOptions::default();
+        let mut options = LoadOptions::default();
 
         apply_model_placement_hints(&mut options, &hints, false)?;
 
@@ -1512,7 +1511,8 @@ mod metadata_hint_tests {
             node_hint("attention", "onnx_runtime.device", "gpu"),
             node_hint("attention", "onnx_runtime.device.strength", "force"),
         ]);
-        let mut options = SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cpu"));
+        let mut options =
+            LoadOptions::with_execution_provider(nxrt_runtime_config::EpSelection::new("cpu"));
 
         let error = apply_model_placement_hints(&mut options, &hints, true)
             .expect_err("forced mismatch must fail")
@@ -1527,7 +1527,8 @@ mod metadata_hint_tests {
     #[test]
     fn programmatic_device_overrides_model_preference() -> anyhow::Result<()> {
         let hints = MetadataHints::scan([node_hint("attention", "onnx_runtime.device", "gpu")]);
-        let mut options = SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cpu"));
+        let mut options =
+            LoadOptions::with_execution_provider(nxrt_runtime_config::EpSelection::new("cpu"));
 
         apply_model_placement_hints(&mut options, &hints, true)?;
 
@@ -1538,7 +1539,7 @@ mod metadata_hint_tests {
     #[test]
     fn unsupported_preferred_device_is_advisory() -> anyhow::Result<()> {
         let hints = MetadataHints::scan([node_hint("attention", "onnx_runtime.device", "npu")]);
-        let mut options = SessionOptions::default();
+        let mut options = LoadOptions::default();
 
         apply_model_placement_hints(&mut options, &hints, false)?;
 
@@ -1555,7 +1556,7 @@ mod metadata_hint_tests {
             node_hint("gpu_node", "onnx_runtime.device.strength", "force"),
         ]);
 
-        let error = apply_model_placement_hints(&mut SessionOptions::default(), &hints, false)
+        let error = apply_model_placement_hints(&mut LoadOptions::default(), &hints, false)
             .expect_err("heterogeneous force must fail")
             .to_string();
 

@@ -135,7 +135,7 @@ and `MaskedBlockLayout` in place of `DFlashBlockLayout`.
 The Engine no longer scans ONNX nodes to select a backend. Remove `--backend` from CLI commands and `backend` from server presets.
 The CLI ignores `ONNX_GENAI_BACKEND`. Select hardware with `--device`.
 The server wheel no longer ships ORT extras or discovers reference libraries.
-Use `cargo test -p nxrt-engine --test native_workflow_parity` with an ORT
+Use `cargo test -p nxrt-engine --lib native_workflow_parity::` with an ORT
 installation for explicit differential testing during migration.
 
 ### Parallel service workers
@@ -300,3 +300,21 @@ The prerelease execution island diagnostics and the internal, unserialized
 workflow node have been removed. Use component invocations, publication
 timings and host staging counters from the running workflow. ORT reference
 tests execute the same component boundaries with independent sessions.
+
+### Production dependency boundary
+
+Use `Engine::from_dir` with `EngineConfig`. Select a device or a plugin
+through Native configuration. Existing Native configuration and reporting
+types retain their public spelling. The prerelease ORT enum choices,
+`Engine::from_dir_with_session_options`, the reference package wrapper
+`nxrt_ort::PipelineModels` and the Engine feature `ort-cuda` are gone.
+Use `nxrt_model_io::PipelineAssets` for inspection and independent
+`nxrt_ort::Session` instances in reference tests. Keep their environment
+alive until every session, including those shared by siblings, has dropped.
+
+Run `python3 .github/scripts/verify_native_dependencies.py` to check
+normal and build edges for the Rust facade, Engine, Serving, Server, CLI,
+Python and both C surfaces. The check covers default, minimal and CUDA
+feature resolution. Run the CPU plugin against stock ORT independently
+to verify ABI compatibility. A dependency check cannot establish that
+an accelerator executes a graph correctly.

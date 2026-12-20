@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Keep nxrt-ort exclusively in dev-dependencies. Load Native placement through nxrt-runtime-config. In differential fixtures keep the ORT environment alive through the final shared session drop.
 - Invoke declared workflow components directly and reserve source weights once. Leave graph fusion to EPs and ahead-of-time tooling.
 - Keep one Native decoder owner per engine. Use complete committed boundaries for named forks and checkpoint restore. Keep ORT page mirroring and reference state under cfg(test).
 - Bind indexed static-cache writes to the committed cursor and pass the valid post-write length separately. Never count these complete replacement tensors as paged KV.
@@ -29,7 +30,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - HTTP/CLI transport concerns or EP-internal kernel implementations.
 
 ## Dependency boundary
-- GenAI orchestration layer; coordinates GenAI policy crates (`metadata`, `model-io`, `kv`, `scheduler`, `preprocess`, `ort`) and `nxrt-session`. Keep `PreparedWorkflow` and execution pipelines format-free as legacy ingress is retired.
+- GenAI orchestration layer; coordinates GenAI policy crates (`metadata`, `model-io`, `kv`, `scheduler`, `preprocess`, `decode`) and `nxrt-session`. Keep `PreparedWorkflow` and execution pipelines format-free as legacy ingress is retired.
 
 ### Native KV exchange
 

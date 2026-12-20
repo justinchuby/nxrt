@@ -20,9 +20,9 @@ use nxrt_engine::{
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
 
-#[path = "common/chained.rs"]
+#[path = "../tests/common/chained.rs"]
 mod chained;
-#[path = "common/hermetic_workflows.rs"]
+#[path = "../tests/common/hermetic_workflows.rs"]
 mod hermetic_workflows;
 
 // ── package + fixture helpers ────────────────────────────────────────────────

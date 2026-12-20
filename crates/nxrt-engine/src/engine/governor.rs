@@ -9,7 +9,7 @@ use crate::memory_authority::{
 
 pub(crate) fn resolve_native_decode_device(
     configured: Option<crate::native_decode::NativeDecodeDevice>,
-    session_options: &SessionOptions,
+    session_options: &LoadOptions,
 ) -> anyhow::Result<crate::native_decode::NativeDecodeDevice> {
     use crate::native_decode::NativeDecodeDevice;
 
@@ -1825,7 +1825,7 @@ mod tests {
     fn an_explicitly_requested_device_is_never_second_guessed() {
         use crate::native_decode::NativeDecodeDevice;
 
-        let options = SessionOptions::default();
+        let options = LoadOptions::default();
 
         assert_eq!(
             resolve_native_decode_device(Some(NativeDecodeDevice::Cpu), &options).unwrap(),
@@ -1859,7 +1859,7 @@ mod tests {
     fn an_undeclared_device_probes_for_an_accelerator_instead_of_assuming_the_cpu() {
         use crate::native_decode::NativeDecodeDevice;
 
-        let resolved = resolve_native_decode_device(None, &SessionOptions::default()).unwrap();
+        let resolved = resolve_native_decode_device(None, &LoadOptions::default()).unwrap();
 
         if nxrt_ep_cuda::CudaExecutionProvider::is_available(0) {
             assert_eq!(
