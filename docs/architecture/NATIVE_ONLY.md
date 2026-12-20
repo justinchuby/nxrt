@@ -179,3 +179,16 @@ The sampler accepts contiguous device logits and returns token IDs. The
 producer retains the buffer until the synchronous read completes. Native
 plugin decode can continue to dispatch SampleLogits to its selected EP.
 The reference benchmark enables the captured ORT CUDA path separately.
+
+### Priority scheduling
+
+The Native priority driver uses the same committed token boundary as streaming.
+It suspends the workflow cursor with its sampler and processors. Switching
+conversations retains the physical decoder state under the Host memory
+governor. Resumption requires the exact retained boundary. The paged ORT
+reference counts hot-page evictions separately. A Native owner switch does
+not increment those counters.
+
+A speculative block, auxiliary workflow or request with bound adapters runs
+as one admitted request. If a peer fails, scheduler reservations are cancelled
+and already committed Native prefixes remain part of their conversations.

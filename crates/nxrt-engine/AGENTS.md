@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Suspend Native priority work only at committed token boundaries. Keep RNG, processors and the pending token with the cursor. Scheduler decisions belong in nxrt-scheduler.
 - Enable cuda-workflow for dynamic CUDA transfers and logits reduction. Keep reference allocator selection separate from native-cuda.
 - Pass admitted directories and caller limits to nxrt-model-io for workflow inspection. Keep execution resources separate from package data.
 - Engine configuration is explicit. Never reopen a graph or read an environment variable to infer a decoder backend.

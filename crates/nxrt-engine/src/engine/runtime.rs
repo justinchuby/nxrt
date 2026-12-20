@@ -2569,6 +2569,7 @@ impl Engine {
             let session_id = self.default_native_session()?;
             return self.generate_native_in_session_with_callbacks(
                 NativeSessionTarget::CachedRequest(session_id),
+                Priority::Normal,
                 request,
                 None,
                 tool_call_policy,
@@ -2794,11 +2795,9 @@ impl Engine {
             );
         }
         if self.decode_backend == EngineDecodeBackend::Native {
-            if priority != Priority::Normal {
-                anyhow::bail!("native backend does not support prioritized session generation");
-            }
             return self.generate_native_in_session_with_callbacks(
                 NativeSessionTarget::Conversation(session_id),
+                priority,
                 request,
                 custom_sampler,
                 tool_call_policy,
@@ -3060,9 +3059,8 @@ impl Engine {
 
     /// Drive a set of already-arrived prioritized requests to completion.
     ///
-    /// This is the Phase 3 engine-facing scheduler drive API. It runs one
-    /// sequence at a time for now, but honors priority ordering and scheduler
-    /// preemption decisions while preserving session decode state and KV in place.
+    /// The scheduler orders requests and owns their KV byte reservations.
+    /// Eligible Native cursors yield after committing each generated token.
     pub fn drive_prioritized_requests(
         &mut self,
         requests: Vec<PrioritizedGenerateRequest>,
@@ -3079,15 +3077,16 @@ impl Engine {
 
     /// Drive prioritized requests that arrive after specific generated-token steps.
     ///
-    /// This lets async server code drain newly-arrived requests between scheduler
-    /// iterations. Preemption is swap-style: active `EngineSession` state, ORT past
-    /// tensors, and mirrored paged KV stay owned by the engine and are resumed
-    /// without recomputation.
+    /// Native retains a suspended response's sampler, processors and physical
+    /// state. Atomic workflows finish before the next arrival is considered.
+    /// On failure, committed token prefixes remain in their conversations.
     pub fn drive_prioritized_arrivals(
         &mut self,
         mut arrivals: Vec<ScheduledGenerateArrival>,
     ) -> anyhow::Result<Vec<PrioritizedGenerateResult>> {
-        self.require_ort_backend("prioritized request scheduling")?;
+        if self.decode_backend == EngineDecodeBackend::Native {
+            return self.drive_native_arrivals(arrivals);
+        }
         arrivals.sort_by_key(|arrival| arrival.arrival_step);
         let total_requests = arrivals.len();
         let mut next_arrival = 0;

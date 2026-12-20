@@ -521,6 +521,7 @@ impl Engine {
     pub(super) fn generate_native_in_session_with_callbacks(
         &mut self,
         target: NativeSessionTarget,
+        priority: Priority,
         mut request: GenerateRequest,
         custom_sampler: Option<Box<dyn Sampler>>,
         tool_call_policy: ToolCallPolicy,
@@ -532,6 +533,7 @@ impl Engine {
         self.with_native_parameter_bindings(bindings, |engine| {
             engine.generate_native_in_session_with_callbacks_with_bound_adapters(
                 target,
+                priority,
                 request,
                 custom_sampler,
                 tool_call_policy,
@@ -546,6 +548,7 @@ impl Engine {
     fn generate_native_in_session_with_callbacks_with_bound_adapters(
         &mut self,
         target: NativeSessionTarget,
+        priority: Priority,
         request: GenerateRequest,
         custom_sampler: Option<Box<dyn Sampler>>,
         tool_call_policy: ToolCallPolicy,
@@ -699,14 +702,8 @@ impl Engine {
                 .validate_mode(explicit_mode, trunk_supports_mtp, trunk_supports_dflash2)?;
         }
         let next_version = self.next_native_commit_version(session_id)?;
-        let scheduled = self.admit_generate_request_with_scheduler(
-            session_id,
-            prompt_tokens.len(),
-            options.max_new_tokens,
-            Priority::Normal,
-        )?;
-        let budget_cap = scheduled.budget_cap.map(generation_budget_cap);
-        options.max_new_tokens = scheduled.max_tokens;
+        let budget_cap =
+            self.admit_native_generation(session_id, prompt_tokens.len(), &mut options, priority)?;
         let mut staged_output =
             CommitOnlyTokenStager::new(native_output_stage_limit(options.max_new_tokens));
         let force_fresh_prefill = matches!(

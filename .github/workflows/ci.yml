@@ -863,6 +863,8 @@ jobs:
           cargo test --locked $packages -- --test-threads=1
           cargo test --locked -p nxrt-serving --lib -- --ignored --exact model_hub::package::tests::ort_reference_package_lifecycle | tee ort-package.log
           grep -F '1 passed; 0 failed' ort-package.log
+          cargo test --locked -p nxrt-engine --test priority_preemption -- --ignored --exact ort_preemption_evicts_kv_and_preserves_output | tee ort-priority.log
+          grep -F "1 passed; 0 failed" ort-priority.log
 
       # Validate the native plugin cdylib on this platform.
       - name: Build the native CPU plugin cdylib
