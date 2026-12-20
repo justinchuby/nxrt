@@ -3379,7 +3379,7 @@ fn compile_graph(
                 .get(&id)
                 .or_else(|| flat_cache_layouts.get(&id))
                 .copied()
-                .or_else(|| pointwise_filter_port(graph, id))
+                .or_else(|| conv_matrix_port(graph, id))
             {
                 Some(descriptor) => descriptor,
                 None => tensor(graph, id)?,
@@ -7761,26 +7761,52 @@ fn aligned_wire(shape: &[usize], output: &[usize]) -> Option<[i32; 4]> {
     crate::bhwc(&kept)
 }
 
-// Conv1d consumes a one-tap filter as a matrix. Preserve its contiguous
-// word order at the input port instead of padding every scalar to a quad
-// and immediately reshaping it. Other consumers must see the logical rank.
-fn pointwise_filter_port(graph: &Graph, id: ValueId) -> Option<Tensor> {
+// A matrix product consumes one contiguous filter row per leading channel.
+// Collapse the other axes before packing, so short tap axes do not each
+// require a padded slice. Keep direct shaders on their original layout.
+fn conv_matrix_port(graph: &Graph, id: ValueId) -> Option<Tensor> {
     let [(consumer, 1)] = graph.uses(id)[..] else {
         return None;
     };
     let node = graph.node(consumer);
-    if node.op_type != "Conv"
-        || !node.is_default_domain()
-        || graph.value(id).dtype() != DataType::Float32
-        || graph.outputs().contains(&id)
-    {
+    if !is_graph_conv_or_transpose(graph, node) || graph.outputs().contains(&id) {
         return None;
     }
-    let [rows, columns, 1] = *logical_shape(graph, id).ok()?.as_slice() else {
+    let shape = logical_shape(graph, id).ok()?;
+    let (&rows, tail) = shape.split_first()?;
+    let columns = nxrt_ir::checked_numel(tail)?;
+    if columns == *tail.last()? {
         return None;
-    };
-    if columns <= 1 {
-        return None;
+    }
+    let input = logical_shape(graph, node.inputs()[0]?).ok()?;
+    let batch = *input.first()?;
+    if node.op_type == "ConvTranspose" {
+        // Batched 1D and all 2D transposes use patch matrices. Single-image
+        // 1D has a bounded intermediate and may instead read individual taps.
+        if let [1, _, width] = input.as_slice()
+            && !transpose_columns_fit(columns, *width)
+        {
+            return None;
+        }
+    } else {
+        let all = |name: &str, value| {
+            node.attr(name)
+                .and_then(|a| a.as_ints())
+                .is_none_or(|v| v.iter().all(|&n| n == value))
+        };
+        if batch != 1
+            || !all("pads", 0)
+            || node.attr("group").and_then(|a| a.as_int()).unwrap_or(1) != 1
+        {
+            return None;
+        }
+        if shape.len() == 3 {
+            if columns > MAX_IM2COL_WIDTH && (tail[1] != 1 || !all("strides", 1)) {
+                return None;
+            }
+        } else if !tail[1..].iter().all(|&d| d == 1) || !all("strides", 1) {
+            return None;
+        }
     }
     Tensor::new(crate::bhwc(&[rows, columns])?, Scalar::F32).ok()
 }
@@ -12785,6 +12811,12 @@ MAIN_FUNCTION($0) {{
     Ok(res[0].clone())
 }
 
+const MAX_IM2COL_WIDTH: usize = 16_000_000 / 64;
+
+fn transpose_columns_fit(columns: usize, width: usize) -> bool {
+    columns.checked_mul(width).is_some_and(|n| n <= 16_000_000)
+}
+
 fn emit_graph_conv1d_or_transpose(
     graph: &Graph,
     builder: &mut Builder,
@@ -12850,7 +12882,7 @@ fn emit_graph_conv1d_or_transpose(
         if batch == 1
             && dw == 1
             && let Some(oc_kw) = oc.checked_mul(kw)
-            && oc_kw.checked_mul(iw).is_some_and(|n| n <= 16_000_000)
+            && transpose_columns_fit(oc_kw, iw)
         {
             // Fast GEMM + col2im path (covers all Oobleck/HiFi-GAN upsample layers).
             let w_flat = builder.reshape(w, [1, 1, ic as i32, oc_kw as i32])?;
@@ -13006,7 +13038,7 @@ MAIN_FUNCTION($0) {{
         && (no_pad_taps || weights_finite_const)
         && let Some(ic_kw) = ic.checked_mul(kw)
         && ic_kw > 0
-        && ic_kw <= 16_000_000 / 64
+        && ic_kw <= MAX_IM2COL_WIDTH
     {
         let w_mat = builder.reshape(w, [1, 1, oc as i32, ic_kw as i32])?;
         let emit_im2col_chunk = |builder: &mut Builder,
@@ -16015,7 +16047,9 @@ fn metal_channel_statistics_reduce_only_the_spatial_suffix() -> anyhow::Result<(
 fn metal_batched_convolution_preserves_tiles_and_tails() -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, static_shape};
     for (batch, channels, taps, stride) in [
-        (1usize, 3, 3, 1),
+        (1usize, 3, 1, 1),
+        (2, 5, 1, 1),
+        (1, 3, 3, 1),
         (2, 3, 3, 1),
         (2, 33, 2, 1),
         (1, 35, 3, 2),
@@ -16043,6 +16077,7 @@ fn metal_batched_convolution_preserves_tiles_and_tails() -> anyhow::Result<()> {
         conv.attributes
             .insert("strides".into(), Attribute::Ints(vec![1, stride as i64]));
         g.insert_node(conv);
+        assert_eq!(conv_matrix_port(&g, w).is_some(), taps == 1 && batch == 1);
         let data = [
             (0..batch * channels * 70)
                 .map(|i| (i % 19) as f32)
@@ -16147,7 +16182,7 @@ fn metal_outer_product_sum_square_reciprocal() -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-fn pointwise_filter_graph(batch: usize, channels: usize, taps: usize) -> Graph {
+fn conv1d_filter_graph(batch: usize, channels: usize, taps: usize) -> Graph {
     use nxrt_ir::static_shape;
     let mut g = Graph::new();
     g.set_opset_import("", 29);
@@ -16169,49 +16204,83 @@ fn pointwise_filter_graph(batch: usize, channels: usize, taps: usize) -> Graph {
 }
 
 #[test]
-fn pointwise_filter_layout_requires_private_one_tap_weights() {
-    let mut g = pointwise_filter_graph(1, 5, 1);
+fn conv_matrix_layout_requires_private_filter_rows() {
+    let mut g = conv1d_filter_graph(1, 5, 1);
     let w = g.inputs()[1];
-    let port = pointwise_filter_port(&g, w).unwrap();
+    let port = conv_matrix_port(&g, w).unwrap();
     assert_eq!(port.shape(), [1, 1, 3, 5]);
     assert_eq!(port.bytes, tensor(&g, w).unwrap().bytes);
-    assert!(pointwise_filter_port(&g, g.inputs()[0]).is_none());
+    assert!(conv_matrix_port(&g, g.inputs()[0]).is_none());
     let y = g.outputs()[0];
     g.set_outputs(vec![y, w]);
-    assert!(pointwise_filter_port(&g, w).is_none());
+    assert!(conv_matrix_port(&g, w).is_none());
     g.set_outputs(vec![y]);
     let alias = g.create_value(DataType::Float32, nxrt_ir::static_shape([3, 5, 1]));
     g.insert_node(Node::new(NodeId(0), "Identity", vec![Some(w)], vec![alias]));
-    assert!(pointwise_filter_port(&g, w).is_none());
+    assert!(conv_matrix_port(&g, w).is_none());
+    let multi = conv1d_filter_graph(1, 5, 3);
+    assert_eq!(
+        conv_matrix_port(&multi, multi.inputs()[1]).unwrap().shape(),
+        [1, 1, 3, 15]
+    );
     for g in [
-        pointwise_filter_graph(1, 5, 3),
-        pointwise_filter_graph(1, 1, 1),
+        conv1d_filter_graph(1, 1, 3),
+        conv1d_filter_graph(1, 1, 1),
+        conv1d_filter_graph(2, 5, 3),
     ] {
-        assert!(pointwise_filter_port(&g, g.inputs()[1]).is_none());
+        assert!(conv_matrix_port(&g, g.inputs()[1]).is_none());
     }
 }
 
 #[test]
 #[ignore = "requires the native Drift Metal backend"]
-fn metal_pointwise_filter_matrix_preserves_tails_and_batches() -> anyhow::Result<()> {
-    for (batch, channels) in [(1, 4), (1, 5), (2, 5)] {
-        let g = pointwise_filter_graph(batch, channels, 1);
+fn metal_conv_filter_matrix_preserves_tails_and_batches() -> anyhow::Result<()> {
+    for (batch, channels, taps) in [(1, 4, 1), (1, 5, 1), (2, 5, 1), (1, 5, 3), (2, 3, 2)] {
+        let g = conv1d_filter_graph(batch, channels, taps);
         let x: Vec<_> = (0..batch * channels * 7).map(|i| i as f32 - 11.).collect();
-        let w: Vec<_> = (0..3 * channels).map(|i| i as f32 - 4.).collect();
+        let w: Vec<_> = (0..3 * channels * taps).map(|i| i as f32 - 4.).collect();
         let actual = run_static_metal(&g, &[&x, &w])?;
         let mut expected = Vec::new();
         for b in 0..batch {
             for out in 0..3 {
-                for t in 0..7 {
-                    expected.push(
-                        (0..channels)
-                            .map(|c| x[(b * channels + c) * 7 + t] * w[out * channels + c])
-                            .sum::<f32>(),
-                    );
+                for t in 0..8 - taps {
+                    let mut sum = 0.;
+                    for c in 0..channels {
+                        for k in 0..taps {
+                            sum += x[(b * channels + c) * 7 + t + k]
+                                * w[(out * channels + c) * taps + k];
+                        }
+                    }
+                    expected.push(sum);
                 }
             }
         }
         assert_eq!(actual, expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_pointwise_volume_preserves_filter_channels() -> anyhow::Result<()> {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, w, y] = [[1, 3, 2, 3, 5], [2, 3, 1, 1, 1], [1, 2, 2, 3, 5]]
+        .map(|shape| g.create_value(DataType::Float32, nxrt_ir::static_shape(shape)));
+    g.set_inputs(vec![x, w]);
+    g.set_outputs(vec![y]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Conv",
+        vec![Some(x), Some(w)],
+        vec![y],
+    ));
+    assert_eq!(conv_matrix_port(&g, w).unwrap().shape(), [1, 1, 2, 3]);
+    let data: Vec<_> = (0..90).map(|i| i as f32).collect();
+    let actual = run_static_metal(&g, &[&data, &[1., 0., -1., 0., 2., 1.]])?;
+    assert_eq!(&actual[..30], &[-60.; 30]);
+    for (i, &v) in actual[30..].iter().enumerate() {
+        assert_eq!(v, 120. + 3. * i as f32);
     }
     Ok(())
 }
@@ -16266,6 +16335,7 @@ fn metal_batched_transpose_convolution_patches() -> anyhow::Result<()> {
     conv.attributes
         .insert("strides".into(), Attribute::Ints(vec![1, 2]));
     g.insert_node(conv);
+    assert_eq!(conv_matrix_port(&g, w).unwrap().shape(), [1, 1, 2, 18]);
     let x: Vec<_> = (0..24).map(|i| i as f32 - 5.).collect();
     let w: Vec<_> = (0..36).map(|i| (i % 7) as f32 - 3.).collect();
     let bias = [1., -1., 3.];
