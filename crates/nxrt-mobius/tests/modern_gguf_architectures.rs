@@ -242,6 +242,11 @@ fn build_and_run_prefill_decode(
         )
         .unwrap_or_else(|e| panic!("build {expected_arch} failed: {e}"));
 
+    if expected_arch == "llama4" {
+        let ops = built.graph.nodes();
+        assert!(ops.values().any(|node| node.op_type == "Log1p"));
+        assert!(!ops.values().any(|node| node.op_type == "Log"));
+    }
     assert_graph_hygiene(&built.graph, expected_name, expected_arch);
 
     let mut session = InferenceSession::builder()

@@ -3342,3 +3342,70 @@ fn advanced_indexing_broadcasts_only_missing_dimensions() {
         assert_eq!(out[1].to_vec_f32(), written);
     }
 }
+
+#[test]
+fn unique_inverse_only_restores_flattened_non_vectors() {
+    for (shape, axis, values_shape, inverse_shape, inverse) in [
+        (vec![4], None, vec![2], vec![4], vec![1, 0, 1, 0]),
+        (vec![2, 2], None, vec![2], vec![2, 2], vec![1, 0, 1, 0]),
+        (vec![2, 2], Some(-1), vec![2, 2], vec![2], vec![1, 0]),
+    ] {
+        let tensor = |name: &str| json!({"as_tensor":{"name":name}});
+        let mut args = vec![json!({"name":"self","arg":tensor("x"),"kind":1})];
+        let target = if let Some(dim) = axis {
+            args.push(json!({"name":"dim","arg":{"as_int":dim},"kind":1}));
+            "torch.ops.aten.unique_dim.default"
+        } else {
+            "torch.ops.aten._unique2.default"
+        };
+        for (name, value) in [
+            ("sorted", true),
+            ("return_inverse", true),
+            ("return_counts", false),
+        ] {
+            args.push(json!({"name":name,"arg":{"as_bool":value},"kind":1}));
+        }
+        let ep = wrap_ep(
+            json!({
+                "inputs":[tensor("x")], "outputs":[tensor("y"),tensor("inv")],
+                "nodes":[{"target":target,"inputs":args,"outputs":[tensor("y"),tensor("inv"),{"as_none":true}],
+                    "metadata":{},"name":"unique"}],
+                "tensor_values":{"x":dense_meta(5,&shape),"y":dense_meta(5,&values_shape),"inv":dense_meta(5,&inverse_shape)},
+                "sym_int_values":{}, "sym_bool_values":{}
+            }),
+            json!({
+                "input_specs":[{"user_input":{"arg":tensor("x")}}],
+                "output_specs":(["y","inv"].map(|n| json!({"user_output":{"arg":tensor(n)}})))
+            }),
+            Some(vec!["x"]),
+        );
+        let mut b = Pt2FixtureBuilder::new("package/");
+        b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
+        let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+        let nodes = imported.graph.nodes();
+        assert!(nodes.values().any(|n| n.op_type == "Unique"));
+        if axis.is_some() || shape.len() == 1 {
+            assert_eq!(nodes.len(), 1);
+        }
+        let mut session = native_cpu_session(imported);
+        let dims: Vec<_> = shape.iter().map(|&n| n as usize).collect();
+        let x = Tensor::from_i64(&dims, &[2, 1, 2, 1]).unwrap();
+        let outs = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(
+            outs[1].shape,
+            inverse_shape
+                .iter()
+                .map(|&n| n as usize)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(outs[1].to_vec_i64(), inverse);
+        let repeated = Tensor::from_i64(&dims, &[7; 4]).unwrap();
+        let next = session.run(&[("x", &repeated)]).unwrap();
+        assert_eq!(
+            next[0].shape,
+            if axis.is_some() { vec![2, 1] } else { vec![1] }
+        );
+        assert_eq!(next[1].to_vec_i64(), vec![0; inverse.len()]);
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[1].to_vec_i64(), inverse);
+    }
+}
