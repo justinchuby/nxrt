@@ -1134,7 +1134,10 @@ def export_lm(snapshot: Path, out_dir: Path, *, drafter: Path | None = None, max
             value = table[name]
             return safetensor_export.external_tensor(name, value if rows is None else value[rows])
 
-        ace_music_dspark.export_graphs(out_dir, config, taps, music_ids, max_pos, tensor)
+        ace_music_dspark.export_graphs(
+            out_dir, config, taps, music_ids, max_pos, tensor,
+            sample=ace_music_generation.proposal_sampler(music_ids.start, music_ids.stop - music_ids.start),
+        )
         ace_music_generation.write_verify_policy(out_dir, music_ids.start)
 
     start = 0
@@ -1437,7 +1440,10 @@ def _convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None,
     if want("lm"):
         export_lm(snapshot, out_dir, max_pos=lm_positions, drafter=drafter)
     if want("metadata"):
-        write_real_metadata(out_dir, snapshot, **plan)
+        depth = None
+        if drafter is not None:
+            depth = json.loads((snapshot / "lm/loop/config.json").read_text())["depth"]
+        write_real_metadata(out_dir, snapshot, draft_depth=depth, **plan)
 
 
 def main() -> None:

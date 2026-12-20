@@ -48,7 +48,8 @@ class CodePolicyTest(FloatWorkflowTest):
                         "logits": scores, "codes": codes, "index": np.array([start], np.int64),
                         "draws": draws, "proposals": draft,
                     })
-                    token, updated, cursor, count, rejected, done = result
+                    token, updated, cursor, count, rejected, done, active = result
+                    self.assertEqual(active.item(), keep != length)
                     self.assertEqual(token.item(), expected[keep - 1][0])
                     np.testing.assert_array_equal(updated, expected[keep - 1][1])
                     self.assertEqual((cursor.item(), count.item(), rejected.item(), done.item()),
@@ -649,6 +650,51 @@ class DraftGraphTest(FloatWorkflowTest):
             with self.assertRaisesRegex(ValueError, "target_layer_ids"):
                 target_taps(spec, [2, 2, 2], 1)
 
+    def test_speculative_visits_commit_after_decision_with_independent_state(self):
+        from unittest.mock import patch
+        import ace_music_speculative as spec
+
+        def component(directory, name):
+            def ports(inputs, outputs):
+                cache = ("float32", [1, 1, "past", 2])
+                return spec.audio._component(name, {k: cache for k in inputs}, {k: cache for k in outputs})
+
+            if name.startswith("commit_"):
+                return ports(["present_key", "rejected"], ["past_key"])
+            fixed = {
+                "token_policy": (["logits", "codes", "draws", "index"], ["updated", "token", "accepted_len", "active"]),
+                "verify_policy": (["proposals", "logits"], ["rejected", "accepted_len", "updated", "cursor", "token", "active"]),
+                "prefix_positions": (["prefix"], ["positions"]),
+                "draft_append": (["positions", "recurrent.1.hidden"], ["key.0"]),
+                "draft_propose": (["past.key.0", "anchor"], ["input_ids", "proposals"]),
+                "draft_extend": (["past.key.0", "accepted_len", "recurrent.1.hidden"], ["key.0"]),
+            }
+            if name in fixed:
+                return ports(*fixed[name])
+            args, results = {
+                "prelude": (["input_ids"], ["hidden", "init_state"]),
+                "recurrent_block": (["prelude_write", "state_in"], ["hidden"]),
+                "coda": (["hidden"], ["logits"]),
+            }[name.split("_", 1)[1]]
+            return ports([*args, "past_key"], [*results, "present_key"])
+
+        root = {"inputs": {}, "outputs": {"audio": {}}, "state": {}, "components": {}, "steps": [{}, {}]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(spec, "_component", component):
+            graph = spec.workflow(Path(tmp), root, 2)
+        loop = graph["steps"][-1]
+        next_values = {item["cell"]: item["next"] for item in loop["carried"]}
+        self.assertEqual(len(next_values), len(loop["carried"]))
+        for i in range(2):
+            key = f"cache.recurrent.{i}.past_key"
+            self.assertEqual(graph["state"][key]["initializer"], f"prefill.recurrent.{i}.present_key")
+            self.assertEqual(next_values[key], f"commit.recurrent.{i}.past_key")
+        available = {"draws", *graph["state"]}
+        for step in loop["steps"]:
+            self.assertTrue(set(step["inputs"].values()) <= available, step)
+            available.update(step["outputs"].values())
+        self.assertEqual(loop["steps"][-1]["inputs"]["accepted_len"], "decision.accepted_len")
+        self.assertEqual(loop["steps"][-1]["inputs"]["recurrent.1.hidden"], "verify.recurrent.1.hidden")
+
     def test_parallel_block_matches_dense_reference(self):
         import ace_music_dspark as draft
         import onnx_ir as ir
@@ -690,7 +736,11 @@ class DraftGraphTest(FloatWorkflowTest):
 
         with tempfile.TemporaryDirectory() as directory:
             taps = [("prelude", 0, "tap.0"), ("recurrent", 1, "hidden")]
-            draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor)
+            def greedy(op, row, codes, index, draws):
+                local = op.Reshape(op.ArgMax(row, axis=-1, keepdims=0), [1])
+                return op.Unsqueeze(op.Add(local, [4]), [0]), op.ScatterElements(codes, index, local)
+
+            draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor, sample=greedy)
 
             def run(name, **inputs):
                 return ReferenceEvaluator(str(Path(directory) / f"draft_{name}.onnx")).run(None, inputs)
@@ -724,11 +774,32 @@ class DraftGraphTest(FloatWorkflowTest):
             expected = norm(hidden, "norm") @ w["lm_head"][4:9].T
             np.testing.assert_allclose(base, expected, atol=3e-6)
             previous = ids[:, :1]
+            sequence = [previous[0, 0]]
             for i in range(3):
                 scores, = run("condition", previous=previous, base=base[:, i:i+1])
                 bias = w["markov_head.markov_w1"][previous] @ w["markov_head.markov_w2"][4:9].T
                 np.testing.assert_allclose(scores, expected[:, i:i+1] + bias, atol=3e-6)
                 previous = scores.argmax(axis=-1) + 4
+                sequence.append(previous[0, 0])
+
+            history = {"past.key.0": k[:1], "past.value.0": v[:1]}
+            for frames in (2, 3, 5):
+                proposed, verify = run(
+                    "propose", **history, anchor=ids[:1, :1], index=np.array([1], np.int64),
+                    codes=np.zeros(frames, np.int64), draws=np.zeros(frames, np.float32),
+                )
+                np.testing.assert_array_equal(proposed, sequence[1:frames-1])
+                np.testing.assert_array_equal(verify, [sequence[:frames-1]])
+
+            for count in (1, 2):
+                extended = run("extend", accepted_len=np.array([count], np.int64), **history, **{
+                    "prelude.0.tap.0": features[:1, :, :4], "recurrent.1.hidden": features[:1, :, 4:]
+                })
+                delta = run("append", positions=positions[:1, :count], **{
+                    "prelude.0.tap.0": features[:1, :count, :4], "recurrent.1.hidden": features[:1, :count, 4:]
+                })
+                for old, accepted, actual in zip((k, v), delta, extended, strict=True):
+                    np.testing.assert_allclose(actual, np.concatenate([old[:1], accepted], axis=2), atol=2e-6)
 
 
 class PrefixCommitTest(FloatWorkflowTest):

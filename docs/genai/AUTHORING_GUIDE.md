@@ -1057,8 +1057,19 @@ selects a bonus sample. That sample becomes the next anchor.
 to `commit_*` to recover its next inputs without replay. On full acceptance
 the ordinary present outputs already describe the committed state. Keep
 separate state for every visit to a shared block. Limit draft feature
-updates to the accepted prefix. These graphs are opt-in artifacts and
-export alone does not enable speculative HTTP generation.
+updates to the accepted prefix.
+
+**Buffered HTTP generation.** With the audio components already present,
+use `--only lm metadata --drafter /path/to/drafter` to publish a
+`dspark` variant alongside `generate` and `stream`. Set
+`"package_variant": "dspark"` on the server model entry for
+`/v1/audio/speech`. This variant handles one sequence per invocation and
+renders after the score is complete. It keeps each visit’s state separate
+and shares the underlying target weights. The default variant stays
+unchanged. Matched draws can yield low acceptance when candidate ranks
+differ, and batched low-precision verification can change individual
+samples. Measure acceptance and latency on the intended provider before
+deployment.
 
 **Example: ACE-Music V1 Flash DSpark settings.** The top-level entry below
 shows a subset of the optional settings for a drafter that works with the

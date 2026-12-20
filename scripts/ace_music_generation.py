@@ -165,7 +165,7 @@ def write_verify_policy(out_dir, first_music):
         )
         token = op.Unsqueeze(op.Add(op.Gather(selected, boundary), [first_music]), [0])
         cursor = op.Add(index, keep)
-        return token, updated, cursor, keep, op.Sub(rows, keep), op.Equal(cursor, op.Shape(codes))
+        return token, updated, cursor, keep, op.Sub(rows, keep), op.Equal(cursor, op.Shape(codes)), op.Less(cursor, op.Shape(codes))
 
     audio._save_helper(out_dir, "verify_policy", decide, {
         "logits": (audio.F, [1, "sequence", CODE_COUNT]),
@@ -173,11 +173,11 @@ def write_verify_policy(out_dir, first_music):
         "draws": (audio.F, ["frames"]), "proposals": (audio.I, ["draft"]),
     }, {
         "token": (audio.I, [1, 1]), "updated": audio.IDS, "cursor": audio.COUNT,
-        "accepted_len": audio.COUNT, "rejected": audio.COUNT, "done": (audio.B, [1]),
+        "accepted_len": audio.COUNT, "rejected": audio.COUNT, "done": (audio.B, [1]), "active": (audio.B, [1]),
     })
 
 
-def _sample(first_music, width):
+def proposal_sampler(first_music, width):
     def build(op, logits, codes, index, draws):
         scores = op.Reshape(logits, [-1])
         if width != CODE_COUNT:
@@ -194,6 +194,17 @@ def _sample(first_music, width):
         return (
             op.Unsqueeze(op.Add(selected, [first_music]), [0]),
             op.ScatterElements(codes, index, selected),
+        )
+
+    return build
+
+
+def _sample(first_music, width):
+    draw = proposal_sampler(first_music, width)
+
+    def build(op, logits, codes, index, draws):
+        return (
+            *draw(op, logits, codes, index, draws),
             op.Less(op.Add(index, [1]), op.Shape(codes)),
             op.Equal(op.Add(index, [1]), op.Shape(codes)),
             op.Identity([1]),
@@ -271,6 +282,7 @@ def write_package(
     stream_prevent_clipping=False,
     cache_encoders=False,
     group_denoising=False,
+    draft_depth=None,
 ):
     if not 0 <= seed < 2**64:
         raise ValueError("use an unsigned 64-bit seed for music sampling")
@@ -387,6 +399,7 @@ def write_package(
         stream_startup_hops=stream_startup_hops,
         stream_prevent_clipping=stream_prevent_clipping,
         cache_encoders=cache_encoders,
+        draft_depth=draft_depth,
     )
 
 
@@ -539,6 +552,7 @@ def _publish_variants(
     stream_startup_hops=0,
     stream_prevent_clipping=False,
     cache_encoders=False,
+    draft_depth=None,
 ):
     """Keep one copy of every model graph and vary only the orchestration."""
     root = package["pipeline"]["workflow"]
@@ -664,20 +678,32 @@ def _publish_variants(
     }
     (out_dir / artifact).write_text(json.dumps(processor, indent=2), encoding="utf-8")
     variants = {}
-    for name, workflow, entry in (
+    entries = [
         ("generate", root, "lm_prelude"),
         ("codes", codes, "lm_prelude"),
         ("render", render, "dit_step"),
         ("stream", stream, "lm_prelude"),
         ("continue_codes", _continuation(out_dir, codes), "lm_prelude"),
-    ):
+    ]
+    if draft_depth is not None:
+        if __package__:
+            from . import ace_music_speculative
+        else:
+            import ace_music_speculative
+        speculative = ace_music_speculative.workflow(out_dir, root, draft_depth)
+        entries.append(("dspark", speculative, "prefill_prelude"))
+        for key, component in speculative["components"].items():
+            if key.startswith(("prefill_", "verify_", "draft_")):
+                learned.add(key)
+                ranges[key] = _weight_ranges(out_dir / component["implementation"]["artifact"])
+    for name, workflow, entry in entries:
         filename = "inference_metadata.yaml" if name == "generate" else f"{name}.yaml"
         doc = (
             package
             if name == "generate"
             else {**package, "pipeline": {"workflow": workflow}}
         )
-        if name in ("generate", "stream"):
+        if name in ("generate", "stream", "dspark"):
             adapter = {
                 "implementation": {
                     "kind": "adapter",
@@ -772,7 +798,7 @@ def _publish_variants(
             "variant_directory": ".",
             "executor_info": {
                 "nxrt": {
-                    "model_file": components[entry]["implementation"]["artifact"],
+                    "model_file": workflow["components"][entry]["implementation"]["artifact"],
                     "inference_metadata": filename,
                 }
             },
