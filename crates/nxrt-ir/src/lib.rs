@@ -47,6 +47,7 @@
 #![forbid(unsafe_code)]
 
 pub mod affine_gather;
+pub mod affine_projection;
 pub mod ai_ggml;
 mod arena;
 pub mod attention_vjp;
