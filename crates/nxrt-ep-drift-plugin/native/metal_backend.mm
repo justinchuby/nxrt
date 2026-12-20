@@ -309,6 +309,33 @@ struct MetalDevice {
     return batch_copy;
   }
 
+  std::once_flag plane_pack_once;
+  id<MTLComputePipelineState> plane_pack = nil;
+
+  id<MTLComputePipelineState> PlanePackPipeline() {
+    std::call_once(plane_pack_once, [&] {
+      // Keep the general scalar/vector and batched shaders unchanged. Only
+      // build this pipeline for graphs with a dense single-channel input.
+      constexpr const char *source = R"(
+#include <metal_stdlib>
+using namespace metal;
+kernel void pack_plane(device const uint *input [[buffer(0)]],
+                       device uint4 *output [[buffer(1)]],
+                       constant uint &count [[buffer(2)]],
+                       uint index [[thread_position_in_grid]]) {
+  if (index < count) output[index] = uint4(input[index], 0, 0, 0);
+}
+)";
+      id<MTLLibrary> library =
+          [device newLibraryWithSource:[NSString stringWithUTF8String:source]
+                               options:nil error:nullptr];
+      id<MTLFunction> function = [library newFunctionWithName:@"pack_plane"];
+      if (function)
+        plane_pack = [device newComputePipelineStateWithFunction:function error:nullptr];
+    });
+    return plane_pack;
+  }
+
   id<MTLComputePipelineState> SharedCopyPipeline() {
     std::lock_guard<std::mutex> lock(shared_copy_mutex);
     if (shared_copy)
@@ -812,6 +839,29 @@ size_t EncodeSharedCopies(id<MTLCommandBuffer> commands, MetalDevice &device,
           start = end;
           continue;
         }
+      }
+    }
+    // Leave grouped transfers to the existing batching path. A dense plane
+    // has one aligned quad per logical word, including three padding lanes.
+    const auto &first = copies[start];
+    const auto &p = first.params;
+    if (end == start + 1 && p.pack && p.channels == 1 &&
+        uint64_t(p.width) * p.height == p.count / 4 &&
+        first.packed.offset % 16 == 0 && (p.width == 1 || p.width_stride == 4) &&
+        (p.height == 1 || p.height_stride == uint64_t(p.width) * 4)) {
+      if (auto plane = device.PlanePackPipeline()) {
+        const uint32_t count = p.count / 4;
+        const NSUInteger lanes = plane.threadExecutionWidth;
+        [encoder setComputePipelineState:plane];
+        [encoder setBuffer:first.logical->buffer offset:0 atIndex:0];
+        [encoder setBuffer:first.packed.handle offset:first.packed.offset atIndex:1];
+        [encoder setBytes:&count length:sizeof(count) atIndex:2];
+        [encoder dispatchThreadgroups:MTLSizeMake((count + lanes - 1) / lanes, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(lanes, 1, 1)];
+        serial_selected = false;
+        ++dispatches;
+        ++start;
+        continue;
       }
     }
     if (!serial)
