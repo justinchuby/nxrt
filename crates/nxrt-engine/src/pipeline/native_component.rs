@@ -2701,6 +2701,19 @@ impl NativeProposerGraph {
 }
 
 impl NativeComponentSet {
+    pub(super) fn invocation_sources(&mut self) -> anyhow::Result<NativeProgramSources> {
+        anyhow::ensure!(
+            matches!(self.reload.device, NativeDecodeDevice::Cpu)
+                && !self.has_semantic_execution_state()?,
+            "parallel invocation workers require Native Host components without persistent kernel state. Use --parallel 1"
+        );
+        anyhow::ensure!(
+            self.portable_identity.is_none(),
+            "portable session profiles require the Native CPU worker factory to preserve file identity"
+        );
+        self.prepare_program_sources(&self.components.keys().cloned().collect())
+    }
+
     pub(crate) fn prepare_program_sources(
         &self,
         names: &std::collections::BTreeSet<String>,
@@ -2772,15 +2785,15 @@ impl NativeProgramSources {
         Ok(())
     }
 
-    pub(crate) fn build(self) -> anyhow::Result<NativeComponentSet> {
+    pub(crate) fn build(&self) -> anyhow::Result<NativeComponentSet> {
         let mut sibling = NativeComponentSet::load(
             NativeComponentSources::BoundGraphs(&self.graphs, self.scope.as_ref()),
             &self.reload.device,
-            self.reload.cpu_resources,
+            self.reload.cpu_resources.clone(),
             None,
             &self.reload.limits,
         )?;
-        if let Some(scope) = self.scope {
+        if let Some(scope) = self.scope.clone() {
             sibling.bind_semantic_payload_scope(scope)?;
         }
         Ok(sibling)

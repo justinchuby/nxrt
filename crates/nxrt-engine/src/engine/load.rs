@@ -46,6 +46,43 @@ enum NativeCpuWorkerProfile {
     PortableWorkflow([u8; 32]),
 }
 
+/// Admitted workflow plan and immutable Host weights shared across explicit owners.
+pub struct InvocationWorkerFactory {
+    sources: crate::pipeline::InvocationSources,
+    governor: Arc<EngineResourceGovernor>,
+    context_limit: Option<std::num::NonZeroUsize>,
+}
+
+impl InvocationWorkerFactory {
+    /// Construct on the new owner thread before publishing the worker.
+    pub fn build_worker(&self) -> anyhow::Result<Engine> {
+        Engine::from_workflow(
+            self.sources.build()?,
+            Arc::clone(&self.governor),
+            self.context_limit,
+        )
+        .map(|engine| *engine)
+        .context("build independent workflow sessions from shared Native sources")
+    }
+}
+
+impl Engine {
+    /// Explicit owner counts only. Host placement may allocate private device resources.
+    pub fn invocation_worker_factory(&self) -> anyhow::Result<InvocationWorkerFactory> {
+        anyhow::ensure!(
+            !self.holds_decode_core()
+                && self._prepared_model.is_none()
+                && self.native_adapters.is_none(),
+            "shared invocation workers require a standalone interpreted workflow without adapters. Use the Native worker factory or --parallel 1"
+        );
+        Ok(InvocationWorkerFactory {
+            sources: self.workflow.invocation_sources()?,
+            governor: Arc::clone(&self.governor),
+            context_limit: self.context_limit,
+        })
+    }
+}
+
 impl NativeCpuEngineWorkerFactory {
     pub fn build_worker(&self) -> anyhow::Result<Engine> {
         let engine = match &self.prepared {

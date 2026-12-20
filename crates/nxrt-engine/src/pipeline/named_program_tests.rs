@@ -6,6 +6,35 @@ use crate::{
 };
 use std::sync::Arc;
 
+#[test]
+fn invocation_workers_share_loaded_weights_and_keep_private_sessions() -> anyhow::Result<()> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/onnx_genai_workflows/speech_wav");
+    let primary = Engine::from_dir(&path, crate::fixture_engine_config())?;
+    let factory = primary.invocation_worker_factory()?;
+    let sibling = factory.build_worker()?;
+    let original = primary
+        .workflow_runtime()
+        .backend
+        .native_components
+        .as_ref()
+        .unwrap();
+    let other = sibling
+        .workflow_runtime()
+        .backend
+        .native_components
+        .as_ref()
+        .unwrap();
+    assert!(!Rc::ptr_eq(original, other));
+    assert!(
+        original
+            .borrow()
+            .shares_program_weights(&other.borrow(), "vocoder")
+    );
+    assert!(Arc::ptr_eq(&primary.governor, &sibling.governor));
+    Ok(())
+}
+
 fn package() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -78,6 +107,14 @@ fn named_decision_and_generation_share_backbone_weights_but_not_rng_or_mutable_e
     let dir = package()?;
     let mut engine = Engine::from_dir(dir.path(), crate::fixture_engine_config())?;
     let mut control = Engine::from_dir(dir.path(), crate::fixture_engine_config())?;
+    let error = engine
+        .invocation_worker_factory()
+        .err()
+        .context("persistent RNG must stay on its owner")?;
+    assert!(
+        format!("{error:#}").contains("persistent kernel state"),
+        "{error:#}"
+    );
     let stateless = features(&mut engine)?;
     assert_eq!(
         stateless,

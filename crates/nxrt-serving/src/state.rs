@@ -1400,10 +1400,17 @@ fn build_pipeline_handle(
             // workflows can still hold the same isolated CPU decode core.
             // Consume the actual executor proof, and keep unsupported composed
             // profiles serial under Auto rather than guessing from metadata.
-            let factory =                 match engine.native_cpu_worker_factory(engine_model_dir, engine_config, authorities) {
+            let allow_invocation = matches!(
+                engine_config.kv_connector.backend,
+                nxrt_engine::KvConnectorBackend::Null
+            ) && engine_config.startup_lora.is_empty();
+            let factory = match engine.native_cpu_worker_factory(engine_model_dir, engine_config, authorities) {
                 Ok(factory) => crate::driver::OwnerEngineWorkerFactory::NativeCpu(Box::new(factory)),
                 Err(error) if (matches!(worker_policy, ParallelWorkerCount::Auto) || worker_policy.get() == 1) => crate::driver::OwnerEngineWorkerFactory::Serial { reason: format!("profile has no independent owner capability: {error:#}") },
-                Err(error) => return Err(error).context(format!("--parallel {} requires an independent owner capability for this workflow; use --parallel 1", worker_policy.get())),
+                Err(error) if !allow_invocation => return Err(error).context("parallel invocation workers require a null KV connector and no startup adapters. Use --parallel 1"),
+                Err(error) => crate::driver::OwnerEngineWorkerFactory::Invocation(Box::new(
+                    engine.invocation_worker_factory().with_context(|| format!("--parallel {} requires an independent owner capability for this workflow. Native profile admission failed ({error:#}). Use --parallel 1", worker_policy.get()))?
+                )),
             };
             Ok((engine, (), Arc::new(factory)))
         },
