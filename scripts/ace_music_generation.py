@@ -209,6 +209,7 @@ def write_package(
     steps=16,
     stream_first_frames=None,
     stream_chunk_frames=None,
+    stream_denoise_hops=1,
     stream_prevent_clipping=False,
     cache_encoders=False,
     group_denoising=False,
@@ -324,6 +325,7 @@ def write_package(
         decoder,
         stream_first_frames,
         stream_chunk_frames=stream_chunk_frames,
+        stream_denoise_hops=stream_denoise_hops,
         stream_prevent_clipping=stream_prevent_clipping,
         cache_encoders=cache_encoders,
     )
@@ -474,6 +476,7 @@ def _publish_variants(
     stream_first_frames=None,
     *,
     stream_chunk_frames=None,
+    stream_denoise_hops=1,
     stream_prevent_clipping=False,
     cache_encoders=False,
 ):
@@ -574,7 +577,8 @@ def _publish_variants(
     if stream_prevent_clipping:
         stream["outputs"]["audio"]["media"]["prevent_clipping"] = True
     audio.pipeline_windows(
-        stream, out_dir, decoder, stream_first_frames, stream_chunk=stream_chunk_frames
+        stream, out_dir, decoder, stream_first_frames,
+        stream_chunk=stream_chunk_frames, denoise_hops=stream_denoise_hops,
     )
     learned = set(audio.audio_models()) | {
         "lm_prelude",

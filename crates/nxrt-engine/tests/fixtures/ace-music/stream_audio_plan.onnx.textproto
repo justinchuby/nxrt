@@ -68,7 +68,7 @@ graph {
   }
   node {
     input: "v_Shape_0"
-    input: "const_1d_3"
+    input: "const_1d_5"
     output: "v_Sub_8"
     name: "Sub_node_8"
     op_type: "Sub"
@@ -89,14 +89,14 @@ graph {
   }
   node {
     input: "v_Max_9"
-    input: "const_1d_2"
+    input: "const_1d_6"
     output: "v_Add_11"
     name: "Add_node_11"
     op_type: "Add"
   }
   node {
     input: "v_Add_11"
-    input: "const_1d_3"
+    input: "const_1d_5"
     output: "v_Div_12"
     name: "Div_node_12"
     op_type: "Div"
@@ -145,19 +145,31 @@ graph {
     dims: 1
     data_type: 7
     name: "const_1d_2"
-    raw_data: "\005\000\000\000\000\000\000\000"
+    raw_data: "\013\000\000\000\000\000\000\000"
   }
   initializer {
     dims: 1
     data_type: 7
     name: "const_1d_3"
-    raw_data: "\006\000\000\000\000\000\000\000"
+    raw_data: "\014\000\000\000\000\000\000\000"
   }
   initializer {
     dims: 1
     data_type: 7
     name: "const_1d_4"
     raw_data: "\001\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_5"
+    raw_data: "\006\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_6"
+    raw_data: "\005\000\000\000\000\000\000\000"
   }
   input {
     name: "noise"
@@ -271,6 +283,32 @@ graph {
   }
   value_info {
     name: "const_1d_4"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_5"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_6"
     type {
       tensor_type {
         elem_type: 7

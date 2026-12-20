@@ -1410,6 +1410,8 @@ def main() -> None:
                         help="Streaming decoder window in latent frames (default decoder capacity)")
     parser.add_argument("--stream-first-frames", type=int,
                         help="First streaming decoder window in latent frames (default shortens the window by up to one overlap)")
+    parser.add_argument("--stream-denoise-hops", type=int, default=1,
+                        help="Codec hops per DiT pass after the first streaming window (default 1)")
     parser.add_argument("--stream-prevent-clipping", action="store_true",
                         help="Soft-limit streaming PCM16 peaks with one gain across channels per sample frame")
     parser.add_argument("--cache-encoders", action="store_true",
@@ -1426,13 +1428,14 @@ def main() -> None:
         parser.error("--group-denoising requires metadata export")
     if args.cache_encoders and args.only and "metadata" not in args.only:
         parser.error("--cache-encoders requires metadata export")
-    if args.stream_first_frames is not None or args.stream_chunk_frames is not None:
+    schedule = {
+        "--stream-first-frames": args.stream_first_frames is not None,
+        "--stream-chunk-frames": args.stream_chunk_frames is not None,
+        "--stream-denoise-hops": args.stream_denoise_hops != 1,
+    }
+    if any(schedule.values()):
         if args.only and "metadata" not in args.only:
-            option = (
-                "--stream-chunk-frames"
-                if args.stream_chunk_frames is not None
-                else "--stream-first-frames"
-            )
+            option = next(name for name, enabled in schedule.items() if enabled)
             parser.error(f"{option} requires metadata export")
         config = args.snapshot / "decoder/config.json"
         try:
@@ -1440,6 +1443,7 @@ def main() -> None:
                 json.loads(config.read_text()),
                 args.stream_first_frames,
                 args.stream_chunk_frames,
+                args.stream_denoise_hops,
             )
         except (OSError, ValueError) as exc:
             parser.error(f"Cannot plan streaming windows from {config}: {exc}")
@@ -1459,6 +1463,7 @@ def main() -> None:
         steps=args.steps,
         stream_first_frames=args.stream_first_frames,
         stream_chunk_frames=args.stream_chunk_frames,
+        stream_denoise_hops=args.stream_denoise_hops,
         stream_prevent_clipping=args.stream_prevent_clipping,
         cache_encoders=args.cache_encoders,
         group_denoising=args.group_denoising,

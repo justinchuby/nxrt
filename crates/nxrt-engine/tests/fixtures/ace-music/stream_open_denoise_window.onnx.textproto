@@ -177,7 +177,7 @@ graph {
     dims: 1
     data_type: 7
     name: "const_1d_0"
-    raw_data: "\006\000\000\000\000\000\000\000"
+    raw_data: "\014\000\000\000\000\000\000\000"
   }
   initializer {
     dims: 1
@@ -189,7 +189,7 @@ graph {
     dims: 1
     data_type: 7
     name: "const_1d_2"
-    raw_data: "\030\000\000\000\000\000\000\000"
+    raw_data: "\036\000\000\000\000\000\000\000"
   }
   initializer {
     dims: 1

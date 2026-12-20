@@ -1,5 +1,6 @@
 """Exercise both ACE-Music projection layouts without model weights."""
 
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -164,7 +165,7 @@ class PackageTest(FloatWorkflowTest):
                 np.testing.assert_array_equal(a, b[:64])
 
     def publish(
-        self, root, first=None, *, chunk=None, cache_encoders=False, protect=False
+        self, root, first=None, *, chunk=None, hops=1, cache_encoders=False, protect=False
     ):
         import yaml
         from ace_music_generation import _publish_variants
@@ -178,6 +179,7 @@ class PackageTest(FloatWorkflowTest):
         )
         import ace_music_audio_workflow as audio
 
+        audio.audio_helpers(root)
         for key in set(audio.audio_models()) | {
             "lm_prelude",
             "lm_recurrent_block",
@@ -195,6 +197,7 @@ class PackageTest(FloatWorkflowTest):
             {},
             first,
             stream_chunk_frames=chunk,
+            stream_denoise_hops=hops,
             stream_prevent_clipping=protect,
             cache_encoders=cache_encoders,
         )
@@ -229,15 +232,26 @@ class PackageTest(FloatWorkflowTest):
             with self.subTest(first=first, chunk=chunk):
                 self.check_stream_windows(first, chunk, expected)
 
-    def check_stream_windows(self, first, chunk, expected):
+    def test_denoise_releases_multiple_codec_hops_after_short_prefix(self):
+        import ace_music_audio_workflow as audio
+
+        for first, chunk, hops in [(48, 64, 2), (96, 128, 5), (128, 128, 7)]:
+            with self.subTest(first=first, chunk=chunk, hops=hops):
+                self.check_stream_windows(first, chunk, first, hops)
+        for hops in [0, -1, 8]:
+            with self.assertRaisesRegex(ValueError, f"stream-denoise-hops.*got {hops}"):
+                audio.stream_geometry({}, None, denoise_hops=hops)
+
+    def check_stream_windows(self, first, chunk, expected, hops=1):
         import json
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            self.publish(root, first, chunk=chunk)
+            self.publish(root, first, chunk=chunk, hops=hops)
             chunk = chunk or 128
             first = expected
             stride = chunk - 32
+            denoise_stride = stride * hops
             stream = json.loads((root / "stream.yaml").read_text())["pipeline"][
                 "workflow"
             ]
@@ -253,14 +267,15 @@ class PackageTest(FloatWorkflowTest):
                 full["steps"][-1]["steps"][0]["component"], "open_codec_window"
             )
             self.assertEqual(
-                stream["steps"][-1]["steps"][0]["component"], "stream_open_codec_window"
+                stream["steps"][-1]["steps"][0]["component"],
+                "open_codec_window" if first == chunk == 128 else "stream_open_codec_window",
             )
             for key, component in stream["components"].items():
                 self.assertEqual(full["components"][key], component)
             edges = stream["manifest"]["window_edges"]
             self.assertEqual(
                 [(e["first"], e["stride"]) for e in edges],
-                [(first + 16, stride), (first, stride)],
+                [(first + 16, denoise_stride), (first, stride)],
             )
 
             def graph(step):
@@ -281,6 +296,8 @@ class PackageTest(FloatWorkflowTest):
                 first + stride + 1,
                 first + stride + 16,
                 first + stride + 17,
+                first + denoise_stride + 16,
+                first + denoise_stride + 17,
                 1,
                 95,
                 96,
@@ -300,6 +317,9 @@ class PackageTest(FloatWorkflowTest):
                     ids = np.arange(size, dtype=np.int64)
                     song = np.broadcast_to(ids[:, None], (size, 128)).astype(np.float32)
                     _, windows, chunks = count.run(None, {"noise": song})
+                    self.assertEqual(
+                        windows.item(), 1 + math.ceil(max(0, size - first - 16) / denoise_stride)
+                    )
                     stable = 0
                     for i in range(windows.item()):
                         codes, _, _, rows, mask, _ = open_window.run(
@@ -313,7 +333,7 @@ class PackageTest(FloatWorkflowTest):
                         )
                         np.testing.assert_array_equal(codes, rows)
                         self.assertEqual(
-                            rows[-1] + 1, min(size, first + 16 + i * stride)
+                            rows[-1] + 1, min(size, first + 16 + i * denoise_stride)
                         )
                         self.assertEqual(rows[~mask[:, 0]][0], stable)
                         stable = size if rows[-1] + 1 == size else rows[-1] + 1 - 16
