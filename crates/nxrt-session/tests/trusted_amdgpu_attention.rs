@@ -204,6 +204,27 @@ enum FlashKey {
     Host,
     Packed,
     PackedRmsNorm,
+    PackedRmsProjection,
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_q5_projection_between_rms_norm_and_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedRmsProjection)
+}
+
+fn append_fixture_q5(bytes: &mut Vec<u8>, scale: u16, signed_code: impl Fn(usize) -> i8) {
+    let mut high = 0u32;
+    let mut low = [0u8; 16];
+    for lane in 0..32 {
+        let code = (signed_code(lane) + 16) as u8;
+        high |= u32::from(code >> 4) << lane;
+        low[lane % 16] |= (code & 15) << (4 * (lane / 16));
+    }
+    bytes.extend(scale.to_le_bytes());
+    bytes.extend(high.to_le_bytes());
+    bytes.extend(low);
 }
 
 #[test]
@@ -474,7 +495,15 @@ fn run_masked_flash_with_growing_cache(
     key_source: FlashKey,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let packed = key_source != FlashKey::Host;
-    let normalize = key_source == FlashKey::PackedRmsNorm;
+    let project = key_source == FlashKey::PackedRmsProjection;
+    let normalize = project || key_source == FlashKey::PackedRmsNorm;
+    let depth = if project { 96 } else { 64 };
+    let projection_terms = |col: usize| {
+        [
+            (col % 32, if col < 32 { 2 } else { -2 }),
+            (64 + (col + 3) % 32, 1),
+        ]
+    };
     let rms_scale = |col: usize| {
         if col.is_multiple_of(2) {
             0.5_f32
@@ -502,7 +531,13 @@ fn run_masked_flash_with_growing_cache(
         spec,
         Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
     )?);
-    for &s in if retained { &[1][..] } else { &[1, 17] } {
+    for &s in if project {
+        &[2][..]
+    } else if retained {
+        &[1][..]
+    } else {
+        &[1, 17]
+    } {
         let (mut graph, [seq, past, present], _) = half_cache_graph(64, 64);
         let attn = graph
             .nodes()
@@ -612,17 +647,10 @@ fn run_masked_flash_with_growing_cache(
             let format = nxrt_ir::dequantize_packed::Format::Q5_0;
             let mut packed_bytes = Vec::new();
             for row in 0..rows {
-                for block in 0..2 {
-                    packed_bytes.extend(0x3400u16.to_le_bytes());
-                    let mut high = 0u32;
-                    let mut low = [0u8; 16];
-                    for lane in 0..32 {
-                        let code = ((row * 7 + block * 32 + lane as i64) % 19 + 7) as u8;
-                        high |= u32::from(code >> 4) << lane;
-                        low[lane % 16] |= (code & 15) << (4 * (lane / 16));
-                    }
-                    packed_bytes.extend(high.to_le_bytes());
-                    packed_bytes.extend(low);
+                for block in 0..depth / 32 {
+                    append_fixture_q5(&mut packed_bytes, 0x3400, |lane| {
+                        ((row * 7 + (block * 32 + lane) as i64) % 19 - 9) as i8
+                    });
                 }
             }
             let table = graph.create_named_value(
@@ -648,7 +676,7 @@ fn run_masked_flash_with_growing_cache(
             graph.set_inputs(inputs);
             let fun = PackedGetRows {
                 format,
-                shape: vec![rows, 64],
+                shape: vec![rows, depth as i64],
                 batch_dims: 0,
                 output_dtype: DataType::Float32,
             }
@@ -658,7 +686,7 @@ fn run_masked_flash_with_growing_cache(
                 graph.create_named_value(
                     "gathered",
                     DataType::Float32,
-                    graph.value(k).shape().to_vec(),
+                    vec![1.into(), Dim::Symbolic(seq), depth.into()],
                 )
             } else {
                 k
@@ -678,30 +706,86 @@ fn run_masked_flash_with_growing_cache(
                 nxrt_ir::ModelFunctionKey::from_function(&fun),
                 nxrt_loader::build_model_function(&fun, Some(12), Arc::from([]))?,
             );
-            graph.refresh_model_function_specializations();
             if normalize {
                 let scale =
-                    graph.create_named_value("norm_scale", DataType::Float32, vec![64.into()]);
+                    graph.create_named_value("norm_scale", DataType::Float32, vec![depth.into()]);
                 graph.set_initializer(
                     scale,
                     WeightRef::Inline(Arc::new(TensorData::from_raw(
                         DataType::Float32,
-                        vec![64],
-                        (0..64)
+                        vec![depth],
+                        (0..depth)
                             .flat_map(|col| rms_scale(col).to_le_bytes())
                             .collect(),
                     ))),
                 );
+                let normalized = if project {
+                    graph.create_named_value(
+                        "normalized_rows",
+                        DataType::Float32,
+                        graph.value(gathered).shape().to_vec(),
+                    )
+                } else {
+                    k
+                };
                 let mut rms = Node::new(
                     NodeId(0),
                     "RMSNormalization",
                     vec![Some(gathered), Some(scale)],
-                    vec![k],
+                    vec![normalized],
                 );
                 rms.attributes
                     .insert("epsilon".into(), Attribute::Float(1e-5));
                 graph.insert_node(rms);
+                if project {
+                    let mut bytes = Vec::new();
+                    for col in 0..64 {
+                        let [a, b] = projection_terms(col);
+                        for block in 0..depth / 32 {
+                            append_fixture_q5(&mut bytes, 0x3800, |lane| {
+                                let position = block * 32 + lane;
+                                if position == a.0 {
+                                    a.1
+                                } else if position == b.0 {
+                                    b.1
+                                } else {
+                                    0
+                                }
+                            });
+                        }
+                    }
+                    let weight = graph.create_named_value(
+                        "projection_weight",
+                        DataType::Uint8,
+                        vec![bytes.len().into()],
+                    );
+                    graph.set_initializer(
+                        weight,
+                        WeightRef::Inline(Arc::new(TensorData::from_raw(
+                            DataType::Uint8,
+                            vec![bytes.len()],
+                            bytes,
+                        ))),
+                    );
+                    let fun = gguf_functions::packed_mul_mat(format, 64, depth as i64)
+                        .ok_or("invalid Q5_0 projection fixture geometry")?;
+                    let mut node = Node::new(
+                        NodeId(0),
+                        &fun.name,
+                        vec![Some(normalized), Some(weight)],
+                        vec![k],
+                    );
+                    node.set_domain(&fun.domain);
+                    node.overload = fun.overload.clone();
+                    node.version = Some(gguf_functions::VERSION);
+                    graph.insert_node(node);
+                    graph.model_functions.insert(
+                        nxrt_ir::ModelFunctionKey::from_function(&fun),
+                        nxrt_loader::build_model_function(&fun, Some(12), Arc::from([]))?,
+                    );
+                }
             }
+            graph.refresh_model_function_specializations();
         }
         let build = |g| {
             InferenceSession::builder()
@@ -752,6 +836,38 @@ fn run_masked_flash_with_growing_cache(
                     .build()
                     .is_err(),
                 "retained RMSNorm must reject a replaceable scale"
+            );
+        }
+        if project {
+            let mut live_weight = graph.clone();
+            let projection = graph
+                .nodes()
+                .values()
+                .find(|node| node.op_type == nxrt_ir::gguf_functions::PACKED_MUL_MAT)
+                .unwrap();
+            let weight = projection.inputs()[1].unwrap();
+            for exposed in [
+                projection.inputs()[0].unwrap(),
+                projection.outputs()[0].unwrap(),
+            ] {
+                let mut observable = graph.clone();
+                observable.insert_output(observable.outputs().len(), exposed);
+                assert!(
+                    build(observable)
+                        .execution_provider(provider.clone())
+                        .build()
+                        .is_err(),
+                    "retained projection must reject boundary-visible activation or result scratch"
+                );
+            }
+            live_weight.remove_initializer(weight).unwrap();
+            live_weight.add_input(weight);
+            assert!(
+                build(live_weight)
+                    .execution_provider(provider.clone())
+                    .build()
+                    .is_err(),
+                "retained projection must reject replaceable packed weights"
             );
         }
         let mut all_live = graph.clone();
@@ -821,9 +937,19 @@ fn run_masked_flash_with_growing_cache(
                 }
                 Tensor::from_f32(&[1, s, 64], &values)
             };
-            let ids = [-7, 6, -1, 2, 0];
+            let sequence_ids: [i64; 5] = if project {
+                [-7, 6, -2, 2, 1]
+            } else {
+                [-7, 6, -1, 2, 0]
+            };
+            let ids = (0..s)
+                .map(|row| sequence_ids[(p + row) % sequence_ids.len()])
+                .collect::<Vec<_>>();
+            if project {
+                assert_ne!(ids[0].rem_euclid(7), ids[1].rem_euclid(7));
+            }
             let k = if packed {
-                Tensor::from_i64(&[1, s], &[ids[p]])?
+                Tensor::from_i64(&[1, s], &ids)?
             } else {
                 input(2 + p)?
             };
@@ -861,7 +987,12 @@ fn run_masked_flash_with_growing_cache(
                     .map(|(index, (_, x))| (!matches!(index, 3 | 4 | 8 | 9)).then(|| x.as_bytes()))
                     .collect::<Vec<_>>();
                 for bad_index in [-8i64, 7, i64::MIN] {
-                    let bytes = bad_index.to_ne_bytes();
+                    let mut invalid = ids.clone();
+                    invalid[0] = bad_index;
+                    let bytes = invalid
+                        .into_iter()
+                        .flat_map(i64::to_ne_bytes)
+                        .collect::<Vec<_>>();
                     let mut bad = original.clone();
                     bad[1] = Some(&bytes);
                     let err = replay
@@ -953,23 +1084,39 @@ fn run_masked_flash_with_growing_cache(
                 assert_eq!(key, expected[1].as_bytes());
                 assert_eq!(value, expected[2].as_bytes());
                 if packed && branch == 0 {
-                    let row = if ids[p] < 0 { ids[p] + 7 } else { ids[p] };
-                    let selected = (0..64)
-                        .map(|col| ((row * 7 + col) % 19 - 9) as f32 * 0.25)
-                        .collect::<Vec<_>>();
-                    let divisor =
-                        (selected.iter().map(|x| x * x).sum::<f32>() / 64.0 + 1e-5).sqrt();
-                    for (col, (word, scalar)) in key[key.len() - 128..]
-                        .chunks_exact(2)
-                        .zip(selected)
-                        .enumerate()
+                    for (selected_id, appended) in ids
+                        .iter()
+                        .copied()
+                        .zip(key[key.len() - s * 128..].chunks_exact(128))
                     {
-                        let scalar = if normalize {
-                            scalar / divisor * rms_scale(col)
+                        let row = if selected_id < 0 {
+                            selected_id + 7
                         } else {
-                            scalar
+                            selected_id
                         };
-                        assert_eq!(word, half::f16::from_f32(scalar).to_bits().to_ne_bytes());
+                        let selected = (0..depth)
+                            .map(|col| ((row * 7 + col as i64) % 19 - 9) as f32 * 0.25)
+                            .collect::<Vec<_>>();
+                        let divisor = (selected.iter().map(|x| x * x).sum::<f32>() / depth as f32
+                            + 1e-5)
+                            .sqrt();
+                        let intermediate = |col| {
+                            if normalize {
+                                selected[col] / divisor * rms_scale(col)
+                            } else {
+                                selected[col]
+                            }
+                        };
+                        for (col, word) in appended.chunks_exact(2).enumerate() {
+                            let scalar = if project {
+                                let [a, b] = projection_terms(col);
+                                intermediate(a.0) * (a.1 as f32 * 0.5)
+                                    + intermediate(b.0) * (b.1 as f32 * 0.5)
+                            } else {
+                                intermediate(col)
+                            };
+                            assert_eq!(word, half::f16::from_f32(scalar).to_bits().to_ne_bytes());
+                        }
                     }
                 }
                 *state = [

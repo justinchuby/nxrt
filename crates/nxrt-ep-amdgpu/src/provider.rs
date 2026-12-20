@@ -368,6 +368,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         let mut claims = Vec::new();
         for node in graph.nodes().values() {
             let opset = graph.effective_opset(node).unwrap_or(0);
+            if self.masked_flash_aggregate && crate::packed_projection::replay_family(node) {
+                crate::packed_projection::replay_geometry(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
             if self.masked_flash_aggregate && rms_norm::matches(node) {
                 rms_norm::replay_spec(graph, node, opset)?;
                 claims.push(node.id());
@@ -432,6 +437,19 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 )?,
                 self.device,
                 index_dtype,
+            )?));
+        }
+        if self.masked_flash_aggregate && crate::packed_projection::replay_family(request.node) {
+            let geometry =
+                crate::packed_projection::replay_geometry(request.graph, request.node, opset)?;
+            return Ok(Box::new(Projection::retained(
+                geometry,
+                self.hip_kernel(
+                    &self.q5_module,
+                    crate::packed_projection::Q5_SOURCE,
+                    c"packed_projection",
+                )?,
+                self.device,
             )?));
         }
         if self.masked_flash_aggregate && rms_norm::matches(request.node) {
@@ -1089,7 +1107,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     }
                     let (module, source) = match geometry.encoding {
                         Encoding::Q8 => (&self.q8_module, source!("")),
-                        Encoding::Q5 => (&self.q5_module, source!("#define NXRT_PACKED_Q5_0\n")),
+                        Encoding::Q5 => (&self.q5_module, crate::packed_projection::Q5_SOURCE),
                         Encoding::Q4K => (&self.q4_k_module, source!("#define NXRT_PACKED_Q4_K\n")),
                         Encoding::Q6K => (&self.q6_k_module, source!("#define NXRT_PACKED_Q6_K\n")),
                     };

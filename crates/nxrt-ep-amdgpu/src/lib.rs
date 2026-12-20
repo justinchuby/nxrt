@@ -65,6 +65,15 @@ pub const ONNX_OPSET: u64 = 29;
 
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
+pub fn retained_q5_projection_widths(kernel: &dyn nxrt_ep_api::Kernel) -> Option<(usize, usize)> {
+    kernel
+        .as_any()
+        .downcast_ref::<packed_projection::Projection>()?
+        .retained_widths()
+}
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
 pub fn is_retained_rms_norm(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
     kernel
         .as_any()
