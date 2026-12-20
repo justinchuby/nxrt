@@ -1947,7 +1947,15 @@ fn ep_compile_inner(
                  the compiled boundary, or use standalone nxrt"
             ));
         };
-        if let Some(slots) = routing.single_kernel_input_slots() {
+        if let Err(reason) = info.configure_device_recording(
+            owns_initializers && device_graph_kernels.len() == info.entries.len(),
+        ) {
+            cleanup_partial_infos(out_infos, i);
+            return fail_status(&format!("Compile: subgraph {i} Device recording: {reason}"));
+        }
+        if !info.device_recording
+            && let Some(slots) = routing.single_kernel_input_slots()
+        {
             info.entries[0].input_slots = slots;
         } else {
             info.set_routing(routing);

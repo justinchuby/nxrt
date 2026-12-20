@@ -4,7 +4,10 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use nxrt_ep_api::{EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView};
+use nxrt_ep_api::{
+    EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView,
+    device_recording::{DeviceRecording, DeviceRecordingKernel},
+};
 use nxrt_ir::{
     DataType, Graph, Node, TensorLayout, ValueId,
     graph_rewrite::{self, ClosedReplacement, OptimizationPass, PassContext},
@@ -13,7 +16,7 @@ use nxrt_ir::{
 
 use crate::{
     attention::{self, MaskBinding},
-    hip::{GraphApi, HipKernel, mask_conversion_grid, overlaps, ptr_arg},
+    hip::{GraphApi, HipKernel, InvocationGraph, mask_conversion_grid, overlaps, ptr_arg},
     pointwise,
 };
 
@@ -520,6 +523,7 @@ pub(crate) struct MaskConversion {
     pub(crate) kernel: Arc<HipKernel>,
     pub(crate) graph_api: GraphApi,
     pub(crate) device: nxrt_ir::DeviceId,
+    pub(crate) aggregate: bool,
 }
 
 impl MaskConversion {
@@ -561,7 +565,56 @@ impl Kernel for MaskConversion {
         Ok(Some(vec![Self::geometry(*input)?.0.to_vec()]))
     }
 
+    fn device_recording(&self) -> Option<&dyn DeviceRecordingKernel> {
+        self.aggregate.then_some(self)
+    }
+
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        if self.aggregate {
+            return Err(unsupported(
+                "use the compiled strict Device recorder for aggregate mask conversion; direct execution is disabled",
+            ));
+        }
+        self.execute_bound(inputs, outputs, None)
+    }
+}
+
+impl DeviceRecordingKernel for MaskConversion {
+    fn begin_recording(&self, stream: std::num::NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
+        if !self.aggregate {
+            return Err(unsupported(
+                "aggregate mask conversion requires the configured aggregate Flash profile",
+            ));
+        }
+        InvocationGraph::for_partition(&self.kernel, self.graph_api, stream)
+    }
+
+    unsafe fn record(
+        &self,
+        recording: &mut dyn DeviceRecording,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+    ) -> Result<()> {
+        if !self.aggregate {
+            return Err(unsupported(
+                "bind the shared mask conversion compiled for aggregate recording",
+            ));
+        }
+        self.execute_bound(
+            inputs,
+            outputs,
+            Some(InvocationGraph::from_recording(recording)?),
+        )
+    }
+}
+
+impl MaskConversion {
+    fn execute_bound(
+        &self,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+        recording: Option<&mut InvocationGraph>,
+    ) -> Result<()> {
         let ([input], [output]) = (inputs, outputs) else {
             return Err(unsupported(
                 "bind an INT64 mask and one writable internal BOOL view",
@@ -604,13 +657,23 @@ impl Kernel for MaskConversion {
         // SAFETY: Graph admission checks the exact typed view. Strict Device
         // owns both bindings until stream completion or quarantine.
         unsafe {
-            self.kernel.launch_graph_node(
-                &self.graph_api,
-                "shared mask conversion",
-                blocks,
-                256,
-                &mut args,
-            )
+            if let Some(recording) = recording {
+                self.kernel.record_graph_node(
+                    recording,
+                    "shared mask conversion",
+                    blocks,
+                    256,
+                    &mut args,
+                )
+            } else {
+                self.kernel.launch_graph_node(
+                    &self.graph_api,
+                    "shared mask conversion",
+                    blocks,
+                    256,
+                    &mut args,
+                )
+            }
         }
     }
 }

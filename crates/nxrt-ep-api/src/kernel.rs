@@ -1682,6 +1682,12 @@ pub trait Kernel: Send + KernelType {
     /// Execute over device-resident inputs/outputs.
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()>;
 
+    /// Opt in to graph-only recording of every entry in one strict Device
+    /// partition. Absent on ordinary and externally hosted execution.
+    fn device_recording(&self) -> Option<&dyn crate::device_recording::DeviceRecordingKernel> {
+        None
+    }
+
     /// Whether this kernel opts into Compute-time, kernel-sized outputs.
     ///
     /// The ORT plugin adapter uses this only for nodes whose shape strategy is

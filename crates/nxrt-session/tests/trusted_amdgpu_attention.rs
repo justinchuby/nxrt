@@ -160,17 +160,27 @@ fn half_cache_graph(key: usize, value: usize) -> (Graph, [SymbolId; 3], ValueId)
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
 -> Result<(), Box<dyn std::error::Error>> {
-    run_masked_flash_with_growing_cache(false)
+    run_masked_flash_with_growing_cache(false, false)
 }
 
 #[test]
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_shared_mask_flash_graph_matches_cpu_with_growing_cache()
 -> Result<(), Box<dyn std::error::Error>> {
-    run_masked_flash_with_growing_cache(true)
+    run_masked_flash_with_growing_cache(true, false)
 }
 
-fn run_masked_flash_with_growing_cache(shared: bool) -> Result<(), Box<dyn std::error::Error>> {
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_aggregate_masked_flash_matches_cpu_with_growing_cache()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true)
+}
+
+fn run_masked_flash_with_growing_cache(
+    shared: bool,
+    aggregate: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     // SAFETY: Use the trusted local plugin in Native strict Device mode,
     // which owns each invocation's buffers until completion or quarantine.
     let spec = unsafe {
@@ -181,7 +191,7 @@ fn run_masked_flash_with_growing_cache(shared: bool) -> Result<(), Box<dyn std::
             DeviceType::Rocm,
             PluginSessionOptions::new([(
                 "nxrt.pre_factory.amdgpu.masked_flash_graph".into(),
-                "1".into(),
+                if aggregate { "aggregate" } else { "1" }.into(),
             )])?,
             PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
             PluginDeviceGeometry::Symbolic,
@@ -366,13 +376,30 @@ fn run_masked_flash_with_growing_cache(shared: bool) -> Result<(), Box<dyn std::
                 ]);
             }
             binding.push(("mask", &mask));
+            let extents = HashMap::from([(seq, s), (past, p), (present, p + s)]);
+            if aggregate && p == 0 {
+                let mut mismatched = extents.clone();
+                mismatched.insert(present, p + s + 1);
+                let wrong_length = Tensor::from_i64(&[1, p + s + 1], &vec![1; p + s + 1])?;
+                let mut malformed = binding
+                    .iter()
+                    .map(|(_, x)| PluginDeviceInput::Host(x.as_bytes()))
+                    .collect::<Vec<_>>();
+                *malformed.last_mut().unwrap() = PluginDeviceInput::Host(wrong_length.as_bytes());
+                let error = invoke
+                    .run(malformed, Some(&mismatched))
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(error.contains("current logical KV length"), "{error}");
+            }
             let expected = cpu.run(&binding)?;
             let actual = invoke.run(
                 binding
                     .iter()
                     .map(|(_, x)| PluginDeviceInput::Host(x.as_bytes()))
                     .collect(),
-                Some(&HashMap::from([(seq, s), (past, p), (present, p + s)])),
+                Some(&extents),
             )?;
             assert_eq!(actual.len(), 3 * branches);
             for (branch, ((actual, expected), state)) in actual

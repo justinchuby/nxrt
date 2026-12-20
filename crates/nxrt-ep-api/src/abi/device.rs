@@ -1269,7 +1269,9 @@ fn compute_and_flush(
     index: usize,
     compute: impl FnOnce(*mut ort::OrtKernelContext) -> ort::OrtStatusPtr,
 ) -> std::result::Result<(), ComputeFailure> {
+    context.device_submission_active = true;
     let status = compute(ptr::from_mut(context).cast());
+    context.device_submission_active = false;
     if let Err(error) = check_compute_status(&runtime.path, index, status) {
         #[allow(
             clippy::unnecessary_cast,
@@ -1955,6 +1957,7 @@ mod tests {
             pending: [*mut u32; 2],
             scratch: *mut u32,
             producer: *mut u32,
+            recording: *const u32,
         }
         unsafe extern "C" fn handle(raw: *mut ort::OrtSyncStreamImpl) -> *mut c_void {
             raw.cast()
@@ -1980,6 +1983,10 @@ mod tests {
             }
             if pending[0].is_null() {
                 return status_error("fake compute did not submit to this stream");
+            }
+            let recording = unsafe { (*raw.cast::<Stream>()).recording };
+            if recording.is_null() || unsafe { *recording } != STATE_MARKER {
+                return status_error("fake submitted graph state was not retained through flush");
             }
             for value in pending.into_iter().filter(|value| !value.is_null()) {
                 unsafe { *value += 1 };
@@ -2007,6 +2014,7 @@ mod tests {
                     pending: [ptr::null_mut(); 2],
                     scratch: ptr::null_mut(),
                     producer: ptr::null_mut(),
+                    recording: ptr::null(),
                 }))
                 .cast();
             }
@@ -2017,6 +2025,9 @@ mod tests {
         }
         static UPLOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         const SCRATCH_MARKER: u32 = 0x9fa0_1234;
+        const STATE_MARKER: u32 = 0x4c1a_7979;
+        static STATE_RELEASES: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
         static SCRATCH_FREES: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         static FLUSHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2095,14 +2106,18 @@ mod tests {
         unsafe extern "C" fn create_state(
             _: *mut ort::OrtNodeComputeInfo,
             _: *mut ort::OrtNodeComputeContext,
-            _: *mut *mut c_void,
+            state: *mut *mut c_void,
         ) -> ort::OrtStatusPtr {
+            unsafe { *state = Box::into_raw(Box::new(STATE_MARKER)).cast() };
             ptr::null_mut()
         }
-        unsafe extern "C" fn release_state(_: *mut ort::OrtNodeComputeInfo, _: *mut c_void) {}
+        unsafe extern "C" fn release_state(_: *mut ort::OrtNodeComputeInfo, state: *mut c_void) {
+            drop(unsafe { Box::from_raw(state.cast::<u32>()) });
+            STATE_RELEASES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         unsafe extern "C" fn compute(
             info: *mut ort::OrtNodeComputeInfo,
-            _: *mut c_void,
+            state: *mut c_void,
             ctx: *mut ort::OrtKernelContext,
         ) -> ort::OrtStatusPtr {
             let api = unsafe { &*host::ort_api() };
@@ -2124,6 +2139,13 @@ mod tests {
                     if !status.is_null() {
                         return status;
                     }
+                    let certified = super::super::device_submission::certified_stream(api, ctx);
+                    if certified.ok().map(std::num::NonZeroUsize::get) != Some(stream.addr()) {
+                        return status_error(
+                            "fake Device submission did not certify the exact stream",
+                        );
+                    }
+                    (*stream.cast::<Stream>()).recording = state.cast();
                 }
                 if matches!(
                     super::super::ffi_helpers::ort_value_from_ptr(input).storage,
@@ -2545,6 +2567,11 @@ mod tests {
         let weak = Rc::downgrade(buffer);
         assert_eq!(weak.strong_count(), 1, "successful reuse releases its loan");
         let scratch_frees = SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed);
+        let state_releases = STATE_RELEASES.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            state_releases > 0,
+            "completed runs must release graph state"
+        );
         FAIL_FLUSH.store(true, std::sync::atomic::Ordering::Relaxed);
         let error = invocation
             .run(vec![PluginDeviceInput::Resident(&first)], None)
@@ -2556,6 +2583,11 @@ mod tests {
             SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed),
             scratch_frees,
             "quarantine must retain unfenced scratch"
+        );
+        assert_eq!(
+            STATE_RELEASES.load(std::sync::atomic::Ordering::Relaxed),
+            state_releases,
+            "quarantine must retain state owning the submitted graph and command modules"
         );
         assert!(
             error.contains("fake flush could not prove completion"),

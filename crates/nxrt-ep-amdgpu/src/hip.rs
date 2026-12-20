@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use libloading::Library;
-use nxrt_ep_api::{EpError, Result};
+use nxrt_ep_api::{EpError, Result, device_recording::DeviceRecording};
 
 use crate::ffi::{load_library, symbol};
 
@@ -23,6 +23,7 @@ struct GraphKernelParams {
     shared_bytes: c_uint,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct GraphApi {
     create: unsafe extern "C" fn(*mut Handle, c_uint) -> c_int,
     add_kernel: unsafe extern "C" fn(
@@ -39,71 +40,132 @@ pub(crate) struct GraphApi {
     destroy_graph: unsafe extern "C" fn(Handle) -> c_int,
 }
 
-struct InvocationGraph<'a> {
-    graph_api: &'a GraphApi,
-    kernel: Arc<HipKernel>,
+pub(crate) struct InvocationGraph {
+    graph_api: GraphApi,
+    device: Arc<HipDevice>,
+    kernels: Vec<Arc<HipKernel>>,
     graph: Handle,
+    tail: Handle,
     exec: Handle,
     mask: Option<NonNull<c_void>>,
+    aggregate: bool,
 }
 
-impl<'a> InvocationGraph<'a> {
-    // The caller has selected this kernel's owning device.
+// SAFETY: All driver operations select the retained device, only exclusively
+// borrowed state records or submits, and pending work retains the entire owner.
+unsafe impl Send for InvocationGraph {}
+
+impl InvocationGraph {
     fn new(
         kernel: &Arc<HipKernel>,
-        graph_api: &'a GraphApi,
+        graph_api: GraphApi,
         mask: Option<NonNull<c_void>>,
+        aggregate: bool,
     ) -> Result<Self> {
         let mut graph = Self {
             graph_api,
-            kernel: kernel.clone(),
+            device: kernel.device.clone(),
+            kernels: Vec::new(),
             graph: ptr::null_mut(),
+            tail: ptr::null_mut(),
             exec: ptr::null_mut(),
             mask,
+            aggregate,
         };
         let device = &kernel.device;
+        let _guard = aggregate.then(|| device.select()).transpose()?;
         // SAFETY: The output is writable and the owning device is selected.
         device.api.check(
             unsafe { (graph_api.create)(&mut graph.graph, 0) },
             "hipGraphCreate",
             device.ordinal,
         )?;
+        if graph.graph.is_null() {
+            return Err(EpError::KernelFailed(
+                "hipGraphCreate returned no graph; restore the AMD HIP runtime and recreate the session".into(),
+            ));
+        }
         Ok(graph)
     }
 
-    // SAFETY: params address the live module and contain its ABI parameters;
-    // a dependency, when supplied, must be a live node in this graph.
+    pub(crate) fn for_partition(
+        kernel: &Arc<HipKernel>,
+        graph_api: GraphApi,
+        stream: std::num::NonZeroUsize,
+    ) -> Result<Box<dyn DeviceRecording>> {
+        if kernel.device.stream().addr() != stream.get() {
+            return Err(EpError::KernelFailed(
+                "AMD aggregate recording requires the exact compiled provider HIP stream; recreate the strict Device plan with the owning factory".into(),
+            ));
+        }
+        Ok(Box::new(Self::new(kernel, graph_api, None, true)?))
+    }
+
+    pub(crate) fn from_recording(recording: &mut dyn DeviceRecording) -> Result<&mut Self> {
+        (recording as &mut dyn std::any::Any)
+            .downcast_mut::<Self>()
+            .ok_or_else(|| EpError::KernelFailed(
+                "AMD graph entry received a recorder from a different provider; recompile the strict Device partition".into(),
+            ))
+    }
+
+    // SAFETY: params address a function in `kernel`'s module and match its ABI.
     unsafe fn add(
-        &self,
+        &mut self,
+        kernel: &Arc<HipKernel>,
         params: &GraphKernelParams,
-        dependency: Option<Handle>,
         stage: &str,
-    ) -> Result<Handle> {
-        let dependencies = dependency.as_slice();
-        let deps = dependency.as_ref().map_or(ptr::null(), ptr::from_ref);
+    ) -> Result<()> {
+        if !Arc::ptr_eq(&self.device, &kernel.device) || !self.exec.is_null() {
+            return Err(EpError::KernelFailed(format!(
+                "cannot record AMD {stage} on this graph: use the same provider stream and an unsubmitted graph"
+            )));
+        }
+        if !self
+            .kernels
+            .iter()
+            .any(|pinned| Arc::ptr_eq(pinned, kernel))
+        {
+            self.kernels.push(kernel.clone());
+        }
+        let device = &self.device;
+        let _guard = self.aggregate.then(|| device.select()).transpose()?;
+        let (deps, count) = if self.tail.is_null() {
+            (ptr::null(), 0)
+        } else {
+            (ptr::from_ref(&self.tail), 1)
+        };
         let mut node = ptr::null_mut();
         self.check(
-            unsafe {
-                (self.graph_api.add_kernel)(&mut node, self.graph, deps, dependencies.len(), params)
-            },
+            unsafe { (self.graph_api.add_kernel)(&mut node, self.graph, deps, count, params) },
             "hipGraphAddKernelNode",
             stage,
         )?;
-        Ok(node)
+        if node.is_null() {
+            return Err(EpError::KernelFailed(format!(
+                "hipGraphAddKernelNode returned no node for AMD {stage}; restore the HIP runtime and recreate the session"
+            )));
+        }
+        self.tail = node;
+        Ok(())
     }
 
     fn check(&self, status: c_int, operation: &str, stage: &str) -> Result<()> {
         if status == 0 {
             return Ok(());
         }
-        let device = &self.kernel.device;
+        let device = &self.device;
         device
             .api
             .check(status, &format!("{operation} ({stage})"), device.ordinal)
     }
 
-    fn submit(mut self, stage: &str) -> Result<()> {
-        let device = &self.kernel.device;
+    fn instantiate_selected(&mut self, stage: &str) -> Result<()> {
+        if self.tail.is_null() || !self.exec.is_null() {
+            return Err(EpError::KernelFailed(format!(
+                "cannot enqueue AMD {stage}: record the complete graph and submit it only once"
+            )));
+        }
         // SAFETY: Every node and any private mask scratch are owned by this
         // invocation; the strict Device caller pins the boundary bindings.
         let status = unsafe {
@@ -116,12 +178,30 @@ impl<'a> InvocationGraph<'a> {
             )
         };
         self.check(status, "hipGraphInstantiate", stage)?;
-        let launch = self.check(
-            unsafe { (self.graph_api.launch)(self.exec, device.stream()) },
+        if self.exec.is_null() {
+            return Err(EpError::KernelFailed(format!(
+                "hipGraphInstantiate returned no executable for AMD {stage}; restore the HIP runtime and recreate the session"
+            )));
+        }
+        Ok(())
+    }
+
+    // SAFETY: Select the owning device, instantiate, and retain this owner
+    // with all its bound storage until completion or permanent quarantine.
+    unsafe fn launch_selected(&self, stage: &str) -> Result<()> {
+        self.check(
+            unsafe { (self.graph_api.launch)(self.exec, self.device.stream()) },
             "hipGraphLaunch",
             stage,
-        );
-        if let Err(fence) = device.synchronize_selected() {
+        )
+    }
+
+    fn submit(mut self, stage: &str) -> Result<()> {
+        self.instantiate_selected(stage)?;
+        // SAFETY: this owner and the strictly owned bindings remain live
+        // through the fence or are quarantined on unconfirmed completion.
+        let launch = unsafe { self.launch_selected(stage) };
+        if let Err(fence) = self.device.synchronize_selected() {
             let _retained = std::mem::ManuallyDrop::new(self);
             return Err(EpError::KernelFailed(format!(
                 "AMD HIP graph completion for {stage} is unknown ({fence}); its bindings must be quarantined and the process restarted"
@@ -131,11 +211,32 @@ impl<'a> InvocationGraph<'a> {
     }
 }
 
-impl Drop for InvocationGraph<'_> {
+impl DeviceRecording for InvocationGraph {
+    unsafe fn enqueue(&mut self) -> Result<()> {
+        let device = self.device.clone();
+        let _guard = device.select()?;
+        let stage = "aggregate masked Flash partition";
+        self.instantiate_selected(stage)?;
+        // SAFETY: The adapter retains State and all routed backing through the
+        // exact stream's final fence or quarantines the submission.
+        unsafe { self.launch_selected(stage) }
+    }
+}
+
+impl Drop for InvocationGraph {
     fn drop(&mut self) {
-        let device = &self.kernel.device;
-        // SAFETY: The caller holds the device selection and either never
-        // submitted this graph or received successful stream completion.
+        let device = &self.device;
+        // Each region caller already holds its device guard through retirement.
+        // Aggregate retirement comes later from Native's ReleaseState instead.
+        let _guard = match self.aggregate.then(|| device.select()).transpose() {
+            Ok(guard) => guard,
+            Err(error) => {
+                tracing::error!(%error, "AMD HIP graph retirement could not select its owning device");
+                return;
+            }
+        };
+        // SAFETY: All callers either never submitted this graph or received
+        // successful stream completion before releasing the owner.
         for (handle, destroy, label) in [
             (
                 self.exec,
@@ -547,7 +648,22 @@ impl HipKernel {
         args: &mut [Handle],
     ) -> Result<()> {
         let _guard = self.device.select()?;
-        let invocation = InvocationGraph::new(self, api, None)?;
+        let mut invocation = InvocationGraph::new(self, *api, None, false)?;
+        unsafe { self.record_graph_node(&mut invocation, stage, blocks, threads, args) }?;
+        invocation.submit(stage)
+    }
+
+    /// # Safety
+    /// Arguments must match this function's ABI; launch is only allowed while
+    /// their backing owners will remain live through completion or quarantine.
+    pub(crate) unsafe fn record_graph_node(
+        self: &Arc<Self>,
+        invocation: &mut InvocationGraph,
+        stage: &str,
+        blocks: u32,
+        threads: u32,
+        args: &mut [Handle],
+    ) -> Result<()> {
         let params = GraphKernelParams {
             block_dim: [threads, 1, 1],
             extra: ptr::null_mut(),
@@ -556,8 +672,7 @@ impl HipKernel {
             args: args.as_mut_ptr(),
             shared_bytes: 0,
         };
-        unsafe { invocation.add(&params, None, stage) }?;
-        invocation.submit(stage)
+        unsafe { invocation.add(self, &params, stage) }
     }
 
     pub(crate) fn graph_api(&self) -> Result<GraphApi> {
@@ -605,7 +720,7 @@ impl HipKernel {
             "hipModuleGetFunction(mask converter)",
         )?;
         let mask = device.allocate(elements)?;
-        let invocation = InvocationGraph::new(self, graph_api, Some(mask))?;
+        let mut invocation = InvocationGraph::new(self, *graph_api, Some(mask), false)?;
         let mut bool_mask = mask.as_ptr();
         let mut elements = elements as u64;
         let mut converter_args = [
@@ -635,8 +750,8 @@ impl HipKernel {
         // SAFETY: No executable reaches the stream until the graph and its
         // two dependent kernel nodes are completely instantiated. BOOL
         // Unsqueeze is a shape-only view over the conversion destination.
-        let mask_node = unsafe { invocation.add(&converter_params, None, "mask conversion") }?;
-        unsafe { invocation.add(&params, Some(mask_node), "Flash Attention") }?;
+        unsafe { invocation.add(self, &converter_params, "mask conversion") }?;
+        unsafe { invocation.add(self, &params, "Flash Attention") }?;
         invocation.submit("mask conversion and Flash Attention")
     }
 

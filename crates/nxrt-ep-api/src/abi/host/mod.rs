@@ -744,6 +744,7 @@ pub(super) struct HostKernelContext<'a> {
     scratch: Option<Mutex<HostScratch<'a>>>,
     pub(super) device_scratch: Option<std::cell::RefCell<super::device::DeviceScratch>>,
     pub(super) stream: Option<super::device::InvocationStream>,
+    pub(super) device_submission_active: bool,
 }
 
 pub(super) unsafe extern "C" fn bound_output_extent(
@@ -816,6 +817,7 @@ impl<'a> HostKernelContext<'a> {
             caller_sized_tail_slots: None,
             scratch: None,
             device_scratch: None,
+            device_submission_active: false,
             resources: None,
             native_code: None,
             stream: None,
@@ -1012,6 +1014,7 @@ impl<'a> HostKernelContext<'a> {
             caller_sized_tail_slots,
             scratch: None,
             device_scratch: None,
+            device_submission_active: false,
             stream: None,
             resources: None,
             native_code: None,

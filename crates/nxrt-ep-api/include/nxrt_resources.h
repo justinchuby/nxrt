@@ -105,6 +105,17 @@ typedef struct NxrtResourceApi {
   OrtStatus* (*context_input_is_fixed)(const OrtKernelContext*, size_t, uint32_t*);
 
 } NxrtResourceApi;
+
+/* Private Native capability from GetExecutionProviderApi("nxrt.device_submission", 1).
+ * Only an active strict Device Compute may obtain its exact nonzero native
+ * stream. Native retains the invocation State and all bound storage through
+ * Flush or quarantine. The returned handle must not be reused as proof for
+ * another invocation. Ordinary ORT stream lookup is not this capability. */
+typedef struct NxrtDeviceSubmissionApi {
+  uint32_t struct_size;
+  uint32_t version;
+  OrtStatus* (*active_stream)(const OrtKernelContext*, uintptr_t*);
+} NxrtDeviceSubmissionApi;
 #ifdef __cplusplus
 }
 #endif
