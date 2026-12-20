@@ -1,6 +1,9 @@
 use super::*;
 use std::path::PathBuf;
 
+#[cfg(all(feature = "native-cuda", any(test, feature = "gpu-tests")))]
+type CudaKernelFactory = fn(u32) -> nxrt_ep_api::Result<Arc<dyn nxrt_ep_api::ExecutionProvider>>;
+
 static NATIVE_CUDA_PROVIDER_CONSTRUCTION_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 
 fn with_declared_state_extents(
@@ -886,7 +889,13 @@ impl NativeDecodeSession {
         options: NativeDecodeCudaOptions,
         io: Option<&DecoderAbi>,
     ) -> anyhow::Result<Self> {
-        Self::load_with_cuda_options_and_io(path, device, options, io)
+        Self::load_with_cuda_options_and_io(
+            path,
+            device,
+            options,
+            io,
+            Some(super::tests::create_cuda_kernel_fixture),
+        )
     }
 
     fn load_requested_device(
@@ -962,13 +971,23 @@ impl NativeDecodeSession {
             decoder.configure_resident_plan(&provider, io, false, false)?;
             return Ok(decoder);
         }
-        Self::load_with_cuda_options_and_io(path, device, options, io)
+        Self::load_with_cuda_options_and_io(
+            path,
+            device,
+            options,
+            io,
+            #[cfg(all(feature = "native-cuda", any(test, feature = "gpu-tests")))]
+            None,
+        )
     }
 
-    /// Exercise the staged CUDA plugin for kernel regression fixtures.
+    /// Exercise device-local KV and graph capture with a test-supplied kernel
+    /// provider. Staged plugin sessions expose host bindings and cannot provide
+    /// the raw device pointers these tests inspect.
     #[cfg(all(feature = "native-cuda", any(test, feature = "gpu-tests")))]
     #[doc(hidden)]
-    pub fn load_staged_cuda_fixture(
+    pub fn load_cuda_kernel_fixture(
+        create: CudaKernelFactory,
         path: impl AsRef<Path>,
         options: NativeDecodeCudaOptions,
     ) -> anyhow::Result<Self> {
@@ -989,6 +1008,7 @@ impl NativeDecodeSession {
             NativeDecodeDevice::Cuda { index: Some(0) },
             options,
             io,
+            Some(create),
         )
     }
 
@@ -997,6 +1017,8 @@ impl NativeDecodeSession {
         device: NativeDecodeDevice,
         options: NativeDecodeCudaOptions,
         io: Option<&DecoderAbi>,
+        #[cfg(all(feature = "native-cuda", any(test, feature = "gpu-tests")))]
+        kernel_fixture: Option<CudaKernelFactory>,
     ) -> anyhow::Result<Self> {
         device.require_retained_state_support()?;
         let requested_cuda = matches!(&device, NativeDecodeDevice::Cuda { .. });
@@ -1048,16 +1070,9 @@ impl NativeDecodeSession {
         // A Plugin installs an envelope only after all its explicit native
         // arenas are prepared below; None retains its unscoped execution path.
 
-        #[cfg(feature = "native-cuda")]
-        if let NativeDecodeDevice::Cuda { index } = &device {
-            let ep = nxrt_session::load_cuda_plugin_provider(
-                index.unwrap_or(0),
-                Some(cuda_offload_policy_from_env()),
-                None,
-                Arc::clone(&cpu),
-            )
-            .context("initialize CUDA plugin for standalone decoder partitions")?;
-            builder = builder.execution_provider(ep);
+        #[cfg(all(feature = "native-cuda", any(test, feature = "gpu-tests")))]
+        if let (NativeDecodeDevice::Cuda { index }, Some(create)) = (&device, kernel_fixture) {
+            builder = builder.execution_provider(create(index.unwrap_or(0))?);
         }
         let mut plugin_ep: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>> = None;
         let mut shared_state_allocator = None;
