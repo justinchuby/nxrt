@@ -1964,7 +1964,8 @@ fn preferred_gpu_execution_provider(
 fn cuda_execution_provider(
     index: u32,
 ) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
-    use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginDeviceGeometry, StrictDevicePluginSpec};
+    use crate::plugin_interop::cuda;
+    use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginDeviceGeometry};
     use nxrt_memory_api::DeviceKey;
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
     use std::sync::Arc;
@@ -1974,7 +1975,7 @@ fn cuda_execution_provider(
             "CUDA:{index} uses the strict Device plugin, which requires resident weights; disable CUDA weight offload or select CPU explicitly"
         )));
     }
-    let library = nxrt_ep_api::abi::cuda_plugin::discover_cuda_plugin_library()?;
+    let library = cuda::discover_cuda_plugin_library()?;
     let unavailable = |reason: &dyn std::fmt::Display| {
         SessionError::ExecutionProviderUnavailable(format!(
             "CUDA:{index} could not open the Device memory budget for plugin '{}': {reason}; verify the NVIDIA driver and device ordinal or select CPU explicitly",
@@ -1992,9 +1993,8 @@ fn cuda_execution_provider(
     let memory = GovernedDeviceMemory::new(index, Arc::new(LedgerGovernor::new(ledger)))
         .map_err(|error| unavailable(&error))?;
     // SAFETY: discovery selects the trusted first-party CUDA plugin image.
-    let spec = unsafe {
-        StrictDevicePluginSpec::configured_cuda(library, memory, PluginDeviceGeometry::Static)
-    }?;
+    let spec =
+        unsafe { cuda::configured_device_spec(library, memory, PluginDeviceGeometry::Static) }?;
     Ok(Arc::new(PluginExecutionProvider::new(
         spec,
         session_build::auto_detect_cpu_ep()?,

@@ -190,8 +190,9 @@ C 调用方完全可能把 `malloc` 出来的未初始化内存传给 `rt_copy_t
 
 ## 五、哪些路径已经可以使用
 
-普通的 `--device cuda` 和原生 Session 的 CUDA 设备选择仍走内置 CUDA EP。另有动态插件
-路径可以经主机缓冲区中转；能加载动态库，不代表解码状态可以一直留在设备上。
+显式 `--device cuda[:N]` 和原生 Session 显式选择 CUDA 时走严格设备插件。原生 Session
+的通用 GPU 选择仍走内置 CUDA EP。另有经主机缓冲区中转的插件路径；加载动态库本身
+不代表解码状态可以一直留在设备上。
 
 对于兼容的自定义原生解码器，Rust 调用方可以显式选择
 `nxrt_session::plugin_interop::cuda::configured_device_spec`。插件工厂使用调用方提供的显存管理对象来
@@ -200,8 +201,8 @@ C 调用方完全可能把 `malloc` 出来的未初始化内存传给 `rt_copy_t
 状态留在 GPU 上。若插件不支持带配置的工厂，或解码器不满足约定，此路径会报错，而不
 改用旧工厂、CPU 或 ONNX Runtime。
 
-这不是默认 CUDA 路径的切换，也不把裸 GGUF、CUDA Graph 回放、权重卸载或推测式流式
-解码纳入这个入口。上面的扩展表说明动态库能提供哪些能力，不表示每条宿主路径都使用
+显式插件入口不支持裸 GGUF、CUDA Graph 回放、权重卸载或推测式流式解码。上面的扩展表
+说明动态库能提供哪些能力，不表示每条宿主路径都使用
 这些能力。见[显式配置 CUDA 插件的 ABI 说明](../../docs/architecture/EP_PLUGIN_ABI.md#explicit-configured-cuda-for-authored-native-decoders)
 和[默认路径切换的实机验证清单](https://github.com/justinchuby/nxrt/issues/3505)。
 

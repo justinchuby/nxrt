@@ -43,7 +43,7 @@ impl ExplicitCudaSelection {
     pub(crate) fn discover(ordinal: u32) -> anyhow::Result<Self> {
         #[cfg(feature = "native-cuda")]
         {
-            let library = nxrt_ep_api::abi::cuda_plugin::discover_cuda_plugin_library().with_context(|| {
+            let library = nxrt_session::plugin_interop::cuda::discover_cuda_plugin_library().with_context(|| {
                 format!("explicit Native CUDA:{ordinal} requires the CUDA plugin; no fallback was performed")
             })?;
             Ok(Self { ordinal, library })
@@ -64,7 +64,7 @@ impl ExplicitCudaSelection {
         let memory = GovernedDeviceMemory::new(self.ordinal, Arc::new(authority))?;
         // SAFETY: discovery selects the trusted first-party CUDA plugin image.
         unsafe {
-            crate::StrictDevicePluginSpec::configured_cuda(
+            nxrt_session::plugin_interop::cuda::configured_device_spec(
                 self.library,
                 memory,
                 PluginDeviceGeometry::Static,

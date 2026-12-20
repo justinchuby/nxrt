@@ -258,7 +258,7 @@ fn explicit_native_cuda_engine_rejects_missing_plugin() -> anyhow::Result<()> {
             ])
             .env(CHILD, "1")
             .env(
-                nxrt_ep_api::abi::cuda_plugin::CUDA_EP_LIB_ENV,
+                nxrt_session::plugin_interop::cuda::CUDA_EP_LIB_ENV,
                 directory.path().join("missing-native-cuda-plugin"),
             )
             .output()?;

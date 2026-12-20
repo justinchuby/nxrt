@@ -301,7 +301,10 @@ fn explicit_cuda_missing_plugin_never_falls_back() -> Result<(), Box<dyn std::er
         let result = std::process::Command::new(exe)
             .args(["--exact", "explicit_cuda_missing_plugin_never_falls_back"])
             .env(CHILD, &expected)
-            .env(nxrt_ep_api::abi::cuda_plugin::CUDA_EP_LIB_ENV, &expected)
+            .env(
+                nxrt_session::plugin_interop::cuda::CUDA_EP_LIB_ENV,
+                &expected,
+            )
             .output()?;
         assert!(
             result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
