@@ -239,3 +239,19 @@ class CheckpointPrecisionTest(unittest.TestCase):
                             matrices.append(types[node.input[1]])
                     self.assertTrue(matrices)
                     self.assertEqual(set(matrices), {ace.tensor_adapters.from_torch_dtype(dtype)})
+
+                    verify = base / f"verify_{stage}.onnx"
+                    ace._build_lm_stage(
+                        f"verify_{stage}", arch, range(2), weights, loop, 1e-6, verify,
+                        music_ids=slice(8, 32), stage=stage, max_pos=16, verify_ports={"tap.0"},
+                    )
+                    checked = onnx.load(verify, load_external_data=False).graph
+                    self.assertEqual(external, {
+                        t.name: {kv.key: kv.value for kv in t.external_data}
+                        for t in checked.initializer if t.external_data
+                    })
+                    outputs = {v.name: v.type.tensor_type.shape.dim for v in checked.output}
+                    self.assertEqual(outputs["tap.0"][1].dim_param, "sequence")
+                    if stage == "coda":
+                        self.assertEqual(outputs["logits"][1].dim_param, "sequence")
+                        self.assertEqual(graph.output[0].type.tensor_type.shape.dim[1].dim_value, 1)

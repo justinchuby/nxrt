@@ -1,0 +1,176 @@
+"""DSpark feature-cache, parallel proposal and conditional scoring graphs."""
+
+import math
+from pathlib import Path
+
+import numpy as np
+import onnx
+import onnx_ir as ir
+from onnxscript import GraphBuilder
+
+if __package__:
+    from . import export_precision
+    from .onnx_projections import OPSET
+else:
+    import export_precision
+    from onnx_projections import OPSET
+
+
+def target_taps(config, layout, depth):
+    """Resolve logical residual visits without collapsing repeated physical layers."""
+    if len(layout) != 3 or any(type(n) is not int or n <= 0 for n in (*layout, depth)):
+        raise ValueError(f"Expected positive prelude/core/coda lengths and depth, got {layout}, {depth}")
+    pre, core, post = layout
+    total = pre + core * depth + post
+    base = config.get("target_layer_ids")
+    by_depth = config.get("target_layer_ids_by_depth")
+    if by_depth is None and config.get("num_target_layers") != total:
+        raise ValueError(f"Draft checkpoint must declare taps for {total} target visits")
+    ids = base if by_depth is None else by_depth.get(str(depth))
+    if (not isinstance(ids, list) or not ids or not isinstance(base, list)
+            or len(ids) != len(base) or any(type(i) is not int or not 0 <= i < total for i in ids)
+            or len(set(ids)) != len(ids)):
+        raise ValueError(f"Invalid target_layer_ids for depth {depth} and {total} visits: {ids}")
+    visits = [("prelude", 0, pre), *(("recurrent", i, core) for i in range(depth)), ("coda", 0, post)]
+    ports = [
+        (stage, run, "hidden" if stage == "recurrent" and local == size - 1 else f"tap.{local}")
+        for stage, run, size in visits for local in range(size)
+    ]
+    return [ports[i] for i in ids]
+
+
+def export_graphs(out, config, taps, music_ids, max_pos, tensor):
+    """The tensor callback returns source views, including contiguous vocabulary slices."""
+    width = config["hidden_size"]
+    heads, kv, dim = (config[k] for k in ("num_attention_heads", "num_key_value_heads", "head_dim"))
+    layers = config["num_hidden_layers"]
+    rank = config["markov_rank"]
+    block = config["block_size"]
+    vocab = config["vocab_size"]
+    mid = config["intermediate_size"]
+    mask = config["mask_token_id"]
+    eps = config["rms_norm_eps"]
+    rope = config["rope_parameters"]
+    theta = rope["rope_theta"]
+    if (any(type(x) is not int or x <= 0 for x in (width, heads, kv, dim, layers, rank, block, vocab, mid, max_pos))
+            or heads % kv or dim % 2 or type(mask) is not int or not 0 <= mask < vocab
+            or not math.isfinite(eps) or eps <= 0 or not math.isfinite(theta) or theta <= 0
+            or not 0 <= music_ids.start < music_ids.stop <= vocab or music_ids.step not in (None, 1)):
+        raise ValueError("Check DSpark head counts, even rotary width, epsilon, mask ID and music vocabulary")
+    if (config["hidden_act"] != "silu" or config["attention_bias"] or config.get("use_sliding_window")
+            or config["markov_head_type"] != "vanilla" or rope["rope_type"] != "default"
+            or config["layer_types"] != ["full_attention"] * layers):
+        raise ValueError("DSpark needs ungated full attention, default RoPE, SwiGLU and a vanilla Markov head")
+
+    dtype = tensor("fc.weight", None).dtype
+    if dtype not in (ir.DataType.FLOAT, ir.DataType.FLOAT16, ir.DataType.BFLOAT16):
+        raise ValueError(f"Expected a floating DSpark checkpoint, got {dtype}")
+    scores = music_ids.stop - music_ids.start
+    angles = np.outer(np.arange(max_pos, dtype=np.float32),
+                      theta ** (-np.arange(0, dim, 2, dtype=np.float32) / dim))
+
+    def build(name):
+        graph = ir.Graph([], [], nodes=[], opset_imports={"": OPSET}, name=name)
+        gb = GraphBuilder(graph)
+        op = gb.op
+
+        def weight(key, shape, rows=None):
+            if key in graph.initializers:
+                return graph.initializers[key]
+            data = tensor(key, rows)
+            if tuple(data.shape) != tuple(shape) or data.dtype != dtype:
+                raise ValueError(f"{key} needs {dtype} {shape}, got {data.dtype} {data.shape}")
+            value = ir.val(key, const_value=data)
+            export_precision.record_source(value, dtype)
+            graph.register_initializer(value)
+            return value
+
+        def linear(x, key, n, k, rows=None):
+            return op.Gemm(x, weight(key + ".weight", (n, k), rows), transB=1)
+
+        def output(value, port, shape):
+            value.type = ir.TensorType(dtype)
+            value.shape = ir.Shape(shape)
+            gb.add_output(value, port)
+
+        if name == "draft_condition":
+            previous = gb.input("previous", dtype=ir.DataType.INT64, shape=["batch", 1])
+            base = gb.input("base", dtype=dtype, shape=["batch", 1, scores])
+            row = op.Gather(weight("markov_head.markov_w1.weight", (vocab, rank)), previous)
+            bias = linear(row, "markov_head.markov_w2", scores, rank, music_ids)
+            output(op.Add(base, bias), "logits", ["batch", 1, scores])
+        else:
+            append = name == "draft_append"
+            length = "committed" if append else block
+            positions = gb.input("positions", dtype=ir.DataType.INT64, shape=["batch", length])
+            cos, sin = (
+                op.Cast(op.Constant(value=ir.tensor(fn(angles))), to=dtype)
+                for fn in (np.cos, np.sin)
+            )
+            one = op.Cast(op.Constant(value_float=1.0), to=dtype)
+
+            def norm(x, key, size=width):
+                scale = op.Add(weight(key + ".weight", (size,)), one)
+                return op.RMSNormalization(x, scale, epsilon=eps)
+
+            if append:
+                features = [
+                    gb.input(f"{stage}.{run}.{port}", dtype=ir.DataType.FLOAT, shape=["batch", length, width])
+                    for stage, run, port in taps
+                ]
+                joined = op.Concat(*features, axis=-1) if len(features) > 1 else features[0]
+                hidden = linear(op.Cast(joined, to=dtype), "fc", width, width * len(taps))
+            else:
+                anchor = gb.input("anchor", dtype=ir.DataType.INT64, shape=["batch", 1])
+                ids = anchor
+                if block > 1:
+                    masks = op.Expand([mask], op.Concat(op.Shape(anchor, start=0, end=1), [block-1], axis=0))
+                    ids = op.Concat(anchor, masks, axis=1)
+                hidden = op.Gather(weight("embed_tokens.weight", (vocab, width)), ids)
+                key_positions = op.Slice(positions, [0], [1], [1])
+            hidden = norm(hidden, "hidden_norm")
+            for layer in range(layers):
+                prefix = f"layers.{layer}."
+                attn = prefix + "self_attn."
+                x = norm(hidden, prefix + "input_layernorm")
+                # Non-anchor slots are queries only. Their KV never enters the cache.
+                source = x if append else op.Slice(x, [0], [1], [1])
+
+                def project(data, port, count, pos):
+                    value = linear(data, attn + port + "_proj", count * dim, width)
+                    value = op.Reshape(value, [0, 0, count, dim])
+                    if port != "v":
+                        value = norm(value, attn + port + "_norm", dim)
+                    value = op.Transpose(value, perm=[0, 2, 1, 3])
+                    return value if port == "v" else op.RotaryEmbedding(value, cos, sin, pos)
+
+                key_pos = positions if append else key_positions
+                k = project(source, "k", kv, key_pos)
+                v = project(source, "v", kv, key_pos)
+                if append:
+                    for port, delta in (("key", k), ("value", v)):
+                        output(delta, f"{port}.{layer}", ["batch", kv, length, dim])
+                    continue
+
+                def with_history(port, value):
+                    past = gb.input(f"{port}.{layer}", dtype=dtype, shape=["batch", kv, "past", dim])
+                    return op.Concat(past, value, axis=2)
+
+                q = project(x, "q", heads, positions)
+                context = op.Attention(q, with_history("key", k), with_history("value", v))
+                context = op.Reshape(op.Transpose(context, perm=[0, 2, 1, 3]), [0, 0, heads * dim])
+                hidden = op.Add(hidden, linear(context, attn + "o_proj", width, heads * dim))
+                x = norm(hidden, prefix + "post_attention_layernorm")
+                gate = linear(x, prefix + "mlp.gate_proj", mid, width)
+                up = linear(x, prefix + "mlp.up_proj", mid, width)
+                hidden = op.Add(hidden, linear(op.SwiGLU(gate, up), prefix + "mlp.down_proj", width, mid))
+            if not append:
+                logits = linear(norm(hidden, "norm"), "lm_head", scores, width, music_ids)
+                output(logits, "base_logits", ["batch", block, scores])
+
+        path = Path(out) / (name + ".onnx")
+        export_precision.save_model(ir.Model(graph, ir_version=14), path)
+        onnx.checker.check_model(str(path), full_check=True)
+
+    for name in ("draft_append", "draft_block", "draft_condition"):
+        build(name)
