@@ -441,6 +441,14 @@ const MATRIX: &[Row] = &[
         false,
         None,
     ),
+    row(
+        "examples/inference_metadata/catalogue/27-ace-music-v1-flash-caption-to-audio.yaml",
+        17,
+        Composite,
+        Some("lm_prelude"),
+        false,
+        None,
+    ),
     // ── in-repo package fixtures ─────────────────────────────────────────────
     row(
         "tests/fixtures/comfyui_workflows/txt2img_sd15/inference_metadata.yaml",

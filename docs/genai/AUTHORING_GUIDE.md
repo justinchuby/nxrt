@@ -285,7 +285,10 @@ owned by each window, including the final partial window, before `emit` with
 `mode: append`. Append concatenates the declared samples; it does not infer a
 hop size or remove overlap.
 
-See the 26 config-only examples in the [workflow catalogue](../../examples/inference_metadata/catalogue/README.md).
+The [workflow catalogue](../../examples/inference_metadata/catalogue/README.md)
+includes both a [streaming audio design](../../examples/inference_metadata/catalogue/26-ace-music-v1-flash.yaml)
+and an [exported caption-to-audio workflow](../../examples/inference_metadata/catalogue/27-ace-music-v1-flash-caption-to-audio.yaml)
+with graph-owned sampling and buffered WAV delivery.
 They illustrate declarations; execution evidence is tracked
 [separately](../../examples/inference_metadata/evidence/README.md).
 
