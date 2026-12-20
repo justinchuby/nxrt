@@ -378,6 +378,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 claims.push(node.id());
                 continue;
             }
+            if self.masked_flash_aggregate && pointwise::is_bias_add_family(node) {
+                pointwise::replay_bias_width(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
             if self.masked_flash_aggregate
                 && crate::packed_get_rows::replay_geometry(graph, node, opset).is_ok()
             {
@@ -461,6 +466,15 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 kernel,
                 device: self.device,
             }));
+        }
+        if self.masked_flash_aggregate && pointwise::is_bias_add_family(request.node) {
+            let width = pointwise::replay_bias_width(request.graph, request.node, opset)?;
+            let module = pointwise::Module::Arithmetic;
+            return Ok(Box::new(pointwise::Pointwise::retained_bias(
+                width,
+                self.hip_kernel(&self.pointwise_module, module.source(), module.entrypoint())?,
+                self.device,
+            )?));
         }
         if self.masked_flash_graph != cache_attention::is_masked(request.node) {
             return Err(EpError::KernelFailed(
@@ -996,11 +1010,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 pointwise::Module::Arithmetic => &self.pointwise_module,
                 pointwise::Module::DeviceMath => &self.pointwise_math_module,
             };
-            return Ok(Box::new(pointwise::Pointwise {
+            return Ok(Box::new(pointwise::Pointwise::new(
                 op,
-                kernel: self.hip_kernel(cache, module.source(), module.entrypoint())?,
-                device: self.device,
-            }));
+                self.hip_kernel(cache, module.source(), module.entrypoint())?,
+                self.device,
+            )));
         }
         if softmax::matches(node) {
             return Ok(Box::new(softmax::Softmax {

@@ -176,13 +176,13 @@ typedef struct NxrtDeviceReplayScratchSpec {
  *                                      size_t* scratch_count,
  *                                      NxrtDeviceReplayIndexSeal*);
  * Return 1 only for the exact compiled graph-only plan and complete carry
- * boundary. scratch_count's input is writable array capacity, its output
- * is the complete ordered scratch route (at most pair_count entries).
- * Each scratch dtype and source
- * input determine physical capacity and runtime logical bytes, optionally
- * with a nonzero appended row width. A nonzero seal requires validation
- * of the exact signed Host staging bytes against its row count. No retained allocations or Compute call
- * may precede this authorization.
+ * boundary. scratch_count's input is writable array capacity, independent
+ * of pair_count. On success it reports the length of the complete ordered
+ * scratch route, which must not exceed the supplied capacity.
+ * Each scratch dtype and source input determine physical capacity and runtime
+ * logical bytes, optionally with a nonzero appended row width. A nonzero seal
+ * requires validation of the exact signed Host staging bytes against its row
+ * count. No retained allocations or Compute call may precede this authorization.
  */
 #ifdef __cplusplus
 }

@@ -74,6 +74,15 @@ pub fn retained_q5_projection_widths(kernel: &dyn nxrt_ep_api::Kernel) -> Option
 
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
+pub fn retained_bias_add_width(kernel: &dyn nxrt_ep_api::Kernel) -> Option<usize> {
+    kernel
+        .as_any()
+        .downcast_ref::<pointwise::Pointwise>()?
+        .retained_bias_width()
+}
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
 pub fn is_retained_rms_norm(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
     kernel
         .as_any()

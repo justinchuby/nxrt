@@ -205,6 +205,7 @@ enum FlashKey {
     Packed,
     PackedRmsNorm,
     PackedRmsProjection,
+    PackedRmsProjectionBias,
 }
 
 #[test]
@@ -212,6 +213,13 @@ enum FlashKey {
 fn symbolic_rocm_retained_q5_projection_between_rms_norm_and_flash()
 -> Result<(), Box<dyn std::error::Error>> {
     run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedRmsProjection)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_q5_projection_bias_feeds_masked_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedRmsProjectionBias)
 }
 
 fn append_fixture_q5(bytes: &mut Vec<u8>, scale: u16, signed_code: impl Fn(usize) -> i8) {
@@ -495,7 +503,8 @@ fn run_masked_flash_with_growing_cache(
     key_source: FlashKey,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let packed = key_source != FlashKey::Host;
-    let project = key_source == FlashKey::PackedRmsProjection;
+    let add_bias = key_source == FlashKey::PackedRmsProjectionBias;
+    let project = add_bias || key_source == FlashKey::PackedRmsProjection;
     let normalize = project || key_source == FlashKey::PackedRmsNorm;
     let depth = if project { 96 } else { 64 };
     let projection_terms = |col: usize| {
@@ -504,6 +513,7 @@ fn run_masked_flash_with_growing_cache(
             (64 + (col + 3) % 32, 1),
         ]
     };
+    let bias_at = |col: usize| ((col * 5 % 13) as i32 - 6) as f32 * 0.125;
     let rms_scale = |col: usize| {
         if col.is_multiple_of(2) {
             0.5_f32
@@ -769,11 +779,20 @@ fn run_masked_flash_with_growing_cache(
                     );
                     let fun = gguf_functions::packed_mul_mat(format, 64, depth as i64)
                         .ok_or("invalid Q5_0 projection fixture geometry")?;
+                    let projected = if add_bias {
+                        graph.create_named_value(
+                            "projected_rows",
+                            DataType::Float32,
+                            graph.value(k).shape().to_vec(),
+                        )
+                    } else {
+                        k
+                    };
                     let mut node = Node::new(
                         NodeId(0),
                         &fun.name,
                         vec![Some(normalized), Some(weight)],
-                        vec![k],
+                        vec![projected],
                     );
                     node.set_domain(&fun.domain);
                     node.overload = fun.overload.clone();
@@ -783,6 +802,27 @@ fn run_masked_flash_with_growing_cache(
                         nxrt_ir::ModelFunctionKey::from_function(&fun),
                         nxrt_loader::build_model_function(&fun, Some(12), Arc::from([]))?,
                     );
+                    if add_bias {
+                        let bias = graph.create_named_value(
+                            "projection_bias",
+                            DataType::Float32,
+                            vec![64.into()],
+                        );
+                        graph.set_initializer(
+                            bias,
+                            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                                DataType::Float32,
+                                vec![64],
+                                (0..64).flat_map(|col| bias_at(col).to_le_bytes()).collect(),
+                            ))),
+                        );
+                        graph.insert_node(Node::new(
+                            NodeId(0),
+                            "Add",
+                            vec![Some(projected), Some(bias)],
+                            vec![k],
+                        ));
+                    }
                 }
             }
             graph.refresh_model_function_specializations();
@@ -868,6 +908,42 @@ fn run_masked_flash_with_growing_cache(
                     .build()
                     .is_err(),
                 "retained projection must reject replaceable packed weights"
+            );
+        }
+        if add_bias {
+            let add = graph
+                .nodes()
+                .values()
+                .find(|node| node.op_type == "Add")
+                .unwrap();
+            let (add, bias) = (add.id(), add.inputs()[1].unwrap());
+            let mut replaceable = graph.clone();
+            replaceable.add_input(bias);
+            assert!(
+                build(replaceable)
+                    .execution_provider(provider.clone())
+                    .build()
+                    .is_err(),
+                "retained bias must reject even an initializer if it is caller-overridable"
+            );
+            let mut broadcast = graph.clone();
+            let scalar_vector = broadcast.create_value(DataType::Float32, vec![1.into()]);
+            broadcast.set_initializer(
+                scalar_vector,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float32,
+                    vec![1],
+                    0.25_f32.to_le_bytes().to_vec(),
+                ))),
+            );
+            broadcast.replace_input(add, 1, Some(scalar_vector));
+            broadcast.remove_initializer(bias).unwrap();
+            assert!(
+                build(broadcast)
+                    .execution_provider(provider.clone())
+                    .build()
+                    .is_err(),
+                "retained bias must reject a broadcastable vector with the wrong width"
             );
         }
         let mut all_live = graph.clone();
@@ -1114,6 +1190,11 @@ fn run_masked_flash_with_growing_cache(
                                     + intermediate(b.0) * (b.1 as f32 * 0.5)
                             } else {
                                 intermediate(col)
+                            };
+                            let scalar = if add_bias {
+                                scalar + bias_at(col)
+                            } else {
+                                scalar
                             };
                             assert_eq!(word, half::f16::from_f32(scalar).to_bits().to_ne_bytes());
                         }
