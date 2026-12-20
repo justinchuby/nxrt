@@ -535,6 +535,18 @@ advance by 96 rows. The first trimmed chunk contains 112 frames (4.48 s).
 The decoder aligns its last window to the end of the song, including when
 the source is shorter than a full window.
 
+To tune first audio separately from sustained throughput, pass
+`--stream-first-frames 96` to
+[`convert_ace_music_v1_flash_mobius_opset29.py`](../../scripts/convert_ace_music_v1_flash_mobius_opset29.py).
+Use `--only metadata` with an existing export and repeat its generation
+settings to reuse all learned graphs. The first decoder window must exceed
+the configured overlap and fit in a full chunk. With the default decoder,
+96 waits for 112 codes, publishes 80 frames (3.2 s) and then resumes the
+usual 96-frame stride. This changes the denoising context and can change
+the music even at the same seed. Smaller initial buffers can stall on
+slower devices. Compare first audio and playback stalls both cold and warm
+before choosing a setting. Buffered generation retains its own schedule.
+
 For throughput, queue independent requests by stage and compatible shape.
 The current export is single-row. Concurrent workers can reuse stored codes,
 but true tensor batching requires batch-aware graphs and explicit per-row

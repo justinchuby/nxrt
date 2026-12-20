@@ -44,7 +44,7 @@ PCM = (F, [1, CHANNELS, "samples"])
 DTYPES = {I: ir.DataType.INT64, F: ir.DataType.FLOAT, B: ir.DataType.BOOL}
 
 
-def _plan(op, noise, codec_chunk, codec_overlap, window=WINDOW, hop=HOP):
+def _plan(op, noise, codec_first, codec_hop, window=WINDOW, hop=HOP):
     frames = op.Shape(noise, start=0, end=1)
     # One window covers WINDOW frames; each later window adds HOP new frames.
     remaining = op.Max([0], op.Sub(frames, [window]))
@@ -53,8 +53,7 @@ def _plan(op, noise, codec_chunk, codec_overlap, window=WINDOW, hop=HOP):
         op.Add([1], op.Div(op.Add(remaining, [hop - 1]), [hop])),
         [0],
     )
-    last = op.Max([0], op.Sub(frames, [codec_chunk]))
-    codec_hop = codec_chunk - codec_overlap
+    last = op.Max([0], op.Sub(frames, [codec_first]))
     chunks = op.Where(
         op.Greater(frames, [0]),
         op.Add([1], op.Div(op.Add(last, [codec_hop - 1]), [codec_hop])),
@@ -63,9 +62,16 @@ def _plan(op, noise, codec_chunk, codec_overlap, window=WINDOW, hop=HOP):
     return op.ConstantOfShape(op.Shape(noise)), count, chunks
 
 
-def _open_window(op, codes, noise, song, index, window=WINDOW, hop=HOP):
+def _open_window(op, codes, noise, song, index, window=WINDOW, hop=HOP, first=None):
     start = op.Mul(index, [hop])
-    end = op.Min(op.Shape(codes), op.Add(start, [window]))
+    if first is None or first == window:
+        end = op.Min(op.Shape(codes), op.Add(start, [window]))
+    else:
+        # Only the first pass is short. Subsequent passes keep the full
+        # left context and advance by the decoder's regular hop.
+        limit = op.Add(start, [first])
+        start = op.Max([0], op.Sub(limit, [window]))
+        end = op.Min(op.Shape(codes), limit)
     window_noise = op.Slice(noise, start, end, [0])
     previous = op.Slice(song, start, end, [0])
     zeros = op.ConstantOfShape(op.Shape(window_noise))
@@ -119,18 +125,29 @@ def _commit_window(op, song, state, reference, rows, mask):
     return (op.ScatterND(song, op.Unsqueeze(rows, [1]), values),)
 
 
-def _codec_window(op, song, index, chunk, overlap, samples_per_frame):
+def _codec_window(op, song, index, chunk, overlap, samples_per_frame, first=None):
     hop = chunk - overlap
     frames = op.Shape(song, start=0, end=1)
     last = op.Max([0], op.Sub(frames, [chunk]))
-    start = op.Min(last, op.Mul(index, [hop]))
-    end = op.Min(frames, op.Add(start, [chunk]))
-    stable = op.Where(op.Equal(start, last), end, op.Sub(end, [overlap // 2]))
-    previous = op.Where(
-        op.Equal(index, [0]),
-        [0],
-        op.Add(op.Mul(op.Sub(index, [1]), [hop]), [chunk - overlap // 2]),
-    )
+    if first is None or first == chunk:
+        start = op.Min(last, op.Mul(index, [hop]))
+        end = op.Min(frames, op.Add(start, [chunk]))
+        stable = op.Where(op.Equal(start, last), end, op.Sub(end, [overlap // 2]))
+        previous = op.Where(
+            op.Equal(index, [0]),
+            [0],
+            op.Add(op.Mul(op.Sub(index, [1]), [hop]), [chunk - overlap // 2]),
+        )
+    else:
+        # A short song can have two windows starting at zero. Only the
+        # window reaching the true end may publish its right overlap.
+        limit = op.Add(op.Mul(index, [hop]), [first])
+        start = op.Min(last, op.Max([0], op.Sub(limit, [chunk])))
+        end = op.Min(frames, limit)
+        stable = op.Where(op.Equal(end, frames), end, op.Sub(end, [overlap // 2]))
+        previous = op.Where(
+            op.Equal(index, [0]), [0], op.Sub(limit, [hop + overlap // 2])
+        )
     latent = op.Unsqueeze(op.Slice(song, start, end, [0]), [0])
     pcm_start = op.Mul(op.Sub(previous, start), [samples_per_frame])
     pcm_end = op.Mul(op.Sub(stable, start), [samples_per_frame])
@@ -144,7 +161,9 @@ def _trim_pcm(op, pcm, start, end):
 def _helper_specs(codec_chunk, codec_overlap, samples_per_frame, evaluations):
     return {
         "audio_plan": (
-            lambda op, noise: _plan(op, noise, codec_chunk, codec_overlap),
+            lambda op, noise: _plan(
+                op, noise, codec_chunk, codec_chunk - codec_overlap
+            ),
             {"noise": SONG},
             {"initial": SONG, "windows": COUNT, "chunks": COUNT},
         ),
@@ -543,12 +562,23 @@ def audio_models(*, textproto=False):
     }
 
 
-def pipeline_windows(stream, out_dir, decoder):
+def stream_geometry(decoder, first_chunk):
+    chunk = decoder.get("chunk_frames", 128)
+    overlap = decoder.get("chunk_overlap", 32)
+    first = chunk if first_chunk is None else first_chunk
+    if not overlap < first <= chunk:
+        raise ValueError(
+            f"--stream-first-frames must exceed decoder overlap {overlap} "
+            f"and be at most {chunk}, got {first}"
+        )
+    return chunk, overlap, first
+
+
+def pipeline_windows(stream, out_dir, decoder, first_chunk=None):
     """Publish only stable rows. Each denoising pass unlocks one codec chunk."""
     import copy
 
-    chunk = decoder.get("chunk_frames", 128)
-    overlap = decoder.get("chunk_overlap", 32)
+    chunk, overlap, first = stream_geometry(decoder, first_chunk)
     hop = chunk - overlap
     window = chunk + REDO
     condition, source, prompt, lyrics, plan, denoise, codec = copy.deepcopy(
@@ -556,11 +586,25 @@ def pipeline_windows(stream, out_dir, decoder):
     )
     stream["steps"] = [condition, prompt, lyrics, plan, source, denoise, codec]
     stream["components"] = dict(stream["components"])
-    specs = _helper_specs(chunk, overlap, 1920, SOLVER_EVALUATIONS)
-    for step, build in (
-        (plan, lambda op, noise: _plan(op, noise, chunk, overlap, window, hop)),
-        (denoise["steps"][0], lambda op, *args: _open_window(op, *args, window, hop)),
-    ):
+    samples = decoder.get("samples_per_latent", 1920)
+    specs = _helper_specs(chunk, overlap, samples, SOLVER_EVALUATIONS)
+    helpers = [
+        (plan, lambda op, noise: _plan(op, noise, first, hop, first + REDO, hop)),
+        (
+            denoise["steps"][0],
+            lambda op, *args: _open_window(op, *args, window, hop, first + REDO),
+        ),
+    ]
+    if first != chunk:
+        helpers.append(
+            (
+                codec["steps"][0],
+                lambda op, *args: _codec_window(
+                    op, *args, chunk, overlap, samples, first
+                ),
+            )
+        )
+    for step, build in helpers:
         name = step["component"]
         _, inputs, outputs = specs[name]
         artifact = "stream_" + name
@@ -573,7 +617,7 @@ def pipeline_windows(stream, out_dir, decoder):
         "window_edges": [
             {
                 "cell": "music_codes",
-                "first": window,
+                "first": first + REDO,
                 "stride": hop,
                 "hold_back": REDO,
                 "inputs": [
@@ -588,7 +632,7 @@ def pipeline_windows(stream, out_dir, decoder):
             },
             {
                 "cell": "song",
-                "first": chunk,
+                "first": first,
                 "stride": hop,
                 "hold_back": 0,
                 "inputs": ["plan.chunks", "package.run"],

@@ -1428,12 +1428,22 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--lm-positions", type=int, default=ace_music_generation.LM_POSITIONS,
                         help="Total prompt and music-code positions for the LM export (default 8192)")
+    parser.add_argument("--stream-first-frames", type=int,
+                        help="First streaming decoder window in latent frames (default full decoder chunk)")
     args = parser.parse_args()
+    if args.stream_first_frames is not None:
+        if args.only and "metadata" not in args.only:
+            parser.error("--stream-first-frames requires metadata export")
+        config = args.snapshot / "decoder/config.json"
+        try:
+            ace_music_generation.audio.stream_geometry(json.loads(config.read_text()), args.stream_first_frames)
+        except (OSError, ValueError) as exc:
+            parser.error(f"Cannot plan streaming windows from {config}: {exc}")
     if not 1 <= args.lm_positions <= ace_music_generation.INITIAL_STATE_ROWS:
         parser.error(f"--lm-positions must fit the initial-state table (1..{ace_music_generation.INITIAL_STATE_ROWS})")
     if args.only and "lm" not in args.only and args.lm_positions != ace_music_generation.LM_POSITIONS:
         parser.error("--lm-positions requires exporting the LM. Use --only lm metadata")
-    convert_all(args.snapshot, args.output_dir, only=set(args.only) if args.only else None, lm_positions=args.lm_positions, bpm=args.bpm, key=args.key, seed=args.seed, steps=args.steps)
+    convert_all(args.snapshot, args.output_dir, only=set(args.only) if args.only else None, lm_positions=args.lm_positions, bpm=args.bpm, key=args.key, seed=args.seed, steps=args.steps, stream_first_frames=args.stream_first_frames)
     print(f"Done converting ACE-Music-V1-Flash to opset {OPSET} in {args.output_dir}")
 
 
