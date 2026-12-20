@@ -1353,6 +1353,22 @@ fn build_pipeline_handle(
                     many.iter().map(|(name, _)| name).collect::<Vec<_>>()
                 ),
             };
+            let delivery = if let Some(name) = &directory.spec.workflow.manifest.streaming_program {
+                let program = directory
+                    .spec
+                    .selected_workflow(Some(name))
+                    .map_err(anyhow::Error::msg)?
+                    .resolved_program();
+                let outputs = nxrt_engine::pipeline::streaming_pcm_output_names(&program)?;
+                anyhow::ensure!(
+                    delivery == crate::speech::SpeechOutputDelivery::Buffered
+                        && outputs.as_slice() == [audio_output.as_str()],
+                    "streaming program '{name}' must deliver the buffered speech output '{audio_output}' as raw PCM"
+                );
+                crate::speech::SpeechOutputDelivery::BufferedAndStreaming
+            } else {
+                delivery
+            };
             Some(crate::speech::SpeechCapability {
                 processor,
                 audio_output,

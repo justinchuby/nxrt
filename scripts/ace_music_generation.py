@@ -303,10 +303,10 @@ def write_package(
         loop,
         *program["steps"],
     ]
-    _publish_variants(out_dir, package, program)
+    _publish_variants(out_dir, package, program, decoder)
 
 
-def _publish_variants(out_dir, package, program):
+def _publish_variants(out_dir, package, program, decoder):
     """Keep one copy of every model graph and vary only the orchestration."""
     root = package["pipeline"]["workflow"]
     condition, loop, *_ = root["steps"]
@@ -392,8 +392,7 @@ def _publish_variants(out_dir, package, program):
             *program["steps"],
         ],
     }
-    # Reuse the exact denoiser and decoder schedule. Publish each trimmed
-    # codec chunk as raw float PCM without the offline whole-song peak pass.
+
     pcm = program["outputs"]["audio"]
     stream = {
         **root,
@@ -402,6 +401,7 @@ def _publish_variants(out_dir, package, program):
             "audio": {**pcm, "media": {**pcm["media"], "delivery": "streaming"}},
         },
     }
+    audio.pipeline_windows(stream, out_dir, decoder)
     # The converter stores each learned graph's weights in one adjacent
     # .onnx.data shard. Use file sizes without loading weights into Python.
     learned = set(audio.audio_models()) | {
@@ -463,9 +463,32 @@ def _publish_variants(out_dir, package, program):
             }
             doc = {**doc, "pipeline": {**doc["pipeline"], "workflow": workflow}}
             if name == "generate":
-                # Named workflows inherit the component table.
+                # Select either delivery mode on one resident component set.
+                # Only the window helpers differ between the two schedules.
+                shared = {
+                    **stream,
+                    "manifest": {**workflow["manifest"], **stream["manifest"]},
+                }
+
+                def resident(entry, workflow=workflow):
+                    named = {**entry}
+                    workflow["components"].update(named.pop("components"))
+                    named["manifest"] = {
+                        **workflow["manifest"],
+                        **entry.get("manifest", {}),
+                    }
+                    return named
+
                 doc["pipeline"]["additional_workflows"] = {
-                    "render_audio": {**program, "manifest": workflow["manifest"]}
+                    "render_audio": {**program, "manifest": workflow["manifest"]},
+                    "stream_audio": resident(shared),
+                    "codes": resident(codes),
+                    "render": resident(render),
+                }
+                workflow["manifest"] = {
+                    **workflow["manifest"],
+                    "streaming_program": "stream_audio",
+                    "resident_programs": ["codes", "render", "render_audio"],
                 }
         weights = {shards[key] for key in learned.intersection(workflow["components"])}
         hardware = dict(package["hardware_requirements"])

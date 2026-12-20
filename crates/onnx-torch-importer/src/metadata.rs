@@ -11,9 +11,9 @@ use nxrt_metadata::{
     SessionMutationPolicy, ShapeRecurrence, StateAliasing, StateGroupCapabilities,
     StateGroupContract, StateKind, StateManagement, StatePortAccess, StatePortAlias, StatePortRole,
     StateReleaseBoundary, StateReuse, StateUpdate, TensorContract, TensorDimension,
-    WorkflowComponent, WorkflowEmitMode, WorkflowInput, WorkflowInputSource, WorkflowManifest,
-    WorkflowOutput, WorkflowOutputFamily, WorkflowOutputRole, WorkflowSpec, WorkflowStateCell,
-    WorkflowStateClass, WorkflowStateScope, WorkflowStep,
+    WorkflowComponent, WorkflowEmitMode, WorkflowInput, WorkflowInputSource, WorkflowOutput,
+    WorkflowOutputFamily, WorkflowOutputRole, WorkflowSpec, WorkflowStateCell, WorkflowStateClass,
+    WorkflowStateScope, WorkflowStep,
     schema::{ServingServiceContract, StateServiceContract},
 };
 
@@ -345,9 +345,7 @@ pub(crate) fn synthesize_inference_metadata(
 
     let workflow = WorkflowSpec {
         storage_policy: Default::default(),
-        manifest: WorkflowManifest {
-            adapter_abis: BTreeMap::new(),
-        },
+        manifest: Default::default(),
         inputs: wf_inputs,
         outputs: wf_outputs,
         publication_mode: Default::default(),

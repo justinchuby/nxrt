@@ -93,7 +93,11 @@ full-vocabulary LM. Re-export the LM to restrict the projection to music codes.
 The [package variants](../../../docs/genai/AUTHORING_GUIDE.md#sharing-graphs-and-weights-between-execution-modes)
 select full generation, reusable codes, rendering or raw PCM output via
 `EngineConfig::package_variant`. See the [Native round-trip test](../../../crates/nxrt-engine/tests/ace_music_v1_flash_e2e.rs)
-for moving a code row between engines.
+for moving a code row between engines. Newly exported default packages can
+also keep one worker resident for all modes. Select `codes` or `render` with
+`run_named_pipeline_outputs`, or request `stream: true` with raw PCM on
+the same speech model ID used for WAV. The stream runs the LM, denoiser
+and decoder concurrently over stable prefixes.
 
 For callers with their own conditioning, `run_named_pipeline_outputs` still
 accepts `render_audio` with single-row DiT `prompt_ids` and `lyric_ids`,

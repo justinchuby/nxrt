@@ -1300,7 +1300,8 @@ graph {
             )?;
             components
                 .bind_semantic_payload_scope(runtime.worker.session_allocation_scope.clone())?;
-            runtime.backend.native_components = Some(std::cell::RefCell::new(components));
+            runtime.backend.native_components =
+                Some(std::rc::Rc::new(std::cell::RefCell::new(components)));
         }
         #[derive(Default)]
         struct SourceHost {
