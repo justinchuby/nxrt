@@ -760,6 +760,7 @@ pub(super) struct HostKernelContext<'a> {
     pub(super) stream: Option<super::device::InvocationStream>,
     pub(super) device_submission_active: bool,
     pub(super) device_replay: Option<crate::device_recording::ReplaySubmission>,
+    pub(super) device_index_seal: Option<crate::device_recording::ReplayIndexSeal>,
 }
 
 pub(super) unsafe extern "C" fn bound_output_extent(
@@ -834,6 +835,7 @@ impl<'a> HostKernelContext<'a> {
             device_scratch: None,
             device_submission_active: false,
             device_replay: None,
+            device_index_seal: None,
             resources: None,
             native_code: None,
             stream: None,
@@ -842,6 +844,13 @@ impl<'a> HostKernelContext<'a> {
 
     pub(super) fn device_inputs_mut(&mut self) -> &mut [Option<HostOrtValue>] {
         &mut self.inputs
+    }
+
+    pub(super) fn matches_sealed_index(&self, slot: usize, address: usize) -> bool {
+        self.inputs.get(slot).and_then(Option::as_ref).is_some_and(|value| {
+            matches!(&value.storage, HostOrtValueStorage::Replay { buffer, len, writable: false }
+                if buffer.token.addr() == address && *len != 0)
+        })
     }
 
     pub(super) fn acquired_device_outputs(&self) -> Result<&[HostOrtValue]> {
@@ -1032,6 +1041,7 @@ impl<'a> HostKernelContext<'a> {
             device_scratch: None,
             device_submission_active: false,
             device_replay: None,
+            device_index_seal: None,
             stream: None,
             resources: None,
             native_code: None,

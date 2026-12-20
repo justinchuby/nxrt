@@ -63,6 +63,15 @@ pub use provider::AmdGpuExecutionProvider;
 /// ONNX opset supported by the native AMD GPU path.
 pub const ONNX_OPSET: u64 = 29;
 
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn retained_get_rows_width(kernel: &dyn nxrt_ep_api::Kernel) -> Option<usize> {
+    kernel
+        .as_any()
+        .downcast_ref::<packed_get_rows::GetRows>()?
+        .retained_width()
+}
+
 /// Typed scope of the first retained profile: one shared BOOL scratch value
 /// produced by the aggregate INT64 mask converter.
 #[cfg(target_os = "linux")]

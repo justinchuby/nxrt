@@ -2,7 +2,7 @@ use std::ffi::c_char;
 
 use nxrt_ep_api::abi::extensions::write_c_error;
 use nxrt_ep_api::abi::semantic_state::{STATE_UNKNOWN, STATELESS, SemanticStateApiV1};
-use nxrt_ep_api::device_recording::{ReplayScratchSpec, ReplayStatePair};
+use nxrt_ep_api::device_recording::{ReplayIndexSeal, ReplayScratchSpec, ReplayStatePair};
 use nxrt_ep_plugin::{compute::ExportedComputeInfo, nxrt_api::OrtNodeComputeInfo};
 
 static API: SemanticStateApiV1 = SemanticStateApiV1::new(query);
@@ -11,15 +11,21 @@ static API: SemanticStateApiV1 = SemanticStateApiV1::new(query);
 /// `info` must identify a live ComputeInfo compiled by this image, and both
 /// output addresses must be writable. The query performs no device work.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nxrt_query_retained_device_v2(
+pub unsafe extern "C" fn nxrt_query_retained_device_v3(
     info: *const OrtNodeComputeInfo,
     requested: *const ReplayStatePair,
     requested_count: usize,
     scratch: *mut ReplayScratchSpec,
     scratch_count: *mut usize,
+    index_seal: *mut ReplayIndexSeal,
 ) -> u8 {
     std::panic::catch_unwind(|| {
-        if info.is_null() || requested.is_null() || scratch.is_null() || scratch_count.is_null() {
+        if info.is_null()
+            || requested.is_null()
+            || scratch.is_null()
+            || scratch_count.is_null()
+            || index_seal.is_null()
+        {
             return 0;
         }
         // SAFETY: The Native host calls this on the exact compiled info from
@@ -50,12 +56,26 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v2(
                 .copied()
                 .collect();
         let mut scratch_specs = Vec::with_capacity(count);
+        let mut sealed = None;
         for (index, entry) in compiled.entries.iter().enumerate() {
             if let Some(dtype) = nxrt_ep_amdgpu::retained_mask_dtype(entry.kernel.as_ref()) {
                 let Some(spec) = compiled.replay_scratch_source(index) else {
                     return 0;
                 };
                 if spec.slot != scratch_specs.len() || spec.onnx_dtype != dtype.to_onnx() {
+                    return 0;
+                }
+                scratch_specs.push(spec);
+                continue;
+            }
+            if let Some(width) = nxrt_ep_amdgpu::retained_get_rows_width(entry.kernel.as_ref()) {
+                let (Some(seal), Some(spec)) = (
+                    compiled.replay_index_seal(index),
+                    compiled.replay_scratch_from_input(index, 1, width),
+                ) else {
+                    return 0;
+                };
+                if spec.slot != scratch_specs.len() || sealed.replace(seal).is_some() {
                     return 0;
                 }
                 scratch_specs.push(spec);
@@ -81,6 +101,7 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v2(
         unsafe {
             std::ptr::copy_nonoverlapping(scratch_specs.as_ptr(), scratch, count);
             scratch_count.write(count);
+            index_seal.write(sealed.unwrap_or_default());
         }
         1
     })

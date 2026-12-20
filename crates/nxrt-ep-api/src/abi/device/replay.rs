@@ -1,5 +1,7 @@
 use super::*;
-use crate::device_recording::{ReplayScratchSpec, ReplayStatePair, ReplaySubmission};
+use crate::device_recording::{
+    ReplayIndexSeal, ReplayScratchSpec, ReplayStatePair, ReplaySubmission,
+};
 use std::{
     cell::RefCell,
     sync::atomic::{AtomicU64, Ordering},
@@ -13,17 +15,23 @@ type QueryRetained = unsafe extern "C" fn(
     usize,
     *mut ReplayScratchSpec,
     *mut usize,
+    *mut ReplayIndexSeal,
 ) -> u8;
 
 struct TypedScratch {
     source: usize,
     dtype: DataType,
+    trailing_width: usize,
 }
 
 impl TypedScratch {
     fn resolve(&self, inputs: &[TensorSpec]) -> Result<TensorSpec> {
         let input = &inputs[self.source];
-        let len = checked_expected_bytes(self.dtype, &input.shape)
+        let mut shape = input.shape.clone();
+        if self.trailing_width != 0 {
+            shape.push(self.trailing_width);
+        }
+        let len = checked_expected_bytes(self.dtype, &shape)
             .filter(|&bytes| bytes != 0 && bytes <= isize::MAX as usize)
             .ok_or_else(|| kernel_error(format!(
                 "retained {:?} scratch from input {} shape {:?} needs a nonempty addressable extent",
@@ -31,7 +39,7 @@ impl TypedScratch {
             )))?;
         Ok(TensorSpec {
             dtype: self.dtype,
-            shape: input.shape.clone(),
+            shape,
             len,
         })
     }
@@ -236,6 +244,7 @@ pub struct PreparedDeviceReplay {
     owner: Option<ReplayOwner>,
     layout: ReplayLayout,
     scratch: Vec<TypedScratch>,
+    index_seal: Option<ReplayIndexSeal>,
     host_slots: Box<[usize]>,
 }
 
@@ -276,11 +285,12 @@ pub(crate) fn prepare_replay(
     // carry pair. Several ports may use the same boundary shape source.
     let mut count = pairs.len();
     let mut scratch = vec![ReplayScratchSpec::default(); count];
+    let mut seal = ReplayIndexSeal::default();
     let query = unsafe {
         runtime
             .lib
             .library()
-            .get::<QueryRetained>(b"nxrt_query_retained_device_v2\0")
+            .get::<QueryRetained>(b"nxrt_query_retained_device_v3\0")
     }
     .map_err(|_| unsupported())?;
     let requested = pairs
@@ -294,6 +304,7 @@ pub(crate) fn prepare_replay(
             requested.len(),
             scratch.as_mut_ptr(),
             &mut count,
+            &mut seal,
         )
     } != 1
     {
@@ -303,7 +314,14 @@ pub(crate) fn prepare_replay(
         .get(..count)
         .filter(|specs| !specs.is_empty())
         .ok_or_else(unsupported)?;
-    prepare_authorized(shared, host_slots, maximum_extents, pairs, scratch)
+    prepare_authorized(
+        shared,
+        host_slots,
+        maximum_extents,
+        pairs,
+        scratch,
+        (seal != ReplayIndexSeal::default()).then_some(seal),
+    )
 }
 
 pub(super) fn prepare_authorized(
@@ -312,6 +330,7 @@ pub(super) fn prepare_authorized(
     maximum_extents: &HashMap<SymbolId, usize>,
     pairs: &[(usize, usize)],
     specs: &[ReplayScratchSpec],
+    index_seal: Option<ReplayIndexSeal>,
 ) -> Result<PreparedDeviceReplay> {
     let runtime = &shared.runtime;
     let Some((boundary, DeviceContract::Explicit(template))) =
@@ -327,12 +346,26 @@ pub(super) fn prepare_authorized(
         )
     };
     let layout = ReplayLayout::new(template.resolve(maximum_extents, true)?, pairs, host_slots)?;
+    if let Some(seal) = index_seal {
+        let valid = layout.capacity.inputs.get(seal.input).is_some_and(|spec| {
+            layout.carry[seal.input].is_none()
+                && matches!(spec.dtype, DataType::Int32 | DataType::Int64)
+                && seal.onnx_dtype == spec.dtype.to_onnx()
+                && spec.len != 0
+                && seal.rows > 0
+        });
+        if !valid {
+            return Err(kernel_error(
+                "retained index seal must describe an exact non-carried signed Host input and a positive compiled packed table row bound",
+            ));
+        }
+    }
     let scratch = specs.iter().enumerate().map(|(order, spec)| {
         let dtype = DataType::from_onnx(spec.onnx_dtype)
             .filter(|dtype| dtype.byte_size() != 0 && !matches!(dtype, DataType::Undefined | DataType::String));
         match dtype {
             Some(dtype) if spec.slot == order
-                && layout.carry.get(spec.source_input) == Some(&None) => Ok(TypedScratch { source: spec.source_input, dtype }),
+                && layout.carry.get(spec.source_input) == Some(&None) =>                 Ok(TypedScratch { source: spec.source_input, dtype, trailing_width: spec.trailing_width }),
             _ => Err(kernel_error(format!(
                 "invalid retained scratch descriptor {spec:?}; use the complete ordered typed route sized from its non-carried source inputs"
             ))),
@@ -418,6 +451,7 @@ pub(super) fn prepare_authorized(
         }),
         layout,
         scratch,
+        index_seal,
         host_slots: host_slots.into(),
     })
 }
@@ -480,7 +514,14 @@ impl PreparedDeviceReplay {
                     let SubmissionInput::Staged(Some(staged)) = stage_input(spec, bytes)? else {
                         unreachable!("staging always returns owned bytes")
                     };
+                    if let Some(seal) = self.index_seal.filter(|seal| seal.input == index) {
+                        seal_host_indices(&staged, spec, seal.rows)?;
+                    }
                     uploads.push((index, staged));
+                } else if self.index_seal.is_some_and(|seal| seal.input == index) {
+                    return Err(kernel_error(
+                        "retained packed GetRows requires nonempty sealed Host indices",
+                    ));
                 }
                 (
                     owner.inputs[index].as_ref().expect("uncarried allocation"),
@@ -554,6 +595,19 @@ impl PreparedDeviceReplay {
                         .expect("bound input"),
                     Some(&stream),
                 )?;
+            }
+            if let Some(seal) = self.index_seal {
+                let Some(HostOrtValue {
+                    storage: HostOrtValueStorage::Replay { writable, .. },
+                    ..
+                }) = &mut context.device_inputs_mut()[seal.input]
+                else {
+                    return Err(kernel_error(
+                        "retained packed indices lost their exact owned upload endpoint",
+                    ));
+                };
+                *writable = false;
+                context.device_index_seal = Some(seal);
             }
             Ok(())
         })();

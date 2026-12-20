@@ -30,6 +30,17 @@ pub struct ReplayScratchSpec {
     pub slot: usize,
     pub source_input: usize,
     pub onnx_dtype: i32,
+    /// Zero for a shape-preserving byte count, otherwise append this width.
+    pub trailing_width: usize,
+}
+
+/// A signed Host input to seal against the compiled immutable table.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplayIndexSeal {
+    pub input: usize,
+    pub onnx_dtype: i32,
+    pub rows: i64,
 }
 
 /// Unsubmitted or pending recording. Its owner retains the graph, loaded
@@ -59,6 +70,12 @@ pub trait DeviceRecording: Any + Send {
 /// This kernel can record into a partition graph without an eager execution,
 /// reading device payloads, or requiring per-entry workspace.
 pub trait DeviceRecordingKernel {
+    /// A positional operand that must be certified by the Native host before
+    /// any recording in this partition. `input` is relative to this kernel.
+    fn index_seal(&self) -> Option<ReplayIndexSeal> {
+        None
+    }
+
     /// Start an empty graph on exactly the supplied active Device stream or
     /// reject it. No device computation may be enqueued here.
     fn begin_recording(&self, stream: NonZeroUsize) -> Result<Box<dyn DeviceRecording>>;
