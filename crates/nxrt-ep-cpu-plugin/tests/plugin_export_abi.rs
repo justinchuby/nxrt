@@ -11,7 +11,7 @@ use std::ffi::CStr;
 use std::ptr;
 
 use libloading::Library;
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 
 /// Find the cdylib produced by this crate's build.
 fn find_cdylib() -> std::path::PathBuf {
@@ -170,7 +170,7 @@ mod mock_kernel_ctx {
     use std::ffi::c_void;
     use std::ptr;
 
-    use nxrt_ort_sys as ort;
+    use nxrt_api as ort;
 
     /// A mock tensor: flat f32 data + shape.
     pub struct MockTensor {

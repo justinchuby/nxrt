@@ -401,11 +401,11 @@ pub struct Executor {
     /// immutable `(graph, plan)` at executor construction so per-step external
     /// and in-place KV alias bindings resolve in O(1) without graph walks.
     pub(super) input_binding_shape_policies: FastMap<ValueId, InputBindingShapePolicy>,
-    /// F5 Stage 1 — master switch for the steady-state decode-plan memo. Default
-    /// ON; disabled by `ONNX_GENAI_DECODE_MEMO=0`. Consulted on the top-level CPU
+    /// F5 Stage 1 — master switch for the steady-state decode-plan memo. Enabled
+    /// by default. Consulted on the top-level CPU
     /// eager decode path — including the normal persistent-KV-binding case.
     pub(super) decode_memo_enabled: bool,
-    /// When set (`ONNX_GENAI_DECODE_MEMO_VERIFY=1`, or always under
+    /// When set (`NXRT_DECODE_MEMO_VERIFY=1`, or always under
     /// `debug_assertions`), every memo replay is asserted equal to a fresh
     /// `resolve_soft` — the R1 verifiable safety net. Off in release by default.
     pub(super) decode_memo_verify: bool,
@@ -430,7 +430,7 @@ pub struct Executor {
     /// Diagnostic counters (proof the memo actually fires on the real path, so a
     /// gate that silently excludes it is never shipped again). Incremented per
     /// memo-eligible eager step; a summary is emitted on drop when
-    /// `ONNX_GENAI_DECODE_MEMO_STATS=1`.
+    /// `NXRT_DECODE_MEMO_STATS=1`.
     pub(super) decode_memo_primed_count: u64,
     pub(super) decode_memo_rebuilt_count: u64,
     pub(super) decode_memo_replayed_count: u64,
@@ -444,8 +444,7 @@ pub struct Executor {
     /// nodes to elide on a matching replay, guarded by a per-source buffer
     /// identity signature. Invalidated on every non-replay step (mirrors the
     /// Stage-1 Chew defense-in-depth) so a stale plan from a retired/errored
-    /// step can never serve a future replay. Default ON (shares the Stage-1
-    /// `ONNX_GENAI_DECODE_MEMO` gate; set =0 to disable).
+    /// step can never serve a future replay. Shares the Stage-1 memo gate.
     pub(super) decode_view_plan: Option<DecodeViewPlan>,
     /// F5 Stage 2 counters. `views_reused` = zero-copy view aliases reinstated
     /// without rebuild; `dispatch_elided` = pure-view plan nodes whose re-dispatch
@@ -486,7 +485,7 @@ pub struct Executor {
     /// Successful dead-input buffer aliases, retained for parity/safety tests.
     pub(super) compute_in_place_alias_count: u64,
     /// Opt-in (default OFF) master switch for the single-trip `Scan` inline
-    /// dual-path (`ONNX_GENAI_SCAN_INLINE_SINGLE_TRIP`). When ON, a `Scan` whose
+    /// dual-path (`NXRT_SCAN_INLINE_SINGLE_TRIP`). When ON, a `Scan` whose
     /// runtime scan-axis length is exactly 1 (a single decode step) runs its body
     /// once straight-line instead of the generic `exec_scan` loop; any other
     /// trip count — including prefill at `prompt_len > 1` — keeps the unchanged
@@ -1836,26 +1835,24 @@ pub(super) fn shape_references_any(shape: &[Dim], symbols: &HashSet<SymbolId>) -
         .any(|d| matches!(d, Dim::Symbolic(s) if symbols.contains(s)))
 }
 
-/// Whether the opt-in per-step replay verification (`ONNX_GENAI_DECODE_MEMO_VERIFY`)
+/// Whether the opt-in per-step replay verification (`NXRT_DECODE_MEMO_VERIFY`)
 /// is set. Always on under `debug_assertions`.
 pub(super) fn decode_memo_verify_env_enabled() -> bool {
     matches!(
-        std::env::var("ONNX_GENAI_DECODE_MEMO_VERIFY")
-            .ok()
-            .as_deref(),
+        std::env::var("NXRT_DECODE_MEMO_VERIFY").ok().as_deref(),
         Some("1") | Some("true") | Some("on")
     )
 }
 
 /// Whether the single-trip `Scan` inline dual-path is enabled
-/// (`ONNX_GENAI_SCAN_INLINE_SINGLE_TRIP`). Default OFF: this is an opt-in
+/// (`NXRT_SCAN_INLINE_SINGLE_TRIP`). Default OFF: this is an opt-in
 /// correctness-foundation path, so it engages only on an explicit ON value
 /// (`1`/`true`/`on`, case-insensitive, whitespace-trimmed). Every other state —
 /// unset, empty, `0`, or unrecognized — leaves it OFF, so the executor keeps
 /// running the unchanged `exec_scan` loop for every trip count.
 pub(super) fn scan_inline_single_trip_env_enabled() -> bool {
     matches!(
-        std::env::var("ONNX_GENAI_SCAN_INLINE_SINGLE_TRIP")
+        std::env::var("NXRT_SCAN_INLINE_SINGLE_TRIP")
             .ok()
             .as_deref()
             .map(str::trim)

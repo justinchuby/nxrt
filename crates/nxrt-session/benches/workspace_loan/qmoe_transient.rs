@@ -79,14 +79,14 @@ pub(super) fn run(selected: usize, samples: usize, smoke: bool, source: Source) 
         "--qmoe-transient selects 1 or 4 fixture experts"
     );
     assert_eq!(
-        std::env::var("ONNX_GENAI_WEIGHT_OFFLOAD").as_deref(),
+        std::env::var("NXRT_WEIGHT_OFFLOAD").as_deref(),
         Ok(source.offload()),
-        "set ONNX_GENAI_WEIGHT_OFFLOAD={} for --qmoe-source={}",
+        "set NXRT_WEIGHT_OFFLOAD={} for --qmoe-source={}",
         source.offload(),
         source.label()
     );
     assert_eq!(
-        std::env::var("ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH").as_deref(),
+        std::env::var("NXRT_WEIGHT_OFFLOAD_PREFETCH").as_deref(),
         Ok("0")
     );
     // These are properties of the checked-in fixture, not runtime dimensions.

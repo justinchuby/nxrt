@@ -472,13 +472,13 @@ enum CaptureClassifier {
 }
 
 impl CaptureClassifier {
-    /// Resolve the classifier from `ONNX_GENAI_CAPTURE_CLASSIFIER`
+    /// Resolve the classifier from `NXRT_CAPTURE_CLASSIFIER`
     /// (`failsafe`|`fail-safe`|`1` ⇒ fail-safe, `denylist`|`deny`|`0` ⇒
     /// denylist). Defaults to [`FailSafe`](Self::FailSafe): a false
     /// "capture-safe" is silent decode corruption, so the safe-by-default choice
     /// is to keep an op eager whenever its shape lineage is not provably pinned.
     fn from_env() -> Self {
-        match std::env::var("ONNX_GENAI_CAPTURE_CLASSIFIER") {
+        match std::env::var("NXRT_CAPTURE_CLASSIFIER") {
             Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
                 "denylist" | "deny" | "0" => Self::Denylist,
                 _ => Self::FailSafe,

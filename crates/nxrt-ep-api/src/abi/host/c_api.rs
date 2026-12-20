@@ -4,8 +4,8 @@ use std::path::Path;
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
+use nxrt_api as ort;
 use nxrt_ir::{Attribute, DataType};
-use nxrt_ort_sys as ort;
 
 use crate::error::{EpError, Result};
 
@@ -29,10 +29,7 @@ extern "C" fn host_get_version_string() -> *const c_char {
         .as_ptr()
 }
 
-#[cfg(windows)]
-pub(in crate::abi) type OrtChar = u16;
-#[cfg(not(windows))]
-pub(in crate::abi) type OrtChar = c_char;
+pub(in crate::abi) use ort::NxrtPathChar as OrtChar;
 
 pub(in crate::abi) fn host_default_logger() -> *const ort::OrtLogger {
     static LOGGER: u8 = 0;
@@ -1111,6 +1108,10 @@ pub(super) unsafe extern "C" fn host_get_tensor_mutable_data(
         HostOrtValueStorage::Retained(_)
             | HostOrtValueStorage::Strings(_)
             | HostOrtValueStorage::Resident(_)
+            | HostOrtValueStorage::Replay {
+                writable: false,
+                ..
+            }
             | HostOrtValueStorage::ExternalDevice { .. }
     ) {
         return status_error(
@@ -2105,7 +2106,10 @@ pub(super) unsafe extern "C" fn host_kernel_context_get_output(
     if let Some(bound_dims) = value.tensor.dims.as_deref()
         && bound_dims != dims
     {
-        if matches!(value.storage, HostOrtValueStorage::Device(_)) {
+        if matches!(
+            value.storage,
+            HostOrtValueStorage::Device(_) | HostOrtValueStorage::Replay { .. }
+        ) {
             return status_with_code(
                 ort::ORT_INVALID_ARGUMENT,
                 &format!(

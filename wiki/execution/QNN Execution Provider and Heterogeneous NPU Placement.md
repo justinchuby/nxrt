@@ -170,8 +170,8 @@ Windows ARM64 上可显式调用 `QnnSharedContext::from_mapped_binary_file(runt
 使用 ORT 后端时，QNN 插件的库路径、设备和 provider options 通过通用插件语法配置，替代原先逐项设置的 QNN 环境变量。例如在 PowerShell 中：
 
 ```powershell
-$env:ONNX_GENAI_EP = 'plugin:C:\qnn\onnxruntime_providers_qnn.dll|device=NPU|opt.backend_path=C:\qnn\QnnHtp.dll|opt.htp_performance_mode=burst'
-$env:ONNX_GENAI_ORT_SESSION_OPTIONS = 'session.disable_cpu_ep_fallback=1,ep.context_enable=1,ep.context_file_path=C:\qnn\model_ctx.onnx,ep.context_embed_mode=1'
+$env:NXRT_EP = 'plugin:C:\qnn\onnxruntime_providers_qnn.dll|device=NPU|opt.backend_path=C:\qnn\QnnHtp.dll|opt.htp_performance_mode=burst'
+$env:NXRT_ORT_SESSION_OPTIONS = 'session.disable_cpu_ep_fallback=1,ep.context_enable=1,ep.context_file_path=C:\qnn\model_ctx.onnx,ep.context_embed_mode=1'
 ```
 
 使用 `opt.<key>` 传入 QNN provider options，比如 `backend_type`、`vtcm_mb`、`htp_arch`、`soc_model` 和 `device_id`；`backend_path` 和 `backend_type` 二选一。第二行仅在需要配置 ORT 的节点回退或 EPContext 导出时使用；禁止节点回退不会取消显式添加的整会话 CPU 备选项。Rust 调用方可以直接设置 `SessionOptions.session_config_entries`。`qnn` 简写仍尝试加载当前目录中的平台默认插件并选择 NPU/HTP；自定义路径请用 `plugin:`。原生 `nxrt-ep-qnn` 的 `QnnConfig` 不受影响。

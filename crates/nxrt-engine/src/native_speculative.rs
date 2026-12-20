@@ -131,7 +131,7 @@ pub(crate) struct NativeSpeculativeExecution {
     /// Adaptive dynamic-`k` controller adjusting proposal width per step.
     dynamic_k: dynamic_k::DynamicDraftWidth,
     /// Cumulative per-phase timings, accumulated across blocks and reported
-    /// once when `ONNX_GENAI_PROFILE_SPEC_PHASES` is set. They live on the
+    /// once when `NXRT_PROFILE=spec` is set. They live on the
     /// driver rather than on one block because the figure a reader wants is
     /// the generation's, and a block does not know it is the last.
     t_base: f64,
@@ -841,7 +841,15 @@ impl<'a> NativeSpeculativeDriver<'a> {
             "prepared speculative physical prefix is shorter than its admitted proof; restore/reset the session before proposal execution"
         );
         if prefix.tokens() == 0 {
-            self.session.reset()?;
+            let identity = authority.logical_identity();
+            if self.session.current_len() == 0 && self.session.owns_logical_state(identity) {
+                // This empty CUDA generation is already admitted. Resetting it
+                // would invalidate the enclosing turn's rollback checkpoint.
+                self.session.ensure_logical_state(identity)?;
+            } else {
+                self.session.reset()?;
+                self.session.bind_logical_state(identity)?;
+            }
         } else if self.session.current_len() > prefix.tokens() {
             self.session.rewind(prefix.tokens())?;
         }
@@ -865,10 +873,10 @@ impl<'a> NativeSpeculativeDriver<'a> {
         }
 
         // Env-gated per-phase timing to ground the base-decode-fusion analysis.
-        // ONNX_GENAI_PROFILE_SPEC_PHASES=1 prints cumulative ms for the base
+        // NXRT_PROFILE=spec prints cumulative ms for the base
         // decode / propose / verify / commit phases at the end of generation.
         // Inert (no Instant calls) unless the env var is set.
-        let phase_profile = std::env::var("ONNX_GENAI_PROFILE_SPEC_PHASES").is_ok();
+        let phase_profile = nxrt_tracer::profile::probes().speculative;
 
         let mut block = NativeSpeculativeBlock {
             prompt_tokens,

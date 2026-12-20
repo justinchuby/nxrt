@@ -23,20 +23,20 @@
 //! ```bash
 //! python3 scripts/qwen_q4_f32_oracle.py --case qwen2.5-1.5b \
 //!   --rewrite-acc1-dir target/qwen15b-acc1
-//! ONNX_GENAI_QWEN15B_CUDA_DIR=/path/to/deployed/model \
-//! ONNX_GENAI_QWEN15B_ACC1_DIR=target/qwen15b-acc1 \
+//! NXRT_QWEN15B_CUDA_DIR=/path/to/deployed/model \
+//! NXRT_QWEN15B_ACC1_DIR=target/qwen15b-acc1 \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
 //!   --features native-cuda --test qwen2_5_1_5b_divergence \
 //!   -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]
 
+#[path = "common/scored.rs"]
+mod scored;
+
 use std::path::{Path, PathBuf};
 
-use nxrt_engine::{
-    Engine, EngineConfig, EngineDecodeBackend, GenerateOptions, GeneratePrompt, GenerateRequest,
-    NativeDecodeDevice,
-};
+use nxrt_engine::{GenerateOptions, GeneratePrompt, GenerateRequest, NativeDecodeDevice};
 
 const DEFAULT_MODEL_DIR: &str =
     "/home/justinchu/.foundry/cache/models/Microsoft/qwen2.5-1.5b-instruct-cuda-gpu-4/v4";
@@ -82,48 +82,32 @@ const BENCH_NATIVE_ORACLE_TOKENS: &[u32] = &[
 fn next_token_from_prefix(
     dir: &Path,
     prefix: &[u32],
-    backend: EngineDecodeBackend,
+
     native_device: Option<NativeDecodeDevice>,
-) -> anyhow::Result<nxrt_engine::GenerateResult> {
-    let mut engine = Engine::from_dir(
-        dir,
-        EngineConfig {
-            decode_backend: backend,
-            native_device,
-            ..EngineConfig::default()
-        },
-    )?;
+) -> anyhow::Result<scored::Observation> {
     let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(prefix.to_vec()));
     request.options.max_new_tokens = 1;
     request.options.temperature = 0.0;
     request.options.greedy = true;
     request.options.stop_on_eos = false;
     request.options.top_logprobs = Some(8);
-    engine.generate(request)
+    scored::generate(dir, native_device, request)
 }
 
 fn next_token(
     dir: &Path,
-    backend: EngineDecodeBackend,
+
     native_device: Option<NativeDecodeDevice>,
-) -> anyhow::Result<nxrt_engine::GenerateResult> {
-    next_token_from_prefix(dir, DIVERGENT_PREFIX, backend, native_device)
+) -> anyhow::Result<scored::Observation> {
+    next_token_from_prefix(dir, DIVERGENT_PREFIX, native_device)
 }
 
 fn generate_benchmark_prompt(
     dir: &Path,
-    backend: EngineDecodeBackend,
+
     native_device: Option<NativeDecodeDevice>,
     top_logprobs: Option<usize>,
-) -> anyhow::Result<nxrt_engine::GenerateResult> {
-    let mut engine = Engine::from_dir(
-        dir,
-        EngineConfig {
-            decode_backend: backend,
-            native_device,
-            ..EngineConfig::default()
-        },
-    )?;
+) -> anyhow::Result<scored::Observation> {
     let mut request = GenerateRequest::new(GeneratePrompt::Text(BENCH_PROMPT.to_string()));
     request.options = GenerateOptions {
         max_new_tokens: BENCH_DIVERGENCE_INDEX + 1,
@@ -133,52 +117,40 @@ fn generate_benchmark_prompt(
         top_logprobs,
         ..GenerateOptions::default()
     };
-    engine.generate(request)
+    scored::generate(dir, native_device, request)
 }
 
-fn assert_oracle_token(label: &str, result: &nxrt_engine::GenerateResult) {
+fn assert_oracle_token(label: &str, result: &scored::Observation) {
     assert_eq!(result.token_ids, [NATIVE_ORACLE_TOKEN], "{label}");
-    let top = &result
-        .logprobs
-        .as_ref()
-        .expect("top_logprobs requested but absent")
-        .get(0)
-        .expect("scored token must exist")
-        .top();
+    let top = &result.top[0];
     assert_eq!(
-        top.first().map(|(token, _)| token),
+        top.first().copied().map(|(token, _)| token),
         Some(NATIVE_ORACLE_TOKEN),
         "{label}: {top:?}"
     );
     eprintln!("{label}: selected={NATIVE_ORACLE_TOKEN}, top={top:?}");
 }
 
-fn assert_bench_oracle_token(label: &str, result: &nxrt_engine::GenerateResult) -> f32 {
+fn assert_bench_oracle_token(label: &str, result: &scored::Observation) -> f32 {
     assert_eq!(
         result.token_ids, BENCH_NATIVE_ORACLE_TOKENS,
         "{label} must select the fp32-oracle token at benchmark divergence index {BENCH_DIVERGENCE_INDEX}",
     );
-    let top = &result
-        .logprobs
-        .as_ref()
-        .expect("top_logprobs requested but absent")
-        .get(BENCH_DIVERGENCE_INDEX)
-        .expect("scored token must exist")
-        .top();
+    let top = &result.top[BENCH_DIVERGENCE_INDEX];
     assert_eq!(
-        top.first().map(|(token, _)| token),
+        top.first().copied().map(|(token, _)| token),
         Some(BENCH_NATIVE_ORACLE_TOKEN),
         "{label}: {top:?}"
     );
     let native_lp = top
         .iter()
         .find(|(token, _)| *token == BENCH_NATIVE_ORACLE_TOKEN)
-        .map(|(_, value)| value)
+        .map(|(_, value)| *value)
         .expect("oracle/native token missing from top logprobs");
     let ort_lp = top
         .iter()
         .find(|(token, _)| *token == BENCH_ORT_CUDA_TOKEN)
-        .map(|(_, value)| value)
+        .map(|(_, value)| *value)
         .expect("ORT-CUDA alternative token missing from top logprobs");
     let margin = native_lp - ort_lp;
     eprintln!(
@@ -190,12 +162,11 @@ fn assert_bench_oracle_token(label: &str, result: &nxrt_engine::GenerateResult) 
 #[test]
 #[ignore = "requires the deployed and accuracy-level-1 Qwen2.5-1.5B models plus CUDA"]
 fn qwen2_5_1_5b_native_cuda_matches_acc1_fp32_oracle() -> anyhow::Result<()> {
-    let deployed_dir = std::env::var_os("ONNX_GENAI_QWEN15B_CUDA_DIR")
+    let deployed_dir = std::env::var_os("NXRT_QWEN15B_CUDA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_MODEL_DIR));
-    let Some(oracle_dir) = std::env::var_os("ONNX_GENAI_QWEN15B_ACC1_DIR").map(PathBuf::from)
-    else {
-        eprintln!("skipping Qwen2.5-1.5B divergence lock: set ONNX_GENAI_QWEN15B_ACC1_DIR");
+    let Some(oracle_dir) = std::env::var_os("NXRT_QWEN15B_ACC1_DIR").map(PathBuf::from) else {
+        eprintln!("skipping Qwen2.5-1.5B divergence lock: set NXRT_QWEN15B_ACC1_DIR");
         return Ok(());
     };
     if !deployed_dir.is_dir() || !oracle_dir.is_dir() {
@@ -212,21 +183,20 @@ fn qwen2_5_1_5b_native_cuda_matches_acc1_fp32_oracle() -> anyhow::Result<()> {
     }
 
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cpu");
+        std::env::set_var("NXRT_EP", "cpu");
     }
-    let fp32_oracle = next_token(&oracle_dir, EngineDecodeBackend::Ort, None)?;
+    let fp32_oracle = next_token(&oracle_dir, None)?;
     assert_oracle_token("ORT CPU accuracy-level-1 oracle", &fp32_oracle);
 
     let native = next_token(
         &deployed_dir,
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
     )?;
     assert_oracle_token("native CUDA", &native);
 
-    let oracle_top = &fp32_oracle.logprobs.as_ref().unwrap().get(0).unwrap().top();
+    let oracle_top = &fp32_oracle.top[0];
     assert!(
-        oracle_top.iter().any(|(token, _)| token == ORT_CUDA_TOKEN),
+        oracle_top.iter().any(|(token, _)| *token == ORT_CUDA_TOKEN),
         "ORT CUDA token {ORT_CUDA_TOKEN} left the oracle top-8: {oracle_top:?}"
     );
     Ok(())
@@ -235,14 +205,11 @@ fn qwen2_5_1_5b_native_cuda_matches_acc1_fp32_oracle() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires the deployed and accuracy-level-1 Qwen2.5-1.5B models plus CUDA"]
 fn qwen2_5_1_5b_benchmark_prompt_native_cuda_matches_acc1_fp32_oracle() -> anyhow::Result<()> {
-    let deployed_dir = std::env::var_os("ONNX_GENAI_QWEN15B_CUDA_DIR")
+    let deployed_dir = std::env::var_os("NXRT_QWEN15B_CUDA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_MODEL_DIR));
-    let Some(oracle_dir) = std::env::var_os("ONNX_GENAI_QWEN15B_ACC1_DIR").map(PathBuf::from)
-    else {
-        eprintln!(
-            "skipping Qwen2.5-1.5B benchmark divergence lock: set ONNX_GENAI_QWEN15B_ACC1_DIR"
-        );
+    let Some(oracle_dir) = std::env::var_os("NXRT_QWEN15B_ACC1_DIR").map(PathBuf::from) else {
+        eprintln!("skipping Qwen2.5-1.5B benchmark divergence lock: set NXRT_QWEN15B_ACC1_DIR");
         return Ok(());
     };
     if !deployed_dir.is_dir() || !oracle_dir.is_dir() {
@@ -259,22 +226,19 @@ fn qwen2_5_1_5b_benchmark_prompt_native_cuda_matches_acc1_fp32_oracle() -> anyho
     }
 
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cpu");
+        std::env::set_var("NXRT_EP", "cpu");
     }
-    let fp32_oracle =
-        generate_benchmark_prompt(&oracle_dir, EngineDecodeBackend::Ort, None, Some(8))?;
+    let fp32_oracle = generate_benchmark_prompt(&oracle_dir, None, Some(8))?;
     let oracle_margin = assert_bench_oracle_token("ORT CPU accuracy-level-1 oracle", &fp32_oracle);
 
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cuda");
+        std::env::set_var("NXRT_EP", "cuda");
     }
-    let ort_cuda_logits =
-        generate_benchmark_prompt(&deployed_dir, EngineDecodeBackend::Ort, None, Some(8))?;
+    let ort_cuda_logits = generate_benchmark_prompt(&deployed_dir, None, Some(8))?;
     let ort_logits_margin = assert_bench_oracle_token("ORT CUDA acc-4 logits", &ort_cuda_logits);
 
     let native = generate_benchmark_prompt(
         &deployed_dir,
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
         None,
     )?;
@@ -285,7 +249,6 @@ fn qwen2_5_1_5b_benchmark_prompt_native_cuda_matches_acc1_fp32_oracle() -> anyho
 
     let native_logits = generate_benchmark_prompt(
         &deployed_dir,
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
         Some(8),
     )?;

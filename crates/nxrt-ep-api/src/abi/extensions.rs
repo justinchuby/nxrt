@@ -11,7 +11,7 @@
 use std::ffi::{c_char, c_void};
 use std::path::Path;
 
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 
 use super::shared_tensor::SharedTensorApi;
 use super::{CreateGovernedFactoryV1, CudaLegacyStreamFenceV1, RetainModelFunction};
@@ -768,7 +768,12 @@ impl ResolvedPluginExtensions {
     /// # Safety
     /// The caller must retain `library` alive for as long as any resolved
     /// function pointer is invoked.
-    pub(super) unsafe fn from_library(path: &Path, library: &libloading::Library) -> Result<Self> {
+    /// Resolve the extension table of a trusted plugin image.
+    ///
+    /// # Safety
+    /// The image must implement the plugin ABI and must remain loaded for
+    /// every subsequent call through the returned table.
+    pub unsafe fn from_library(path: &Path, library: &libloading::Library) -> Result<Self> {
         // SAFETY: symbol signature matches `QueryEpExtensionsV1`.
         if let Ok(query) = unsafe { library.get::<QueryEpExtensionsV1>(EP_EXTENSIONS_SYMBOL) } {
             let mut table = NxrtEpExtensionsV1::default();

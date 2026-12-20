@@ -73,7 +73,7 @@ fn provision() -> Result<(), String> {
     std::fs::remove_file(&download)
         .map_err(|error| format!("remove verified download {}: {error}", download.display()))?;
     println!(
-        "Reference runtime installed at {}; select it with ONNX_GENAI_ORT_LIB_DIR={}",
+        "Reference runtime installed at {}; select it with NXRT_ORT_LIB_DIR={}",
         libraries.display(),
         absolute(&libraries)?.display()
     );

@@ -307,7 +307,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
-                .env("ONNX_GENAI_ORT_LIB", &missing)
+                .env("NXRT_ORT_LIB", &missing)
                 .output()
                 .unwrap();
             assert!(
@@ -362,7 +362,7 @@ mod tests {
         );
         let message = error.to_string();
         assert!(message.contains("Cpu device 0"), "{message}");
-        let selected = std::env::var("ONNX_GENAI_ORT_LIB").unwrap();
+        let selected = std::env::var("NXRT_ORT_LIB").unwrap();
         assert!(message.contains(&selected), "{message}");
         assert!(cpu.state.resolved.get().is_none());
         assert_eq!(cpu.device_name(), "Cpu");

@@ -29,10 +29,9 @@ fn scratch() -> tempfile::TempDir {
 fn run_cli(arguments: &[&str], environment: &[(&str, &str)]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_nxrt"))
         .args(arguments)
-        .env("ONNX_GENAI_BACKEND", "ort")
-        .env_remove("ONNX_GENAI_PROFILE")
-        .env_remove("ONNX_GENAI_TRACE")
-        .env("ONNX_GENAI_EP", "cpu")
+        .env_remove("NXRT_PROFILE")
+        .env_remove("NXRT_TRACE")
+        .env("NXRT_EP", "cpu")
         .envs(environment.iter().copied())
         .output()
         .expect("the nxrt binary must start");
@@ -101,7 +100,7 @@ fn generate_defaults_to_native_and_profiles_the_actual_backend() {
             "1",
         ],
         &[(
-            "ONNX_GENAI_ORT_LIB",
+            "NXRT_ORT_LIB",
             "/missing/nxrt-native-reference-test/onnxruntime",
         )],
     );
@@ -146,10 +145,10 @@ fn native_generate_trace_contains_execution_events_matching_the_profile_backend(
         ],
         &[
             (
-                "ONNX_GENAI_ORT_LIB",
+                "NXRT_ORT_LIB",
                 "/missing/nxrt-native-trace-reference-test/onnxruntime",
             ),
-            ("ONNX_GENAI_TRACE_VERBOSITY", "ops"),
+            ("NXRT_TRACE_VERBOSITY", "ops"),
         ],
     );
     assert!(
@@ -221,4 +220,50 @@ fn native_generate_trace_contains_execution_events_matching_the_profile_backend(
             .is_some_and(|name| name.starts_with("ort."))),
         "Native profile must not conceal ORT execution: {timeline}"
     );
+}
+
+/// CLI stage output must preserve an environment-selected operator probe.
+#[test]
+fn profile_json_composes_with_operator_timing() {
+    let dir = scratch();
+    let profile = dir.path().join("stages.json");
+    for mode in ["1", "ops", "ops-shapes"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_nxrt"))
+            .arg("--profile-json")
+            .arg(&profile)
+            .arg("generate")
+            .arg(fixture("tiny-llm"))
+            .args([
+                "hi",
+                "--max-new-tokens",
+                "1",
+                "--no-stats",
+                "--cpu-cores",
+                "1",
+            ])
+            .env("NXRT_EP", "cpu")
+            .env(
+                "NXRT_ORT_LIB",
+                "/missing/nxrt-native-reference-test/onnxruntime",
+            )
+            .env_remove("NXRT_TRACE")
+            .env("NXRT_PROFILE", mode)
+            .output()
+            .expect("the nxrt binary must start");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{mode}: {stderr}");
+        assert_eq!(profile_execution_provider(&profile), "native");
+        assert_eq!(
+            stderr.contains("op_type,total_ms,percent,calls"),
+            mode != "1",
+            "{mode}: {stderr}"
+        );
+        assert_eq!(
+            stderr
+                .lines()
+                .any(|line| line.contains(" [") && line.contains("],")),
+            mode == "ops-shapes",
+            "{mode}: {stderr}"
+        );
+    }
 }

@@ -343,13 +343,21 @@ impl WorkflowRuntime {
             usize::try_from(shape[2]).context("audio sample length is negative or too large")?;
         let source_rate = media.source_sample_rate_hz.unwrap_or(target_rate);
         let planar = value.to_vec_f32_lossy()?;
-        let resampled = resample_planar(
-            &planar,
-            usize::from(channels),
-            samples_per_channel,
-            source_rate,
-            target_rate,
-        )?;
+        let mut resampled = if source_rate == target_rate {
+            planar
+        } else {
+            resample_planar(
+                &planar,
+                usize::from(channels),
+                samples_per_channel,
+                source_rate,
+                target_rate,
+            )?
+        };
+        if media.prevent_clipping && format != AudioOutputFormat::PcmF32Le {
+            attenuate_overload(&mut resampled)
+                .with_context(|| format!("encode workflow audio output '{output_name}'"))?;
+        }
         let bytes = match format {
             AudioOutputFormat::Wav => {
                 encode_pcm16_wav(&resampled, usize::from(channels), target_rate)
@@ -543,6 +551,24 @@ impl StreamingResampler {
         self.samples.shrink_to(2 * RESAMPLE_RADIUS as usize);
         Ok(output)
     }
+}
+
+fn attenuate_overload(samples: &mut [f32]) -> anyhow::Result<()> {
+    let mut peak = 1.0f32;
+    for (index, &sample) in samples.iter().enumerate() {
+        anyhow::ensure!(
+            sample.is_finite(),
+            "non-finite audio sample at {index}. Check the waveform before PCM16 conversion"
+        );
+        peak = peak.max(sample.abs());
+    }
+    if peak > 1.0 {
+        let gain = peak.recip();
+        for sample in samples {
+            *sample *= gain;
+        }
+    }
+    Ok(())
 }
 
 fn encode_planar_pcm(
@@ -832,6 +858,22 @@ mod tests {
     }
 
     #[test]
+    fn attenuate_only_overloaded_pcm_without_changing_stereo_balance() {
+        let mut samples = [0.0, 0.5, -2.0, 1.0];
+        attenuate_overload(&mut samples).unwrap();
+        assert_eq!(samples, [0.0, 0.25, -1.0, 0.5]);
+        let mut quiet = [0.0, 0.25];
+        attenuate_overload(&mut quiet).unwrap();
+        assert_eq!(quiet, [0.0, 0.25]);
+        assert!(
+            attenuate_overload(&mut [f32::NAN])
+                .unwrap_err()
+                .to_string()
+                .contains("non-finite")
+        );
+    }
+
+    #[test]
     fn wav_header_and_interleaved_pcm_data_are_exact() {
         let wav = encode_pcm16_wav(&[0.0, 1.0, -1.0, 0.5], 2, 32_000).expect("WAV");
         assert_eq!(&wav[0..4], b"RIFF");
@@ -961,6 +1003,25 @@ pipeline:
 "#,
         )
         .expect("metadata");
+        let mut invalid = metadata.clone();
+        invalid
+            .pipeline
+            .as_mut()
+            .unwrap()
+            .workflow
+            .outputs
+            .get_mut("audio")
+            .unwrap()
+            .media
+            .as_mut()
+            .unwrap()
+            .prevent_clipping = true;
+        assert!(
+            nxrt_metadata::validate(&invalid)
+                .unwrap_err()
+                .iter()
+                .any(|msg| msg.contains("media.prevent_clipping"))
+        );
         let workflow = &metadata.pipeline.expect("pipeline").workflow;
         assert!(has_buffered_pcm16_wav_output(workflow));
         assert_eq!(buffered_pcm16_wav_output_names(workflow), ["audio"]);

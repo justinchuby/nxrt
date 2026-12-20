@@ -2,10 +2,10 @@ use std::{collections::HashMap, sync::Arc};
 
 use nxrt_ep_api::abi::{
     PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
-    amdgpu_plugin::discover_amdgpu_plugin_library,
 };
 use nxrt_ir::{Attribute, Dim, SymbolId, TensorData, WeightRef};
 use nxrt_session::PluginExecutionProvider;
+use nxrt_session::plugin_interop::amdgpu::discover_amdgpu_plugin_library;
 
 use super::*;
 

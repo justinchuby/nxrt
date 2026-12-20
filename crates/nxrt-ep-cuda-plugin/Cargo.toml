@@ -27,7 +27,7 @@ nxrt-cuda-memory = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
 
 [dev-dependencies]
-nxrt-ort-sys = { workspace = true }
+nxrt-api = { workspace = true }
 nxrt-ort-testkit = { workspace = true }
 nxrt-ep-plugin = { path = "../nxrt-ep-plugin", version = "=0.1.0-dev.9" }
 nxrt-ep-api = { workspace = true }

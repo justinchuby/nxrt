@@ -957,7 +957,7 @@ fn bare_gguf_default_native_device_resolves_cpu_and_preserves_logits() {
     let mut engine = Engine::from_dir_with_session_options(
         &path,
         policy,
-        SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cpu")),
+        LoadOptions::with_execution_provider(nxrt_runtime_config::EpSelection::new("cpu")),
     )
     .unwrap();
     assert_eq!(engine.decode_backend(), EngineDecodeBackend::Native);
@@ -997,7 +997,8 @@ fn bare_gguf_prepared_auto_placement_is_frozen_and_rejects_explicit_device_chang
     let mut policy = config();
     policy.gguf_import = Default::default();
     policy.native_device = None;
-    let session_options = SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cpu"));
+    let session_options =
+        LoadOptions::with_execution_provider(nxrt_runtime_config::EpSelection::new("cpu"));
     let selection = onnx_model_package::SelectionRequest {
         execution_provider: Some("CPUExecutionProvider".to_owned()),
         ..Default::default()
@@ -1018,7 +1019,8 @@ fn bare_gguf_prepared_auto_placement_is_frozen_and_rejects_explicit_device_chang
         Err(error) => error,
     };
     assert!(
-        format!("{error:#}").contains("admitted Native placement Cpu"),
+        format!("{error:#}")
+            .contains("prepared bare GGUF does not support the explicit Native CUDA plugin"),
         "{error:#}"
     );
     let mut engine = Engine::from_prepared(prepared, policy).unwrap();
@@ -1074,7 +1076,8 @@ fn bare_gguf_plugin_preparation_preserves_exact_placement_authority() {
             },
         )),
     });
-    let options = SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cpu"));
+    let options =
+        LoadOptions::with_execution_provider(nxrt_runtime_config::EpSelection::new("cpu"));
     let selection = onnx_model_package::SelectionRequest {
         execution_provider: Some("CPUExecutionProvider".into()),
         ..Default::default()
@@ -1149,7 +1152,7 @@ fn bare_gguf_plugin_preparation_preserves_exact_placement_authority() {
 }
 
 #[test]
-fn bare_gguf_explicit_accelerator_refuses_before_source_admission_without_cpu_fallback() {
+fn bare_gguf_explicit_cuda_refuses_before_source_admission_without_cpu_fallback() {
     let root = tempfile::tempdir().unwrap();
 
     let path = root.path().join("explicit-device.gguf");
@@ -1159,27 +1162,20 @@ fn bare_gguf_explicit_accelerator_refuses_before_source_admission_without_cpu_fa
     )
     .unwrap();
     let mut policy = config();
-    // Without `native-cuda`, CUDA:0 is unsupported; with `native-cuda`, an
-    // out-of-range ordinal is unavailable and must still refuse before source
-    // admission without silently falling back to CPU.
-    policy.native_device = Some(crate::NativeDecodeDevice::Cuda {
-        index: Some(if cfg!(feature = "native-cuda") {
-            u32::MAX
-        } else {
-            0
-        }),
-    });
+    policy.native_device = Some(crate::NativeDecodeDevice::Cuda { index: Some(0) });
     let error = match Engine::from_dir_with_session_options(
         &path,
         policy,
-        SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cpu")),
+        LoadOptions::with_execution_provider(nxrt_runtime_config::EpSelection::new("cpu")),
     ) {
         Ok(_) => panic!("an unavailable accelerator must not fall back to CPU"),
         Err(error) => error,
     };
     let message = format!("{error:#}");
     assert!(
-        message.contains("device") && (message.contains("Cuda") || message.contains("CUDA")),
+        message.contains("bare GGUF")
+            && message.contains("explicit Native CUDA plugin")
+            && message.contains("select Native CPU explicitly"),
         "{message}"
     );
     assert_eq!(
@@ -1192,7 +1188,7 @@ fn bare_gguf_explicit_accelerator_refuses_before_source_admission_without_cpu_fa
 #[cfg(feature = "native-cuda")]
 #[cfg_attr(not(feature = "gpu-tests"), ignore)]
 #[test]
-fn bare_gguf_loads_and_generates_repeatedly_on_native_cuda() {
+fn bare_gguf_loads_and_generates_repeatedly_on_automatic_native_cuda() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("cuda-bare.gguf");
     std::fs::write(
@@ -1204,8 +1200,23 @@ fn bare_gguf_loads_and_generates_repeatedly_on_native_cuda() {
     let cpu_policy = config();
     let mut cpu_engine = Engine::from_dir(&path, cpu_policy).unwrap();
     let mut cuda_policy = config();
+    cuda_policy.native_device = None;
+    let mut cuda_engine = Engine::from_dir_with_session_options(
+        &path,
+        cuda_policy.clone(),
+        LoadOptions::with_execution_provider(nxrt_runtime_config::EpSelection::new("cuda")),
+    )
+    .unwrap();
+    let prepared = Arc::clone(cuda_engine._prepared_model.as_ref().unwrap());
+    assert_eq!(
+        prepared.import().unwrap().device,
+        crate::NativeDecodeDevice::Cuda { index: Some(0) }
+    );
     cuda_policy.native_device = Some(crate::NativeDecodeDevice::Cuda { index: Some(0) });
-    let mut cuda_engine = Engine::from_dir(&path, cuda_policy).unwrap();
+    let Err(error) = Engine::from_prepared(prepared, cuda_policy) else {
+        panic!("an explicit selector must not reopen an automatically prepared built-in decoder");
+    };
+    assert!(format!("{error:#}").contains("does not support the explicit Native CUDA plugin"));
 
     let make_req = || crate::GenerateRequest {
         prompt: crate::GeneratePrompt::TokenIds(vec![0, 1, 3]),
@@ -2385,15 +2396,15 @@ fn original_windowed_image_frame(
 
 #[cfg(feature = "native-cuda")]
 #[test]
-#[ignore = "requires pinned Omni originals, an isolated Native CUDA device, and ONNX_GENAI_KV_MIN_BUCKET=32"]
+#[ignore = "requires pinned Omni originals, an isolated Native CUDA device, and NXRT_KV_MIN_BUCKET=32"]
 fn original_windowed_cuda_uses_governed_eager_device_and_retires_each_turn() -> anyhow::Result<()> {
     use crate::multimodal::windowed_image::WindowedImageKvLimitExceeded;
     use std::num::NonZeroUsize;
 
     assert_eq!(
-        std::env::var("ONNX_GENAI_KV_MIN_BUCKET").ok().as_deref(),
+        std::env::var("NXRT_KV_MIN_BUCKET").ok().as_deref(),
         Some("32"),
-        "set ONNX_GENAI_KV_MIN_BUCKET=32 for this ignored growth test; the normal initial bucket can already hold the image"
+        "set NXRT_KV_MIN_BUCKET=32 for this ignored growth test; the normal initial bucket can already hold the image"
     );
     let (policy, decoder, image) = original_windowed_cuda_fixture()?;
     let options = GenerateOptions {
@@ -2547,7 +2558,7 @@ fn original_windowed_cuda_uses_governed_eager_device_and_retires_each_turn() -> 
 
 #[cfg(feature = "native-cuda")]
 #[test]
-#[ignore = "requires pinned Omni originals, an isolated Native CUDA device, and ONNX_GENAI_CUDA_KV_MAX_LEN=117"]
+#[ignore = "requires pinned Omni originals, an isolated Native CUDA device, and NXRT_CUDA_KV_MAX_LEN=117"]
 fn original_windowed_cuda_checks_loaded_capacity_before_projection() -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -2560,7 +2571,7 @@ fn original_windowed_cuda_checks_loaded_capacity_before_projection() -> anyhow::
         .context("missing loaded CUDA capacity")?;
     assert_eq!(
         before.hard_max_len, 117,
-        "run with ONNX_GENAI_CUDA_KV_MAX_LEN=117"
+        "run with NXRT_CUDA_KV_MAX_LEN=117"
     );
     let reached_projection = Arc::new(AtomicBool::new(false));
     let control = || {
@@ -2657,7 +2668,7 @@ fn original_windowed_cuda_checks_loaded_capacity_before_projection() -> anyhow::
 
 #[test]
 #[cfg(feature = "native-cuda")]
-#[ignore = "requires pinned Omni originals, an isolated Native CUDA device, and ONNX_GENAI_CUDA_KV_MAX_LEN=50"]
+#[ignore = "requires pinned Omni originals, an isolated Native CUDA device, and NXRT_CUDA_KV_MAX_LEN=50"]
 fn original_windowed_cuda_loaded_limit_caps_generation() -> anyhow::Result<()> {
     let (policy, decoder, _) = original_windowed_cuda_fixture()?;
     assert!(policy.context_limit.is_some_and(|limit| limit.get() > 51));
@@ -2683,10 +2694,7 @@ fn original_windowed_cuda_loaded_limit_caps_generation() -> anyhow::Result<()> {
     let before = engine
         .native_cuda_debug_stats()
         .context("missing loaded CUDA capacity")?;
-    assert_eq!(
-        before.hard_max_len, 50,
-        "run with ONNX_GENAI_CUDA_KV_MAX_LEN=50"
-    );
+    assert_eq!(before.hard_max_len, 50, "run with NXRT_CUDA_KV_MAX_LEN=50");
     assert!(!before.graph.enabled);
 
     let image =
@@ -4423,4 +4431,69 @@ fn paired_omni_vision_and_audio_mmproj_orchestrates_all_four_modality_combinatio
         .generate_with_pipeline_request(aud_engine.audio_request("a ", " b", &wav, gen_opts)?)?;
     assert_eq!(r_aud_only.token_ids.len(), 2);
     Ok(())
+}
+
+#[test]
+fn bare_gguf_mixed_kv_replays_native_and_connector_snapshots() {
+    use crate::connector_bridge::{ConnectorFetchOutcome, FetchedChunk};
+    use ImportedKvStorage::{Bfloat16, Float8E4M3Fn as F8, Float16, Float32};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("mixed.gguf");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(12, vec![4, 4, 4]).bare_container(),
+    )
+    .unwrap();
+    let types = [Float16, Bfloat16, F8, Float32];
+    for (key, value) in types.into_iter().flat_map(|k| types.map(|v| (k, v))) {
+        let mut policy = config();
+        policy.gguf_import.cache_type_k = Some(key);
+        policy.gguf_import.cache_type_v = Some(value);
+        let mut engine = Engine::from_dir(&path, policy).unwrap();
+        let model = engine.kv_model.clone().unwrap();
+        let session = engine.native_decode_session_mut().unwrap();
+        assert!(session.admits_connector(&model), "{model:?}");
+        drop(session.decode(&[1, 3], 0).unwrap());
+        let snapshot = session.snapshot_past().unwrap();
+        assert!(
+            snapshot.cpu_kv_snapshot().is_some(),
+            "CPU must consume typed KV directly"
+        );
+        let payload = session.connector_chunk(&model, 0, 2).unwrap();
+        let bytes = |dtype: ImportedKvStorage| dtype.data_type().byte_size();
+        assert_eq!(payload.dtype.key.bytes(), bytes(key));
+        assert_eq!(payload.dtype.value.bytes(), bytes(value));
+        let next = |session: &mut crate::native_decode::NativeDecodeSession| {
+            session.decode(&[2], 2).unwrap().get(0).unwrap().to_vec()
+        };
+        let expected = next(session);
+        session.restore_past_snapshot(&snapshot).unwrap();
+        assert_eq!(next(session), expected);
+        session.reset().unwrap();
+        let fetch = |payload| ConnectorFetchOutcome {
+            chunk_hits: 1,
+            fetched_tokens: 2,
+            chunks: vec![FetchedChunk {
+                start: 0,
+                num_tokens: 2,
+                payload,
+            }],
+        };
+        let mut wrong = payload.clone();
+        if key == value {
+            wrong.dtype.key = if key == Float32 {
+                nxrt_kv::KvElement::F16
+            } else {
+                nxrt_kv::KvElement::F32
+            };
+        } else {
+            std::mem::swap(&mut wrong.dtype.key, &mut wrong.dtype.value);
+        }
+        assert!(session.restore_connector(&model, fetch(wrong)).is_err());
+        session
+            .restore_connector(&model, fetch(payload.clone()))
+            .unwrap();
+        assert_eq!(session.connector_chunk(&model, 0, 2).unwrap(), payload);
+        assert_eq!(next(session), expected);
+    }
 }

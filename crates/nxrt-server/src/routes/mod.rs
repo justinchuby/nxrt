@@ -439,7 +439,7 @@ pub(crate) struct PerfettoExportInfo {
     /// Number of timeline events currently retained in the in-memory sink.
     recorded_events: usize,
     /// Whether the profiler is actively collecting spans into the sink. Spans
-    /// are only recorded while `ONNX_GENAI_TRACE` is set; when unset the export
+    /// are only recorded while `NXRT_TRACE` is set; when unset the export
     /// is a well-formed but empty trace.
     collecting: bool,
     /// Human-readable note describing how to populate the trace.

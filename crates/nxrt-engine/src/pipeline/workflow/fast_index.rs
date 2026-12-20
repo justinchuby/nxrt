@@ -11,8 +11,7 @@ use std::sync::LazyLock;
 use nxrt_metadata::lowering::CompiledWorkflow;
 use nxrt_metadata::state_plan::StateFinalWriter;
 use nxrt_metadata::{
-    StateAliasing, StatePortAccess, StateUpdate, WorkflowLoopCarry, WorkflowNode,
-    WorkflowOutputRole, WorkflowSpec,
+    StateUpdate, WorkflowLoopCarry, WorkflowNode, WorkflowOutputRole, WorkflowSpec,
 };
 
 use super::values::{collect_workflow_value_uses, for_each_workflow_emit};
@@ -42,9 +41,6 @@ pub(crate) struct CompiledLoopAnalysis {
 #[derive(Debug, Clone)]
 pub(crate) struct CompiledComponentMeta {
     pub(crate) stage_key: String,
-    pub(crate) shared_aliased_ports: HashMap<String, String>,
-    pub(crate) shared_aliased_inputs: HashSet<String>,
-    pub(crate) has_multi_cell_ports: bool,
     pub(crate) output_ownership_companions: std::collections::BTreeSet<String>,
     /// Output port -> axis indices whose declared state cell has `Growing` or
     /// `Bounded` recurrence. Only those specific `(port, axis)` pairs may
@@ -57,7 +53,7 @@ pub(crate) struct CompiledComponentMeta {
 pub(crate) struct WorkflowFastIndex {
     loops: HashMap<usize, CompiledLoopAnalysis>,
     final_state_writer_bindings: HashSet<String>,
-    has_indexed_scatter: bool,
+
     indexed_scatter_components: HashSet<String>,
     components: HashMap<String, CompiledComponentMeta>,
 }
@@ -88,58 +84,27 @@ impl WorkflowFastIndex {
                 }
             }
         }
-        let has_indexed_scatter = !indexed_scatter_components.is_empty();
 
         let mut carry_output_axes: HashMap<String, Vec<usize>> = HashMap::new();
         collect_loop_carry_dynamic_outputs(compiled.graph(), workflow, &mut carry_output_axes);
 
         let mut components = HashMap::with_capacity(workflow.components.len());
         for (name, declaration) in &workflow.components {
-            let mut shared_aliased_ports = HashMap::new();
-            let mut output_port_claim_counts: HashMap<&str, usize> = HashMap::new();
-            let mut input_port_claim_counts: HashMap<&str, usize> = HashMap::new();
             let mut dynamic_output_axes: HashMap<String, Vec<usize>> = HashMap::new();
             if let Some(serving) = workflow.serving.as_ref() {
                 for group in serving.state_service.groups.values() {
                     if let Some(aliases) = group.ports.get(name) {
                         for (cell_name, alias) in aliases {
-                            *input_port_claim_counts
-                                .entry(alias.input.as_str())
-                                .or_default() += 1;
-                            if let Some(output) = &alias.output {
-                                *output_port_claim_counts.entry(output.as_str()).or_default() += 1;
-                                if let Some(state) = workflow.state.get(cell_name)
-                                    && let nxrt_metadata::ShapeRecurrence::Growing { axis, .. }
-                                    | nxrt_metadata::ShapeRecurrence::Bounded { axis, .. } =
-                                        &state.recurrence
-                                {
-                                    let axes =
-                                        dynamic_output_axes.entry(output.clone()).or_default();
-                                    if !axes.contains(axis) {
-                                        axes.push(*axis);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                for group in serving.state_service.groups.values() {
-                    if group.aliasing == StateAliasing::Forbidden {
-                        continue;
-                    }
-                    if let Some(aliases) = group.ports.get(name) {
-                        for alias in aliases.values() {
-                            // A shared component invoked across multiple passes
-                            // (e.g. a looped-transformer recurrent block) binds
-                            // distinct state cells to the same port name; never
-                            // skip refreshing its input buffer across passes.
-                            if alias.access == StatePortAccess::ReadWrite
-                                && let Some(output) = &alias.output
-                                && input_port_claim_counts.get(alias.input.as_str()).copied()
-                                    == Some(1)
-                                && output_port_claim_counts.get(output.as_str()).copied() == Some(1)
+                            if let Some(output) = &alias.output
+                                && let Some(state) = workflow.state.get(cell_name)
+                                && let nxrt_metadata::ShapeRecurrence::Growing { axis, .. }
+                                | nxrt_metadata::ShapeRecurrence::Bounded { axis, .. } =
+                                    &state.recurrence
                             {
-                                shared_aliased_ports.insert(output.clone(), alias.input.clone());
+                                let axes = dynamic_output_axes.entry(output.clone()).or_default();
+                                if !axes.contains(axis) {
+                                    axes.push(*axis);
+                                }
                             }
                         }
                     }
@@ -151,18 +116,12 @@ impl WorkflowFastIndex {
                 &carry_output_axes,
                 &mut dynamic_output_axes,
             );
-            let has_multi_cell_ports = input_port_claim_counts.values().any(|&count| count > 1)
-                || output_port_claim_counts.values().any(|&count| count > 1);
-            let shared_aliased_inputs = shared_aliased_ports.values().cloned().collect();
             let output_ownership_companions =
                 super::super::batching::component_output_ownership_companions(declaration);
             components.insert(
                 name.clone(),
                 CompiledComponentMeta {
                     stage_key: format!("component:{name}"),
-                    shared_aliased_ports,
-                    shared_aliased_inputs,
-                    has_multi_cell_ports,
                     output_ownership_companions,
                     dynamic_output_axes,
                 },
@@ -172,7 +131,6 @@ impl WorkflowFastIndex {
         Self {
             loops,
             final_state_writer_bindings,
-            has_indexed_scatter,
             indexed_scatter_components,
             components,
         }
@@ -189,13 +147,8 @@ impl WorkflowFastIndex {
     }
 
     #[inline]
-    pub(crate) fn has_indexed_scatter(&self) -> bool {
-        self.has_indexed_scatter
-    }
-
-    #[inline]
     pub(crate) fn component_has_indexed_scatter(&self, component: &str) -> bool {
-        self.has_indexed_scatter && self.indexed_scatter_components.contains(component)
+        self.indexed_scatter_components.contains(component)
     }
 
     #[inline]
@@ -249,17 +202,10 @@ pub(crate) fn analyze_loop(
     let mut body_uses: HashMap<String, usize> = HashMap::new();
     let mut body_defines = HashSet::new();
     let mut outside_uses = HashSet::new();
-    let mut has_opaque_island = false;
 
     collect_workflow_value_uses(body, &mut body_uses);
-    collect_always_defined(body, &mut body_defines, &mut has_opaque_island);
-    collect_uses_outside_body(
-        root,
-        workflow,
-        body,
-        &mut outside_uses,
-        &mut has_opaque_island,
-    );
+    collect_always_defined(body, &mut body_defines);
+    collect_uses_outside_body(root, workflow, body, &mut outside_uses);
 
     let mut next_counts: HashMap<&str, usize> = HashMap::with_capacity(carried.len());
     let mut input_counts: HashMap<&str, usize> = HashMap::with_capacity(carried.len());
@@ -277,30 +223,28 @@ pub(crate) fn analyze_loop(
                 .state
                 .get(&carry.cell)
                 .is_some_and(|s| s.service_group.is_some());
-            let unique_next_when_all_active = !has_opaque_island
-                && next_counts.get(carry.next.as_str()).copied() == Some(1)
+            let unique_next_when_all_active = next_counts.get(carry.next.as_str()).copied()
+                == Some(1)
                 && !body_uses.contains_key(carry.next.as_str())
                 && !outside_uses.contains(carry.next.as_str());
             let input_reads = body_uses
                 .get(carry.body_input.as_str())
                 .copied()
                 .unwrap_or(0);
-            let input_shared_in_body = has_opaque_island
-                || input_reads > 1
+            let input_shared_in_body = input_reads > 1
                 || input_counts.get(carry.body_input.as_str()).copied() != Some(1)
                 || (carry.body_input != carry.next && body_uses.contains_key(carry.next.as_str()));
             let body_defines_output = body_defines.contains(carry.body_output.as_str());
             let unique_output = output_counts.get(carry.body_output.as_str()).copied() == Some(1);
             let outside_reads_output = outside_uses.contains(carry.body_output.as_str());
-            let drop_stale_body_output_when_all_active = !has_opaque_island
-                && body_defines_output
+            let drop_stale_body_output_when_all_active = body_defines_output
                 && carry.body_output != carry.body_input
                 && carry.body_output != carry.next
                 && unique_output
                 && !body_uses.contains_key(carry.body_output.as_str())
                 && !outside_reads_output;
             let can_move_output_when_all_active =
-                !has_opaque_island && body_defines_output && unique_output && !outside_reads_output;
+                body_defines_output && unique_output && !outside_reads_output;
             let drop_body_input_before_move = carry.body_input != carry.next
                 && carry.body_input != carry.body_output
                 && input_counts.get(carry.body_input.as_str()).copied() == Some(1)
@@ -353,22 +297,16 @@ fn collect_loops(
                 collect_loops(root, default, workflow, out);
             }
         }
-        WorkflowNode::Invoke { .. }
-        | WorkflowNode::Emit { .. }
-        | WorkflowNode::Transfer { .. }
-        | WorkflowNode::ExecutionIsland { .. } => {}
+        WorkflowNode::Invoke { .. } | WorkflowNode::Emit { .. } | WorkflowNode::Transfer { .. } => {
+        }
     }
 }
 
-fn collect_always_defined(
-    node: &WorkflowNode,
-    defined: &mut HashSet<String>,
-    has_opaque_island: &mut bool,
-) {
+fn collect_always_defined(node: &WorkflowNode, defined: &mut HashSet<String>) {
     match node {
         WorkflowNode::Sequence { nodes } => {
             for step in nodes {
-                collect_always_defined(step, defined, has_opaque_island);
+                collect_always_defined(step, defined);
             }
         }
         WorkflowNode::Invoke { outputs, .. } => {
@@ -385,12 +323,9 @@ fn collect_always_defined(
             defined.insert(output.clone());
         }
         WorkflowNode::Loop { setup, .. } => {
-            collect_always_defined(setup, defined, has_opaque_island);
+            collect_always_defined(setup, defined);
         }
         WorkflowNode::Emit { .. } => {}
-        WorkflowNode::ExecutionIsland { .. } => {
-            *has_opaque_island = true;
-        }
     }
 }
 
@@ -399,21 +334,15 @@ fn collect_uses_outside_body(
     workflow: &WorkflowSpec,
     body: &WorkflowNode,
     uses: &mut HashSet<String>,
-    has_opaque_island: &mut bool,
 ) {
-    fn walk(
-        node: &WorkflowNode,
-        skip: *const WorkflowNode,
-        uses: &mut HashSet<String>,
-        has_opaque_island: &mut bool,
-    ) {
+    fn walk(node: &WorkflowNode, skip: *const WorkflowNode, uses: &mut HashSet<String>) {
         if std::ptr::eq(node, skip) {
             return;
         }
         match node {
             WorkflowNode::Sequence { nodes } => {
                 for step in nodes {
-                    walk(step, skip, uses, has_opaque_island);
+                    walk(step, skip, uses);
                 }
             }
             WorkflowNode::Invoke { inputs, .. } => {
@@ -451,8 +380,8 @@ fn collect_uses_outside_body(
                         uses.insert(carry.body_output.clone());
                     }
                 }
-                walk(setup, skip, uses, has_opaque_island);
-                walk(inner_body, skip, uses, has_opaque_island);
+                walk(setup, skip, uses);
+                walk(inner_body, skip, uses);
             }
             WorkflowNode::Branch {
                 predicate,
@@ -471,17 +400,14 @@ fn collect_uses_outside_body(
                     }
                 }
                 for branch in cases.values() {
-                    walk(branch, skip, uses, has_opaque_island);
+                    walk(branch, skip, uses);
                 }
                 if let Some(default) = default {
-                    walk(default, skip, uses, has_opaque_island);
+                    walk(default, skip, uses);
                 }
             }
             WorkflowNode::Transfer { input, .. } => {
                 uses.insert(input.clone());
-            }
-            WorkflowNode::ExecutionIsland { .. } => {
-                *has_opaque_island = true;
             }
         }
     }
@@ -489,7 +415,7 @@ fn collect_uses_outside_body(
     for output in workflow.outputs.keys() {
         uses.insert(output.clone());
     }
-    walk(root, body as *const WorkflowNode, uses, has_opaque_island);
+    walk(root, body as *const WorkflowNode, uses);
 }
 
 fn collect_loop_carry_dynamic_outputs(
@@ -531,10 +457,8 @@ fn collect_loop_carry_dynamic_outputs(
                 collect_loop_carry_dynamic_outputs(default, workflow, out);
             }
         }
-        WorkflowNode::Invoke { .. }
-        | WorkflowNode::Emit { .. }
-        | WorkflowNode::Transfer { .. }
-        | WorkflowNode::ExecutionIsland { .. } => {}
+        WorkflowNode::Invoke { .. } | WorkflowNode::Emit { .. } | WorkflowNode::Transfer { .. } => {
+        }
     }
 }
 
@@ -594,10 +518,8 @@ fn collect_component_dynamic_output_axes(
                 );
             }
         }
-        WorkflowNode::Invoke { .. }
-        | WorkflowNode::Emit { .. }
-        | WorkflowNode::Transfer { .. }
-        | WorkflowNode::ExecutionIsland { .. } => {}
+        WorkflowNode::Invoke { .. } | WorkflowNode::Emit { .. } | WorkflowNode::Transfer { .. } => {
+        }
     }
 }
 
@@ -742,37 +664,12 @@ pipeline:
         let compiled = compile_workflow(workflow.view()).expect("workflow compiles");
         let index = WorkflowFastIndex::build(workflow, &compiled);
 
-        assert!(!index.has_indexed_scatter());
         assert!(!index.component_has_indexed_scatter("decoder"));
 
         let decoder_meta = index
             .component("decoder")
             .expect("decoder component indexed");
         assert_eq!(decoder_meta.stage_key, "component:decoder");
-        assert_eq!(
-            decoder_meta
-                .shared_aliased_ports
-                .get("present.0.key")
-                .map(String::as_str),
-            Some("past_key_values.0.key")
-        );
-        assert_eq!(
-            decoder_meta
-                .shared_aliased_ports
-                .get("present.1.key")
-                .map(String::as_str),
-            Some("past_key_values.1.key")
-        );
-        assert!(
-            decoder_meta
-                .shared_aliased_inputs
-                .contains("past_key_values.0.key")
-        );
-        assert!(
-            decoder_meta
-                .shared_aliased_inputs
-                .contains("past_key_values.1.key")
-        );
 
         // Locate the compiled Loop body and verify cached analysis matches direct analysis.
         let WorkflowNode::Sequence { nodes } = compiled.graph() else {

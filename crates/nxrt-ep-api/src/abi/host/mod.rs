@@ -6,8 +6,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+use nxrt_api as ort;
 use nxrt_ir::{DataType, Dim, Graph};
-use nxrt_ort_sys as ort;
 
 use super::ffi_helpers::*;
 use crate::error::{EpError, Result};
@@ -219,6 +219,11 @@ pub(super) enum HostOrtValueStorage {
     Staging(super::device::HostStaging),
     Device(super::device::DeviceBuffer),
     Resident(std::rc::Rc<super::device::DeviceBuffer>),
+    Replay {
+        buffer: std::rc::Rc<super::device::DeviceBuffer>,
+        len: usize,
+        writable: bool,
+    },
     ExternalDevice {
         ptr: *const c_void,
         len: usize,
@@ -231,6 +236,7 @@ impl HostOrtValue {
         match &self.storage {
             HostOrtValueStorage::Device(buffer) => buffer.info,
             HostOrtValueStorage::Resident(buffer) => buffer.info,
+            HostOrtValueStorage::Replay { buffer, .. } => buffer.info,
             HostOrtValueStorage::ExternalDevice { info, .. } => *info,
             _ => host_cpu_memory_info(),
         }
@@ -245,6 +251,7 @@ impl HostOrtValue {
             HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
             HostOrtValueStorage::Device(buffer) => buffer.token.cast_const(),
             HostOrtValueStorage::Resident(buffer) => buffer.token.cast_const(),
+            HostOrtValueStorage::Replay { buffer, .. } => buffer.token.cast_const(),
             HostOrtValueStorage::ExternalDevice { ptr, .. } => *ptr,
         }
     }
@@ -263,6 +270,12 @@ impl HostOrtValue {
             | HostOrtValueStorage::ExternalDevice { .. } => ptr::null_mut(),
             HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
             HostOrtValueStorage::Device(buffer) => buffer.token,
+            HostOrtValueStorage::Replay {
+                buffer,
+                writable: true,
+                ..
+            } => buffer.token,
+            HostOrtValueStorage::Replay { .. } => ptr::null_mut(),
         }
     }
 
@@ -275,6 +288,7 @@ impl HostOrtValue {
             HostOrtValueStorage::Staging(bytes) => bytes.len(),
             HostOrtValueStorage::Device(buffer) => buffer.len,
             HostOrtValueStorage::Resident(buffer) => buffer.len,
+            HostOrtValueStorage::Replay { len, .. } => *len,
             HostOrtValueStorage::ExternalDevice { len, .. } => *len,
         }
     }
@@ -744,6 +758,9 @@ pub(super) struct HostKernelContext<'a> {
     scratch: Option<Mutex<HostScratch<'a>>>,
     pub(super) device_scratch: Option<std::cell::RefCell<super::device::DeviceScratch>>,
     pub(super) stream: Option<super::device::InvocationStream>,
+    pub(super) device_submission_active: bool,
+    pub(super) device_replay: Option<crate::device_recording::ReplaySubmission>,
+    pub(super) device_index_seal: Option<crate::device_recording::ReplayIndexSeal>,
 }
 
 pub(super) unsafe extern "C" fn bound_output_extent(
@@ -816,6 +833,9 @@ impl<'a> HostKernelContext<'a> {
             caller_sized_tail_slots: None,
             scratch: None,
             device_scratch: None,
+            device_submission_active: false,
+            device_replay: None,
+            device_index_seal: None,
             resources: None,
             native_code: None,
             stream: None,
@@ -824,6 +844,13 @@ impl<'a> HostKernelContext<'a> {
 
     pub(super) fn device_inputs_mut(&mut self) -> &mut [Option<HostOrtValue>] {
         &mut self.inputs
+    }
+
+    pub(super) fn matches_sealed_index(&self, slot: usize, address: usize) -> bool {
+        self.inputs.get(slot).and_then(Option::as_ref).is_some_and(|value| {
+            matches!(&value.storage, HostOrtValueStorage::Replay { buffer, len, writable: false }
+                if buffer.token.addr() == address && *len != 0)
+        })
     }
 
     pub(super) fn acquired_device_outputs(&self) -> Result<&[HostOrtValue]> {
@@ -1012,6 +1039,9 @@ impl<'a> HostKernelContext<'a> {
             caller_sized_tail_slots,
             scratch: None,
             device_scratch: None,
+            device_submission_active: false,
+            device_replay: None,
+            device_index_seal: None,
             stream: None,
             resources: None,
             native_code: None,

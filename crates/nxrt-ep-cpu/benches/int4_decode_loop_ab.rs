@@ -9,41 +9,12 @@
 //! the fork cost is amortized over one measurement rather than over a token.
 //!
 //! So this drives a decode step's worth of projections back to back, for many
-//! tokens, from `PROBE_SESSIONS` concurrent sessions:
-//!
-//! | arm | how |
-//! |---|---|
-//! | `m = 1` through the fused GEBP | default env, built with the row gates forced to 1 |
-//! | today's decode routes | `ONNX_GENAI_CPU_MM_INT4_GEBP=0` |
-//!
-//! Both arms come from one binary.
-//!
-//! **Stale claim, corrected 2026-08-23 (#1783).** This used to say the second
-//! arm "reproduces today's behaviour exactly, because today no int4 prefill
-//! route is gated below `m = 2`". That is no longer true:
-//! `INT4_PREFILL_GEBP_MIN_ROWS_UNBLOCKED` is **1**, so for any block size that
-//! is not a multiple of 32 the GEBP gate `m >= 1` admits a *decode* row. At
-//! those block sizes the default arm is GEBP and the two arms differ.
+//! tokens, from `PROBE_SESSIONS` concurrent sessions.
 //!
 //! Env:
 //! - `PROBE_BLOCK` -- quantization block size (default 32). 32/64/128 route to
 //!   `borrowed_affine_int4_matmul_nblock`, the N-blocked decode kernel.
-//!
-//!   **`16` does not measure a decode kernel at all, and this line used to say
-//!   it routed to `borrowed_affine_int4_matmul`.** It does not.
-//!   `int4_prefill_gebp_min_rows` returns
-//!   `INT4_PREFILL_GEBP_MIN_ROWS_UNBLOCKED == 1` for any block size that is
-//!   not a multiple of 32, so at `m = 1` the GEBP gate is already satisfied
-//!   and block 16 runs the *fused prefill* kernel `QuantPlan`.
-//!   Falsifier: `ONNX_GENAI_CPU_MM_INT4_GEBP=0` changes the block-16 checksum
-//!   (844.536810 -> 844.551163) and its time, and leaves block 32 untouched
-//!   (978.949310 either way). Any block-16 row taken here is a GEBP row.
-//!   These constants are numerics-sensitive and drift whenever a kernel
-//!   reassociates its reduction (#1667, #1783 both moved them in the fourth
-//!   decimal place); it is the *pattern* -- block 16 moves, block 32 does not
-//!   -- that is the route evidence, so re-derive them rather than reading a
-//!   mismatch as a route change.
-//!   Set `ONNX_GENAI_CPU_MM_INT4_GEBP=0` to reach the decode kernel at 16.
+//!   Other block sizes may take the unblocked GEBP route even at one row.
 //! - `PROBE_ACCURACY` -- `accuracy_level` (default 0). **4 is the only value
 //!   that reaches the packed-nibble kernel**, so without this axis that route
 //!   had no decode-loop row at all and only ever appeared in single-op benches.
@@ -51,9 +22,9 @@
 //! - `PROBE_TOKENS` -- measured tokens per session (default 64).
 //! - `PROBE_LAYERS` -- projection chains per token (default 1).
 //!
-//! To vary the decode pool width, set **`ONNX_GENAI_CPU_DECODE_THREADS`**.
+//! To vary the decode pool width, set **`NXRT_CPU_DECODE_THREADS`**.
 //! `RAYON_NUM_THREADS` does *not* size this pool -- `configured_decode_threads`
-//! reads `available_parallelism` and `ONNX_GENAI_CPU_DECODE_THREADS` only. A
+//! reads `available_parallelism` and `NXRT_CPU_DECODE_THREADS` only. A
 //! sweep of `RAYON_NUM_THREADS` therefore holds the width fixed while appearing
 //! to vary it, and reports a flat line that reads exactly like "this kernel
 //! does not scale". It does scale. The width curve once quoted here
@@ -150,7 +121,7 @@ struct Rep {
 /// in `wake_ns`. `last_arrivals` summed over a node equals that node's dispatch
 /// count, so with `w` workers chance alone gives each `1/w`.
 ///
-/// Only populated when `ONNX_GENAI_CPU_DECODE_WORKER_PROFILE` was set before
+/// Only populated when `NXRT_PROFILE=workers` was set before
 /// the pool was built; `wake_ns`/`work_ns` cost two clock reads per worker per
 /// op (~4% at width 12), so a profiled run is a **diagnostic**, not a
 /// throughput measurement, and its `tps` must not be compared against an

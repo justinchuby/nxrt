@@ -13,12 +13,12 @@ use std::collections::BTreeMap;
 
 #[cfg(feature = "native-cuda")]
 fn qwen_cuda_smoke_model_dir() -> Option<std::path::PathBuf> {
-    let model_dir = std::env::var_os("ONNX_GENAI_QWEN_CUDA_SMOKE_MODEL")
+    let model_dir = std::env::var_os("NXRT_QWEN_CUDA_SMOKE_MODEL")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("/home/justinchu/qwen2.5-0.5b-int4-onnx"));
     if !model_dir.join("model.onnx").is_file() {
         eprintln!(
-            "skipping CUDA smoke; target model is not installed (set ONNX_GENAI_QWEN_CUDA_SMOKE_MODEL to its directory)"
+            "skipping CUDA smoke; target model is not installed (set NXRT_QWEN_CUDA_SMOKE_MODEL to its directory)"
         );
         return None;
     }
@@ -295,7 +295,7 @@ fn cuda_kv_capacity_honors_env_before_metadata() {
     )
     .unwrap();
     assert_eq!(capacity.max_len, 8192);
-    assert_eq!(capacity.source, "ONNX_GENAI_CUDA_KV_MAX_LEN");
+    assert_eq!(capacity.source, "NXRT_CUDA_KV_MAX_LEN");
 }
 
 #[test]
@@ -305,7 +305,7 @@ fn cuda_kv_capacity_metadata_caps_oversized_explicit_override() {
     assert!(
         capacity
             .source
-            .contains("ONNX_GENAI_CUDA_KV_MAX_LEN clamped by model.max_sequence_length"),
+            .contains("NXRT_CUDA_KV_MAX_LEN clamped by model.max_sequence_length"),
         "{}",
         capacity.source
     );
@@ -338,7 +338,7 @@ fn cuda_kv_capacity_error_explains_source_and_device_memory() {
         "{message}"
     );
     assert!(message.contains("CUDA free=20000 bytes"), "{message}");
-    assert!(message.contains("ONNX_GENAI_CUDA_KV_MAX_LEN"), "{message}");
+    assert!(message.contains("NXRT_CUDA_KV_MAX_LEN"), "{message}");
 }
 
 #[cfg(feature = "native-cuda")]
@@ -393,11 +393,11 @@ fn graph_capture_env_explicit_overrides_auto_decision() {
         device_is_cuda: true,
         kv_ownership: KvOwnership::Shared,
     };
-    // ONNX_GENAI_CUDA_GRAPH=0 forces OFF even when structurally safe.
+    // NXRT_CUDA_GRAPH=0 forces OFF even when structurally safe.
     assert!(!resolve_graph_capture_enabled(
         None, true, false, safe, false, None
     ));
-    // ONNX_GENAI_CUDA_GRAPH=1 forces ON even when structure would decline
+    // NXRT_CUDA_GRAPH=1 forces ON even when structure would decline
     // (the runtime decline machinery is still the final safety net).
     assert!(resolve_graph_capture_enabled(
         None,
@@ -2510,8 +2510,8 @@ fn build_cuda_decoder_unbounded() -> anyhow::Result<NativeDecodeSession> {
 #[cfg(feature = "native-cuda")]
 #[test]
 fn native_cuda_decoder_constructs_with_unbounded_metadata_less_capacity() -> anyhow::Result<()> {
-    if std::env::var_os("ONNX_GENAI_RUN_CUDA_SMOKE").is_none() {
-        eprintln!("skipping CUDA smoke; set ONNX_GENAI_RUN_CUDA_SMOKE=1 to run");
+    if std::env::var_os("NXRT_RUN_CUDA_SMOKE").is_none() {
+        eprintln!("skipping CUDA smoke; set NXRT_RUN_CUDA_SMOKE=1 to run");
         return Ok(());
     }
 
@@ -2540,7 +2540,7 @@ fn native_cuda_decoder_constructs_with_unbounded_metadata_less_capacity() -> any
 /// Regression for issue #1266: the **VMM** half of the metadata-less overflow
 /// that #1264 deliberately left unfixed.
 ///
-/// On the VMM path (`ONNX_GENAI_CUDA_VMM=1`) `DecodeCudaState::new` reserves the
+/// On the VMM path `DecodeCudaState::new` reserves the
 /// full logical mask island (`batch × capacity.max_len × i64`) and the full KV
 /// extent (`full_vmm_kv_allocation_bytes(..., capacity.max_len)`) up front. For
 /// a model with no `max_sequence_length` metadata `capacity.max_len` is
@@ -2565,25 +2565,17 @@ fn native_cuda_decoder_constructs_with_unbounded_metadata_less_capacity() -> any
 #[test]
 fn native_cuda_vmm_decoder_constructs_with_unbounded_metadata_less_capacity() -> anyhow::Result<()>
 {
-    if std::env::var_os("ONNX_GENAI_RUN_CUDA_SMOKE").is_none() {
-        eprintln!("skipping CUDA smoke; set ONNX_GENAI_RUN_CUDA_SMOKE=1 to run");
+    if std::env::var_os("NXRT_RUN_CUDA_SMOKE").is_none() {
+        eprintln!("skipping CUDA smoke; set NXRT_RUN_CUDA_SMOKE=1 to run");
         return Ok(());
     }
     let _guard = env_lock()
         .lock()
         .expect("CUDA smoke env mutex should not be poisoned");
 
-    // VMM on (commit-on-demand path), and crucially NO ONNX_GENAI_CUDA_KV_MAX_LEN
+    // VMM on (commit-on-demand path), and crucially NO NXRT_CUDA_KV_MAX_LEN
     // and no model metadata, so `resolve_cuda_kv_capacity` keeps the unbounded
     // `usize::MAX` sentinel and the VMM reservation is the live overflow site.
-    // Deliberately do NOT touch ONNX_GENAI_CUDA_GRAPH: it is a frozen
-    // RuntimeConfig knob (#804), so mutating it after any earlier test froze the
-    // process-wide config trips the freeze-guard. This test only constructs the
-    // decoder (no decode, no graph capture), so the graph knob is irrelevant to
-    // the reservation-sizing overflow it targets; `vmm_enabled()` reads
-    // ONNX_GENAI_CUDA_VMM directly from the environment, so setting it here is
-    // safe regardless of freeze order.
-    let _vmm = EnvVarGuard::set("ONNX_GENAI_CUDA_VMM", "1");
 
     let session = build_cuda_decoder_unbounded().context(
         "native CUDA decoder must construct on the VMM path when the KV capacity is \
@@ -2595,7 +2587,7 @@ fn native_cuda_vmm_decoder_constructs_with_unbounded_metadata_less_capacity() ->
     let state = session.cuda.as_ref().expect("CUDA decode state");
     assert!(
         state.kv_commits_on_demand(),
-        "ONNX_GENAI_CUDA_VMM=1 must put the decoder on the VMM commit-on-demand path; \
+        "the decoder must use the VMM commit-on-demand path; \
          otherwise this test does not exercise the VMM reservation at all"
     );
     // The unbounded sentinel is intended design and must survive untouched: the
@@ -2790,8 +2782,8 @@ fn build_cuda_recurrent_logits_decoder(max_len: usize) -> anyhow::Result<NativeD
 #[cfg(feature = "native-cuda")]
 #[test]
 fn native_cuda_reused_session_rezeros_recurrent_state() -> anyhow::Result<()> {
-    if std::env::var_os("ONNX_GENAI_RUN_CUDA_SMOKE").is_none() {
-        eprintln!("skipping CUDA smoke; set ONNX_GENAI_RUN_CUDA_SMOKE=1 to run");
+    if std::env::var_os("NXRT_RUN_CUDA_SMOKE").is_none() {
+        eprintln!("skipping CUDA smoke; set NXRT_RUN_CUDA_SMOKE=1 to run");
         return Ok(());
     }
 
@@ -2826,6 +2818,53 @@ fn native_cuda_reused_session_rezeros_recurrent_state() -> anyhow::Result<()> {
         first, second,
         "reused session must re-zero recurrent state on reset(): gen#1 {first:?} != gen#2 {second:?}"
     );
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires a CUDA device; enable gpu-tests to execute"
+)]
+#[test]
+fn native_cuda_empty_rewind_checkpoint_restores_zero_fixed_state() -> anyhow::Result<()> {
+    let mut native = build_cuda_recurrent_logits_decoder(16)?;
+    let owner = NativeLogicalStateIdentity {
+        session_id: SessionId::from(42_u64),
+        generation: 1,
+    };
+    native.bind_logical_state(owner)?;
+    native.decode(&[5], 0)?;
+    let fixed = native
+        .cuda
+        .as_ref()
+        .unwrap()
+        .fixed_state_binding_range
+        .start;
+    let bytes = |native: &mut NativeDecodeSession| -> anyhow::Result<Vec<u8>> {
+        Ok(native.cuda.as_mut().unwrap().bindings[fixed].read_bytes()?)
+    };
+    assert!(bytes(&mut native)?.iter().any(|&byte| byte != 0));
+    native.rewind(0)?;
+    let checkpoint = native
+        .capture_cuda_turn_checkpoint()?
+        .context("stock CUDA checkpoint")?;
+    let conditioning = native.capture_conditioning_checkpoint();
+    native.decode(&[7], 0)?;
+    native.restore_cuda_turn_checkpoint(&checkpoint, conditioning)?;
+    native.ensure_logical_state(owner)?;
+    assert_eq!(native.current_len(), 0);
+    assert!(bytes(&mut native)?.iter().all(|&byte| byte == 0));
+    let retry = native.decode(&[9], 0)?;
+    let mut fresh = build_cuda_recurrent_logits_decoder(16)?;
+    let expected = fresh.decode(&[9], 0)?;
+    let bits = |batch: LogitsBatch| {
+        batch
+            .iter()
+            .flat_map(|row| row.iter().map(|value| value.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(bits(retry), bits(expected));
     Ok(())
 }
 
@@ -3302,9 +3341,8 @@ fn native_cuda_compressed_state_group_restore_is_atomic_first_middle_last() -> a
     fn build() -> anyhow::Result<NativeDecodeSession> {
         let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/tiny-deepseek-v4-csa/model.onnx.textproto");
-        NativeDecodeSession::load_with_cuda_options(
+        NativeDecodeSession::load_builtin_cuda_fixture(
             model,
-            NativeDecodeDevice::Cuda { index: Some(0) },
             NativeDecodeCudaOptions {
                 decode_batch: None,
                 kv_max_len: Some(32),
@@ -4193,8 +4231,8 @@ fn unresolved_symbolic_axis_flags_only_non_unit_symbols() {
 #[cfg(feature = "native-cuda")]
 #[test]
 fn native_cuda_binds_rank3_fixed_state_without_changing_growing_kv() -> anyhow::Result<()> {
-    if std::env::var_os("ONNX_GENAI_RUN_CUDA_SMOKE").is_none() {
-        eprintln!("skipping CUDA smoke; set ONNX_GENAI_RUN_CUDA_SMOKE=1 to run");
+    if std::env::var_os("NXRT_RUN_CUDA_SMOKE").is_none() {
+        eprintln!("skipping CUDA smoke; set NXRT_RUN_CUDA_SMOKE=1 to run");
         return Ok(());
     }
 
@@ -4237,8 +4275,8 @@ a real CUDA attention kernel (GroupQueryAttention / mask-driven Attention / Inde
 changes what the test verifies — a real fixture rewrite, not a five-minute fix. Do not weaken the \
 captures=1 / bit-exact assertions to force green."]
 fn native_cuda_capture_replay_is_bit_exact_and_refreshes_decode_inputs() -> anyhow::Result<()> {
-    if std::env::var_os("ONNX_GENAI_RUN_CUDA_SMOKE").is_none() {
-        eprintln!("skipping CUDA smoke; set ONNX_GENAI_RUN_CUDA_SMOKE=1 to run");
+    if std::env::var_os("NXRT_RUN_CUDA_SMOKE").is_none() {
+        eprintln!("skipping CUDA smoke; set NXRT_RUN_CUDA_SMOKE=1 to run");
         return Ok(());
     }
 
@@ -4330,8 +4368,8 @@ fn native_cuda_symbolic_batch_aux_captures_bit_exact() -> anyhow::Result<()> {
     // (`batch`) that resolves to 1 at decode must remain persistently
     // bindable and fully capturable — capture succeeds, no fallback, and
     // replay is bit-exact with the eager device path.
-    if std::env::var_os("ONNX_GENAI_RUN_CUDA_SMOKE").is_none() {
-        eprintln!("skipping CUDA smoke; set ONNX_GENAI_RUN_CUDA_SMOKE=1 to run");
+    if std::env::var_os("NXRT_RUN_CUDA_SMOKE").is_none() {
+        eprintln!("skipping CUDA smoke; set NXRT_RUN_CUDA_SMOKE=1 to run");
         return Ok(());
     }
 
@@ -4383,8 +4421,8 @@ fn native_cuda_logits_rows_aux_stays_persistently_bound() -> anyhow::Result<()> 
     // An auxiliary output shaped by the `logits_indices` rows (e.g. the hidden
     // state of each logits row) is a decode unit: captured decode binds
     // `logits_indices` to one row, so capture is not declined for it.
-    if std::env::var_os("ONNX_GENAI_RUN_CUDA_SMOKE").is_none() {
-        eprintln!("skipping CUDA smoke; set ONNX_GENAI_RUN_CUDA_SMOKE=1 to run");
+    if std::env::var_os("NXRT_RUN_CUDA_SMOKE").is_none() {
+        eprintln!("skipping CUDA smoke; set NXRT_RUN_CUDA_SMOKE=1 to run");
         return Ok(());
     }
     let decoder = build_cuda_decoder(true, 16, AuxOutput::SymbolicLogitsRows)?;
@@ -4410,8 +4448,8 @@ fn native_cuda_symbolic_total_seq_aux_declines_capture_but_decodes_eagerly() -> 
     // persistent binding without under-allocating. F1 must decline capture
     // at binding time (leaving the output unbound), yet decode MUST still
     // work via the eager device path, producing correct output.
-    if std::env::var_os("ONNX_GENAI_RUN_CUDA_SMOKE").is_none() {
-        eprintln!("skipping CUDA smoke; set ONNX_GENAI_RUN_CUDA_SMOKE=1 to run");
+    if std::env::var_os("NXRT_RUN_CUDA_SMOKE").is_none() {
+        eprintln!("skipping CUDA smoke; set NXRT_RUN_CUDA_SMOKE=1 to run");
         return Ok(());
     }
 
@@ -4489,8 +4527,8 @@ fn native_decode_accepts_last_token_only_logits_and_advances_kv() {
 #[cfg(feature = "native-cuda")]
 #[test]
 fn native_cuda_qwen_decode_matches_cpu_tokens() -> anyhow::Result<()> {
-    if std::env::var_os("ONNX_GENAI_RUN_CUDA_SMOKE").is_none() {
-        eprintln!("skipping CUDA smoke; set ONNX_GENAI_RUN_CUDA_SMOKE=1 to run");
+    if std::env::var_os("NXRT_RUN_CUDA_SMOKE").is_none() {
+        eprintln!("skipping CUDA smoke; set NXRT_RUN_CUDA_SMOKE=1 to run");
         return Ok(());
     }
 
@@ -4538,9 +4576,8 @@ fn native_cuda_qwen_decode_matches_cpu_tokens() -> anyhow::Result<()> {
     drop(cpu);
     assert_eq!(compressed_state_map_lookups(), compressed_lookups);
 
-    let mut eager = NativeDecodeSession::load_with_cuda_options(
+    let mut eager = NativeDecodeSession::load_builtin_cuda_fixture(
         model_dir.join("model.onnx"),
-        NativeDecodeDevice::Cuda { index: Some(0) },
         NativeDecodeCudaOptions {
             decode_batch: None,
             kv_max_len: Some(128),
@@ -4565,9 +4602,8 @@ fn native_cuda_qwen_decode_matches_cpu_tokens() -> anyhow::Result<()> {
     drop(eager);
     assert_eq!(compressed_state_map_lookups(), compressed_lookups);
 
-    let mut captured = NativeDecodeSession::load_with_cuda_options(
+    let mut captured = NativeDecodeSession::load_builtin_cuda_fixture(
         model_dir.join("model.onnx"),
-        NativeDecodeDevice::Cuda { index: Some(0) },
         NativeDecodeCudaOptions {
             decode_batch: None,
             kv_max_len: Some(128),
@@ -4649,8 +4685,8 @@ fn native_cuda_qwen_decode_matches_cpu_tokens() -> anyhow::Result<()> {
 #[cfg(feature = "native-cuda")]
 #[test]
 fn native_cuda_vmm_kv_grows_in_place_and_commits_more_granules() -> anyhow::Result<()> {
-    if std::env::var_os("ONNX_GENAI_RUN_CUDA_SMOKE").is_none() {
-        eprintln!("skipping CUDA smoke; set ONNX_GENAI_RUN_CUDA_SMOKE=1 to run");
+    if std::env::var_os("NXRT_RUN_CUDA_SMOKE").is_none() {
+        eprintln!("skipping CUDA smoke; set NXRT_RUN_CUDA_SMOKE=1 to run");
         return Ok(());
     }
     let _guard = env_lock()
@@ -4660,14 +4696,13 @@ fn native_cuda_vmm_kv_grows_in_place_and_commits_more_granules() -> anyhow::Resu
     let Some(model_dir) = qwen_cuda_smoke_model_dir() else {
         return Ok(());
     };
-    let _vmm = EnvVarGuard::set("ONNX_GENAI_CUDA_VMM", "1");
-    let _graph = EnvVarGuard::set("ONNX_GENAI_CUDA_GRAPH", "0");
-    let _kv_max = EnvVarGuard::set("ONNX_GENAI_CUDA_KV_MAX_LEN", "32768");
+    let _graph = EnvVarGuard::set("NXRT_CUDA_GRAPH", "0");
+    let _kv_max = EnvVarGuard::set("NXRT_CUDA_KV_MAX_LEN", "32768");
     nxrt_cuda_memory::vmm_allocator::reset_global_vmm_stats();
 
-    let mut session = NativeDecodeSession::load_with_resolved_io(
+    let mut session = NativeDecodeSession::load_builtin_cuda_fixture(
         model_dir.join("model.onnx"),
-        NativeDecodeDevice::Cuda { index: Some(0) },
+        Default::default(),
     )?;
     let before = session
         .cuda_kv_debug_stats()
@@ -4747,8 +4782,8 @@ fn native_cuda_verify_rewind_no_kv_corruption() -> anyhow::Result<()> {
     // KV columns attended. Both rewind regimes are exercised: option (b)
     // (invalidate-on-rewind, the default) and the dormant option (c) guard
     // (retain-graph-on-rewind), which must be equally KV-correct.
-    if std::env::var_os("ONNX_GENAI_RUN_CUDA_SMOKE").is_none() {
-        eprintln!("skipping CUDA smoke; set ONNX_GENAI_RUN_CUDA_SMOKE=1 to run");
+    if std::env::var_os("NXRT_RUN_CUDA_SMOKE").is_none() {
+        eprintln!("skipping CUDA smoke; set NXRT_RUN_CUDA_SMOKE=1 to run");
         return Ok(());
     }
 
@@ -4766,9 +4801,8 @@ fn native_cuda_verify_rewind_no_kv_corruption() -> anyhow::Result<()> {
             .expect("logits row must not be empty")
     };
     let make = |graph: bool| -> anyhow::Result<NativeDecodeSession> {
-        NativeDecodeSession::load_with_cuda_options(
+        NativeDecodeSession::load_builtin_cuda_fixture(
             model_dir.join("model.onnx"),
-            NativeDecodeDevice::Cuda { index: Some(0) },
             NativeDecodeCudaOptions {
                 decode_batch: None,
                 kv_max_len: Some(128),
@@ -5182,25 +5216,25 @@ fn cpu_inplace_kv_max_len_env_parsing() {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     // SAFETY: serialized by `env_lock`; each case restores the environment.
-    unsafe { std::env::remove_var("ONNX_GENAI_CPU_KV_MAX_LEN") };
+    unsafe { std::env::remove_var("NXRT_CPU_KV_MAX_LEN") };
     assert_eq!(
         cpu_inplace_kv_max_len_from_env().expect("default"),
         DEFAULT_CPU_KV_MAX_LEN
     );
 
-    unsafe { std::env::set_var("ONNX_GENAI_CPU_KV_MAX_LEN", "2048") };
+    unsafe { std::env::set_var("NXRT_CPU_KV_MAX_LEN", "2048") };
     assert_eq!(cpu_inplace_kv_max_len_from_env().expect("custom"), 2048);
 
-    unsafe { std::env::set_var("ONNX_GENAI_CPU_KV_MAX_LEN", "0") };
+    unsafe { std::env::set_var("NXRT_CPU_KV_MAX_LEN", "0") };
     assert!(cpu_inplace_kv_max_len_from_env().is_err(), "zero rejected");
 
-    unsafe { std::env::set_var("ONNX_GENAI_CPU_KV_MAX_LEN", "notanumber") };
+    unsafe { std::env::set_var("NXRT_CPU_KV_MAX_LEN", "notanumber") };
     assert!(
         cpu_inplace_kv_max_len_from_env().is_err(),
         "garbage rejected"
     );
 
-    unsafe { std::env::remove_var("ONNX_GENAI_CPU_KV_MAX_LEN") };
+    unsafe { std::env::remove_var("NXRT_CPU_KV_MAX_LEN") };
 }
 
 /// Serializes the environment-variable-mutating tests so their `set_var`
@@ -5356,11 +5390,11 @@ fn cuda_kv_layout_resolves_from_metadata_with_env_override() {
 
     // Absent metadata → head-major (the historical default, byte-identical).
     {
-        let _env = EnvVarGuard::set("ONNX_GENAI_CUDA_KV_LAYOUT", "");
+        let _env = EnvVarGuard::set("NXRT_CUDA_KV_LAYOUT", "");
         // A truly-empty value is not one of the recognized tokens, so it is
         // ignored and the metadata (here `None`) decides.
         unsafe {
-            std::env::remove_var("ONNX_GENAI_CUDA_KV_LAYOUT");
+            std::env::remove_var("NXRT_CUDA_KV_LAYOUT");
         }
         assert_eq!(resolve_cuda_kv_layout(None), KvCommitLayout::HeadMajor);
         assert_eq!(
@@ -5377,14 +5411,14 @@ fn cuda_kv_layout_resolves_from_metadata_with_env_override() {
     // The env override wins over the descriptor, in both directions, so a
     // residency measurement can pin the layout regardless of the model.
     {
-        let _env = EnvVarGuard::set("ONNX_GENAI_CUDA_KV_LAYOUT", "seq_major");
+        let _env = EnvVarGuard::set("NXRT_CUDA_KV_LAYOUT", "seq_major");
         assert_eq!(
             resolve_cuda_kv_layout(Some(&KvCacheLayout::head_major_bnsh())),
             KvCommitLayout::SeqMajor
         );
     }
     {
-        let _env = EnvVarGuard::set("ONNX_GENAI_CUDA_KV_LAYOUT", "head_major");
+        let _env = EnvVarGuard::set("NXRT_CUDA_KV_LAYOUT", "head_major");
         assert_eq!(
             resolve_cuda_kv_layout(Some(&KvCacheLayout::seq_major_bsnh())),
             KvCommitLayout::HeadMajor
@@ -5392,7 +5426,7 @@ fn cuda_kv_layout_resolves_from_metadata_with_env_override() {
     }
     // An unrecognized override token is ignored (falls back to the descriptor).
     {
-        let _env = EnvVarGuard::set("ONNX_GENAI_CUDA_KV_LAYOUT", "nonsense");
+        let _env = EnvVarGuard::set("NXRT_CUDA_KV_LAYOUT", "nonsense");
         assert_eq!(
             resolve_cuda_kv_layout(Some(&KvCacheLayout::seq_major_bsnh())),
             KvCommitLayout::SeqMajor

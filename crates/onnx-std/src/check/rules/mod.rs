@@ -1014,9 +1014,9 @@ mod tests {
     }
 
     #[test]
-    fn supported_ir_versions_pass_and_future_version_fails() {
+    fn positive_ir_versions_pass_without_an_upper_bound() {
         let rule = IrVersionSupportedRule;
-        for ir_version in [1, 10, 13] {
+        for ir_version in [1, 13, 14, 15, i64::MAX] {
             let mut model = Model::new(Graph::new());
             model.metadata.ir_version = ir_version;
             assert!(
@@ -1024,21 +1024,52 @@ mod tests {
                 "ir_version {ir_version}"
             );
         }
-        let mut model = Model::new(Graph::new());
-        model.metadata.ir_version = 14;
-        let violations = rule.check(&model, &ValidationContext::default());
-        assert_eq!(violations.len(), 1);
-        assert!(violations[0].message.contains("newer than"));
     }
 
     #[test]
-    fn absent_ir_version_is_flagged() {
-        let rule = IrVersionSupportedRule;
-        let mut model = Model::new(Graph::new());
-        model.metadata.ir_version = 0;
+    fn float6_requires_ir14() {
+        let rule = IrVersionFeatureRule;
+        for dtype in [
+            tensor_proto::DataType::Float6e2m3,
+            tensor_proto::DataType::Float6e3m2,
+        ] {
+            let proto = ModelProto {
+                graph: Some(GraphProto {
+                    name: "graph".into(),
+                    initializer: vec![TensorProto {
+                        dims: vec![1],
+                        data_type: dtype as i32,
+                        raw_data: vec![0],
+                        name: "packed".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let old = retained_model_at(proto.clone(), 13);
+            let current = retained_model_at(proto, 14);
+            assert!(
+                rule.check(&old, &ValidationContext::default())
+                    .iter()
+                    .any(|violation| violation.message.contains("requires IR version 14"))
+            );
+            assert!(
+                rule.check(&current, &ValidationContext::default())
+                    .is_empty()
+            );
+        }
+    }
 
-        let violations = rule.check(&model, &ValidationContext::default());
-        assert_error(rule.id(), &violations, ViolationLocation::Model);
+    #[test]
+    fn missing_or_negative_ir_version_is_flagged() {
+        let rule = IrVersionSupportedRule;
+        for version in [0, -1] {
+            let mut model = Model::new(Graph::new());
+            model.metadata.ir_version = version;
+            let violations = rule.check(&model, &ValidationContext::default());
+            assert_error(rule.id(), &violations, ViolationLocation::Model);
+        }
     }
 
     #[test]

@@ -112,7 +112,7 @@ fn convolve_row<const DILATED: bool>(
     pad: usize,
     dilation: usize,
 ) {
-    for (t, out_t) in out.iter_mut().enumerate() {
+    let scalar = |t: usize| {
         let mut acc = bias;
         for (k, &w) in weights.iter().enumerate() {
             let pos = t + if DILATED { k * dilation } else { k };
@@ -123,7 +123,32 @@ fn convolve_row<const DILATED: bool>(
             };
             acc += w * val;
         }
-        out_t.write(acc);
+        acc
+    };
+    // Only the leading history and a short tail require scalar indexing.
+    // Accumulate independent time steps in parallel, preserving tap order
+    // (including zero history multiplied by a non-finite coefficient).
+    let prefix = pad.min(out.len());
+    let (history, interior) = out.split_at_mut(prefix);
+    for (t, dst) in history.iter_mut().enumerate() {
+        dst.write(scalar(t));
+    }
+    const LANES: usize = 16;
+    let (blocks, tail) = interior.as_chunks_mut::<LANES>();
+    for (block, dst) in blocks.iter_mut().enumerate() {
+        let mut sums = [bias; LANES];
+        for (k, &w) in weights.iter().enumerate() {
+            let offset = block * LANES + if DILATED { k * dilation } else { k };
+            for (sum, &value) in sums.iter_mut().zip(&x[offset..offset + LANES]) {
+                *sum += w * value;
+            }
+        }
+        for (dst, sum) in dst.iter_mut().zip(sums) {
+            dst.write(sum);
+        }
+    }
+    for (i, dst) in tail.iter_mut().enumerate() {
+        dst.write(scalar(prefix + blocks.len() * LANES + i));
     }
 }
 
@@ -683,6 +708,43 @@ mod tests {
     use crate::kernels::testutil::Owned;
     use nxrt_ir::{Attribute, DataType, Node, NodeId};
 
+    #[test]
+    fn blocked_rows_preserve_history_tap_order_and_partial_tails() {
+        for dilation in [1, 3] {
+            for taps in [1, 4, 7] {
+                let pad = (taps - 1) * dilation;
+                let weights: Vec<_> = (0..taps).map(|i| i as f32 * 0.19 - 0.32).collect();
+                let history = vec![0.7; pad];
+                for length in [1, 15, pad + 16, pad + 33, 768] {
+                    let x: Vec<_> = (0..length).map(|i| (i as f32).sin()).collect();
+                    for prior in [None, Some(history.as_slice())] {
+                        let mut out = vec![std::mem::MaybeUninit::uninit(); length];
+                        if dilation == 1 {
+                            convolve_row::<false>(
+                                &mut out, &x, &weights, prior, 0.4, pad, dilation,
+                            );
+                        } else {
+                            convolve_row::<true>(&mut out, &x, &weights, prior, 0.4, pad, dilation);
+                        }
+                        for (t, slot) in out.iter().enumerate() {
+                            let mut expected = 0.4;
+                            for (k, w) in weights.iter().enumerate() {
+                                let i = t + k * dilation;
+                                expected += w * if i < pad {
+                                    prior.map_or(0., |h| h[i])
+                                } else {
+                                    x[i - pad]
+                                };
+                            }
+                            // SAFETY: convolve_row writes each element exactly once.
+                            assert_eq!(unsafe { slot.assume_init() }, expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn kernel(silu: bool) -> Box<dyn Kernel> {
         let mut node = Node::new(NodeId(0), "CausalConvWithState", vec![], vec![]);
         node.set_domain("com.microsoft");
@@ -817,9 +879,8 @@ mod tests {
             rayon::current_num_threads() > 1,
             "set RAYON_NUM_THREADS=2 before running this exact test"
         );
-        let spmd = crate::decode_spmd::pools().expect(
-            "set ONNX_GENAI_CPU_DECODE_THREADS=2 and ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL=1",
-        );
+        let spmd = crate::decode_spmd::pools()
+            .expect("set NXRT_CPU_DECODE_THREADS=2 and NXRT_CPU_DECODE_PERSISTENT_POOL=1");
         struct StopPools;
         impl Drop for StopPools {
             fn drop(&mut self) {

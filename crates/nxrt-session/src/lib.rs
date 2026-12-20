@@ -93,13 +93,16 @@ pub use nxrt_loader::{
 pub use plugin_provider::PluginExecutionProvider;
 pub mod plugin_interop {
     //! Low-level native execution-provider plugin ABI and host-staging interop.
+    pub mod amdgpu;
+    pub mod cuda;
     pub use crate::plugin_provider::ExternalDeviceInvocation;
     pub use nxrt_ep_api::abi::{
         HostPluginPlacement, NativePluginProfile, NativePluginSpec, PluginDeviceEnumeration,
         PluginDeviceFactory, PluginDeviceGeometry, PluginDeviceInput, PluginDeviceOutput,
-        PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation,
-        StrictDevicePluginSpec, is_plugin_fused_node, plugin_host_kv_tail_rows,
-        plugin_host_retained_kv_tail_rows, plugin_shape_graph, plugin_supports_host_alias,
+        PluginDeviceTensor, PluginHardwareDevice, PluginOutputDisposition,
+        PreparedDeviceInvocation, StrictDevicePluginSpec, is_plugin_fused_node,
+        plugin_host_kv_tail_rows, plugin_host_retained_kv_tail_rows, plugin_shape_graph,
+        plugin_supports_host_alias,
     };
     #[cfg(feature = "staged-kv-tail-test-probe")]
     pub use nxrt_ep_api::abi::{
@@ -266,7 +269,7 @@ mod error {
             "the heterogeneous executor cannot run this graph or API safely: \
              {placement_summary}. The first #603 execution slice supports fully-static, \
              tensor-only acyclic graphs through ordinary run/run_outputs; unset \
-             ONNX_GENAI_HETERO if you opted into mixed numeric placement"
+             NXRT_HETERO if you opted into mixed numeric placement"
         )]
         HeterogeneousExecutionUnsupported { placement_summary: String },
 
@@ -1831,7 +1834,7 @@ fn select_execution_provider(
             device_type: DeviceType::Cpu,
             index: 0,
         } => session_build::auto_detect_cpu_ep(),
-        DevicePreference::Gpu { index } => cuda_execution_provider(index.unwrap_or(0)),
+        DevicePreference::Gpu { index } => preferred_gpu_execution_provider(index.unwrap_or(0)),
         DevicePreference::Explicit {
             device_type: DeviceType::Cuda,
             index,
@@ -1853,7 +1856,7 @@ fn select_execution_provider(
 fn amdgpu_plugin_provider(
     index: u32,
 ) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
-    use nxrt_ep_api::abi::amdgpu_plugin::{
+    use crate::plugin_interop::amdgpu::{
         AMDGPU_ORDINAL_OPTION, AMDGPU_PROVIDER_NAME, discover_amdgpu_plugin_library,
     };
     use nxrt_ep_api::abi::{
@@ -1897,14 +1900,14 @@ pub fn load_cuda_plugin_provider(
     governor: Option<std::sync::Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>>,
     cpu: std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>,
 ) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
+    use crate::plugin_interop::cuda;
     use nxrt_ep_api::abi::{
         GovernedDeviceMemory, PluginDeviceEnumeration, PluginDeviceFactory, PluginSessionOptions,
-        cuda_plugin,
     };
 
-    let library = cuda_plugin::discover_cuda_plugin_library()?;
+    let library = cuda::discover_cuda_plugin_library()?;
     let entries: Vec<(String, String)> =
-        cuda_plugin::cuda_plugin_pre_factory_pairs(ordinal, offload_policy)
+        cuda::cuda_plugin_pre_factory_pairs(ordinal, offload_policy)
             .map_err(|error| SessionError::ExecutionProviderUnavailable(error.to_string()))?
             .into_iter()
             .map(|(key, value)| (format!("nxrt.pre_factory.{key}"), value))
@@ -1922,7 +1925,7 @@ pub fn load_cuda_plugin_provider(
         None => PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
     };
     // SAFETY: `discover_cuda_plugin_library` resolved a local first-party CUDA
-    // plugin image (or explicit absolute `ONNX_GENAI_CUDA_EP_LIB` override).
+    // plugin image (or explicit absolute `NXRT_CUDA_EP_LIB` override).
     // `staged_device` preserves CPU fallback for unclaimed operators while
     // dispatching claimed subgraphs on CUDA.
     let spec = unsafe {
@@ -1940,12 +1943,62 @@ pub fn load_cuda_plugin_provider(
 }
 
 #[cfg(feature = "cuda")]
+fn preferred_gpu_execution_provider(
+    index: u32,
+) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
+    Ok(std::sync::Arc::new(
+        nxrt_ep_cuda::CudaExecutionProvider::initialized(index)?,
+    ))
+}
+
+#[cfg(not(feature = "cuda"))]
+fn preferred_gpu_execution_provider(
+    index: u32,
+) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
+    Err(SessionError::ExecutionProviderUnavailable(format!(
+        "CUDA:{index} requested, but nxrt-session was built without the `cuda` feature"
+    )))
+}
+
+#[cfg(feature = "cuda")]
 fn cuda_execution_provider(
     index: u32,
 ) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
-    let mut ep = nxrt_ep_cuda::CudaExecutionProvider::new(index)?;
-    nxrt_ep_api::ExecutionProvider::initialize(&mut ep, &Default::default())?;
-    Ok(std::sync::Arc::new(ep))
+    use crate::plugin_interop::cuda;
+    use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginDeviceGeometry};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use std::sync::Arc;
+
+    if nxrt_ep_api::offload::DeviceOffloadPolicy::from_env().enabled {
+        return Err(SessionError::ExecutionProviderUnavailable(format!(
+            "CUDA:{index} uses the strict Device plugin, which requires resident weights; disable CUDA weight offload or select CPU explicitly"
+        )));
+    }
+    let library = cuda::discover_cuda_plugin_library()?;
+    let unavailable = |reason: &dyn std::fmt::Display| {
+        SessionError::ExecutionProviderUnavailable(format!(
+            "CUDA:{index} could not open the Device memory budget for plugin '{}': {reason}; verify the NVIDIA driver and device ordinal or select CPU explicitly",
+            library.display(),
+        ))
+    };
+    let ordinal = i32::try_from(index).map_err(|error| unavailable(&error))?;
+    let info = nxrt_cuda_memory::cudart::device_memory_info(ordinal)
+        .map_err(|error| unavailable(&error))?;
+    if info.total_bytes == 0 {
+        return Err(unavailable(&"the driver reported zero total VRAM"));
+    }
+    let ledger =
+        LeaseLedger::new_for_device(DeviceKey::device(index), info.free_bytes as u64, 0, 0);
+    let memory = GovernedDeviceMemory::new(index, Arc::new(LedgerGovernor::new(ledger)))
+        .map_err(|error| unavailable(&error))?;
+    // SAFETY: discovery selects the trusted first-party CUDA plugin image.
+    let spec =
+        unsafe { cuda::configured_device_spec(library, memory, PluginDeviceGeometry::Static) }?;
+    Ok(Arc::new(PluginExecutionProvider::new(
+        spec,
+        session_build::auto_detect_cpu_ep()?,
+    )?))
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -1953,7 +2006,7 @@ fn cuda_execution_provider(
     index: u32,
 ) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
     Err(SessionError::ExecutionProviderUnavailable(format!(
-        "CUDA:{index} requested, but nxrt-session was built without the `cuda` feature"
+        "CUDA:{index} requires nxrt-session's `cuda` feature and the CUDA-enabled plugin; rebuild and install the plugin or select CPU explicitly"
     )))
 }
 
@@ -2640,7 +2693,7 @@ impl InferenceSession {
     /// Build a session from in-memory IR with explicitly ordered native providers.
     ///
     /// The ordered path prefers a whole-graph provider. Numeric partitioning
-    /// still requires `ONNX_GENAI_HETERO=1` and the supported static subset.
+    /// still requires `NXRT_HETERO=1` and the supported static subset.
     pub fn from_graph_with_providers(
         mut graph: nxrt_ir::Graph,
         weights: std::sync::Arc<nxrt_loader::WeightStore>,
@@ -2981,7 +3034,7 @@ impl InferenceSession {
     }
 
     /// How many times the single-trip `Scan` inline dual-path
-    /// (`ONNX_GENAI_SCAN_INLINE_SINGLE_TRIP`) engaged over this session's
+    /// (`NXRT_SCAN_INLINE_SINGLE_TRIP`) engaged over this session's
     /// lifetime. `> 0` after a decode run proves the runtime `trip_count == 1`
     /// inline path actually fired (not a silently gated-out pass); an on-model
     /// flag-on/flag-off A/B reads this alongside the token stream to prove the

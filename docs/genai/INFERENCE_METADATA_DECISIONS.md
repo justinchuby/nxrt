@@ -1420,7 +1420,7 @@ is likewise an explicit protocol output—not a convention based on `logits` or
 emission order.
 
 An MTP head uses the same outer contract with
-`proposal_execution.kind: mtp`. It explicitly names the target hidden output,
+`proposal_execution.kind: recurrent_head`. It explicitly names the target hidden output,
 head input ports, projected hidden output, hidden layout/lane count, target
 embedding and LM-head initializer owners, and whether its private state is
 proposal-local or retained through the accepted prefix. Retained MTP state names
@@ -1516,7 +1516,7 @@ sharing, and accepted-prefix rollback for target and draft state.
 
 The built-in structural identities are exact:
 
-- `dflash_flat_block` version `"1"` is base DFlash: one verifier-produced
+- `masked_block` version `"1"` is base DFlash: one verifier-produced
   anchor followed by masked positions predicted in parallel. Target hidden
   outputs are named with component/output provenance and concatenation axis;
   the target embedding and output projection are immutable initializer

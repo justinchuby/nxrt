@@ -33,7 +33,7 @@ to silently produce nonsense.
 
 ```bash
 # GEMV achieved bandwidth at the real 30B projection shapes.
-CUDA_VISIBLE_DEVICES=<idle gpu> ONNX_GENAI_CUDA_DEVICE=0 \
+CUDA_VISIBLE_DEVICES=<idle gpu> NXRT_CUDA_DEVICE=0 \
   cargo test -p nxrt-ep-cuda --lib --features cuda \
   decode_gemv_achieved_bandwidth -- --ignored --nocapture
 ```
@@ -93,12 +93,12 @@ difference. A single profile cannot separate fixed from marginal cost.
 
 Run-to-run drift is ±5-10%, and the machine is shared.
 
-- `ONNX_GENAI_GEMV_WIDELOAD` set to `0` and set to `1` produced the *same*
+- `NXRT_GEMV_WIDELOAD` set to `0` and set to `1` produced the *same*
   ~4.7% "improvement" over baseline. The lever did nothing; the drift was real.
   GEMV and fusion A/B switches now require an explicit `nxrt-ep-cuda`
   `bench-tuning` build (`gpu-tests` includes it). Verify the selected kernel;
   a standard build ignores these switches.
-- `ONNX_GENAI_INTERLEAVE_DEQUANT` looked like +4% on wall clock while nsys kernel
+- `NXRT_INTERLEAVE_DEQUANT` looked like +4% on wall clock while nsys kernel
   time showed it 2% **slower** — and it later turned out the path could not even
   execute on this model. Merging on wall clock alone would have shipped a
   regression as a win.
@@ -107,7 +107,7 @@ Run-to-run drift is ±5-10%, and the machine is shared.
 clock is corroboration only, and must be reported with its spread and n.
 
 Also verify the GPU is idle **before each run**, not once per sweep, and pin to a
-specific device: `CUDA_VISIBLE_DEVICES=<n> ONNX_GENAI_CUDA_DEVICE=0`.
+specific device: `CUDA_VISIBLE_DEVICES=<n> NXRT_CUDA_DEVICE=0`.
 
 ## Trap 4: a microbenchmark that times one launch is timing the host
 

@@ -102,6 +102,117 @@ fn kernel_sized_info() -> ExportedComputeInfo {
 }
 
 #[test]
+fn aggregate_recording_refuses_mixed_or_ordinary_compute_entries() {
+    use nxrt_ep_api::device_recording::{DeviceRecording, DeviceRecordingKernel};
+
+    struct Recordable;
+    impl Kernel for Recordable {
+        fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> nxrt_ep_api::Result<()> {
+            panic!("compile-time admission must not execute")
+        }
+
+        fn device_recording(&self) -> Option<&dyn DeviceRecordingKernel> {
+            Some(self)
+        }
+    }
+    impl DeviceRecordingKernel for Recordable {
+        fn begin_recording(
+            &self,
+            _: std::num::NonZeroUsize,
+        ) -> nxrt_ep_api::Result<Box<dyn DeviceRecording>> {
+            panic!("compile-time admission must not record")
+        }
+
+        unsafe fn record(
+            &self,
+            _: &mut dyn DeviceRecording,
+            _: &[TensorView<'_>],
+            _: &mut [TensorMut<'_>],
+        ) -> nxrt_ep_api::Result<()> {
+            panic!("compile-time admission must not record")
+        }
+    }
+    let entry = |kernel: Box<dyn Kernel>| CompiledKernelEntry {
+        kernel,
+        num_inputs: 1,
+        num_outputs: 1,
+        output_dtypes: vec![DataType::Float32],
+        absent_output_slots: Default::default(),
+        shape_inference: ShapeInference::StaticOutputs(vec![vec![1]]),
+        input_slots: Vec::new(),
+    };
+    let mut compiled = ExportedComputeInfo::new(vec![entry(Box::new(Recordable))], None);
+    assert!(compiled.configure_device_recording(false).is_err());
+    compiled.entries.push(entry(Box::new(DeviceKernelSizedMock {
+        prepares: Arc::new(AtomicUsize::new(0)),
+        materializes: Arc::new(AtomicUsize::new(0)),
+    })));
+    let error = compiled.configure_device_recording(true).unwrap_err();
+    assert!(error.contains("entry 1 cannot participate"), "{error}");
+    assert!(!compiled.device_recording);
+    compiled.entries.pop();
+    compiled.configure_device_recording(true).unwrap();
+    assert!(compiled.device_recording);
+}
+
+#[test]
+fn retained_shape_preservation_needs_certified_prior_scratch_and_owned_scale() {
+    use nxrt_ep_api::device_recording::ReplayScratchSpec;
+    let entry = CompiledKernelEntry {
+        kernel: Box::new(DeviceKernelSizedMock {
+            prepares: Arc::new(AtomicUsize::new(0)),
+            materializes: Arc::new(AtomicUsize::new(0)),
+        }),
+        num_inputs: 2,
+        num_outputs: 1,
+        output_dtypes: vec![DataType::Float32],
+        absent_output_slots: Default::default(),
+        shape_inference: ShapeInference::StaticOutputs(vec![vec![1, 2, 64]]),
+        input_slots: Vec::new(),
+    };
+    let mut compiled = ExportedComputeInfo::new(vec![entry], None);
+    let route = |source, scale| SubgraphRouting {
+        input_sources: vec![vec![source, scale]],
+        output_sinks: vec![vec![NodeOutputSink::Buffer(1)]],
+        num_intermediate_buffers: 2,
+    };
+    let prior = ReplayScratchSpec {
+        slot: 0,
+        source_input: 10,
+        onnx_dtype: DataType::Float32.to_onnx(),
+        trailing_width: 64,
+    };
+    compiled.set_routing(route(
+        NodeInputSource::Buffer(0),
+        NodeInputSource::Weight(0),
+    ));
+    assert_eq!(
+        compiled.replay_shape_preserving_scratch(0, &[prior]),
+        Some(ReplayScratchSpec { slot: 1, ..prior }),
+    );
+    assert_eq!(compiled.replay_shape_preserving_scratch(0, &[]), None);
+    for invalid in [
+        ReplayScratchSpec { slot: 1, ..prior },
+        ReplayScratchSpec {
+            onnx_dtype: DataType::Bool.to_onnx(),
+            ..prior
+        },
+    ] {
+        assert_eq!(
+            compiled.replay_shape_preserving_scratch(0, &[invalid]),
+            None
+        );
+    }
+    compiled.set_routing(route(NodeInputSource::Buffer(0), NodeInputSource::Ort(1)));
+    assert_eq!(compiled.replay_shape_preserving_scratch(0, &[prior]), None);
+    compiled.set_routing(route(
+        NodeInputSource::OrtOutput(0),
+        NodeInputSource::Weight(0),
+    ));
+    assert_eq!(compiled.replay_shape_preserving_scratch(0, &[prior]), None);
+}
+
+#[test]
 fn kernel_sized_dispatch_invokes_algorithm_once() {
     let calls = Arc::new(AtomicUsize::new(0));
     let kernel = KernelSizedMock {
@@ -3416,6 +3527,7 @@ fn release_state_swallows_panic_safely() {
         inner: Mutex::new(ComputeStateInner {
             workspace: crate::workspace::WorkspaceLane::new(None, None),
             cache: ComputeStateCache::default(),
+            device_recording: None,
         }),
     });
     let raw: *mut c_void = Box::into_raw(state).cast::<c_void>();

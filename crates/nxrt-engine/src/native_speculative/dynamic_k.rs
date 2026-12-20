@@ -11,7 +11,7 @@
 //!   cooldown (`k = 0`) so high-entropy chat approaches full plain `S = 1`
 //!   device-sampled throughput before re-probing at `k = 1`.
 //!
-//! Set `ONNX_GENAI_SPEC_DYNAMIC_K=0` to pin fixed `k = max_k` for deterministic
+//! Set `NXRT_SPEC_DYNAMIC_K=0` to pin fixed `k = max_k` for deterministic
 //! ablation benchmarks.
 
 #[derive(Clone, Debug)]
@@ -70,7 +70,7 @@ impl DynamicDraftWidth {
     }
 
     pub(crate) fn env_enabled() -> bool {
-        std::env::var_os("ONNX_GENAI_SPEC_DYNAMIC_K")
+        std::env::var_os("NXRT_SPEC_DYNAMIC_K")
             .as_deref()
             .is_none_or(|v| v != "0" && v != "false")
     }

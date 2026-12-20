@@ -7,8 +7,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use nxrt_api as ort;
 use nxrt_ir::{DataType, DeviceId, Dim, Graph, SymbolId, ValueId, checked_expected_bytes};
-use nxrt_ort_sys as ort;
 
 use super::{
     SubgraphClaim,
@@ -40,35 +40,31 @@ pub(super) fn cpu_hardware_device() -> *const ort::OrtHardwareDevice {
     ptr::from_ref(&CPU).cast()
 }
 
-// Platform discovery, not plugin selection. This profile currently enumerates
-// only the system default GPU on Apple Silicon, where its vendor is Apple.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn discover() -> Option<Hardware> {
-    #[link(name = "Metal", kind = "framework")]
-    unsafe extern "C" {
-        fn MTLCreateSystemDefaultDevice() -> *mut c_void;
-    }
-    #[link(name = "objc")]
-    unsafe extern "C" {
-        fn objc_release(object: *mut c_void);
-    }
-    // SAFETY: the Metal Create function returns a retained object or null.
-    let device = unsafe { MTLCreateSystemDefaultDevice() };
-    if device.is_null() {
-        return None;
-    }
-    unsafe { objc_release(device) };
-    Some(Hardware {
-        kind: ort::OrtHardwareDeviceType_GPU,
-        vendor: 0x106b,
-        id: 0,
-        metadata: None,
-    })
+/// Hardware facts supplied by the caller rather than probed by the ABI host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PluginHardwareDevice {
+    kind: ort::OrtHardwareDeviceType,
+    vendor: u32,
+    id: u32,
 }
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-fn discover() -> Option<Hardware> {
-    None
+impl PluginHardwareDevice {
+    pub const fn new(kind: ort::OrtHardwareDeviceType, vendor_id: u32, ordinal: u32) -> Self {
+        Self {
+            kind,
+            vendor: vendor_id,
+            id: ordinal,
+        }
+    }
+
+    fn hardware(self) -> Hardware {
+        Hardware {
+            kind: self.kind,
+            vendor: self.vendor,
+            id: self.id,
+            metadata: None,
+        }
+    }
 }
 
 pub(super) unsafe extern "C" fn hardware_type(
@@ -268,14 +264,11 @@ pub(super) struct RegisteredDevice {
 }
 
 impl RegisteredDevice {
-    pub(super) fn open(runtime: &super::runtime::PluginRuntime, empty: bool) -> Result<Self> {
-        let hardware = if empty {
-            None
-        } else {
-            Some(Arc::new(discover().ok_or_else(|| runtime.load_error(
-            "Native device execution needs a detected system default Metal GPU on Apple Silicon; use the Host profile on this system",
-        ))?))
-        };
+    pub(super) fn open(
+        runtime: &super::runtime::PluginRuntime,
+        candidate: Option<PluginHardwareDevice>,
+    ) -> Result<Self> {
+        let hardware = candidate.map(|candidate| Arc::new(candidate.hardware()));
         let hardware_ptr: *const ort::OrtHardwareDevice = hardware
             .as_ref()
             .map_or(ptr::null(), |h| Arc::as_ptr(h).cast());
@@ -288,7 +281,7 @@ impl RegisteredDevice {
             if slot.is_some() {
                 return Err(runtime.load_error("nested device discovery is unsupported; register plugins without re-entering discovery"));
             }
-            *slot = Some(Discovery { factory, hardware: hardware_ptr, virtual_hardware: empty.then(HashMap::new), devices: HashMap::new() });
+            *slot = Some(Discovery { factory, hardware: hardware_ptr, virtual_hardware: candidate.is_none().then(HashMap::new), devices: HashMap::new() });
             Ok(())
         })?;
         let mut out = ptr::null_mut();
@@ -316,7 +309,7 @@ impl RegisteredDevice {
                 }).ok_or_else(|| runtime.load_error("GetSupportedDevices returned an EP device without owned hardware"))?;
                 Ok(Self { hardware, device })
             }
-            _ => Err(runtime.load_error("GetSupportedDevices did not register exactly one EP device for the discovered GPU; select a plugin supporting this device")),
+            _ => Err(runtime.load_error("GetSupportedDevices did not register exactly one EP device; select a compatible hardware candidate or a plugin that enumerates its own device")),
         }
     }
 
@@ -478,6 +471,10 @@ pub(super) struct DeviceBuffer {
     allocator: Rc<DeviceAllocator>,
 }
 
+mod replay;
+pub use replay::PreparedDeviceReplay;
+pub(super) use replay::prepare_replay;
+
 /// An opaque, completed allocation from a Native plugin invocation.
 /// It is thread-local and can only be rebound to its originating runtime.
 pub struct PluginDeviceTensor(HostOrtValue);
@@ -515,6 +512,7 @@ pub(super) struct DeviceScratch {
     info: *const ort::OrtMemoryInfo,
     live: HashSet<*mut c_void>,
     buffers: Vec<DeviceBuffer>,
+    replay: Option<replay::ScratchLoans>,
 }
 
 impl DeviceScratch {
@@ -530,6 +528,11 @@ impl DeviceScratch {
                 "scratch memory descriptor differs from the registered device; request scratch on this invocation's device",
             ));
         }
+        if self.replay.is_some() {
+            return Err(kernel_error(
+                "retained Device scratch must name its compiled slot and dtype; use the active Native replay scratch callback",
+            ));
+        }
         let buffer = self.allocator.allocate(
             &TensorSpec {
                 dtype: DataType::Uint8,
@@ -542,6 +545,28 @@ impl DeviceScratch {
         let token = buffer.token;
         self.buffers.push(buffer);
         Ok(token)
+    }
+
+    pub(super) fn allocate_replay(
+        &mut self,
+        info: *const ort::OrtMemoryInfo,
+        slot: usize,
+        onnx_dtype: i32,
+        bytes: usize,
+    ) -> Result<*mut c_void> {
+        if memory_info::identity(info)
+            .is_none_or(|identity| Some(identity) != memory_info::identity(self.info))
+        {
+            return Err(kernel_error(
+                "retained scratch descriptor is not from the exact Device; use the compiled invocation's device",
+            ));
+        }
+        let replay = self.replay.as_mut().ok_or_else(|| {
+            kernel_error(
+                "no retained scratch authorizes this Compute call; use a prepared replay slot",
+            )
+        })?;
+        replay.take(slot, onnx_dtype, bytes, &mut self.live)
     }
 }
 
@@ -1269,20 +1294,24 @@ fn compute_and_flush(
     index: usize,
     compute: impl FnOnce(*mut ort::OrtKernelContext) -> ort::OrtStatusPtr,
 ) -> std::result::Result<(), ComputeFailure> {
+    context.device_submission_active = true;
     let status = compute(ptr::from_mut(context).cast());
+    context.device_submission_active = false;
     if let Err(error) = check_compute_status(&runtime.path, index, status) {
         #[allow(
             clippy::unnecessary_cast,
             reason = "OrtErrorCode is platform-dependent"
         )]
         const INVALID_ARGUMENT: u32 = ort::ORT_INVALID_ARGUMENT as u32;
-        if matches!(
-            &error,
-            EpError::PluginExecutionFailed {
-                code: INVALID_ARGUMENT,
-                ..
-            }
-        ) && let Some(stream) = &context.stream
+        if (context.device_replay.is_some()
+            || matches!(
+                &error,
+                EpError::PluginExecutionFailed {
+                    code: INVALID_ARGUMENT,
+                    ..
+                }
+            ))
+            && let Some(stream) = &context.stream
         {
             return match stream.flush(index) {
                 Ok(()) => Err(ComputeFailure {
@@ -1325,6 +1354,87 @@ fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput<'stati
     unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr(), bytes.len()) };
     spec.value(HostOrtValueStorage::Staging(staging))
         .map(|value| SubmissionInput::Staged(Some(value)))
+}
+
+fn seal_host_indices(staged: &HostOrtValue, spec: &TensorSpec, bound: i64) -> Result<()> {
+    let HostOrtValueStorage::Staging(storage) = &staged.storage else {
+        return Err(kernel_error(
+            "retained index validation requires the owned Host staging allocation",
+        ));
+    };
+    let width = spec.dtype.byte_size();
+    if bound <= 0
+        || !matches!(spec.dtype, DataType::Int32 | DataType::Int64)
+        || spec.len == 0
+        || storage.len() != spec.len
+        || !spec.len.is_multiple_of(width)
+    {
+        return Err(kernel_error(
+            "retained index validation requires exact nonempty signed Host bytes and a positive packed table row bound",
+        ));
+    }
+
+    // SAFETY: stage_input just copied all initialized bytes into this owner.
+    let bytes = unsafe { std::slice::from_raw_parts(storage.ptr(), storage.len()) };
+    for (offset, word) in bytes.chunks_exact(width).enumerate() {
+        let raw = if spec.dtype == DataType::Int32 {
+            i64::from(i32::from_ne_bytes(
+                word.try_into().expect("four-byte Index32"),
+            ))
+        } else {
+            i64::from_ne_bytes(word.try_into().expect("eight-byte Index64"))
+        };
+        if !(-bound..bound).contains(&raw) {
+            return Err(EpError::InvalidTensorData {
+                reason: format!(
+                    "retained packed GetRows index {offset} is {raw}, outside [{}, {bound}); supply in-range signed Host indices",
+                    -bound
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn retained_signed_index_seal_checks_owned_staging_bytes() {
+    for dtype in [DataType::Int32, DataType::Int64] {
+        let generate = |indices: [i64; 2]| {
+            indices
+                .into_iter()
+                .flat_map(|index| {
+                    if dtype == DataType::Int32 {
+                        (index as i32).to_ne_bytes().to_vec()
+                    } else {
+                        index.to_ne_bytes().to_vec()
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let spec = TensorSpec {
+            dtype,
+            shape: vec![2],
+            len: 2 * dtype.byte_size(),
+        };
+        let mut intended = generate([-7, 6]);
+        let SubmissionInput::Staged(Some(owned)) = stage_input(&spec, &intended).unwrap() else {
+            panic!("must seal a Host staging allocation");
+        };
+        intended.copy_from_slice(&generate([-8, 7]));
+        seal_host_indices(&owned, &spec, 7).unwrap();
+        for invalid in [[-8, 0], [0, 7], [i64::from(i32::MIN), 0]] {
+            let SubmissionInput::Staged(Some(owned)) =
+                stage_input(&spec, &generate(invalid)).unwrap()
+            else {
+                panic!("must seal a Host staging allocation");
+            };
+            assert!(matches!(
+                seal_host_indices(&owned, &spec, 7),
+                Err(EpError::InvalidTensorData { .. })
+            ));
+        }
+    }
 }
 
 fn submit(
@@ -1450,6 +1560,7 @@ fn submit(
             info: boundary.info,
             live,
             buffers: Vec::new(),
+            replay: None,
         }));
     }
     let state = State::create(shared)?;
@@ -1916,6 +2027,7 @@ mod tests {
         }
         unsafe extern "C" fn free(_: *mut ort::OrtAllocator, data: *mut c_void) {
             let value = unsafe { Box::from_raw(data.cast::<u32>()) };
+            DEVICE_FREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if *value == SCRATCH_MARKER {
                 SCRATCH_FREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1955,6 +2067,8 @@ mod tests {
             pending: [*mut u32; 2],
             scratch: *mut u32,
             producer: *mut u32,
+            recording: *const u32,
+            rejected_before_scratch: bool,
         }
         unsafe extern "C" fn handle(raw: *mut ort::OrtSyncStreamImpl) -> *mut c_void {
             raw.cast()
@@ -1975,11 +2089,17 @@ mod tests {
                     return ptr::null_mut();
                 }
             }
-            if scratch.is_null() || unsafe { *scratch } != SCRATCH_MARKER {
+            if !unsafe { (*raw.cast::<Stream>()).rejected_before_scratch }
+                && (scratch.is_null() || unsafe { *scratch } != SCRATCH_MARKER)
+            {
                 return status_error("fake compute scratch was not retained through flush");
             }
             if pending[0].is_null() {
                 return status_error("fake compute did not submit to this stream");
+            }
+            let recording = unsafe { (*raw.cast::<Stream>()).recording };
+            if recording.is_null() || unsafe { *recording } != STATE_MARKER {
+                return status_error("fake submitted graph state was not retained through flush");
             }
             for value in pending.into_iter().filter(|value| !value.is_null()) {
                 unsafe { *value += 1 };
@@ -2007,6 +2127,8 @@ mod tests {
                     pending: [ptr::null_mut(); 2],
                     scratch: ptr::null_mut(),
                     producer: ptr::null_mut(),
+                    recording: ptr::null(),
+                    rejected_before_scratch: false,
                 }))
                 .cast();
             }
@@ -2017,7 +2139,12 @@ mod tests {
         }
         static UPLOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         const SCRATCH_MARKER: u32 = 0x9fa0_1234;
+        const STATE_MARKER: u32 = 0x4c1a_7979;
+        static STATE_RELEASES: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
         static SCRATCH_FREES: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        static DEVICE_FREES: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         static FLUSHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static FAIL_FLUSH: std::sync::atomic::AtomicBool =
@@ -2065,7 +2192,18 @@ mod tests {
                 if !status.is_null() {
                     return status;
                 }
-                *dst_data.cast::<u32>() = *src_data.cast::<u32>();
+                let source = super::super::ffi_helpers::ort_value_from_ptr(*src);
+                let destination = super::super::ffi_helpers::ort_value_from_ptr(*dst);
+                if source.byte_len() != destination.byte_len() || source.byte_len() > 4 {
+                    return status_error(
+                        "fake transfer needs a checked logical view of at most four bytes",
+                    );
+                }
+                ptr::copy_nonoverlapping(
+                    src_data.cast::<u8>(),
+                    dst_data.cast::<u8>(),
+                    source.byte_len(),
+                );
             }
             let counter = if streams.is_null() {
                 &SYNCHRONOUS_COPIES
@@ -2095,14 +2233,18 @@ mod tests {
         unsafe extern "C" fn create_state(
             _: *mut ort::OrtNodeComputeInfo,
             _: *mut ort::OrtNodeComputeContext,
-            _: *mut *mut c_void,
+            state: *mut *mut c_void,
         ) -> ort::OrtStatusPtr {
+            unsafe { *state = Box::into_raw(Box::new(STATE_MARKER)).cast() };
             ptr::null_mut()
         }
-        unsafe extern "C" fn release_state(_: *mut ort::OrtNodeComputeInfo, _: *mut c_void) {}
+        unsafe extern "C" fn release_state(_: *mut ort::OrtNodeComputeInfo, state: *mut c_void) {
+            drop(unsafe { Box::from_raw(state.cast::<u32>()) });
+            STATE_RELEASES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         unsafe extern "C" fn compute(
             info: *mut ort::OrtNodeComputeInfo,
-            _: *mut c_void,
+            state: *mut c_void,
             ctx: *mut ort::OrtKernelContext,
         ) -> ort::OrtStatusPtr {
             let api = unsafe { &*host::ort_api() };
@@ -2124,6 +2266,13 @@ mod tests {
                     if !status.is_null() {
                         return status;
                     }
+                    let certified = super::super::device_submission::certified_stream(api, ctx);
+                    if certified.ok().map(std::num::NonZeroUsize::get) != Some(stream.addr()) {
+                        return status_error(
+                            "fake Device submission did not certify the exact stream",
+                        );
+                    }
+                    (*stream.cast::<Stream>()).recording = state.cast();
                 }
                 if matches!(
                     super::super::ffi_helpers::ort_value_from_ptr(input).storage,
@@ -2191,6 +2340,150 @@ mod tests {
                     (*stream.cast::<Stream>()).pending[1] = second_data.cast();
                 }
             }
+            ptr::null_mut()
+        }
+        thread_local! {
+            static REPLAY_CALLS: std::cell::RefCell<Vec<(crate::device_recording::ReplaySubmission, usize, usize, usize)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn compute_replay(
+            info: *mut ort::OrtNodeComputeInfo,
+            state: *mut c_void,
+            ctx: *mut ort::OrtKernelContext,
+        ) -> ort::OrtStatusPtr {
+            let api = unsafe { &*host::ort_api() };
+            let Ok(Some(binding)) =
+                (unsafe { super::super::device_submission::certified_replay(api, ctx) })
+            else {
+                return status_error("mock replay requires the live retained context");
+            };
+            if binding.plan != info.addr() {
+                return status_error("mock replay received another compiled plan");
+            }
+            let mut stream = ptr::null_mut();
+            let status =
+                unsafe { api.KernelContext_GetGPUComputeStream.unwrap()(ctx, &mut stream) };
+            if !status.is_null() {
+                return status;
+            }
+            if stream.addr() != binding.stream {
+                return status_error("mock replay token does not identify the exact stream");
+            }
+            let stream = stream.cast::<Stream>();
+            let (mut seed, mut prior, mut host_output, mut successor) =
+                (ptr::null(), ptr::null(), ptr::null_mut(), ptr::null_mut());
+            let (mut seed_data, mut prior_data, mut host_data, mut successor_data) =
+                (ptr::null(), ptr::null(), ptr::null_mut(), ptr::null_mut());
+            unsafe {
+                for status in [
+                    api.KernelContext_GetInput.unwrap()(ctx, 0, &mut seed),
+                    api.KernelContext_GetInput.unwrap()(ctx, 1, &mut prior),
+                    api.GetTensorData.unwrap()(seed, &mut seed_data),
+                    api.GetTensorData.unwrap()(prior, &mut prior_data),
+                    api.KernelContext_GetOutput.unwrap()(
+                        ctx,
+                        0,
+                        [1_i64].as_ptr(),
+                        1,
+                        &mut host_output,
+                    ),
+                    api.GetTensorMutableData.unwrap()(host_output, &mut host_data),
+                ] {
+                    if !status.is_null() {
+                        return status;
+                    }
+                }
+                let mut descriptor = ptr::null();
+                let status = api.GetTensorMemoryInfo.unwrap()(host_output, &mut descriptor);
+                if !status.is_null() {
+                    return status;
+                }
+                let token = *seed_data.cast::<u32>();
+                *host_data.cast::<u32>() = token;
+                (*stream).recording = state.cast();
+                (*stream).pending = [host_data.cast(), ptr::null_mut()];
+                (*stream).rejected_before_scratch = token == 92;
+                let scratch =
+                    match super::super::device_submission::ReplayScratchAllocator::discover(
+                        api, ctx,
+                    ) {
+                        Ok(allocator) => allocator,
+                        Err(error) => return status_error(&error),
+                    };
+                let seal = crate::device_recording::ReplayIndexSeal {
+                    input: 0,
+                    onnx_dtype: DataType::Int32.to_onnx(),
+                    rows: 128,
+                };
+                if !scratch.verify_index(seal, seed_data.addr())
+                    || scratch.verify_index(seal, prior_data.addr())
+                    || scratch.verify_index(
+                        crate::device_recording::ReplayIndexSeal { rows: 129, ..seal },
+                        seed_data.addr(),
+                    )
+                    || scratch.verify_index(
+                        crate::device_recording::ReplayIndexSeal { input: 1, ..seal },
+                        seed_data.addr(),
+                    )
+                {
+                    return status_error(
+                        "mock retained index seal did not distinguish exact port, address and table bound",
+                    );
+                }
+                if token == 92 {
+                    return match scratch.allocate(descriptor, 1, DataType::Uint8.to_onnx(), 1) {
+                        Ok(_) => status_error("mock unexpectedly accepted swapped scratch"),
+                        Err(error) => status_error(&error),
+                    };
+                }
+                let first = match scratch.allocate(descriptor, 0, DataType::Uint32.to_onnx(), 4) {
+                    Ok(ptr) => ptr,
+                    Err(error) => return status_error(&error),
+                };
+                *first.cast::<u32>() = SCRATCH_MARKER;
+                (*stream).scratch = first.cast();
+                if token == 99 {
+                    return status_error("fake retained Compute failed after partial recording");
+                }
+                if token != 90 {
+                    let (slot, dtype, bytes) = match token {
+                        91 => (0, DataType::Uint32, 4),
+                        93 => (1, DataType::Uint8, 2),
+                        94 => (1, DataType::Bool, 1),
+                        _ => (1, DataType::Uint8, 1),
+                    };
+                    match scratch.allocate(descriptor, slot, dtype.to_onnx(), bytes) {
+                        Ok(second) if second != first => {}
+                        Ok(_) => return status_error("mock typed scratch ports alias"),
+                        Err(error) => return status_error(&error),
+                    }
+                }
+                let len = super::super::ffi_helpers::ort_value_from_ptr(prior).byte_len();
+                let status = api.KernelContext_GetOutput.unwrap()(
+                    ctx,
+                    1,
+                    [(len + 1) as i64].as_ptr(),
+                    1,
+                    &mut successor,
+                );
+                if !status.is_null() {
+                    return status;
+                }
+                let status = api.GetTensorMutableData.unwrap()(successor, &mut successor_data);
+                if !status.is_null() {
+                    return status;
+                }
+                ptr::copy_nonoverlapping(prior_data.cast::<u8>(), successor_data.cast::<u8>(), len);
+                *successor_data.cast::<u8>().add(len) = token as u8;
+            }
+            REPLAY_CALLS.with_borrow_mut(|calls| {
+                calls.push((
+                    binding,
+                    prior_data.addr(),
+                    successor_data.addr(),
+                    state.addr(),
+                ))
+            });
             ptr::null_mut()
         }
         let mut memory = ptr::null_mut();
@@ -2545,6 +2838,11 @@ mod tests {
         let weak = Rc::downgrade(buffer);
         assert_eq!(weak.strong_count(), 1, "successful reuse releases its loan");
         let scratch_frees = SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed);
+        let state_releases = STATE_RELEASES.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            state_releases > 0,
+            "completed runs must release graph state"
+        );
         FAIL_FLUSH.store(true, std::sync::atomic::Ordering::Relaxed);
         let error = invocation
             .run(vec![PluginDeviceInput::Resident(&first)], None)
@@ -2557,6 +2855,11 @@ mod tests {
             scratch_frees,
             "quarantine must retain unfenced scratch"
         );
+        assert_eq!(
+            STATE_RELEASES.load(std::sync::atomic::Ordering::Relaxed),
+            state_releases,
+            "quarantine must retain state owning the submitted graph and command modules"
+        );
         assert!(
             error.contains("fake flush could not prove completion"),
             "{error}"
@@ -2568,6 +2871,176 @@ mod tests {
         drop(first);
         assert_eq!(weak.strong_count(), 1, "quarantine retains the allocation");
         drop((multi, kernel, other, owner));
+        let replay_runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
+        let mut compiled = shared(replay_runtime, 1);
+        let past = SymbolId(0);
+        let present = SymbolId(1);
+        let shape = |name, dtype, dims| TensorShape {
+            name: Some(name),
+            dtype,
+            dims,
+        };
+        let scalar = shape("token".into(), DataType::Int32, vec![1.into()]);
+        let inner = Arc::get_mut(&mut compiled).unwrap();
+        inner.compute = compute_replay;
+        inner.device_contract = Some(DeviceContract::Explicit(PartitionTemplate {
+            inputs: vec![
+                scalar.clone(),
+                shape("past".into(), DataType::Uint8, vec![Dim::Symbolic(past)]),
+                shape("mask".into(), DataType::Uint8, vec![3.into()]),
+            ],
+            outputs: vec![
+                scalar,
+                shape(
+                    "present".into(),
+                    DataType::Uint8,
+                    vec![Dim::Symbolic(present)],
+                ),
+            ],
+        }));
+        let bindings = |p, t| HashMap::from([(past, p), (present, t)]);
+        let capacity = bindings(3, 4);
+        let error = prepare_replay(&compiled, &[0, 1], &capacity, &[(1, 1)])
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("does not authorize retained replay"),
+            "{error}"
+        );
+        let scratch = [
+            crate::device_recording::ReplayScratchSpec {
+                slot: 0,
+                source_input: 0,
+                onnx_dtype: DataType::Uint32.to_onnx(),
+                trailing_width: 0,
+            },
+            crate::device_recording::ReplayScratchSpec {
+                slot: 1,
+                source_input: 0,
+                onnx_dtype: DataType::Uint8.to_onnx(),
+                trailing_width: 0,
+            },
+        ];
+        let mut replay = replay::prepare_authorized(
+            &compiled,
+            &[0, 1],
+            &capacity,
+            &[(1, 1)],
+            &scratch,
+            Some(crate::device_recording::ReplayIndexSeal {
+                input: 0,
+                onnx_dtype: DataType::Int32.to_onnx(),
+                rows: 128,
+            }),
+        )
+        .unwrap();
+        let input = |value: u32| value.to_ne_bytes();
+        let mask = Some(&[1u8, 2, 3][..]);
+        assert!(
+            replay
+                .run(&[Some(&input(9)), None, mask], &bindings(1, 2))
+                .is_err()
+        );
+        assert!(
+            replay
+                .run(&[Some(&input(9)), Some(&[]), mask], &bindings(0, 1))
+                .is_err()
+        );
+        REPLAY_CALLS.with_borrow(|calls| assert!(calls.is_empty()));
+        let invalid = 128i32.to_ne_bytes();
+        let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            replay.run(&[Some(&invalid), None, mask], &bindings(0, 1)),
+            Err(EpError::InvalidTensorData { .. })
+        ));
+        assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), uploads);
+        REPLAY_CALLS.with_borrow(|calls| assert!(calls.is_empty()));
+        for p in 0..3 {
+            let bytes = input(p as u32 + 1);
+            let result = replay
+                .run(&[Some(&bytes), None, mask], &bindings(p, p + 1))
+                .unwrap();
+            assert_eq!(result[1].as_deref().unwrap(), &([1, 2, 3][..p + 1]));
+        }
+        REPLAY_CALLS.with_borrow(|calls| {
+            let [
+                (first, old0, new0, state0),
+                (second, old1, new1, _),
+                (third, old2, new2, state2),
+            ] = calls.as_slice()
+            else {
+                panic!("three replay calls");
+            };
+            assert_eq!(first.stream, second.stream);
+            assert_eq!(first.stream, third.stream);
+            assert_ne!(first.slot, second.slot);
+            assert_eq!(
+                (first.slot, old0, new0, state0),
+                (third.slot, old2, new2, state2)
+            );
+            assert_eq!((old0, new0), (new1, old1));
+            assert!(first.generation < second.generation && second.generation < third.generation);
+        });
+        for (mode, expected) in [
+            (90, "only 1 of 2 compiled scratch slots"),
+            (91, "next compiled slot is 1"),
+            (92, "next compiled slot is 0"),
+            (93, "1 logical bytes"),
+            (94, "expected Uint8"),
+        ] {
+            let error = replay
+                .run(&[Some(&input(mode)), None, mask], &bindings(3, 4))
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{mode}: {error}");
+            assert_eq!(compiled.calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+        }
+        let releases = STATE_RELEASES.load(std::sync::atomic::Ordering::Relaxed);
+        let rejected = replay
+            .run(&[Some(&input(99)), None, mask], &bindings(3, 4))
+            .unwrap_err();
+        assert!(
+            rejected
+                .to_string()
+                .contains("fake retained Compute failed")
+        );
+        assert_eq!(
+            STATE_RELEASES.load(std::sync::atomic::Ordering::Relaxed),
+            releases + 1,
+            "a successfully fenced error retires only the failed slot"
+        );
+        let releases = releases + 1;
+        let frees = SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed);
+        let device_frees = DEVICE_FREES.load(std::sync::atomic::Ordering::Relaxed);
+        FAIL_FLUSH.store(true, std::sync::atomic::Ordering::Relaxed);
+        let failed = replay.run(&[Some(&input(99)), None, mask], &bindings(3, 4));
+        FAIL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(failed.unwrap_err().to_string().contains("quarantined"));
+        assert!(
+            replay
+                .run(&[Some(&input(4)), None, mask], &bindings(3, 4))
+                .unwrap_err()
+                .to_string()
+                .contains("quarantined")
+        );
+        assert_eq!(compiled.calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+        drop(replay);
+        assert_eq!(
+            STATE_RELEASES.load(std::sync::atomic::Ordering::Relaxed),
+            releases,
+            "both recording states stay pinned on unknown completion"
+        );
+        assert_eq!(
+            SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed),
+            frees,
+            "both scratch banks stay pinned on unknown completion"
+        );
+        assert_eq!(
+            DEVICE_FREES.load(std::sync::atomic::Ordering::Relaxed),
+            device_frees,
+            "none of the two-bank backing is freed without a fence"
+        );
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2729,35 +3202,45 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
-    fn empty_enumeration_adopts_plugin_hardware_until_runtime_teardown() {
+    fn enumeration_retains_explicit_or_plugin_hardware_until_runtime_teardown() {
         unsafe extern "C" fn discover_fake(
             factory: *mut ort::OrtEpFactory,
-            _: *const *const ort::OrtHardwareDevice,
+            candidates: *const *const ort::OrtHardwareDevice,
             num: usize,
             out: *mut *mut ort::OrtEpDevice,
             _: usize,
             count: *mut usize,
         ) -> ort::OrtStatusPtr {
-            if num != 0 {
-                return status_error("fake factory expected no candidates");
+            if num > 1 {
+                return status_error("fake factory expected at most one candidate");
             }
             let mut hw = ptr::null_mut();
             let api = unsafe { &*(*host::ort_api()).GetEpApi.unwrap()() };
             unsafe {
-                let status = api.CreateHardwareDevice.unwrap()(
-                    ort::OrtHardwareDeviceType_GPU,
-                    4321,
-                    7,
-                    c"Fake".as_ptr(),
-                    ptr::null(),
-                    &mut hw,
-                );
-                if !status.is_null() {
-                    return status;
+                if num == 0 {
+                    let status = api.CreateHardwareDevice.unwrap()(
+                        ort::OrtHardwareDeviceType_GPU,
+                        4321,
+                        7,
+                        c"Fake".as_ptr(),
+                        ptr::null(),
+                        &mut hw,
+                    );
+                    if !status.is_null() {
+                        return status;
+                    }
+                } else {
+                    hw = (*candidates).cast_mut();
                 }
+                let (vendor, ordinal) = (hardware_vendor(hw), hardware_id(hw));
+                let Ok(ordinal) = i32::try_from(ordinal) else {
+                    return status_error("fake factory expected a signed allocator ordinal");
+                };
                 let status =
                     api.CreateEpDevice.unwrap()(factory, hw, ptr::null(), ptr::null(), out);
-                api.ReleaseHardwareDevice.unwrap()(hw);
+                if num == 0 {
+                    api.ReleaseHardwareDevice.unwrap()(hw);
+                }
                 if !status.is_null() {
                     return status;
                 }
@@ -2765,8 +3248,8 @@ mod tests {
                 let status = memory_info::create(
                     c"Fake".as_ptr(),
                     ort::OrtMemoryInfoDeviceType_GPU,
-                    4321,
-                    7,
+                    vendor,
+                    ordinal,
                     ort::OrtDeviceMemoryType_DEFAULT,
                     64,
                     ort::OrtDeviceAllocator,
@@ -2800,16 +3283,29 @@ mod tests {
             registered_device: None,
             device: None,
         };
-        let registered = RegisteredDevice::open(&runtime, true).unwrap();
-        assert_eq!(registered.hardware(), registered.device.hardware);
-        assert_eq!(registered.ordinal(), 7);
-        assert_eq!(unsafe { hardware_vendor(registered.hardware()) }, 4321);
-        let info = registered.resolve(None).unwrap();
-        let mut wrong = memory_info::identity(info).unwrap().0;
-        wrong.id += 1;
-        assert!(registered.resolve(Some(wrong)).is_none());
-        drop(registered);
-        assert!(memory_info::identity(info).is_none());
+        for (candidate, vendor, ordinal) in [
+            (None, 4321, 7),
+            (
+                Some(PluginHardwareDevice::new(
+                    ort::OrtHardwareDeviceType_GPU,
+                    1234,
+                    19,
+                )),
+                1234,
+                19,
+            ),
+        ] {
+            let registered = RegisteredDevice::open(&runtime, candidate).unwrap();
+            assert_eq!(registered.hardware(), registered.device.hardware);
+            assert_eq!(registered.ordinal(), ordinal);
+            assert_eq!(unsafe { hardware_vendor(registered.hardware()) }, vendor);
+            let info = registered.resolve(None).unwrap();
+            let mut wrong = memory_info::identity(info).unwrap().0;
+            wrong.id += 1;
+            assert!(registered.resolve(Some(wrong)).is_none());
+            drop(registered);
+            assert!(memory_info::identity(info).is_none());
+        }
     }
 
     #[cfg(unix)]

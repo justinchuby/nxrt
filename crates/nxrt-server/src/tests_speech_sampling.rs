@@ -1132,3 +1132,68 @@ async fn speech_native_interpreted_owner_refuses_pcm_stream_before_queue_while_b
         "buffered same-owner Native codec remains healthy"
     );
 }
+
+#[tokio::test]
+async fn speech_graph_pcm_delivers_each_terminal_loop_append_and_matches_buffered() {
+    use futures_util::StreamExt;
+    let root = tempfile::tempdir().unwrap();
+    copy_tree(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/speech_wav"),
+        root.path(),
+    );
+    let path = root.path().join("inference_metadata.yaml");
+    let mut metadata: Value = serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let workflow = &mut metadata["pipeline"]["workflow"];
+    workflow["outputs"]["audio"]["media"] = json!({
+        "container":"raw","delivery":"streaming","encoding":"pcm_f32_le",
+        "sample_rate_hz":48000,"channels":2
+    });
+    for (key, dtype, shape, value) in [
+        ("run", "bool", json!([]), json!(true)),
+        ("count", "int64", json!([1]), json!(3)),
+    ] {
+        workflow["inputs"][key] = json!({"role":{"kind":"opaque"},"source":{"kind":"literal"},
+            "contract":{"dtype":dtype,"shape":shape},"required":false,"default":value});
+    }
+    let mut steps = workflow["steps"].take();
+    steps[1]["mode"] = json!("append");
+    steps[1]["axis"] = json!(2);
+    workflow["steps"] = json!([{"kind":"loop","continue_when":"run","max_iterations":"count","carried":[],"steps":steps}]);
+    std::fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    let state = AppState::load_with_config(
+        root.path(),
+        Some("graph".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let router = app(state);
+    let request = |stream: bool| {
+        sampled_json(
+            router.clone(),
+            "/v1/audio/speech",
+            json!({"model":"graph","input":"hello world","response_format":"pcm","stream":stream}),
+        )
+    };
+    let response = request(true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let first = body.next().await.unwrap().unwrap();
+    assert!(!first.is_empty());
+    for _ in 1..3 {
+        assert_eq!(body.next().await.unwrap().unwrap(), first);
+    }
+    assert!(body.next().await.is_none());
+    let buffered = request(false).await;
+    assert_eq!(buffered.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(buffered.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        first.repeat(3)
+    );
+}

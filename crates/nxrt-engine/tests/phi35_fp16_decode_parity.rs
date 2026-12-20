@@ -18,9 +18,11 @@
 //! ```
 #![cfg(feature = "native-cuda")]
 
+#[path = "common/reference.rs"]
+mod reference;
+
 use nxrt_engine::{
-    DecodePrecision, Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
-    NativeDecodeDevice, TokenIds,
+    DecodePrecision, Engine, EngineConfig, GeneratePrompt, GenerateRequest, NativeDecodeDevice,
 };
 
 const DEFAULT_MODEL_DIR: &str =
@@ -30,20 +32,28 @@ const PROMPT: &str = "Hello";
 const HORIZON: usize = 64;
 
 struct Run {
-    tokens: TokenIds,
+    tokens: Vec<u32>,
     decode_secs: f64,
 }
 
 fn generate(
     model_dir: &std::path::Path,
-    backend: EngineDecodeBackend,
+
     native_device: Option<NativeDecodeDevice>,
     decode_precision: DecodePrecision,
 ) -> anyhow::Result<Run> {
+    if native_device.is_none() {
+        let mut oracle = reference::Oracle::open(model_dir)?;
+        let start = std::time::Instant::now();
+        let tokens = oracle.greedy(GeneratePrompt::Text(PROMPT.to_owned()), HORIZON, |_| Ok(()))?;
+        return Ok(Run {
+            tokens,
+            decode_secs: start.elapsed().as_secs_f64(),
+        });
+    }
     let mut engine = Engine::from_dir(
         model_dir,
         EngineConfig {
-            decode_backend: backend,
             native_device,
             decode_precision,
             ..EngineConfig::default()
@@ -58,7 +68,7 @@ fn generate(
     let result = engine.generate(request)?;
     let decode_secs = t0.elapsed().as_secs_f64();
     Ok(Run {
-        tokens: result.token_ids,
+        tokens: result.token_ids.to_vec(),
         decode_secs,
     })
 }
@@ -82,7 +92,7 @@ fn model_dir() -> Option<std::path::PathBuf> {
         eprintln!("skipping fp16 decode probe: CUDA unavailable: {error}");
         return None;
     }
-    unsafe { std::env::set_var("ONNX_GENAI_EP", "cuda") };
+    unsafe { std::env::set_var("NXRT_EP", "cuda") };
     Some(dir)
 }
 
@@ -106,19 +116,9 @@ fn phi35_fp16_decode_parity_report() -> anyhow::Result<()> {
         return Ok(());
     };
 
-    let ort = generate(&dir, EngineDecodeBackend::Ort, None, DecodePrecision::Model)?;
-    let native_model = generate(
-        &dir,
-        EngineDecodeBackend::Native,
-        cuda(Some(0)),
-        DecodePrecision::Model,
-    )?;
-    let native_fp16 = generate(
-        &dir,
-        EngineDecodeBackend::Native,
-        cuda(Some(0)),
-        DecodePrecision::Fp16,
-    )?;
+    let ort = generate(&dir, None, DecodePrecision::Model)?;
+    let native_model = generate(&dir, cuda(Some(0)), DecodePrecision::Model)?;
+    let native_fp16 = generate(&dir, cuda(Some(0)), DecodePrecision::Fp16)?;
 
     eprintln!("\n==== fp16 decode parity report ({HORIZON}-token greedy, prompt {PROMPT:?}) ====");
     report("ort-fp32", &ort);
@@ -153,19 +153,9 @@ fn phi35_fp16_decode_parity_isolated() -> anyhow::Result<()> {
     };
     let mode = std::env::var("PARITY_ONE").unwrap_or_else(|_| "native_fp16".to_string());
     let run = match mode.as_str() {
-        "ort" => generate(&dir, EngineDecodeBackend::Ort, None, DecodePrecision::Model)?,
-        "native_model" => generate(
-            &dir,
-            EngineDecodeBackend::Native,
-            cuda(Some(0)),
-            DecodePrecision::Model,
-        )?,
-        "native_fp16" => generate(
-            &dir,
-            EngineDecodeBackend::Native,
-            cuda(Some(0)),
-            DecodePrecision::Fp16,
-        )?,
+        "ort" => generate(&dir, None, DecodePrecision::Model)?,
+        "native_model" => generate(&dir, cuda(Some(0)), DecodePrecision::Model)?,
+        "native_fp16" => generate(&dir, cuda(Some(0)), DecodePrecision::Fp16)?,
         other => anyhow::bail!("unknown PARITY_ONE={other}"),
     };
     eprintln!("\n==== ISOLATED [{mode}] ({HORIZON}-token greedy, prompt {PROMPT:?}) ====");

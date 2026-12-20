@@ -6,7 +6,7 @@
 //! `int4_decode_loop_ab` drives tokens back to back with no gap. That is the one
 //! workload on which parking can never pay off: the next op is always already
 //! there, so a worker that parks has strictly wasted a wake and a worker that
-//! spins is always right. Tuning `ONNX_GENAI_CPU_DECODE_BLOCKTIME_US` against a
+//! spins is always right. Tuning `NXRT_CPU_DECODE_BLOCKTIME_US` against a
 //! zero-gap loop therefore has a foregone conclusion -- "spin longer" -- and
 //! says nothing about a served process, where the engine spends time in
 //! sampling, detokenization, KV bookkeeping and the network between tokens, and
@@ -109,9 +109,9 @@
 //!   meaning to `int4_decode_loop_ab`, which shares this harness's workload
 //!   verbatim through `common::decode_workload`.
 //!
-//! To vary the pool width set `ONNX_GENAI_CPU_DECODE_THREADS` (**not**
+//! To vary the pool width set `NXRT_CPU_DECODE_THREADS` (**not**
 //! `RAYON_NUM_THREADS`, which does not size this pool). To vary the spin window
-//! set `ONNX_GENAI_CPU_DECODE_BLOCKTIME_US` -- and note that it latches into a
+//! set `NXRT_CPU_DECODE_BLOCKTIME_US` -- and note that it latches into a
 //! `OnceLock` on first use, so a blocktime sweep is **across process launches**.
 //! Setting it twice in one process changes nothing and both arms silently
 //! measure the same window. The header prints the window the run actually
@@ -180,7 +180,7 @@
 //!
 //! **Resolved: it is foreign CPU on the confined core set, or on its SMT
 //! siblings.** See the `foreign_%` and `sib_%` columns and the
-//! `nxrt-hostmon` crate. `ONNX_GENAI_CPU_DECODE_THREADS=N`
+//! `nxrt-hostmon` crate. `NXRT_CPU_DECODE_THREADS=N`
 //! confines the process to N CPUs, and a dispatch is a *barrier*, so one
 //! unrelated thread on one of those N cores costs the whole dispatch rather than
 //! a share of it -- every other worker finishes and idles waiting. The workers
@@ -207,7 +207,7 @@
 //! `ms_tok`.
 //!
 //! **A small sample will hand you a confident wrong answer.** Three launches of
-//! an explicit `ONNX_GENAI_CPU_DECODE_THREADS=16` arm against three of the
+//! an explicit `NXRT_CPU_DECODE_THREADS=16` arm against three of the
 //! default arm gave 9.3/11.0/12.0 against 4.83/4.82/4.81 -- consistent, tight
 //! in-run spreads, and a clean mechanistic story (the explicit path builds 15
 //! workers plus a dispatcher shard rather than 16 workers). A fourth and fifth
@@ -478,7 +478,7 @@ struct WorkerDelta {
 /// 2. **If one worker is late, is it late because it woke late or because it
 ///    had more work?** That needs the ns timings, which cost two clock reads
 ///    per worker per op and are only collected under
-///    `ONNX_GENAI_CPU_DECODE_WORKER_PROFILE=1`. Without them the per-worker
+///    `NXRT_PROFILE=workers`. Without them the per-worker
 ///    table is omitted rather than printed as zeros, because a column of zeros
 ///    reads as "no wake latency" instead of "not measured".
 fn report_stragglers(rows: &[Pass]) {
@@ -892,7 +892,7 @@ fn main() {
     // re-parsed here: a second parser is a second implementation that can drift
     // from the policy it claims to describe.
     println!(
-        "blocktime_us={} (ONNX_GENAI_CPU_DECODE_BLOCKTIME_US; latched once per process)",
+        "blocktime_us={} (NXRT_CPU_DECODE_BLOCKTIME_US; latched once per process)",
         decode_spmd::blocktime().as_micros()
     );
     if cfg!(not(unix)) {

@@ -366,8 +366,5 @@ fn float8_cast_native_cpu() {
 #[test]
 #[ignore = "requires a CUDA device"]
 fn float8_cast_native_cuda() {
-    check_float8_casts(DevicePreference::Explicit {
-        device_type: DeviceType::Cuda,
-        index: 0,
-    });
+    check_float8_casts(DevicePreference::Gpu { index: Some(0) });
 }

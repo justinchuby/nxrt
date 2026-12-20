@@ -198,7 +198,7 @@ impl Config {
         }
         if [
             "ONNXRUNTIME_EP_MLX_TRACE",
-            "ONNX_GENAI_PROFILE_OPS",
+            "NXRT_PROFILE",
             "ONNXRUNTIME_EP_MLX_EXPERIMENTAL_BLOCK16_GEMV",
             "ONNXRUNTIME_EP_MLX_NO_COMPILE",
             "ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE",
@@ -1291,7 +1291,7 @@ fn execute(c: &Config) -> Result<Value> {
     }
     let environment = [
         "RAYON_NUM_THREADS",
-        "ONNX_GENAI_CPU_DECODE_THREADS",
+        "NXRT_CPU_DECODE_THREADS",
         "VECLIB_MAXIMUM_THREADS",
         "OMP_NUM_THREADS",
     ]

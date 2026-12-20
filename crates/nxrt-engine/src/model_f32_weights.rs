@@ -108,6 +108,7 @@ pub(crate) struct F32WeightAllocator {
     domain: Option<nxrt_ep_cpu::CpuBufferMemory>,
 }
 impl F32WeightAllocator {
+    #[cfg(test)]
     pub(crate) fn standalone() -> Self {
         Self { domain: None }
     }

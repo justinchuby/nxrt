@@ -1308,13 +1308,6 @@ fn build_pipeline_handle(
     authorities: Arc<ServerMemoryAuthorities>,
 ) -> anyhow::Result<ModelHandle> {
     let model_dir = spec.path.as_ref();
-    if config.engine_config.decode_backend == nxrt_engine::EngineDecodeBackend::Ort
-        && matches!(config.parallel, ParallelWorkerCount::Fixed(count) if count.get() > 1)
-    {
-        anyhow::bail!(
-            "the reference backend cannot run a parallel composite pipeline. Use --parallel 1 or select Native execution"
-        );
-    }
 
     let image_pipeline = crate::image_generation::ImagePipelineSpec::from_pipeline(&directory.spec);
     let world_model = crate::world_model::WorldModelSpec::from_pipeline(&directory.spec);
@@ -1332,7 +1325,10 @@ fn build_pipeline_handle(
     let multimodal = nxrt_engine::multimodal::build(&directory)?;
     // Bind one original output across both supported delivery contracts.
     // A buffered WAV contract alone never grants raw streaming capability.
-    let speech = match crate::speech::load_speech_prompt_processor(model_dir)? {
+    let speech = match crate::speech::load_speech_prompt_processor(
+        &directory.root,
+        &directory.spec.workflow,
+    )? {
         None => None,
         Some(processor) => {
             let mut candidates: Vec<_> =
@@ -1356,6 +1352,22 @@ fn build_pipeline_handle(
                     many.len(),
                     many.iter().map(|(name, _)| name).collect::<Vec<_>>()
                 ),
+            };
+            let delivery = if let Some(name) = &directory.spec.workflow.manifest.streaming_program {
+                let program = directory
+                    .spec
+                    .selected_workflow(Some(name))
+                    .map_err(anyhow::Error::msg)?
+                    .resolved_program();
+                let outputs = nxrt_engine::pipeline::streaming_pcm_output_names(&program)?;
+                anyhow::ensure!(
+                    delivery == crate::speech::SpeechOutputDelivery::Buffered
+                        && outputs.as_slice() == [audio_output.as_str()],
+                    "streaming program '{name}' must deliver the buffered speech output '{audio_output}' as raw PCM"
+                );
+                crate::speech::SpeechOutputDelivery::BufferedAndStreaming
+            } else {
+                delivery
             };
             Some(crate::speech::SpeechCapability {
                 processor,

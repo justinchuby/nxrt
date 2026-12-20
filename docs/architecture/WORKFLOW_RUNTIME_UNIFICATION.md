@@ -1,5 +1,11 @@
 # Workflow-runtime unification: making `pipeline.workflow` the sole runtime
 
+> **Implementation update.** The ORT execution islands, graph capture ID
+> allocator, stable component bindings and per-pass binding IDs described
+> below are historical. Native owns component execution. See the
+> [current execution boundary](NATIVE_ONLY.md#workflow-components).
+
+
 Status: **all three loop algorithms are interpreter-driven.**
 
 There is one runtime type, one interpreter and one drive. Every package
@@ -376,7 +382,7 @@ that constructs and runs a canonical workflow.
   ORT/native/CUDA parity case; `gemma4_assistant_mixed` ->
   `gemma4_chained_workflow::mixed_head_dim_speculative_decode_equals_greedy_decode`
   on the new `gemma4_chained_mixed` package. `chained_proposer_real` is an
-  EAGLE-3 chain gated on `ONNX_GENAI_CHAINED_SPEC_PACKAGE` and never touched the
+  EAGLE-3 chain gated on `NXRT_CHAINED_SPEC_PACKAGE` and never touched the
   shared-KV path, so it is unaffected and stays as-is.
 
   Proven by `gemma4_chained_workflow` (8 cases) and

@@ -48,13 +48,6 @@ impl Engine {
         }
         // These participants are separately mutable and are not part of a core
         // capsule. Derived, untrusted ngram caches can start cold on the child.
-        if self.draft.is_some() || self.eagle3.is_some() {
-            return Err(SessionForkError::UnsupportedParticipant {
-                participant: "native.proposer_execution".into(), state: source.to_string(),
-                state_type: "separately owned draft/Eagle execution state".into(), backend: "native".into(),
-                reason: "the proposer needs its own complete fork participant; disable that proposer or use a runtime with its admitted snapshot implementation".into(),
-            });
-        }
         super::super::native_proposer_state::NativeProposerState::require_supported(
             self.native_proposer.as_ref(),
         )

@@ -3376,9 +3376,7 @@ mod tests {
             assert!(state == before, "rejected delta mutated decoder state");
         }
     }
-    #[test]
-    fn literal_workspace_admission_enforces_actual_shared_process_quota_and_publisher_clone_lifetime()
-    -> anyhow::Result<()> {
+    fn check_replace_workspace(pattern: &str) -> anyhow::Result<()> {
         use nxrt_memory_api::{DeviceKey, Tier};
         use nxrt_memory_governor::{
             LeaseLedger, LedgerGovernor, MemoryGovernor as _, ProcessMemoryLimits,
@@ -3396,7 +3394,7 @@ mod tests {
         )));
         let scope = crate::ProcessorAllocationScope::external_host(books.clone(), &manager)?;
         let tokenizer = self::tokenizer(
-            json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Replace","pattern":{"String":"a"},"content":"b"}]}),
+            json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Replace","pattern":{"String":pattern},"content":"b"}]}),
             &[],
         );
         let options = crate::GenerateOptions {
@@ -3451,6 +3449,12 @@ mod tests {
         assert_eq!(books.used(Tier::Host), 0);
         assert_eq!(manager.process_used(Tier::Host), 0);
         Ok(())
+    }
+
+    #[test]
+    fn literal_workspace_admission_enforces_actual_shared_process_quota_and_publisher_clone_lifetime()
+    -> anyhow::Result<()> {
+        check_replace_workspace("a")
     }
     #[test]
     fn plain_fused_sparse_utf8_literal_and_empty_replace_match_independent_tokenizer()
@@ -3850,78 +3854,7 @@ mod tests {
     #[test]
     fn empty_replace_workspace_enforces_process_quota_and_publisher_clone_lifetime()
     -> anyhow::Result<()> {
-        use nxrt_memory_api::{DeviceKey, Tier};
-        use nxrt_memory_governor::{
-            LeaseLedger, LedgerGovernor, MemoryGovernor as _, ProcessMemoryLimits,
-            ProcessMemoryManager,
-        };
-        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
-            host_bytes: 32 * 1024 * 1024,
-            ..ProcessMemoryLimits::UNLIMITED
-        })?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
-            DeviceKey::HOST,
-            0,
-            128 * 1024 * 1024,
-            0,
-        )));
-        let scope = crate::ProcessorAllocationScope::external_host(books.clone(), &manager)?;
-        let tokenizer = self::tokenizer(
-            json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"},{"type":"Replace","pattern":{"String":""},"content":"b"}]}),
-            &[],
-        );
-        let options = crate::GenerateOptions {
-            max_constraint_bytes: 32,
-            ..Default::default()
-        };
-        let blocker =
-            scope.allocate::<u8>(16 * 1024 * 1024, crate::ProcessorAllocationRole::Scratch)?;
-        let before = books.used(Tier::Host);
-        let capacity = manager.process_used(Tier::Host);
-        let error = reserve_workspace(&tokenizer, &options, &scope)
-            .err()
-            .context(
-                "workspace should be denied by process capacity despite remaining authority budget",
-            )?;
-        assert!(
-            format!("{error:#}").contains("bounded contextual literal decoder"),
-            "{error:#}"
-        );
-        assert_eq!(
-            books.used(Tier::Host),
-            before,
-            "denied process admission must roll back authority grant"
-        );
-        assert_eq!(manager.process_used(Tier::Host), capacity);
-        drop(blocker);
-        let workspace = reserve_workspace(&tokenizer, &options, &scope)?
-            .context("literal fixture must reserve its actual workspace")?;
-        let bytes = workspace.bytes();
-        assert!(bytes > 24 * 1024 * 1024);
-        assert_eq!(books.used(Tier::Host), bytes);
-        assert_eq!(manager.process_used(Tier::Host), bytes);
-        drop(workspace);
-        let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
-            &tokenizer, &options, &scope, None,
-        )?
-        .context("literal fixture needs its admitted publication preparation")?;
-        let mut decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(
-            &Default::default(),
-            &scope,
-        );
-        decoder.bind_preparation(preparation);
-        let retained = decoder.try_clone()?;
-        drop(decoder);
-        drop(scope);
-        drop(tokenizer);
-        assert!(
-            manager.process_used(Tier::Host) > bytes,
-            "publisher fork retains the old catalogue envelope plus a genuinely distinct admitted mutable workspace"
-        );
-        drop(retained);
-        assert_eq!(books.used(Tier::Host), 0);
-        assert_eq!(manager.process_used(Tier::Host), 0);
-        Ok(())
+        check_replace_workspace("")
     }
 
     #[test]

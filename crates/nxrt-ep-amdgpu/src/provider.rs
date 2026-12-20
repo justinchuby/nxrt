@@ -62,7 +62,9 @@ pub struct AmdGpuExecutionProvider {
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     cache_attention_module: OnceLock<Result<Arc<HipKernel>>>,
     masked_flash_module: OnceLock<Result<Arc<HipKernel>>>,
+    flash_mask_conversion_module: OnceLock<Result<Arc<HipKernel>>>,
     masked_flash_graph: bool,
+    masked_flash_aggregate: bool,
     cache_attention_wave64_module: OnceLock<Option<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
     group_normalization_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -94,8 +96,9 @@ impl AmdGpuExecutionProvider {
     /// is unconfirmed, as the strict Device invocation does. Do not expose
     /// the opt-in provider through the standard ORT factory or direct executor.
     #[doc(hidden)]
-    pub unsafe fn with_masked_flash_graph(mut self) -> Self {
+    pub unsafe fn with_masked_flash_graph(mut self, aggregate: bool) -> Self {
         self.masked_flash_graph = true;
+        self.masked_flash_aggregate = aggregate;
         self
     }
 
@@ -126,7 +129,9 @@ impl AmdGpuExecutionProvider {
             attention_module: OnceLock::new(),
             cache_attention_module: OnceLock::new(),
             masked_flash_module: OnceLock::new(),
+            flash_mask_conversion_module: OnceLock::new(),
             masked_flash_graph: false,
+            masked_flash_aggregate: false,
             cache_attention_wave64_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
             group_normalization_module: OnceLock::new(),
@@ -363,10 +368,24 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         let mut claims = Vec::new();
         for node in graph.nodes().values() {
             let opset = graph.effective_opset(node).unwrap_or(0);
+            if self.masked_flash_aggregate && rms_norm::matches(node) {
+                rms_norm::replay_spec(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
+            if self.masked_flash_aggregate
+                && crate::packed_get_rows::replay_geometry(graph, node, opset).is_ok()
+            {
+                claims.push(node.id());
+                continue;
+            }
             if self.masked_flash_graph && !cache_attention::is_masked(node) {
                 continue;
             }
-            if rotary_phase::matches(node) {
+            if self.masked_flash_graph && cache_attention::is_mask_conversion(node) {
+                cache_attention::check_conversion(graph, node, opset)?;
+                claims.push(node.id());
+            } else if rotary_phase::matches(node) {
                 rotary_phase::check_node(graph, node, opset)?;
                 claims.push(node.id());
             } else if swiglu::matches(node) {
@@ -400,10 +419,50 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 "AMD GPU closed rewrite requires the ordered operands certified by its proof; recompile the original ONNX region".into(),
             ));
         }
+        if self.masked_flash_aggregate
+            && let Ok((geometry, index_dtype)) =
+                crate::packed_get_rows::replay_geometry(request.graph, request.node, opset)
+        {
+            return Ok(Box::new(GetRows::sealed(
+                geometry,
+                self.hip_kernel(
+                    &self.packed_rows_module,
+                    crate::packed_get_rows::SEALED_SOURCE,
+                    c"packed_get_rows",
+                )?,
+                self.device,
+                index_dtype,
+            )?));
+        }
+        if self.masked_flash_aggregate && rms_norm::matches(request.node) {
+            let spec = rms_norm::replay_spec(request.graph, request.node, opset)?;
+            let kernel = self.hip_kernel(&self.rms_norm_module, rms_norm::SOURCE, c"rms_norm")?;
+            return Ok(Box::new(RmsNorm {
+                spec,
+                graph_api: Some(kernel.graph_api()?),
+                kernel,
+                device: self.device,
+            }));
+        }
         if self.masked_flash_graph != cache_attention::is_masked(request.node) {
             return Err(EpError::KernelFailed(
                 "AMD masked Flash requires its graph-only Device factory; other operators cannot run eagerly in that factory".into(),
             ));
+        }
+        if cache_attention::is_mask_conversion(request.node) {
+            cache_attention::check_conversion(request.graph, request.node, opset)?;
+            let kernel = self.hip_kernel(
+                &self.flash_mask_conversion_module,
+                concat!(include_str!("masked_flash.hip"), "\0"),
+                c"nxrt_flash_mask_cast_i64_bool",
+            )?;
+            let graph_api = kernel.graph_api()?;
+            return Ok(Box::new(cache_attention::MaskConversion {
+                kernel,
+                graph_api,
+                device: self.device,
+                aggregate: self.masked_flash_aggregate,
+            }));
         }
         if swiglu::matches(request.node) {
             swiglu::check_node(request.graph, request.node, opset)
@@ -435,7 +494,12 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         }
         if cache_attention::matches(request.node) {
             let spec = cache_attention::check_node(request.graph, request.node, opset)?;
-            if cache_attention::is_masked(request.node) {
+            if let Some(binding) = cache_attention::mask_binding(request.node) {
+                if self.masked_flash_aggregate && binding != attention::MaskBinding::Converted {
+                    return Err(EpError::KernelFailed(
+                        "AMD aggregate Flash requires closed Flash regions with a shared converted mask; use amdgpu.masked_flash_graph=1 for exclusive mask regions".into(),
+                    ));
+                }
                 let kernel = self.hip_kernel(
                     &self.masked_flash_module,
                     concat!(include_str!("masked_flash.hip"), "\0"),
@@ -448,7 +512,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     device: self.device,
                     cache: attention::Cache::Float16,
                     wave64_decode: None,
-                    masked_graph: Some(graph_api),
+                    masked_graph: Some(attention::MaskedGraph {
+                        api: graph_api,
+                        binding,
+                        aggregate: self.masked_flash_aggregate,
+                    }),
                 }));
             }
             return Ok(Box::new(Attention {
@@ -947,12 +1015,9 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         if rms_norm::matches(node) {
             return Ok(Box::new(RmsNorm {
                 spec: rms_norm::Spec::parse(node, opset)?,
-                kernel: self.hip_kernel(
-                    &self.rms_norm_module,
-                    concat!(include_str!("rms_norm.hip"), "\0"),
-                    c"rms_norm",
-                )?,
+                kernel: self.hip_kernel(&self.rms_norm_module, rms_norm::SOURCE, c"rms_norm")?,
                 device: self.device,
+                graph_api: None,
             }));
         }
         if rotary_embedding::matches(node) {
@@ -1040,11 +1105,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     geometry,
                     self.hip_kernel(
                         &self.packed_rows_module,
-                        concat!(
-                            include_str!("packed_block32.hip"),
-                            include_str!("packed_get_rows.hip"),
-                            "\0"
-                        ),
+                        crate::packed_get_rows::SOURCE,
                         c"packed_get_rows",
                     )?,
                     self.hip.clone(),

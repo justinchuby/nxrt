@@ -797,7 +797,7 @@ impl CudaExecutionProvider {
                         // handing one to every governed provider would newly
                         // subject governor adoption to the authority-match check
                         // in `adopt_memory_governor`. An explicit
-                        // ONNX_GENAI_CUDA_PHYSICAL_HANDLE_POOL_BYTES still opts
+                        // NXRT_CUDA_PHYSICAL_HANDLE_POOL_BYTES still opts
                         // in.
                         auto_dynamic_lending.then_some(256usize << 20),
                     )
@@ -816,7 +816,7 @@ impl CudaExecutionProvider {
                         // same-size ORT scratch requests reuse committed
                         // memory instead of a per-dispatch
                         // cuMemCreate/cuMemRelease churn (#956). An explicit
-                        // ONNX_GENAI_CUDA_PHYSICAL_HANDLE_POOL_BYTES still
+                        // NXRT_CUDA_PHYSICAL_HANDLE_POOL_BYTES still
                         // overrides this. This mirrors the governor path,
                         // which already passes a default pool bound.
                         Some(DEFAULT_STANDALONE_PHYSICAL_POOL_BYTES),

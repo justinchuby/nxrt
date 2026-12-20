@@ -5,8 +5,7 @@
 //!
 //! Mutated buffers and mutated parameters are promoted to paired `(state_input, state_output)`
 //! graph ports where `state_input` is **both** a graph input (`graph.add_input(val)`) AND an
-//! ONNX IR >= 4 overridable initializer (`graph.set_initializer(val, WeightRef::Inline(...))`)
-//! with `graph.ir_version = Some(DEFAULT_IMPORT_IR_VERSION)` (IR 14).
+//! overridable initializer (`graph.set_initializer(val, WeightRef::Inline(...))`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek};
@@ -18,7 +17,7 @@ use nxrt_ir::{
 };
 use nxrt_loader::WeightStore;
 
-use crate::{DEFAULT_IMPORT_IR_VERSION, DEFAULT_IMPORT_OPSET_VERSION};
+use crate::DEFAULT_IMPORT_OPSET_VERSION;
 
 use crate::archive::Pt2Archive;
 use crate::builder::IrBuilder;
@@ -214,8 +213,6 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
     mut weights: WeightStore,
     zero_copy_mmap: bool,
 ) -> Result<PreparedSignature> {
-    // Stamp ONNX IR version 14 (>= 4 for overridable initializer inputs) and opset 29.
-    graph.ir_version = Some(DEFAULT_IMPORT_IR_VERSION);
     graph.set_opset_import("", DEFAULT_IMPORT_OPSET_VERSION);
 
     // 0. Reject non-functionalized in-place mutating ATen ops up front so buffer/parameter/input

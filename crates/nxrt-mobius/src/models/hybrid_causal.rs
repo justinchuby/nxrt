@@ -58,6 +58,7 @@ impl HybridCausalLMTask {
         prefer_fixed_qsa: bool,
         prefer_fixed_sparse_qsa: bool,
         cache_dtype: DataType,
+        value_cache_dtype: DataType,
         extras: HybridExportExtras<'_>,
     ) -> Result<BuiltModel> {
         if task.sequence_source != SequenceInputKind::TokenIds {
@@ -76,11 +77,6 @@ impl HybridCausalLMTask {
         if valid_tokens_input.is_some() && !fixed_kv {
             return Err(invalid(
                 "valid_tokens prefix masking requires fixed-capacity QSA",
-            ));
-        }
-        if cache_dtype == DataType::Float8E4M3FN && !fixed_kv {
-            return Err(invalid(
-                "FP8 QSA K/V requires a fixed-capacity cache profile",
             ));
         }
         if g.context == 0 || i64::try_from(g.context).is_err() {
@@ -163,7 +159,7 @@ impl HybridCausalLMTask {
                         i,
                         "fixed_value",
                         &[1, g.kv_heads as i64, capacity, g.value_width as i64],
-                        cache_dtype,
+                        value_cache_dtype,
                         PortMode::Fixed(0),
                     )?;
                     k.role = Some(StatePortRole::Key);
@@ -248,7 +244,7 @@ impl HybridCausalLMTask {
                         i,
                         "value",
                         &[1, g.kv_heads as i64, 0, g.value_width as i64],
-                        cache_dtype,
+                        value_cache_dtype,
                         PortMode::Append {
                             max: context,
                             role: StatePortRole::Value,

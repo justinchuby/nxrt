@@ -14,4 +14,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Shared scalar compute domains and dense broadcast strides; import `ComputeDomain` and `broadcast_effective_strides` from `nxrt_ep_ops::arithmetic`.
 
 ## Dependency boundary
-- Concrete EP; depends downward on `ep-api`, `ep-ops`, `ir`, `optimizer`, `quantization`, `memory-api`, and `memory-governor`. Must not depend on `nxrt-session`, other EPs, or `onnx-genai-*`.
+- Concrete EP; depends downward on `ep-api`, `ep-ops`, `ir`, `optimizer`, `quantization`, `memory-api`, `memory-governor`, and `nxrt-tracer` for profiling settings and traces. Must not depend on `nxrt-session`, other EPs, or `onnx-genai-*`.

@@ -442,6 +442,12 @@ impl ExecutionProvider for PluginExecutionProvider {
         }
     }
 
+    // Ordinary Host buffers and workspace are allocated and freed by this
+    // same CPU owner. Device-private plugin resources remain independent.
+    fn host_payload_funding(&self) -> Option<nxrt_ep_api::HostPayloadFunding> {
+        self.cpu.host_payload_funding()
+    }
+
     fn resource_domain(&self) -> Option<&nxrt_ep_api::resources::ResourceDomain> {
         self.cpu.resource_domain()
     }

@@ -823,13 +823,46 @@ pub enum AdapterSourceParameterStorage {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowManifest {
+    /// Semantic session carries that must equal their original request inputs
+    /// on every turn. Each carry stores its unchanged initializer.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub session_input_cells: std::collections::BTreeSet<String>,
+    /// Invocation-local programs borrowing the root worker's component
+    /// sessions. They cannot execute concurrently with the root.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub resident_programs: std::collections::BTreeSet<String>,
+    /// Additional workflow for incremental delivery of the same request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming_program: Option<String>,
+    /// Consecutive counted loops at the end of the program may exchange
+    /// stable prefixes. Each edge describes one downstream loop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub window_edges: Vec<WorkflowWindowEdge>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub adapter_abis: BTreeMap<String, String>,
+}
+
+/// Prefix required by consumer iteration i is min(total, first + i * stride).
+/// The source produces one row per iteration. Subsequent producers withhold
+/// a revisable suffix until their final iteration.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowWindowEdge {
+    pub cell: String,
+    pub first: std::num::NonZeroUsize,
+    pub stride: std::num::NonZeroUsize,
+    pub hold_back: usize,
+    /// Immutable bindings imported from the preceding setup sequence.
+    pub inputs: Vec<String>,
 }
 
 impl WorkflowManifest {
     pub fn is_empty(&self) -> bool {
         self.adapter_abis.is_empty()
+            && self.session_input_cells.is_empty()
+            && self.window_edges.is_empty()
+            && self.streaming_program.is_none()
+            && self.resident_programs.is_empty()
     }
 }
 
@@ -1037,6 +1070,10 @@ pub struct MediaOutputContract {
     /// `sample_rate_hz`, the API boundary resamples before encoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_sample_rate_hz: Option<u32>,
+    /// Attenuate overloaded buffered samples with one shared gain before PCM16 conversion.
+    /// Float PCM remains unscaled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prevent_clipping: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<u16>,
     #[serde(default)]
@@ -1415,10 +1452,6 @@ pub enum WorkflowNode {
         input: String,
         output: String,
         device: DeviceKind,
-    },
-    /// Planner-lowered optimizer/capture unit. Never serialized.
-    ExecutionIsland {
-        id: usize,
     },
 }
 

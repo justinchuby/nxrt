@@ -56,7 +56,7 @@ that has been done this cell has no published ratio.
 Two preconditions added 2026-08-23, both of which this script previously
 assumed rather than checked
 ---------------------------------------------------------------------------
-* **The two arms must get the same machine.** `ONNX_GENAI_CPU_DECODE_THREADS=w`
+* **The two arms must get the same machine.** `NXRT_CPU_DECODE_THREADS=w`
   confines the *whole native process* to `w` CPUs (it prints so). Pinning ORT
   to all 16 even CPUs, as this script did at every thread count, gave ORT a
   16-core machine while native had `w` -- more L3 and more memory controllers,
@@ -117,7 +117,7 @@ PIN = ",".join(str(c) for c in EVEN)
 def native_pin(threads):
     """The CPUs the *native* arm actually gets at this thread count.
 
-    `ONNX_GENAI_CPU_DECODE_THREADS=w` does not merely size a pool: it confines
+    `NXRT_CPU_DECODE_THREADS=w` does not merely size a pool: it confines
     the whole process to `w` CPUs, and says so on stderr --
 
         CPU decode budget 4 confined the process to 4 CPUs [0, 2, 4, 6]
@@ -151,7 +151,7 @@ def weight_bytes(model, block):
 HOSTLOCK = os.path.join(ROOT, "scripts", "hostlock.sh")
 
 #: Environment variables consulted for the host-lock owner, in order.
-OWNER_ENV = ("ONNX_GENAI_BENCH_OWNER", "HOSTLOCK_OWNER")
+OWNER_ENV = ("NXRT_BENCH_OWNER", "HOSTLOCK_OWNER")
 
 
 def bench_owner():
@@ -336,7 +336,7 @@ def native(binary, model, block, acc, threads, sessions, tokens, reps, extra=Non
     env = {
         "PROBE_MODEL": model, "PROBE_BLOCK": block, "PROBE_ACCURACY": acc,
         "PROBE_SESSIONS": sessions, "PROBE_TOKENS": tokens, "PROBE_REPS": reps,
-        "ONNX_GENAI_CPU_DECODE_THREADS": threads,
+        "NXRT_CPU_DECODE_THREADS": threads,
     }
     if extra:
         env.update(extra)

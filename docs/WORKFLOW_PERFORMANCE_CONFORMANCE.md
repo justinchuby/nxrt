@@ -55,11 +55,11 @@ meet this bar.
 ## Synthetic benchmark
 
 ```bash
-ONNX_GENAI_ORT_LIB=/path/to/libonnxruntime.so \
-ONNX_GENAI_ORT_LIB_DIR=/path/to/ort/providers \
-ONNX_GENAI_WORKFLOW_PERF_EP=cuda \
-ONNX_GENAI_WORKFLOW_PERF_ITERS=200 \
-ONNX_GENAI_WORKFLOW_PERF_SAMPLES=5 \
+NXRT_ORT_LIB=/path/to/libonnxruntime.so \
+NXRT_ORT_LIB_DIR=/path/to/ort/providers \
+NXRT_WORKFLOW_PERF_EP=cuda \
+NXRT_WORKFLOW_PERF_ITERS=200 \
+NXRT_WORKFLOW_PERF_SAMPLES=5 \
 cargo test -p nxrt-engine --features native-cuda,cuda-13000 \
   --test workflow_performance_conformance -- --ignored --nocapture
 ```
@@ -72,7 +72,7 @@ keep unchanged inputs resident; rebuilding requests, SSA maps, and buffers is de
 the per-step timing.
 
 `real_muse_policy_chain_matches_direct_ort` accepts a generated local Muse-Glimmer package through
-`ONNX_GENAI_MUSE_WORKFLOW_PACKAGE`. It links the real 30B decoder, generic sampler, and termination
+`NXRT_MUSE_WORKFLOW_PACKAGE`. It links the real 30B decoder, generic sampler, and termination
 graphs, and compares that island with the same direct ONNX composite using ORT 1.28, stable
 bindings, CUDA Graph, one-token decode shapes, five paired 200-iteration samples, and resident
 unchanged inputs. This is real decoder compute evidence; a release claim still needs a producer
@@ -83,8 +83,8 @@ conformance: verifier + accepted-length policy and adaptive-budget + guided-samp
 pure island, while the stateful grammar adapter deliberately delimits them. With CUDA graph
 capture enabled, three runs must produce one capture and at least one replay per eligible island.
 
-Use `ONNX_GENAI_WORKFLOW_PERF_MIN_RATIO` and
-`ONNX_GENAI_WORKFLOW_PERF_MAX_TTFT_OVERHEAD_MS` only to investigate a known failure. Published
+Use `NXRT_WORKFLOW_PERF_MIN_RATIO` and
+`NXRT_WORKFLOW_PERF_MAX_TTFT_OVERHEAD_MS` only to investigate a known failure. Published
 acceptance results use the defaults.
 
 ## Current diagnostic interpretation

@@ -247,7 +247,7 @@ speculative:
   proposer: parallel_adapter
   target: verifier
   proposal_execution:
-    kind: dflash_flat_block
+    kind: masked_block
     version: "1"
     conditioning:
       sources:

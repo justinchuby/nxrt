@@ -40,7 +40,6 @@ pub mod env;
 pub mod error;
 pub mod governed_allocator;
 
-pub mod loader;
 #[cfg(feature = "cuda")]
 mod managed_cuda_allocator;
 
@@ -59,7 +58,6 @@ pub use decode::{
 };
 pub use env::Environment;
 pub use error::{OrtError, Result};
-pub use loader::PipelineModels;
 #[cfg(feature = "cuda")]
 pub use managed_cuda_allocator::{ManagedCudaAllocatorConfig, ManagedCudaAllocatorStats};
 use nxrt_model_io::Value;
@@ -102,6 +100,5 @@ pub fn onnxruntime_library_report() -> String {
 mod proposer_graph;
 
 // Private shared contracts used by the ORT adapters.
-use nxrt_model_io::Tokenizer;
 
-use nxrt_model_io::{DataType, GraphIo, GraphIoMetadata, TensorInfo};
+use nxrt_model_io::{DataType, GraphIo, TensorInfo};

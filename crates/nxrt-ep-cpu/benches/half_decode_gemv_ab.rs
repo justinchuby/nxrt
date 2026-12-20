@@ -7,22 +7,7 @@
 //! including dispatch and output narrowing. This is a kernel adapter interval,
 //! not Session workspace admission or a complete Session run.
 //!
-//! Requested x86 comparison arms, subject to the dispatch gates below:
-//!
-//! | arm | how | route |
-//! |---|---|---|
-//! | GEMV | `ONNX_GENAI_CPU_MM_HALF_GEBP=0` | read `B` in place in `[K, N]` order, no packing, no copy |
-//! | fused GEBP | `ONNX_GENAI_CPU_MM_HALF_GEMV=0` | widen `B` into packed L1 panels (the prefill kernel) |
-//! | blocked | `ONNX_GENAI_CPU_MM_HALF_GEMV=0 ONNX_GENAI_CPU_MM_HALF_GEBP=0` | the row-blocked half GEMM |
-//!
-//! On x86 hosts meeting the SIMD GEMV gates, the shipped unbatched M=1 route
-//! uses GEMV across weight sizes; the old weight-based divert was retired.
-//! Disabling only GEBP therefore does not create a distinct default arm.
-//! These knobs request alternatives rather than proving an executed route:
-//! native AVX-512 BF16 retains priority after GEMV declines, while GEBP still
-//! has its own size/ISA gate. Apple-specific paths are not selected by these
-//! x86 knobs. Verify actual dispatch before interpreting an A/B comparison;
-//! the output digest is numerical evidence, not route identity.
+//! Verify dispatch separately. The output digest checks numerical results only.
 //!
 //! Decode is bandwidth-bound, not flop-bound: at `M == 1` every weight element
 //! is touched exactly once, so the figure of merit is **GB/s of weight read**,
@@ -40,10 +25,6 @@
 //!
 //! Run with:
 //! ```text
-//! ONNX_GENAI_CPU_MM_HALF_GEBP=0 cargo bench -p nxrt-ep-cpu --bench half_decode_gemv_ab
-//! ONNX_GENAI_CPU_MM_HALF_GEMV=0 cargo bench -p nxrt-ep-cpu --bench half_decode_gemv_ab
-//! ONNX_GENAI_CPU_MM_HALF_GEMV=0 ONNX_GENAI_CPU_MM_HALF_GEBP=0 \
-//!     cargo bench -p nxrt-ep-cpu --bench half_decode_gemv_ab
 //! cargo bench -p nxrt-ep-cpu --bench half_decode_gemv_ab  # shipped routing
 //! ```
 //! `PROBE_SHAPE=mlp|lm_head|square` picks one shape.

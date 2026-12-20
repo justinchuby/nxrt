@@ -37,7 +37,7 @@ every one of those ops*.  This is detectable long before it is visible in
 
 PROFILED RUNS ARE DIAGNOSTICS, NOT TIMINGS
 ------------------------------------------
-`ONNX_GENAI_CPU_DECODE_WORKER_PROFILE` costs two clock reads per worker per op
+`NXRT_PROFILE=workers` costs two clock reads per worker per op
 (~4% at width 12 by the in-tree estimate).  Both widths here are profiled, so
 the *comparison* is fair, but no throughput number from this harness may be
 quoted against an unprofiled arm.  The harness refuses to print a tps ratio for
@@ -314,7 +314,7 @@ def run_width(args, w):
     """One profiled native launch at width `w`; returns raw stdout+stderr.
 
     Mirrors `acc0_gap_matrix.native()`'s invocation exactly -- pinned to all 16
-    even CPUs, because `ONNX_GENAI_CPU_DECODE_THREADS` confines the process to
+    even CPUs, because `NXRT_CPU_DECODE_THREADS` confines the process to
     `w` CPUs itself and doing it twice would hand the arm a smaller machine
     than the runtime intends.
     """
@@ -322,16 +322,10 @@ def run_width(args, w):
         "PROBE_MODEL": MODEL, "PROBE_BLOCK": BLOCK, "PROBE_ACCURACY": ACC,
         "PROBE_SESSIONS": SESSIONS, "PROBE_TOKENS": args.tokens,
         "PROBE_REPS": args.reps,
-        "ONNX_GENAI_CPU_DECODE_THREADS": w,
-        "ONNX_GENAI_CPU_DECODE_WORKER_PROFILE": "1",
-        "ONNX_GENAI_CPU_DECODE_BLOCKTIME_US": args.blocktime,
+        "NXRT_CPU_DECODE_THREADS": w,
+        "NXRT_PROFILE": "workers",
+        "NXRT_CPU_DECODE_BLOCKTIME_US": args.blocktime,
     }
-    # Unset means the SHIPPED default, which is what almost every row should
-    # run at. Setting it to the default's current value instead would look
-    # identical today and silently pin the arm to a stale number the day the
-    # default moves.
-    if args.steal_tiles is not None:
-        env["ONNX_GENAI_CPU_DECODE_STEAL_TILES_PER_WORKER"] = args.steal_tiles
     r = H.sh(f"taskset -c {H.PIN} {args.binary}", env)
     return r.stdout + "\n" + r.stderr
 
@@ -353,7 +347,7 @@ def nodata_reason(workers):
 
 def one_launch(args, launch, widths):
     rec = {"launch": launch, "blocktime_us": args.blocktime, "widths": {},
-           "steal_tiles": args.steal_tiles, "peak_limit": args.quiet_limit,
+           "steal_tiles": None, "peak_limit": args.quiet_limit,
            "nodata": {}}
     order = widths if launch % 2 == 0 else tuple(reversed(widths))
     rec["order"] = list(order)
@@ -365,24 +359,6 @@ def one_launch(args, launch, widths):
                 rec["nodata"][str(w)] = nodata_reason(workers)
     rec["peak"] = watch.peak
     return rec
-
-
-def honoured_tile_count(raw):
-    """Reject a tile count the runtime would silently ignore.
-
-    `steal_tiles_per_worker_override` parses `usize` and then filters `> 0`,
-    so 0 and every negative fall back to the shipped default.  argparse would
-    take them happily, the child would run the default, and the dataset would
-    be stamped with an arm it never ran -- the exact misattribution this knob
-    is here to make impossible.
-    """
-    value = int(raw)
-    if value < 1:
-        raise argparse.ArgumentTypeError(
-            f"--steal-tiles {value} is not honoured by the runtime, which "
-            f"filters `> 0` and falls back to the shipped default; the arm "
-            f"would be labelled {value} but would run the default")
-    return value
 
 
 def arm_label(recs, key, describe):
@@ -707,19 +683,6 @@ def self_test():
         "a dataset predating the knob was labelled as if its arm were known: "
         + steal_tiles_label(archived))
 
-    # The guard on the knob itself. Without an assertion here it is a branch
-    # nobody exercises, and the arm it protects is the one being published.
-    for bad in ("0", "-1", "-5"):
-        try:
-            honoured_tile_count(bad)
-        except argparse.ArgumentTypeError:
-            pass
-        else:
-            raise AssertionError(
-                f"--steal-tiles {bad} was accepted; the runtime filters `> 0` "
-                f"so the arm would be labelled {bad} and run the default")
-    assert honoured_tile_count("4") == 4, "an honoured tile count was rejected"
-
     # A dataset that is not one arm must say so rather than name the first.
     mixed = synthetic_rows(MIN_TRUSTED + 2, stats)
     for i, r in enumerate(mixed):
@@ -848,10 +811,10 @@ def self_test():
                 "environment; a defaulted owner is a wrong one, not a weak one")
         os.environ["HOSTLOCK_OWNER"] = "inherited"
         assert H.bench_owner() == "inherited"
-        os.environ["ONNX_GENAI_BENCH_OWNER"] = "explicit"
+        os.environ["NXRT_BENCH_OWNER"] = "explicit"
         assert H.bench_owner() == "explicit", (
             "the bench-specific owner must win over an inherited one")
-        os.environ["ONNX_GENAI_BENCH_OWNER"] = "   "
+        os.environ["NXRT_BENCH_OWNER"] = "   "
         assert H.bench_owner() == "inherited", (
             "a blank owner must not be accepted as a name")
     finally:
@@ -896,7 +859,7 @@ def self_test():
     print(f"self-test OK: verdict pinned to w{RULE_NARROW} vs w{RULE_WIDE} "
           f"under every --widths permutation tried; steal-tile arm label "
           f"distinguishes explicit, shipped-default, unrecorded and mixed, "
-          f"unhonoured tile counts are refused, a blank sweep is not reported "
+          f"a blank sweep is not reported "
           f"as a busy host, and neither the lock owner nor the binary path is "
           f"guessed")
 
@@ -909,7 +872,6 @@ def main():
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--widths", default="8,16")
     ap.add_argument("--blocktime", type=int, default=0)
-    ap.add_argument("--steal-tiles", type=honoured_tile_count, default=None)
     ap.add_argument("--quiet-limit", type=int, default=40)
     ap.add_argument("--out", default=None)
     ap.add_argument("--replay", default=None)

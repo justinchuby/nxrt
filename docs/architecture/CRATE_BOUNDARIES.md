@@ -177,7 +177,8 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-mobius`](../../crates/nxrt-mobius/Cargo.toml) | Typed model graph construction and input frontends for Native GenAI inference |
 | [`nxrt-model-io`](../../crates/nxrt-model-io/Cargo.toml) | Backend-neutral model text and workflow I/O contracts |
 | [`nxrt-ort`](../../crates/nxrt-ort/Cargo.toml) | Safe Rust APIs for generative model inference with ONNX Runtime |
-| [`nxrt-ort-sys`](../../crates/nxrt-ort-sys/Cargo.toml) | Raw FFI bindings to the ONNX Runtime C API |
+| [`nxrt-api`](../../crates/nxrt-api/Cargo.toml) | Pure Rust plugin wire types and layout checks |
+| [`nxrt-ort-sys`](../../crates/nxrt-ort-sys/Cargo.toml) | Reference loader and official ABI comparison tools |
 | [`nxrt-preprocess`](../../crates/nxrt-preprocess/Cargo.toml) | Native image and audio preprocessing for ONNX generative AI models |
 | [`nxrt-regex-automata`](../../crates/nxrt-regex-automata/Cargo.toml) | Automata construction and matching using regular expressions. |
 | [`nxrt-router`](../../crates/nxrt-router/Cargo.toml) | Lightweight, session-aware router for nxrt inference clusters |
@@ -198,7 +199,7 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-dlpack`](../../crates/nxrt-dlpack/Cargo.toml) | DLPack v1.0 C-ABI structs and a memory-owning DLManagedTensor exporter |
 | [`nxrt-eager`](../../crates/nxrt-eager/Cargo.toml) | Eager (single-op) execution engine for the ORT 2.0 runtime: dispatch individual ONNX ops to EP kernels without building a graph (docs/execution/EAGER.md) |
 | [`nxrt-einsum-conformance`](../../crates/nxrt-einsum-conformance/Cargo.toml) | Independent deterministic ONNX Einsum conformance corpus and oracle |
-| [`nxrt-ep-api`](../../crates/nxrt-ep-api/Cargo.toml) | Execution Provider API for the ORT 2.0 runtime: ExecutionProvider and Kernel traits, OpRegistry, and the ORT graph ABI bridge |
+| [`nxrt-ep-api`](../../crates/nxrt-ep-api/Cargo.toml) | NXRT ExecutionProvider and Kernel traits, OpRegistry, and the plugin graph ABI bridge |
 | [`nxrt-ep-cpu`](../../crates/nxrt-ep-cpu/Cargo.toml) | CPU execution provider for the ORT 2.0 runtime |
 | [`nxrt-ep-cpu-plugin`](../../crates/nxrt-ep-cpu-plugin/Cargo.toml) | CPU execution provider exported as an ORT plugin-EP cdylib |
 | [`nxrt-ep-cuda`](../../crates/nxrt-ep-cuda/Cargo.toml) | CUDA execution provider for the ONNX runtime using dynamically loaded NVIDIA libraries and NVRTC kernels |

@@ -35,37 +35,12 @@ use crate::PipelineGenerateRequest;
 
 use super::session_state::{CheckedPosition, SessionLen, SessionStore};
 
-struct OrtPrefixTensor {
-    name: String,
-    shape: Vec<i64>,
-    dtype: DataType,
-    bytes: Vec<u8>,
-}
-
-struct OrtPrefixSnapshot {
-    length: usize,
-    tensors: Vec<OrtPrefixTensor>,
-    _lease: nxrt_memory_governor::MemoryLease,
-}
-
-/// Inspect owned cache payloads, never merely a remembered token history.
-fn retained_prefix_cache_tokens(cache: &mut PrefixCache, tokens: &[TokenId]) -> usize {
-    let snapshot = cache
-        .lookup_snapshot::<OrtPrefixSnapshot>(tokens)
-        .map_or(0, |(length, _)| length);
-    let (paged, _) = cache.lookup(tokens);
-    snapshot.max(paged)
-}
-
 impl SessionLen for Engine {
     fn logical_len(&self, id: SessionId) -> Option<usize> {
         if !self.holds_decode_core() {
             return hosted_logical_len(self, id);
         }
-        if self.decode_backend == EngineDecodeBackend::Native {
-            return native_logical_len(self, id);
-        }
-        ort_logical_len(self, id)
+        native_logical_len(self, id)
     }
 }
 
@@ -77,10 +52,6 @@ pub(super) fn hosted_logical_len(engine: &Engine, id: SessionId) -> Option<usize
             .session_conversation_len(&id.to_string())
             .unwrap_or(counted_tokens),
     )
-}
-
-fn ort_logical_len(engine: &Engine, id: SessionId) -> Option<usize> {
-    engine.sessions.get(&id).map(|state| state.tokens.len())
 }
 
 fn native_logical_len(engine: &Engine, id: SessionId) -> Option<usize> {
@@ -102,15 +73,11 @@ pub(crate) use output_policy::{EndTokenPolicy, apply_eos_policy};
 #[cfg(test)]
 use output_policy::{TEST_NATIVE_OWNER_ADMISSION, with_native_output_stage_limit_for_test};
 use session_stores::HostedSessions;
-pub(super) use session_stores::OrtSessions;
 #[cfg(test)]
 use session_stores::apply_native_rewind;
 pub(crate) use session_stores::poison_native_generation;
 use session_stores::{NativeSessions, healthy_native_identity};
 
-pub(crate) use super::turn_lifecycle::DecoderTurnParticipant;
-#[cfg(test)]
-use super::turn_lifecycle::restore_full_prompt_pages;
 pub(crate) use super::turn_lifecycle::{
     NativeBufferedExecution, NativeCommittedTurn, NativeDecoderTurnParticipant,
     NativePreparedSessionPrompt, NativeSessionTarget, NativeTurnBaseline,
@@ -349,7 +316,7 @@ impl Engine {
             preparation.clone(),
             scope,
             Some(
-                crate::pipeline::token_policy::SelectionVocabulary::for_workflow(
+                crate::pipeline::token_policy::SelectionVocabulary::for_decoder_workflow(
                     self.workflow_runtime().workflow_spec(),
                     tokenizer,
                     self.metadata
@@ -1413,15 +1380,6 @@ impl Engine {
         Ok(id)
     }
 
-    fn require_ort_backend(&self, feature: &str) -> anyhow::Result<()> {
-        if self.decode_backend == EngineDecodeBackend::Native {
-            anyhow::bail!(
-                "the native single-session backend does not support {feature}; use independent serialized requests"
-            );
-        }
-        Ok(())
-    }
-
     /// Evaluate the complete prompt without sampling or publishing an output token.
     pub fn prefill(&mut self, request: PrefillRequest) -> anyhow::Result<PrefillResult> {
         self.prefill_with_callbacks(request, None, None)
@@ -1918,11 +1876,7 @@ impl Engine {
         sampler: Box<dyn Sampler>,
     ) -> anyhow::Result<GenerateResult> {
         let session_id = self.create_session()?;
-        let mut result = self.generate_in_session_with_sampler(session_id, request, sampler);
-        if let (Ok(result), Some(state)) = (&mut result, self.sessions.get(&session_id)) {
-            result.retained_cache_tokens =
-                retained_prefix_cache_tokens(&mut self.prefix_cache, &state.tokens);
-        }
+        let result = self.generate_in_session_with_sampler(session_id, request, sampler);
         let close_result = self.close_session(session_id);
         match (result, close_result) {
             (Ok(result), Ok(())) => Ok(result),
@@ -2040,10 +1994,7 @@ impl Engine {
     /// session for still runs the same declared loop, with the interpreter
     /// invoking the component from its own artifact.
     pub(crate) fn holds_decode_core(&self) -> bool {
-        if self.native_session.is_some() {
-            return true;
-        }
-        self.session.is_some()
+        self.native_session.is_some()
     }
 
     /// Continue a conversation the interpreter keeps in session-scoped state.
@@ -2450,54 +2401,30 @@ impl Engine {
                 token_callback,
             );
         }
-        if self.decode_backend == EngineDecodeBackend::Native {
-            // Every supported Native proposer participates in the prepared
-            // session transaction. Merely specifying a mode (including None)
-            // must not discard its owned target prefix; only an explicit cold
-            // request chooses the full-prompt cold execution path.
-            if request.options.cold_start {
-                return self.generate_native_cold_with_callback(
-                    request,
-                    tool_call_policy,
-                    control.as_ref(),
-                    admission_callback,
-                    token_callback,
-                );
-            }
-            let session_id = self.default_native_session()?;
-            return self.generate_native_in_session_with_callbacks(
-                NativeSessionTarget::CachedRequest(session_id),
-                Priority::Normal,
+        // Every supported Native proposer participates in the prepared
+        // session transaction. Merely specifying a mode (including None)
+        // must not discard its owned target prefix; only an explicit cold
+        // request chooses the full-prompt cold execution path.
+        if request.options.cold_start {
+            return self.generate_native_cold_with_callback(
                 request,
-                None,
                 tool_call_policy,
                 control.as_ref(),
                 admission_callback,
                 token_callback,
             );
         }
-
-        let session_id = self.create_session()?;
-        let mut result = self.generate_in_session_with_priority_and_callback(
-            session_id,
-            request,
+        let session_id = self.default_native_session()?;
+        self.generate_native_in_session_with_callbacks(
+            NativeSessionTarget::CachedRequest(session_id),
             Priority::Normal,
+            request,
             None,
             tool_call_policy,
-            control,
+            control.as_ref(),
             admission_callback,
             token_callback,
-        );
-        if let (Ok(result), Some(state)) = (&mut result, self.sessions.get(&session_id)) {
-            result.retained_cache_tokens =
-                retained_prefix_cache_tokens(&mut self.prefix_cache, &state.tokens);
-        }
-        let close_result = self.close_session(session_id);
-        match (result, close_result) {
-            (Ok(result), Ok(())) => Ok(result),
-            (Err(error), _) => Err(error),
-            (Ok(_), Err(error)) => Err(error),
-        }
+        )
     }
 
     /// Generate through the ordinary Engine surface with a request-scoped
@@ -2657,10 +2584,10 @@ impl Engine {
         session_id: SessionId,
         request: GenerateRequest,
         priority: Priority,
-        mut custom_sampler: Option<Box<dyn Sampler>>,
+        custom_sampler: Option<Box<dyn Sampler>>,
         tool_call_policy: ToolCallPolicy,
         control: Option<crate::pipeline::GenerationControl>,
-        mut admission_callback: Option<&mut dyn FnMut()>,
+        admission_callback: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
         let _decoded_text_control = crate::decoded_text_control::bind(control.as_ref());
@@ -2692,266 +2619,15 @@ impl Engine {
                 callback,
             );
         }
-        if self.decode_backend == EngineDecodeBackend::Native {
-            return self.generate_native_in_session_with_callbacks(
-                NativeSessionTarget::Conversation(session_id),
-                priority,
-                request,
-                custom_sampler,
-                tool_call_policy,
-                control.as_ref(),
-                admission_callback,
-                callback,
-            );
-        }
-
-        request.options.validate()?;
-        let mut options = request.options.clone();
-        self.apply_eos_defaults(&mut options)?;
-        let prompt_tokens = self.tokenize_prompt(&request.prompt)?;
-        if prompt_tokens.is_empty() {
-            anyhow::bail!("prompt must contain at least one token");
-        }
-        if !self.sessions.contains_key(&session_id) {
-            anyhow::bail!("session {session_id} not found");
-        }
-
-        let prompt_positions = match options.session_prompt_mode {
-            crate::SessionPromptMode::Full => prompt_tokens.len(),
-            crate::SessionPromptMode::Append => self.sessions[&session_id]
-                .tokens
-                .len()
-                .checked_add(prompt_tokens.len())
-                .context("Append session prompt token count overflows")?,
-        };
-        self.apply_generation_context_limit(prompt_positions, &mut options)?;
-        let max_context = self.max_context_for_request(&options);
-        let chain = self
-            .build_governed_processor_chain(
-                &mut options,
-                custom_sampler.is_some(),
-                crate::text_execution::TextExecutionDemand::IfProjected,
-                &tool_call_policy,
-            )?
-            .with_channel_delivery(crate::text_publication::ChannelDelivery::CommitOnly);
-        let mut tool_observer =
-            self.tool_call_observer(&tool_call_policy, &options, chain.text_execution())?;
-
-        let scheduled = self.admit_generate_request_with_scheduler(
-            session_id,
-            match options.session_prompt_mode {
-                crate::SessionPromptMode::Full => prompt_tokens.len(),
-                crate::SessionPromptMode::Append => self.sessions[&session_id]
-                    .tokens
-                    .len()
-                    .checked_add(prompt_tokens.len())
-                    .context("Append session prompt token count overflows")?,
-            },
-            options.max_new_tokens,
+        self.generate_native_in_session_with_callbacks(
+            NativeSessionTarget::Conversation(session_id),
             priority,
-        )?;
-        let budget_cap = scheduled.budget_cap.map(generation_budget_cap);
-        options.max_new_tokens = scheduled.max_tokens;
-        if let Some(callback) = admission_callback.as_mut() {
-            callback();
-        }
-
-        let Some(mut state) = self.sessions.remove(&session_id) else {
-            self.scheduler.complete(session_id);
-            anyhow::bail!("session {session_id} not found");
-        };
-        let mut turn = match DecoderTurnParticipant::admit(
-            self.workflow.next_turn_transaction_id(),
-            &mut state,
-            self.last_speculative_stats,
-            self.connector.stats().clone(),
-        ) {
-            Ok(turn) => turn,
-            Err(error) => {
-                self.sessions.insert(session_id, state);
-                self.scheduler.complete(session_id);
-                return Err(error);
-            }
-        };
-        self.last_speculative_stats = SpeculativeStats::default();
-
-        let record_timings = callback.is_some();
-        let mut token_timings = Vec::new();
-        let mut record_token = |token: crate::config::GenerateToken| -> anyhow::Result<()> {
-            token_timings
-                .try_reserve(1)
-                .context("failed to reserve a committed token timing entry")?;
-            token_timings.push((token.token_id, token.timings));
-            Ok(())
-        };
-        let result = (|| -> anyhow::Result<GenerateResult> {
-            if let Some(control) = &control {
-                control.check(crate::pipeline::GenerationBoundary::BeforeWorkflowNode)?;
-            }
-            let prefix_cache_hit_len = if options.session_prompt_mode == crate::SessionPromptMode::Full {
-                turn.protect_full_prompt(self, session_id, &mut state, &prompt_tokens)?;
-                self.prepare_full_session_prompt(session_id, &mut state, &prompt_tokens)?
-            } else if options.cold_start && state.tokens.is_empty() {
-                if self.connector.is_active() {
-                    self.connector.reset_stats();
-                }
-                state.tokens.extend_from_slice(&prompt_tokens);
-                0
-            } else {
-                self.prepare_session_prefix(session_id, &mut state, &prompt_tokens)?
-            };
-            let mut loop_state =
-                DecodeLoopState::new(prefix_cache_hit_len, options.seed, options.top_logprobs,chain.allocation_scope().clone());
-            let has_custom_sampler = custom_sampler.is_some();
-            loop_state.custom_sampler = custom_sampler.take();
-
-            if tool_observer.is_none()
-                && self.should_use_speculative(&options)
-                && !has_custom_sampler
-            {
-                return self.generate_speculative_loop(crate::speculative::SpeculativeLoopState {
-                    control: control.as_ref(),
-                    session_id,
-                    state: &mut state,
-                    options: &options,
-                    chain: &chain,
-                    max_context,
-                    prefix_cache_hit_len,
-                    generated_tokens: &mut loop_state.generated_tokens,
-                    generated_text: &mut loop_state.generated_text,
-                    text_decoder: &mut loop_state.text_decoder,
-                    publication: &mut loop_state.publication,
-                    generated_logprobs: &mut loop_state.logprobs,
-                    rng: &mut loop_state.rng,
-                    callback: None,
-                });
-            }
-
-            // Borrow the tokenizer and the canonical workflow before the
-            // disjoint mutable borrows below: the decode backend takes
-            // `&mut self.kv_cache` / `&mut self.scheduler`, so a later `&self`
-            // accessor call would overlap.
-            let tokenizer = self
-                .tokenizer
-                .as_ref()
-                .context("this package declares no tokenizer, so it cannot decode text")?;
-            let runtime = &*self.workflow;
-            let mut backend = SessionDecodeLoopBackend {
-                session: self
-                    .session
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!(MISSING_ORT_SESSION))?,
-                kv_model: self.kv_model.as_ref(),
-                kv_cache: &mut self.kv_cache,
-                scheduler: &mut self.scheduler,
-                session_id,
-                state: &mut state,
-            };
-            // Every generated token comes out of the interpreter walking the
-            // package's declared loop. The backend below is the executor the
-            // interpreter routes the declared `autoregressive-decode` step to
-            // -- one forward pass, KV stays its business -- and the token
-            // policy beside it is the single sampling/stopping implementation,
-            // shared with every other package.
-            crate::pipeline::generation::generate_with_decode_core_and_staged_observer(
-                runtime,
-                &mut backend,
-                &mut loop_state,
-                &prompt_tokens,
-                crate::pipeline::generation::GenerationRequest {
-                    control: control.as_ref(),
-                    options: &options,
-                    chain: &chain,
-                    tokenizer,
-                    max_context,
-                },
-                tool_observer.as_mut(),
-                if record_timings { Some(&mut record_token) } else { None },
-
-                None,
-            )
-        })()
-        .and_then(|mut result| {
-            if record_timings && result.timings.is_some() {
-                anyhow::ensure!(token_timings.len() == result.token_ids.len()
-                    && token_timings.iter().zip(&result.token_ids).all(|((id,_),expected)| id == expected),
-                    "decoder timing journal does not match the generated token stream; refusing to commit divergent measurements");
-            }
-            if !exceeded_context_limit(state.tokens.len(), max_context) {
-                self.ensure_generated_kv_current(session_id, &mut state, result.token_ids.len())?;
-            }
-            result.budget_cap = budget_cap;
-            result.retained_cache_tokens = if self.kv_model.is_some() {
-                state.kv_token_count
-            } else {
-                0
-            };
-            if let Some(control) = &control {
-                control.require_commit()?;
-            }
-            Ok(result)
-        });
-        let result = result.and_then(|result| {
-            // This public path delivers only after the outer decoder turn
-            // commits, including requests with a timing-only inner callback.
-            crate::text_publication::validate_channel_fragments(&result)?;
-            let fragments = callback
-                .as_ref()
-                .map(|_| {
-                    crate::canonical_decode_bound::fragments(
-                        Some(self.require_tokenizer()?),
-                        result.token_ids.clone(),
-                        &result.preserved_tokens,
-                        crate::publication_decoder::PublicationContext::scoped(
-                            &self.processor_allocation_scope()?,
-                        ),
-                    )
-                })
-                .transpose()?;
-            Ok((result, fragments))
-        });
-        let mut ctx = (self, Some(state));
-        super::turn_lifecycle::resolve_turn(
-            "decoder",
-            &mut ctx,
-            turn,
+            request,
+            custom_sampler,
+            tool_call_policy,
             control.as_ref(),
-            result,
-            |(engine, _), turn, (result, fragments)| {
-                let _outcome = turn.commit(engine)?;
-                Ok((result, fragments))
-            },
-            |(engine, state), _| {
-                let state = state.as_ref().expect("admitted decoder session state");
-                if !exceeded_context_limit(state.tokens.len(), max_context)
-                    && let Err(error) =
-                        engine.insert_cached_prefixes(session_id, state, prompt_tokens.len())
-                {
-                    tracing::debug!(
-                        %error,
-                        "committed decoder turn could not publish optional prefix-cache state"
-                    );
-                }
-                Ok(())
-            },
-            |(engine, state), turn, reason| {
-                let state = state.as_mut().expect("admitted decoder session state");
-                turn.abort(engine, session_id, state, reason).map(|_| ())
-            },
-            |(engine, state)| {
-                if let Some(state) = state.take() {
-                    engine.sessions.insert(session_id, state);
-                }
-                engine.scheduler.complete(session_id);
-            },
-            |fragments, result| {
-                DecoderTurnParticipant::publish_committed_tokens(
-                    fragments.as_ref(),
-                    result,
-                    &token_timings,
-                    callback,
-                )
-            },
+            admission_callback,
+            callback,
         )
     }
 
@@ -2991,7 +2667,6 @@ impl Engine {
 }
 
 mod sessions;
-use sessions::SessionDecodeLoopBackend;
 use sessions::normalize_session_prompt;
 
 // ─── Native session shims and implementation ────────────────────────────────

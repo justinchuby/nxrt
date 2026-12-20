@@ -169,7 +169,7 @@ fn assert_decoder_cancellation_preserves_session(
 }
 
 #[test]
-fn request_cancellation_stops_ort_decoder_and_restores_session() -> anyhow::Result<()> {
+fn request_cancellation_stops_decoder_and_restores_session() -> anyhow::Result<()> {
     for cancel_before_commit in [false, true] {
         assert_decoder_cancellation_preserves_session(
             || {
@@ -240,6 +240,54 @@ fn tiny_native_cold_engine() -> anyhow::Result<Engine> {
     )
 }
 
+#[cfg(feature = "native-cuda")]
+#[test]
+fn explicit_native_cuda_engine_rejects_missing_plugin() -> anyhow::Result<()> {
+    const CHILD: &str = "NXRT_TEST_EXPLICIT_NATIVE_CUDA_MISSING_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir()?;
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::explicit_native_cuda_engine_rejects_missing_plugin"
+                )
+                .strip_prefix("nxrt_engine::")
+                .expect("Engine libtest path"),
+            ])
+            .env(CHILD, "1")
+            .env(
+                nxrt_session::plugin_interop::cuda::CUDA_EP_LIB_ENV,
+                directory.path().join("missing-native-cuda-plugin"),
+            )
+            .output()?;
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return Ok(());
+    }
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
+    let Err(error) = Engine::from_dir(
+        &fixture,
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(crate::NativeDecodeDevice::Cuda { index: Some(0) }),
+            ..Default::default()
+        },
+    ) else {
+        anyhow::bail!("explicit Native CUDA loaded with a missing plugin");
+    };
+    let message = format!("{error:#}");
+    assert!(message.contains("missing-native-cuda-plugin"), "{message}");
+    assert!(message.contains("no fallback was performed"), "{message}");
+    Ok(())
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn resident_named_turn_uses_commit_and_abort_boundary() -> anyhow::Result<()> {
@@ -275,7 +323,7 @@ fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
     // SAFETY: the runner supplies the trusted CUDA plugin. Its Cast/Concat
     // path checks concrete output geometry and fences work before readback.
     let trusted = unsafe {
-        crate::StrictDevicePluginSpec::configured_cuda(
+        nxrt_session::plugin_interop::cuda::configured_device_spec(
             library,
             memory,
             PluginDeviceGeometry::Symbolic,
@@ -319,6 +367,43 @@ fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "native-cuda"))]
+#[test]
+#[ignore = "requires device 0 and the CUDA cdylib discoverable by ordinary Engine selection"]
+fn explicit_native_cuda_resolves_and_runs_a_named_decoder() -> anyhow::Result<()> {
+    let config = EngineConfig {
+        native_device: Some(crate::NativeDecodeDevice::Cuda { index: Some(0) }),
+        ..Default::default()
+    };
+    let authority =
+        crate::DeviceMemoryAuthority::new(crate::DeviceCompatibilityDomain::Cuda(0), 64 << 20);
+    let spec = crate::engine::governor::explicit_cuda_selection(&config)?
+        .context("explicit Native CUDA did not resolve to a strict Device plugin")?
+        .spec(authority.clone())?;
+    let directory = tempfile::tempdir()?;
+    let mut engine = tiny_native_cold_engine()?;
+    engine.native_session = Some(crate::native_decode::resident::load_resident_fixture(
+        engine.governor(),
+        directory.path(),
+        false,
+        spec,
+    )?);
+    let session = engine.native_session.as_ref().unwrap().inference_session();
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        session
+            .graph()
+            .nodes()
+            .values()
+            .map(|node| node.op_type.as_str())
+            .collect::<Vec<_>>(),
+        ["NativePluginFused"]
+    );
+    exercise_resident_named_turn(&mut engine, false)?;
+    assert!(authority.used_bytes() > 0);
     Ok(())
 }
 
@@ -503,7 +588,6 @@ fn indentation_stops_commit_real_native_and_reference_decoder_prefixes() -> anyh
     for (backend, speculative) in [
         (EngineDecodeBackend::Native, false),
         (EngineDecodeBackend::Native, true),
-        (EngineDecodeBackend::Ort, false),
     ] {
         for streaming in [false, true] {
             let mut engine = Engine::from_dir(
@@ -609,7 +693,6 @@ fn prediction_time_limit_commits_real_decoder_output_and_preserves_retry_state()
     for (backend, speculative) in [
         (EngineDecodeBackend::Native, false),
         (EngineDecodeBackend::Native, true),
-        (EngineDecodeBackend::Ort, false),
     ] {
         for streaming in [false, true] {
             let mut engine = Engine::from_dir(
@@ -1370,7 +1453,8 @@ fn prompt_progress_observes_real_forwards_and_precedes_committed_output() -> any
         atomic::{AtomicBool, Ordering},
     };
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
+    {
+        let backend = EngineDecodeBackend::Native;
         let mut engine = Engine::from_dir(
             &fixture,
             EngineConfig {
@@ -1440,7 +1524,8 @@ fn prompt_progress_observer_failures_abort_without_publishing_tokens_or_history(
 -> anyhow::Result<()> {
     use crate::pipeline::GenerationControl;
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
+    {
+        let backend = EngineDecodeBackend::Native;
         for fail_after_forward in [false, true] {
             let mut engine = Engine::from_dir(
                 &fixture,
@@ -1497,9 +1582,10 @@ fn prompt_progress_observer_failures_abort_without_publishing_tokens_or_history(
 }
 
 #[test]
-fn generation_timings_survive_commit_only_native_and_ort_publication() -> anyhow::Result<()> {
+fn generation_timings_survive_commit_only_native_publication() -> anyhow::Result<()> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
-    for backend in [EngineDecodeBackend::Native, EngineDecodeBackend::Ort] {
+    {
+        let backend = EngineDecodeBackend::Native;
         let mut engine = Engine::from_dir(
             &fixture,
             EngineConfig {
@@ -2827,97 +2913,6 @@ fn prompt_only_prefill_refuses_empty_invalid_and_over_context_before_admission()
 }
 
 #[test]
-fn aborted_turn_restores_tier_journal_and_preserves_sibling_session() -> anyhow::Result<()> {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/tiny-llm")
-        .canonicalize()?;
-    let chunk_size = 2;
-    let config = EngineConfig {
-        decode_backend: EngineDecodeBackend::Ort,
-        kv_connector: KvConnectorConfig {
-            backend: KvConnectorBackend::LocalTiered(nxrt_kv::LocalTieredConfig {
-                chunk_size,
-                page_size: chunk_size,
-                ..nxrt_kv::LocalTieredConfig::default()
-            }),
-            isolation: crate::config::KvConnectorIsolation::SharedDomain(
-                "atomic-tier-rollback".to_string(),
-            ),
-            chunk_size,
-            ..KvConnectorConfig::default()
-        },
-        ..crate::fixture_engine_config()
-    };
-    let mut engine = Engine::from_dir(&fixture, config)?;
-    let prompt = vec![10, 11, 12, 13, 14, 15];
-    let mut warm = GenerateRequest::new(GeneratePrompt::TokenIds(prompt.clone()));
-    warm.options.max_new_tokens = 1;
-    warm.options.temperature = 0.0;
-    warm.options.stop_on_eos = false;
-    engine.generate(warm)?;
-    assert!(engine.last_connector_stats().stores > 0);
-
-    let sibling = engine.create_session()?;
-    let mut sibling_request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![2, 4, 3]));
-    sibling_request.options.max_new_tokens = 1;
-    sibling_request.options.temperature = 0.0;
-    sibling_request.options.stop_on_eos = false;
-    engine.generate_in_session(sibling, sibling_request)?;
-    let sibling_len = engine.session_token_count(sibling)?;
-    assert!(sibling_len > 0);
-    let committed_connector_stats = engine.last_connector_stats();
-
-    engine.prefix_cache = PrefixCache::new();
-    let target = engine.create_session()?;
-    let mut state = engine
-        .sessions
-        .remove(&target)
-        .context("target session exists")?;
-    let turn = DecoderTurnParticipant::admit(
-        engine.workflow.next_turn_transaction_id(),
-        &mut state,
-        engine.last_speculative_stats,
-        engine.connector.stats().clone(),
-    )?;
-
-    let restored = engine.prepare_session_prefix(target, &mut state, &prompt)?;
-    assert!(restored > 0, "the aborted turn must exercise tier restore");
-    assert!(
-        engine.last_connector_stats().fetched_tokens > 0,
-        "tier restore activity must be staged inside the admitted turn"
-    );
-    assert!(state.kv_token_count > 0);
-
-    turn.abort(
-        &mut engine,
-        target,
-        &mut state,
-        crate::pipeline::TurnAbortReason::ExecutionFailure,
-    )?;
-    assert!(state.tokens.is_empty());
-    assert_eq!(state.kv_token_count, 0);
-    assert_eq!(engine.kv_cache.len(target)?, 0);
-    engine.sessions.insert(target, state);
-    assert_eq!(engine.session_token_count(target)?, 0);
-    assert_eq!(engine.session_token_count(sibling)?, sibling_len);
-    assert_eq!(
-        engine.last_connector_stats(),
-        committed_connector_stats,
-        "an aborted tier restore must not replace the last committed activity journal"
-    );
-
-    let mut retry = GenerateRequest::new(GeneratePrompt::TokenIds(prompt.clone()));
-    retry.options.max_new_tokens = 2;
-    retry.options.temperature = 0.0;
-    retry.options.stop_on_eos = false;
-    let actual = engine.generate_in_session(target, retry.clone())?;
-    let expected = Engine::from_dir(&fixture, crate::fixture_engine_config())?.generate(retry)?;
-    assert_eq!(actual.token_ids, expected.token_ids);
-    assert_eq!(engine.session_token_count(sibling)?, sibling_len);
-    Ok(())
-}
-
-#[test]
 fn speculative_workspace_rows_follow_the_exact_runtime_plan() {
     let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
         1024 * 1024 * 1024,
@@ -3052,14 +3047,11 @@ fn interpreted_engine_inner(
         kv_cache: PagedKvCache::new(1, 1),
         prefix_cache: PrefixCache::new(),
         kv_model: None,
-        decode_path: ModelDecodePath::Generic,
         scheduler: Scheduler::with_byte_budget(
             scheduler_config,
             nxrt_scheduler::ByteBudget::new(budget_bytes),
         ),
         governor: Arc::new(governor),
-        sessions: HashMap::new(),
-        session: None,
         native_session: None,
         resident_decoder_state: Default::default(),
         native_adapters: None,
@@ -3074,14 +3066,11 @@ fn interpreted_engine_inner(
         native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
         tiered_prefix_store: None,
         tiered_prefix_model_hint: Vec::new(),
-        draft: None,
-        ort_mtp: None,
         native_proposer: None,
         proposer_pool: Arc::new(std::sync::Mutex::new(
             crate::speculative::pool::ProposerPool::new(),
         )),
         sidecar_load_context: None,
-        eagle3: None,
         tokenizer: Some(Arc::new(tokenizer)),
         fim_config: None,
         num_speculative_tokens: 1,
@@ -3090,7 +3079,6 @@ fn interpreted_engine_inner(
         connector: ConnectorBridge::null(),
         external_kv_request: None,
         _prepared_model: None,
-        _environment: None,
     };
     // This fixture's actual hosted workflow is ORT reference and owns no
     // Native components. Prove the mismatched Native claim is rejected,
@@ -3674,14 +3662,11 @@ fn native_backend_batching_capability_reports_single_sequence() -> anyhow::Resul
         kv_cache: PagedKvCache::new(1, 1),
         prefix_cache: PrefixCache::new(),
         kv_model: None,
-        decode_path: ModelDecodePath::StaticCache { max_len: 16 },
         scheduler: Scheduler::with_byte_budget(
             nxrt_scheduler::SchedulerConfig::default(),
             nxrt_scheduler::ByteBudget::new(10),
         ),
         governor: Arc::new(governor),
-        sessions: HashMap::new(),
-        session: None,
         native_session: None,
         resident_decoder_state: Default::default(),
         native_adapters: None,
@@ -3696,14 +3681,11 @@ fn native_backend_batching_capability_reports_single_sequence() -> anyhow::Resul
         native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
         tiered_prefix_store: None,
         tiered_prefix_model_hint: Vec::new(),
-        draft: None,
-        ort_mtp: None,
         native_proposer: None,
         proposer_pool: Arc::new(std::sync::Mutex::new(
             crate::speculative::pool::ProposerPool::new(),
         )),
         sidecar_load_context: None,
-        eagle3: None,
         tokenizer: Some(Arc::new(tokenizer)),
         fim_config: None,
         num_speculative_tokens: 1,
@@ -3712,7 +3694,6 @@ fn native_backend_batching_capability_reports_single_sequence() -> anyhow::Resul
         connector: ConnectorBridge::null(),
         external_kv_request: None,
         _prepared_model: None,
-        _environment: None,
     };
 
     let capability = engine.batching_capability();

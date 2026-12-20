@@ -9,7 +9,7 @@
 //! * the KV pool leased, but only on the ONNX Runtime path where the KV
 //!   geometry is known — the native path and the no-geometry fallback did not;
 //! * the CUDA weight-residency cache carried its **own** budget, defaulting to
-//!   4 GiB or read from `ONNX_GENAI_WEIGHT_OFFLOAD_DEVICE_BYTES`, reconciled
+//!   4 GiB or read from `NXRT_WEIGHT_OFFLOAD_DEVICE_BYTES`, reconciled
 //!   with nothing. Grant KV most of an 8 GiB card and let residency default to
 //!   4 GiB and both are individually satisfied while the card is
 //!   oversubscribed;
@@ -451,10 +451,8 @@ impl ModelMemoryPlan {
     /// holder never held that many -- a caller correcting a double count needs
     /// to know what it actually corrected.
     ///
-    /// One holder may have several entries: workflow source sessions and their
-    /// linked execution islands are admitted in separate phases. Release spans
-    /// those entries so refunding a declined island maximum cannot stop at the
-    /// source-session claim.
+    /// A holder can reserve memory in several phases. Release spans all
+    /// matching entries until the requested refund is complete.
     pub(crate) fn release(&mut self, holder: Holder, bytes: u64) -> u64 {
         let mut remaining = bytes;
         let mut released = 0_u64;
@@ -544,43 +542,6 @@ impl ModelMemoryPlan {
             .filter(|entry| entry.tier.unwrap_or_else(|| entry.holder.tier()) == tier)
             .map(|entry| entry.lease.bytes())
             .sum()
-    }
-
-    /// Build a KV page pool that leases from this plan's governor.
-    ///
-    /// The pool holds its own lease -- `PagedKvCache` takes one at construction
-    /// so it cannot exist without one -- which is why this hands the governor
-    /// over rather than reserving here. What it does own is the
-    /// `(governor, tier, holder)` triple, so a call site says what pool it wants
-    /// and how big, and cannot pass the device tier for a pool that is
-    /// host-allocated.
-    pub(crate) fn kv_pool(
-        &self,
-        holder: Holder,
-        page_size: usize,
-        dtype: nxrt_kv::KvDType,
-        layer_configs: Vec<nxrt_kv::LayerTensorConfig>,
-        pages: usize,
-    ) -> Result<nxrt_kv::PagedKvCache, nxrt_kv::KvError> {
-        let cache = nxrt_kv::PagedKvCache::new_leased(
-            page_size,
-            dtype,
-            layer_configs,
-            pages,
-            &self.governor,
-            holder.tier(),
-            holder.id(),
-        )?;
-        // Recorded here rather than at the call site because this is the only
-        // place a governed pool is built, so admission cannot be shown a stale
-        // figure by someone forgetting to report one.
-        if holder.tier() == Tier::Device {
-            self.kv_pool_bytes.fetch_add(
-                cache.pool_lease_bytes().unwrap_or(0),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
-        Ok(cache)
     }
 
     /// Bytes free on `tier` right now.

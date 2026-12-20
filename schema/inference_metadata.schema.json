@@ -3356,6 +3356,10 @@
         "encoding": {
           "$ref": "#/$defs/MediaEncoding"
         },
+        "prevent_clipping": {
+          "description": "Attenuate overloaded buffered samples with one shared gain before PCM16 conversion.\nFloat PCM remains unscaled.",
+          "type": "boolean"
+        },
         "sample_rate_hz": {
           "description": "Sample rate of the encoded response.",
           "format": "uint32",
@@ -5170,7 +5174,7 @@
               "uniqueItems": true
             },
             "kind": {
-              "const": "dflash_flat_block",
+              "const": "masked_block",
               "type": "string"
             },
             "outputs": {
@@ -5305,7 +5309,7 @@
               "description": "Optional independent lifetime for the head's kernel execution state.\nOmission follows `state`: proposal-local kernels reset on every\noutcome; accepted-prefix kernels require accepted-prefix alignment."
             },
             "kind": {
-              "const": "mtp",
+              "const": "recurrent_head",
               "type": "string"
             },
             "state": {
@@ -7575,6 +7579,36 @@
             "type": "string"
           },
           "type": "object"
+        },
+        "resident_programs": {
+          "description": "Invocation-local programs borrowing the root worker's component\nsessions. They cannot execute concurrently with the root.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "session_input_cells": {
+          "description": "Semantic session carries that must equal their original request inputs\non every turn. Each carry stores its unchanged initializer.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "streaming_program": {
+          "description": "Additional workflow for incremental delivery of the same request.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "window_edges": {
+          "description": "Consecutive counted loops at the end of the program may exchange\nstable prefixes. Each edge describes one downstream loop.",
+          "items": {
+            "$ref": "#/$defs/WorkflowWindowEdge"
+          },
+          "type": "array"
         }
       },
       "type": "object"
@@ -8098,6 +8132,45 @@
           "type": "string"
         }
       ]
+    },
+    "WorkflowWindowEdge": {
+      "additionalProperties": false,
+      "description": "Prefix required by consumer iteration i is min(total, first + i * stride).\nThe source produces one row per iteration. Subsequent producers withhold\na revisable suffix until their final iteration.",
+      "properties": {
+        "cell": {
+          "type": "string"
+        },
+        "first": {
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "hold_back": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "inputs": {
+          "description": "Immutable bindings imported from the preceding setup sequence.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "stride": {
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cell",
+        "first",
+        "stride",
+        "hold_back",
+        "inputs"
+      ],
+      "type": "object"
     }
   },
   "$id": "https://github.com/onnx/onnx/issues/8184",

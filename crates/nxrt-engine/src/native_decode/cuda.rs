@@ -44,32 +44,22 @@ pub(crate) use scratch::{
     fail_cuda_fixed_restore_at, fail_cuda_scratch_allocation_at,
 };
 
-fn cuda_step_profile_enabled() -> bool {
-    std::env::var_os("ONNX_GENAI_PROFILE_CUDA_DECODE_STEPS").is_some_and(|value| {
-        let value = value.to_string_lossy();
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
 /// Upper bound on the device-token-loop chain depth `k`, matching the scratch
 /// token-log capacity. A small `k` keeps the host stop/EOS checks cheap (at most
 /// `k - 1` speculatively-run replays are discarded when generation stops
 /// mid-chain) while still amortizing the host token round-trip across the chain.
 pub(crate) const DEVICE_TOKEN_LOOP_MAX_K: usize = 16;
-/// Default chain depth when `ONNX_GENAI_DEVICE_TOKEN_LOOP` is set to an enabling
+/// Default chain depth when `NXRT_DEVICE_TOKEN_LOOP` is set to an enabling
 /// value without an explicit count (e.g. `1`/`true`/`on`).
 const DEVICE_TOKEN_LOOP_DEFAULT_K: usize = 4;
 
 /// Parse the requested device-token-loop chain depth from
-/// `ONNX_GENAI_DEVICE_TOKEN_LOOP`. `0`/unset/`false`/`off` disable it; a bare
+/// `NXRT_DEVICE_TOKEN_LOOP`. `0`/unset/`false`/`off` disable it; a bare
 /// enabling value (`1`/`true`/`yes`/`on`) selects [`DEVICE_TOKEN_LOOP_DEFAULT_K`];
 /// an explicit integer `>= 2` selects that depth, clamped to
 /// [`DEVICE_TOKEN_LOOP_MAX_K`].
 fn device_token_loop_k_from_env() -> usize {
-    let Some(value) = std::env::var_os("ONNX_GENAI_DEVICE_TOKEN_LOOP") else {
+    let Some(value) = std::env::var_os("NXRT_DEVICE_TOKEN_LOOP") else {
         return 0;
     };
     let value = value.to_string_lossy();
@@ -173,7 +163,7 @@ struct CudaStepProfile {
 
 impl CudaStepProfile {
     fn begin(past_len: usize, total_len: usize) -> Option<Self> {
-        if !cuda_step_profile_enabled() {
+        if !nxrt_tracer::profile::probes().cuda_steps {
             return None;
         }
         // Phase accounting only. This deliberately does not switch on the
@@ -518,7 +508,7 @@ pub(crate) struct DecodeCudaState {
     /// When `true`, single-token decode with `inputs_embeds`/routed ports writes
     /// those ports into their persistent bindings and drives the captured
     /// `run_one_token` state machine (Inc3c) instead of the eager owned path.
-    /// Gated by `ONNX_GENAI_NATIVE_DECODER_CAPTURE_STEP_INPUTS` (default off) and
+    /// Gated by `NXRT_NATIVE_DECODER_CAPTURE_STEP_INPUTS` (default off) and
     /// only enabled when graph capture is structurally available.
     capture_step_inputs: bool,
     logits_binding: usize,
@@ -630,7 +620,7 @@ pub(crate) struct DecodeCudaState {
     /// dormant `configure_padded_verify_capture` switch (not on the hot path).
     #[cfg(test)]
     pub(crate) padded_query_capacity: Option<usize>,
-    /// Device-resident token-feedback loop (opt-in via `ONNX_GENAI_DEVICE_TOKEN_LOOP`).
+    /// Device-resident token-feedback loop (opt-in via `NXRT_DEVICE_TOKEN_LOOP`).
     /// `0` disables it; `k > 0` chains `k` captured decode replays back-to-back
     /// with a device token-writer stitched between them, so the host leaves the
     /// per-step critical path and drains `k` selected token ids in one D2H read.
@@ -754,7 +744,7 @@ struct CapturedStepInputBinding {
 /// decoders): a capture-eligible `inputs_embeds`/routed decode step reuses the
 /// persistent bindings + `run_one_token` graph instead of paying the eager
 /// per-step kernel-launch cost. The env var
-/// `ONNX_GENAI_NATIVE_DECODER_CAPTURE_STEP_INPUTS` is an **opt-out** escape
+/// `NXRT_NATIVE_DECODER_CAPTURE_STEP_INPUTS` is an **opt-out** escape
 /// hatch: a falsy value (`0`/`false`/`no`/`off`) forces the eager owned path.
 /// Any other value (including unset or truthy) keeps capture on. Structural
 /// eligibility gates (`graph_enabled`, non-empty `captured_step_inputs`) still
@@ -762,13 +752,13 @@ struct CapturedStepInputBinding {
 /// decoder auto-declines to eager regardless of this flag.
 fn capture_step_inputs_enabled() -> bool {
     capture_step_inputs_from_env_value(
-        std::env::var("ONNX_GENAI_NATIVE_DECODER_CAPTURE_STEP_INPUTS")
+        std::env::var("NXRT_NATIVE_DECODER_CAPTURE_STEP_INPUTS")
             .ok()
             .as_deref(),
     )
 }
 
-/// Pure opt-out parse for `ONNX_GENAI_NATIVE_DECODER_CAPTURE_STEP_INPUTS`.
+/// Pure opt-out parse for `NXRT_NATIVE_DECODER_CAPTURE_STEP_INPUTS`.
 /// Capture is **default-on**: only an explicit falsy value
 /// (`0`/`false`/`no`/`off`, case/whitespace-insensitive) opts out to eager;
 /// unset (`None`) or any other value keeps capture enabled.
@@ -1841,6 +1831,7 @@ impl NativeDecodeSession {
                         Tensor::from_i64(&[rows], &all)?
                     })
                 }
+                NativeStepInputSource::CacheWriteStart|NativeStepInputSource::CacheValidLength=>bail!("fixed TensorScatter decoder ports require Native CPU"),
                 NativeStepInputSource::ValidTokens => {
                     bail!("Native CUDA does not admit the host-bound valid-tokens role");
                 }
@@ -2052,7 +2043,7 @@ impl NativeDecodeSession {
     }
 
     /// Device-resident token-feedback loop (opt-in via
-    /// `ONNX_GENAI_DEVICE_TOKEN_LOOP`): enqueue up to `k_request` captured decode
+    /// `NXRT_DEVICE_TOKEN_LOOP`): enqueue up to `k_request` captured decode
     /// replays back-to-back with a device token-writer stitched between them, so
     /// the host leaves the per-step critical path (no argmax read-back sync, no
     /// next-token H2D between replays), and drain the accumulated token ids in
@@ -2882,7 +2873,7 @@ impl DecodeCudaState {
         // Stage 2b-impl-4 (#750): the persistent decode bindings are shaped for
         // `batch` sequences and batch-N is now turned ON. The batch extent comes
         // from `requested_batch` (how `--max-batch` reaches here) or, failing
-        // that, `ONNX_GENAI_NATIVE_DECODE_BATCH`, defaulting to `1`. It is pinned
+        // that, `NXRT_NATIVE_DECODE_BATCH`, defaulting to `1`. It is pinned
         // for the whole session so CUDA-graph capture binds a stable batch shape
         // (capture requires stable shapes). At the default `batch == 1`
         // every emitted shape, IO binding, mask/token/position write, KV commit
@@ -3608,7 +3599,7 @@ impl DecodeCudaState {
         // Inc3c: enable the captured per-step-input path when (a) graph capture
         // is structurally available (`graph_enabled`), (b) the decoder actually
         // has per-step supplied ports (embeds/routed), and (c) the opt-out env
-        // `ONNX_GENAI_NATIVE_DECODER_CAPTURE_STEP_INPUTS` is not falsy. This is
+        // `NXRT_NATIVE_DECODER_CAPTURE_STEP_INPUTS` is not falsy. This is
         // now **default-on**: a capture-eligible multi-component decoder reuses
         // the `run_one_token` graph instead of the eager owned uploads. The
         // structural gates (a)/(b) still auto-decline ineligible decoders (a
@@ -4329,7 +4320,32 @@ impl DecodeCudaState {
         Ok(())
     }
 
-    pub(crate) fn rewind(&mut self, target_len: usize) -> anyhow::Result<()> {
+    pub(crate) fn rewind(
+        &mut self,
+        target_len: usize,
+        session: &InferenceSession,
+    ) -> anyhow::Result<()> {
+        if target_len != 0 || self.snapshot_state_indices().next().is_none() {
+            return self.rewind_device(target_len);
+        }
+        // The fixed-state zeroing below uses the default stream; the next
+        // turn can checkpoint this same generation on the provider stream.
+        self.sync_state_bindings("complete CUDA work before rewinding fixed state")?;
+        let rewind = self.rewind_device(0);
+        let completion = native_cuda_device_barrier(session)
+            .context("complete zeroing before reusing the empty CUDA generation");
+        let result = match (rewind, completion) {
+            (Ok(()), completion) => completion,
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(completion)) => Err(error.context(format!("{completion:#}"))),
+        };
+        if let Err(error) = &result {
+            self.poison_current_generation(format!("{error:#}; reset and replay the decoder"));
+        }
+        result
+    }
+
+    fn rewind_device(&mut self, target_len: usize) -> anyhow::Result<()> {
         if let Some(mask_index) = self.mask_binding {
             if target_len < self.logical_len {
                 // Clear the now-invalid mask tail on *every* row (the mask binding is
@@ -4608,7 +4624,7 @@ impl DecodeCudaState {
                     .context("reset verify CUDA graph before resetting decoder generation")?;
             }
             self.reset_verify_graph_phase();
-            self.rewind(0)
+            self.rewind_device(0)
                 .context("zero CUDA state for the next decoder generation")?;
             // Fixed-state zeroing also uses cudart's default stream, not just
             // the binder's compute and transfer streams.

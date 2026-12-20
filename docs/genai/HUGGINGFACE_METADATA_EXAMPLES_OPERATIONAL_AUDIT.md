@@ -207,7 +207,7 @@ hf download justinchuby/qwen2.5-0.5b-instruct-onnx-genai \
   --revision 1eabeec267303a75170ae1b43acf59cb01b47a63 \
   --local-dir ./qwen2.5-0.5b-instruct-onnx-genai
 
-ONNX_GENAI_EP=cpu ONNX_GENAI_KV_MAX_LEN=128 \
+NXRT_EP=cpu NXRT_CPU_KV_MAX_LEN=128 \
 nxrt generate ./qwen2.5-0.5b-instruct-onnx-genai \
   --backend ort \
   --max-new-tokens 16 \

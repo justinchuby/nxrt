@@ -1,8 +1,8 @@
 # H200 CUDA benchmark runbook
 
-A complete, copy-pasteable procedure to build, run, and benchmark the nxrt
-CUDA path on an **NVIDIA H200** (Linux, CUDA 12), against the same-weights
-llama.cpp runtimes (LM Studio, Ollama, Foundry Local).
+This archive records the former ORT CUDA experiment. The setup and
+troubleshooting below apply only to that historical build. For current
+Native execution see [the migration guide](../architecture/NATIVE_ONLY.md).
 
 > **Status when written (2026-07-12, from a Mac M1 Max):** every step below is
 > assembled from validated component work but **the end-to-end CUDA path has not
@@ -165,45 +165,17 @@ PY
 
 ---
 
-## 3. Build the nxrt server with CUDA
+## 3. Build the current Native server with CUDA
 
-The `cuda` Cargo feature lives on `nxrt-ort` and is **default-off** so Mac
-CPU/WebGPU builds are unaffected. ORT must be the CUDA-enabled build from §0.
-
-```bash
-cd /path/to/nxrt
-export ORT_ROOT=/opt/onnxruntime-gpu-1.27.0
-export LD_LIBRARY_PATH="$ORT_ROOT/lib:/usr/local/cuda/lib64:$LD_LIBRARY_PATH"
-```
-
-Runtime env (Leon's flags):
+Use the CLI with an installed CUDA toolkit and matching driver. For CUDA
+12.6 the command is
 
 ```bash
-export ONNX_GENAI_EP=cuda          # select ExecutionProvider::Cuda
-export ONNX_GENAI_CUDA_DEVICE=0    # CUDA device id (default 0)
-export ONNX_GENAI_CUDA_GRAPH=1     # enable_cuda_graph=1 (CUDA graph capture)
-# CUDA device-resident GQA KV is always on (no env toggle; ONNX_GENAI_WEBGPU_DEVICE_KV is WebGPU-only).
+cargo run --release -p nxrt-cli --bin nxrt --no-default-features --features native-cuda,cuda-12060 -- serve --device cuda:0 --model models/qwen2.5-0.5b-cuda
 ```
 
-Start the HTTP server with the reference CUDA provider selected on the engine.
-
-```bash
-cargo run --release -p nxrt-server \
-  --features nxrt-engine/ort-cuda,nxrt-engine/cuda-13000 -- \
-  --model models/qwen2.5-0.5b-cuda \
-  --model-id qwen2.5-0.5b-cuda \
-  --addr 127.0.0.1:8080
-```
-
-On startup, confirm the log shows **effective execution providers = [Cuda, Cpu]**
-(Cpu is the safety fallback). If it shows Cpu only:
-
-- The ORT build has no CUDA EP, or `LD_LIBRARY_PATH` is missing CUDA/cuDNN, or
-- the binary was built without `--features nxrt-ort/cuda` (then
-  `ONNX_GENAI_EP=cuda` returns *"CUDA support not compiled in; rebuild with
-  --features ort-cuda"*).
-
----
+Confirm Native CUDA placement and validate coherent output before comparing
+throughput. The older package has no current H200 verification.
 
 ## 4. Start the comparison runtimes (CUDA)
 
@@ -317,13 +289,13 @@ reference answer is *"The capital of France is Paris."*).
 
 If output is garbled on the H200 but coherent on CPU fallback:
 
-1. Re-run with `ONNX_GENAI_CUDA_GRAPH=0` to isolate whether CUDA-graph capture
+1. Re-run with `NXRT_CUDA_GRAPH=0` to isolate whether CUDA-graph capture
    is the culprit (CUDA device-resident shared-buffer KV is always enabled and
-   is not controlled by `ONNX_GENAI_WEBGPU_DEVICE_KV`).
-2. Compare against `ONNX_GENAI_EP=cpu` to confirm whether the base CUDA EP
+   is not controlled by `NXRT_WEBGPU_DEVICE_KV`).
+2. Compare against `NXRT_EP=cpu` to confirm whether the base CUDA EP
    kernels (`GroupQueryAttention`, `MatMulNBits`, `GatherBlockQuantized`) are
    numerically correct on `sm_90`.
-3. Only after coherent output is confirmed, re-enable `ONNX_GENAI_CUDA_GRAPH=1`
+3. Only after coherent output is confirmed, re-enable `NXRT_CUDA_GRAPH=1`
    and re-verify coherence, **then** benchmark.
 
 Do not publish decode numbers until the coherence gate passes with the exact
@@ -348,7 +320,8 @@ flag set used for the measured run.
 
 ### Reference result (H200, Qwen2.5-0.5B, greedy, 1024 output tokens)
 
-HTTP streaming, `ONNX_GENAI_EP=cuda ONNX_GENAI_DEVICE_KV=1 ONNX_GENAI_CUDA_GRAPH=1`,
+Historical HTTP streaming settings (the device-KV alias has been removed),
+CUDA EP with graph capture and device-resident KV,
 Foundry `cuda-gpu-4` variant, Ollama Q4_K_M all-layers-on-GPU:
 
 | runtime | TTFT ms | decode tok/s | total ms |
@@ -371,8 +344,8 @@ kernel, which is weight-bandwidth bound). Progression this cycle: HTTP decode
 |---|---|---|
 | Startup log shows EP = `[Cpu]` only | ORT build lacks CUDA EP, or CUDA/cuDNN not on loader path, or built without `--features` | Fix `ORT_ROOT`/`LD_LIBRARY_PATH`; rebuild with `--features nxrt-ort/cuda` |
 | `"CUDA support not compiled in; rebuild with --features cuda"` | binary built without the cuda feature | rebuild with `--features nxrt-ort/cuda` |
-| **Garbled tokens on H200, coherent on CPU** | Hopper/ORT CUDA kernel or CUDA graph capture path | §6 isolation: disable `ONNX_GENAI_CUDA_GRAPH=0` first to confirm base CUDA EP |
-| CUDA graph gives no speedup or errors | growing `attention_mask` each step breaks stable-address replay | `ONNX_GENAI_CUDA_GRAPH=1` captures a static-shape decode graph (fixed-capacity padded mask + fixed-address `input_ids`/`position_ids`/logits + always-on CUDA device-resident shared-buffer KV) and replays it via `gpu_graph_id`; prefill stays uncaptured (`gpu_graph_id=-1`). |
+| **Garbled tokens on H200, coherent on CPU** | Hopper/ORT CUDA kernel or CUDA graph capture path | §6 isolation: disable `NXRT_CUDA_GRAPH=0` first to confirm base CUDA EP |
+| CUDA graph gives no speedup or errors | growing `attention_mask` each step breaks stable-address replay | `NXRT_CUDA_GRAPH=1` captures a static-shape decode graph (fixed-capacity padded mask + fixed-address `input_ids`/`position_ids`/logits + always-on CUDA device-resident shared-buffer KV) and replays it via `gpu_graph_id`; prefill stays uncaptured (`gpu_graph_id=-1`). |
 | CUDA graph crashes (heap/illegal access) after the first generation on a reused server session | ORT mishandles re-capturing a new graph under a `gpu_graph_id` it still holds | fixed: each generation claims a process-unique annotation id and releases it on reset/rewind/drop while its buffers are still alive — no action needed on current `main` |
 | `onnx.checker` fails on the model | missing GatherBlockQuantized shape/type stamp | use `int/cuda-stacked` @ 380acf2+; it stamps the op |
 | `build-gguf: unrecognized --runtime nxrt` | flag not yet on your branch | emit `inference_metadata.yaml` separately via `feat/onnx-genai-metadata-export`, copy into package |
@@ -398,8 +371,8 @@ foundry service stop 2>/dev/null || true
 ## 10. Reference: source decisions
 
 - **CUDA EP / flags** — Leon, *Feature-gated CUDA EP, CUDA graphs, and
-  device-resident GQA KV* (`.squad/decisions.md`): `ONNX_GENAI_EP=cuda`,
-  `ONNX_GENAI_CUDA_DEVICE`, `ONNX_GENAI_CUDA_GRAPH=1`, `ONNX_GENAI_DEVICE_KV=1`;
+  device-resident GQA KV* (`.squad/decisions.md`): `NXRT_EP=cuda`,
+  `NXRT_CUDA_DEVICE`, `NXRT_CUDA_GRAPH=1`;
   V2 CUDA provider API; `cuda` feature on `nxrt-ort`.
 - **Device-KV SIGSEGV caveat** — Leon, *Device-resident GQA KV + persistent
   IoBinding* — in-place share-buffer device tensors crash on ORT 1.27 WebGPU;

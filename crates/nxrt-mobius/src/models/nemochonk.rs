@@ -159,6 +159,7 @@ pub(crate) struct Definition {
 
 pub(crate) struct NemoChonk {
     cache_dtype: DataType,
+    pub(crate) value_cache_dtype: DataType,
     def: Definition,
 }
 
@@ -184,7 +185,11 @@ impl NemoChonk {
                 "requires positive hidden/context and at least one original layer",
             ));
         }
-        Ok(Self { def, cache_dtype })
+        Ok(Self {
+            def,
+            cache_dtype,
+            value_cache_dtype: cache_dtype,
+        })
     }
 
     pub(crate) fn source_context(&self) -> usize {
@@ -429,7 +434,7 @@ impl NemoChonk {
         let k = split(op, &m.k, 1)?;
         let v = split(op, &m.v, 1)?;
         let present_k = super::state_ports::append_kv(op, past_k, &k, self.cache_dtype)?;
-        let present_v = super::state_ports::append_kv(op, past_v, &v, self.cache_dtype)?;
+        let present_v = super::state_ports::append_kv(op, past_v, &v, self.value_cache_dtype)?;
         let causal = self.causal(op, past_k, &present_k)?;
         let (mask, idx) = if let Some(past_idx) = past_idx {
             let (mask, idx) = self.sparse(op, m, x, past_idx, &causal)?;
@@ -709,7 +714,11 @@ impl NemoChonk {
                 layer,
                 name,
                 &[1, 1, 0, self.def.attn_dim as i64],
-                self.cache_dtype,
+                if matches!(role, StatePortRole::Value) {
+                    self.value_cache_dtype
+                } else {
+                    self.cache_dtype
+                },
                 PortMode::Append { max: context, role },
             )
         };

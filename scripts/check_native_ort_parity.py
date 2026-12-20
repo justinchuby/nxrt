@@ -40,7 +40,7 @@ def run_backend(
 ) -> list[int]:
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = str(gpu)
-    env["ONNX_GENAI_CUDA_GRAPH"] = "0"
+    env["NXRT_CUDA_GRAPH"] = "0"
     command = [
         str(binary),
         "--model",

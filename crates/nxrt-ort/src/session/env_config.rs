@@ -1,9 +1,8 @@
 use nxrt_runtime_config::{CudaDevice, ExecutionProviderEntry, IntraOpThreads, runtime_config};
 
 use super::CudaAttentionMode;
-use super::ep_compat::{ResolvedEp, capability, resolve_execution_provider};
+use super::ep_compat::{ResolvedEp, capability};
 use super::options::SessionOptions;
-use super::plugin::{invalid_plugin_configuration, resolve_inline_plugin};
 
 pub(super) fn execution_providers_from_env() -> Option<Vec<ResolvedEp>> {
     let entries = &runtime_config().execution_providers;
@@ -18,17 +17,7 @@ pub(super) fn execution_providers_from_env() -> Option<Vec<ResolvedEp>> {
 }
 
 pub(super) fn resolve_execution_provider_entry(entry: &ExecutionProviderEntry) -> ResolvedEp {
-    match entry {
-        ExecutionProviderEntry::Builtin(selection) if selection.name == "plugin" => {
-            invalid_plugin_configuration(
-                selection.clone(),
-                "Invalid bare ONNX_GENAI_EP=plugin request: specify the plugin inline as \
-                 ONNX_GENAI_EP=plugin:<library>[|name=<registration>][|device=<CPU|GPU|NPU>][|opt.<key>=<value>]",
-            )
-        }
-        ExecutionProviderEntry::Builtin(selection) => resolve_execution_provider(selection),
-        ExecutionProviderEntry::Plugin(spec) => resolve_inline_plugin(spec),
-    }
+    nxrt_runtime_config::provider::resolve_execution_provider_entry(entry, cuda_device_id_from_env)
 }
 
 pub(super) fn requested_non_cpu_provider(options: &SessionOptions) -> bool {
@@ -51,14 +40,14 @@ pub(super) fn cuda_device_id_from_env() -> i32 {
         CudaDevice::Id(device_id) => *device_id,
         CudaDevice::Invalid(value) => {
             tracing::warn!(
-                "Ignoring invalid ONNX_GENAI_CUDA_DEVICE={value}; expected a non-negative integer, using device 0"
+                "Ignoring invalid NXRT_CUDA_DEVICE={value}; expected a non-negative integer, using device 0"
             );
             0
         }
     }
 }
 
-/// Optional intra-op thread override from `ONNX_GENAI_INTRA_OP_THREADS`.
+/// Optional intra-op thread override from `NXRT_INTRA_OP_THREADS`.
 ///
 /// Only consulted when the caller left `intra_op_num_threads` at the default
 /// (0 = "ORT decides"); an explicit `with_intra_op_threads` always wins. A
@@ -72,7 +61,7 @@ pub(super) fn intra_op_threads_from_env() -> Option<i32> {
         IntraOpThreads::Count(threads) => Some(*threads),
         IntraOpThreads::Invalid(value) => {
             tracing::warn!(
-                "Ignoring invalid ONNX_GENAI_INTRA_OP_THREADS={value}; expected a positive integer"
+                "Ignoring invalid NXRT_INTRA_OP_THREADS={value}; expected a positive integer"
             );
             None
         }
@@ -81,7 +70,7 @@ pub(super) fn intra_op_threads_from_env() -> Option<i32> {
 
 /// Effective ORT intra-op thread count for session creation.
 ///
-/// Precedence is: explicit API > `ONNX_GENAI_INTRA_OP_THREADS` > platform
+/// Precedence is: explicit API > `NXRT_INTRA_OP_THREADS` > platform
 /// CPU default > ORT's own default (0).
 pub(super) fn effective_intra_op_threads(options: &SessionOptions) -> i32 {
     if options.intra_op_num_threads > 0 {
@@ -132,7 +121,7 @@ pub(super) fn default_cpu_ort_intra_op_threads_for_available_on(
 }
 
 /// Whether to disable WebGPU validation. Default true (safe overhead
-/// reduction); set `ONNX_GENAI_WEBGPU_VALIDATION=1` to keep validation on.
+/// reduction); set `NXRT_WEBGPU_VALIDATION=1` to keep validation on.
 pub(super) fn webgpu_disable_validation_from_env() -> bool {
     !runtime_config().webgpu_validation
 }
@@ -146,7 +135,7 @@ pub(super) fn cuda_attention_mode_from_runtime_config() -> CudaAttentionMode {
     match &runtime_config().cuda_attention_mode {
         CudaAttentionMode::Invalid(invalid) => {
             tracing::warn!(
-                "Ignoring invalid ONNX_GENAI_CUDA_ATTENTION={invalid}; expected 'auto', 'fused', or 'unfused'"
+                "Ignoring invalid NXRT_CUDA_ATTENTION={invalid}; expected 'auto', 'fused', or 'unfused'"
             );
             CudaAttentionMode::Auto
         }
@@ -158,7 +147,7 @@ pub(super) fn cuda_attention_mode_from_runtime_config() -> CudaAttentionMode {
 /// ORT 1.27 WebGPU EP, binding a user-pre-allocated `WebGPU_Buffer` device
 /// tensor as a persistent in-place `past`/`present` share-buffer segfaults
 /// (`EXC_BAD_ACCESS`, call through a null function pointer) during multi-step
-/// decode. Set `ONNX_GENAI_WEBGPU_DEVICE_KV=1` to opt in experimentally once ORT
+/// decode. Set `NXRT_WEBGPU_DEVICE_KV=1` to opt in experimentally once ORT
 /// supports external device KV tensors. See
 /// `.squad/decisions/inbox/leon-device-resident-kv.md`.
 pub(super) fn device_kv_enabled_from_env() -> bool {
@@ -168,7 +157,7 @@ pub(super) fn device_kv_enabled_from_env() -> bool {
 /// Explicit operator opt-in that lets an otherwise unverified EP participate in
 /// the fixed-capacity, pre-bound present-output (SharedBuffer) decode path.
 ///
-/// WHAT: Reads `ONNX_GENAI_SHARED_KV_PRESENT_BINDING` and returns TRUE for the
+/// WHAT: Reads `NXRT_SHARED_KV_PRESENT_BINDING` and returns TRUE for the
 /// usual truthy values (`1`/`true`/`yes`/`on`), FALSE otherwise (including
 /// unset).
 ///

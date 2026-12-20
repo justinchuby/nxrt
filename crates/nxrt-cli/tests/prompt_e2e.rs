@@ -21,7 +21,7 @@ fn tiny_model() -> PathBuf {
 fn run_cli(arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_nxrt"))
         .args(arguments)
-        .env("ONNX_GENAI_EP", "cpu")
+        .env("NXRT_EP", "cpu")
         .output()
         .expect("the nxrt binary must start")
 }

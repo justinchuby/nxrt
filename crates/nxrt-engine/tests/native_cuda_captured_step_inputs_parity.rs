@@ -10,7 +10,7 @@
 //! and ~2x below ORT-CUDA on qwen3-0.6b). Inc3c writes those one-token per-step
 //! tensors into *persistent* device bindings and reuses the captured
 //! `run_one_token` graph. This is now **default-on**;
-//! `ONNX_GENAI_NATIVE_DECODER_CAPTURE_STEP_INPUTS=0` is the opt-out escape hatch
+//! `NXRT_NATIVE_DECODER_CAPTURE_STEP_INPUTS=0` is the opt-out escape hatch
 //! that forces the eager owned path (which stays byte-identical).
 //!
 //! Non-tautological proof: the captured and eager decode steps are distinct
@@ -35,9 +35,9 @@ use nxrt_engine::{
 };
 use nxrt_model_io::Value;
 
-const NATIVE_DECODER_ENV: &str = "ONNX_GENAI_PIPELINE_NATIVE_DECODER";
-const NATIVE_DECODER_DEVICE_ENV: &str = "ONNX_GENAI_PIPELINE_NATIVE_DECODER_DEVICE";
-const CAPTURE_STEP_INPUTS_ENV: &str = "ONNX_GENAI_NATIVE_DECODER_CAPTURE_STEP_INPUTS";
+const NATIVE_DECODER_ENV: &str = "NXRT_PIPELINE_NATIVE_DECODER";
+const NATIVE_DECODER_DEVICE_ENV: &str = "NXRT_PIPELINE_NATIVE_DECODER_DEVICE";
+const CAPTURE_STEP_INPUTS_ENV: &str = "NXRT_NATIVE_DECODER_CAPTURE_STEP_INPUTS";
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-gqa-embeds-cuda")
@@ -58,7 +58,7 @@ fn cuda_device_index() -> Option<u32> {
 /// step-input decode count observed during this run)`.
 ///
 /// `capture_env` controls the opt-out flag:
-/// * `None` — leave `ONNX_GENAI_NATIVE_DECODER_CAPTURE_STEP_INPUTS` unset (the
+/// * `None` — leave `NXRT_NATIVE_DECODER_CAPTURE_STEP_INPUTS` unset (the
 ///   shipped **default**, which is capture-on for eligible decoders);
 /// * `Some("0")` — the opt-out escape hatch that forces the eager owned path;
 /// * `Some("1")` — an explicit truthy opt-in (still capture-on).

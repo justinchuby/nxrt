@@ -6,18 +6,21 @@ use std::path::PathBuf;
 fn stage_profile_modes() {
     const MODE: &str = "TEST_STAGE_PROFILE_MODE";
     let Ok(mode) = std::env::var(MODE) else {
-        for mode in ["off", "aggregate", "timeline", "both"] {
+        for mode in ["off", "aggregate", "timeline", "both", "probes"] {
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command
                 .args(["--exact", "stage_profile_modes"])
                 .env(MODE, mode)
-                .env_remove("ONNX_GENAI_PROFILE")
-                .env_remove("ONNX_GENAI_TRACE");
+                .env_remove("NXRT_PROFILE")
+                .env_remove("NXRT_TRACE");
+            if mode == "probes" {
+                command.env("NXRT_PROFILE", "ops-sync,workers,mm");
+            }
             if matches!(mode, "aggregate" | "both") {
-                command.env("ONNX_GENAI_PROFILE", "1");
+                command.env("NXRT_PROFILE", "1");
             }
             if matches!(mode, "timeline" | "both") {
-                command.env("ONNX_GENAI_TRACE", "startup.json");
+                command.env("NXRT_TRACE", "startup.json");
             }
             let output = command.output().unwrap();
             assert!(
@@ -30,6 +33,17 @@ fn stage_profile_modes() {
         return;
     };
 
+    if mode == "probes" {
+        assert!(!profile::enabled());
+        assert!(!profile::tracing_enabled());
+        profile::enable_stages();
+        assert!(profile::enabled());
+        assert_eq!(profile::probes().ops, profile::OpTiming::Sync);
+        assert!(profile::probes().workers && profile::probes().mm);
+        assert!(!profile::probes().phases);
+        return;
+    }
+    assert_eq!(profile::probes(), &profile::Probes::default());
     let aggregate = matches!(mode.as_str(), "aggregate" | "both");
     let tracing = matches!(mode.as_str(), "timeline" | "both");
     assert_eq!(profile::enabled(), aggregate);

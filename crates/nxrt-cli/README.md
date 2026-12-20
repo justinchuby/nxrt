@@ -57,7 +57,7 @@ nxrt generate ./model --prompt "Hello" --cpu-cores 8
 Where thread affinity is supported, decode workers are pinned to at most N CPUs
 from the process's allowed CPU set, leaving the rest of a shared machine
 available to other programs. The equivalent environment setting is
-`ONNX_GENAI_CPU_DECODE_THREADS=N`. Precedence is explicit `--cpu-cores` >
+`NXRT_CPU_DECODE_THREADS=N`. Precedence is explicit `--cpu-cores` >
 environment variable > automatic sizing. With neither setting, the
 peak-throughput automatic default is unchanged. This controls native decode
 workers; use an OS cpuset/taskset as well when the entire process, including
@@ -73,16 +73,18 @@ be proven). It is always enabled.
 
 ## Device selection
 
-To run on NVIDIA hardware, build
-with `native-cuda` and use `--device cuda` or `--device cuda:1` to select the
-device. Add `ONNX_GENAI_REQUIRE_CUDA=1` when a native run must reject CPU
-fallback. For CPU execution, use `--device cpu`.
+Explicit `--device cuda` or `--device cuda:1` requires a `native-cuda` build
+and a separately built CUDA plugin. It never falls back. Bare GGUF, ordinary
+stateless decoder generation, capture, weight lending, and streaming on
+plugin-backed decoders are not supported by this explicit route yet. Leave
+device selection automatic for the existing built-in CUDA route, or use
+`--device cpu` for CPU execution.
 
 Native CUDA in Windows PowerShell:
 
 ```powershell
 cargo run --release -p nxrt-cli --features native-cuda --bin nxrt -- `
-  generate .\path\to\model --prompt "Hello" --max-new-tokens 64 --device cuda --profile
+  generate .\path\to\model --prompt "Hello" --max-new-tokens 64 --profile
 ```
 
 See the [build guide](../../docs/build-features.md) for provider builds and separate reference tests.

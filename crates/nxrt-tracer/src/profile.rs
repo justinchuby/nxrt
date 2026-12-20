@@ -1,7 +1,8 @@
 //! Process-wide stage timings and Chrome trace events.
 //!
-//! Set `ONNX_GENAI_PROFILE=1` for aggregate statistics or `ONNX_GENAI_TRACE`
-//! for a timeline. Both settings are read on first use. A runtime trace
+//! Set `NXRT_PROFILE=1` for aggregate statistics or `NXRT_TRACE`
+//! for a timeline. Add comma-separated probes such as `NXRT_PROFILE=1,ops,mm`
+//! to collect additional diagnostics. Both settings are read on first use. A runtime trace
 //! destination can override the startup setting independently of aggregation.
 
 use std::collections::BTreeMap;
@@ -14,8 +15,77 @@ use std::time::Instant;
 
 use crate::{ARG_SOURCE, Args, MemoryCollector, TraceContext};
 
+/// Per-operator timing detail, ordered by the amount of instrumentation.
+/// Only the last two modes drain the execution provider between nodes.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum OpTiming {
+    #[default]
+    /// Skip per-node timers.
+    Off,
+    /// Time host dispatch without waiting for the device.
+    Dispatch,
+    /// Drain the execution provider after each node.
+    Sync,
+    /// Drain after each node and group by first output shape.
+    Shapes,
+}
+
+/// Independent instruments selected at startup. A regular stage profile
+/// does not enable any of the higher-cost probes.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Probes {
+    /// Per-operator timing detail.
+    pub ops: OpTiming,
+    /// Executor control flow and subgraph dispatch.
+    pub phases: bool,
+    /// CPU weight preparation.
+    pub mm: bool,
+    /// CPU attention phases (requires the GQA instrumentation feature).
+    pub gqa: bool,
+    /// Per-worker CPU decode timings.
+    pub workers: bool,
+    /// Plugin dispatch phases (requires the dispatch probe feature).
+    pub dispatch: bool,
+    /// Speculative decoding phases.
+    pub speculative: bool,
+    /// Per-step CUDA decoder diagnostics.
+    pub cuda_steps: bool,
+    /// Source attribution for CUDA raw allocations.
+    pub cuda_alloc: bool,
+}
+
+impl Probes {
+    fn parse(value: &str) -> (bool, Self) {
+        let mut stages = false;
+        let mut probes = Self::default();
+        for name in value.split(',') {
+            match name {
+                "" | "0" | "false" | "off" => {}
+                "1" | "true" | "yes" | "stages" => stages = true,
+                "ops" => probes.ops = probes.ops.max(OpTiming::Dispatch),
+                "ops-sync" => probes.ops = probes.ops.max(OpTiming::Sync),
+                "ops-shapes" => probes.ops = OpTiming::Shapes,
+                "phases" => probes.phases = true,
+                "mm" => probes.mm = true,
+                "gqa" => probes.gqa = true,
+                "workers" => probes.workers = true,
+                "dispatch" => probes.dispatch = true,
+                "spec" => probes.speculative = true,
+                "cuda-steps" => probes.cuda_steps = true,
+                "cuda-alloc" => probes.cuda_alloc = true,
+                unknown => eprintln!(
+                    "NXRT_PROFILE: ignoring unknown probe {unknown:?}. Choose comma-separated \
+                     stages,ops,ops-sync,ops-shapes,phases,mm,gqa,workers,dispatch,spec,cuda-steps,cuda-alloc"
+                ),
+            }
+        }
+        (stages, probes)
+    }
+}
+
 struct Settings {
-    aggregate: bool,
+    aggregate: AtomicBool,
+    probes: Probes,
     startup_path: Option<PathBuf>,
     destination: RwLock<Option<PathBuf>>,
     tracing: AtomicBool,
@@ -23,9 +93,11 @@ struct Settings {
 
 impl Settings {
     fn new(profile: Option<&str>, trace: Option<String>) -> Self {
+        let (aggregate, probes) = Probes::parse(profile.unwrap_or_default());
         let path = trace.filter(|s| !s.is_empty()).map(PathBuf::from);
         Self {
-            aggregate: matches!(profile, Some("1" | "true" | "yes")),
+            aggregate: AtomicBool::new(aggregate),
+            probes,
             startup_path: path.clone(),
             tracing: AtomicBool::new(path.is_some()),
             destination: RwLock::new(path),
@@ -41,15 +113,26 @@ impl Settings {
 
 static SETTINGS: LazyLock<Settings> = LazyLock::new(|| {
     Settings::new(
-        std::env::var("ONNX_GENAI_PROFILE").ok().as_deref(),
-        std::env::var("ONNX_GENAI_TRACE").ok(),
+        std::env::var("NXRT_PROFILE").ok().as_deref(),
+        std::env::var("NXRT_TRACE").ok(),
     )
 });
 
 /// Whether to accumulate wall times and call counts.
 #[must_use]
 pub fn enabled() -> bool {
-    SETTINGS.aggregate
+    SETTINGS.aggregate.load(Ordering::Relaxed)
+}
+
+/// Request stage totals programmatically without replacing selected probes.
+pub fn enable_stages() {
+    SETTINGS.aggregate.store(true, Ordering::Relaxed);
+}
+
+/// Return the process-wide selection without reading the environment again.
+#[must_use]
+pub fn probes() -> &'static Probes {
+    &SETTINGS.probes
 }
 
 /// Direct subsequent spans to a timeline, or disable tracing with `None`.
@@ -268,14 +351,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn profile_probes_are_independent_and_compose() {
+        assert_eq!(Probes::parse("1"), (true, Probes::default()));
+        assert_eq!(Probes::parse("0"), (false, Probes::default()));
+        assert_eq!(
+            Probes::parse("workers"),
+            (
+                false,
+                Probes {
+                    workers: true,
+                    ..Probes::default()
+                }
+            )
+        );
+        assert_eq!(Probes::parse("ops").1.ops, OpTiming::Dispatch);
+        assert_eq!(Probes::parse("ops-sync,ops").1.ops, OpTiming::Sync);
+        assert_eq!(
+            Probes::parse("ops-shapes,ops-sync,ops").1.ops,
+            OpTiming::Shapes
+        );
+        assert_eq!(Probes::parse("ops,ops-shapes").1.ops, OpTiming::Shapes);
+        assert_eq!(
+            Probes::parse("ops-typo,mm,mm"),
+            (
+                false,
+                Probes {
+                    mm: true,
+                    ..Probes::default()
+                }
+            )
+        );
+        assert_eq!(
+            Probes::parse("stages,phases,mm,gqa,workers,dispatch,spec,cuda-steps,cuda-alloc"),
+            (
+                true,
+                Probes {
+                    ops: OpTiming::Off,
+                    phases: true,
+                    mm: true,
+                    gqa: true,
+                    workers: true,
+                    dispatch: true,
+                    speculative: true,
+                    cuda_steps: true,
+                    cuda_alloc: true
+                }
+            )
+        );
+    }
+
+    #[test]
     fn settings_preserve_case_sensitive_profile_and_nonempty_trace() {
         for value in ["1", "true", "yes"] {
-            assert!(Settings::new(Some(value), None).aggregate);
+            assert!(
+                Settings::new(Some(value), None)
+                    .aggregate
+                    .load(Ordering::Relaxed)
+            );
         }
         for value in ["on", "TRUE", " true ", "0", ""] {
-            assert!(!Settings::new(Some(value), None).aggregate);
+            assert!(
+                !Settings::new(Some(value), None)
+                    .aggregate
+                    .load(Ordering::Relaxed)
+            );
         }
-        assert!(!Settings::new(None, None).aggregate);
+        assert!(!Settings::new(None, None).aggregate.load(Ordering::Relaxed));
         assert!(
             Settings::new(None, Some(String::new()))
                 .startup_path

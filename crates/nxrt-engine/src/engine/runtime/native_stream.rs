@@ -1900,52 +1900,6 @@ mod tests {
     }
 
     #[test]
-    fn modulo_ort_request_refuses_before_admission_and_keeps_ordinary_retry() -> anyhow::Result<()>
-    {
-        let (root, cycle) = ngram_cycle_fixture()?;
-        let mode = SpeculativeMode::NgramMod(crate::NgramModConfig::default());
-        let load = Engine::from_dir(
-            root.path(),
-            EngineConfig {
-                decode_backend: EngineDecodeBackend::Ort,
-                speculative_mode: mode.clone(),
-                ..Default::default()
-            },
-        )
-        .err()
-        .expect("ORT cannot own a Native modulo table");
-        assert!(format!("{load:#}").contains("ngram-mod requires an ordinary Native decoder"));
-        let mut engine = Engine::from_dir(
-            root.path(),
-            EngineConfig {
-                decode_backend: EngineDecodeBackend::Ort,
-                ..Default::default()
-            },
-        )?;
-        let mut generation = request(cycle.iter().copied().cycle().take(6).collect(), 3, false);
-        generation.options.speculative_mode = Some(mode);
-        let mut admissions = 0;
-        let error = engine
-            .generate_with_callbacks(generation.clone(), Some(&mut || admissions += 1), None)
-            .expect_err("a request override must refuse before the callback");
-        assert!(format!("{error:#}").contains("ngram-mod requires an ordinary Native decoder"));
-        assert_eq!(admissions, 0);
-        generation.options.speculative_mode = Some(SpeculativeMode::None);
-        let expected = Engine::from_dir(
-            root.path(),
-            EngineConfig {
-                decode_backend: EngineDecodeBackend::Ort,
-                ..Default::default()
-            },
-        )?
-        .generate(generation.clone())?;
-        let actual = engine.generate(generation)?;
-        assert_eq!(actual.token_ids, expected.token_ids);
-        assert_eq!(actual.text, expected.text);
-        Ok(())
-    }
-
-    #[test]
     fn native_ngram_map_explicit_none_and_reset_preserve_ordinary_execution() -> anyhow::Result<()>
     {
         let (root, cycle) = ngram_cycle_fixture()?;
@@ -1967,59 +1921,6 @@ mod tests {
             assert_eq!(actual.token_ids, expected.token_ids);
             assert_eq!(engine.last_speculative_stats(), SpeculativeStats::default());
             assert!(engine.native_sessions[&id].ngram_checkpoint.is_none());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn ngram_map_ort_configuration_and_request_refusal_leave_healthy_ordinary_retry()
-    -> anyhow::Result<()> {
-        let (root, cycle) = ngram_cycle_fixture()?;
-        for kind in [crate::NgramMapKind::Key, crate::NgramMapKind::KeyFourValues] {
-            let config = ngram_map_config(kind)?;
-            let error = Engine::from_dir(
-                root.path(),
-                EngineConfig {
-                    decode_backend: EngineDecodeBackend::Ort,
-                    speculative_mode: SpeculativeMode::NgramMap(config),
-                    ..Default::default()
-                },
-            )
-            .err()
-            .expect("ORT must not silently ignore a configured Native map");
-            assert!(
-                format!("{error:#}").contains("requires an ordinary Native decoder"),
-                "{error:#}"
-            );
-            let mut engine = Engine::from_dir(
-                root.path(),
-                EngineConfig {
-                    decode_backend: EngineDecodeBackend::Ort,
-                    ..Default::default()
-                },
-            )?;
-            let mut generation = request(cycle.iter().copied().cycle().take(6).collect(), 4, false);
-            generation.options.speculative_mode = Some(SpeculativeMode::NgramMap(config));
-            let mut admitted = 0;
-            let error = engine
-                .generate_with_callbacks(generation.clone(), Some(&mut || admitted += 1), None)
-                .expect_err("unsupported map must fail before admitting ORT work");
-            assert!(
-                format!("{error:#}").contains("requires an ordinary Native decoder"),
-                "{error:#}"
-            );
-            assert_eq!(admitted, 0);
-            generation.options.speculative_mode = Some(SpeculativeMode::None);
-            let actual = engine.generate(generation.clone())?;
-            let expected = Engine::from_dir(
-                root.path(),
-                EngineConfig {
-                    decode_backend: EngineDecodeBackend::Ort,
-                    ..Default::default()
-                },
-            )?
-            .generate(generation)?;
-            assert_eq!(actual.token_ids, expected.token_ids);
         }
         Ok(())
     }

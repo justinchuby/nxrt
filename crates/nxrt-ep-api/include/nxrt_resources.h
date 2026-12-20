@@ -2,7 +2,12 @@
 #define NXRT_RESOURCES_H
 #include <stddef.h>
 #include <stdint.h>
-#include <onnxruntime_c_api.h>
+
+/* These handles are opaque. Consumers calling through OrtApi include their ABI header explicitly. */
+typedef struct OrtGraph OrtGraph;
+typedef struct OrtKernelContext OrtKernelContext;
+typedef struct OrtMemoryInfo OrtMemoryInfo;
+typedef struct OrtStatus OrtStatus;
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -105,6 +110,80 @@ typedef struct NxrtResourceApi {
   OrtStatus* (*context_input_is_fixed)(const OrtKernelContext*, size_t, uint32_t*);
 
 } NxrtResourceApi;
+
+/* Private Native capability from GetExecutionProviderApi("nxrt.device_submission", 1).
+ * Only an active strict Device Compute may obtain its exact nonzero native
+ * stream. Native retains the invocation State and all bound storage through
+ * Flush or quarantine. The returned handle must not be reused as proof for
+ * another invocation. Ordinary ORT stream lookup is not this capability. */
+typedef struct NxrtDeviceSubmissionApi {
+  uint32_t struct_size;
+  uint32_t version;
+  OrtStatus* (*active_stream)(const OrtKernelContext*, uintptr_t*);
+} NxrtDeviceSubmissionApi;
+
+/* v2 (query the same name with version 2 only) certifies the active retained
+ * slot in its originating compiled plan and on its exact stream. No members
+ * may be reused to certify another call. A zero descriptor is ordinary v1.
+ * The host keeps both banks and the two Compute states until retirement,
+ * and quarantines them together if completion is unknown. */
+typedef struct NxrtDeviceReplaySubmission {
+  uintptr_t stream;
+  uintptr_t plan;
+  uint64_t slot;
+  uint64_t generation;
+} NxrtDeviceReplaySubmission;
+typedef struct NxrtDeviceReplayApi {
+  uint32_t struct_size;
+  uint32_t version;
+  OrtStatus* (*active_slot)(const OrtKernelContext*, NxrtDeviceReplaySubmission*);
+} NxrtDeviceReplayApi;
+
+typedef struct NxrtDeviceReplayStatePair {
+  size_t past;
+  size_t present;
+} NxrtDeviceReplayStatePair;
+
+/* v3 (explicit version 3 lookup) acquires an already-owned scratch slot in
+ * compiled order. Dtype and bytes describe the logical view, not capacity.
+ * The address must not escape the certified replay recording. */
+typedef struct NxrtDeviceReplayIndexSeal {
+  size_t input;
+  int32_t onnx_dtype;
+  int64_t rows;
+} NxrtDeviceReplayIndexSeal;
+typedef struct NxrtDeviceReplayScratchApi {
+  uint32_t struct_size;
+  uint32_t version;
+  OrtStatus* (*allocate)(const OrtKernelContext*, const OrtMemoryInfo*,
+                         size_t slot, int32_t dtype, size_t bytes, void**);
+  /* Optional trailing callback (when present in struct_size). */
+  uint8_t (*verify_index)(const OrtKernelContext*, NxrtDeviceReplayIndexSeal,
+                          uintptr_t address);
+} NxrtDeviceReplayScratchApi;
+typedef struct NxrtDeviceReplayScratchSpec {
+  size_t slot;
+  size_t source_input;
+  int32_t onnx_dtype;
+  size_t trailing_width;
+} NxrtDeviceReplayScratchSpec;
+
+/* An optional export from the compiled plugin image:
+ * uint8_t nxrt_query_retained_device_v3(const OrtNodeComputeInfo*,
+ *                                      const NxrtDeviceReplayStatePair*,
+ *                                      size_t pair_count,
+ *                                      NxrtDeviceReplayScratchSpec* scratch,
+ *                                      size_t* scratch_count,
+ *                                      NxrtDeviceReplayIndexSeal*);
+ * Return 1 only for the exact compiled graph-only plan and complete carry
+ * boundary. scratch_count's input is writable array capacity, its output
+ * is the complete ordered scratch route (at most pair_count entries).
+ * Each scratch dtype and source
+ * input determine physical capacity and runtime logical bytes, optionally
+ * with a nonzero appended row width. A nonzero seal requires validation
+ * of the exact signed Host staging bytes against its row count. No retained allocations or Compute call
+ * may precede this authorization.
+ */
 #ifdef __cplusplus
 }
 #endif

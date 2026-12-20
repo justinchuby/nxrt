@@ -12,9 +12,9 @@ use nxrt_ep_api::routed_experts::ExpertGroupCounts;
 pub mod placement;
 
 /// Environment switch for the route-first mmap MoE path.
-pub const WEIGHT_OFFLOAD_ENV: &str = "ONNX_GENAI_WEIGHT_OFFLOAD";
+pub const WEIGHT_OFFLOAD_ENV: &str = "NXRT_WEIGHT_OFFLOAD";
 /// Optional override for the Resource Governor's owned warm-host cache budget.
-pub const WEIGHT_OFFLOAD_HOST_BYTES_ENV: &str = "ONNX_GENAI_WEIGHT_OFFLOAD_HOST_BYTES";
+pub const WEIGHT_OFFLOAD_HOST_BYTES_ENV: &str = "NXRT_WEIGHT_OFFLOAD_HOST_BYTES";
 /// Opt-out switch for the route-first single-ahead expert prefetch pipeline.
 ///
 /// The pipeline overlaps the next routed expert's host-side dequant/admission
@@ -28,10 +28,10 @@ pub const WEIGHT_OFFLOAD_HOST_BYTES_ENV: &str = "ONNX_GENAI_WEIGHT_OFFLOAD_HOST_
 /// the serial route-first loop, which is byte- and stat-identical to the
 /// pre-prefetch baseline. Set the variable to `0` to force the serial loop
 /// unconditionally (used for A/B benchmarking and as an escape hatch).
-pub const WEIGHT_OFFLOAD_PREFETCH_ENV: &str = "ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH";
+pub const WEIGHT_OFFLOAD_PREFETCH_ENV: &str = "NXRT_WEIGHT_OFFLOAD_PREFETCH";
 
 /// Whether newly created QMoE kernels should pipeline route-first expert
-/// prefetch. Defaults to `true`; `ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH=0` disables.
+/// prefetch. Defaults to `true`; `NXRT_WEIGHT_OFFLOAD_PREFETCH=0` disables.
 pub(crate) fn weight_offload_prefetch_default() -> bool {
     std::env::var_os(WEIGHT_OFFLOAD_PREFETCH_ENV).is_none_or(|value| value != "0")
 }

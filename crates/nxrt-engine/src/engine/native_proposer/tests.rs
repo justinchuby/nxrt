@@ -949,9 +949,6 @@ fn native_engine_default_draft_executes_real_independent_graph_and_commits_exact
     write_graph(&target.model_path, 1)?;
     let mut engine = package_engine(&target, Some(&draft))?;
     let mut plain = package_engine(&target, None)?;
-    assert!(engine._environment.is_none());
-    assert!(engine.draft.is_none());
-    assert!(engine.ort_mtp.is_none());
     assert!(matches!(
         engine.speculative_mode,
         crate::SpeculativeMode::DraftModel

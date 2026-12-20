@@ -139,14 +139,14 @@ fn deepseek_v2_tiny_native_cuda_matches_cpu_under_current_graph_policy() -> anyh
     let cpu_tokens = generate(&mut cpu)?;
     assert_eq!(cpu_tokens, ANCHOR_IDS);
 
-    let graph_policy = std::env::var("ONNX_GENAI_CUDA_GRAPH").ok();
+    let graph_policy = std::env::var("NXRT_CUDA_GRAPH").ok();
     let mut cuda = native_engine(&dir, NativeDecodeDevice::Cuda { index: Some(0) })?;
     let cuda_tokens = generate(&mut cuda)?;
     let stats = cuda
         .native_cuda_debug_stats()
         .expect("native CUDA engine exposes decode diagnostics");
     eprintln!(
-        "DeepSeek-V2 tiny native CUDA tokens: {cuda_tokens:?}; ONNX_GENAI_CUDA_GRAPH={graph_policy:?}; captures={} replays={} fallbacks={} decline={:?}",
+        "DeepSeek-V2 tiny native CUDA tokens: {cuda_tokens:?}; NXRT_CUDA_GRAPH={graph_policy:?}; captures={} replays={} fallbacks={} decline={:?}",
         stats.graph.captures,
         stats.graph.replays,
         stats.graph.fallbacks,

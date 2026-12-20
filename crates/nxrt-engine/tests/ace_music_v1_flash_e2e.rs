@@ -178,3 +178,307 @@ fn ace_music_v1_flash_opset29_looped_transformer_and_streaming_dit_executes_nati
     assert_eq!(audio_shape_32, vec![1, 2, 15 * 16]);
     Ok(())
 }
+
+/// Use the full-weight package written by the Mobius converter with seed 42.
+/// No prepared token arrays, noise files or model-specific session calls.
+#[test]
+#[ignore = "requires a local ACE-Music V1 Flash opset-29 package"]
+fn instrumental_caption_to_wav_from_metadata() -> anyhow::Result<()> {
+    let path = std::env::var_os("NXRT_ACE_PACKAGE").ok_or_else(|| {
+        anyhow::anyhow!("set NXRT_ACE_PACKAGE to the directory containing inference_metadata.yaml")
+    })?;
+    let loading = std::time::Instant::now();
+    let mut engine = Engine::from_dir(Path::new(&path), native_cpu_config())?;
+    eprintln!("load {:?}", loading.elapsed());
+    let mut previous = None;
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        let caption =
+            "Warm jazzy piano, soft brushed drums and a swinging acoustic bass, instrumental";
+        let mut req = GenerateRequest::new(GeneratePrompt::Text(caption.into()));
+        req.options.max_new_tokens = 64;
+        let outputs = engine.run_generation_outputs(req.into())?;
+        let wav =
+            engine.encode_audio_output(&outputs, "audio", nxrt_engine::AudioOutputFormat::Wav)?;
+        let elapsed = start.elapsed();
+        let diagnostic = engine.workflow_performance_diagnostic();
+        eprintln!("render {elapsed:?} {:?}", diagnostic.last_stage_elapsed_ns);
+        let codes = outputs
+            .aggregate("tokens")
+            .or_else(|| outputs.rows("tokens").first().map(|(_, v)| *v))
+            .expect("music tokens")
+            .to_vec_i64()?;
+        assert_eq!(codes.len(), 64);
+        assert!(codes.iter().all(|id| (248077..=280844).contains(id)));
+        assert_eq!(engine.component_invocations()["token_policy"], 64);
+        assert_eq!((wav.sample_rate_hz, wav.channels), (48000, 2));
+        assert_eq!(&wav.bytes[..4], b"RIFF");
+        assert_eq!(wav.bytes.len(), 44 + 64 * 1920 * 4);
+        let pcm = outputs
+            .aggregate("audio")
+            .expect("stereo samples")
+            .to_vec_f32()?;
+        assert!(pcm.iter().all(|x| x.is_finite()));
+        assert!(pcm.iter().any(|x| x.abs() > 0.001));
+        if let Some(expected) = &previous {
+            assert_eq!(&codes, expected);
+        }
+        previous = Some(codes);
+    }
+    Ok(())
+}
+
+/// The split schedule releases the LM before allocating the audio decoder.
+/// Bind the returned tensor directly. The renderer derives duration from it.
+#[test]
+#[ignore = "requires NXRT_ACE_PACKAGE with the multi-variant ACE-Music export"]
+fn music_variants_preserve_code_rows_and_pcm() -> anyhow::Result<()> {
+    let dir = std::env::var_os("NXRT_ACE_PACKAGE").ok_or_else(|| {
+        anyhow::anyhow!("set NXRT_ACE_PACKAGE to the exported directory containing manifest.json")
+    })?;
+    let open = |variant: Option<&str>| {
+        Engine::from_dir(
+            Path::new(&dir),
+            EngineConfig {
+                package_variant: variant.map(String::from),
+                ..native_cpu_config()
+            },
+        )
+    };
+    let request = |frames| {
+        let mut request = GenerateRequest::new(GeneratePrompt::Text("Warm piano trio".into()));
+        request.options.max_new_tokens = frames;
+        PipelineGenerateRequest::new(request)
+    };
+    let frames = 64;
+    let expected = {
+        let mut default = open(None)?;
+        let outputs = default.run_generation_outputs(request(frames))?;
+        let pcm = outputs["audio"].to_vec_f32()?;
+        let codes = default
+            .run_named_generation_outputs("codes", request(frames))?
+            .into_tensors()
+            .remove("music_codes")
+            .expect("resident music codes");
+        assert_eq!(codes.shape(), [1, frames as i64]);
+        let shared = Value::into_alias_with_shape(codes, &[1, frames as i64])?;
+        for _ in 0..2 {
+            let row = shared.try_alias_clone().expect("shared code storage")?;
+            assert_eq!(row.data_ptr_addr()?, shared.data_ptr_addr()?);
+            let cached = default.run_named_generation_outputs(
+                "render",
+                request(1).with_input("music_codes", row),
+            )?;
+            assert!(cached["audio"].to_vec_f32()? == pcm);
+        }
+        pcm
+    };
+    let codes = {
+        let mut lm = open(Some("codes"))?;
+        let codes = lm
+            .run_generation_outputs(request(frames))?
+            .into_tensors()
+            .remove("music_codes")
+            .expect("missing code row");
+        assert_eq!(codes.shape(), [1, frames as i64]);
+        assert!(codes.to_vec_i64()?.iter().all(|id| (0..32768).contains(id)));
+        assert!(!lm.component_invocations().contains_key("dit_step"));
+        codes
+    };
+    {
+        let mut renderer = open(Some("render"))?;
+        let outputs =
+            renderer.run_generation_outputs(request(1).with_input("music_codes", codes))?;
+        assert!(!renderer.component_invocations().contains_key("lm_prelude"));
+        assert!(outputs["audio"].to_vec_f32()? == expected);
+    }
+    let mut stream = open(Some("stream"))?;
+    let outputs = stream.run_generation_outputs(request(frames))?;
+    assert!(outputs["audio"].to_vec_f32()? == expected);
+    Ok(())
+}
+
+#[test]
+fn resident_window_pipeline_matches_serial_render_and_resets() -> anyhow::Result<()> {
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    for file in std::fs::read_dir(fixture("ace_music_audio"))? {
+        let file = file?;
+        std::fs::copy(file.path(), dir.path().join(file.file_name()))?;
+    }
+    let path = dir.path().join("inference_metadata.json");
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let pipeline = &mut doc["pipeline"];
+    let mut render = pipeline["additional_workflows"]["render_audio"].clone();
+    render["inputs"]["extent"] = json!({"role":{"kind":"opaque"},"source":{"kind":"application","name":"extent"},"contract":{"dtype":"int64","shape":[1]}});
+    let mut stream = render.clone();
+    stream["outputs"]["audio"]["media"]["delivery"] = json!("streaming");
+    stream["manifest"] = json!({"window_edges":[
+        {"cell":"codes","first":768,"stride":512,"hold_back":16,"inputs":["plan.windows","package.run","package.solver_evaluations","plan.initial","text.prompt","text.lyrics","noise"]},
+        {"cell":"song","first":128,"stride":96,"hold_back":0,"inputs":["plan.chunks","package.run"]}
+    ]});
+    // Expose one new row of the pre-filled fixture per producer iteration.
+    stream["state"]["codes"] = json!({"contract":{"dtype":"int64","shape":["frames"]},"scope":"invocation","initializer":"music_codes","recurrence":{"kind":"invariant"}});
+    stream["steps"][3]["steps"][0]["inputs"]["codes"] = json!("codes");
+    stream["steps"].as_array_mut().unwrap().insert(3,json!({
+        "kind":"loop","continue_when":"package.run","max_iterations":"extent",
+        "carried":[{"cell":"codes","next":"music_codes"}],"steps":[{"kind":"invoke","component":"lyrics_encoder","inputs":{"input_ids":"lyric_ids"},"outputs":{"hidden":"tick"}}]
+    }));
+    render["components"] = pipeline["workflow"]["components"].take();
+    render["manifest"] = json!({"streaming_program":"incremental"});
+    pipeline["workflow"] = render;
+    pipeline["additional_workflows"] = json!({"incremental":stream});
+    std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+    let mut engine = Engine::from_dir(dir.path(), native_cpu_config())?;
+    for n in [1281, 7, 769] {
+        let codes: Vec<i64> = (0..n).map(|i| i / 512 + 1).collect();
+        let mut run = |name, extent| -> anyhow::Result<Vec<f32>> {
+            let req = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(
+                vec![],
+            )))
+            .with_input("extent", Value::from_slice_i64(&[extent], &[1])?)
+            .with_input("prompt_ids", Value::from_slice_i64(&[1, 2], &[1, 2])?)
+            .with_input("lyric_ids", Value::from_slice_i64(&[3], &[1, 1])?)
+            .with_input("music_codes", Value::from_slice_i64(&codes, &[n])?)
+            .with_input(
+                "noise",
+                Value::from_slice_f32(&vec![0.; n as usize * 128], &[n, 128])?,
+            );
+            Ok(engine
+                .run_named_pipeline_outputs(name, req)?
+                .aggregate("audio")
+                .unwrap()
+                .to_vec_f32()?)
+        };
+        let expected = run(None, n)?;
+        if n == 7 {
+            let error = run(Some("incremental"), n - 1).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("must have 6 rows"),
+                "{error:#}"
+            );
+        }
+        assert_eq!(expected.len(), 4 * n as usize);
+        assert_eq!(run(Some("incremental"), n)?, expected);
+        assert!(engine.native_component_run_count().unwrap() > n as u64);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires NXRT_ACE_PACKAGE with resumable music codes"]
+fn music_code_checkpoint_resumes_and_forks_at_the_committed_token() -> anyhow::Result<()> {
+    let dir = std::env::var_os("NXRT_ACE_PACKAGE").unwrap();
+    let mut engine = Engine::from_dir(
+        Path::new(&dir),
+        EngineConfig {
+            package_variant: Some("continue_codes".into()),
+            ..native_cpu_config()
+        },
+    )?;
+    let caption = "Warm piano trio";
+    let run = |engine: &mut Engine,
+               session: &str,
+               text: &str,
+               total: i64,
+               steps: usize,
+               offset: i64|
+     -> anyhow::Result<Vec<i64>> {
+        let mut request = GenerateRequest::new(GeneratePrompt::Text(text.into()));
+        request.options.max_new_tokens = steps;
+        let input = PipelineGenerateRequest::new(request)
+            .with_session_id(session)
+            .with_input("total_frames", Value::from_slice_i64(&[total], &[1])?)
+            .with_input("draw_offset", Value::from_slice_i64(&[offset], &[1])?);
+        let result = engine.run_generation_outputs(input)?;
+        let generated = engine.component_invocations()["lm_prelude"];
+        assert_eq!(generated, steps.min(total as usize) as u64);
+        Ok(result["music_codes"].to_vec_i64()?)
+    };
+    let total = 32;
+    let reference = run(&mut engine, "full", caption, total, 36, 0)?;
+    let prefix = run(&mut engine, "original", caption, total, 12, 0)?;
+    assert_eq!(prefix, &reference[..12]);
+    let checkpoint = engine.checkpoint_workflow_session("original")?;
+    for (text, frames) in [("Cool piano trio", total), (caption, total + 1)] {
+        let err = run(&mut engine, "original", text, frames, 1, 0).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed since this session began"),
+            "{err:#}"
+        );
+    }
+    let resumed = run(&mut engine, "original", caption, total, 20, 0)?;
+    assert_eq!(resumed, reference);
+    engine.restore_workflow_session_checkpoint("fork", &checkpoint)?;
+    let branch = run(&mut engine, "fork", caption, total, 20, 7)?;
+    assert_eq!(&branch[..12], prefix);
+    assert_ne!(branch, reference);
+    engine.restore_workflow_session_checkpoint("original", &checkpoint)?;
+    assert_eq!(
+        run(&mut engine, "original", caption, total, 20, 0)?,
+        reference
+    );
+    Ok(())
+}
+
+#[test]
+fn checkpoint_binds_original_workflow_inputs() -> anyhow::Result<()> {
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    for file in std::fs::read_dir(fixture("ace_music_audio"))? {
+        let file = file?;
+        std::fs::copy(file.path(), dir.path().join(file.file_name()))?;
+    }
+    let path = dir.path().join("inference_metadata.json");
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let pipeline = &mut doc["pipeline"];
+    let literals = pipeline["additional_workflows"].take()["render_audio"]["inputs"].take();
+    let root = &mut pipeline["workflow"];
+    root["inputs"]["run"] = literals["package.run"].clone();
+    root["inputs"]["limit"] = literals["package.solver_evaluations"].clone();
+    root["inputs"]["limit"]["default"] = json!(1);
+    root["state"] = json!({"key":{
+        "scope":"session","contract":root["inputs"]["prompt_ids"]["contract"],
+        "initializer":"prompt_ids","recurrence":{"kind":"invariant"}
+    }});
+    let steps = root["steps"].take();
+    root["steps"] = json!([{"kind":"loop","continue_when":"run","max_iterations":"limit",
+        "carried":[{"cell":"key","next":"prompt_ids"}],"steps":steps}]);
+    pipeline["additional_workflows"] = json!({});
+    let mut open = |cell: &str| -> anyhow::Result<Engine> {
+        doc["pipeline"]["workflow"]["manifest"] = json!({"session_input_cells":[cell]});
+        std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+        Engine::from_dir(dir.path(), native_cpu_config())
+    };
+
+    let err = open("unknown").err().unwrap();
+    assert!(
+        format!("{err:#}").contains("session_input_cells"),
+        "{err:#}"
+    );
+    let mut engine = open("key")?;
+    let run = |engine: &mut Engine, session: &str, id: i64| -> anyhow::Result<()> {
+        let req =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_session_id(session)
+                .with_input("prompt_ids", Value::from_slice_i64(&[1, id], &[1, 2])?);
+        engine.run_named_pipeline_outputs(None, req)?;
+        Ok(())
+    };
+    run(&mut engine, "a", 2)?;
+    let checkpoint = engine.checkpoint_workflow_session("a")?;
+    engine.restore_workflow_session_checkpoint("b", &checkpoint)?;
+    for session in ["a", "b"] {
+        let err = run(&mut engine, session, 3).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed since this session began"),
+            "{err:#}"
+        );
+        run(&mut engine, session, 2)?;
+    }
+    let err = open("key")?
+        .restore_workflow_session_checkpoint("a", &checkpoint)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("different plan"), "{err:#}");
+    Ok(())
+}

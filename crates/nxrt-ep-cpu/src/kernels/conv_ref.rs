@@ -2554,6 +2554,7 @@ mod tests {
             parity_check(
                 &[1, ic, h, w],
                 &[oc, ic, 1, 1],
+                None,
                 &[1, 1],
                 &[1, 1],
                 &[0, 0, 0, 0],
@@ -2566,86 +2567,12 @@ mod tests {
     fn parity_check(
         x_shape: &[usize],
         w_shape: &[usize],
+        group_attr: Option<usize>,
         strides: &[usize],
         dilations: &[usize],
         pads: &[usize],
     ) {
-        let x_count: usize = x_shape.iter().product();
-        let w_count: usize = w_shape.iter().product();
-        let x: Vec<f32> = (0..x_count)
-            .map(|i| ((i.wrapping_mul(37) % 257) as f32 - 128.0) / 128.0)
-            .collect();
-        let w: Vec<f32> = (0..w_count)
-            .map(|i| ((i.wrapping_mul(53) % 131) as f32 - 65.0) / 65.0)
-            .collect();
-        let bias: Vec<f32> = (0..w_shape[0])
-            .map(|i| (i as f32 - w_shape[0] as f32 / 2.0) * 0.1)
-            .collect();
-        let spatial_rank = x_shape.len() - 2;
-        let mut output_shape = vec![x_shape[0], w_shape[0]];
-        for axis in 0..spatial_rank {
-            let effective = dilations[axis] * (w_shape[2 + axis] - 1) + 1;
-            let padded = x_shape[2 + axis] + pads[axis] + pads[axis + spatial_rank];
-            let out_dim = if padded >= effective {
-                (padded - effective) / strides[axis] + 1
-            } else {
-                0
-            };
-            output_shape.push(out_dim);
-        }
-        let reference = super::scalar_ref_execute(
-            &x,
-            &w,
-            Some(&bias),
-            x_shape,
-            w_shape,
-            &output_shape,
-            1,
-            strides,
-            dilations,
-            pads,
-            false,
-        );
-        let mut attrs: Vec<(&str, Attribute)> = vec![];
-        if strides.iter().any(|&s| s != 1) {
-            attrs.push((
-                "strides",
-                Attribute::Ints(strides.iter().map(|&s| s as i64).collect()),
-            ));
-        }
-        if dilations.iter().any(|&d| d != 1) {
-            attrs.push((
-                "dilations",
-                Attribute::Ints(dilations.iter().map(|&d| d as i64).collect()),
-            ));
-        }
-        if pads.iter().any(|&p| p != 0) {
-            attrs.push((
-                "pads",
-                Attribute::Ints(pads.iter().map(|&p| p as i64).collect()),
-            ));
-        }
-        let tiered = run(x_shape, &x, w_shape, &w, Some(&bias), &output_shape, &attrs);
-        assert_eq!(reference.len(), tiered.len());
-        let max_diff = reference
-            .iter()
-            .zip(tiered.iter())
-            .map(|(r, t)| (r - t).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            max_diff < 1e-4,
-            "parity: max_diff={max_diff} (x={x_shape:?}, w={w_shape:?})"
-        );
-    }
-
-    fn parity_check_grouped(
-        x_shape: &[usize],
-        w_shape: &[usize],
-        group: usize,
-        strides: &[usize],
-        dilations: &[usize],
-        pads: &[usize],
-    ) {
+        let group = group_attr.unwrap_or(1);
         let x_count: usize = x_shape.iter().product();
         let w_count: usize = w_shape.iter().product();
         let x: Vec<f32> = (0..x_count)
@@ -2682,320 +2609,8 @@ mod tests {
             pads,
             false,
         );
-        let mut attrs: Vec<(&str, Attribute)> = vec![("group", Attribute::Int(group as i64))];
-        if strides.iter().any(|&s| s != 1) {
-            attrs.push((
-                "strides",
-                Attribute::Ints(strides.iter().map(|&s| s as i64).collect()),
-            ));
-        }
-        if dilations.iter().any(|&d| d != 1) {
-            attrs.push((
-                "dilations",
-                Attribute::Ints(dilations.iter().map(|&d| d as i64).collect()),
-            ));
-        }
-        if pads.iter().any(|&p| p != 0) {
-            attrs.push((
-                "pads",
-                Attribute::Ints(pads.iter().map(|&p| p as i64).collect()),
-            ));
-        }
-        let tiered = run(x_shape, &x, w_shape, &w, Some(&bias), &output_shape, &attrs);
-        assert_eq!(reference.len(), tiered.len());
-        let max_diff = reference
-            .iter()
-            .zip(tiered.iter())
-            .map(|(r, t)| (r - t).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            max_diff < 1e-4,
-            "grouped parity: max_diff={max_diff} (x={x_shape:?}, w={w_shape:?}, group={group})"
-        );
-    }
-
-    #[test]
-    fn conv_parity_3x3_stride1_pad1() {
-        parity_check(
-            &[1, 64, 56, 56],
-            &[64, 64, 3, 3],
-            &[1, 1],
-            &[1, 1],
-            &[1, 1, 1, 1],
-        );
-    }
-
-    #[test]
-    fn conv_parity_3x3_stride2() {
-        parity_check(
-            &[1, 64, 56, 56],
-            &[128, 64, 3, 3],
-            &[2, 2],
-            &[1, 1],
-            &[1, 1, 1, 1],
-        );
-    }
-
-    #[test]
-    fn conv_parity_1x1_pointwise() {
-        parity_check(
-            &[1, 64, 56, 56],
-            &[256, 64, 1, 1],
-            &[1, 1],
-            &[1, 1],
-            &[0, 0, 0, 0],
-        );
-    }
-
-    #[test]
-    fn conv_parity_dilated() {
-        parity_check(
-            &[1, 32, 28, 28],
-            &[32, 32, 3, 3],
-            &[1, 1],
-            &[2, 2],
-            &[2, 2, 2, 2],
-        );
-    }
-
-    #[test]
-    fn conv_parity_asymmetric_padding() {
-        parity_check(
-            &[1, 16, 7, 7],
-            &[32, 16, 3, 3],
-            &[2, 2],
-            &[1, 1],
-            &[1, 1, 0, 0],
-        );
-    }
-
-    #[test]
-    fn conv_parity_non_multiple_channels() {
-        parity_check(
-            &[1, 13, 11, 11],
-            &[17, 13, 3, 3],
-            &[1, 1],
-            &[1, 1],
-            &[1, 1, 1, 1],
-        );
-    }
-
-    // ─── Depthwise / grouped conv parity tests ──────────────────────────
-
-    #[test]
-    fn conv_parity_depthwise_3x3_stride1() {
-        // True depthwise: groups == in_channels == out_channels
-        parity_check_grouped(
-            &[1, 32, 28, 28],
-            &[32, 1, 3, 3],
-            32,
-            &[1, 1],
-            &[1, 1],
-            &[1, 1, 1, 1],
-        );
-    }
-
-    #[test]
-    fn conv_parity_depthwise_3x3_stride2() {
-        parity_check_grouped(
-            &[1, 64, 56, 56],
-            &[64, 1, 3, 3],
-            64,
-            &[2, 2],
-            &[1, 1],
-            &[1, 1, 1, 1],
-        );
-    }
-
-    #[test]
-    fn conv_parity_depthwise_asymmetric_padding() {
-        parity_check_grouped(
-            &[1, 32, 7, 7],
-            &[32, 1, 3, 3],
-            32,
-            &[2, 2],
-            &[1, 1],
-            &[1, 1, 0, 0],
-        );
-    }
-
-    #[test]
-    fn conv_parity_depthwise_non_vector_width_channels() {
-        // 13 channels — not a multiple of any SIMD vector width
-        parity_check_grouped(
-            &[1, 13, 14, 14],
-            &[13, 1, 3, 3],
-            13,
-            &[1, 1],
-            &[1, 1],
-            &[1, 1, 1, 1],
-        );
-    }
-
-    #[test]
-    fn conv_parity_depthwise_dilation() {
-        parity_check_grouped(
-            &[1, 32, 28, 28],
-            &[32, 1, 3, 3],
-            32,
-            &[1, 1],
-            &[2, 2],
-            &[2, 2, 2, 2],
-        );
-    }
-
-    #[test]
-    fn conv_parity_grouped_not_depthwise() {
-        // groups < in_channels (grouped but not depthwise): groups=4, in=16, out=32
-        parity_check_grouped(
-            &[1, 16, 14, 14],
-            &[32, 4, 3, 3],
-            4,
-            &[1, 1],
-            &[1, 1],
-            &[1, 1, 1, 1],
-        );
-    }
-
-    #[test]
-    fn conv_parity_depthwise_channel_multiplier() {
-        // Channel multiplier: groups=16, in=16, out=32 (multiplier=2)
-        parity_check_grouped(
-            &[1, 16, 14, 14],
-            &[32, 1, 3, 3],
-            16,
-            &[1, 1],
-            &[1, 1],
-            &[1, 1, 1, 1],
-        );
-    }
-
-    #[test]
-    fn conv_parity_depthwise_5x5_mobilenet_style() {
-        // EfficientNet uses 5x5 depthwise
-        parity_check_grouped(
-            &[1, 48, 28, 28],
-            &[48, 1, 5, 5],
-            48,
-            &[1, 1],
-            &[1, 1],
-            &[2, 2, 2, 2],
-        );
-    }
-
-    #[test]
-    fn conv_parity_depthwise_1pixel_spatial() {
-        // 1-pixel spatial dim — edge case for NEON tail handling
-        parity_check_grouped(
-            &[1, 8, 1, 1],
-            &[8, 1, 1, 1],
-            8,
-            &[1, 1],
-            &[1, 1],
-            &[0, 0, 0, 0],
-        );
-    }
-
-    #[test]
-    fn conv_parity_depthwise_3x3_stride1_single_channel() {
-        // Single channel — minimum case for depthwise
-        parity_check_grouped(
-            &[1, 1, 7, 7],
-            &[1, 1, 3, 3],
-            1,
-            &[1, 1],
-            &[1, 1],
-            &[1, 1, 1, 1],
-        );
-    }
-
-    #[test]
-    fn conv_parity_depthwise_3x3_stride1_odd_channels() {
-        // 7 channels — not a multiple of 4 (NEON vector width)
-        parity_check_grouped(
-            &[1, 7, 11, 11],
-            &[7, 1, 3, 3],
-            7,
-            &[1, 1],
-            &[1, 1],
-            &[1, 1, 1, 1],
-        );
-    }
-
-    #[test]
-    fn conv_parity_depthwise_3x3_stride2_narrow() {
-        // 3-pixel width input with stride 2 — boundary case
-        parity_check_grouped(
-            &[1, 16, 3, 3],
-            &[16, 1, 3, 3],
-            16,
-            &[2, 2],
-            &[1, 1],
-            &[1, 1, 1, 1],
-        );
-    }
-
-    #[test]
-    fn conv_parity_depthwise_batch2() {
-        // Multi-batch
-        parity_check_grouped(
-            &[2, 32, 14, 14],
-            &[32, 1, 3, 3],
-            32,
-            &[1, 1],
-            &[1, 1],
-            &[1, 1, 1, 1],
-        );
-    }
-
-    // ─── Rank-3 (1D) Conv parity tests ─────────────────────────────────
-    // The rank-3→rank-4 promotion is brand-new surface; a dimension-indexing
-    // bug there yields plausible output, not a crash.
-
-    fn parity_check_1d(
-        x_shape: &[usize],
-        w_shape: &[usize],
-        group: usize,
-        strides: &[usize],
-        dilations: &[usize],
-        pads: &[usize],
-    ) {
-        assert_eq!(x_shape.len(), 3);
-        assert_eq!(w_shape.len(), 3);
-        let x_count: usize = x_shape.iter().product();
-        let w_count: usize = w_shape.iter().product();
-        let x: Vec<f32> = (0..x_count)
-            .map(|i| ((i.wrapping_mul(37) % 257) as f32 - 128.0) / 128.0)
-            .collect();
-        let w: Vec<f32> = (0..w_count)
-            .map(|i| ((i.wrapping_mul(53) % 131) as f32 - 65.0) / 65.0)
-            .collect();
-        let bias: Vec<f32> = (0..w_shape[0])
-            .map(|i| (i as f32 - w_shape[0] as f32 / 2.0) * 0.1)
-            .collect();
-        let effective = dilations[0] * (w_shape[2] - 1) + 1;
-        let padded = x_shape[2] + pads[0] + pads[1];
-        let out_w = if padded >= effective {
-            (padded - effective) / strides[0] + 1
-        } else {
-            0
-        };
-        let output_shape = vec![x_shape[0], w_shape[0], out_w];
-        let reference = super::scalar_ref_execute(
-            &x,
-            &w,
-            Some(&bias),
-            x_shape,
-            w_shape,
-            &output_shape,
-            group,
-            strides,
-            dilations,
-            pads,
-            false,
-        );
-        let mut attrs: Vec<(&str, Attribute)> = vec![];
-        if group > 1 {
+        let mut attrs = Vec::new();
+        if let Some(group) = group_attr {
             attrs.push(("group", Attribute::Int(group as i64)));
         }
         if strides.iter().any(|&s| s != 1) {
@@ -3025,38 +2640,213 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(
             max_diff < 1e-4,
-            "rank-3 parity: max_diff={max_diff} (x={x_shape:?}, w={w_shape:?}, group={group})"
+            "parity: max_diff={max_diff} (x={x_shape:?}, w={w_shape:?}, group={group_attr:?}, strides={strides:?}, dilations={dilations:?}, pads={pads:?})"
         );
     }
 
     #[test]
-    fn conv_parity_rank3_group1_stride1() {
-        // Whisper-style: 80 mel channels, kernel 3, stride 1
-        parity_check_1d(&[1, 80, 3000], &[512, 80, 3], 1, &[1], &[1], &[1, 1]);
+    fn conv_parity_dense() {
+        for (x, w, group, strides, dilations, pads) in [
+            // 3x3 stride1 pad1
+            (
+                [1, 64, 56, 56],
+                [64, 64, 3, 3],
+                None,
+                [1, 1],
+                [1, 1],
+                [1, 1, 1, 1],
+            ),
+            // 3x3 stride2
+            (
+                [1, 64, 56, 56],
+                [128, 64, 3, 3],
+                None,
+                [2, 2],
+                [1, 1],
+                [1, 1, 1, 1],
+            ),
+            // 1x1 pointwise
+            (
+                [1, 64, 56, 56],
+                [256, 64, 1, 1],
+                None,
+                [1, 1],
+                [1, 1],
+                [0, 0, 0, 0],
+            ),
+            // dilated
+            (
+                [1, 32, 28, 28],
+                [32, 32, 3, 3],
+                None,
+                [1, 1],
+                [2, 2],
+                [2, 2, 2, 2],
+            ),
+            // asymmetric padding
+            (
+                [1, 16, 7, 7],
+                [32, 16, 3, 3],
+                None,
+                [2, 2],
+                [1, 1],
+                [1, 1, 0, 0],
+            ),
+            // non multiple channels
+            (
+                [1, 13, 11, 11],
+                [17, 13, 3, 3],
+                None,
+                [1, 1],
+                [1, 1],
+                [1, 1, 1, 1],
+            ),
+        ] {
+            parity_check(&x, &w, group, &strides, &dilations, &pads);
+        }
     }
 
     #[test]
-    fn conv_parity_rank3_group1_stride2() {
-        // Whisper first conv: stride 2, pad 1
-        parity_check_1d(&[1, 80, 3000], &[512, 80, 3], 1, &[2], &[1], &[1, 1]);
+    fn conv_parity_grouped_and_depthwise() {
+        for (x, w, group, strides, dilations, pads) in [
+            // depthwise 3x3 stride1
+            (
+                [1, 32, 28, 28],
+                [32, 1, 3, 3],
+                Some(32),
+                [1, 1],
+                [1, 1],
+                [1, 1, 1, 1],
+            ),
+            // depthwise 3x3 stride2
+            (
+                [1, 64, 56, 56],
+                [64, 1, 3, 3],
+                Some(64),
+                [2, 2],
+                [1, 1],
+                [1, 1, 1, 1],
+            ),
+            // depthwise asymmetric padding
+            (
+                [1, 32, 7, 7],
+                [32, 1, 3, 3],
+                Some(32),
+                [2, 2],
+                [1, 1],
+                [1, 1, 0, 0],
+            ),
+            // depthwise non vector width channels
+            (
+                [1, 13, 14, 14],
+                [13, 1, 3, 3],
+                Some(13),
+                [1, 1],
+                [1, 1],
+                [1, 1, 1, 1],
+            ),
+            // depthwise dilation
+            (
+                [1, 32, 28, 28],
+                [32, 1, 3, 3],
+                Some(32),
+                [1, 1],
+                [2, 2],
+                [2, 2, 2, 2],
+            ),
+            // grouped not depthwise
+            (
+                [1, 16, 14, 14],
+                [32, 4, 3, 3],
+                Some(4),
+                [1, 1],
+                [1, 1],
+                [1, 1, 1, 1],
+            ),
+            // depthwise channel multiplier
+            (
+                [1, 16, 14, 14],
+                [32, 1, 3, 3],
+                Some(16),
+                [1, 1],
+                [1, 1],
+                [1, 1, 1, 1],
+            ),
+            // depthwise 5x5 mobilenet style
+            (
+                [1, 48, 28, 28],
+                [48, 1, 5, 5],
+                Some(48),
+                [1, 1],
+                [1, 1],
+                [2, 2, 2, 2],
+            ),
+            // depthwise 1pixel spatial
+            (
+                [1, 8, 1, 1],
+                [8, 1, 1, 1],
+                Some(8),
+                [1, 1],
+                [1, 1],
+                [0, 0, 0, 0],
+            ),
+            // depthwise 3x3 stride1 single channel
+            (
+                [1, 1, 7, 7],
+                [1, 1, 3, 3],
+                Some(1),
+                [1, 1],
+                [1, 1],
+                [1, 1, 1, 1],
+            ),
+            // depthwise 3x3 stride1 odd channels
+            (
+                [1, 7, 11, 11],
+                [7, 1, 3, 3],
+                Some(7),
+                [1, 1],
+                [1, 1],
+                [1, 1, 1, 1],
+            ),
+            // depthwise 3x3 stride2 narrow
+            (
+                [1, 16, 3, 3],
+                [16, 1, 3, 3],
+                Some(16),
+                [2, 2],
+                [1, 1],
+                [1, 1, 1, 1],
+            ),
+            // depthwise batch2
+            (
+                [2, 32, 14, 14],
+                [32, 1, 3, 3],
+                Some(32),
+                [1, 1],
+                [1, 1],
+                [1, 1, 1, 1],
+            ),
+        ] {
+            parity_check(&x, &w, group, &strides, &dilations, &pads);
+        }
     }
 
     #[test]
-    fn conv_parity_rank3_depthwise() {
-        // 1D depthwise: groups == in_channels
-        parity_check_1d(&[1, 32, 64], &[32, 1, 3], 32, &[1], &[1], &[1, 1]);
-    }
-
-    #[test]
-    fn conv_parity_rank3_grouped() {
-        // 1D grouped: groups=4, ic=16, oc=32
-        parity_check_1d(&[1, 16, 32], &[32, 4, 3], 4, &[1], &[1], &[1, 1]);
-    }
-
-    #[test]
-    fn conv_parity_rank3_dilated() {
-        // 1D dilated, no groups
-        parity_check_1d(&[1, 16, 64], &[32, 16, 3], 1, &[1], &[2], &[2, 2]);
+    fn conv_parity_rank3() {
+        for (x, w, group, strides, dilations, pads) in [
+            // rank3 group1 stride1
+            ([1, 80, 3000], [512, 80, 3], None, [1], [1], [1, 1]),
+            // rank3 group1 stride2
+            ([1, 80, 3000], [512, 80, 3], None, [2], [1], [1, 1]),
+            // rank3 depthwise
+            ([1, 32, 64], [32, 1, 3], Some(32), [1], [1], [1, 1]),
+            // rank3 grouped
+            ([1, 16, 32], [32, 4, 3], Some(4), [1], [1], [1, 1]),
+            // rank3 dilated
+            ([1, 16, 64], [32, 16, 3], None, [1], [2], [2, 2]),
+        ] {
+            parity_check(&x, &w, group, &strides, &dilations, &pads);
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]

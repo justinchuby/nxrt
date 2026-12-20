@@ -6,17 +6,18 @@ use std::sync::{Arc, Mutex};
 use nxrt_ep_amdgpu::AmdGpuExecutionProvider;
 use nxrt_ep_api::ExecutionProvider;
 use nxrt_ep_api::abi::GovernedDeviceV1;
-use nxrt_ep_api::abi::amdgpu_plugin::{AMDGPU_ORDINAL_OPTION, AMDGPU_PROVIDER_NAME};
 use nxrt_ep_api::abi::extensions::{
     CAP_CREATE_CONFIGURED_FACTORY_V1, CAP_RETAIN_MODEL_FUNCTION_V1, NxrtEpExtensionsV1,
     respond_extensions_v1,
 };
 use nxrt_ep_plugin::device::DeviceSupport;
 use nxrt_ep_plugin::factory::{self, ExportedFactory};
-use nxrt_ep_plugin::nxrt_ort_sys as ort;
+use nxrt_ep_plugin::nxrt_api as ort;
 
 // The shared outbound adapter caches the host API for the life of the image.
 static BOUND_HOST: Mutex<Option<usize>> = Mutex::new(None);
+const AMDGPU_PROVIDER_NAME: &str = "amdgpu_ep";
+const AMDGPU_ORDINAL_OPTION: &str = "amdgpu.device_ordinal";
 const MASKED_FLASH_GRAPH: &[u8] = b"amdgpu.masked_flash_graph";
 
 unsafe fn query_api(api_base: *const ort::OrtApiBase, version: u32) -> *const ort::OrtApi {
@@ -44,7 +45,7 @@ unsafe fn create_factory(
     api_base: *const ort::OrtApiBase,
     out: *mut *mut ort::OrtEpFactory,
     ordinal: u32,
-    masked_flash_graph: bool,
+    masked_flash_graph: Option<bool>,
 ) -> *mut ort::OrtStatus {
     let api = unsafe { query_api(api_base, ort::ORT_API_VERSION) };
     if api.is_null() {
@@ -73,11 +74,11 @@ unsafe fn create_factory(
         Ok(provider) => provider,
         Err(error) => return unsafe { status(api_base, &error.to_string()) },
     };
-    let provider = if masked_flash_graph {
+    let provider = if let Some(aggregate) = masked_flash_graph {
         // SAFETY: Only the explicitly selected Native configured Device
         // factory may request this profile; its host owns the bindings and
         // quarantines them on unconfirmed completion.
-        unsafe { provider.with_masked_flash_graph() }
+        unsafe { provider.with_masked_flash_graph(aggregate) }
     } else {
         provider
     };
@@ -136,7 +137,7 @@ pub unsafe extern "C" fn CreateEpFactories(
             );
         }
         *out = ptr::null_mut();
-        let result = create_factory(api_base, out, 0, false);
+        let result = create_factory(api_base, out, 0, None);
         if result.is_null() && !(*out).is_null() {
             *count = 1;
         }
@@ -181,11 +182,11 @@ unsafe extern "C" fn create_configured(
             );
         }
         let mut ordinal = None;
-        let mut masked_flash_graph = false;
+        let mut masked_flash_graph = None;
         if count > 2 || (count != 0 && (keys.is_null() || values.is_null())) {
             return status(
                 api_base,
-                "AMD GPU configured factory accepts amdgpu.device_ordinal and amdgpu.masked_flash_graph=1",
+                "AMD GPU configured factory accepts amdgpu.device_ordinal and amdgpu.masked_flash_graph=1 or aggregate",
             );
         }
         for i in 0..count {
@@ -210,15 +211,22 @@ unsafe extern "C" fn create_configured(
                     };
                     ordinal = Some(n);
                 }
-                MASKED_FLASH_GRAPH
-                    if !masked_flash_graph && CStr::from_ptr(value).to_bytes() == b"1" =>
-                {
-                    masked_flash_graph = true;
+                MASKED_FLASH_GRAPH if masked_flash_graph.is_none() => {
+                    match CStr::from_ptr(value).to_bytes() {
+                        b"1" => masked_flash_graph = Some(false),
+                        b"aggregate" => masked_flash_graph = Some(true),
+                        _ => {
+                            return status(
+                                api_base,
+                                "amdgpu.masked_flash_graph requires 1 for region graphs or aggregate for a shared-mask partition",
+                            );
+                        }
+                    }
                 }
                 _ => {
                     return status(
                         api_base,
-                        "AMD GPU configured factory accepts amdgpu.device_ordinal and amdgpu.masked_flash_graph=1 once each",
+                        "AMD GPU configured factory accepts amdgpu.device_ordinal and amdgpu.masked_flash_graph (1 or aggregate) once each",
                     );
                 }
             }

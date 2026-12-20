@@ -60,7 +60,7 @@ node { op_type: "MatMul" input: {{ input | tojson }} input: {{ ('transpose.' ~ s
 node { op_type: "Add" input: {{ (output ~ '.unbiased') | tojson }} input: {{ wref(stem ~ '.bias') }} output: {{ output | tojson }} }
 {% endif %}
 {%- endmacro %}
-ir_version: 11
+ir_version: {{ onnx_ir_version }}
 opset_import { version: 29 }
 producer_name: "nxrt GGUF graph recipes"
 graph {

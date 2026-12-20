@@ -98,10 +98,6 @@ impl DecodeBackend for NativeDecodeSession {
         }
         Ok(token)
     }
-
-    fn supports_argmax(&self) -> bool {
-        true
-    }
 }
 
 impl NativeDecodeSession {
@@ -371,7 +367,7 @@ impl NativeDecodeSession {
             if !retain {
                 state.invalidate_graph(&mut self.session)?;
             }
-            state.rewind(target_len)?;
+            state.rewind(target_len, &self.session)?;
             if target_len == 0 {
                 // Generation-reset boundary: `rewind(0)` just re-zeroed the
                 // recurrent/conv rolling caches, so a verify graph captured in the

@@ -7,7 +7,7 @@
 //!
 //! ## Why #834's harness could not answer the question
 //!
-//! `qwen14b_kv_floor_sweep_native_cuda` set `ONNX_GENAI_KV_MIN_BUCKET =
+//! `qwen14b_kv_floor_sweep_native_cuda` set `NXRT_KV_MIN_BUCKET =
 //! capacity` at every swept point. `kv_capacity_bucket(len, hard_max)` is
 //! `len.next_power_of_two().max(min_bucket).min(hard_max)`, so pinning
 //! `min_bucket == capacity` **forces** the initial bucket to the full capacity,
@@ -20,7 +20,7 @@
 //!
 //! ## What this harness does instead
 //!
-//! Keep `ONNX_GENAI_KV_MIN_BUCKET` at its default (256) so **on-demand commit
+//! Keep `NXRT_KV_MIN_BUCKET` at its default (256) so **on-demand commit
 //! is active** (`growth_events >= 1`), and compare the two layouts at the same
 //! live prefix. Two phases:
 //!
@@ -76,7 +76,7 @@
 //! symbolic result (proved by `kv_commit.rs`'s unit tests), not a hardware run.
 //!
 //! Each configuration runs in its OWN child process (runtime config is
-//! process-frozen on first read, #804/#807), sets `ONNX_GENAI_CUDA_VMM=1` so the
+//! process-frozen on first read, #804/#807). The
 //! reported `kv_committed_bytes` is the VMM allocator's **granule-rounded
 //! physical** number (never nominal content bytes).
 //!
@@ -272,17 +272,16 @@ fn generate(
     unsafe {
         // The FIX vs #834: default bucket, NOT the capacity, so on-demand growth
         // from 256 up toward the prefix length is exercised.
-        std::env::set_var("ONNX_GENAI_KV_MIN_BUCKET", MIN_BUCKET.to_string());
-        std::env::set_var("ONNX_GENAI_CUDA_GRAPH", "0");
+        std::env::set_var("NXRT_KV_MIN_BUCKET", MIN_BUCKET.to_string());
+        std::env::set_var("NXRT_CUDA_GRAPH", "0");
         // In-place managed VMM arena (#798 default) — granule-accurate committed
         // accounting; the legacy allocator reports nominal bytes and must not be
         // used for a physical-floor measurement.
-        std::env::set_var("ONNX_GENAI_CUDA_VMM", "1");
-        std::env::set_var("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING", "1");
+        std::env::set_var("NXRT_DYNAMIC_KV_WEIGHT_LENDING", "1");
         if seq_major {
-            std::env::set_var("ONNX_GENAI_CUDA_KV_LAYOUT", "seq_major");
+            std::env::set_var("NXRT_CUDA_KV_LAYOUT", "seq_major");
         } else {
-            std::env::remove_var("ONNX_GENAI_CUDA_KV_LAYOUT");
+            std::env::remove_var("NXRT_CUDA_KV_LAYOUT");
         }
     }
 

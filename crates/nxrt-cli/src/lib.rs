@@ -234,24 +234,13 @@ impl ProfileArgs {
         self.profile || self.profile_json.is_some() || self.profile_trace.is_some()
     }
 
-    /// Turn on the engine's stage profiler and timeline tracer.
-    ///
-    /// The tracer reads both from the environment on first use, so this
-    /// must run before any engine call. It is called from `run` before the
-    /// command dispatches, while the process is still single-threaded.
+    /// Add CLI output requests to the probes selected at startup.
     fn install(&self) {
-        if !self.requested() {
-            return;
+        if self.profile || self.profile_json.is_some() {
+            nxrt_tracer::profile::enable_stages();
         }
-        // SAFETY: called at startup from the single-threaded argument-parsing
-        // path, before any engine, driver, or runtime thread exists.
-        unsafe {
-            if self.profile || self.profile_json.is_some() {
-                std::env::set_var("ONNX_GENAI_PROFILE", "1");
-            }
-            if let Some(path) = &self.profile_trace {
-                std::env::set_var("ONNX_GENAI_TRACE", path);
-            }
+        if let Some(path) = &self.profile_trace {
+            nxrt_tracer::profile::set_trace_path(Some(path.clone()));
         }
     }
 
@@ -485,8 +474,8 @@ struct ShowArgs {
 #[derive(Debug, Args)]
 struct ListArgs {
     /// Parent directory whose immediate subdirectories are each treated as one
-    /// model. Falls back to ONNX_GENAI_MODELS_DIR.
-    #[arg(value_name = "MODELS_DIR", env = "ONNX_GENAI_MODELS_DIR")]
+    /// model. Falls back to NXRT_MODELS_DIR.
+    #[arg(value_name = "MODELS_DIR", env = "NXRT_MODELS_DIR")]
     models_dir: PathBuf,
 }
 

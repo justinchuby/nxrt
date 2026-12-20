@@ -322,8 +322,7 @@ pub(super) fn validate_preprocessing_program(
             }
             WorkflowNode::Invoke { .. }
             | WorkflowNode::Emit { .. }
-            | WorkflowNode::Transfer { .. }
-            | WorkflowNode::ExecutionIsland { .. } => {}
+            | WorkflowNode::Transfer { .. } => {}
         }
     }
     let Ok(compiled) = crate::lowering::compile_workflow((workflow).view()) else {
@@ -447,12 +446,27 @@ pub(crate) fn validate_pipeline_spec_with_extensions(
 ) -> Result<(), PipelineValidationError> {
     let mut errors = Vec::new();
     validate_workflow(&spec.workflow, &mut errors);
+    let manifest = &spec.workflow.manifest;
+    for name in manifest
+        .streaming_program
+        .iter()
+        .chain(&manifest.resident_programs)
+    {
+        if !spec.additional_workflows.contains_key(name) {
+            errors.push(format!("pipeline.workflow.manifest references unknown program '{name}' in additional_workflows"));
+        }
+    }
     if !spec.additional_workflows.is_empty() {
         for name in spec.additional_workflows.keys() {
             match spec.selected_workflow(Some(name)) {
                 Ok(view) => {
                     let resolved = view.resolved_program();
                     let mut named_errors = Vec::new();
+                    if resolved.manifest.streaming_program.is_some()
+                        || !resolved.manifest.resident_programs.is_empty()
+                    {
+                        named_errors.push("pipeline.workflow.manifest must select resident programs only at the root".into());
+                    }
                     validate_workflow(&resolved, &mut named_errors);
                     errors.extend(named_errors.into_iter().map(|error| {
                         error.replace(

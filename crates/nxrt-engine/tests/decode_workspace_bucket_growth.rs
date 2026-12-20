@@ -9,7 +9,7 @@
 //!
 //! Every native model doing open-ended generation past ~256 tokens with the
 //! default KV configuration hit this; benches only dodged it by pre-sizing KV
-//! (`ONNX_GENAI_KV_MIN_BUCKET`). These tests generate 320 tokens from a short
+//! (`NXRT_KV_MIN_BUCKET`). These tests generate 320 tokens from a short
 //! prompt with the DEFAULT KV config and assert completion — no golden stream,
 //! just "does it survive the rebucket". They cover both a QMoE model
 //! (DeepSeek-V2-Lite) and a dense model (Qwen2.5-0.5B) so the fix is proven for
@@ -17,7 +17,7 @@
 //!
 //! ```bash
 //! DEEPSEEK_V2_LITE_CUDA_DIR=/path/to/deepseek-v2-lite-real-int4-post434 \
-//! ONNX_GENAI_QWEN05B_CUDA_DIR=/path/to/qwen2.5-0.5b-int4 \
+//! NXRT_QWEN05B_CUDA_DIR=/path/to/qwen2.5-0.5b-int4 \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
 //!   --features native-cuda --test decode_workspace_bucket_growth \
 //!   -- --ignored --test-threads=1 --nocapture
@@ -49,7 +49,7 @@ fn deepseek_v2_lite_native_cuda_generates_past_kv_bucket_growth() -> anyhow::Res
 #[test]
 #[ignore = "requires the deployed Qwen2.5-0.5B int4 model and a CUDA device"]
 fn qwen2_5_0_5b_native_cuda_generates_past_kv_bucket_growth() -> anyhow::Result<()> {
-    decode_lock::assert_generation_completes("ONNX_GENAI_QWEN05B_CUDA_DIR", PROMPT, TOKEN_COUNT)
+    decode_lock::assert_generation_completes("NXRT_QWEN05B_CUDA_DIR", PROMPT, TOKEN_COUNT)
 }
 
 /// Eager-path guard: native prompt-lookup speculative decode past the 256 KV
@@ -65,8 +65,8 @@ fn qwen2_5_0_5b_native_cuda_generates_past_kv_bucket_growth() -> anyhow::Result<
 #[test]
 #[ignore = "requires the deployed Qwen2.5-0.5B int4 model and a CUDA device"]
 fn qwen2_5_0_5b_native_cuda_speculative_generates_past_kv_bucket_growth() -> anyhow::Result<()> {
-    let Some(model_dir) = std::env::var_os("ONNX_GENAI_QWEN05B_CUDA_DIR") else {
-        eprintln!("skipping: set ONNX_GENAI_QWEN05B_CUDA_DIR");
+    let Some(model_dir) = std::env::var_os("NXRT_QWEN05B_CUDA_DIR") else {
+        eprintln!("skipping: set NXRT_QWEN05B_CUDA_DIR");
         return Ok(());
     };
     let model_dir = std::path::PathBuf::from(model_dir);
@@ -75,7 +75,7 @@ fn qwen2_5_0_5b_native_cuda_speculative_generates_past_kv_bucket_growth() -> any
         return Ok(());
     }
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cuda");
+        std::env::set_var("NXRT_EP", "cuda");
     }
     let mut engine = Engine::from_dir(
         &model_dir,

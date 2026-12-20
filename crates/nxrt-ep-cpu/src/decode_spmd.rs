@@ -47,7 +47,7 @@
 //! # Deterministic by default, with opt-in adaptive calibration (rule 5)
 //!
 //! The pool is **on by default** -- the deterministic, predictable choice.
-//! `ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL` selects the policy:
+//! `NXRT_CPU_DECODE_PERSISTENT_POOL` selects the policy:
 //!
 //! * **unset (the default) or `=1`**: the persistent SPMD pool is always used.
 //!   No host probing, no calibration, fully deterministic. The same prompt at
@@ -78,7 +78,7 @@
 //! When the pool is on (the default, or `=1`), the decode strategy precedence is,
 //! highest first:
 //!
-//! 1. **`ONNX_GENAI_CPU_DECODE_AFFINITY=numa-split`** -- the explicit multi-node
+//! 1. **`NXRT_CPU_DECODE_AFFINITY=numa-split`** -- the explicit multi-node
 //!    split wins when its two-level layout can be built (the mutually-exclusive
 //!    selection vs the persistent pool is reported once).
 //! 2. **Persistent SPMD pool** (default or `=1`) -- its own per-node pinning applies.
@@ -111,11 +111,11 @@ use crate::task_runtime::atomic_wait;
 /// [`Calibrator`]); `=0` forces the flat legacy path. Pool selection and worker
 /// placement are separate policies: the deterministic pool remains the default,
 /// while its workers use the shared-host-safe compact placement unless
-/// `ONNX_GENAI_CPU_DECODE_PLACEMENT=spread` explicitly requests a dedicated-host
+/// `NXRT_CPU_DECODE_PLACEMENT=spread` explicitly requests a dedicated-host
 /// layout.
 /// See `.squad/decisions.md` (Voight 2026-07-24; Chu 2026-07-27 opt-in adaptive).
-pub const PERSISTENT_POOL_ENV: &str = "ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL";
-pub const DECODE_SCHEDULE_ENV: &str = "ONNX_GENAI_CPU_DECODE_SCHEDULE";
+pub const PERSISTENT_POOL_ENV: &str = "NXRT_CPU_DECODE_PERSISTENT_POOL";
+pub const DECODE_SCHEDULE_ENV: &str = "NXRT_CPU_DECODE_SCHEDULE";
 /// Permutes which decode lane computes which output chunk, **without moving any
 /// lane off its CPU**.
 ///
@@ -148,7 +148,7 @@ pub const DECODE_SCHEDULE_ENV: &str = "ONNX_GENAI_CPU_DECODE_SCHEDULE";
 /// Not a performance knob and not on any default path: `identity` is the default
 /// and is the identity function, not merely a permutation that happens to be
 /// cheap.
-pub const CHUNK_PERMUTATION_ENV: &str = "ONNX_GENAI_CPU_DECODE_CHUNK_PERMUTATION";
+pub const CHUNK_PERMUTATION_ENV: &str = "NXRT_CPU_DECODE_CHUNK_PERMUTATION";
 
 /// Bounded active-spin window before a worker parks, mirroring the
 /// **LLVM/Intel OpenMP runtime `KMP_BLOCKTIME`** design: after a fork/join the
@@ -216,12 +216,7 @@ pub const CHUNK_PERMUTATION_ENV: &str = "ONNX_GENAI_CPU_DECODE_CHUNK_PERMUTATION
 const DEFAULT_BLOCKTIME: Duration = Duration::from_micros(500);
 
 /// Environment variable naming the worker active-spin window, in microseconds.
-const DECODE_BLOCKTIME_ENV: &str = "ONNX_GENAI_CPU_DECODE_BLOCKTIME_US";
-
-/// Environment variable enabling the per-worker wake/work timing reported by
-/// [`SpmdDecodePools::worker_profiles`]. Off by default; see
-/// [`parse_worker_profile`].
-pub const WORKER_PROFILE_ENV: &str = "ONNX_GENAI_CPU_DECODE_WORKER_PROFILE";
+const DECODE_BLOCKTIME_ENV: &str = "NXRT_CPU_DECODE_BLOCKTIME_US";
 
 /// Pure `spin_loop` iterations at the start of the active window before the
 /// worker begins yielding the core to co-tenants between clock checks. A
@@ -392,7 +387,7 @@ thread_local! {
     /// second site. [`YIELD_COUNT`] counts the yields injected here.
     static SLOW_YIELD_US: Cell<u64> = const { Cell::new(0) };
 
-    /// Test override for [`WORKER_PROFILE_ENV`]: `Some(v)` forces the per-worker
+    /// Test override for `NXRT_PROFILE=workers`: `Some(v)` forces the per-worker
     /// timing gate to `v` for pools built on this thread. Thread-scoped for the
     /// same reason as the knobs above, and additionally because the alternative
     /// -- `set_var` around a build -- is a data race against every other test
@@ -471,7 +466,7 @@ fn pool_ready_timeout() -> Duration {
 }
 
 /// KMP_BLOCKTIME analog: the active-spin window a worker holds a core before
-/// parking on the futex, read once. `ONNX_GENAI_CPU_DECODE_BLOCKTIME_US` sets it
+/// parking on the futex, read once. `NXRT_CPU_DECODE_BLOCKTIME_US` sets it
 /// in microseconds; `0` parks as soon as the sense line is not already advanced
 /// (maximally polite, higher wake latency). Unset uses [`DEFAULT_BLOCKTIME`].
 fn decode_blocktime() -> Duration {
@@ -495,28 +490,14 @@ fn parse_decode_blocktime(raw: Option<&str>) -> Duration {
         .map_or(DEFAULT_BLOCKTIME, Duration::from_micros)
 }
 
-/// Env gate for the per-worker wake/work timing in [`SpmdWorkerProfile`].
-///
-/// Read **once per pool build**, into [`SharedState::profile_workers`] --
-/// deliberately not into a `OnceLock`. A latched gate would make the obvious
-/// A/B (build a profiled pool, build an unprofiled one, compare) compare one
-/// configuration against itself and pass without measuring anything: that is
-/// #1736 exactly, and it is not a defect worth reintroducing in the very
-/// mechanism built to catch unmeasured claims. Production builds the pool once,
-/// so a per-build read costs one `getenv` for the process.
-fn parse_worker_profile(raw: Option<&str>) -> bool {
-    matches!(
-        raw.map(str::trim),
-        Some("1") | Some("on") | Some("true") | Some("TRUE") | Some("On") | Some("True")
-    )
-}
-
+/// Snapshot timing when building the pool. Tests can override a single
+/// pool on the building thread without mutating the process configuration.
 fn worker_profile_enabled() -> bool {
     #[cfg(test)]
     if let Some(forced) = FORCE_WORKER_PROFILE.with(Cell::get) {
         return forced;
     }
-    parse_worker_profile(std::env::var(WORKER_PROFILE_ENV).ok().as_deref())
+    nxrt_tracer::profile::probes().workers
 }
 
 /// Process-wide monotonic origin for [`SpmdWorkerProfile`] timestamps. Only ever
@@ -735,7 +716,7 @@ struct WorkerCounters {
 /// this exists.
 ///
 /// `last_arrivals` is always populated. `wake_ns`/`work_ns`/`timed_ops` are zero
-/// unless the pool was built with [`WORKER_PROFILE_ENV`] set, because they cost
+/// unless the pool was built with `NXRT_PROFILE=workers` set, because they cost
 /// two clock reads per worker per op (~4% at width 12 on a 400-barrier token)
 /// and must not be paid by production.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -867,7 +848,7 @@ struct SharedState {
     /// nobody can prove was not taken.
     workers_abandoned: AtomicUsize,
     /// Whether the per-worker ns timings are collected. Latched per *pool*, not
-    /// per process (see [`parse_worker_profile`]), and immutable after build so
+    /// per process (see [`worker_profile_enabled`]), and immutable after build so
     /// every read is a plain load of a shared read-only word.
     profile_workers: bool,
     /// One padded counter block per *spawned* worker, indexed by global worker
@@ -1332,7 +1313,7 @@ impl SharedState {
             panic!(
                 "persistent SPMD decode worker {worker} panicked while executing a decode op; \
                  the pool is poisoned and cannot continue. Disable \
-                 ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL or restart the process"
+                 NXRT_CPU_DECODE_PERSISTENT_POOL or restart the process"
             );
         }
     }
@@ -2416,7 +2397,7 @@ impl SpmdDecodePools {
     /// An **empty** slice means the pool makes no worker-placement claim;
     /// an **all-`None`**
     /// slice means this pool spawned workers and deliberately left them free
-    /// (`ONNX_GENAI_CPU_DECODE_AFFINITY=off`, or a host without pinning).
+    /// (`NXRT_CPU_DECODE_AFFINITY=off`, or a host without pinning).
     ///
     /// See [`Self::planned_placement_is_one_worker_per_physical_core`].
     pub fn worker_cpus(&self) -> &[Option<usize>] {
@@ -3925,7 +3906,7 @@ pub fn decode_schedule_label() -> String {
 /// `realized = 2`, measured, because two lanes really do compute.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DecodeWidth {
-    /// Compute lanes asked for: the explicit `ONNX_GENAI_CPU_DECODE_THREADS`
+    /// Compute lanes asked for: the explicit `NXRT_CPU_DECODE_THREADS`
     /// budget, or the default physical-core budget when unset. `None` means
     /// either the width was never resolved (no decode has run yet) or the
     /// caller opted out with `=0`, which is what `path` disambiguates.
@@ -4020,7 +4001,7 @@ pub fn counters() -> Option<SpmdCounters> {
 ///
 /// Peeks, never forces, for the same reason [`counters`] does. See
 /// [`SpmdWorkerProfile`] for what is always collected and what needs
-/// [`WORKER_PROFILE_ENV`].
+/// `NXRT_PROFILE=workers`.
 pub fn worker_profiles() -> Option<Vec<SpmdWorkerProfile>> {
     match POOLS.get() {
         Some(Some(pools)) => Some(pools.worker_profiles()),
@@ -4032,7 +4013,7 @@ pub fn worker_profiles() -> Option<Vec<SpmdWorkerProfile>> {
 /// running process resolved it.
 ///
 /// `decode_blocktime` latches into a `OnceLock` on the first `worker_wait`, so
-/// a sweep over `ONNX_GENAI_CPU_DECODE_BLOCKTIME_US` has to be *across process
+/// a sweep over `NXRT_CPU_DECODE_BLOCKTIME_US` has to be *across process
 /// launches*; setting the variable a second time inside one process changes
 /// nothing and the two arms silently measure the same window (#1736's shape). A
 /// harness therefore has to report the window it actually ran with, and it has
@@ -4257,7 +4238,7 @@ fn build_from_env_with_allowed(
         return None;
     }
     // Adaptive defers to an explicit decode-affinity request: if the user set
-    // `ONNX_GENAI_CPU_DECODE_AFFINITY` (numa-split, compact, node:N, off, ...),
+    // `NXRT_CPU_DECODE_AFFINITY` (numa-split, compact, node:N, off, ...),
     // they picked a specific strategy, so Adaptive does not build/calibrate the
     // persistent pool and lets that request drive decode (numa-split via
     // `numa_pools`, everything else via the flat path + `plan_decode_affinity`).
@@ -4271,7 +4252,7 @@ fn build_from_env_with_allowed(
     }
     let Some(total) = threads else {
         report_spmd_fallback(
-            "ONNX_GENAI_CPU_DECODE_THREADS=0 opts out of the bounded pool; the persistent \
+            "NXRT_CPU_DECODE_THREADS=0 opts out of the bounded pool; the persistent \
              SPMD pool needs a bounded worker count -- leaving the decode path unchanged",
         );
         return None;
@@ -4318,7 +4299,7 @@ fn build_from_env_with_allowed(
     // This is the common case, not a corner case: `bound_process_to_decode_budget`
     // confines the process to exactly `total` CPUs at EP initialization, so an
     // explicit budget *always* arrives here fully subscribed. Without the
-    // dispatcher shard, `ONNX_GENAI_CPU_DECODE_THREADS=N` silently buys `N-1`
+    // dispatcher shard, `NXRT_CPU_DECODE_THREADS=N` silently buys `N-1`
     // lanes -- and at `N=2` that is one lane, which trips the `total_workers <= 1`
     // serial short-circuit and makes the knob indistinguishable from `=1`.
     //
@@ -4449,7 +4430,7 @@ fn dispatcher_owns_a_shard(shards: &[NodeShard], requested: usize) -> bool {
     shards.len() == 1 && shards[0].workers < requested
 }
 
-/// Whether `ONNX_GENAI_CPU_DECODE_AFFINITY` is set to a non-empty value.
+/// Whether `NXRT_CPU_DECODE_AFFINITY` is set to a non-empty value.
 /// Adaptive calibration only engages when it is unset, so an explicit affinity
 /// request is honored on the flat/numa path exactly as before.
 fn explicit_decode_affinity_set() -> bool {
@@ -4503,7 +4484,7 @@ fn explicit_affinity_request(raw: Option<&str>) -> ExplicitAffinity {
 /// Resolve the shards an explicit affinity request asks for, or `None` to leave
 /// the default placement in charge.
 ///
-/// This is the fix for the case where `ONNX_GENAI_CPU_DECODE_AFFINITY` was
+/// This is the fix for the case where `NXRT_CPU_DECODE_AFFINITY` was
 /// parsed for nothing on the default pool: the worker CPUs came straight from
 /// `sched_getaffinity`, so `off`, `compact` and `node:<index>` all produced
 /// byte-identical placement. Only the *CPU set* is decided here -- how workers
@@ -4598,7 +4579,7 @@ fn explicit_affinity_shards_for(
             // out across them; without this, `compact` (a NUMA-node selector)
             // would inherit whatever ordering happened to be lying around and
             // could quietly reintroduce the defect #1729 fixed. The layout
-            // itself is chosen by `ONNX_GENAI_CPU_DECODE_PLACEMENT`, whose
+            // itself is chosen by `NXRT_CPU_DECODE_PLACEMENT`, whose
             // shared-host-safe default is compact.
             let cores = crate::core_topology::host();
             let cpus = crate::decode_affinity::order_pin_targets(&cpus, cores);
@@ -4743,7 +4724,7 @@ const DISPATCHER_RESERVED_CPUS: usize = DEFAULT_SERVICE_CPUS_PER_NUMA_NODE;
 /// [`crate::decode_affinity::set_current_thread_affinity`] is: on Windows the
 /// pin is taken and reported but cannot be handed back, so the multi-session
 /// cost above still applies there. That is one more reason this stays opt-in.
-pub const DISPATCHER_PIN_ENV: &str = "ONNX_GENAI_CPU_DECODE_DISPATCHER_PIN";
+pub const DISPATCHER_PIN_ENV: &str = "NXRT_CPU_DECODE_DISPATCHER_PIN";
 
 /// Whether [`DISPATCHER_PIN_ENV`] asks for the dispatcher to be pinned.
 /// Read once per process, like every other decode knob, so a mid-run
@@ -4973,7 +4954,7 @@ fn host_parallelism() -> usize {
 /// (`total < allowed_count`) the count is likewise unchanged, so this is a
 /// strict no-op unless the group would otherwise be fully subscribed. The result
 /// is floored at one worker: even a user who sets
-/// `ONNX_GENAI_CPU_DECODE_THREADS=N` on an exactly-N-CPU cpuset gets N-1 pinned
+/// `NXRT_CPU_DECODE_THREADS=N` on an exactly-N-CPU cpuset gets N-1 pinned
 /// workers (never zero); the single-CPU case is handled earlier by falling back
 /// to the flat path in [`build_from_env`].
 fn reserve_single_group_headroom(total: usize, allowed_count: usize, core_count: usize) -> usize {
@@ -5161,12 +5142,12 @@ fn report_pool_built(mode: PersistenceMode) {
             match mode {
                 PersistenceMode::On => eprintln!(
                     "NXRT_CALIB: decode path = persistent SPMD pool (default). \
-                     Set ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL=auto for load-adaptive \
+                     Set NXRT_CPU_DECODE_PERSISTENT_POOL=auto for load-adaptive \
                      selection, =0 for the flat legacy path"
                 ),
                 PersistenceMode::Adaptive => eprintln!(
                     "NXRT_CALIB: decode path = adaptive \
-                     (ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL=auto); \
+                     (NXRT_CPU_DECODE_PERSISTENT_POOL=auto); \
                      the initial decode steps are timed both ways and the faster path is \
                      kept permanently. Set =1 or unset for the deterministic pool, =0 for flat"
                 ),
@@ -5287,7 +5268,7 @@ enum CalibPhase {
 /// tokens under greedy decode. A host that becomes loaded after commitment will
 /// run the (now-suboptimal) pool path for the rest of the session; this is
 /// the correct trade-off because deterministic output is more important than
-/// adapting to load changes. Use `ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL=0` to
+/// adapting to load changes. Use `NXRT_CPU_DECODE_PERSISTENT_POOL=0` to
 /// force flat if the host is known to be loaded.
 ///
 /// The decision logic is pure (no threads, no clock; the only env read is an
@@ -5730,7 +5711,7 @@ mod tests {
     }
 
     /// A single group of `threads` spawned workers plus a dispatcher-owned
-    /// shard: the layout an explicit `ONNX_GENAI_CPU_DECODE_THREADS=threads + 1`
+    /// shard: the layout an explicit `NXRT_CPU_DECODE_THREADS=threads + 1`
     /// budget produces once the headroom reservation has taken its CPU back.
     fn dispatcher_shard_pool(threads: usize) -> SpmdDecodePools {
         let shards = vec![NodeShard {
@@ -6277,7 +6258,7 @@ mod tests {
 
     // --- #1792: the persistent pool must honor an explicit affinity request ---
 
-    /// Every accepted `ONNX_GENAI_CPU_DECODE_AFFINITY` value maps to the meaning
+    /// Every accepted `NXRT_CPU_DECODE_AFFINITY` value maps to the meaning
     /// the module docs promise. `off` in particular must not be read as "no
     /// request": the defect this fixes is that the pool pinned workers to
     /// `sched_getaffinity` regardless, so `off` and an explicit node produced
@@ -6549,7 +6530,7 @@ mod tests {
 
     /// Selects child mode for [`ready_leak_child`].
     #[cfg(target_os = "linux")]
-    const READY_LEAK_CHILD_ENV: &str = "ONNX_GENAI_TEST_READY_LEAK_CHILD";
+    const READY_LEAK_CHILD_ENV: &str = "NXRT_TEST_READY_LEAK_CHILD";
 
     /// What one `/proc/self/task/<tid>/comm` read told the scan.
     ///
@@ -6917,7 +6898,7 @@ mod tests {
 
     /// Selects child mode for [`shutdown_join_child`].
     #[cfg(target_os = "linux")]
-    const SHUTDOWN_JOIN_CHILD_ENV: &str = "ONNX_GENAI_TEST_SHUTDOWN_JOIN_CHILD";
+    const SHUTDOWN_JOIN_CHILD_ENV: &str = "NXRT_TEST_SHUTDOWN_JOIN_CHILD";
 
     /// Child half of [`shutdown_pools_is_a_barrier_not_a_request`].
     #[test]
@@ -8356,7 +8337,7 @@ mod tests {
         pinned.shutdown();
     }
 
-    const AFFINITY_CONTRACT_CHILD_ENV: &str = "ONNX_GENAI_TEST_AFFINITY_CONTRACT_CHILD";
+    const AFFINITY_CONTRACT_CHILD_ENV: &str = "NXRT_TEST_AFFINITY_CONTRACT_CHILD";
     const AFFINITY_CONTRACT_MARKER: &str = "AFFINITY_CONTRACT_RESULT=";
 
     #[test]
@@ -9046,7 +9027,7 @@ mod tests {
     }
 
     /// Set by the parent of [`chunk_permutation_child`] to the value under test.
-    const CHUNK_PERM_CHILD_ENV: &str = "ONNX_GENAI_TEST_CHUNK_PERMUTATION_CHILD";
+    const CHUNK_PERM_CHILD_ENV: &str = "NXRT_TEST_CHUNK_PERMUTATION_CHILD";
 
     /// Child half of [`the_chunk_permutation_env_string_reaches_dispatch`].
     ///
@@ -9504,7 +9485,7 @@ mod tests {
     /// always fires and leaves `N-1` pinned workers. Without a dispatcher-owned
     /// shard the user's budget buys `N-1` compute lanes -- and at `N=2` that is
     /// one lane, which trips the `total_workers <= 1` serial short-circuit and
-    /// makes `ONNX_GENAI_CPU_DECODE_THREADS=2` indistinguishable from `=1`.
+    /// makes `NXRT_CPU_DECODE_THREADS=2` indistinguishable from `=1`.
     ///
     /// Deleting the dispatcher shard turns this red at every width.
     #[test]
@@ -9913,26 +9894,6 @@ mod tests {
              arrivals, not merely the plurality, got {counts:?}"
         );
         pool.shutdown();
-    }
-
-    #[test]
-    fn worker_profile_gate_accepts_only_affirmative_values() {
-        for raw in ["1", "on", "true", "TRUE", " on ", "True"] {
-            assert!(
-                parse_worker_profile(Some(raw)),
-                "{raw:?} must enable per-worker timing"
-            );
-        }
-        for raw in ["", "0", "off", "false", "yes", "2"] {
-            assert!(
-                !parse_worker_profile(Some(raw)),
-                "{raw:?} must not enable per-worker timing"
-            );
-        }
-        assert!(
-            !parse_worker_profile(None),
-            "unset must leave per-worker timing off"
-        );
     }
 
     /// A re-entrant dispatch degrades to inline rather than racing the barrier,
@@ -10430,8 +10391,8 @@ mod tests {
         pool.shutdown();
     }
 
-    const BUDGET_LANE_CHILD_ENV: &str = "ONNX_GENAI_TEST_BUDGET_LANE_CHILD";
-    const BUDGET_LANE_CONFINE_ENV: &str = "ONNX_GENAI_TEST_BUDGET_LANE_CONFINE";
+    const BUDGET_LANE_CHILD_ENV: &str = "NXRT_TEST_BUDGET_LANE_CHILD";
+    const BUDGET_LANE_CONFINE_ENV: &str = "NXRT_TEST_BUDGET_LANE_CONFINE";
     const BUDGET_LANE_MARKER: &str = "BUDGET_LANE_RESULT=";
     const BUDGET_LANE_SKIP_MARKER: &str = "BUDGET_LANE_SKIP=";
 
@@ -10507,7 +10468,7 @@ mod tests {
             );
             assert_eq!(
                 lanes, budget,
-                "ONNX_GENAI_CPU_DECODE_THREADS={budget} must buy {budget} compute lanes, \
+                "NXRT_CPU_DECODE_THREADS={budget} must buy {budget} compute lanes, \
                  got {lanes} ({threads} pinned threads on {allowed} allowed CPUs)"
             );
             assert!(

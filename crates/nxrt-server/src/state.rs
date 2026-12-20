@@ -158,12 +158,12 @@ pub struct ServerConfig {
     /// [`nxrt_serving::state::enforce_requested_max_batch`].
     pub max_batch: Option<usize>,
     /// Enable the /v1/debug/* introspection endpoints. Off by default; enable with
-    /// `--enable-debug-endpoints` or `ONNX_GENAI_DEBUG_ENDPOINTS=1`. These endpoints
+    /// `--enable-debug-endpoints` or `NXRT_DEBUG_ENDPOINTS=1`. These endpoints
     /// expose server internals and should only be used on loopback-bound instances or
     /// behind an authenticated reverse proxy.
     pub enable_debug_endpoints: bool,
     /// Enable the /v1/admin/models/* runtime model-management endpoints. Off by
-    /// default; enable with `--enable-admin-endpoints` or `ONNX_GENAI_ADMIN_ENDPOINTS=1`.
+    /// default; enable with `--enable-admin-endpoints` or `NXRT_ADMIN_ENDPOINTS=1`.
     /// These endpoints load and unload models at runtime and should only be exposed
     /// on loopback-bound instances or behind an authenticated reverse proxy.
     pub enable_admin_endpoints: bool,

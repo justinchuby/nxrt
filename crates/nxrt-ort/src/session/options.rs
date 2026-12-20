@@ -47,7 +47,7 @@ pub struct SessionOptions {
     /// CUDA attention implementation policy.
     ///
     /// Defaults from the typed runtime configuration registry populated by
-    /// `ONNX_GENAI_CUDA_ATTENTION` (`auto`, `fused`, or `unfused`).
+    /// `NXRT_CUDA_ATTENTION` (`auto`, `fused`, or `unfused`).
     /// `unfused` is a generic correctness workaround for graphs that encounter
     /// an ONNX Runtime optimized-attention kernel defect; it is never selected
     /// from model identity.
@@ -176,13 +176,13 @@ impl Default for SessionOptions {
 }
 
 /// Execution providers to use by default when the user did not set
-/// `ONNX_GENAI_EP`.
+/// `NXRT_EP`.
 ///
 /// On macOS, when the MLX/Metal execution-provider plugin library is available
-/// (its path is exposed through `ONNX_GENAI_METAL_EP_LIB`, which the Python
+/// (its path is exposed through `NXRT_METAL_EP_LIB`, which the Python
 /// launcher sets automatically), prefer it over plain CPU for speed on Apple
 /// Silicon. If the plugin fails to
-/// load, session creation fails unless `ONNX_GENAI_EP_FALLBACK=1` or
+/// load, session creation fails unless `NXRT_EP_FALLBACK=1` or
 /// [`SessionOptions::with_cpu_fallback`] explicitly permits a visible CPU
 /// retry. On every other platform, or when no MLX library is configured, this
 /// returns `None` (keep the CPU default).

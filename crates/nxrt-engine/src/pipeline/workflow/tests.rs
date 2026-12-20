@@ -1125,7 +1125,11 @@ steps:
             workflow,
             backend,
             crate::MemoryStrategyPlan::unknown(0, None, "batch admission test"),
-            nxrt_ort::PipelineModels::hosted(directory, nxrt_ort::SessionOptions::default(), None),
+            crate::pipeline::WorkflowModels::hosted(
+                directory,
+                crate::engine::LoadOptions::default(),
+                None,
+            ),
             None,
             crate::ProcessorAllocationScope::standalone(16 * 1024 * 1024),
         )
@@ -1282,6 +1286,7 @@ graph {
             )?;
             let mut components = NativeComponentSet::load(
                 NativeComponentSources::Files {
+                    placement: None,
                     models: &BTreeMap::from([
                         ("encoder".into(), encoder),
                         ("decoder".into(), decoder),
@@ -1295,7 +1300,8 @@ graph {
             )?;
             components
                 .bind_semantic_payload_scope(runtime.worker.session_allocation_scope.clone())?;
-            runtime.backend.native_components = Some(std::cell::RefCell::new(components));
+            runtime.backend.native_components =
+                Some(std::rc::Rc::new(std::cell::RefCell::new(components)));
         }
         #[derive(Default)]
         struct SourceHost {

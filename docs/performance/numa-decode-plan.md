@@ -2,7 +2,7 @@
 
 ## Current safe increment
 
-`ONNX_GENAI_CPU_DECODE_THREADS` bounds only M=1 CPU `MatMulNBits` work in a
+`NXRT_CPU_DECODE_THREADS` bounds only M=1 CPU `MatMulNBits` work in a
 dedicated Rayon pool. It is opt-in, does not change M>1 prefill, and leaves
 placement to `numactl`, `taskset`, or the process supervisor.
 
@@ -38,7 +38,7 @@ global Rayon behavior when topology or affinity information is unavailable.
 
 ## Implemented increment: opt-in worker affinity
 
-`ONNX_GENAI_CPU_DECODE_AFFINITY` pins the bounded M=1 decode pool workers to the
+`NXRT_CPU_DECODE_AFFINITY` pins the bounded M=1 decode pool workers to the
 CPUs of a single NUMA node, realizing steps 1--3 of the design above without any
 hardcoded socket or core counts. Topology is queried at runtime from
 `/sys/devices/system/node/node*/cpulist`; the switch is inspectable and opt-in
@@ -49,7 +49,7 @@ Modes:
 
 - unset / `off` -- no pinning (default; leaves placement to `numactl`/`taskset`).
 - `compact` -- pin the workers, one per CPU, to the smallest-index NUMA node
-  whose CPU count covers `ONNX_GENAI_CPU_DECODE_THREADS`, so the per-op
+  whose CPU count covers `NXRT_CPU_DECODE_THREADS`, so the per-op
   fork-join barrier and the first-touched packed int4 weights stay node-local.
 - `node:<index>` -- pin to a named NUMA node; an unknown index is a clear error.
 - `numa-split` -- explicitly build node-local sub-pools across all usable NUMA
@@ -78,10 +78,10 @@ Qwen2.5-Coder-7B int4, 32 decode threads, steady M=1, 5 runs x 3 rounds):
 jitter that makes the unpinned pool swing run to run. Greedy token ids are
 bit-identical with and without pinning (it only changes placement, not math).
 
-### Placement inside the chosen CPU set: `ONNX_GENAI_CPU_DECODE_PLACEMENT`
+### Placement inside the chosen CPU set: `NXRT_CPU_DECODE_PLACEMENT`
 
-`ONNX_GENAI_CPU_DECODE_AFFINITY` selects *which* CPUs the decode pool may use.
-`ONNX_GENAI_CPU_DECODE_PLACEMENT` selects how the workers are arranged inside
+`NXRT_CPU_DECODE_AFFINITY` selects *which* CPUs the decode pool may use.
+`NXRT_CPU_DECODE_PLACEMENT` selects how the workers are arranged inside
 that set. The two are orthogonal and can be combined.
 
 - unset / `compact` -- **shared-host default**. SMT siblings are filled before
@@ -125,7 +125,7 @@ sub-pools joined by a two-level barrier), which is the remaining lever.
 
 ## Implemented increment: persistent SPMD decode pool (barrier fusion)
 
-The persistent SPMD pool is the **default** CPU decode path (`ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL`
+The persistent SPMD pool is the **default** CPU decode path (`NXRT_CPU_DECODE_PERSISTENT_POOL`
 unset or `=1` selects it deterministically; `=0` opts out to the flat Rayon
 legacy path; `=auto` explicitly enables load-adaptive calibration). It replaces
 the per-op rayon fork-join region -- there are ~141 `MatMulNBits` ops per decoded
@@ -142,7 +142,7 @@ node-local placement and exact reduction order):
 - On first decode use, spawn the resolved worker budget. Shared-host `compact`
   fills SMT siblings first and includes dispatcher capacity in its automatic
   limit; explicit `spread` takes distinct physical cores first. Pin targets come
-  from the same runtime topology probe as `ONNX_GENAI_CPU_DECODE_AFFINITY` (no
+  from the same runtime topology probe as `NXRT_CPU_DECODE_AFFINITY` (no
   hardcoded socket/core counts, Rule 2).
 - Each op is broadcast by bumping a `sequence` counter the spinning workers watch;
   completion is tracked with **per-node** counters so the dispatcher reads mostly
@@ -178,7 +178,7 @@ itself is portable `std` atomics + `thread::park`; only the optional CPU pinning
 is platform-specific and best-effort.
 
 Default worker count (Rule 2, topology-derived): when
-`ONNX_GENAI_CPU_DECODE_THREADS` is unset, shared-host `compact` uses at most
+`NXRT_CPU_DECODE_THREADS` is unset, shared-host `compact` uses at most
 `floor((logical_capacity - 1) / 2)` workers (at least one): after adding the
 inline dispatcher, at least half the logical capacity remains free. This is
 *not* the flat pool's eight-worker ceiling. Explicit `spread` may instead use one
@@ -188,7 +188,7 @@ with one hot broadcast barrier, so it keeps scaling with cores until the
 memory-bandwidth knee. The compact cap leaves scheduler capacity free for
 prefill's global pool and co-tenants; a *fully*-subscribed spinning pool starves
 the dispatcher and collapses (measured below). An explicit
-`ONNX_GENAI_CPU_DECODE_THREADS` is always
+`NXRT_CPU_DECODE_THREADS` is always
 honored.
 
 Decode strategy precedence is explicit (Rule 5): **explicit `numa-split` env >
@@ -197,17 +197,17 @@ persistent SPMD (default, unless an explicit non-`numa-split` affinity defers it
 worker pinning, and the flat pool's auto-`compact` affinity is never built (the
 two are mutually exclusive by construction, verified: the auto-`compact` log does
 not appear in the default path). When both
-`ONNX_GENAI_CPU_DECODE_AFFINITY=numa-split` and a *forced*
-(`ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL=1`) pool are in play, `numa-split` wins if
+`NXRT_CPU_DECODE_AFFINITY=numa-split` and a *forced*
+(`NXRT_CPU_DECODE_PERSISTENT_POOL=1`) pool are in play, `numa-split` wins if
 its two-level topology can be built, and the runtime reports that choice once; if
 `numa-split` cannot build, the persistent SPMD pool remains eligible and that
 fallback is also reported once.
 
 Explicit-affinity defer (Rule 5, Rule 2): because the persistent pool is now the
-Auto default, an explicit `ONNX_GENAI_CPU_DECODE_AFFINITY` request would otherwise
+Auto default, an explicit `NXRT_CPU_DECODE_AFFINITY` request would otherwise
 be silently ignored (the flat pool that honors it is never built). To preserve
 that user control, when the mode is **Auto** (`PERSISTENT_POOL` unset) *and* the
-user explicitly set `ONNX_GENAI_CPU_DECODE_AFFINITY` to a non-`numa-split` value
+user explicitly set `NXRT_CPU_DECODE_AFFINITY` to a non-`numa-split` value
 (`off`, `compact`, `node:<n>`, or a malformed value), the persistent default
 **defers to the flat path** so `plan_decode_affinity` honors and validates the
 request exactly as before (`off` = unpinned, `compact`, `node:<n>`, malformed

@@ -687,7 +687,7 @@ fn run_direct_once(
 #[cfg(feature = "bench-native")]
 fn configure_direct_backend(backend: DirectBackend) -> Result<()> {
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cpu");
+        std::env::set_var("NXRT_EP", "cpu");
     }
     if backend == DirectBackend::Ort {
         let available =

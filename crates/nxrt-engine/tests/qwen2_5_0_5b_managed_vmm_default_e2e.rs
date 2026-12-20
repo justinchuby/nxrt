@@ -16,7 +16,7 @@
 //! has ranged 3.9-28 tok/s across identical runs and may be shared.
 //!
 //! ```bash
-//! ONNX_GENAI_QWEN05B_CUDA_DIR=/path/to/qwen2.5-0.5b-q4_0-mobius \
+//! NXRT_QWEN05B_CUDA_DIR=/path/to/qwen2.5-0.5b-q4_0-mobius \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
 //!   --features native-cuda --test qwen2_5_0_5b_managed_vmm_default_e2e \
 //!   -- --ignored --nocapture
@@ -46,7 +46,7 @@ const TINY_DEVICE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 const LARGE_DEVICE_BUDGET_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 
 fn model_dir() -> Option<PathBuf> {
-    let dir = std::env::var_os("ONNX_GENAI_QWEN05B_CUDA_DIR")
+    let dir = std::env::var_os("NXRT_QWEN05B_CUDA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_MODEL_DIR));
     let required = [
@@ -120,10 +120,10 @@ fn managed_vmm_is_the_default_and_streams_over_budget() -> anyhow::Result<()> {
         return Ok(());
     };
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cuda");
+        std::env::set_var("NXRT_EP", "cuda");
         std::env::remove_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_ENV);
         std::env::remove_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
-        std::env::remove_var("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING");
+        std::env::remove_var("NXRT_DYNAMIC_KV_WEIGHT_LENDING");
     }
     if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping managed VMM default e2e: CUDA unavailable: {error}");
@@ -248,7 +248,7 @@ fn managed_vmm_is_the_default_and_streams_over_budget() -> anyhow::Result<()> {
             "managed_vmm_is_the_default_and_streams_over_budget",
         ])
         .env(NON_LENDING_CHILD, "1")
-        .env("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING", "0")
+        .env("NXRT_DYNAMIC_KV_WEIGHT_LENDING", "0")
         .output()?;
     let stdout = String::from_utf8_lossy(&child.stdout);
     anyhow::ensure!(

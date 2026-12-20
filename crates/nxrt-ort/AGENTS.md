@@ -9,6 +9,8 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Captured ORT input updates and transfer ordering; raw CUDA operations come from `nxrt-cuda-memory`.
 
 ## Does not own
+- Workflow package loading and program orchestration. Test clients construct individual reference sessions and retain their environment.
+- Shared provider descriptors. Use nxrt-runtime-config and check build support at the ORT append boundary.
 - Workflow assets. Reference sessions supply port contracts to nxrt-model-io and retain their own execution resources.
 - Batch protocols, proposal port defaults or draft state. Adapt reference sessions to the shared execution traits.
 - Proposal head graph recognition. Use Mobius port contracts for reference runs.

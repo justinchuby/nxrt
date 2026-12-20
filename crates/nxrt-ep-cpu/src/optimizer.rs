@@ -51,7 +51,7 @@ static SIBLING_PROJECTION: LazyLock<RecognitionRule> = LazyLock::new(|| {
     .expect("built-in sibling projection pattern must compile; fix its textual definition")
 });
 
-const PROJECTION_FUSION_ENV: &str = "ONNX_GENAI_PROJECTION_FUSION";
+const PROJECTION_FUSION_ENV: &str = "NXRT_PROJECTION_FUSION";
 const MICROSOFT_DOMAIN: &str = "com.microsoft";
 
 /// CPU-only gate/up `MatMulNBits` fusion.

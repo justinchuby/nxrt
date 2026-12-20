@@ -441,7 +441,7 @@ impl<'a> ContinuousBatchManager<'a> {
                 .map_err(|e| anyhow::anyhow!("Failed to initialize continuous row {row}: {e}"))?;
         }
         let static_max_len = decode.max_len();
-        let vocabulary = crate::pipeline::token_policy::SelectionVocabulary::for_workflow(
+        let vocabulary = crate::pipeline::token_policy::SelectionVocabulary::for_decoder_workflow(
             runtime.workflow_spec(),
             tokenizer,
             declared_output_width,
@@ -1906,7 +1906,7 @@ impl Engine {
                 reason: format!(
                     "the native CUDA persistent decode session is pinned to batch {batch}: \
                          the continuous-batch manager advances up to {batch} sequences per fused \
-                         forward (ONNX_GENAI_NATIVE_DECODE_BATCH)"
+                         forward (NXRT_NATIVE_DECODE_BATCH)"
                 ),
             };
         }
@@ -2369,14 +2369,14 @@ impl<'a> NativeBatchedDecodeSession<'a> {
         if batch < 2 {
             anyhow::bail!(
                 "continuous batching on the native backend requires a CUDA persistent decode \
-                 session pinned to batch >= 2 (set ONNX_GENAI_NATIVE_DECODE_BATCH); this session \
+                 session pinned to batch >= 2 (set NXRT_NATIVE_DECODE_BATCH); this session \
                  bound batch {batch}"
             );
         }
         if max_batch != batch {
             anyhow::bail!(
                 "native continuous batch max_batch {max_batch} must equal the pinned native \
-                 decode batch extent {batch} (set ONNX_GENAI_NATIVE_DECODE_BATCH={max_batch}); \
+                 decode batch extent {batch} (set NXRT_NATIVE_DECODE_BATCH={max_batch}); \
                  the manager owns every physical decode row"
             );
         }

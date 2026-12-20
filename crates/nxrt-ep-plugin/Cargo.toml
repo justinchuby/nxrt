@@ -12,7 +12,7 @@ categories = ["science", "hardware-support"]
 # Per-phase dispatch counters and optional timing for issue #1077. Off by
 # default: with the feature disabled the guards are zero-sized and the counter
 # calls are empty, so production builds carry none of it. Timing is gated a
-# second time at runtime by ONNX_GENAI_PROFILE_DISPATCH=1.
+# second time at runtime by NXRT_PROFILE=dispatch.
 dispatch_probe = []
 # Cross-crate shape-table agreement hooks. Shipped artifacts do not enable this.
 testutil = []
@@ -25,7 +25,7 @@ nxrt-ir = { workspace = true }
 nxrt-optimizer = { workspace = true }
 nxrt-tracer = { workspace = true }
 nxrt-shape-inference = { workspace = true }
-nxrt-ort-sys = { workspace = true }
+nxrt-api = { workspace = true }
 
 # `pin.rs` takes one never-released reference to this library's own module so
 # ORT's unregister cannot unmap text that thread-local destructors and

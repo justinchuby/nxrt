@@ -13,16 +13,10 @@
 //!   engine's session APIs. The server routes the worker-qualified placement,
 //!   not this number alone. The counter is a [`SharedSessionIds`] and remains
 //!   atomic so all in-engine minting paths share one collision-free namespace.
-//! * **Worker-local** — the id never leaves the thread that minted it, and is
-//!   only ever compared against state that thread owns. Those live in
-//!   `crate::pipeline::runtime_state` (`PassIdAllocator`,
-//!   `GraphCaptureIdAllocator`) and are deliberately *not* atomic, because
-//!   making them atomic would advertise a sharing §3.2 forbids.
+//! * **Worker-local** IDs stay on the thread that minted them.
+//!   WorkerRuntimeState uses a local counter for transaction IDs.
 //!
-//! **What is not covered.** Decode-core session ids come from
-//! `PagedKvCache::create_sequence`, not from here, so they carry their own
-//! namespace inside the KV crate. The server's typed placement is the
-//! unification boundary; the two local allocators deliberately remain separate.
+//! Paged reference tests use a separate page-table namespace.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

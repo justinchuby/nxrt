@@ -2,7 +2,7 @@
 
 use crate::decode::clone_value;
 use crate::engine::{
-    EngineConfig, EngineResourceGovernor, Holder, MemoryStrategyPlanInput, WorkflowPackageConfig,
+    EngineConfig, EngineResourceGovernor, MemoryStrategyPlanInput, WorkflowPackageConfig,
     admit_keyed_weight_backend, build_memory_strategy_plan, combine_graph_memory,
     component_governor, log_memory_strategy_plan, resolve_memory_strategy_hot_tier_bytes,
     resolve_vram_limit_bytes,
@@ -20,7 +20,9 @@ use nxrt_model_io::DataType;
 use nxrt_model_io::PipelineModelDirectory;
 use nxrt_model_io::Tokenizer;
 use nxrt_model_io::Value;
-use nxrt_ort::{PipelineModels, SessionOptions};
+mod models;
+use crate::engine::LoadOptions;
+pub(crate) use models::WorkflowModels;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -43,7 +45,6 @@ pub mod device_transfer;
 mod execution_admission;
 mod execution_observation;
 pub(crate) mod generation;
-mod islands;
 mod native_component;
 pub(crate) use native_component::native_tensor_to_value;
 #[cfg(test)]
@@ -84,7 +85,6 @@ pub use batching::{
 };
 pub(crate) use execution_admission::WorkflowExecutionAdmission;
 pub(crate) use generation::validate_generation_workflow;
-pub use islands::ExecutionIslandDiagnostic;
 pub(crate) use native_component::NativeGraphExecutionState;
 pub(crate) use native_component::{
     NativeGraphPortableLayout, NativeProposerGraph, NativeProposerGraphLoad,
@@ -111,12 +111,13 @@ pub use turn_transaction::{
     TurnTransactionCommitError, TurnTransactionId, TurnTransactionOutcome,
     TurnTransactionResolution, TurnTransactionResolutionError,
 };
+pub(crate) use workflow::{
+    GraphPcmHost, PerTokenCursorIneligible, WorkflowGenerationCursor, WorkflowNodeHost,
+    WorkflowNodeRequest, validate_graph_pcm,
+};
 pub use workflow::{
     MISSING_REQUIRED_INPUT, WorkflowExecutionPlan, WorkflowPerformanceDiagnostic,
     is_missing_required_input, workflow_carries_session_state,
-};
-pub(crate) use workflow::{
-    PerTokenCursorIneligible, WorkflowGenerationCursor, WorkflowNodeHost, WorkflowNodeRequest,
 };
 
 pub fn has_buffered_pcm16_wav_output(workflow: &WorkflowSpec) -> bool {
@@ -543,7 +544,7 @@ mod dflash_constructor_admission_tests {
                 decode_backend: crate::EngineDecodeBackend::Ort,
                 ..EngineConfig::default()
             },
-            SessionOptions::default(),
+            LoadOptions::default(),
         )
         .err()
         .expect("the empty ONNX loader spy must reject model construction");
@@ -650,12 +651,8 @@ pub(crate) struct WorkflowRuntime {
     /// derived from a session are released before the session itself even if
     /// the explicit `Drop` below were ever removed.
     worker: runtime_state::WorkerRuntimeState,
-    /// §3.2 — the ORT and native handles this worker owns.
+    /// §3.2 — execution resources owned by this worker.
     backend: runtime_state::WorkerBackend,
-    /// Kept last so the ORT environment, its registered allocator bridge, and
-    /// their plugin/provider teardown outlive every component and execution-island
-    /// session that may still call back into them.
-    _ort_environment: Option<Arc<nxrt_ort::Environment>>,
 }
 
 /// A bounded live owner slot. Prepared plans retain its allocation identity;
@@ -822,93 +819,6 @@ impl WorkflowRuntime {
     }
 }
 
-/// Release ORT state that outranks its owner's field order.
-///
-/// Bindings and session-derived allocators now co-own their `Arc<Session>`, so
-/// they can no longer outlive the session whatever order the fields drop in.
-/// A `Value` cannot: it is a bare `OrtValue` handle with no back-reference to
-/// the allocator whose memory it holds, so ORT still requires every value to be
-/// released before that allocator. Nothing in the type system says so, which is
-/// exactly why it is done here explicitly instead of left to the field list.
-///
-/// The state split moved where these live, not whether they are cleared:
-/// §13 Phase 1 retains this `Drop` verbatim until `Value` gains an ownership
-/// edge to its `Allocator`.
-impl Drop for WorkflowRuntime {
-    fn drop(&mut self) {
-        for island in &mut self.backend.execution_islands {
-            island.clear_bindings();
-        }
-        self.worker.release_ort_state();
-    }
-}
-
-fn workflow_initializer_reservation_bytes(
-    source_session_bytes: u64,
-    linked_session_initializer_bytes: u64,
-    runtime_managed: bool,
-) -> anyhow::Result<u64> {
-    let maximum_residency = source_session_bytes
-        .checked_add(linked_session_initializer_bytes)
-        .context("workflow initializer reservation size overflow")?;
-    Ok(if runtime_managed {
-        0
-    } else {
-        maximum_residency
-    })
-}
-
-#[cfg(feature = "ort-cuda")]
-fn managed_cuda_bridge_device_id(
-    session_options: &SessionOptions,
-    authority_provider: Option<&SharedMemoryAuthorityProvider>,
-    authority_domain: &crate::memory_authority::DeviceCompatibilityDomain,
-) -> anyhow::Result<Option<i32>> {
-    if authority_provider.is_none() || !session_options.selects_cuda() {
-        return Ok(None);
-    }
-    let Some(session_device_id) = session_options.cuda_device_id() else {
-        anyhow::bail!(
-            "CUDA session options selected a non-host execution provider without a concrete device id"
-        );
-    };
-    let crate::memory_authority::DeviceCompatibilityDomain::Cuda(shared_device_index) =
-        authority_domain
-    else {
-        anyhow::bail!(
-            "a shared CUDA allocator bridge was requested for workflow sessions, but the shared \
-             authority domain is {authority_domain} rather than cuda:{session_device_id}"
-        );
-    };
-    let shared_device_id = i32::try_from(*shared_device_index)
-        .context("shared CUDA authority device id exceeded i32")?;
-    anyhow::ensure!(
-        shared_device_id == session_device_id,
-        "shared CUDA allocator bridge targets device {shared_device_id}, but workflow session \
-         options target CUDA device {session_device_id}"
-    );
-    Ok(Some(session_device_id))
-}
-
-#[cfg(feature = "ort-cuda")]
-fn shared_cuda_allocator_config(
-    session_options: &SessionOptions,
-    authority_provider: Option<&SharedMemoryAuthorityProvider>,
-    authority_domain: &crate::memory_authority::DeviceCompatibilityDomain,
-    resource_governor: &EngineResourceGovernor,
-) -> anyhow::Result<Option<nxrt_ort::ManagedCudaAllocatorConfig>> {
-    let Some(session_device_id) =
-        managed_cuda_bridge_device_id(session_options, authority_provider, authority_domain)?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(nxrt_ort::ManagedCudaAllocatorConfig::new(
-        session_device_id,
-        resource_governor.process_memory_manager(),
-        Arc::new(resource_governor.device_authority()),
-    )?))
-}
-
 /// Original package sources remain file-backed, unlike admitted keyed imports.
 pub(crate) struct PreparedFileWorkflow {
     pub(crate) directory: PipelineModelDirectory,
@@ -924,7 +834,7 @@ impl PreparedFileWorkflow {
     pub(crate) fn resolve(
         root: &Path,
         config: &EngineConfig,
-        options: &SessionOptions,
+        options: &LoadOptions,
         selection: &onnx_model_package::SelectionRequest,
     ) -> anyhow::Result<Option<Self>> {
         if !root.is_dir() {
@@ -1375,7 +1285,7 @@ impl WorkflowRuntime {
             Arc::new(governor.memory().clone()),
             &governor.process_memory_manager(),
         )?;
-        let mut models = PipelineModels::hosted(
+        let mut models = WorkflowModels::hosted(
             directory.clone(),
             crate::engine::session_options_with_load_limits(config.onnx_load_limits),
             Some(prepared.tokenizer().clone()),
@@ -1414,6 +1324,11 @@ impl WorkflowRuntime {
         let resources = governor.managed_cpu_memory_resources(
             nxrt_ep_cpu::CpuCacheRetention::new(memory_plan.f32_weight_cache_admitted),
         )?;
+        let placement = config
+            .host_placement
+            .as_deref()
+            .filter(|_| hosted_decoder.is_none())
+            .map(|p| (p, &scope));
         let mut components = match prepared {
             HostedWorkflowSource::Keyed(product) => {
                 let auxiliary = product
@@ -1430,11 +1345,6 @@ impl WorkflowRuntime {
                         )
                     })
                     .collect::<BTreeMap<_, _>>();
-                let placement = config
-                    .host_placement
-                    .as_deref()
-                    .filter(|_| hosted_decoder.is_none())
-                    .map(|p| (p, &scope));
                 native_component::NativeComponentSet::load(
                     native_component::NativeComponentSources::KeyedGraphs(&auxiliary, placement),
                     &device,
@@ -1452,6 +1362,7 @@ impl WorkflowRuntime {
                     .collect();
                 native_component::NativeComponentSet::load(
                     native_component::NativeComponentSources::Files {
+                        placement,
                         models: &auxiliary,
                         weights: &product.weights,
                     },
@@ -1463,7 +1374,7 @@ impl WorkflowRuntime {
             }
         };
         components.bind_semantic_payload_scope(scope)?;
-        runtime.backend.native_components = Some(RefCell::new(components));
+        runtime.backend.native_components = Some(Rc::new(RefCell::new(components)));
         // Preprocessing is part of the same actual authored workflow, not a second pipeline.
         let plan = Arc::get_mut(&mut runtime.plan)
             .context("new prepared workflow unexpectedly shares its initialization plan")?;
@@ -1485,19 +1396,19 @@ impl WorkflowRuntime {
     /// engine: a runtime holding its own beside the engine's would let each
     /// believe it had the whole tier to itself, and every reservation would be
     /// counted twice.
-    pub fn from_dir_with_session_options(
+    pub(crate) fn from_dir_with_session_options(
         pipeline_dir: &Path,
         config: EngineConfig,
-        session_options: SessionOptions,
+        session_options: LoadOptions,
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
         let config = WorkflowPackageConfig::admit(pipeline_dir, config)?;
         Self::build(pipeline_dir, config, session_options, None)
     }
 
-    pub fn from_dir_with_session_options_and_memory_authority_provider(
+    pub(crate) fn from_dir_with_session_options_and_memory_authority_provider(
         pipeline_dir: &Path,
         config: EngineConfig,
-        session_options: SessionOptions,
+        session_options: LoadOptions,
         provider: Arc<dyn MemoryAuthorityProvider>,
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
         let config = WorkflowPackageConfig::admit(pipeline_dir, config)?;
@@ -1509,10 +1420,8 @@ impl WorkflowRuntime {
     /// A single-decoder package's decoder is executed by the engine's fused
     /// decode session — the executor registered for
     /// `onnx-genai.autoregressive-decode`, which owns paged KV, the device fast
-    /// paths and the CUDA graph — so this runtime builds no ORT session for it,
-    /// plans no execution islands, and holds no resource governor: the decode
-    /// core it belongs to already owns all three, and a second of any of them
-    /// would double-count the same bytes.
+    /// paths and the CUDA graph. The interpreter borrows the existing
+    /// governor so each allocation is charged once.
     ///
     /// What it does own is the interpreter, which is the point. The loop bound,
     /// the liveness predicate, the carries, the emits and the token stream come
@@ -1525,7 +1434,7 @@ impl WorkflowRuntime {
         workflow: WorkflowSpec,
         decode_backend: EngineDecodeBackend,
         memory_strategy_plan: MemoryStrategyPlan,
-        models: PipelineModels,
+        models: WorkflowModels,
         speculative: Option<nxrt_metadata::SpeculativeContract>,
         session_allocation_scope: crate::ProcessorAllocationScope,
     ) -> anyhow::Result<Self> {
@@ -1537,8 +1446,6 @@ impl WorkflowRuntime {
         let row_wise_outputs = workflow::workflow_row_wise_outputs(compiled_workflow.graph());
         let movable_emit_values =
             workflow::compile_movable_emit_values(compiled_workflow.graph(), &workflow);
-        let device_bridge_components =
-            workflow::compile_device_bridge_components(compiled_workflow.graph(), &HashSet::new());
         let fast_index = workflow::WorkflowFastIndex::build(&workflow, &compiled_workflow);
         Ok(Self {
             plan: Arc::new(runtime_state::WorkflowPlan {
@@ -1550,7 +1457,6 @@ impl WorkflowRuntime {
                 fast_index,
                 row_wise_outputs,
                 movable_emit_values,
-                device_bridge_components,
                 memory_strategy_plan,
                 audio_memory: None,
                 audio_decode_limits: nxrt_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY,
@@ -1561,18 +1467,27 @@ impl WorkflowRuntime {
                 speculative,
             }),
             worker: runtime_state::WorkerRuntimeState::new(session_allocation_scope),
-            backend: runtime_state::WorkerBackend::new(models, Vec::new(), None),
-            _ort_environment: None,
+            backend: runtime_state::WorkerBackend::new(models, None),
         })
     }
 
     fn build(
         pipeline_dir: &Path,
         config: WorkflowPackageConfig,
-        mut session_options: SessionOptions,
+        mut session_options: LoadOptions,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
         let config = config.into_inner();
+        anyhow::ensure!(
+            config.host_placement.is_none()
+                || (config.decode_backend == EngineDecodeBackend::Native
+                    && config.native_state_files == crate::NativeStateFilePolicy::Disabled
+                    && matches!(
+                        config.native_device,
+                        None | Some(crate::NativeDecodeDevice::Cpu)
+                    )),
+            "Workflow Host placement requires Native CPU resources with state files disabled. Select Native CPU or omit Host placement"
+        );
         session_options.onnx_load_limits = config.onnx_load_limits;
         let mut decode_backend = config.decode_backend;
         let mut capability_error = None;
@@ -1661,22 +1576,11 @@ impl WorkflowRuntime {
         #[cfg(not(feature = "native-cuda"))]
         let memory_strategy_overrides = crate::engine::MemoryStrategyOverrides::default();
         let managed_vmm = matches!(config.limits.vram_limit, crate::ResourceLimit::Bytes(_));
-        #[cfg(feature = "ort-cuda")]
-        let managed_cuda_device_id = managed_cuda_bridge_device_id(
-            &session_options,
-            authority_provider.as_ref(),
-            &authority_domain,
-        )?;
-        #[cfg(not(feature = "ort-cuda"))]
-        let managed_cuda_device_id: Option<i32> = None;
         let memory_strategy_plan = build_memory_strategy_plan(MemoryStrategyPlanInput {
             config: &config,
             resolved_vram_bytes,
             residency_ceiling_bytes,
             model_weight_bytes: model_weights_bytes,
-            // #971: the resident dequantised f32 MatMulNBits cache is a native
-            // CPU EP kernel behaviour. Workflow components run on ORT sessions,
-            // which use their own kernels, so there is no expansion here.
             resident_f32_cache_bytes: 0,
             kv_config: crate::engine::governor_no_paged_kv_config(&config)?,
             graph: graph_memory,
@@ -1697,65 +1601,24 @@ impl WorkflowRuntime {
             force_managed_weight_streaming: crate::engine::force_managed_weight_streaming_enabled(),
         });
         log_memory_strategy_plan(&memory_strategy_plan, "workflow");
-        let runtime_manages_initializer_residency = managed_cuda_device_id.is_some();
-        let source_initializer_reservation = workflow_initializer_reservation_bytes(
-            model_weights_bytes,
-            0,
-            runtime_manages_initializer_residency,
-        )?;
-        // Reserve every component's package bytes before constructing the first
-        // session. CPU and ordinary ORT-CUDA sessions both own their initializer
-        // residency, so both need the fixed claim. A non-advisory managed VMM
-        // charges committed initializer pages itself and must not be charged a
-        // second time here.
         let resource_governor = component_governor(
             &config,
             None,
             model_weights_bytes,
-            source_initializer_reservation,
-            managed_cuda_device_id.and_then(|device| u32::try_from(device).ok()),
+            model_weights_bytes,
+            None,
             authority_provider.as_ref(),
             &authority_domain,
             None,
         )?;
-        if runtime_manages_initializer_residency {
-            let available = nxrt_memory_governor::MemoryGovernor::available(
-                &resource_governor.device_authority(),
-                nxrt_memory_api::Tier::Device,
-            );
-            anyhow::ensure!(
-                model_weights_bytes <= available,
-                "workflow source initializers require {model_weights_bytes} bytes before session \
-                 construction, but the shared managed CUDA authority has only {available} bytes \
-                 available"
-            );
-        }
-        // CUDA Graph capture applies to stable linked execution islands. Enabling
-        // it on every source component rejects valid setup/control-flow graphs
-        // before the workflow planner can determine capture eligibility.
-        let mut component_session_options = session_options.clone();
-        #[cfg(feature = "ort-cuda")]
-        let mut session_options = session_options;
-        #[cfg(feature = "ort-cuda")]
-        if let Some(allocator_config) = shared_cuda_allocator_config(
-            &session_options,
-            authority_provider.as_ref(),
-            &authority_domain,
-            &resource_governor,
-        )? {
-            component_session_options.use_managed_cuda_allocator(allocator_config.clone());
-            session_options.use_managed_cuda_allocator(allocator_config);
-        }
-        component_session_options.graph_capture = false;
-        // Under Native, every component executes on a native `InferenceSession`
-        // (see `native_component`), so building an ORT `Session` for each one is
-        // redundant, pulls in the ORT runtime unnecessarily, double-loads
-        // weights, and misreports the execution provider — and a native-only
-        // operator would make ORT reject the graph at load. Build ORT sessions
-        // only for the ORT backend; under Native, load backend-neutral graph I/O
-        // only (`PipelineAssets::graph_io_metadata`) so the package's I/O
-        // contract stays available without an ORT session.
         let native_device = if decode_backend == EngineDecodeBackend::Native {
+            anyhow::ensure!(
+                !matches!(
+                    config.native_device,
+                    Some(crate::NativeDecodeDevice::Cuda { .. })
+                ),
+                "explicit Native CUDA plugin does not support interpreted workflow composition yet; use a compatible authored decoder package or select another device"
+            );
             Some(crate::engine::resolve_native_decode_device(
                 config.native_device.clone(),
                 &session_options,
@@ -1763,22 +1626,8 @@ impl WorkflowRuntime {
         } else {
             None
         };
-        let models = if decode_backend == EngineDecodeBackend::Native {
-            nxrt_model_io::PipelineAssets::load_resolved(
-                directory.clone(),
-                component_session_options.onnx_load_limits,
-            )
-            .map(|assets| PipelineModels::from_assets(assets, component_session_options))
-            .map_err(anyhow::Error::from)
-        } else {
-            PipelineModels::load_resolved_with_component_options(
-                directory.clone(),
-                component_session_options,
-                session_options,
-            )
-            .map_err(anyhow::Error::from)
-        }
-        .map_err(|error| anyhow::anyhow!("Failed to load workflow components: {error}"))?;
+        let models = WorkflowModels::load(directory.clone(), session_options, decode_backend)
+            .map_err(|error| anyhow::anyhow!("Failed to load workflow components: {error}"))?;
 
         let speculative = directory
             .metadata
@@ -1799,129 +1648,11 @@ impl WorkflowRuntime {
                 device.require_retained_state_support()?;
             }
         }
-        let mut compiled_workflow = nxrt_metadata::lowering::compile_workflow(workflow.view())
+        let compiled_workflow = nxrt_metadata::lowering::compile_workflow(workflow.view())
             .map_err(|error| anyhow::anyhow!("Failed to lower workflow metadata: {error}"))?;
         let row_wise_outputs = workflow::workflow_row_wise_outputs(compiled_workflow.graph());
         let movable_emit_values =
             workflow::compile_movable_emit_values(compiled_workflow.graph(), &workflow);
-        let aliasable_output_values =
-            workflow::compile_aliasable_output_values(compiled_workflow.graph());
-        let bridge_graph = compiled_workflow.graph().clone();
-        // Source sessions stay resident when fusion adds linked sessions. Dry-run
-        // the same island linker before constructing any linked session and
-        // reserve the exact initializer payload of every island that can reach
-        // session creation. This is a topology-derived maximum: a component
-        // invoked in two different islands contributes twice, while a candidate
-        // the linker rejects contributes nothing.
-        // Values a speculative proposal driver consumes after a pass are real
-        // consumers island fusion cannot see; keep them live in both the
-        // reservation dry-run and the plan so the two agree.
-        let speculative_live_values =
-            speculative::externally_used_values(speculative.as_ref(), &workflow);
-        let maximum_island_initializer_bytes = islands::maximum_execution_island_initializer_bytes(
-            compiled_workflow.graph(),
-            &workflow,
-            &models,
-            &speculative_live_values,
-        )?;
-        let maximum_initializer_reservation = workflow_initializer_reservation_bytes(
-            model_weights_bytes,
-            maximum_island_initializer_bytes,
-            runtime_manages_initializer_residency,
-        )?;
-        let additional_initializer_reservation = maximum_initializer_reservation
-            .checked_sub(source_initializer_reservation)
-            .context("workflow initializer reservation accounting underflow")?;
-        let island_reservation_admitted = if runtime_manages_initializer_residency {
-            let available = nxrt_memory_governor::MemoryGovernor::available(
-                &resource_governor.device_authority(),
-                nxrt_memory_api::Tier::Device,
-            );
-            if maximum_island_initializer_bytes <= available {
-                true
-            } else {
-                tracing::warn!(
-                    additional_initializer_reservation = maximum_island_initializer_bytes,
-                    available,
-                    "workflow execution-island fusion declined because duplicate initializer \
-                     residency was not admitted"
-                );
-                false
-            }
-        } else {
-            match resource_governor.plan().reserve(
-                Holder::FixedDeviceReservation,
-                additional_initializer_reservation,
-            ) {
-                Ok(_) => true,
-                Err(error) => {
-                    tracing::warn!(
-                        additional_initializer_reservation,
-                        %error,
-                        "workflow execution-island fusion declined because duplicate initializer \
-                         residency was not admitted"
-                    );
-                    false
-                }
-            }
-        };
-        let execution_islands =
-            if island_reservation_admitted && decode_backend != EngineDecodeBackend::Native {
-                // Execution islands are an ORT `IoBinding` / CUDA-graph
-                // performance optimization. Native deliberately does not plan
-                // them: it retains the compiled graph's individual component
-                // nodes and drives each through the native seam. This is a
-                // functional path without ORT fallback, not an island or
-                // performance-parity claim.
-                compiled_workflow
-                    .rewrite_graph_preserving_state_plan(|graph| {
-                        islands::plan_execution_islands(
-                            graph,
-                            &workflow,
-                            &models,
-                            &aliasable_output_values,
-                            &speculative_live_values,
-                        )
-                    })
-                    .map_err(|error| {
-                        anyhow::anyhow!("Failed to plan workflow execution islands: {error}")
-                    })?
-            } else {
-                Vec::new()
-            };
-        let live_island_initializer_bytes =
-            islands::execution_island_initializer_bytes(&execution_islands)?;
-        let live_initializer_reservation = workflow_initializer_reservation_bytes(
-            model_weights_bytes,
-            live_island_initializer_bytes,
-            runtime_manages_initializer_residency,
-        )?;
-        let unused_initializer_reservation = if island_reservation_admitted {
-            maximum_initializer_reservation
-                .checked_sub(live_initializer_reservation)
-                .context("live workflow initializer residency exceeded its admitted maximum")?
-        } else {
-            0
-        };
-        let released = resource_governor.plan().release(
-            Holder::FixedDeviceReservation,
-            unused_initializer_reservation,
-        );
-        anyhow::ensure!(
-            released == unused_initializer_reservation,
-            "workflow initializer reservation release mismatch: requested \
-             {unused_initializer_reservation} bytes, released {released}"
-        );
-        let island_components = execution_islands
-            .iter()
-            .flat_map(|island| island.components().iter().cloned())
-            .collect::<HashSet<_>>();
-        let device_bridge_components =
-            workflow::compile_device_bridge_components(&bridge_graph, &island_components);
-        // Load a native session per component only when the native backend was
-        // requested, bound to the resolved native device/EP. The ORT
-        // `PipelineModels` above holds only backend-neutral graph I/O in that
-        // case (no ORT sessions were built).
         let session_allocation_scope = crate::ProcessorAllocationScope::external_host(
             Arc::new(resource_governor.memory().clone()),
             &resource_governor.process_memory_manager(),
@@ -1933,6 +1664,10 @@ impl WorkflowRuntime {
                 .expect("native device is resolved when the decode backend is Native");
             let mut components = native_component::NativeComponentSet::load(
                 native_component::NativeComponentSources::Files {
+                    placement: config
+                        .host_placement
+                        .as_deref()
+                        .map(|p| (p, &session_allocation_scope)),
                     models: &directory.model_paths,
                     weights: &graph_weights,
                 },
@@ -1941,12 +1676,19 @@ impl WorkflowRuntime {
                     let retention = nxrt_ep_cpu::CpuCacheRetention::new(
                         memory_strategy_plan.f32_weight_cache_admitted,
                     );
-                    match if workflow.storage_policy == nxrt_metadata::WorkflowStoragePolicy::PrivateHost
-                        || directory.spec.additional_workflows.values().any(|program| program.storage_policy == nxrt_metadata::WorkflowStoragePolicy::PrivateHost)
-                    { nxrt_metadata::WorkflowStoragePolicy::PrivateHost } else { workflow.storage_policy } {
-                        nxrt_metadata::WorkflowStoragePolicy::PrivateHost => resource_governor.managed_cpu_memory_resources(retention)
-                            .context("bind declared private Host workflow payloads to the Engine Host/process authority")?,
-                        nxrt_metadata::WorkflowStoragePolicy::Reusable => resource_governor.cpu_memory_resources(retention),
+                    let private = nxrt_metadata::WorkflowStoragePolicy::PrivateHost;
+                    if config.host_placement.is_some()
+                        || workflow.storage_policy == private
+                        || directory
+                            .spec
+                            .additional_workflows
+                            .values()
+                            .any(|p| p.storage_policy == private)
+                    {
+                        resource_governor.managed_cpu_memory_resources(retention)
+                            .context("bind workflow placement and private payloads to the Engine Host/process authority")?
+                    } else {
+                        resource_governor.cpu_memory_resources(retention)
                     }
                 },
                 // Admit mapped external weight sources when the selected plugin
@@ -1968,10 +1710,8 @@ impl WorkflowRuntime {
                 let support = (|| -> anyhow::Result<_> {
                     state_file::require_supported_platform()?;
                     anyhow::ensure!(
-                        directory.adapters.is_none()
-                            && speculative.is_none()
-                            && execution_islands.is_empty(),
-                        "portable workflow files require complete ordinary Native CPU participants; adapter services, speculative workflows and execution islands need their own portable participants"
+                        directory.adapters.is_none() && speculative.is_none(),
+                        "portable workflow files require complete ordinary Native CPU participants without adapters or speculation"
                     );
                     // A complete file participant includes authored map/output
                     // carriers as well as kernel codecs. Reuse the interpreter's
@@ -2016,7 +1756,6 @@ impl WorkflowRuntime {
                     .is_some_and(|set| set.borrow().portable_identity.is_some()),
             "required workflow state files need complete Native CPU participants and package identity; select backend=native and a supported workflow"
         );
-        let ort_environment = models.environment_handle();
         let worker = runtime_state::WorkerRuntimeState::new(session_allocation_scope);
         if directory.adapters.is_some() {
             let mut cache =
@@ -2037,7 +1776,6 @@ impl WorkflowRuntime {
                 fast_index,
                 row_wise_outputs,
                 movable_emit_values,
-                device_bridge_components,
                 memory_strategy_plan,
                 audio_memory: Some(resource_governor.memory_accounting()),
                 audio_decode_limits: config.audio_decode_limits,
@@ -2051,12 +1789,7 @@ impl WorkflowRuntime {
                 speculative,
             }),
             worker,
-            backend: runtime_state::WorkerBackend::new(
-                models,
-                execution_islands,
-                native_components,
-            ),
-            _ort_environment: ort_environment,
+            backend: runtime_state::WorkerBackend::new(models, native_components),
         };
         runtime.admit_named_programs()?;
         Ok((runtime, resource_governor))
@@ -2123,9 +1856,6 @@ impl WorkflowRuntime {
 
     /// Open one execution pass over this worker's state (§3.3).
     ///
-    /// Minting the pass id here is what invalidates the previous pass's cached
-    /// service state: an island or a stable binding compares the id it was
-    /// written under against the id of the pass now running.
     pub(crate) fn begin_pass(&self, max_iterations_only: bool) -> runtime_state::WorkflowPass {
         self.worker.begin_pass(max_iterations_only)
     }
@@ -2196,7 +1926,7 @@ impl WorkflowRuntime {
                 anyhow::anyhow!(
                     "the native backend reports CUDA device ordinal {ordinal}, which does not fit \
                      in the i32 a CUDA device id is; select a device in 0..={} with \
-                     ONNX_GENAI_CUDA_DEVICE",
+                     NXRT_CUDA_DEVICE",
                     i32::MAX
                 )
             })?;
@@ -2619,7 +2349,7 @@ impl WorkflowRuntime {
             variant,
             self.plan.decode_backend,
             self.plan.memory_strategy_plan.clone(),
-            PipelineModels::hosted(
+            WorkflowModels::hosted(
                 directory,
                 crate::engine::session_options_with_load_limits(
                     self.backend.models.assets.onnx_load_limits,
@@ -2832,7 +2562,7 @@ impl WorkflowRuntime {
         &self.plan.memory_strategy_plan
     }
 
-    pub(crate) fn models(&self) -> &PipelineModels {
+    pub(crate) fn models(&self) -> &WorkflowModels {
         &self.backend.models
     }
 
@@ -2844,20 +2574,25 @@ impl WorkflowRuntime {
         if let Some(native) = self.backend.native_components.as_ref() {
             return native.borrow().device_label().to_string();
         }
-        let mut summaries = self
-            .backend
-            .models
-            .sessions
-            .values()
-            .map(|session| session.execution_provider_status().summary())
-            .collect::<Vec<_>>();
-        summaries.sort();
-        summaries.dedup();
-        if summaries.is_empty() {
-            "native".to_string()
-        } else {
-            summaries.join("; ")
+        #[cfg(test)]
+        {
+            let mut summaries = self
+                .backend
+                .models
+                .sessions
+                .values()
+                .map(|session| session.execution_provider_status().summary())
+                .collect::<Vec<_>>();
+            summaries.sort();
+            summaries.dedup();
+            if summaries.is_empty() {
+                "native".to_string()
+            } else {
+                summaries.join("; ")
+            }
         }
+        #[cfg(not(test))]
+        "native".to_string()
     }
 
     pub fn adapter_lifecycle_diagnostic(&self) -> AdapterLifecycleDiagnostic {
@@ -3121,6 +2856,19 @@ impl WorkflowRuntime {
         checkpoint: &WorkflowSessionCheckpoint,
     ) -> anyhow::Result<()> {
         self.require_session_idle(session_id)?;
+        if !self.plan.workflow.manifest.session_input_cells.is_empty()
+            || !checkpoint
+                .plan
+                .workflow
+                .manifest
+                .session_input_cells
+                .is_empty()
+        {
+            anyhow::ensure!(
+                Arc::ptr_eq(&self.plan, &checkpoint.plan),
+                "input-bound workflow checkpoint belongs to a different plan; restore on the original engine"
+            );
+        }
         let mut encoder_version = None;
         if self.plan.decode_backend == crate::EngineDecodeBackend::Native
             && self.has_session_encoder_source()
@@ -3198,33 +2946,7 @@ impl WorkflowRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::{GenerationControl, workflow_initializer_reservation_bytes};
-
-    #[test]
-    fn fused_workflow_reserves_source_and_every_linked_initializer_copy() {
-        assert_eq!(
-            workflow_initializer_reservation_bytes(100, 75, false).unwrap(),
-            175
-        );
-    }
-
-    #[test]
-    fn managed_vmm_does_not_double_charge_initializer_residency() {
-        assert_eq!(
-            workflow_initializer_reservation_bytes(100, 75, true).unwrap(),
-            0
-        );
-    }
-
-    #[test]
-    fn workflow_initializer_reservation_rejects_overflow() {
-        assert!(workflow_initializer_reservation_bytes(u64::MAX, 1, false).is_err());
-        assert!(
-            workflow_initializer_reservation_bytes(u64::MAX, 1, true).is_err(),
-            "managed accounting still validates the topology-derived maximum"
-        );
-    }
-
+    use super::GenerationControl;
     #[test]
     fn cancellation_and_commit_have_one_atomic_winner() {
         for _ in 0..256 {
@@ -3250,530 +2972,6 @@ mod tests {
             assert_ne!(
                 committed, cancelled,
                 "the race must linearize to either committed-new or aborted-old"
-            );
-        }
-    }
-
-    #[cfg(feature = "ort-cuda")]
-    mod cuda_managed_bridge {
-        use super::super::WorkflowRuntime;
-        use crate::{
-            DeviceCompatibilityDomain, DeviceMemoryAuthority, EngineConfig, GeneratePrompt,
-            GenerateRequest, MemoryAuthorityProvider, ProcessMemoryManager, ResourceLimit,
-        };
-        use nxrt_model_io::DataType;
-        use nxrt_model_io::Value;
-        use nxrt_ort::OrtValueExt as _;
-        use nxrt_ort::{SessionOptions, available_execution_providers, ep_selection};
-        use std::fs;
-        use std::path::{Path, PathBuf};
-        use std::sync::{Arc, Mutex, OnceLock};
-        use std::time::{Duration, Instant};
-
-        const BATCH: usize = 4;
-        const VOCAB: usize = 128;
-
-        const DECODER: &str = r#"
-ir_version: 8
-graph {
-  node {
-    input: "scores" output: "logits" op_type: "Softmax"
-    attribute { name: "axis" i: -1 type: INT }
-  }
-  name: "decoder"
-  input { name: "scores" type { tensor_type { elem_type: 1 shape {
-    dim { dim_param: "batch" } dim { dim_param: "vocabulary" }
-  }}}}
-  output { name: "logits" type { tensor_type { elem_type: 1 shape {
-    dim { dim_param: "batch" } dim { dim_param: "vocabulary" }
-  }}}}
-}
-opset_import { domain: "" version: 13 }
-"#;
-
-        const SAMPLER: &str = r#"
-ir_version: 8
-graph {
-  node {
-    input: "logits" output: "token" op_type: "ArgMax"
-    attribute { name: "axis" i: -1 type: INT }
-    attribute { name: "keepdims" i: 0 type: INT }
-  }
-  name: "sampler"
-  input { name: "logits" type { tensor_type { elem_type: 1 shape {
-    dim { dim_param: "batch" } dim { dim_param: "vocabulary" }
-  }}}}
-  output { name: "token" type { tensor_type { elem_type: 7 shape {
-    dim { dim_param: "batch" }
-  }}}}
-}
-opset_import { domain: "" version: 13 }
-"#;
-
-        const TERMINATION: &str = r#"
-ir_version: 8
-graph {
-  node { input: "token" input: "eos" output: "done" op_type: "Equal" }
-  name: "termination"
-  input { name: "token" type { tensor_type { elem_type: 7 shape {
-    dim { dim_param: "batch" }
-  }}}}
-  input { name: "eos" type { tensor_type { elem_type: 7 shape {
-    dim { dim_value: 1 }
-  }}}}
-  output { name: "done" type { tensor_type { elem_type: 9 shape {
-    dim { dim_param: "batch" }
-  }}}}
-}
-opset_import { domain: "" version: 13 }
-"#;
-
-        #[derive(Debug, Clone)]
-        struct FixedAuthorityProvider {
-            manager: ProcessMemoryManager,
-            authority: DeviceMemoryAuthority,
-        }
-
-        impl FixedAuthorityProvider {
-            fn new(device_id: u32) -> Self {
-                let capacity = nxrt_cuda_memory::cudart::device_memory_info(device_id as i32)
-                    .map(|memory| memory.total_bytes)
-                    .unwrap_or(1 << 33);
-                Self::with_capacity(device_id, capacity as u64)
-            }
-
-            fn with_capacity(device_id: u32, capacity: u64) -> Self {
-                let manager = ProcessMemoryManager::new().expect("process memory manager");
-                Self {
-                    manager,
-                    authority: DeviceMemoryAuthority::new(
-                        DeviceCompatibilityDomain::Cuda(device_id),
-                        capacity,
-                    ),
-                }
-            }
-        }
-
-        impl MemoryAuthorityProvider for FixedAuthorityProvider {
-            fn host_authority(
-                &self,
-                host_bytes: u64,
-                disk_bytes: u64,
-            ) -> anyhow::Result<crate::HostMemoryAuthority> {
-                Ok(crate::HostMemoryAuthority::new(host_bytes, disk_bytes))
-            }
-
-            fn process_memory_manager(&self) -> ProcessMemoryManager {
-                self.manager.clone()
-            }
-
-            fn validate_limit(
-                &self,
-                domain: &DeviceCompatibilityDomain,
-                _requested: ResourceLimit,
-            ) -> anyhow::Result<()> {
-                anyhow::ensure!(
-                    domain == self.authority.domain(),
-                    "unexpected compatibility domain {domain}"
-                );
-                Ok(())
-            }
-
-            fn authority(
-                &self,
-                domain: &DeviceCompatibilityDomain,
-                _resolved_limit_bytes: u64,
-            ) -> anyhow::Result<DeviceMemoryAuthority> {
-                anyhow::ensure!(
-                    domain == self.authority.domain(),
-                    "unexpected compatibility domain {domain}"
-                );
-                Ok(self.authority.clone())
-            }
-        }
-
-        fn ort_test_lock() -> &'static Mutex<()> {
-            static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-            LOCK.get_or_init(|| Mutex::new(()))
-        }
-
-        fn cuda_ready() -> bool {
-            available_execution_providers()
-                .ok()
-                .is_some_and(|providers| {
-                    providers
-                        .iter()
-                        .any(|provider| provider.eq_ignore_ascii_case("CUDAExecutionProvider"))
-                })
-                && nxrt_cuda_memory::cudart::device_memory_info(0).is_ok()
-        }
-
-        fn package_root(name: &str) -> anyhow::Result<PathBuf> {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/test-fixtures/pipeline-managed-cuda-bridge")
-                .join(name);
-            fs::create_dir_all(&root)?;
-            fs::write(root.join("inference_metadata.yaml"), workflow_metadata())?;
-            fs::write(root.join("decoder.onnx.textproto"), DECODER)?;
-            fs::write(root.join("sampler.onnx.textproto"), SAMPLER)?;
-            fs::write(root.join("termination.onnx.textproto"), TERMINATION)?;
-            Ok(root)
-        }
-
-        fn workflow_metadata() -> String {
-            format!(
-                r#"
-pipeline:
-  workflow:
-    manifest: {{}}
-    inputs:
-      logits:
-        contract: {{ dtype: float32, shape: [{BATCH}, {VOCAB}] }}
-        role: {{ kind: opaque }}
-        source: {{ kind: application, name: logits }}
-        required: true
-      eos:
-        contract: {{ dtype: int64, shape: [1] }}
-        role: {{ kind: opaque }}
-        source: {{ kind: application, name: eos }}
-        required: true
-    outputs:
-      token:
-        contract: {{ dtype: int64, shape: [{BATCH}] }}
-        role: tokens
-        stage: pre_adapter
-      done:
-        contract: {{ dtype: bool, shape: [{BATCH}] }}
-        role: tensor
-        stage: pre_adapter
-    components:
-      decoder:
-        implementation: {{ kind: onnx, artifact: decoder.onnx.textproto }}
-      sampler:
-        implementation: {{ kind: onnx, artifact: sampler.onnx.textproto }}
-      termination:
-        implementation: {{ kind: onnx, artifact: termination.onnx.textproto }}
-    steps:
-      - kind: invoke
-        component: decoder
-        inputs: {{ scores: logits }}
-        outputs: {{ logits: policy_logits }}
-      - kind: invoke
-        component: sampler
-        inputs: {{ logits: policy_logits }}
-        outputs: {{ token: sampled }}
-      - kind: invoke
-        component: termination
-        inputs: {{ token: sampled, eos: eos }}
-        outputs: {{ done: is_done }}
-      - kind: emit
-        value: sampled
-        output: token
-        mode: replace
-      - kind: emit
-        value: is_done
-        output: done
-        mode: replace
-"#
-            )
-        }
-
-        fn logits_bytes() -> Vec<u8> {
-            (0..BATCH * VOCAB)
-                .flat_map(|index| {
-                    let value = ((index % VOCAB) as f32 * 0.0001).sin();
-                    value.to_le_bytes()
-                })
-                .collect()
-        }
-
-        fn workflow_request() -> anyhow::Result<super::super::PipelineGenerateRequest> {
-            let request = GenerateRequest::new(GeneratePrompt::TokenIds(Vec::new()));
-            Ok(super::super::PipelineGenerateRequest::new(request)
-                .with_input(
-                    "logits",
-                    Value::from_raw_bytes(
-                        logits_bytes(),
-                        &[BATCH as i64, VOCAB as i64],
-                        DataType::Float32,
-                    )?,
-                )
-                .with_input("eos", Value::from_slice_i64(&[0], &[1])?))
-        }
-
-        fn wait_for_allocator_idle(
-            engine: &WorkflowRuntime,
-            governor: &crate::engine::EngineResourceGovernor,
-            expected_live_allocations: usize,
-        ) -> anyhow::Result<()> {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                let snapshot = governor.process_memory_manager().snapshot()?;
-                let stats = engine
-                    .backend
-                    .models
-                    .environment()?
-                    .managed_cuda_allocator_stats(0)
-                    .expect("managed CUDA allocator stats");
-                if snapshot.allocations.len() == expected_live_allocations
-                    && stats.deferred_release_pending == 0
-                {
-                    return Ok(());
-                }
-                anyhow::ensure!(
-                    Instant::now() < deadline,
-                    "managed CUDA allocator never returned to {expected_live_allocations} live \
-                     allocations; snapshot={} stats={stats:?}",
-                    snapshot.allocations.len()
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-
-        #[test]
-        fn shared_cuda_allocator_bridge_is_visible_to_component_and_island_sessions() {
-            let _guard = ort_test_lock()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !cuda_ready() {
-                return;
-            }
-
-            let root = package_root("component-and-island").expect("workflow fixture");
-            let provider = Arc::new(FixedAuthorityProvider::new(0));
-            let options = SessionOptions::with_execution_provider(ep_selection("cuda"))
-                .with_intra_op_threads(1);
-            let (mut engine, engine_governor) =
-                WorkflowRuntime::from_dir_with_session_options_and_memory_authority_provider(
-                    &root,
-                    EngineConfig::default(),
-                    options,
-                    provider,
-                )
-                .expect("pipeline engine");
-            assert!(
-                !engine.backend.execution_islands.is_empty(),
-                "workflow should lower into an execution island"
-            );
-            let build_stats = engine
-                .backend
-                .models
-                .environment()
-                .expect("pipeline environment")
-                .managed_cuda_allocator_stats(0)
-                .expect("managed CUDA allocator stats");
-            assert!(
-                build_stats.total_allocations > 0 && build_stats.reserve_allocations > 0,
-                "session construction did not allocate through the managed CUDA bridge: \
-                 {build_stats:?}"
-            );
-
-            engine
-                .run_pipeline(workflow_request().expect("workflow request"))
-                .expect("workflow run");
-            let island = engine
-                .execution_island_diagnostics()
-                .into_iter()
-                .next()
-                .expect("execution island diagnostics");
-            assert!(island.runs > 0, "execution island never ran: {island:?}");
-            let after_run = engine
-                .backend
-                .models
-                .environment()
-                .expect("pipeline environment")
-                .managed_cuda_allocator_stats(0)
-                .expect("managed CUDA allocator stats");
-            assert!(
-                after_run.deferred_release_quarantined == 0
-                    && after_run.deferred_release_enqueue_failures == 0,
-                "runtime frees must reclaim after device quiescence without quarantine: \
-                 {after_run:?}"
-            );
-            wait_for_allocator_idle(
-                &engine,
-                &engine_governor,
-                engine_governor
-                    .process_memory_manager()
-                    .snapshot()
-                    .expect("baseline snapshot")
-                    .allocations
-                    .len(),
-            )
-            .expect("idle after run");
-
-            let baseline_live_allocations = engine_governor
-                .process_memory_manager()
-                .snapshot()
-                .expect("baseline snapshot")
-                .allocations
-                .len();
-            let component_allocator = engine
-                .backend
-                .models
-                .session("decoder")
-                .expect("component session")
-                .device_allocator()
-                .expect("component device allocator")
-                .expect("CUDA device allocator");
-            let component_value = Value::empty_in(
-                &[BATCH as i64, VOCAB as i64],
-                DataType::Float32,
-                &component_allocator,
-            )
-            .expect("component-managed device allocation");
-            let island_allocator = engine.backend.execution_islands[0]
-                .session()
-                .device_allocator()
-                .expect("island device allocator")
-                .expect("CUDA island allocator");
-            let island_value = Value::empty_in(&[BATCH as i64], DataType::Int64, &island_allocator)
-                .expect("island-managed device allocation");
-            let live_snapshot = engine_governor
-                .process_memory_manager()
-                .snapshot()
-                .expect("live snapshot");
-            assert!(
-                live_snapshot.allocations.len() >= baseline_live_allocations + 2,
-                "component and island allocations were not both published through the shared \
-                 process memory manager: baseline={baseline_live_allocations} now={} ",
-                live_snapshot.allocations.len()
-            );
-
-            drop(component_value);
-            drop(island_value);
-            wait_for_allocator_idle(&engine, &engine_governor, baseline_live_allocations)
-                .expect("component and island frees must settle");
-        }
-
-        #[test]
-        fn shared_cuda_allocator_bridge_survives_graph_capture() {
-            let _guard = ort_test_lock()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !cuda_ready() {
-                return;
-            }
-
-            let root = package_root("graph-capture").expect("workflow fixture");
-            let provider = Arc::new(FixedAuthorityProvider::new(0));
-            let mut options = SessionOptions::with_execution_provider(ep_selection("cuda"))
-                .with_intra_op_threads(1);
-            options.graph_capture = true;
-            let (mut engine, _engine_governor) =
-                WorkflowRuntime::from_dir_with_session_options_and_memory_authority_provider(
-                    &root,
-                    EngineConfig::default(),
-                    options,
-                    provider,
-                )
-                .expect("pipeline engine");
-
-            engine
-                .run_pipeline(workflow_request().expect("workflow request"))
-                .expect("capture warmup run");
-            engine
-                .run_pipeline(workflow_request().expect("workflow request"))
-                .expect("capture replay run");
-            let island = engine
-                .execution_island_diagnostics()
-                .into_iter()
-                .next()
-                .expect("execution island diagnostics");
-            assert!(
-                island.capture_eligible,
-                "expected a capture-eligible island: {island:?}"
-            );
-            assert!(island.captures >= 1, "island never captured: {island:?}");
-            assert!(island.replays >= 1, "island never replayed: {island:?}");
-            let stats = engine
-                .backend
-                .models
-                .environment()
-                .expect("pipeline environment")
-                .managed_cuda_allocator_stats(0)
-                .expect("managed CUDA allocator stats");
-            assert!(
-                stats.deferred_release_pending == 0
-                    && stats.deferred_release_quarantined == 0
-                    && stats.deferred_release_enqueue_failures == 0,
-                "graph-captured workflow did not settle managed CUDA allocator accounting: \
-                 {stats:?}"
-            );
-        }
-
-        #[test]
-        fn managed_initializer_residency_is_charged_once_near_the_device_limit() {
-            let _guard = ort_test_lock()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !cuda_ready() {
-                return;
-            }
-
-            let root = package_root("near-budget-single-charge").expect("workflow fixture");
-            let options = SessionOptions::with_execution_provider(ep_selection("cuda"))
-                .with_intra_op_threads(1);
-            let calibration_provider = Arc::new(FixedAuthorityProvider::new(0));
-            let (calibration, calibration_governor) =
-                WorkflowRuntime::from_dir_with_session_options_and_memory_authority_provider(
-                    &root,
-                    EngineConfig::default(),
-                    options.clone(),
-                    calibration_provider,
-                )
-                .expect("calibration pipeline engine");
-            let calibration_snapshot = calibration_governor
-                .process_memory_manager()
-                .snapshot()
-                .expect("calibration PMM snapshot");
-            let actual_initializer_charge = calibration_snapshot.charged_bytes;
-            assert!(actual_initializer_charge > 0);
-            let package_bytes = [
-                "decoder.onnx.textproto",
-                "sampler.onnx.textproto",
-                "termination.onnx.textproto",
-            ]
-            .into_iter()
-            .map(|name| {
-                fs::metadata(root.join(name))
-                    .expect("component metadata")
-                    .len()
-            })
-            .sum::<u64>();
-            drop(calibration);
-
-            let limit = actual_initializer_charge
-                .checked_add(package_bytes / 2)
-                .expect("near-budget limit");
-            let provider = Arc::new(FixedAuthorityProvider::with_capacity(0, limit));
-            let mut config = EngineConfig::default();
-            config.limits.vram_limit = ResourceLimit::Bytes(limit);
-            let (_engine, engine_governor) =
-                WorkflowRuntime::from_dir_with_session_options_and_memory_authority_provider(
-                    &root, config, options, provider,
-                )
-                .expect("a model that fits once must not fail from a duplicate fixed reservation");
-            let snapshot = engine_governor
-                .process_memory_manager()
-                .snapshot()
-                .expect("near-budget PMM snapshot");
-            assert!(
-                snapshot.charged_bytes <= limit,
-                "managed initializer charges exceeded the shared authority limit: {snapshot:?}"
-            );
-            assert!(
-                engine_governor
-                    .plan()
-                    .breakdown()
-                    .iter()
-                    .all(|(name, _, bytes)| *name != "fixed device reservation" || *bytes == 0),
-                "managed ORT initializer residency must not keep a second fixed reservation"
-            );
-            assert_eq!(
-                snapshot.authority_snapshots[0].used[0],
-                engine_governor.snapshot().vram.used,
-                "PMM and engine snapshots must report the same canonical device charge"
             );
         }
     }
@@ -3870,7 +3068,7 @@ mod speculative_admission_tests {
             WorkflowRuntime::from_dir_with_session_options(
                 &fixture,
                 crate::fixture_engine_config(),
-                SessionOptions::default(),
+                LoadOptions::default(),
             ),
             "WorkflowRuntime::from_dir_with_session_options",
         );
@@ -3883,7 +3081,7 @@ mod speculative_admission_tests {
             WorkflowRuntime::from_dir_with_session_options_and_memory_authority_provider(
                 &fixture,
                 crate::fixture_engine_config(),
-                SessionOptions::default(),
+                LoadOptions::default(),
                 Arc::new(NeverCalledAuthorityProvider),
             ),
             "WorkflowRuntime::from_dir_with_session_options_and_memory_authority_provider",
@@ -3923,7 +3121,7 @@ mod speculative_admission_tests {
                 workflow,
                 EngineDecodeBackend::Ort,
                 MemoryStrategyPlan::unknown(0, None, "candidate-tree admission test"),
-                PipelineModels::hosted(directory, SessionOptions::default(), None),
+                WorkflowModels::hosted(directory, LoadOptions::default(), None),
                 metadata.speculative,
                 crate::ProcessorAllocationScope::standalone(16 * 1024 * 1024),
             ),
@@ -4000,7 +3198,7 @@ mod iteration_runtime_tests {
 /// which.
 #[cfg(test)]
 mod state_split_contracts {
-    use super::runtime_state::{PassId, WorkflowPlan, assert_impl_all, assert_not_impl_all};
+    use super::runtime_state::{WorkflowPlan, assert_impl_all, assert_not_impl_all};
     use super::*;
 
     // §3.1: the plan is shareable because it is frozen. If a mutable cell is
@@ -4039,39 +3237,6 @@ mod state_split_contracts {
             Arc::strong_count(runtime.plan()),
             1,
             "the borrowed clone is released with the thread that read it"
-        );
-        Ok(())
-    }
-
-    /// Pass ids come from the worker that runs the pass, and start at "none".
-    ///
-    /// The id is what invalidates a previous pass's cached service state, so a
-    /// runtime that has run nothing must not compare equal to one that has run
-    /// a pass — which is what `PassId::NONE` is for.
-    #[test]
-    fn each_pass_gets_a_fresh_id_from_the_worker_that_runs_it() -> anyhow::Result<()> {
-        let runtime = generation::test_decoder_runtime()?;
-        assert_eq!(
-            runtime.worker.current_pass(),
-            PassId::NONE,
-            "a runtime that has run nothing is in no pass"
-        );
-        let first = runtime.begin_pass(false);
-        let second = runtime.begin_pass(false);
-        assert_ne!(first.id, second.id, "two passes must not share an id");
-        assert_eq!(runtime.worker.current_pass(), second.id);
-
-        // A re-authored iteration variant is a second interpreter with its own
-        // worker state, so it counts its own passes. Its ids are only ever
-        // compared against its own cached state, which is what makes a
-        // worker-local namespace sound.
-        let variant = runtime.iteration_runtime(IterationPolicy::ContinuousBatch)?;
-        assert_eq!(variant.worker.current_pass(), PassId::NONE);
-        assert_eq!(variant.begin_pass(false).id, first.id);
-        assert_eq!(
-            runtime.worker.current_pass(),
-            second.id,
-            "a variant's pass must not advance its parent's"
         );
         Ok(())
     }
@@ -4123,91 +3288,6 @@ mod state_split_contracts {
         Ok(())
     }
 
-    /// Dropping the runtime still releases the values it cached.
-    ///
-    /// A `Value` is a bare `OrtValue` handle with no back-reference to the
-    /// allocator it came from (§3.4), so nothing in the type system orders their
-    /// release and the clears in `Drop` are load-bearing. Moving the maps into
-    /// worker state moved those clears; it did not remove them. Holding a second
-    /// `Arc` to a cached output is how that is observed: if the drop path stops
-    /// clearing, the count stays at two.
-    // The output cache is keyed to `Arc<Value>` because that is the owner type
-    // the stable-binding path uses; the refcount is never contended because the
-    // whole worker is single-threaded, which is exactly what this asserts.
-    #[allow(clippy::arc_with_non_send_sync)]
-    #[test]
-    fn dropping_the_runtime_still_releases_the_values_it_cached() -> anyhow::Result<()> {
-        let runtime = generation::test_decoder_runtime()?;
-        let cached = Arc::new(Value::from_slice_i64(&[11, 12], &[1, 2])?);
-        runtime.worker.component_outputs.borrow_mut().insert(
-            (
-                "decoder".to_string(),
-                "logits".to_string(),
-                vec![1, 2],
-                "f32".to_string(),
-            ),
-            Arc::clone(&cached),
-        );
-        assert_eq!(Arc::strong_count(&cached), 2);
-        drop(runtime);
-        assert_eq!(
-            Arc::strong_count(&cached),
-            1,
-            "the drop path must release cached values, and before the allocators \
-             that own their memory"
-        );
-        Ok(())
-    }
-
-    /// And releases them *before* the allocators, which drop order alone would
-    /// not guarantee.
-    ///
-    /// Release order is not observable from a test: a released `Value` reports
-    /// nothing, and an allocator freed too early is undefined behaviour rather
-    /// than a failed assertion. So this reads the two places the ordering lives
-    /// and fails if either the call or the sequence inside it is lost — which is
-    /// what #2019's contract and §13 Phase 1 both say must be retained.
-    #[test]
-    fn the_drop_path_clears_values_before_allocators() -> anyhow::Result<()> {
-        let source_of = |file: &str| -> anyhow::Result<String> {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("src/pipeline")
-                .join(file);
-            std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))
-        };
-
-        let owner = source_of("mod.rs")?;
-        let drop_impl = owner
-            .split("impl Drop for WorkflowRuntime")
-            .nth(1)
-            .context("WorkflowRuntime must keep its explicit Drop")?;
-        let drop_body = &drop_impl[..drop_impl.find("\n}").unwrap_or(drop_impl.len())];
-        assert!(
-            drop_body.contains("release_ort_state()"),
-            "WorkflowRuntime::drop must still release ORT state through its worker"
-        );
-
-        let state = source_of("runtime_state.rs")?;
-        let release = state
-            .split("fn release_ort_state")
-            .nth(1)
-            .context("worker state must keep release_ort_state")?;
-        let body = &release[..release.find("\n    }").unwrap_or(release.len())];
-        let position = |field: &str| {
-            body.find(&format!("{field}.get_mut().clear()"))
-                .unwrap_or_else(|| panic!("release_ort_state must clear {field}"))
-        };
-        assert!(
-            position("component_bindings") < position("component_outputs"),
-            "bindings hold bound values, so they are released first"
-        );
-        assert!(
-            position("component_outputs") < position("component_allocators"),
-            "a Value has no back-reference to its allocator, so values go first"
-        );
-        Ok(())
-    }
-
     /// One pass at a time per session, still refused by name.
     ///
     /// The lease set moved into worker state. It is the inner-layer invariant
@@ -4255,6 +3335,10 @@ impl WorkflowRuntime {
         if let Some(control) = &request.generation_control {
             control.check(GenerationBoundary::BeforeWorkflowNode)?;
         }
+        self.named_program(name)?.run_workflow_outputs(request)
+    }
+
+    pub(crate) fn named_program(&self, name: &str) -> anyhow::Result<Rc<Self>> {
         let cached = self.worker.named_programs.borrow().get(name).cloned();
         let runtime = match cached {
             Some(runtime) => runtime,
@@ -4273,8 +3357,13 @@ impl WorkflowRuntime {
         runtime
             .reject_candidate_tree_raw_execution("WorkflowRuntime::run_named_program_outputs")?;
         runtime.reject_dflash_raw_execution("WorkflowRuntime::run_named_program_outputs")?;
-        runtime.run_workflow_outputs(request)
+        Ok(runtime)
     }
+    pub(crate) fn streaming_program(&self) -> Option<Rc<Self>> {
+        let name = self.plan.workflow.manifest.streaming_program.as_ref()?;
+        self.worker.named_programs.borrow().get(name).cloned()
+    }
+
     fn prepare_named_program(&self, name: &str) -> anyhow::Result<Self> {
         let mut directory = self.backend.models.assets.directory.clone();
         let workflow = directory
@@ -4287,15 +3376,39 @@ impl WorkflowRuntime {
         let row_wise_outputs = workflow::workflow_row_wise_outputs(compiled_workflow.graph());
         let movable_emit_values =
             workflow::compile_movable_emit_values(compiled_workflow.graph(), &workflow);
-        let device_bridge_components =
-            workflow::compile_device_bridge_components(compiled_workflow.graph(), &HashSet::new());
         let execution_admission =
             WorkflowExecutionAdmission::from_speculative(None, Some(&workflow));
         execution_admission.require_supported()?;
         let mut names = std::collections::BTreeSet::new();
         collect_program_components(&workflow.steps, &mut names);
-        let (native_components, share_ort_sessions) = {
-            if let Some(source) = self.worker.hosted_program_sources.borrow().as_ref() {
+        // The two delivery modes are mutually exclusive uses of this worker.
+        // Keep separate value slots, counters and transactions, but retain the
+        // original provider sessions, including their imported weights.
+        let manifest = &self.plan.workflow.manifest;
+        let streaming = manifest.streaming_program.as_deref() == Some(name);
+        let shared = streaming || manifest.resident_programs.contains(name);
+        let native_components = {
+            if shared {
+                anyhow::ensure!(
+                    !streaming || workflow.inputs == self.plan.workflow.inputs,
+                    "streaming program '{name}' requires the same input contracts as its root"
+                );
+                anyhow::ensure!(
+                    workflow.manifest.resident_programs.is_empty()
+                        && workflow.manifest.streaming_program.is_none()
+                        && self.worker.hosted_program_sources.borrow().is_none()
+                        && [&workflow, &self.plan.workflow]
+                            .iter()
+                            .all(|p| p.effects.is_empty()
+                                && p.state
+                                    .values()
+                                    .all(|s| s.scope
+                                        == nxrt_metadata::WorkflowStateScope::Invocation)
+                                && p.components.values().all(|c| c.effects.is_empty())),
+                    "resident program '{name}' requires invocation-local, effect-free workflows on the same graph worker"
+                );
+                None
+            } else if let Some(source) = self.worker.hosted_program_sources.borrow().as_ref() {
                 let prepared = source.subset(&names);
                 for name in &names {
                     if matches!(
@@ -4308,7 +3421,7 @@ impl WorkflowRuntime {
                         );
                     }
                 }
-                (Some(RefCell::new(prepared.build()?)), false)
+                Some(RefCell::new(prepared.build()?))
             } else if let Some(source) = self.backend.native_components.as_ref() {
                 let prepared = source.borrow().prepare_program_sources(&names)?;
                 for name in &names {
@@ -4322,9 +3435,9 @@ impl WorkflowRuntime {
                         );
                     }
                 }
-                (Some(RefCell::new(prepared.build()?)), false)
-            } else if !self.backend.models.sessions.is_empty() {
-                (None, true)
+                Some(RefCell::new(prepared.build()?))
+            } else if self.plan.decode_backend != EngineDecodeBackend::Native {
+                None
             } else {
                 anyhow::bail!(
                     "named workflow has no admitted loaded graph/weight source inventory; reload through the Native Engine source loader"
@@ -4333,13 +3446,7 @@ impl WorkflowRuntime {
         };
         {
             directory.spec.workflow = workflow.clone();
-            let mut models = if share_ort_sessions {
-                self.backend
-                    .models
-                    .shared_session_sibling(directory, &names)
-            } else {
-                self.backend.models.session_free_sibling(directory)
-            };
+            let mut models = self.backend.models.sibling(directory, &names);
             if let Some(set) = &native_components {
                 models
                     .assets
@@ -4354,6 +3461,10 @@ impl WorkflowRuntime {
                 .map(adapters::WorkflowAdapterService::admit)
                 .transpose()?;
             let fast_index = workflow::WorkflowFastIndex::build(&workflow, &compiled_workflow);
+            let mut backend = runtime_state::WorkerBackend::new(models, native_components);
+            if shared {
+                backend.native_components = self.backend.native_components.clone();
+            }
             Ok(Self {
                 plan: Arc::new(runtime_state::WorkflowPlan {
                     #[cfg(feature = "workflow-test-support")]
@@ -4364,7 +3475,6 @@ impl WorkflowRuntime {
                     fast_index,
                     row_wise_outputs,
                     movable_emit_values,
-                    device_bridge_components,
                     memory_strategy_plan: self.plan.memory_strategy_plan.clone(),
                     audio_decode_limits: self.plan.audio_decode_limits,
                     audio_memory: self.plan.audio_memory.clone(),
@@ -4377,8 +3487,7 @@ impl WorkflowRuntime {
                 worker: runtime_state::WorkerRuntimeState::new(
                     self.worker.session_allocation_scope.clone(),
                 ),
-                backend: runtime_state::WorkerBackend::new(models, Vec::new(), native_components),
-                _ort_environment: None,
+                backend,
             })
         }
     }
@@ -4489,6 +3598,22 @@ impl WorkflowRuntime {
         Ok(())
     }
     pub(crate) fn admit_named_programs(&self) -> anyhow::Result<()> {
+        for name in self
+            .plan
+            .workflow
+            .manifest
+            .streaming_program
+            .iter()
+            .chain(&self.plan.workflow.manifest.resident_programs)
+        {
+            self.backend
+                .models
+                .assets
+                .directory
+                .spec
+                .selected_workflow(Some(name))
+                .map_err(anyhow::Error::msg)?;
+        }
         // A model-authored selector is the authority, not a client request.
         // Prepare the finite declared programs cold, before publishing an Engine.
         for name in self

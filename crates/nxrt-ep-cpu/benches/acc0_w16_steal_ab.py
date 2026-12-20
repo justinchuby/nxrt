@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Does work-stealing absorb the width-16 straggler?
 
+New runs compare fixed, default stealing and a null. The four-tile override
+was retired in #3442. Only replay includes that historical arm.
+
 WHY THIS EXISTS
 ---------------
 The straggler is now characterised and every mechanism proposed for it has been
@@ -21,7 +24,7 @@ lane out of fifteen runs ~55% slower for the whole life of a process.** A
 barrier then makes all fifteen wait for it.
 
 `DecodeSchedule::Steal` already exists in `decode_spmd.rs`, reachable through
-`ONNX_GENAI_CPU_DECODE_SCHEDULE=steal`, and it is **not the default** --
+`NXRT_CPU_DECODE_SCHEDULE=steal`, and it is **not the default** --
 `decode_schedule_from_raw` falls through to `Fixed`. A dynamic claim is exactly
 the structure that absorbs a persistently slow lane without knowing why it is
 slow. So the question is whether turning it on recovers the straggler wait, and
@@ -30,7 +33,7 @@ that is a default-selection question, which is mine.
 WHY THIS IS NOT THE PROFILED INSTRUMENT
 ---------------------------------------
 Every result quoted above came from the worker-split instrument with
-`ONNX_GENAI_CPU_DECODE_WORKER_PROFILE=1`, which is diagnostic-only: two clock
+`NXRT_PROFILE=workers`, which is diagnostic-only: two clock
 reads per worker per op, and it is already known to dissolve the width-16
 bimodality. It also cannot score this arm on its own terms -- under stealing
 `ops_spread` is non-zero *by design*, so `work_skew` stops being comparable
@@ -46,16 +49,16 @@ PRE-REGISTERED RULE (written before the first launch)
 Three arms, interleaved, rotating order, `--launches` each:
 
     fixed   default (`DecodeSchedule::Fixed`)
-    steal1  `ONNX_GENAI_CPU_DECODE_SCHEDULE=steal`, default tile granularity
+    steal1  `NXRT_CPU_DECODE_SCHEDULE=steal`, default tile granularity
             (`STEAL_TILES_PER_WORKER=1`)
-    steal4  the same, with `ONNX_GENAI_CPU_DECODE_STEAL_TILES_PER_WORKER=4`
+    steal4  the same, with four tiles per worker (historical)
     null    identical to `fixed` in every respect, carried under a different
             label
 
 RULE AMENDMENT (2026-08-24, before any data was taken under this rule)
 ----------------------------------------------------------------------
 The original rule had a single `steal` arm at default granularity. A smoke run
-found `ONNX_GENAI_CPU_DECODE_SCHEDULE=steal` to be **entirely inert** in a
+found `NXRT_CPU_DECODE_SCHEDULE=steal` to be **entirely inert** in a
 default build -- the parse arms selecting it were `#[cfg(feature = "mlas")]`
 while the claim path they select is pure-native -- so that run compared three
 identical arms and produced no usable data. The selector is now un-gated.
@@ -108,7 +111,7 @@ including when the arithmetic would otherwise have said ACCEPT.
 
 CONTROLS
 --------
-1.  **The knob is verified, not trusted.** `ONNX_GENAI_CPU_DECODE_AFFINITY`
+1.  **The knob is verified, not trusted.** `NXRT_CPU_DECODE_AFFINITY`
     (#1792) on this project is a user-facing control that is entirely inert, so
     before measuring, this probe checks that the `steal` arm actually reports a
     stealing pool. `decode_spmd.rs` prints `path=work-stealing-pool` when
@@ -145,15 +148,10 @@ import acc0_gap_matrix as H  # noqa: E402
 MIN_GAIN = 0.05
 REL_GAP = 0.25      # cluster split: a gap wider than this fraction of the median
 MIN_MODE_N = 3      # a cluster smaller than this is not a mode
-ARMS = ("fixed", "steal1", "steal4", "null")
-STEAL_ARMS = ("steal1", "steal4")
+ARMS = ("fixed", "steal1", "null")
 ENV = {
     "fixed": {},
-    "steal1": {"ONNX_GENAI_CPU_DECODE_SCHEDULE": "steal"},
-    "steal4": {
-        "ONNX_GENAI_CPU_DECODE_SCHEDULE": "steal",
-        "ONNX_GENAI_CPU_DECODE_STEAL_TILES_PER_WORKER": "4",
-    },
+    "steal1": {"NXRT_CPU_DECODE_SCHEDULE": "steal"},
     "null": {},
 }
 
@@ -240,24 +238,24 @@ def modes_of(vals):
 
 
 def report(records, attempted) -> int:
-    by = {a: [r["steady"] for r in records if r["arm"] == a and r["steady"]] for a in ARMS}
+    arms = (*ARMS, "steal4") if any(r["arm"] == "steal4" for r in records) else ARMS
+    steal_arms = [arm for arm in arms if arm.startswith("steal")]
+    by = {a: [r["steady"] for r in records if r["arm"] == a and r["steady"]] for a in arms}
     print()
-    for a in ARMS:
+    for a in arms:
         vals = sorted(s["ms_token"] for s in by[a])
         print(f"{a:<7} n={len(vals)} ms_token={[f'{v:.4f}' for v in vals]}")
-    if any(len(by[a]) < 3 for a in ARMS):
+    if any(len(by[a]) < 3 for a in arms):
         print("VERDICT: REPORT NOTHING -- an arm produced fewer than 3 usable launches")
         return 0
 
     # CONTROL 1: every steal arm must actually be a stealing pool, and the
-    # fixed/null arms must not be. An inert knob makes all four arms the same
-    # experiment wearing four labels -- which is exactly what the first smoke
-    # run of this probe turned out to be.
-    for arm in STEAL_ARMS:
+    # fixed/null arms must not be. An inert knob invalidates the comparison.
+    for arm in steal_arms:
         paths = {s["decode_width"] for s in by[arm]}
         print(f"CONTROL 1 {arm} width lines: {paths}")
-        if not [p for p in paths if "work-stealing" in p]:
-            print(f"CONTROL 1 FIRED: no launch in {arm} reported a work-stealing pool.")
+        if not all("work-stealing" in p for p in paths):
+            print(f"CONTROL 1 FIRED: some launches in {arm} did not report a work-stealing pool.")
             print("VERDICT: ABORT -- the knob did not take effect; nothing is compared.")
             return 0
     for arm in ("fixed", "null"):
@@ -267,16 +265,16 @@ def report(records, attempted) -> int:
             print("VERDICT: ABORT -- the baseline is not the fixed split.")
             return 0
 
-    raw = {a: [s["ms_token"] for s in by[a]] for a in ARMS}
+    raw = {a: [s["ms_token"] for s in by[a]] for a in arms}
     m = {a: statistics.median(v) for a, v in raw.items()}
     print()
-    for a in ARMS:
+    for a in arms:
         print(f"{a:<7} pooled median ms_token = {m[a]:.4f}")
 
-    split = {a: modes_of(raw[a]) for a in ARMS}
-    bimodal = {a: split[a][0] is not None for a in ARMS}
+    split = {a: modes_of(raw[a]) for a in arms}
+    bimodal = {a: split[a][0] is not None for a in arms}
     print(f"\nper-arm bimodality: "
-          + ", ".join(f"{a}={bimodal[a]}" for a in ARMS))
+          + ", ".join(f"{a}={bimodal[a]}" for a in arms))
 
     if not all(bimodal.values()):
         null_asym = abs(m["null"] / m["fixed"] - 1.0)
@@ -286,12 +284,12 @@ def report(records, attempted) -> int:
             print("VERDICT: REPORT THE NULL ONLY -- the harness cannot resolve an effect")
             print("         this size in this window. No claim about `steal` is licensed.")
             return 0
-        best = min(STEAL_ARMS, key=lambda a: m[a])
+        best = min(steal_arms, key=lambda a: m[a])
         gain = 1.0 - m[best] / m["fixed"]
         print(f"best steal arm = {best}  gain = {gain * 100:+.2f}%")
         if m[best] <= (1 - MIN_GAIN) * m["fixed"]:
             print(f"VERDICT: ACCEPT ({best})")
-        elif all(m[a] >= m["fixed"] for a in STEAL_ARMS):
+        elif all(m[a] >= m["fixed"] for a in steal_arms):
             print("VERDICT: REJECT -- no steal granularity beats the fixed split.")
         else:
             print("VERDICT: REPORT NOTHING -- below the bar.")
@@ -303,14 +301,14 @@ def report(records, attempted) -> int:
     print(f"{'arm':<7}{'n_fast':>7}{'med_fast':>10}{'n_slow':>7}{'med_slow':>10}"
           f"{'frac_fast':>11}{'excl':>6}")
     stat = {}
-    for a in ARMS:
+    for a in arms:
         fast, slow, excl = split[a]
         n = len(fast) + len(slow)
         stat[a] = {"fast": fast, "slow": slow, "frac": len(fast) / n, "excl": excl}
         print(f"{a:<7}{len(fast):>7}{statistics.median(fast):>10.4f}"
               f"{len(slow):>7}{statistics.median(slow):>10.4f}"
               f"{len(fast) / n:>11.3f}{len(excl):>6}")
-    allexcl = sorted(v for a in ARMS for v in stat[a]["excl"])
+    allexcl = sorted(v for a in arms for v in stat[a]["excl"])
     if allexcl:
         print(f"\nexcluded (clusters below n={MIN_MODE_N}, reported not hidden): "
               f"{[f'{v:.3f}' for v in allexcl]}")
@@ -324,7 +322,7 @@ def report(records, attempted) -> int:
         if asym >= MIN_GAIN / 2:
             print(f"  REPORT THE NULL ONLY in the {mode} mode -- unresolvable here.")
             continue
-        for a in STEAL_ARMS:
+        for a in steal_arms:
             g = 1.0 - statistics.median(stat[a][mode]) / statistics.median(base)
             v = "ACCEPT" if g >= MIN_GAIN else "REJECT" if g <= 0 else "NOTHING"
             verdicts[(a, mode)] = (g, v)
@@ -338,7 +336,7 @@ def report(records, attempted) -> int:
     f_fixed, f_null = stat["fixed"]["frac"], stat["null"]["frac"]
     aa = abs(f_fixed - f_null)
     print(f"  A/A floor |fixed - null| = {aa:.3f}")
-    for a in STEAL_ARMS:
+    for a in steal_arms:
         d = abs(stat[a]["frac"] - f_fixed)
         n1 = len(stat["fixed"]["fast"]) + len(stat["fixed"]["slow"])
         n2 = len(stat[a]["fast"]) + len(stat[a]["slow"])
@@ -352,7 +350,7 @@ def report(records, attempted) -> int:
     # each mode is reached. Combine them into the quantity a user experiences.
     print("\nmode-weighted expectation (per-arm fractions, per-arm mode medians):")
     ev = {}
-    for a in ARMS:
+    for a in arms:
         s = stat[a]
         ev[a] = s["frac"] * statistics.median(s["fast"]) + \
             (1 - s["frac"]) * statistics.median(s["slow"])
@@ -366,7 +364,7 @@ def report(records, attempted) -> int:
         print("         A/A null on the mode-weighted expectation is not resolvable, so")
         print("         no statement about end-to-end latency is licensed.")
         return 0
-    best = min(STEAL_ARMS, key=lambda a: ev[a])
+    best = min(steal_arms, key=lambda a: ev[a])
     net = 1.0 - ev[best] / ev["fixed"]
     print(f"net (best={best}): {net * 100:+.2f}%")
     if net >= MIN_GAIN:

@@ -1,8 +1,7 @@
 //! Single-owner lifecycle coordination for atomic generation and prefill turns.
 //!
-//! Every decode backend (ORT bare decoder, Native bare decoder, ORT/Native
-//! workflow, and prefill) owns its own physical KV/graph state and participant
-//! baseline, but they all share one resolution contract:
+//! The Native decoder, workflow interpreter and prefill each own physical
+//! state and a participant baseline. All three share one resolution contract.
 //!
 //! 1. **Work** produces either `Ok((output, pending_publication))` or `Err`.
 //! 2. **Commit** (`Ok` path): commits the participant, marks
@@ -17,11 +16,6 @@
 //!    failure in the error chain, and runs `settle`.
 
 use crate::pipeline::{GenerationControl, TurnAbortReason};
-
-mod ort_participant;
-pub(crate) use ort_participant::DecoderTurnParticipant;
-#[cfg(test)]
-pub(crate) use ort_participant::restore_full_prompt_pages;
 
 mod native_participant;
 #[cfg(all(test, feature = "native-cuda"))]

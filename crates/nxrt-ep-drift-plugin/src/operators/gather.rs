@@ -139,15 +139,17 @@ pub(crate) fn emit_checked(
     {
         return Err(invalid());
     }
-    // Packed half-precision tables (e.g. BF16/FP16 embedding tables) already
-    // arrive as flat `[1, 1, 1, total_words]` I32 buffers. When each row is a
+    // Flat embedding tables, including packed half-precision tables, already
+    // arrive as flat `[1, 1, 1, total_words]` buffers. When each row is a
     // whole number of 4-word slices, index them directly without emitting a
     // multi-GB `builder.reshape` copy over the entire table.
-    let flat_half = matches!(dtype, DataType::Float16 | DataType::BFloat16)
-        && word_columns % 4 == 0
-        && data.shape() == [1, 1, 1, outer * rows * word_columns];
-    let data = if flat_half {
-        data.clone()
+    let flat_rows = matches!(
+        dtype,
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32
+    ) && word_columns % 4 == 0
+        && data.storage_view()?.shape() == [1, 1, 1, outer * rows * word_columns];
+    let data = if flat_rows {
+        data.storage_view()?
     } else {
         builder.reshape(data, [1, outer, rows, word_columns])?
     };
@@ -157,7 +159,7 @@ pub(crate) fn emit_checked(
     )?;
     let selected = Tensor::new([1, outer, count, word_columns], scalar)?;
     let status = Tensor::new([1, 1, count, 1], Scalar::F32)?;
-    let read_expr = if flat_half {
+    let read_expr = if flat_rows {
         let row_slices = word_columns / 4;
         format!("args.data.Read(0, 0, (outer * {rows} + index) * {row_slices} + slice)")
     } else {

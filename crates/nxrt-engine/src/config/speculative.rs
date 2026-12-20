@@ -511,6 +511,7 @@ impl ResolvedMtpConfig {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn from_manual(config: MtpConfig) -> Self {
         Self {
             recurrent_cells: Vec::new(),

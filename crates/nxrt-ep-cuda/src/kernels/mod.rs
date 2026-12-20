@@ -3200,7 +3200,7 @@ mod tests {
         assert!(
             q8.contains("activation_arithmetic")
                 && q8.contains(nxrt_ir::packed_arithmetic::MODEL_METADATA_KEY)
-                && q8.contains("ONNX_GENAI_DEFER_EAGER_SYNC=0"),
+                && q8.contains("NXRT_DEFER_EAGER_SYNC=0"),
             "{q8}"
         );
         let mixed = super::describe_capture_error(
@@ -3379,7 +3379,7 @@ pub(crate) fn describe_capture_error(flags: u32) -> Option<String> {
         causes.push(format!("unrecognized bits 0x{:x}", flags & !known));
     }
     Some(format!(
-        "{}; rerun with ONNX_GENAI_DEFER_EAGER_SYNC=0 and graph capture disabled (ONNX_GENAI_CUDA_GRAPH=0) to report the failing operator synchronously",
+        "{}; rerun with NXRT_DEFER_EAGER_SYNC=0 and graph capture disabled (NXRT_CUDA_GRAPH=0) to report the failing operator synchronously",
         causes.join("; ")
     ))
 }

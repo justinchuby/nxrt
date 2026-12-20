@@ -1,9 +1,9 @@
+use nxrt_engine::native_decode_device::parse_native_device;
 use nxrt_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
     NATIVE_SESSION_INCREMENTAL_PREFILL_TEST_HITS, NativeDecodeDevice, RewindTokenCount,
     SpeculativeMode,
 };
-use nxrt_ort::{SessionOptions, ep_selection};
 use std::path::Path;
 #[cfg(feature = "native-cuda")]
 use std::path::PathBuf;
@@ -94,26 +94,9 @@ fn native_backend_requires_a_draft_package_but_allows_prompt_lookup() -> anyhow:
 }
 
 #[test]
-fn native_backend_rejects_unsupported_session_device() {
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
-    let error = Engine::from_dir_with_session_options(
-        &fixture,
-        EngineConfig {
-            decode_backend: EngineDecodeBackend::Native,
-            ..EngineConfig::default()
-        },
-        SessionOptions::with_execution_provider(ep_selection("webgpu")),
-    )
-    .err()
-    .expect("native backend must reject unsupported session options");
-    let message = format!("{error:#}");
-    assert!(
-        message.contains("does not support execution provider")
-            && message.contains("webgpu")
-            && message.contains("neither host, CUDA, nor an ORT plugin"),
-        "{message}"
-    );
+fn native_backend_rejects_unsupported_device() {
+    let error = parse_native_device("webgpu").unwrap_err();
+    assert!(error.contains("webgpu"), "{error}");
 }
 
 #[test]
@@ -171,14 +154,18 @@ fn native_backend_rejects_cuda_without_cuda_feature() {
 
 #[cfg(feature = "native-cuda")]
 fn native_cuda_engine(model_dir: &Path) -> anyhow::Result<Engine> {
-    Engine::from_dir(
+    let engine = Engine::from_dir(
         model_dir,
         EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
-            native_device: Some(NativeDecodeDevice::Cuda { index: Some(0) }),
             ..EngineConfig::default()
         },
-    )
+    )?;
+    anyhow::ensure!(
+        engine.native_cuda_debug_stats().is_some(),
+        "automatic selection must load the built-in CUDA decoder for this fixture"
+    );
+    Ok(engine)
 }
 
 #[cfg(feature = "native-cuda")]
@@ -201,24 +188,13 @@ fn native_sub4_cuda_fallback_generates_coherent_decode() -> anyhow::Result<()> {
 
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
-    let mut explicit = native_cuda_engine(&fixture)?;
-    let mut routed = Engine::from_dir_with_session_options(
-        &fixture,
-        EngineConfig {
-            decode_backend: EngineDecodeBackend::Native,
-            ..EngineConfig::default()
-        },
-        SessionOptions::with_execution_provider(ep_selection("cuda")),
-    )?;
-
-    for engine in [&mut explicit, &mut routed] {
-        assert_eq!(
-            engine
-                .generate(greedy_request(GeneratePrompt::TokenIds(vec![0, 0]), 3))?
-                .token_ids,
-            vec![1, 1, 1]
-        );
-    }
+    let mut engine = native_cuda_engine(&fixture)?;
+    assert_eq!(
+        engine
+            .generate(greedy_request(GeneratePrompt::TokenIds(vec![0, 0]), 3))?
+            .token_ids,
+        vec![1, 1, 1]
+    );
     Ok(())
 }
 
@@ -231,7 +207,7 @@ fn engine_native_cuda_matches_cpu_tokens() -> anyhow::Result<()> {
     }
 
     let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-cuda-engine");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
     let config = |native_device| EngineConfig {
         decode_backend: EngineDecodeBackend::Native,
         native_device: Some(native_device),
@@ -239,30 +215,17 @@ fn engine_native_cuda_matches_cpu_tokens() -> anyhow::Result<()> {
     };
     let generate = |engine: &mut Engine| -> anyhow::Result<nxrt_engine::TokenIds> {
         Ok(engine
-            .generate(greedy_request(
-                GeneratePrompt::Text("Hello".to_string()),
-                16,
-            ))?
+            .generate(greedy_request(GeneratePrompt::TokenIds(vec![0, 0]), 8))?
             .token_ids)
     };
 
     let mut cpu = Engine::from_dir(&fixture, config(NativeDecodeDevice::Cpu))?;
     let mut cuda = native_cuda_engine(&fixture)?;
-    let mut cuda_from_session_options = Engine::from_dir_with_session_options(
-        &fixture,
-        EngineConfig {
-            decode_backend: EngineDecodeBackend::Native,
-            ..EngineConfig::default()
-        },
-        SessionOptions::with_execution_provider(ep_selection("cuda")),
-    )?;
     let cpu_tokens = generate(&mut cpu)?;
     let cuda_tokens = generate(&mut cuda)?;
-    let session_options_tokens = generate(&mut cuda_from_session_options)?;
 
-    assert_eq!(cpu_tokens.len(), 16);
+    assert_eq!(cpu_tokens.len(), 8);
     assert_eq!(cuda_tokens, cpu_tokens);
-    assert_eq!(session_options_tokens, cpu_tokens);
     assert!(cuda_tokens.iter().all(|&token| token == 1));
     Ok(())
 }
@@ -270,10 +233,10 @@ fn engine_native_cuda_matches_cpu_tokens() -> anyhow::Result<()> {
 #[cfg(feature = "native-cuda")]
 #[test]
 fn qwen15b_native_decode_locks_accurate_near_tie_token() -> anyhow::Result<()> {
-    let Some(model_dir) = std::env::var_os("ONNX_GENAI_QWEN15B_CUDA_DIR").map(PathBuf::from) else {
+    let Some(model_dir) = std::env::var_os("NXRT_QWEN15B_CUDA_DIR").map(PathBuf::from) else {
         eprintln!(
             "skipping Qwen2.5-1.5B native CUDA near-tie regression; \
-             set ONNX_GENAI_QWEN15B_CUDA_DIR"
+             set NXRT_QWEN15B_CUDA_DIR"
         );
         return Ok(());
     };
@@ -329,10 +292,7 @@ fn engine_native_scalar_gqa_runs_without_metadata_permission() -> anyhow::Result
     };
 
     let mut cpu = Engine::from_dir(&fixture, config(NativeDecodeDevice::Cpu))?;
-    let mut cuda = Engine::from_dir(
-        &fixture,
-        config(NativeDecodeDevice::Cuda { index: Some(0) }),
-    )?;
+    let mut cuda = native_cuda_engine(&fixture)?;
     let cpu_tokens = generate(&mut cpu)?;
     let cuda_tokens = generate(&mut cuda)?;
     assert_eq!(cpu_tokens, vec![1, 1, 1, 1]);
@@ -758,7 +718,7 @@ fn a_regrown_cpu_kv_cache_is_still_appended_in_place() -> anyhow::Result<()> {
     let generate = |max_len: &str| -> anyhow::Result<(nxrt_engine::TokenIds, usize)> {
         // SAFETY: both arms set the variable explicitly and it is removed at
         // the end, so no unset-vs-set race exists between them.
-        unsafe { std::env::set_var("ONNX_GENAI_CPU_KV_MAX_LEN", max_len) };
+        unsafe { std::env::set_var("NXRT_CPU_KV_MAX_LEN", max_len) };
         let before = nxrt_ep_cpu::present_inplace_count();
         let mut engine = Engine::from_dir(
             &fixture,
@@ -780,7 +740,7 @@ fn a_regrown_cpu_kv_cache_is_still_appended_in_place() -> anyhow::Result<()> {
     // cache must grow mid-decode; 4096 never grows at all.
     let (grown_tokens, grown_appends) = generate("2")?;
     let (roomy_tokens, roomy_appends) = generate("4096")?;
-    unsafe { std::env::remove_var("ONNX_GENAI_CPU_KV_MAX_LEN") };
+    unsafe { std::env::remove_var("NXRT_CPU_KV_MAX_LEN") };
 
     assert!(
         roomy_appends > 0,

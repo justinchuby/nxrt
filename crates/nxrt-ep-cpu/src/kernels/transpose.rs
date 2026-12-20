@@ -571,7 +571,7 @@ mod tests {
     fn isolated_native_fanout_matches_serial() {
         assert!(
             crate::task_runtime::width() > 1,
-            "run alone with ONNX_GENAI_CPU_TASK_THREADS=4"
+            "run alone with NXRT_CPU_TASK_THREADS=4"
         );
         check_scheduling_policies(true);
     }

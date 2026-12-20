@@ -360,7 +360,7 @@ pub(super) fn walk_padding_companion_provenance(
                 flows.insert(output.clone(), flow);
             }
         }
-        WorkflowNode::Emit { .. } | WorkflowNode::ExecutionIsland { .. } => {}
+        WorkflowNode::Emit { .. } => {}
     }
 }
 
@@ -646,7 +646,7 @@ pub(super) fn walk_token_identity_provenance(
             });
             origins.insert(output.clone(), origin);
         }
-        WorkflowNode::Emit { .. } | WorkflowNode::ExecutionIsland { .. } => {}
+        WorkflowNode::Emit { .. } => {}
     }
 }
 

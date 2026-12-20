@@ -370,10 +370,7 @@ mod imp {
     /// counts wants the counters but emphatically does not want two
     /// `Instant::now()` calls added to every phase it is measuring.
     pub fn timing_enabled() -> bool {
-        static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *E.get_or_init(|| {
-            std::env::var("ONNX_GENAI_PROFILE_DISPATCH").is_ok_and(|v| v == "1" || v == "time")
-        })
+        nxrt_tracer::profile::probes().dispatch
     }
 
     /// Guard returned by [`Phase::enter`]; closes the phase when dropped.

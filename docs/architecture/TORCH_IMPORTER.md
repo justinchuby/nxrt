@@ -9,8 +9,8 @@
 - **Library and CLI boundary:**
   - The importer returns a `Graph`, its `WeightStore`, and optional `InferenceMetadata`. Its production dependencies include neither `nxrt-session` nor `clap`.
   - The standalone `onnx-torch-importer` CLI (`inspect`, `convert`, `run`) is built from `nxrt-cli` with the `pt2` feature. Callers that execute an imported graph build their own session.
-- **Single-target ONNX IR 14 / Opset 29 policy:**
-  - Every imported graph stamps **`graph.ir_version = Some(14)`** (`DEFAULT_IMPORT_IR_VERSION`) and **`ai.onnx` opset 29** (`DEFAULT_IMPORT_OPSET_VERSION`), matching `nxrt-mobius`.
+- **Runtime opset 29 and ONNX IR 14 export:**
+  - The importer builds runtime graphs at **`ai.onnx` opset 29** (`DEFAULT_IMPORT_OPSET_VERSION`), matching `nxrt-mobius`. New graphs have no ONNX IR header; ONNX export defaults to **IR 14** (`DEFAULT_IMPORT_IR_VERSION`).
   - Lowering targets opset 29 directly with no multi-opset or legacy-opset branches. Any future down-versioning for older execution providers is outside the importer's scope (handled by a separate version converter / `onnx-std::version`).
 
 ## 2. Six-Stage Import Pipeline
@@ -87,7 +87,7 @@ In PyTorch `ExportedProgram`, stateful modules expose buffer and parameter mutat
 For each mutated buffer or mutated parameter `fqn`:
 
 1. The importer creates a graph input value `state_in_<fqn>` and calls **both** `graph.add_input(val)` **and** `graph.set_initializer(val, WeightRef::Inline(Arc::new(initial_tensor)))`.
-2. Because `graph.ir_version = Some(14)` (`>= 4`):
+2. For a newly authored runtime graph, an initializer on a formal input provides an overridable default without requiring an ONNX IR header:
    - `graph.overridable_initializer_inputs()` includes `state_in_<fqn>`.
    - `graph.is_constant_initializer(val)` returns `false`, so `ConstantFolding` never inlines or erases the state input.
    - `nxrt_session` (`executor/initializer_defaults.rs`) automatically restores the immutable initial tensor when a caller omits `state_in_<fqn>` on **step 0**, and uses the caller's override (step `t`'s `state_out_<fqn>`) on **steps 1..N**.

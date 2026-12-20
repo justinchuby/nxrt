@@ -31,15 +31,6 @@ impl CompiledWorkflow {
     pub fn state_plan(&self) -> &ResolvedStatePlan {
         &self.state_plan
     }
-
-    /// Apply a graph-preserving pass (such as execution-island grouping) whose
-    /// node rewrites keep [`Self::state_plan`] valid.
-    pub fn rewrite_graph_preserving_state_plan<R, E>(
-        &mut self,
-        rewrite: impl FnOnce(&mut WorkflowNode) -> Result<R, E>,
-    ) -> Result<R, E> {
-        rewrite(&mut self.graph)
-    }
 }
 
 pub fn compile_workflow(view: crate::WorkflowView<'_>) -> Result<CompiledWorkflow, String> {

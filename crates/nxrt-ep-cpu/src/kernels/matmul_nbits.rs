@@ -6,7 +6,7 @@
 //! first within each byte. For M=1 decode, constant quantized weights are
 //! prepacked once and reused by a N-parallel GEMV. For symmetric block-32
 //! int4 M=1, `accuracy_level=4` streams the packed weights directly into a VNNI
-//! dot product on x86, or an opt-in ARM dot-product int4 GEMV on aarch64. Other
+//! dot product on x86, or a KAI GEMV on eligible ARM64 targets. Other
 //! int4 accuracy-level-4 shapes keep the weights in int8 and quantize each
 //! activation into int8 per K-block (matching ORT/MLAS CompInt8).
 //! Only standard ONNX wire-layout weights are accepted.
@@ -48,9 +48,8 @@ use crate::strided::numel;
 use crate::{CpuMemoryResources, DerivedWeightMemory};
 use floating_workspace::FloatingWorkspace;
 
-/// Opt-in native weight-preparation timing, gated by `ONNX_GENAI_PROFILE_MM=1`.
+/// Opt-in native weight-preparation timing, gated by `NXRT_PROFILE=mm`.
 mod mm_profile {
-    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
 
@@ -59,13 +58,7 @@ mod mm_profile {
     static PREPACK_BYTES: AtomicU64 = AtomicU64::new(0);
 
     pub fn enabled() -> bool {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            std::env::var("ONNX_GENAI_PROFILE_MM").is_ok_and(|v| {
-                let v = v.trim();
-                !v.is_empty() && v != "0"
-            })
-        })
+        nxrt_tracer::profile::probes().mm
     }
 
     pub fn time_prepack<T>(phase: &'static str, weight_bytes: usize, f: impl FnOnce() -> T) -> T {
@@ -91,7 +84,7 @@ mod mm_profile {
 
 /// Overrides the bounded M=1 decode pool size; set to `0` to use the global
 /// Rayon pool as an escape hatch.
-pub(crate) const DECODE_THREADS_ENV: &str = "ONNX_GENAI_CPU_DECODE_THREADS";
+pub(crate) const DECODE_THREADS_ENV: &str = "NXRT_CPU_DECODE_THREADS";
 
 /// Process-local override set by first-class callers such as the CLI. Zero means
 /// no override, so the environment variable and automatic default still apply.
@@ -445,11 +438,9 @@ impl SharedNBitsPackRegistry {
 struct NativePackCaches {
     int8_weight: NativeWeightCache<Int8Weight>,
     packed_int4_weight: NativeWeightCache<PackedInt4Weight>,
-    packed_int4_n16_weight: NativeWeightCache<PackedN16SdotWeight>,
     packed_kai_qsi4_weight: NativeWeightCache<PackedKaiSdotWeight>,
     packed_nbits_weight: NativeWeightCache<PackedNBitsWeight>,
     packed_u8_weight: NativeWeightCache<PackedU8Weight>,
-    packed_u8_n16_weight: NativeWeightCache<PackedN16SdotWeight>,
     packed_kai_qsi8_weight: NativeWeightCache<PackedKaiSdotWeight>,
     native_pack_fill: std::sync::Mutex<()>,
 }
@@ -458,11 +449,9 @@ impl NativePackCaches {
         Self {
             int8_weight: NativeWeightCache::new(memory),
             packed_int4_weight: NativeWeightCache::new(memory),
-            packed_int4_n16_weight: NativeWeightCache::new(memory),
             packed_kai_qsi4_weight: NativeWeightCache::new(memory),
             packed_nbits_weight: NativeWeightCache::new(memory),
             packed_u8_weight: NativeWeightCache::new(memory),
-            packed_u8_n16_weight: NativeWeightCache::new(memory),
             packed_kai_qsi8_weight: NativeWeightCache::new(memory),
             native_pack_fill: std::sync::Mutex::new(()),
         }
@@ -498,7 +487,10 @@ struct PackedInt4Weight {
     scales: Vec<f32>,
 }
 
+// N16 is exercised directly against the int8 and f32 oracles in tests.
+#[cfg(test)]
 const N16_SDOT_OUTPUTS: usize = 16;
+#[cfg(test)]
 const N16_SDOT_K_GROUP: usize = 4;
 
 /// Tile-major signed weights for ARM dot-product decode.
@@ -506,6 +498,7 @@ const N16_SDOT_K_GROUP: usize = 4;
 /// Layout: `[ceil(N/16), k_blocks, block_size/4, 16 outputs, 4 K lanes]`.
 /// Each four-output group can be loaded as one 16-byte vector and consumed by
 /// one `sdot`, leaving the four int32 lanes as four output columns.
+#[cfg(test)]
 struct PackedN16SdotWeight {
     values: Vec<i8>,
     scales: Vec<f32>,
@@ -688,7 +681,6 @@ enum NativePackLayout {
     Int4,
     Int8,
     U8,
-    N16,
     Kai,
 }
 
@@ -741,20 +733,6 @@ impl NativePackedWeight for PackedU8Weight {
     ) -> Result<Self> {
         Ok(numa_place_u8(
             kernel.prepack_u8_weight(packed, scales, zero_points)?,
-            kernel.n,
-        ))
-    }
-}
-impl NativePackedWeight for PackedN16SdotWeight {
-    const LAYOUT: NativePackLayout = NativePackLayout::N16;
-    fn build(
-        kernel: &MatMulNBitsKernel,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-    ) -> Result<Self> {
-        Ok(numa_place_n16_sdot(
-            kernel.prepack_n16_sdot_weight(packed, scales, zero_points)?,
             kernel.n,
         ))
     }
@@ -1664,27 +1642,6 @@ impl MatMulNBitsKernel {
                         dot_kernel,
                     );
                 })?;
-            } else if dot_kernel.uses_n16_sdot_direct() {
-                let prepared_weight = self.load_native_weight(
-                    &self.native_packs.packed_int4_n16_weight,
-                    can_prepack,
-                    &inputs[1],
-                    &inputs[2],
-                    zero_points,
-                )?;
-                let packed_weight = &*prepared_weight;
-                let result = result_slot.initialized();
-                with_decode_pool(|| {
-                    n16_sdot_matmul_m1(
-                        activations,
-                        packed_weight,
-                        result,
-                        self.k,
-                        self.n,
-                        self.block_size,
-                        dot_kernel,
-                    );
-                })?;
             } else {
                 let prepared_weight = self.load_native_weight(
                     &self.native_packs.packed_int4_weight,
@@ -1807,22 +1764,9 @@ impl MatMulNBitsKernel {
             // dequantize on the fly, instead of pre-expanding it to f32 (4x the
             // memory traffic) as the generic `weight_nk` path below does.
             //
-            // Precision gate: the two SDOT routes below are *not* full
-            // precision -- `kai_sdot_matmul_m1` quantizes the activations via
-            // `quantize_activation_qai8dxp` and `n16_sdot_u8_i16_matmul_m1` via
-            // `quantize_activation_signed`, both int8, costing ~1e-3 relative
-            // RMSE. That is ONNX CompInt8, so both are gated on
-            // `accuracy_level == 4`, matching the 4-bit SDOT routes above and
-            // the 0/1 == fp32 convention used throughout this kernel. They
-            // previously had no `accuracy_level` gate at all while
-            // `arm64_kai_sdot_direct_enabled` defaults *on* for non-Apple
-            // aarch64, so `accuracy_level = 0` 8-bit decode silently ran
-            // CompInt8 there. The final `else` does not quantize the
-            // activations to int8: it keeps them at f32 or, when
-            // `eight_bit_int16_activation()` is on *and the model asked for
-            // reduced precision*, at int16. int16 activations are far more
-            // accurate than int8 but they are NOT fp32, so they are gated too
-            // (`reduced_precision_activation_allowed`).
+            // KAI quantizes activations to int8. Only CompInt8 permits this,
+            // including on ARM64 platforms where KAI is the default. The
+            // fallback keeps f32 or uses int16 when reduced precision is allowed.
             let int8_compute_allowed = self.accuracy_level == 4;
             if int8_compute_allowed && dot_kernel.uses_kai_sdot_direct(self.bits, self.block_size) {
                 let prepared_weight = self.load_native_weight(
@@ -1836,30 +1780,6 @@ impl MatMulNBitsKernel {
                 let result = result_slot.initialized();
                 with_decode_pool(|| {
                     kai_sdot_matmul_m1(
-                        activations,
-                        packed_weight,
-                        result,
-                        self.k,
-                        self.n,
-                        self.block_size,
-                        dot_kernel,
-                    );
-                })?;
-            } else if int8_compute_allowed
-                && dot_kernel.uses_n16_sdot_direct()
-                && self.block_size == 128
-            {
-                let prepared_weight = self.load_native_weight(
-                    &self.native_packs.packed_u8_n16_weight,
-                    can_prepack,
-                    &inputs[1],
-                    &inputs[2],
-                    zero_points,
-                )?;
-                let packed_weight = &*prepared_weight;
-                let result = result_slot.initialized();
-                with_decode_pool(|| {
-                    n16_sdot_u8_i16_matmul_m1(
                         activations,
                         packed_weight,
                         result,
@@ -2172,7 +2092,7 @@ impl MatMulNBitsKernel {
                 NativePackLayout::Int4 => self.bits == 4 && zero_points.is_none(),
                 NativePackLayout::Int8 => self.bits == 4 && self.block_size.is_multiple_of(2),
                 NativePackLayout::U8 => self.bits == 8,
-                NativePackLayout::N16 | NativePackLayout::Kai => {
+                NativePackLayout::Kai => {
                     matches!(self.bits, 4 | 8) && self.block_size.is_multiple_of(4)
                 }
             };
@@ -2215,22 +2135,6 @@ impl MatMulNBitsKernel {
             NativePackLayout::U8 => {
                 let values = product(&[self.n, self.k])?;
                 let points = metadata.checked_mul(4).ok_or_else(overflow)?;
-                (
-                    values
-                        .checked_add(points)
-                        .and_then(|v| v.checked_add(scale_retained))
-                        .ok_or_else(overflow)?,
-                    raw.checked_sub(scale_bytes).ok_or_else(overflow)?,
-                )
-            }
-            NativePackLayout::N16 => {
-                let outputs = self
-                    .n
-                    .div_ceil(N16_SDOT_OUTPUTS)
-                    .checked_mul(N16_SDOT_OUTPUTS)
-                    .ok_or_else(overflow)?;
-                let values = product(&[outputs, blocks, self.block_size])?;
-                let points = metadata.checked_mul(2).ok_or_else(overflow)?;
                 (
                     values
                         .checked_add(points)
@@ -2369,7 +2273,7 @@ impl MatMulNBitsKernel {
     /// Standard-layout `B` size in bytes for this node
     /// (`[N, ceil(K / block_size), block_size * bits / 8]`), i.e. the number of
     /// packed weight bytes a prepack/dequant reads. Used only to size the
-    /// one-time prepack/dequant cost under `ONNX_GENAI_PROFILE_MM=1`.
+    /// one-time prepack/dequant cost under `NXRT_PROFILE=mm`.
     fn nbits_weight_bytes(&self) -> usize {
         let k_blocks = self.k.div_ceil(self.block_size);
         let blob_size = self.block_size * self.bits / 8;
@@ -2428,28 +2332,6 @@ impl MatMulNBitsKernel {
             scales,
             block_sums,
         })
-    }
-
-    fn prepack_n16_sdot_weight(
-        &self,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-    ) -> Result<PackedN16SdotWeight> {
-        debug_assert!(matches!(self.bits, 4 | 8));
-        debug_assert!(self.block_size.is_multiple_of(N16_SDOT_K_GROUP));
-        let packed = to_dense_bytes(packed)?;
-        let scales = to_dense_compute_f32(scales)?;
-        let packed_zero_points = zero_points.map(to_dense_bytes).transpose()?;
-        Ok(prepack_n16_sdot_from_bytes(
-            &packed,
-            scales,
-            packed_zero_points.as_deref(),
-            self.n,
-            self.k,
-            self.bits,
-            self.block_size,
-        ))
     }
 
     fn prepack_kai_sdot_weight(
@@ -2703,7 +2585,7 @@ fn configured_decode_threads() -> Option<usize> {
 
 /// The worker count for the persistent SPMD decode pool ([`crate::decode_spmd`]).
 ///
-/// It honors `ONNX_GENAI_CPU_DECODE_THREADS` when set (`0` opts out), but when
+/// It honors `NXRT_CPU_DECODE_THREADS` when set (`0` opts out), but when
 /// the variable is unset it uses a *different, higher* default than the flat
 /// pool: `default_persistent_threads` instead of the flat pool's eight-worker
 /// ceiling. Compact placement budgets the dispatcher and spawned workers
@@ -2807,7 +2689,7 @@ fn default_persistent_architecture_cap() -> Option<usize> {
 
 /// Set or clear a process-local CPU decode worker budget.
 ///
-/// This is the programmatic equivalent of `ONNX_GENAI_CPU_DECODE_THREADS`, with
+/// This is the programmatic equivalent of `NXRT_CPU_DECODE_THREADS`, with
 /// higher precedence. Call it before constructing a native decode session; pools
 /// are initialized lazily and retain their initial size for the process lifetime.
 ///
@@ -2831,7 +2713,7 @@ fn decode_threads_override() -> Option<usize> {
 /// The CPU decode thread budget, if one was configured explicitly.
 ///
 /// Returns the programmatic override set by [`set_decode_thread_budget`] when
-/// present, otherwise a positive `ONNX_GENAI_CPU_DECODE_THREADS`, otherwise
+/// present, otherwise a positive `NXRT_CPU_DECODE_THREADS`, otherwise
 /// `None`. Unlike [`configured_persistent_decode_threads`] this applies no
 /// default: `None` means "nobody asked for a specific width", which is what a
 /// caller needs to know before substituting a default of its own.
@@ -3009,10 +2891,10 @@ pub fn planned_nbits_retained_bytes(graph: &Graph) -> u64 {
 /// should be built with, given the explicit decode budget.
 ///
 /// Only an *explicit* budget bounds the global pool: the process-local override
-/// (from [`set_decode_thread_budget`]) or a positive `ONNX_GENAI_CPU_DECODE_THREADS`.
+/// (from [`set_decode_thread_budget`]) or a positive `NXRT_CPU_DECODE_THREADS`.
 /// An unset budget returns `None` so the default `available_parallelism()`
 /// sizing is left untouched (no regression to the out-of-box path); the opt-out
-/// `ONNX_GENAI_CPU_DECODE_THREADS=0` and any unparseable value likewise return
+/// `NXRT_CPU_DECODE_THREADS=0` and any unparseable value likewise return
 /// `None`. The result is clamped to `available` so a budget larger than the host
 /// never over-subscribes.
 fn resolve_rayon_global_threads(
@@ -3117,7 +2999,7 @@ pub(crate) fn try_bound_process_to_decode_budget() -> std::result::Result<(), St
     if crate::decode_affinity::explicit_decode_affinity_requested() {
         eprintln!(
             "nxrt: CPU decode budget {threads} bounds the native prefill Rayon pool; \
-             process CPU affinity is left to the explicit ONNX_GENAI_CPU_DECODE_AFFINITY setting"
+             process CPU affinity is left to the explicit NXRT_CPU_DECODE_AFFINITY setting"
         );
     } else if let Some(cpus) = crate::decode_affinity::select_budget_cpus(threads) {
         match crate::decode_affinity::set_current_thread_affinity(&cpus) {
@@ -3212,7 +3094,7 @@ fn performance_core_count() -> Option<usize> {
     }
 }
 
-/// Resolve the persistent-pool worker count from the raw `ONNX_GENAI_CPU_DECODE_THREADS`
+/// Resolve the persistent-pool worker count from the raw `NXRT_CPU_DECODE_THREADS`
 /// value and the host's logical CPU count. `Some("0")` opts out (`None`); an
 /// explicit positive count is honored (clamped to `available`); an unset or
 /// unparseable value falls back to `default_persistent_threads`.
@@ -3254,7 +3136,7 @@ fn available_parallelism() -> usize {
 /// repeating env reads or unnecessary OS queries.
 ///
 /// Once `DECODE_POOL` is built, its width is fixed for the process lifetime and
-/// returned directly. Explicit `ONNX_GENAI_CPU_DECODE_THREADS=0` opt-out (with
+/// returned directly. Explicit `NXRT_CPU_DECODE_THREADS=0` opt-out (with
 /// no programmatic override) also short-circuits in O(1). On non-Linux hosts
 /// (no per-thread affinity mask), the pre-build width is cached per thread; on
 /// Linux, pre-build calls read live `available_parallelism()` so same-thread
@@ -3344,7 +3226,7 @@ fn resolve_decode_threads_with_override(
 /// `[8, MAX_DENSE_DECODE_THREADS]`, lands inside the measured plateau on large
 /// hosts (24 workers on a 96-way 2-socket Xeon) while still using every core on
 /// small hosts. Derived purely from the logical CPU count (Rule 2, no per-model
-/// tuning); `ONNX_GENAI_CPU_DECODE_THREADS` overrides it.
+/// tuning); `NXRT_CPU_DECODE_THREADS` overrides it.
 fn default_dense_decode_threads(available: usize) -> Option<usize> {
     let available = std::num::NonZeroUsize::new(available)?.get();
     let scaled = (available / 4).max(1);
@@ -3356,7 +3238,7 @@ fn default_dense_decode_threads(available: usize) -> Option<usize> {
 }
 
 /// Resolve the dense-f32 decode pool worker count from the raw
-/// `ONNX_GENAI_CPU_DECODE_THREADS` value and the host's logical CPU count.
+/// `NXRT_CPU_DECODE_THREADS` value and the host's logical CPU count.
 /// `Some("0")` opts out (`None` → run on the global Rayon pool); an explicit
 /// positive count is honored (clamped to `available`); unset/unparseable falls
 /// back to [`default_dense_decode_threads`].
@@ -3614,7 +3496,7 @@ thread_local! {
 /// per-node sub-pool at the measured bandwidth knee; [`reserve_split_headroom`]
 /// is what then leaves room for the dispatcher, since a *fully*-subscribed split
 /// oversubscribes the cores and collapses throughput.
-/// `ONNX_GENAI_CPU_DECODE_THREADS` still overrides the count (and `0` opts out).
+/// `NXRT_CPU_DECODE_THREADS` still overrides the count (and `0` opts out).
 ///
 /// Note the per-node reserve frees one *logical* CPU rather than a physical
 /// core, so on an SMT host the on-node dispatcher gets a sibling rather than a
@@ -3880,24 +3762,6 @@ fn numa_place_int4(weight: PackedInt4Weight, n: usize) -> PackedInt4Weight {
     weight
 }
 
-fn numa_place_n16_sdot(weight: PackedN16SdotWeight, n: usize) -> PackedN16SdotWeight {
-    if let Some(numa) = numa_decode_active() {
-        return PackedN16SdotWeight {
-            values: numa.place_rows(&weight.values, n.div_ceil(N16_SDOT_OUTPUTS)),
-            scales: numa.place_rows(&weight.scales, n),
-            zero_point_offsets: numa.place_rows(&weight.zero_point_offsets, n),
-        };
-    }
-    if let Some(spmd) = spmd_decode_active() {
-        return PackedN16SdotWeight {
-            values: spmd.place_rows(&weight.values, n.div_ceil(N16_SDOT_OUTPUTS)),
-            scales: spmd.place_rows(&weight.scales, n),
-            zero_point_offsets: spmd.place_rows(&weight.zero_point_offsets, n),
-        };
-    }
-    weight
-}
-
 fn numa_place_kai_sdot(weight: PackedKaiSdotWeight, n: usize) -> PackedKaiSdotWeight {
     let tiles = n.div_ceil(KAI_SDOT_OUTPUTS);
     if let Some(numa) = numa_decode_active() {
@@ -4128,7 +3992,7 @@ impl Drop for DecodeResidencyGuard {
 /// * `Ok(Some(pool))` -- install `f` on the decode pool; the residency flag is
 ///   set *inside* the installed closure (on the worker thread that actually runs
 ///   `f`, not the caller) and cleared by the RAII guard on exit or panic.
-/// * `Ok(None)` -- decode pool opted out (`ONNX_GENAI_CPU_DECODE_THREADS=0`); run
+/// * `Ok(None)` -- decode pool opted out (`NXRT_CPU_DECODE_THREADS=0`); run
 ///   `f` inline on the global rayon pool with the flag left `false`, so inner
 ///   `with_decode_pool` calls keep their existing global-pool behaviour.
 /// * `Err(_)` -- pool construction failed; run `f` inline with the flag `false`.
@@ -4167,11 +4031,11 @@ pub fn with_decode_pool_scope<R: Send>(
     if let Some(numa) = numa_pools() {
         if both_requested {
             report_decode_strategy_precedence(
-                "ONNX_GENAI_CPU_DECODE_AFFINITY=numa-split and the persistent \
-                 SPMD decode pool (ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL) are mutually \
+                "NXRT_CPU_DECODE_AFFINITY=numa-split and the persistent \
+                 SPMD decode pool (NXRT_CPU_DECODE_PERSISTENT_POOL) are mutually \
                  exclusive; numa-split is active because it has precedence and its two-level \
                  NUMA layout was built successfully. Set \
-                 ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL=0 to silence this if intentional",
+                 NXRT_CPU_DECODE_PERSISTENT_POOL=0 to silence this if intentional",
             );
         }
         return numa.install_scope(move || {
@@ -4194,8 +4058,8 @@ pub fn with_decode_pool_scope<R: Send>(
     if crate::decode_spmd::pools().is_some() {
         if both_requested {
             report_decode_strategy_precedence(
-                "ONNX_GENAI_CPU_DECODE_AFFINITY=numa-split and the persistent \
-                 SPMD decode pool (ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL) are mutually \
+                "NXRT_CPU_DECODE_AFFINITY=numa-split and the persistent \
+                 SPMD decode pool (NXRT_CPU_DECODE_PERSISTENT_POOL) are mutually \
                  exclusive; persistent SPMD is active because the higher-precedence \
                  numa-split layout was unavailable",
             );
@@ -4209,8 +4073,8 @@ pub fn with_decode_pool_scope<R: Send>(
     }
     if both_requested {
         report_decode_strategy_precedence(
-            "ONNX_GENAI_CPU_DECODE_AFFINITY=numa-split and the persistent SPMD \
-             decode pool (ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL) are mutually exclusive; \
+            "NXRT_CPU_DECODE_AFFINITY=numa-split and the persistent SPMD \
+             decode pool (NXRT_CPU_DECODE_PERSISTENT_POOL) are mutually exclusive; \
              neither strategy is active because no bounded decode worker count or usable \
              numa-split layout is available",
         );
@@ -4230,7 +4094,7 @@ fn with_spmd_decode_scope<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 
 /// Install the forward on the flat, bounded [`DECODE_POOL`] (the legacy decode
 /// path, used by `=0` or when the SPMD pool cannot be built). When the pool opts
-/// out (`ONNX_GENAI_CPU_DECODE_THREADS=0`) or fails to build, `f` runs on the
+/// out (`NXRT_CPU_DECODE_THREADS=0`) or fails to build, `f` runs on the
 /// global Rayon pool, preserving correctness.
 fn with_flat_decode_pool_scope<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     match DECODE_POOL.get_or_init(|| build_decode_pool(configured_decode_threads())) {
@@ -4265,7 +4129,7 @@ fn with_auto_calibrated_decode_scope<R: Send>(f: impl FnOnce() -> R + Send) -> R
 /// dense-f32 decode path. The multi-threaded MLAS GEMM behind each dense
 /// `MatMul` tiles its work across this pool's Rayon workers; the decode-residency
 /// flag makes any inner `with_decode_pool` calls run inline. When the pool
-/// opts out (`ONNX_GENAI_CPU_DECODE_THREADS=0`) or fails to build, `f` runs on
+/// opts out (`NXRT_CPU_DECODE_THREADS=0`) or fails to build, `f` runs on
 /// the global Rayon pool, preserving correctness.
 fn with_dense_decode_pool_scope<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     match DENSE_DECODE_POOL.get_or_init(|| build_decode_pool(configured_dense_decode_threads())) {
@@ -4458,24 +4322,11 @@ impl DotKernel {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            matches!(self, DotKernel::NeonDot)
-                && block_size.is_multiple_of(32)
-                && Self::arm64_kai_sdot_direct_enabled()
+            self.uses_kai_sdot_direct(4, block_size)
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let _ = block_size;
-            false
-        }
-    }
-
-    fn uses_n16_sdot_direct(self) -> bool {
-        #[cfg(target_arch = "aarch64")]
-        {
-            matches!(self, DotKernel::NeonDot) && Self::arm64_int4_direct_enabled()
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
             false
         }
     }
@@ -4496,53 +4347,11 @@ impl DotKernel {
         }
     }
 
-    /// Whether the aarch64 N16 SDOT direct int4 kernels are enabled.
-    ///
-    /// These kernels quantize the f32 activations to int8
-    /// ([`quantize_activation_signed`]), so they are *not* numerically
-    /// equivalent to the fp32 reference and must stay opt-in. The body used to
-    /// be `#[cfg(test)] { true }` in front of a `#[cfg(not(test))]` production
-    /// policy, which meant every test silently ran this opt-in,
-    /// precision-reducing kernel while the shipped binary did not. Tests now
-    /// observe the same default the shipped binary uses.
+    // Keep macOS and iOS on their measured fallback. Other ARM64 targets
+    // use KAI when the dot-product feature and block layout permit it.
     #[cfg(target_arch = "aarch64")]
-    fn arm64_int4_direct_enabled() -> bool {
-        // The asymmetric N16 SDOT kernels are correctness-locked, but the
-        // first full-model Qwen3 measurement regressed decode throughput.
-        // Keep them opt-in while the microkernel is tightened.
-        //
-        // Resolved once: this gate is read from the per-token decode path,
-        // where `std::env::var` would take the process-wide environment
-        // lock and allocate on every generated token.
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            std::env::var("ONNX_GENAI_CPU_ARM64_INT4_DIRECT").is_ok_and(|value| {
-                let value = value.trim();
-                !value.is_empty() && value != "0"
-            })
-        })
-    }
-
-    /// Whether the aarch64 KleidiAI SDOT direct kernels are enabled.
-    ///
-    /// Same test-fidelity fix as [`DotKernel::arm64_int4_direct_enabled`]: the
-    /// previous `#[cfg(test)] { true }` forced this on under test even on
-    /// macOS/iOS, where production defaults it off.
-    #[cfg(target_arch = "aarch64")]
-    fn arm64_kai_sdot_direct_enabled() -> bool {
-        // Resolved once: see the note in `arm64_int4_direct_enabled`.
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            if let Ok(value) = std::env::var("ONNX_GENAI_CPU_ARM64_INT4_DIRECT") {
-                let value = value.trim();
-                return !value.is_empty() && value != "0";
-            }
-            // Validated against the f32 reference for the asymmetric block128
-            // shapes Qwen3 actually emits, so this path is on by default.
-            // Apple silicon keeps the existing route pending its own
-            // measurement pass.
-            !cfg!(any(target_os = "macos", target_os = "ios"))
-        })
+    const fn arm64_kai_sdot_direct_enabled() -> bool {
+        !cfg!(any(target_os = "macos", target_os = "ios"))
     }
 }
 
@@ -5269,6 +5078,7 @@ unsafe fn kai_accumulate_block_neon(
     vaddq_f32(total, vmulq_f32(block_f32, scale))
 }
 
+#[cfg(test)]
 fn prepack_n16_sdot_from_bytes(
     packed: &[u8],
     scales: Vec<f32>,
@@ -5335,6 +5145,7 @@ fn prepack_n16_sdot_from_bytes(
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn unpack_nbits(packed: &[u8], index: usize, bits: usize) -> u8 {
     if bits == 8 {
@@ -5346,6 +5157,7 @@ fn unpack_nbits(packed: &[u8], index: usize, bits: usize) -> u8 {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn n16_sdot_matmul_m1(
     activation: &[f32],
@@ -5407,6 +5219,7 @@ fn n16_sdot_matmul_m1(
     parallel_n16_output_rows(result, padded_k, compute);
 }
 
+#[cfg(test)]
 fn parallel_n16_output_rows<F>(result: &mut [f32], k: usize, compute: F)
 where
     F: Fn(usize, &mut [f32]) + Sync,
@@ -5437,6 +5250,7 @@ where
     }
 }
 
+#[cfg(test)]
 fn activation_signed_block_sums(activation: &[i8], k_blocks: usize, block_size: usize) -> Vec<i32> {
     let mut sums = vec![0i32; k_blocks];
     for (block, sum) in sums.iter_mut().enumerate() {
@@ -5450,6 +5264,7 @@ fn activation_signed_block_sums(activation: &[i8], k_blocks: usize, block_size: 
     sums
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn n16_sdot_matmul_m1_scalar(
     activation: &[i8],
@@ -5475,6 +5290,7 @@ fn n16_sdot_matmul_m1_scalar(
     }
 }
 
+#[cfg(test)]
 fn n16_sdot_int4_output_scalar(
     activation: &[i8],
     activation_scales: &[f32],
@@ -5506,6 +5322,7 @@ fn n16_sdot_int4_output_scalar(
     total
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 fn n16_sdot_u8_i16_matmul_m1(
     activation: &[f32],
@@ -5582,6 +5399,7 @@ fn n16_sdot_u8_i16_matmul_m1(
     parallel_n16_output_rows(result, k, compute);
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 fn n16_sdot_u8_i16_matmul_m1_scalar(
     activation: &[i16],
@@ -5607,6 +5425,7 @@ fn n16_sdot_u8_i16_matmul_m1_scalar(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 fn n16_sdot_bits8_output_scalar(
     activation: &[i16],
@@ -5653,7 +5472,7 @@ fn n16_sdot_bits8_output_scalar(
     total
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 #[target_feature(enable = "dotprod")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn n16_sdot_matmul_m1_neon_dot(
@@ -5699,7 +5518,7 @@ unsafe fn n16_sdot_matmul_m1_neon_dot(
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 #[target_feature(enable = "dotprod")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn n16_sdot_int4_quad_neon(
@@ -5758,7 +5577,7 @@ unsafe fn n16_sdot_int4_quad_neon(
     out
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 #[target_feature(enable = "dotprod")]
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 unsafe fn n16_sdot_u8_i16_matmul_m1_neon_dot(
@@ -5804,7 +5623,7 @@ unsafe fn n16_sdot_u8_i16_matmul_m1_neon_dot(
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 #[target_feature(enable = "dotprod")]
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 unsafe fn n16_sdot_bits8_quad_neon(
@@ -6124,12 +5943,9 @@ fn borrowed_scales<'a>(view: &TensorView<'a>) -> Option<BorrowedScales<'a>> {
     }
 }
 
-/// A/B toggle for the register-blocked ("N-blocked") borrowed int4 decode
+/// The register-blocked ("N-blocked") borrowed int4 decode
 /// kernel that absorbs MLAS SQNBit CompFp32's activation-reuse locality without
-/// a resident packed copy. **On by default**; set
-/// `ONNX_GENAI_CPU_MM_INT4_NBLK=0` (or `off`) to fall back to the per-column
-/// path in the same binary. Production is the only writer of process state
-/// here: this is a read-only env probe, never mutated at runtime.
+/// a resident packed copy.
 ///
 /// It shipped default *off* in #1104 "until the win is measured", and then the
 /// measurement never happened, so `accuracy_level = 0` — the production
@@ -6468,7 +6284,7 @@ fn borrowed_int4_output_element(
 /// again.
 ///
 /// Measured at `4096x11008` over 5 interleaved reps, GEBP against the
-/// column-blocked route (`ONNX_GENAI_CPU_MM_INT4_GEBP=0`), with the gate forced
+/// column-blocked route, with the gate forced
 /// to 1 so both routes run at every `m`:
 ///
 /// | m | column-blocked | GEBP | GEBP / row |
@@ -6606,9 +6422,7 @@ const INT4_PREFILL_GEBP_MIN_ROWS_UNBLOCKED: usize = 1;
 /// hand the small shape a 1.37x regression at `m = 4` and 1.83x at `m = 2`; a
 /// flat `6` would give up 1.08x-2.08x on the large shape at `m = 3..5`.
 ///
-/// Reproduce with `PROBE_M_LIST=1,2,3,4,5,6,8,12` on the
-/// `int4_prefill_route_ab` bench, once with the default env and once with
-/// `ONNX_GENAI_CPU_MM_INT4_GEBP=0`.
+/// The `int4_prefill_route_ab` sweep used `PROBE_M_LIST=1,2,3,4,5,6,8,12`.
 ///
 /// Both regimes were measured on `block_size = 32` weights, which is also the
 /// smallest block the kernels that win below the crossover can take; see
@@ -6624,12 +6438,7 @@ fn int4_prefill_gebp_min_rows(packed_weight_bytes: usize, block_size: usize) -> 
     }
 }
 
-/// Kill switch for the fused-dequant GEBP prefill (issue #1117). Default **on**
-/// -- unlike the earlier `ONNX_GENAI_CPU_MM_INT4_PREFILL` probe this is a
-/// measured 15-24x win on the shapes it covers, so the burden of proof runs the
-/// other way. Set `ONNX_GENAI_CPU_MM_INT4_GEBP=0` (or `off`) to fall back to the
-/// row-serial path if a host ever disagrees. Read-only env probe -- production
-/// never mutates it at runtime.
+/// Minimum row count for the fused 8-bit prefill route.
 #[cfg(target_arch = "x86_64")]
 const INT8_PREFILL_GEBP_MIN_ROWS: usize = 2;
 
@@ -7031,13 +6840,7 @@ fn borrowed_affine_int4_matmul(
     }
 }
 
-/// Whether the x86 SIMD borrowed int4 path (issue #994) is enabled. On by
-/// default; set `ONNX_GENAI_CPU_DISABLE_INT4_SIMD=1` to fall back to the scalar
-/// unpack loop. This is an A/B escape hatch so the vectorised kernel can be
-/// diffed against the scalar reference in the *same* binary (same-run A/B is
-/// more trustworthy than a cross-build comparison). Resolved once via a
-/// `OnceLock`, mirroring `arm64_int4_direct_enabled`, so the per-token decode
-/// path never takes the process-wide env lock or allocates.
+/// Compute one borrowed int4 block dot product on x86 (#994).
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn borrowed_int4_block_dot_x86(
@@ -9657,11 +9460,6 @@ mod tests {
     /// can move a probe counter -- directly, or through a helper that does --
     /// to take the lock. It is pure text analysis, so it holds on every target
     /// including the aarch64 lanes this host cannot execute.
-    ///
-    /// `borrowed_int4_prefill_block_enabled` is in the list for the same
-    /// reason even though it moves no counter: it reads process-global env,
-    /// and a test that pins the int4 prefill route while another test flips
-    /// `ONNX_GENAI_CPU_MM_INT4_PREFILL` reads whichever won the race.
     #[test]
     fn every_probe_perturbing_test_takes_the_dispatch_lock() {
         const SOURCE: &str = include_str!("matmul_nbits.rs");
@@ -11104,8 +10902,6 @@ mod tests {
         check::<PackedInt4Weight>(4, |k| &k.native_packs.packed_int4_weight);
         check::<PackedNBitsWeight>(4, |k| &k.native_packs.packed_nbits_weight);
         check::<PackedU8Weight>(8, |k| &k.native_packs.packed_u8_weight);
-        check::<PackedN16SdotWeight>(4, |k| &k.native_packs.packed_int4_n16_weight);
-        check::<PackedN16SdotWeight>(8, |k| &k.native_packs.packed_u8_n16_weight);
         check::<PackedKaiSdotWeight>(4, |k| &k.native_packs.packed_kai_qsi4_weight);
         check::<PackedKaiSdotWeight>(8, |k| &k.native_packs.packed_kai_qsi8_weight);
     }
@@ -11383,8 +11179,6 @@ mod tests {
         check::<PackedInt4Weight>(4, |k| &k.native_packs.packed_int4_weight);
         check::<PackedNBitsWeight>(4, |k| &k.native_packs.packed_nbits_weight);
         check::<PackedU8Weight>(8, |k| &k.native_packs.packed_u8_weight);
-        check::<PackedN16SdotWeight>(4, |k| &k.native_packs.packed_int4_n16_weight);
-        check::<PackedN16SdotWeight>(8, |k| &k.native_packs.packed_u8_n16_weight);
         check::<PackedKaiSdotWeight>(4, |k| &k.native_packs.packed_kai_qsi4_weight);
         check::<PackedKaiSdotWeight>(8, |k| &k.native_packs.packed_kai_qsi8_weight);
     }
@@ -11508,17 +11302,6 @@ mod tests {
                                         w.values.len()
                                             + w.scales.len() * 4
                                             + w.zero_points.as_ref().map_or(0, Vec::len)
-                                    },
-                                );
-                                check::<PackedN16SdotWeight>(
-                                    &mut kernel,
-                                    &bv,
-                                    &sv,
-                                    zv.as_ref(),
-                                    |w| {
-                                        w.values.len()
-                                            + w.scales.len() * 4
-                                            + w.zero_point_offsets.len() * 2
                                     },
                                 );
                                 check::<PackedKaiSdotWeight>(
@@ -11691,7 +11474,6 @@ mod tests {
         for layout in [
             NativePackLayout::Int8,
             NativePackLayout::U8,
-            NativePackLayout::N16,
             NativePackLayout::Kai,
         ] {
             kernel.bits = if matches!(layout, NativePackLayout::U8) {
@@ -12477,13 +12259,8 @@ mod tests {
     /// `int8_matmul`). Both quantize the activation to int8 per block, which is
     /// where the band comes from, so the number below is a property of
     /// `accuracy_level = 4` rather than of either kernel. Non-Apple aarch64
-    /// defaults `ONNX_GENAI_CPU_ARM64_INT4_DIRECT` on and routes
-    /// `accuracy_level = 4` to `kai_sdot_matmul_m1`, a different quantisation
-    /// scheme. That route has now been measured against this fixture and lands
-    /// at `2.839095278992024e-3` -- inside the band, and bit-identical on
-    /// Windows ARM64 (from the `Rust (Windows ARM64)` job log) and on Apple
-    /// aarch64 with `ONNX_GENAI_CPU_ARM64_INT4_DIRECT=1`. So the band is
-    /// asserted on both routes and the message names which one it measured.
+    /// routes CompInt8 to `kai_sdot_matmul_m1`. Its measured error on
+    /// Windows ARM64 was `2.839095278992024e-3`, inside the same band.
     ///
     /// This previously asserted that the kai_sdot route was *not* taken, which
     /// was a guaranteed failure on `Rust (Windows ARM64)` -- that job runs
@@ -12932,16 +12709,10 @@ mod tests {
         if let Some(w) = kernel.native_packs.packed_int4_weight.get() {
             return Some(Arc::as_ptr(&w).cast());
         }
-        if let Some(w) = kernel.native_packs.packed_int4_n16_weight.get() {
-            return Some(Arc::as_ptr(&w).cast());
-        }
         if let Some(w) = kernel.native_packs.packed_kai_qsi4_weight.get() {
             return Some(Arc::as_ptr(&w).cast());
         }
         if let Some(w) = kernel.native_packs.packed_nbits_weight.get() {
-            return Some(Arc::as_ptr(&w).cast());
-        }
-        if let Some(w) = kernel.native_packs.packed_u8_n16_weight.get() {
             return Some(Arc::as_ptr(&w).cast());
         }
         if let Some(w) = kernel.native_packs.packed_kai_qsi8_weight.get() {
@@ -14744,7 +14515,6 @@ mod tests {
 
         assert_eq!(
             kernel.native_packs.packed_int4_weight.get().is_some()
-                || kernel.native_packs.packed_int4_n16_weight.get().is_some()
                 || kernel.native_packs.packed_kai_qsi4_weight.get().is_some(),
             direct_int4
         );
@@ -15049,18 +14819,8 @@ mod tests {
         }
     }
 
-    /// `INT4_DIRECT_M1_TEST_CALLS` and `N16_SDOT_M1_TEST_CALLS` instrument the
-    /// two non-KAI arms of the int4-direct `m = 1` chain. Until
-    /// `check_dispatch_reachability.py` learned the `TEST_CALLS` suffix neither
-    /// had any test reading it: three `fetch_add` sites incrementing into the
-    /// void, on a route that is the default int4 decode path wherever VNNI is
-    /// present. The counters read as coverage and enforced nothing.
-    ///
-    /// The assertion is an equality against the route predicate rather than a
-    /// bare `assert!(reached)`, so it is a real test on every lane: on a
-    /// non-VNNI x86_64 host it proves the route is *excluded* (and that the
-    /// answer is still correct without it), and on a VNNI or aarch64 host it
-    /// proves the route is taken.
+    /// Check that dispatch reaches the plain int4 kernel only when eligible
+    /// and never selects the test-only N16 reference.
     #[test]
     fn int4_direct_m1_counters_track_their_dispatch_predicates() {
         let _probe = lock_dispatch_probe();
@@ -15084,8 +14844,7 @@ mod tests {
         let dot = selected_dot_kernel();
         let direct = dot.supports_int4_direct(block_size, false);
         let expect_kai = direct && dot.uses_kai_sdot_direct(4, block_size);
-        let expect_n16 = direct && !expect_kai && dot.uses_n16_sdot_direct();
-        let expect_plain = direct && !expect_kai && !expect_n16;
+        let expect_plain = direct && !expect_kai;
 
         let kernel = accuracy4_kernel(k, n, block_size);
         let a = Owned::f32(&[1, k], &activations);
@@ -15104,12 +14863,11 @@ mod tests {
         assert_eq!(
             reached_plain, expect_plain,
             "int4_matmul_m1 must run exactly when the int4-direct chain falls \
-             through to it (direct={direct} kai={expect_kai} n16={expect_n16})"
+             through to it (direct={direct} kai={expect_kai})"
         );
-        assert_eq!(
-            reached_n16, expect_n16,
-            "n16_sdot_matmul_m1 must run exactly when uses_n16_sdot_direct() \
-             selects it (direct={direct})"
+        assert!(
+            !reached_n16,
+            "N16 is only used in direct kernel comparisons"
         );
 
         // Whichever arm ran, the answer is the same one. `accuracy_level = 4`
@@ -15869,15 +15627,6 @@ mod tests {
     /// Whether the executed 8-bit `m == 1` route quantizes the activations to
     /// int8, and therefore cannot be held to the fp32 oracle's tolerance.
     ///
-    /// Both the KleidiAI SDOT route (`kai_sdot_matmul_m1` ->
-    /// `quantize_activation_qai8dxp`) and the N16 SDOT route
-    /// (`n16_sdot_u8_i16_matmul_m1` -> `quantize_activation_signed`) do this,
-    /// and the KAI route is tried *first*. The predicate used to name only the
-    /// N16 route; that was latent because the dispatch gates were hard-wired
-    /// `true` under `cfg(test)`, so whenever KAI was active N16 was too. With
-    /// the gates now inheriting the production default the two can differ, so
-    /// the predicate has to mirror the real dispatch order.
-    ///
     /// `accuracy_level` mirrors the production gate: int8 activation compute is
     /// ONNX CompInt8 and is only reachable at `accuracy_level == 4`, so at
     /// every other level this returns `false` and the fp32 tolerance applies.
@@ -15887,7 +15636,6 @@ mod tests {
         }
         let dot_kernel = selected_dot_kernel();
         dot_kernel.uses_kai_sdot_direct(8, block_size)
-            || (dot_kernel.uses_n16_sdot_direct() && block_size == 128)
     }
 
     #[test]
@@ -19192,14 +18940,7 @@ mod tests {
     /// `m1_neon_dot` kernel that quantized the activations to int8 via
     /// `quantize_activation_signed`. That is CompInt8 accuracy delivered where
     /// CompFp32 was requested: it moved results by ~1e-3 relative, far outside
-    /// f32 reassociation. It only reached CI because
-    /// `DotKernel::arm64_int4_direct_enabled` was hard-wired `true` under
-    /// `cfg(test)` while production defaults it *off*, so every test ran an
-    /// opt-in, precision-reducing kernel that no shipped binary would pick.
-    ///
-    /// The fix is structural, not a tolerance bump: the diversion was deleted
-    /// (acc0 was its only caller, so it had no semantically valid use), so
-    /// `ONNX_GENAI_CPU_ARM64_INT4_DIRECT=1` can no longer reduce acc0 precision.
+    /// f32 reassociation. Keep the production precision gate under test.
     /// The 8-bit sibling of this invariant is covered by
     /// [`matmulnbits_8bit_block128_execute_matches_dequant_f32_oracle`], whose
     /// SDOT routes are now gated on `accuracy_level == 4`.
@@ -19255,31 +18996,16 @@ mod tests {
         }
     }
 
-    /// The dispatch gates must report the *production* policy under `cfg(test)`.
-    ///
-    /// Pins the defect class directly: a `#[cfg(test)] { true }` in front of a
-    /// `#[cfg(not(test))]` policy body makes the whole suite exercise a
-    /// configuration no shipped binary uses, and silently disables any test of
-    /// the default. Re-introducing that pattern flips these assertions.
+    #[cfg(target_arch = "aarch64")]
     #[test]
-    fn dispatch_gates_report_production_policy_under_cfg_test() {
-        #[cfg(target_arch = "aarch64")]
-        {
-            // Opt-in via ONNX_GENAI_CPU_ARM64_INT4_DIRECT; unset in CI. These
-            // kernels quantize activations to int8, so defaulting them on would
-            // silently reduce accuracy_level=0 precision.
-            if std::env::var_os("ONNX_GENAI_CPU_ARM64_INT4_DIRECT").is_none() {
-                assert!(
-                    !DotKernel::arm64_int4_direct_enabled(),
-                    "the aarch64 N16 SDOT direct kernels are opt-in and must stay off by default under test"
-                );
-                assert_eq!(
-                    DotKernel::arm64_kai_sdot_direct_enabled(),
-                    !cfg!(any(target_os = "macos", target_os = "ios")),
-                    "the KleidiAI SDOT gate must match its documented per-OS production default"
-                );
-            }
+    fn kai_direct_dispatch_respects_platform_and_layout() {
+        let dot = DotKernel::NeonDot;
+        let enabled = !cfg!(any(target_os = "macos", target_os = "ios"));
+        for bits in [4, 8] {
+            assert_eq!(dot.uses_kai_sdot_direct(bits, 128), enabled);
+            assert!(!dot.uses_kai_sdot_direct(bits, 16));
         }
+        assert!(!dot.uses_kai_sdot_direct(2, 128));
     }
 
     #[test]
@@ -19953,7 +19679,7 @@ mod tests {
     /// precisely the one width nobody benchmarks. Every `t=1/2/4/8/16` row we
     /// publish carries a width label that, until this test, nothing verified:
     /// the harness reports the value it *requested* via
-    /// `ONNX_GENAI_CPU_DECODE_THREADS`, not the width the pool actually built.
+    /// `NXRT_CPU_DECODE_THREADS`, not the width the pool actually built.
     const BENCHMARKED_DECODE_WIDTHS: [usize; 5] = [1, 2, 4, 8, 16];
 
     /// Upper bound on the extra fully-subscribed probe width.
@@ -19971,7 +19697,7 @@ mod tests {
 
     /// Set on the realized-width child; its value is the requested width, or
     /// [`SPMD_WIDTH_CHILD_DEFAULT`] to exercise the *default* resolver instead.
-    const SPMD_WIDTH_CHILD_ENV: &str = "ONNX_GENAI_TEST_SPMD_REALIZED_WIDTH_CHILD";
+    const SPMD_WIDTH_CHILD_ENV: &str = "NXRT_TEST_SPMD_REALIZED_WIDTH_CHILD";
 
     /// Value of [`SPMD_WIDTH_CHILD_ENV`] that means "resolve the width yourself".
     ///
@@ -19982,7 +19708,7 @@ mod tests {
 
     /// Exact comma-separated CPU mask the default-width child must apply before
     /// it constructs the pool.
-    const SPMD_WIDTH_CHILD_MASK_ENV: &str = "ONNX_GENAI_TEST_SPMD_REALIZED_WIDTH_MASK";
+    const SPMD_WIDTH_CHILD_MASK_ENV: &str = "NXRT_TEST_SPMD_REALIZED_WIDTH_MASK";
 
     /// Marker for a runtime topology premise that this host cannot express.
     ///
@@ -19994,7 +19720,7 @@ mod tests {
     /// Set on a realized-width child to make it misreport its own placement.
     /// See [`placement_is_honest`] and
     /// [`a_pool_that_misreports_its_placement_is_caught_end_to_end`].
-    const PLACEMENT_DISHONEST_ENV: &str = "ONNX_GENAI_TEST_PLACEMENT_DISHONEST";
+    const PLACEMENT_DISHONEST_ENV: &str = "NXRT_TEST_PLACEMENT_DISHONEST";
 
     /// Attempts allowed for the realized-width child before a
     /// `STATUS_ACCESS_VIOLATION` is treated as a real failure.
@@ -20069,7 +19795,7 @@ mod tests {
 
     /// Set on the child half of
     /// [`a_consumed_retry_is_recorded_where_a_green_run_can_be_mined`].
-    const RETRY_RECORD_CHILD_ENV: &str = "ONNX_GENAI_TEST_RETRY_RECORD_CHILD";
+    const RETRY_RECORD_CHILD_ENV: &str = "NXRT_TEST_RETRY_RECORD_CHILD";
 
     /// Emitted by that child through `eprintln!` as the control arm.
     const RETRY_RECORD_CAPTURED_CONTROL: &str = "NXRT_ENV_RETRY_CAPTURED_CONTROL:";
@@ -22335,7 +22061,7 @@ mod tests {
     #[test]
     fn spmd_adaptive_calibrated_decode_is_bit_identical_to_flat() {
         // Token-exactness of the adaptive path: with
-        // `ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL=auto`, the calibrator may route
+        // `NXRT_CPU_DECODE_PERSISTENT_POOL=auto`, the calibrator may route
         // a decode step through the persistent pool. Because both paths are
         // token-exact (N-tile aligned, PR #110), the adaptive child's bytes must
         // be identical to the flat (`=0`) baseline. This guards the constraint

@@ -1,9 +1,10 @@
 # Inference-metadata model catalogue
 
-These are **C/design-level, config-only examples** of the canonical serialized ABI:
-`pipeline.workflow`. They parse and pass `nxrt_metadata::validate_metadata`, but
-their referenced `*.onnx.textproto` graphs are illustrative and are not checked in.
-Accordingly, the catalogue is not numerical, performance, or end-to-end proof.
+These **config-only examples** of `pipeline.workflow` parse and pass
+`nxrt_metadata::validate_metadata`. Examples 1–26 reference illustrative
+`*.onnx.textproto` graphs. Example 27 preserves the binary `*.onnx` paths
+from an exported package. The catalogue omits graph files, tokenizers and
+weights. See the [execution evidence](../evidence/README.md) for runtime checks.
 
 The schema has no generic model-name or model-source field. Identity and intended
 provenance are therefore stated here and in YAML comments rather than invented as
@@ -44,7 +45,19 @@ to dispatch or proof that the runtime implements it.
 | 23 | [Gemma 4 E2B decoder](23-gemma4-e2b-decoder.yaml) | Dense hybrid full/sliding KV with heterogeneous global/local head widths and shared owners |
 | 24 | [Gemma 4 E2B assistant](24-gemma4-e2b-assistant-speculative.yaml) | Cacheless read-only merged shared-KV drafter with a folded chained carry and graph-internal centroid pruning |
 | 25 | [Gemma 4 26B-A4B MoE decoder](25-gemma4-26b-a4b-moe-decoder.yaml) | Sparse MoE (128 routed + 1 shared) with hybrid attention and heterogeneous global/local KV head count and width |
-| 26 | [ACE-Music V1 Flash](26-ace-music-v1-flash.yaml) | Looped Qwen3.5 transformer (shared recurrent block × 2 passes with per-pass hybrid full KV / GatedDeltaNet SSM / causal conv), `depth_1` variant, optional DSpark block extension, nested 16-step DiT flow loop → streaming 48 kHz stereo audio |
+| 26 | [ACE-Music V1 Flash streaming design](26-ace-music-v1-flash.yaml) | Looped Qwen3.5 transformer (shared recurrent block × 2 passes with per-pass hybrid full KV / GatedDeltaNet SSM / causal conv), `depth_1` variant, optional DSpark block extension, nested 16-step DiT flow loop → streaming 48 kHz stereo audio |
+| 27 | [ACE-Music V1 Flash caption to audio](27-ace-music-v1-flash-caption-to-audio.yaml) | Packaged tokenizer → instrumental conditioning → graph-owned sampling over 32,768 codes → 8-step DiT → buffered 48 kHz stereo WAV |
+
+## ACE-Music V1 Flash
+
+[Example 27](27-ace-music-v1-flash-caption-to-audio.yaml) records the original
+2,048-position export, formatted as YAML. Add `--lm-positions 2048` to the
+command below to reproduce that capacity. The root workflow
+takes a text request. The `token_policy.onnx` graph applies repetition penalties,
+TopK and TopP and feeds the selected token back into the LM. The named
+`render_audio` workflow accepts previously generated codes. The exporter also provides
+[`continue_codes`](../../../docs/genai/AUTHORING_GUIDE.md) to checkpoint
+a partial score and branch on the same engine.
 
 Run the ACE-Music Native CPU tests against the checked-in
 [TextFormat fixtures](../../../tests/fixtures/onnx_genai_workflows/README.md#ace-music-fixtures):
@@ -53,23 +66,44 @@ Run the ACE-Music Native CPU tests against the checked-in
 cargo test -p nxrt-engine --test ace_music_v1_flash_e2e
 ```
 
-The tests do not run Python or download weights. The full-weight converter in
-`scripts/convert_ace_music_v1_flash_mobius_opset29.py` takes a local checkpoint
-snapshot and an output directory. In that package the root workflow emits LM
-token IDs, and `render_audio` is a separate named workflow that accepts
-`prompt_ids` and `lyric_ids` (single-row IDs from the DiT tokenizer),
-`music_codes` (a nonempty vector of zero-based codebook IDs), and `noise`
-(`[frames, 128]` float32, one row per code). The caller maps published LM token
-IDs into the music codebook and supplies noise; neither requires a model-name
-branch in NXRT. Execute `render_audio` with `Engine::run_named_pipeline_outputs`.
+The tests use weight-free graphs. To build and run a full package with a
+local ACE-Music V1 Flash snapshot and Mobius installed, use
 
-The named workflow prepares each denoising window, advances the solver, keeps
-locked overlap, and trims overlapping decoder chunks before appending stereo
-PCM. The output declares its 48 kHz rate and channel count. It is buffered and
-is distinct from the catalogue's illustrative interleaved streaming workflow.
-The standalone `ace_music_v1_flash_render` example is a reference harness, not
-the interpreter for this metadata. The Native test exercises the authored
-window and chunk scheduling with weight-free graph stand-ins.
+```shell
+python scripts/convert_ace_music_v1_flash_mobius_opset29.py --snapshot "$SNAPSHOT" --output-dir "$MODEL" --steps 8 --seed 42 --bpm 104 --key "C major"
+cargo run --release -p nxrt-engine --no-default-features --example ace_music_v1_flash_render -- "$MODEL" "Warm jazzy piano and brushed drums" 64 out.wav
+NXRT_ACE_PACKAGE="$MODEL" cargo test --release -p nxrt-engine --no-default-features --test ace_music_v1_flash_e2e instrumental_caption -- --ignored
+```
+
+Open the directory with `Engine::from_dir`, pass a plain single-line
+caption as `GeneratePrompt::Text` and set `max_new_tokens` to the number
+of music frames (25 per second). Use 4,500 frames for three minutes.
+The formatted prompt and frames share 8,192 LM positions by default.
+To change the position tables, export `--only lm metadata --lm-positions 17048`
+for up to 600 seconds plus a 2,048-position prompt. Metadata-only export reads
+the actual table sizes and rejects inconsistent stages. The default workflow builds the instrumental conditions, samples
+music codes, runs the windowed solver and decodes stereo audio. Read
+`tokens` and `audio` from `run_generation_outputs` and use `encode_audio_output`
+for buffered 48 kHz PCM16 WAV. Both channels share one gain if peaks exceed
+full scale. The float output retains the original amplitude.
+
+The converter fixes the instrumental plan with `--bpm`, `--key`, `--seed`
+and `--steps` (default 16). Rebuild just the workflow graphs and metadata with
+`--only metadata` to change these values. This also accepts an existing
+full-vocabulary LM. Re-export the LM to restrict the projection to music codes.
+
+The [package variants](../../../docs/genai/AUTHORING_GUIDE.md#sharing-graphs-and-weights-between-execution-modes)
+select full generation, reusable codes, rendering or raw PCM output via
+`EngineConfig::package_variant`. See the [Native round-trip test](../../../crates/nxrt-engine/tests/ace_music_v1_flash_e2e.rs)
+for moving a code row between engines. Newly exported default packages can
+also keep one worker resident for all modes. Select `codes` or `render` with
+`run_named_generation_outputs` for plain text captions, or request `stream: true` with raw PCM on
+the same speech model ID used for WAV. The stream runs the LM, denoiser
+and decoder concurrently over stable prefixes.
+
+For callers with their own conditioning, `run_named_pipeline_outputs` still
+accepts `render_audio` with single-row DiT `prompt_ids` and `lyric_ids`,
+zero-based `music_codes` and float32 `noise` of shape `[frames, 128]`.
 
 ## Shared-prefix alternating branches
 
@@ -210,7 +244,7 @@ speculative contract wires the rest generically:
 - `rollback_state` lists every rewound target KV cell; the folded carry has no
   state cell and is recomputed from committed tokens, so it is not rewound.
 
-`crates/nxrt-metadata/tests/gemma4_e2b_workflow.rs` resolves both examples
+`crates/nxrt-metadata/tests/contracts/gemma4_e2b_workflow.rs` resolves both examples
 and asserts this ownership, the read-only-versus-read-write split on the shared
 groups, the layer-less merged borrow, the folded chained carry (and that it fails
 closed and stays backward-compatible with the `recurrent` form), the identical

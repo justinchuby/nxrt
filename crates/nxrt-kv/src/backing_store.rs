@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::connector::{KvCacheKey, KvLayerPayload, KvPayload, KvPayloadDtype};
 
 static NEXT_SCRATCH_ID: AtomicU64 = AtomicU64::new(0);
-const MAGIC: &[u8; 8] = b"OGKV0001";
+const MAGIC: &[u8; 8] = b"OGKV0002";
 
 /// Storage for payloads whose pages have left host memory.
 ///
@@ -128,17 +128,12 @@ impl KvBackingStore for DiskKvBackingStore {
             file.write_all(&(value as u64).to_le_bytes())
                 .map_err(|error| error.to_string())?;
         }
-        file.write_all(&[match payload.dtype {
-            KvPayloadDtype::F32 => 0,
-        }])
-        .map_err(|error| error.to_string())?;
+        file.write_all(&[payload.dtype.key as u8, payload.dtype.value as u8])
+            .map_err(|e| e.to_string())?;
         for layer in &payload.layers {
-            for values in [&layer.key, &layer.value] {
-                for value in values {
-                    file.write_all(&value.to_bits().to_le_bytes())
-                        .map_err(|error| error.to_string())?;
-                }
-            }
+            file.write_all(&layer.key)
+                .and_then(|()| file.write_all(&layer.value))
+                .map_err(|e| e.to_string())?;
         }
         file.sync_all().map_err(|error| error.to_string())?;
         self.spills += 1;
@@ -167,31 +162,43 @@ impl KvBackingStore for DiskKvBackingStore {
         let num_layers = read_usize()?;
         let num_kv_heads = read_usize()?;
         let head_dim = read_usize()?;
-        let mut dtype = [0; 1];
-        file.read_exact(&mut dtype)
-            .map_err(|error| error.to_string())?;
-        if dtype != [0] {
-            return Err("unsupported KV spill dtype".to_owned());
-        }
+        use crate::KvElement;
+        let decode = |tag| match tag {
+            0 => Ok(KvElement::F32),
+            1 => Ok(KvElement::F16),
+            2 => Ok(KvElement::BF16),
+            3 => Ok(KvElement::Fp8E4M3Fn),
+            _ => Err("unsupported KV spill dtype".to_owned()),
+        };
+        let mut tags = [0; 2];
+        file.read_exact(&mut tags).map_err(|e| e.to_string())?;
+        let dtype = KvPayloadDtype {
+            key: decode(tags[0])?,
+            value: decode(tags[1])?,
+        };
         let values_per_tensor = num_kv_heads
             .checked_mul(num_tokens)
             .and_then(|value| value.checked_mul(head_dim))
             .ok_or_else(|| "KV spill dimensions overflow".to_owned())?;
-        let mut read_values = || -> Result<Vec<f32>, String> {
-            let mut values = Vec::with_capacity(values_per_tensor);
-            for _ in 0..values_per_tensor {
-                let mut bytes = [0; 4];
-                file.read_exact(&mut bytes)
-                    .map_err(|error| error.to_string())?;
-                values.push(f32::from_bits(u32::from_le_bytes(bytes)));
-            }
-            Ok(values)
+        let expected = values_per_tensor
+            .checked_mul(dtype.key.bytes() + dtype.value.bytes())
+            .and_then(|n| n.checked_mul(num_layers))
+            .filter(|&n| n != 0)
+            .and_then(|n| n.checked_add(MAGIC.len() + 4 * 8 + tags.len()))
+            .ok_or("invalid KV spill length")?;
+        if expected as u64 != file.metadata().map_err(|e| e.to_string())?.len() {
+            return Err("KV spill size mismatch".into());
+        }
+        let mut read_values = |format: KvElement| -> Result<Vec<u8>, String> {
+            let mut bytes = vec![0; values_per_tensor * format.bytes()];
+            file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+            Ok(bytes)
         };
         let mut layers = Vec::with_capacity(num_layers);
         for _ in 0..num_layers {
             layers.push(KvLayerPayload {
-                key: read_values()?,
-                value: read_values()?,
+                key: read_values(dtype.key)?,
+                value: read_values(dtype.value)?,
             });
         }
         let mut extra = [0; 1];
@@ -203,7 +210,7 @@ impl KvBackingStore for DiskKvBackingStore {
             num_layers,
             num_kv_heads,
             head_dim,
-            dtype: KvPayloadDtype::F32,
+            dtype,
             layers,
         })
     }
@@ -243,12 +250,24 @@ mod tests {
             dtype: KvPayloadDtype::F32,
             layers: vec![
                 KvLayerPayload {
-                    key: vec![1.0, -0.0, f32::from_bits(0x7fc0_0001), 4.0],
-                    value: vec![5.0, 6.0, 7.0, 8.0],
+                    key: vec![1.0, -0.0, f32::from_bits(0x7fc0_0001), 4.0]
+                        .into_iter()
+                        .flat_map(f32::to_ne_bytes)
+                        .collect(),
+                    value: vec![5.0, 6.0, 7.0, 8.0]
+                        .into_iter()
+                        .flat_map(f32::to_ne_bytes)
+                        .collect(),
                 },
                 KvLayerPayload {
-                    key: vec![9.0, 10.0, 11.0, 12.0],
-                    value: vec![13.0, 14.0, 15.0, 16.0],
+                    key: vec![9.0, 10.0, 11.0, 12.0]
+                        .into_iter()
+                        .flat_map(f32::to_ne_bytes)
+                        .collect(),
+                    value: vec![13.0, 14.0, 15.0, 16.0]
+                        .into_iter()
+                        .flat_map(f32::to_ne_bytes)
+                        .collect(),
                 },
             ],
         }
@@ -275,32 +294,20 @@ mod tests {
             assert!(scratch_dir.join("0.kv").is_file());
             assert_eq!(store.spill_count(), 1);
             let actual = store.read(&key).unwrap();
-            for (actual_layer, expected_layer) in actual.layers.iter().zip(&expected.layers) {
-                assert_eq!(
-                    actual_layer
-                        .key
-                        .iter()
-                        .map(|value| value.to_bits())
-                        .collect::<Vec<_>>(),
-                    expected_layer
-                        .key
-                        .iter()
-                        .map(|value| value.to_bits())
-                        .collect::<Vec<_>>()
-                );
-                assert_eq!(
-                    actual_layer
-                        .value
-                        .iter()
-                        .map(|value| value.to_bits())
-                        .collect::<Vec<_>>(),
-                    expected_layer
-                        .value
-                        .iter()
-                        .map(|value| value.to_bits())
-                        .collect::<Vec<_>>()
-                );
+            assert_eq!(actual, expected);
+            let mut mixed = expected;
+            mixed.dtype = KvPayloadDtype {
+                key: crate::KvElement::F16,
+                value: crate::KvElement::Fp8E4M3Fn,
+            };
+            for layer in &mut mixed.layers {
+                layer.key.truncate(8);
+                layer.value.truncate(4);
             }
+            assert!(mixed.is_well_formed());
+            assert_eq!(mixed.byte_size(), 24);
+            store.write(&key, &mixed).unwrap();
+            assert_eq!(store.read(&key).unwrap(), mixed);
         }
         assert!(!scratch_dir.exists(), "drop must remove KV scratch files");
         fs::remove_dir_all(parent).unwrap();

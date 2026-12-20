@@ -444,9 +444,7 @@ impl NativeDecoderTurnParticipant {
                     "CUDA owner parking cannot retain auxiliary workflow participants; switch using a standalone decoder"
                 );
                 anyhow::ensure!(
-                    engine.native_proposer.is_none()
-                        && engine.draft.is_none()
-                        && engine.eagle3.is_none(),
+                    engine.native_proposer.is_none(),
                     "CUDA owner switching cannot retain a shared proposer; close the active session or disable speculation before switching"
                 );
                 anyhow::ensure!(

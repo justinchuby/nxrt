@@ -13,17 +13,18 @@ pub struct FixedCapacityHostDecoder {
 }
 
 impl FixedCapacityHostDecoder {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         sources: &[nxrt_loader::AdmittedWeightSource],
         options: nxrt_mobius::gguf::BuildOptions,
-        (initial, larger): (usize, usize),
+        (initial, larger, value_dtype): (usize, usize, DataType),
         resources: nxrt_ep_cpu::CpuMemoryResources,
         scope: crate::ProcessorAllocationScope,
         mapping: Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>,
         load_limits: nxrt_loader::OnnxLoadLimits,
         arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference,
     ) -> anyhow::Result<Self> {
-        let pair = CapacityPair::build_sources(sources, options, initial, larger)
+        let pair = CapacityPair::build_sources(sources, options, value_dtype, initial, larger)
             .and_then(CapacityPair::with_logical_prefix)
             .map_err(anyhow::Error::msg)?;
         let provider = Arc::new(
@@ -585,6 +586,7 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
             max_nodes: config.onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: config.gguf_import.graph_bytes.get(),
         },
+        DataType::Float16,
         8,
         16,
     )
@@ -961,6 +963,10 @@ fn exclusive_growth_keeps_other_owners_and_rejects_the_old_checkpoint() -> anyho
             decode_backend: crate::EngineDecodeBackend::Native,
             native_device: Some(crate::NativeDecodeDevice::Cpu),
             context_limit: NonZeroUsize::new(context),
+            gguf_import: crate::GgufImportPolicy {
+                cache_type_v: Some(crate::ImportedKvStorage::Float8E4M3Fn),
+                ..Default::default()
+            },
             ..Default::default()
         };
         crate::Engine::prepare_model_source(

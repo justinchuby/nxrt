@@ -403,6 +403,7 @@ pub(crate) type HostBinding<'a> = (
 /// File packages and prepared graphs use the same configured Native executor.
 pub(crate) enum NativeComponentSources<'a> {
     Files {
+        placement: Option<HostBinding<'a>>,
         models: &'a BTreeMap<String, PathBuf>,
         weights: &'a crate::keyed_weights::GraphWeightFiles,
     },
@@ -417,9 +418,35 @@ pub(crate) enum NativeComponentSources<'a> {
 }
 
 impl NativeComponentSet {
-    /// Move independent mutable executors under the same workflow owner. The
-    /// caller built these from the physical decoder's actual CPU load context,
-    /// sharing immutable initializer backing rather than reopening its source.
+    /// Lend disjoint sessions for a scoped stage. The source retains
+    /// ownership of the turn snapshot and rollback authority.
+    pub(super) fn take_stage(&mut self, names: &std::collections::BTreeSet<String>) -> Self {
+        Self {
+            reload: self.reload.clone(),
+            execution_state_origin: self.execution_state_origin.clone(),
+            portable_identity: self.portable_identity,
+            semantic_owners: state::ComponentSemanticOwners::new(false),
+            semantic_payload_scope: self.semantic_payload_scope.clone(),
+            components: names
+                .iter()
+                .filter_map(|n| self.components.remove_entry(n))
+                .collect(),
+            device_label: self.device_label.clone(),
+            cuda_ordinal: self.cuda_ordinal,
+            run_count: 0,
+            device_input_bindings: 0,
+            device_outputs: 0,
+        }
+    }
+
+    pub(super) fn return_stage(&mut self, stage: Self) {
+        self.components.extend(stage.components);
+        self.run_count += stage.run_count;
+        self.device_input_bindings += stage.device_input_bindings;
+        self.device_outputs += stage.device_outputs;
+    }
+
+    /// Move independently built executors under the same workflow owner.
     pub(crate) fn include_owned(&mut self, other: Self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.device_label == other.device_label && self.cuda_ordinal == other.cuda_ordinal,
@@ -529,8 +556,24 @@ impl NativeComponentSet {
                 components.insert(component.to_owned(), native);
                 Ok(())
             };
+        let placement = match &sources {
+            NativeComponentSources::Files { placement, .. }
+            | NativeComponentSources::KeyedGraphs(_, placement) => *placement,
+            NativeComponentSources::BoundGraphs(..) => None,
+        };
+        let prepare = |component: &str| -> anyhow::Result<_> {
+            let Some((policy, scope)) = placement else {
+                return Ok(None);
+            };
+            let owner = policy.for_component(component, scope).with_context(|| {
+                format!("prepare independent placement for workflow component '{component}'")
+            })?;
+            Ok(owner.map(|p| (p, scope)))
+        };
         match sources {
-            NativeComponentSources::Files { models, weights } => {
+            NativeComponentSources::Files {
+                models, weights, ..
+            } => {
                 let shared_external_mappings = mapping_admission
                     .as_ref()
                     .filter(|_| models.len() > 1)
@@ -541,9 +584,10 @@ impl NativeComponentSet {
                     });
                 for (component, path) in models {
                     let files = weights.for_graph(path)?;
+                    let policy = prepare(component)?;
                     admit(
                         component,
-                        None,
+                        policy.as_ref().map(|(p, scope)| (p.as_ref(), *scope)),
                         crate::native_model_source::NativeModelSource::File(path.clone()),
                         files.map_or(&[][..], |files| files.containers.as_slice()),
                         None,
@@ -573,16 +617,9 @@ impl NativeComponentSet {
                     )?;
                 }
             }
-            NativeComponentSources::KeyedGraphs(graphs, placement) => {
+            NativeComponentSources::KeyedGraphs(graphs, _) => {
                 for (component, model) in graphs {
-                    let policy = placement
-                        .map(|(policy, scope)| policy.for_component(scope).map(|p| (p, scope)))
-                        .transpose()
-                        .with_context(|| {
-                            format!(
-                                "prepare independent placement for workflow component '{component}'"
-                            )
-                        })?;
+                    let policy = prepare(component)?;
                     admit(
                         component,
                         policy.as_ref().map(|(p, scope)| (p.as_ref(), *scope)),
@@ -638,9 +675,7 @@ impl NativeComponentSet {
         ) {
             return Ok(());
         }
-        if std::env::var_os("ONNX_GENAI_ALLOW_DYNAMIC_KV").as_deref()
-            == Some(std::ffi::OsStr::new("1"))
-        {
+        if std::env::var_os("NXRT_ALLOW_DYNAMIC_KV").as_deref() == Some(std::ffi::OsStr::new("1")) {
             return Ok(());
         }
         for (cell, state) in &workflow.state {
@@ -666,7 +701,7 @@ impl NativeComponentSet {
                 anyhow::bail!(
                     "workflow KV cache state '{cell}' declares growing dynamic recurrence on Native plugin EP '{}'. \
                      Export fixed-capacity in-place KV (recurrence: invariant, ScatterElements along axis 2 with a LessOrEqual position mask) \
-                     to avoid per-step graph recompilation and full-cache copies; set ONNX_GENAI_ALLOW_DYNAMIC_KV=1 only to debug legacy dynamic KV packages.",
+                     to avoid per-step graph recompilation and full-cache copies; set NXRT_ALLOW_DYNAMIC_KV=1 only to debug legacy dynamic KV packages.",
                     self.device_label
                 );
             }
@@ -2308,6 +2343,7 @@ impl NativeProposerGraph {
         } = load;
         let mut components = NativeComponentSet::load(
             crate::pipeline::native_component::NativeComponentSources::Files {
+                placement: None,
                 models: &BTreeMap::from([(component_name.into(), path.to_owned())]),
                 weights: graph_weights,
             },
@@ -3137,7 +3173,7 @@ onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),component_name:"mtp_he
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "pipeline::native_component::mtp_execution_tests::native_mtp_head_matches_reference_and_runs_without_ort", "--nocapture"])
-                .env(CHILD, "1").env("ONNX_GENAI_ORT_LIB", "/missing/nxrt-native-mtp-head/onnxruntime")
+                .env(CHILD, "1").env("NXRT_ORT_LIB", "/missing/nxrt-native-mtp-head/onnxruntime")
                 .output()?;
             anyhow::ensure!(
                 output.status.success(),
@@ -3269,7 +3305,7 @@ onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),component_name:"mtp_he
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "pipeline::native_component::mtp_execution_tests::native_mtp_engine_uses_declared_head_without_ort", "--nocapture"])
-                .env(CHILD, "1").env_remove("ONNX_GENAI_BACKEND").env("ONNX_GENAI_ORT_LIB", "/missing/nxrt-native-mtp-engine/onnxruntime")
+                .env(CHILD, "1").env("NXRT_ORT_LIB", "/missing/nxrt-native-mtp-engine/onnxruntime")
                 .output()?;
             anyhow::ensure!(
                 output.status.success(),
@@ -3299,10 +3335,6 @@ onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),component_name:"mtp_he
                 ..Default::default()
             },
         )?;
-        anyhow::ensure!(
-            engine._environment.is_none(),
-            "Native MTP created an ORT environment"
-        );
         let request = crate::GenerateRequest {
             prompt: crate::GeneratePrompt::TokenIds(vec![2, 5]),
             options: crate::GenerateOptions {
@@ -3480,7 +3512,7 @@ mod kv_policy_tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("growing dynamic recurrence"), "{msg}");
         assert!(msg.contains("ScatterElements"), "{msg}");
-        assert!(msg.contains("ONNX_GENAI_ALLOW_DYNAMIC_KV=1"), "{msg}");
+        assert!(msg.contains("NXRT_ALLOW_DYNAMIC_KV=1"), "{msg}");
 
         let invariant = workflow_with_state(nxrt_metadata::ShapeRecurrence::Invariant);
         plugin_set

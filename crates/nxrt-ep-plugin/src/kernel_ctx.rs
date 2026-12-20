@@ -24,9 +24,9 @@
 
 use std::ffi::{CStr, c_void};
 
+use nxrt_api as ort;
 use nxrt_ep_api::tensor::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
 use nxrt_ir::{DataType, DeviceId, DeviceType};
-use nxrt_ort_sys as ort;
 
 use crate::dim_vec::DimVec;
 
@@ -2526,16 +2526,10 @@ mod dispatch_cost {
         );
     }
 
-    /// The FFI cost must be *per input*, not amortised — three inputs cost
-    /// three times the per-input round trips plus the single shared `Vec`.
-    /// This is what makes the counters usable as a model rather than a single
-    /// data point.
-    ///
-    /// Allocations no longer scale with the input count at ordinary rank,
-    /// which is the whole change: the assertion below is the one that would
-    /// catch a regression back to a `Vec` per operand.
+    /// Reusing the same memory descriptor saves three residency queries on
+    /// each subsequent input. Distinct descriptors must still be resolved.
     #[test]
-    fn per_input_cost_scales_linearly() {
+    fn input_cost_tracks_memory_descriptor_reuse() {
         unsafe extern "C" fn three(
             _c: *const ort::OrtKernelContext,
             out: *mut usize,
@@ -2545,19 +2539,43 @@ mod dispatch_cost {
         }
         let mut api = fake_api();
         api.KernelContext_GetInputCount = Some(three);
-
-        let before = dispatch_probe::snapshot();
-        let inputs = unsafe { read_inputs(&api, std::ptr::null_mut()) }.expect("fake api is total");
-        let d = dispatch_probe::snapshot().since(&before);
-
-        assert_eq!(inputs.len(), 3);
-        assert_eq!(d.event(Event::OrtFfiCall), 1 + 3 * 11);
-        assert_eq!(
-            d.event(Event::DispatchAlloc),
-            1,
-            "the per-input allocations are gone; only the shared `Vec` is left, \
-             and it must not start scaling with the input count"
-        );
+        // Opaque test handles are compared by identity and never dereferenced.
+        unsafe extern "C" fn distinct_input(
+            _: *const ort::OrtKernelContext,
+            i: usize,
+            out: *mut *const ort::OrtValue,
+        ) -> ort::OrtStatusPtr {
+            unsafe { *out = std::ptr::without_provenance(i + 1) };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn distinct_info(
+            value: *const ort::OrtValue,
+            out: *mut *const ort::OrtMemoryInfo,
+        ) -> ort::OrtStatusPtr {
+            unsafe { *out = value.cast() };
+            std::ptr::null_mut()
+        }
+        api.KernelContext_GetInput = Some(distinct_input);
+        for (shared, calls) in [(true, 1 + 11 + 2 * 8), (false, 1 + 3 * 11)] {
+            if !shared {
+                api.GetTensorMemoryInfo = Some(distinct_info);
+            }
+            let before = dispatch_probe::snapshot();
+            let inputs =
+                unsafe { read_inputs(&api, std::ptr::null_mut()) }.expect("fake api is total");
+            let d = dispatch_probe::snapshot().since(&before);
+            assert_eq!(inputs.len(), 3);
+            assert_eq!(
+                d.event(Event::OrtFfiCall),
+                calls,
+                "shared memory info: {shared}"
+            );
+            assert_eq!(
+                d.event(Event::DispatchAlloc),
+                1,
+                "only the shared input Vec should allocate"
+            );
+        }
     }
 
     /// An absent optional input short-circuits: ORT hands back a null value and

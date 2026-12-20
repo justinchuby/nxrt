@@ -575,3 +575,41 @@ fn named_graph_missing_loaded_source_refuses_cold_then_original_owner_retries() 
     );
     Ok(())
 }
+
+#[test]
+fn named_generation_tokenizes_text_and_honors_explicit_prompt_bindings() -> anyhow::Result<()> {
+    let dir = package()?;
+    let mut engine = Engine::from_dir(dir.path(), crate::fixture_engine_config())?;
+    let text = "hello the hello world";
+    let ids = engine.workflow_runtime().tokenize(text)?;
+    let tokens =
+        PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(ids.clone())));
+    let expected = engine
+        .run_named_pipeline_outputs(Some("judge"), tokens)?
+        .aggregate("decision.probabilities")
+        .unwrap()
+        .to_vec_f32()?;
+    let caption = |s: &str| {
+        PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(s.into())))
+    };
+    let override_ids: Vec<i64> = ids.iter().map(|&v| i64::from(v)).collect();
+    let binding = Value::from_slice_i64(&override_ids, &[1, ids.len() as i64])?;
+    for input in [
+        caption(text),
+        caption("the").with_input("question.ids", binding),
+    ] {
+        let out = engine.run_named_generation_outputs("judge", input)?;
+        assert_eq!(
+            out.aggregate("decision.probabilities")
+                .unwrap()
+                .to_vec_f32()?,
+            expected
+        );
+    }
+    assert!(
+        engine
+            .run_named_generation_outputs("undeclared", caption(text))
+            .is_err()
+    );
+    Ok(())
+}

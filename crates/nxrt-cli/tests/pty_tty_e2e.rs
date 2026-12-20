@@ -179,7 +179,7 @@ mod pty_tty {
             .arg("hi")
             .arg("--max-new-tokens")
             .arg("5")
-            .env("ONNX_GENAI_EP", "cpu")
+            .env("NXRT_EP", "cpu")
             // stdin + stdout → PTY slave (both is_terminal() = true → stats on)
             .stdin(Stdio::from(slave_stdin))
             .stdout(Stdio::from(slave_stdout))
@@ -256,7 +256,7 @@ mod pty_tty {
             .arg("hi")
             .arg("--max-new-tokens")
             .arg("5")
-            .env("ONNX_GENAI_EP", "cpu")
+            .env("NXRT_EP", "cpu")
             .stdin(Stdio::from(slave_stdin))
             .stdout(Stdio::from(slave_stdout)) // TTY → conditional newline branch runs
             .stderr(Stdio::null())

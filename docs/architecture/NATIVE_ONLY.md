@@ -10,8 +10,8 @@ and suggest a supported configuration. Never silently load ONNX Runtime (ORT).
 Keep two independent compatibility checks. Run identical supported models
 against a real ORT installation as a numerical reference. Separately load EPs
 through the supported ORT plugin ABI and verify claims, execution, ownership,
-failure reporting and teardown. The ABI declarations in `nxrt-ort-sys` can
-remain in Native plugin bridges. The safe ORT execution wrapper and testkit
+failure reporting and teardown. Native plugin bridges share the checked-in Rust ABI
+declarations in `nxrt-api`. The safe ORT execution wrapper and testkit
 belong in explicit reference tools and test dependencies only.
 
 ## Starting point
@@ -86,9 +86,8 @@ of the merged result, including the reference and ABI jobs.
 Mobius recognizes MTP and EAGLE-3 head signatures, resolves port names and
 cache axes, and maps model-specific proposals to structural contracts.
 `nxrt-metadata` describes a recurrent head, conditioning, state lifetime and
-cache recurrence. The serialized `kind: mtp` discriminator is unchanged so
-existing packages retain their meaning. The engine owns orchestration,
-rollback and device lifetimes. Mobius never constructs an execution session.
+cache recurrence. Regenerate older proposal packages with Mobius.
+The engine owns orchestration, rollback and device lifetimes. Mobius never constructs an execution session.
 
 | Former Rust import | Owner |
 | --- | --- |
@@ -125,9 +124,9 @@ The metadata layer validates declared geometry, axes, state, ownership and
 versioned semantics. It cannot infer an architecture from tensor names.
 The Rust proposal variants `RecurrentHead` and `MaskedBlock` describe how
 a proposal is produced. Model-specific exporters in Mobius supply the
-bindings. Existing package discriminators `mtp` and `dflash_flat_block`
-and extension identities remain stable. Consumers that index generated
-schema definitions by name should use `MaskedBlock*` in place of `DFlash*`
+bindings. Use `kind: recurrent_head` and `kind: masked_block`. The latter uses
+`onnx-genai.masked-block` versions 1 and 2. Retired proposal names are rejected.
+Consumers that index generated schema definitions by name should use `MaskedBlock*` in place of `DFlash*`
 and `MaskedBlockLayout` in place of `DFlashBlockLayout`.
 
 ### Explicit execution during migration
@@ -135,7 +134,7 @@ and `MaskedBlockLayout` in place of `DFlashBlockLayout`.
 The Engine no longer scans ONNX nodes to select a backend. Remove `--backend` from CLI commands and `backend` from server presets.
 The CLI ignores `ONNX_GENAI_BACKEND`. Select hardware with `--device`.
 The server wheel no longer ships ORT extras or discovers reference libraries.
-Use `cargo test -p nxrt-engine --test native_workflow_parity` with an ORT
+Use `cargo test -p nxrt-engine --lib native_workflow_parity::` with an ORT
 installation for explicit differential testing during migration.
 
 ### Parallel service workers
@@ -239,7 +238,7 @@ Mobius resolves GGUF target and draft compatibility, graph inputs, hidden
 width, layer order, vocabulary mapping and weight aliases. Engine admits
 the source files and owns sessions, memory limits, verification, rollback
 and token generation. The metadata crate only describes portable contracts.
-Old wire discriminators remain readable.
+Regenerate packages that used earlier proposal discriminators.
 
 ### Serving validation
 
@@ -262,3 +261,67 @@ session. They share sampling primitives with Native but omit product
 scheduling and output transactions, so timings include different host
 work. Both multi-turn arms render the whole conversation. Compare token
 IDs before reusing a prefix and replay the last unprocessed token once.
+
+### Fixed scatter decoder packages
+
+The Native host executor binds both rank-one INT64 control inputs from the
+declared static cache ABI. TensorScatter starts at the committed length.
+Attention sees the length after the valid input rows. Limit the cursor by
+the physical capacity and the package context. The graph returns complete
+replacement buffers, so snapshots retain fixed state and no paged storage
+is inferred. An indexed update alone grants no right to alias memory.
+
+The independent ORT test arm checks cold greedy sequences, top-eight scores
+and Native MTP against target-only generation. These comparisons use raw
+sessions and do not share the production decoding loop.
+
+### Decoder ownership
+
+Each Native decoder retains one private default cache for unnamed calls.
+Named sessions own separate logical cursors. A fork uses a complete committed
+boundary. Save a checkpoint before advancing if a dormant session may need
+to return to an earlier position. Checkpoint restore preserves sibling
+sessions, and speculative participants travel with the target.
+
+Run paged eviction, failed KV publication and missing-logits comparisons
+against raw reference sessions in the Engine unit tests. Those tests own
+their graph inputs and page tables. They cannot select a product decoder.
+
+### Workflow components
+
+The interpreter invokes the components declared by the package. Native
+sessions own the executable graphs and provider memory. The workflow
+governor reserves the source weights once. It no longer estimates duplicate
+initializers for a linked ORT graph. CUDA transfers still complete through
+the Native transfer layer.
+
+The prerelease execution island diagnostics and the internal, unserialized
+workflow node have been removed. Use component invocations, publication
+timings and host staging counters from the running workflow. ORT reference
+tests execute the same component boundaries with independent sessions.
+
+### Production dependency boundary
+
+Use `Engine::from_dir` with `EngineConfig`. Select a device or a plugin
+through Native configuration. Existing Native configuration and reporting
+types retain their public spelling. The prerelease ORT enum choices,
+`Engine::from_dir_with_session_options`, the reference package wrapper
+`nxrt_ort::PipelineModels` and the Engine feature `ort-cuda` are gone.
+Use `nxrt_model_io::PipelineAssets` for inspection and independent
+`nxrt_ort::Session` instances in reference tests. Keep their environment
+alive until every session, including those shared by siblings, has dropped.
+
+Run `python3 .github/scripts/verify_native_dependencies.py` to check
+normal and build edges for the Rust facade, Engine, Serving, Server, CLI,
+Python and both C surfaces. The check covers default, minimal and CUDA
+feature resolution. Run the CPU plugin against stock ORT independently
+to verify ABI compatibility. A dependency check cannot establish that
+an accelerator executes a graph correctly.
+
+### ABI-only builds
+
+Native products and plugins use the dependency-free [nxrt-api](../../crates/nxrt-api).
+The production dependency check rejects nxrt-ort-sys, nxrt-ort and nxrt-ort-testkit
+even when their optional features are disabled. Reference tests explicitly
+provision ORT. Official headers are fixtures for C conformance tests and
+`bash scripts/check_plugin_abi.sh` during CI and ABI upgrades.

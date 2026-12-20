@@ -197,8 +197,25 @@ fn request(tokens: Vec<u32>, count: usize) -> GenerateRequest {
 }
 #[test]
 fn keyed_containers_execute_native_and_bind_portable_state_to_their_content() -> Result<()> {
-    let mut reference = load(&fixture(), EngineDecodeBackend::Ort)?;
-    let expected = reference.generate(request(vec![0], 3))?.token_ids;
+    // The stock session reads the embedded initializer, independently of
+    // the Native loader that binds the two external container formats.
+    let model = nxrt_model_io::ModelDirectory::load(fixture())?;
+    let metadata = model
+        .metadata_path
+        .as_deref()
+        .map(nxrt_metadata::load_metadata)
+        .transpose()?;
+    let mut reference = nxrt_ort::decode::ReferenceSession::open(
+        &model.model_path,
+        metadata.as_ref().and_then(|m| m.decoder_io()),
+        Default::default(),
+    )?;
+    let mut expected = Vec::new();
+    let mut token = 0;
+    for _ in 0..3 {
+        token = reference.forward(&[i64::from(token)])?.argmax_last_row()?;
+        expected.push(token);
+    }
     for format in ["gguf", "safetensors"] {
         let package = package(format)?;
         let mut original = load(package.root.path(), EngineDecodeBackend::Native)?;
@@ -287,8 +304,8 @@ fn keyed_containers_refuse_ort_and_shape_coercion() -> Result<()> {
 
 #[test]
 fn keyed_containers_execute_through_the_workflow_component_loader() -> Result<()> {
+    use crate::engine::LoadOptions;
     use crate::pipeline::{PipelineGenerateRequest, WorkflowRuntime};
-    use nxrt_ort::SessionOptions;
     for format in ["gguf", "safetensors"] {
         let package = package(format)?;
         let path = package.root.path().join("model.onnx");
@@ -332,7 +349,7 @@ fn keyed_containers_execute_through_the_workflow_component_loader() -> Result<()
                 native_device: Some(crate::NativeDecodeDevice::Cpu),
                 ..Default::default()
             },
-            SessionOptions::default(),
+            LoadOptions::default(),
         )?;
         let outputs = workflow.run_pipeline(PipelineGenerateRequest::new(request(vec![0], 1)))?;
         let scores = outputs.get("scores").context("workflow scores output")?;

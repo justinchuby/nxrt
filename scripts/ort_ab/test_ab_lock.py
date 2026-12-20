@@ -467,7 +467,7 @@ class EndToEnd(unittest.TestCase):
         this harness -- and it raised `NameError` after taking the lock and
         before writing a single row.
         """
-        args = [*self.ab_args(), "--arm-env", "a=ONNX_GENAI_TEST_FLAG=1"]
+        args = [*self.ab_args(), "--arm-env", "a=NXRT_TEST_FLAG=1"]
         out = subprocess.run(
             [
                 "bash",

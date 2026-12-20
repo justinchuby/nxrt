@@ -111,7 +111,7 @@ pub(crate) struct NativeDecodeLoadOptions<'a> {
     pub(crate) key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy,
     pub(crate) decode_precision: DecodePrecision,
     /// Persistent decode batch extent requested by the caller (`--max-batch`),
-    /// or `None` to defer to `ONNX_GENAI_NATIVE_DECODE_BATCH` (#1064).
+    /// or `None` to defer to `NXRT_NATIVE_DECODE_BATCH` (#1064).
     pub(crate) decode_batch: Option<usize>,
 }
 
@@ -391,7 +391,7 @@ impl NativeDecodeSession {
                 .and_then(|model| model.max_sequence_length),
             ..NativeDecodeCudaOptions::default()
         };
-        Self::load_with_cuda_options_and_io(path, device, options, io, None, None, None)
+        Self::load_requested_device(path, device, options, io)
     }
 
     pub(crate) fn load_with_resources(
@@ -766,7 +766,7 @@ impl NativeDecodeSession {
     }
 
     /// Load with an explicit CUDA KV capacity. `None` resolves in order:
-    /// `ONNX_GENAI_CUDA_KV_MAX_LEN`, then `model.max_sequence_length` from
+    /// `NXRT_CUDA_KV_MAX_LEN`, then `model.max_sequence_length` from
     /// inference metadata, then unbounded growth until the device refuses
     /// allocation. No free-memory ceiling is derived; the hard maximum comes
     /// only from an explicit override or the model's declared context limit.
@@ -782,7 +782,7 @@ impl NativeDecodeSession {
             .and_then(|metadata| metadata.model.as_ref())
             .and_then(|model| model.max_sequence_length);
         let io = metadata.as_ref().and_then(|metadata| metadata.decoder_io());
-        Self::load_with_cuda_options_and_io(
+        Self::load_requested_device(
             path,
             device,
             NativeDecodeCudaOptions {
@@ -794,17 +794,14 @@ impl NativeDecodeSession {
                 weight_offload_stable_va: None,
             },
             io,
-            None,
-            None,
-            None,
         )
     }
 
     /// Load with explicit native-CUDA decode options. When graph capture is
-    /// unspecified (`None`) and `ONNX_GENAI_CUDA_GRAPH` is unset, capture is
+    /// unspecified (`None`) and `NXRT_CUDA_GRAPH` is unset, capture is
     /// auto-enabled whenever the decode topology is structurally graph-safe
     /// (CUDA device with owned, device-resident KV), and transparently declines
-    /// to eager execution otherwise. An explicit `ONNX_GENAI_CUDA_GRAPH=0`/`=1`
+    /// to eager execution otherwise. An explicit `NXRT_CUDA_GRAPH=0`/`=1`
     /// or a programmatic `graph_capture` value always overrides the
     /// auto-decision.
     pub fn load_with_cuda_options(
@@ -822,7 +819,7 @@ impl NativeDecodeSession {
                 .and_then(|model| model.max_sequence_length);
         }
         let io = metadata.as_ref().and_then(|metadata| metadata.decoder_io());
-        Self::load_with_cuda_options_and_io(path, device, options, io, None, None, None)
+        Self::load_requested_device(path, device, options, io)
     }
 
     /// Load a decoder-with-past model, threading the pipeline-declared
@@ -836,7 +833,7 @@ impl NativeDecodeSession {
         io: Option<&DecoderAbi>,
         metadata_max_len: Option<usize>,
     ) -> anyhow::Result<Self> {
-        Self::load_with_cuda_options_and_io(
+        Self::load_requested_device(
             path,
             device,
             NativeDecodeCudaOptions {
@@ -844,9 +841,6 @@ impl NativeDecodeSession {
                 ..NativeDecodeCudaOptions::default()
             },
             io,
-            None,
-            None,
-            None,
         )
     }
 
@@ -863,6 +857,109 @@ impl NativeDecodeSession {
         io: Option<&DecoderAbi>,
     ) -> anyhow::Result<Self> {
         Self::load_with_cuda_options_and_io(path, device, options, io, None, None, None)
+    }
+
+    fn load_requested_device(
+        path: impl AsRef<Path>,
+        device: NativeDecodeDevice,
+        options: NativeDecodeCudaOptions,
+        io: Option<&DecoderAbi>,
+    ) -> anyhow::Result<Self> {
+        csa::refuse_compressed_records_on_cuda(
+            io.map(|io| io.state_groups.as_slice()).unwrap_or_default(),
+            matches!(&device, NativeDecodeDevice::Cuda { .. }),
+        )?;
+        if let NativeDecodeDevice::Cuda { index } = device {
+            let ordinal = index.unwrap_or(0);
+            let kv_max_len = options
+                .kv_max_len
+                .map_or_else(super::configured_cuda_kv_max_len, |limit| Ok(Some(limit)))?;
+            anyhow::ensure!(
+                !options
+                    .graph_capture
+                    .or(nxrt_runtime_config::runtime_config().cuda_graph)
+                    .unwrap_or(false)
+                    && kv_max_len.is_none()
+                    && crate::config::resolve_native_decode_batch(options.decode_batch)? == 1
+                    && !options.weight_offload_enabled.unwrap_or_else(|| {
+                        nxrt_ep_api::offload::DeviceOffloadPolicy::from_env().enabled
+                    })
+                    && options.weight_offload_stable_va != Some(true),
+                "explicit Native CUDA plugin decoder does not support capture, weight offload, a KV capacity override, or multiple sequences; clear those options or select another device"
+            );
+            let selection = crate::engine::ExplicitCudaSelection::discover(ordinal)?;
+            let bytes = crate::resolve_device_vram_limit_bytes(
+                nxrt_scheduler::ResourceLimit::Auto, Some(ordinal),
+            )?.context("cannot resolve the standalone CUDA Device budget; verify the NVIDIA driver and selected ordinal")?;
+            let spec = selection.spec(crate::DeviceMemoryAuthority::new(
+                crate::DeviceCompatibilityDomain::Cuda(ordinal),
+                bytes,
+            ))?;
+            let io = io.context(
+                "explicit Native CUDA plugin decoder requires authored decoder I/O metadata; supply the decoder ABI or select another device",
+            )?;
+            let path = path.as_ref();
+            let host = Arc::new(
+                nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())
+                    .context("initialize Host metadata resources for explicit Native CUDA")?,
+            );
+            let provider = Arc::new(nxrt_session::PluginExecutionProvider::new(spec, host)?);
+            let mut builder = InferenceSession::builder()
+                .model(path)
+                .execution_provider(provider.clone())
+                .option("optimization", "basic")
+                .runtime_policy(crate::native_decode_device::session_runtime_policy());
+            for file in native_decoder_weight_files(path)? {
+                builder = builder.keyed_weight_file(file);
+            }
+            let session = builder.build().with_context(|| {
+                format!(
+                    "compile '{}' with the strict Native CUDA:{ordinal} plugin; use a supported authored graph or select another device",
+                    path.display()
+                )
+            })?;
+            let mut decoder = Self::from_session_with_shared_allocator(
+                session,
+                options,
+                Some(io),
+                None,
+                None,
+                None,
+            )?;
+            decoder.configure_resident_plan(&provider, io, false)?;
+            return Ok(decoder);
+        }
+        Self::load_with_cuda_options_and_io(path, device, options, io, None, None, None)
+    }
+
+    /// Construct the concrete built-in provider for CUDA kernel regression fixtures.
+    #[cfg(all(feature = "native-cuda", any(test, feature = "gpu-tests")))]
+    #[doc(hidden)]
+    pub fn load_builtin_cuda_fixture(
+        path: impl AsRef<Path>,
+        options: NativeDecodeCudaOptions,
+    ) -> anyhow::Result<Self> {
+        let path = path.as_ref();
+        let metadata = resolve_io_metadata_from_model_path(path)?;
+        let io = metadata.as_ref().and_then(|metadata| metadata.decoder_io());
+        let options = NativeDecodeCudaOptions {
+            metadata_max_len: options.metadata_max_len.or_else(|| {
+                metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.model.as_ref())
+                    .and_then(|model| model.max_sequence_length)
+            }),
+            ..options
+        };
+        Self::load_with_cuda_options_and_io(
+            path,
+            NativeDecodeDevice::Cuda { index: Some(0) },
+            options,
+            io,
+            None,
+            None,
+            None,
+        )
     }
 
     fn load_with_cuda_options_and_io(
@@ -884,10 +981,6 @@ impl NativeDecodeSession {
         #[cfg(not(feature = "native-cuda"))] _cuda_offload_policy: Option<()>,
     ) -> anyhow::Result<Self> {
         device.require_retained_state_support()?;
-        csa::refuse_compressed_records_on_cuda(
-            io.map(|io| io.state_groups.as_slice()).unwrap_or_default(),
-            matches!(&device, NativeDecodeDevice::Cuda { .. }),
-        )?;
         #[cfg(feature = "native-cuda")]
         let mut options = options;
         // Issue #716: the managed no-spill authority path installs the VMM arena
@@ -949,22 +1042,24 @@ impl NativeDecodeSession {
         // arenas are prepared below; None retains its unscoped execution path.
 
         #[cfg(feature = "native-cuda")]
-        if let (NativeDecodeDevice::Cuda { index }, Some(governor)) = (&device, cuda_governor) {
+        if let NativeDecodeDevice::Cuda { index } = &device {
             let policy = cuda_offload_policy.unwrap_or_else(cuda_offload_policy_from_env);
-            let ep = match cuda_manager {
-                Some(manager) => nxrt_ep_cuda::CudaExecutionProvider::
+            let ordinal = index.unwrap_or(0);
+            let ep = match (cuda_governor, cuda_manager) {
+                (Some(governor), Some(manager)) => nxrt_ep_cuda::CudaExecutionProvider::
                     initialized_with_offload_policy_governor_and_manager(
-                        index.unwrap_or(0),
+                        ordinal,
                         policy,
                         governor,
                         manager,
                     ),
-                None => nxrt_ep_cuda::CudaExecutionProvider::
+                (Some(governor), None) => nxrt_ep_cuda::CudaExecutionProvider::
                     initialized_with_offload_policy_and_governor(
-                        index.unwrap_or(0),
+                        ordinal,
                         policy,
                         governor,
                     ),
+                (None, _) => nxrt_ep_cuda::CudaExecutionProvider::initialized(ordinal),
             }
             .context("initialize governed native CUDA execution provider")?;
             builder = builder.execution_provider(Arc::new(ep));
@@ -1280,6 +1375,97 @@ impl NativeDecodeSession {
                 state_pairs.push((pair.output.clone(), pair.input.clone()));
             }
         }
+        // Fixed TensorScatter caches publish complete replacement tensors. Keep
+        // these separate from growing KV and never infer aliasing from the ABI.
+        let scatter = io.and_then(|abi| abi.static_cache.as_ref());
+        let mut scatter_capacity = None;
+        if let Some(ports) = scatter {
+            anyhow::ensure!(
+                session.device_id().is_host_accessible(),
+                "fixed TensorScatter decoder ports require Native CPU"
+            );
+            anyhow::ensure!(
+                !io.is_some_and(|abi| abi.aliasing == Some(nxrt_metadata::StateAliasing::Required)),
+                "fixed cache replacement cannot satisfy required buffer aliasing"
+            );
+            let layers = ports.key_cache_inputs.len();
+            anyhow::ensure!(
+                layers > 0
+                    && [
+                        ports.value_cache_inputs.len(),
+                        ports.key_cache_outputs.len(),
+                        ports.value_cache_outputs.len()
+                    ]
+                    .into_iter()
+                    .all(|n| n == layers),
+                "fixed cache requires paired K and V ports on every layer"
+            );
+            for name in [&ports.write_indices_input, &ports.kv_sequence_length_input] {
+                anyhow::ensure!(
+                    !kv_inputs.contains(name)
+                        && session.inputs().iter().any(|m| m.name == *name
+                            && m.dtype == DataType::Int64
+                            && m.shape.len() == 1
+                            && !matches!(m.shape[0],Dim::Static(n) if n!=1)),
+                    "fixed cache coordinate '{name}' requires a single-row Int64 vector"
+                );
+            }
+            for (input, output) in ports
+                .key_cache_inputs
+                .iter()
+                .zip(&ports.key_cache_outputs)
+                .chain(
+                    ports
+                        .value_cache_inputs
+                        .iter()
+                        .zip(&ports.value_cache_outputs),
+                )
+            {
+                let meta = session
+                    .inputs()
+                    .iter()
+                    .find(|m| m.name == *input)
+                    .with_context(|| format!("missing fixed cache input '{input}'"))?;
+                let out = session
+                    .outputs()
+                    .iter()
+                    .find(|m| m.name == *output)
+                    .with_context(|| format!("missing fixed cache output '{output}'"))?;
+                let rank = meta.shape.len();
+                anyhow::ensure!(
+                    matches!(rank, 3 | 4)
+                        && out.shape.len() == rank
+                        && meta.dtype == out.dtype
+                        && !matches!(meta.shape[0],Dim::Static(n) if n!=1)
+                        && meta
+                            .shape
+                            .iter()
+                            .skip(1)
+                            .all(|d| matches!(d,Dim::Static(n) if *n>0))
+                        && meta
+                            .shape
+                            .iter()
+                            .zip(out.shape.iter())
+                            .all(|(a, b)| !matches!((a,b),(Dim::Static(x),Dim::Static(y)) if x!=y))
+                        && input != &ports.write_indices_input
+                        && input != &ports.kv_sequence_length_input
+                        && !kv_inputs.contains(input)
+                        && !present_outputs.contains(output),
+                    "fixed cache '{input}' requires a distinct, matching rank-three or rank-four output '{output}'"
+                );
+                let Dim::Static(capacity) = meta.shape[rank - 2] else {
+                    bail!("fixed cache '{input}' requires a static penultimate capacity")
+                };
+                anyhow::ensure!(
+                    capacity > 0 && scatter_capacity.is_none_or(|n| n == capacity),
+                    "inconsistent fixed cache capacity on '{input}'"
+                );
+                scatter_capacity = Some(capacity);
+                kv_inputs.push(input.clone());
+                present_outputs.push(output.clone());
+                state_pairs.push((output.clone(), input.clone()));
+            }
+        }
         // Validate the canonical compressed-attention groups against the graph's
         // typed IO and retain only the record-axis properties the executor needs.
         // Carries have already lowered into `state_pairs`; append-updated records
@@ -1378,6 +1564,9 @@ impl NativeDecodeSession {
                     })
                 })
         });
+        let fixed_attention_context = scatter_capacity
+            .map(|limit| cuda_options.metadata_max_len.unwrap_or(limit).min(limit))
+            .or(fixed_attention_context);
         fixed_state_inputs.extend(state_bindings.replacements().cloned());
         if !session.device_id().is_host_accessible() && state_bindings.requires_host_seed() {
             bail!(
@@ -1427,6 +1616,14 @@ impl NativeDecodeSession {
             (position_ids.as_deref(), NativeStepInputSource::PositionIds),
             (logits_indices, NativeStepInputSource::LogitsIndices),
             (valid_tokens, NativeStepInputSource::ValidTokens),
+            (
+                scatter.map(|s| s.write_indices_input.as_str()),
+                NativeStepInputSource::CacheWriteStart,
+            ),
+            (
+                scatter.map(|s| s.kv_sequence_length_input.as_str()),
+                NativeStepInputSource::CacheValidLength,
+            ),
         ] {
             let Some(name) = name else {
                 continue;

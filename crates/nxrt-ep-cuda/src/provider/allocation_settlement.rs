@@ -446,7 +446,7 @@ pub use nxrt_ep_api::offload::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES;
 
 /// Default retained-byte bound for the standalone (plugin, no-governor) VMM
 /// arena's physical-handle pool, used when
-/// `ONNX_GENAI_CUDA_PHYSICAL_HANDLE_POOL_BYTES` is not set (#956).
+/// `NXRT_CUDA_PHYSICAL_HANDLE_POOL_BYTES` is not set (#956).
 ///
 /// The plugin path has no memory governor to supply a pool bound, so without a
 /// default the standalone arena would unmap-and-release every scratch

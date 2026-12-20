@@ -45,9 +45,9 @@ or `nxrt-model-io`) against `llama.cpp` or Foundry Local. Pair it with
    - Compare total weight bytes against the competitor before chasing an
      irreducible bandwidth gap (e.g. 8-bit GGUF LM head vs 4-bit ONNX `MatMulNBits`).
 
-## 2. Two-number triage from `ONNX_GENAI_PROFILE_OPS=1`
+## 2. Two-number triage from `NXRT_PROFILE=ops`
 
-Run a short separate profile with `ONNX_GENAI_PROFILE_OPS=1` and check two
+Run a short separate profile with `NXRT_PROFILE=ops` and check two
 invariants before editing kernels:
 
 1. **Wall-clock vs `node execution` gap:** if end-to-end token latency exceeds

@@ -1,0 +1,11 @@
+mod anonymous_values;
+mod einsum_schema_validation;
+mod export_opsets;
+mod export_order;
+mod function_fidelity;
+mod function_inline;
+mod gguf_header_index;
+mod ir_container_determinism;
+mod keyed_weights;
+mod legality;
+mod safetensors_views;

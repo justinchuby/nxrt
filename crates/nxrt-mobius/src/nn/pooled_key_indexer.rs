@@ -253,7 +253,10 @@ impl PooledKeyIndexer {
         };
         let narrow_pool_dtype = (fixed_pool
             && self.config.dtype == DataType::Float32
-            && matches!(old.dtype, DataType::Float16 | DataType::Float8E4M3FN))
+            && matches!(
+                old.dtype,
+                DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
+            ))
         .then_some(old.dtype);
         if hidden.dtype != self.config.dtype
             || hidden.rank() != 3

@@ -1,17 +1,13 @@
 //! Universal typed workflow interpreter.
-use nxrt_ort::OrtValueExt as _;
 
 use std::collections::BTreeMap;
 
 use super::output::OutputPublicationJournal;
-use super::runtime_state::{GraphCaptureId, PassId};
 use super::turn_transaction::{
     TurnAbortReason, TurnPublicationMode, TurnStateBaseline, TurnTransaction,
 };
 use super::*;
 use crate::decode::clone_value;
-use nxrt_metadata::{StateAliasing, StatePortAccess};
-use nxrt_ort::{IoBinding, Session};
 #[path = "../streaming_audio.rs"]
 mod streaming_audio;
 
@@ -54,8 +50,7 @@ mod execution;
 mod fast_index;
 use device_bridge::*;
 pub(crate) use device_bridge::{
-    ComponentBindingKey, ComponentOutputKey, SessionLeaseGuard, StableComponentBinding,
-    WorkflowPerformanceCounters, WorkflowRunTelemetry, compile_device_bridge_components,
+    SessionLeaseGuard, WorkflowPerformanceCounters, WorkflowRunTelemetry,
     supports_workflow_adapter, workflow_prompt_continuation,
 };
 pub use device_bridge::{
@@ -86,16 +81,6 @@ impl WorkflowRuntime {
                 .saturating_add(1),
         );
         let device_id = value.device_id()?;
-        if let Some(island) = self
-            .backend
-            .execution_islands
-            .iter()
-            .find(|island| island.cuda_device_id() == Some(device_id))
-        {
-            return island.materialize_host(value);
-        }
-        // Native backend: no execution islands exist, but a native component may
-        // still hand back a device-resident value. Materialize it to host with a
         // standalone device→host copy (the interpreter's host-policy boundaries
         // — branch predicates, adapters, emit — need host bytes).
         // SAFETY: the value is a completed output on the resolved device.
@@ -115,15 +100,7 @@ impl WorkflowRuntime {
             return Ok(());
         }
         let device_id = value.device_id()?;
-        let host = if let Some(island) = self
-            .backend
-            .execution_islands
-            .iter()
-            .find(|island| island.cuda_device_id() == Some(device_id))
-        {
-            island.materialize_host(value)?
-        } else {
-            // Native backend: no islands; standalone device→host copy.
+        let host = {
             // SAFETY: the native component has published this output on its
             // owning device. The owner remains live through the download.
             unsafe { super::device_transfer::materialize_cuda_on_host(value, device_id) }
@@ -215,7 +192,6 @@ impl WorkflowRuntime {
             } else {
                 0.0
             },
-            islands: self.execution_island_diagnostics(),
         }
     }
 
@@ -973,8 +949,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
         let engine = self.engine;
         engine.worker.last_output_publications.borrow_mut().clear();
-        // One named owner for everything this pass alone holds (§3.3): its id
-        // and the telemetry it accumulates. Both end with the pass.
+        // Telemetry belongs to this pass, including its nested calls.
         let mut pass = engine.begin_pass(self.max_iterations_only);
         pass.telemetry.private_host_workspace = self.private_host_workspace;
         #[cfg(feature = "workflow-test-support")]
@@ -987,9 +962,6 @@ impl<'a> WorkflowExecutionPlan<'a> {
             pass.telemetry.execution.require_generation_chain();
         }
         pass.telemetry.generation_output = self.generation_output.clone();
-        for island in &engine.backend.execution_islands {
-            island.begin_execution(pass.id);
-        }
         let workflow = &engine.plan.workflow;
         if matches!(
             workflow.publication_mode,
@@ -1177,6 +1149,18 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 } else {
                     value
                 };
+                if workflow.manifest.session_input_cells.contains(cell) {
+                    let input = &workflow.state[cell].initializer;
+                    let supplied = values
+                        .get(input)
+                        .with_context(|| format!("missing session input '{input}'"))?;
+                    anyhow::ensure!(
+                        supplied.dtype() == value.dtype()
+                            && supplied.shape() == value.shape()
+                            && supplied.as_raw_bytes()? == value.as_raw_bytes()?,
+                        "workflow input '{input}' changed since this session began; restore the original input or start a new session"
+                    );
+                }
                 match carrier {
                     nxrt_metadata::SessionStateCarrier::LoopCarry => {
                         carried_values.insert(session_state_value_name(cell), value);
@@ -1675,6 +1659,12 @@ pub(crate) enum GenerationExecutionCoverage {
 /// host that owned the loop instead would be a second runtime, which is exactly
 /// what this replaces.
 pub(crate) trait WorkflowNodeHost {
+    /// Return true only when an independent sink owns this append and the
+    /// workflow has no readers of the accumulated output.
+    fn deliver_append(&mut self, _name: &str, _value: &Value) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     /// Read the actual selection records while its semantic turn is still open.
     fn logprobs(&self) -> Option<Vec<crate::TokenLogprob>> {
         None
@@ -1797,6 +1787,96 @@ pub(crate) trait WorkflowNodeHost {
 }
 
 mod native_publication;
+mod windows;
+/// Only an invocation-local, append-only terminal loop can release PCM before
+/// the structured result is complete. No durable state or external effects may
+/// depend on a later iteration. Each delivered chunk owns its own commit race.
+pub(crate) struct GraphPcmHost<'a> {
+    pub(crate) output: super::StreamingPcmOutput,
+    pub(crate) authority: &'a super::StreamingGenerationControl,
+    pub(crate) sink: &'a mut dyn super::PcmBatchSink,
+}
+
+impl WorkflowNodeHost for GraphPcmHost<'_> {
+    fn hosted_contracts(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn execute_contract_node(&mut self, _: WorkflowNodeRequest<'_>) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    fn deliver_append(&mut self, name: &str, value: &Value) -> anyhow::Result<bool> {
+        if name != self.output.name {
+            return Ok(false);
+        }
+        let quantum = self.authority.begin_quantum()?;
+        let chunk = self.output.encode(value)?;
+        let batch = super::CommittedPcmBatch::new(vec![chunk]);
+        let permit = self.sink.reserve()?;
+        let _committed = quantum.begin_commit()?.finish();
+        permit.publish(batch);
+        Ok(true)
+    }
+}
+
+pub(crate) fn validate_graph_pcm(
+    runtime: &WorkflowRuntime,
+    output: &super::StreamingPcmOutput,
+) -> anyhow::Result<()> {
+    let workflow = &runtime.plan.workflow;
+    anyhow::ensure!(
+        workflow.effects.is_empty()
+            && workflow
+                .components
+                .values()
+                .all(|component| component.effects.is_empty())
+            && super::token_policy::declared_policies(workflow)?.is_empty()
+            && workflow
+                .state
+                .values()
+                .all(|s| s.scope == nxrt_metadata::WorkflowStateScope::Invocation)
+            && !runtime.plan.row_wise_outputs.contains(&output.name),
+        "graph PCM streaming requires invocation-local state, dense output and no external effects"
+    );
+    WorkflowGenerationCursor::validate_pcm_slot(runtime, output)?;
+    let graph = runtime.plan.compiled_workflow.graph();
+    let WorkflowNode::Sequence { nodes } = graph else {
+        anyhow::bail!("streaming PCM requires a terminal loop")
+    };
+    let Some((WorkflowNode::Loop { setup, body, .. }, prefix)) = nodes.split_last() else {
+        anyhow::bail!("streaming PCM requires a terminal loop")
+    };
+    let WorkflowNode::Sequence { nodes } = body.as_ref() else {
+        anyhow::bail!("streaming PCM requires a loop body")
+    };
+    let Some((
+        WorkflowNode::Emit {
+            output: name,
+            mode: WorkflowEmitMode::Append,
+            axis,
+            stream,
+            ..
+        },
+        previous,
+    )) = nodes.split_last()
+    else {
+        anyhow::bail!("streaming PCM requires an append at the end of the loop body")
+    };
+    anyhow::ensure!(
+        name == &output.name
+            && axis.is_none_or(|a| a == 2)
+            && stream.as_ref().is_none_or(|s| s == name)
+            && prefix
+                .iter()
+                .chain([setup.as_ref()])
+                .chain(previous)
+                .all(|n| !workflow_emitted_outputs(n).contains(name)),
+        "streaming PCM output '{}' must have a single terminal sample-axis append",
+        output.name
+    );
+    Ok(())
+}
+
 mod values;
 #[cfg(test)]
 use native_publication::NativePublicationDestination;
@@ -1808,9 +1888,9 @@ pub(crate) use native_publication::{
 };
 use values::*;
 pub(crate) use values::{
-    compile_aliasable_output_values, compile_movable_emit_values, for_each_workflow_emit,
-    literal_element_bytes, validate_workflow_value, workflow_dynamic_symbols,
-    workflow_literal_value_with_shape, workflow_row_wise_outputs, workflow_value_dtype,
+    compile_movable_emit_values, for_each_workflow_emit, literal_element_bytes,
+    validate_workflow_value, workflow_dynamic_symbols, workflow_literal_value_with_shape,
+    workflow_row_wise_outputs, workflow_value_dtype,
 };
 pub(crate) use values::{emit_chunk_contract_for_shape, validate_workflow_tensor_layout};
 

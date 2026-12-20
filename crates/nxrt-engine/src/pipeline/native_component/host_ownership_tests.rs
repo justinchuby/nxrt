@@ -46,6 +46,7 @@ graph {
     let resources = CpuMemoryResources::default().with_buffer_memory(memory.clone())?;
     let set = NativeComponentSet::load(
         crate::pipeline::native_component::NativeComponentSources::Files {
+            placement: None,
             models: &BTreeMap::from([("opaque".into(), path)]),
             weights: &crate::keyed_weights::GraphWeightFiles::default(),
         },

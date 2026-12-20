@@ -1,0 +1,15 @@
+mod attention_window_native;
+mod compression_groups_native;
+mod conditioned_ngram_native;
+mod embedding_span_native;
+mod gated_delta_core_native;
+mod gated_delta_mixer_native;
+mod grouped_projection_native;
+mod grouped_selection_native;
+mod indexed_sparse_attention_native;
+mod ngram_lookup_native;
+mod pooled_key_indexer_native;
+mod rank_to_physical_native;
+mod routed_with_shared_native;
+mod shortconv_modules_native;
+mod stream_residual_native;

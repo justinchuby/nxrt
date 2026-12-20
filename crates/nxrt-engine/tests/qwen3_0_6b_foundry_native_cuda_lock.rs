@@ -14,7 +14,7 @@
 //!
 //! With both configurations now claimed and served by capture-safe CUDA
 //! kernels, the whole decoder runs on the GPU (verified: one CUDA-graph capture,
-//! zero fallbacks, and `ONNX_GENAI_REQUIRE_CUDA=1` no longer reports a CPU-EP
+//! zero fallbacks, and `NXRT_REQUIRE_CUDA=1` no longer reports a CPU-EP
 //! reassignment).
 //!
 //! ## Correctness horizon — fp32 oracle golden stream
@@ -45,7 +45,7 @@
 //! reference is the fp32 `accuracy_level=1` oracle, not ORT or CPU.
 //!
 //! ```bash
-//! ONNX_GENAI_QWEN3_0_6B_FOUNDRY_DIR=\
+//! NXRT_QWEN3_0_6B_FOUNDRY_DIR=\
 //!   ~/.foundry/cache/models/Microsoft/qwen3-0.6b-generic-cpu-4/v4 \
 //! CUDA_VISIBLE_DEVICES=3 cargo test -p nxrt-engine \
 //!   --features native-cuda --test qwen3_0_6b_foundry_native_cuda_lock \
@@ -72,7 +72,7 @@ const EXPECTED_TOKENS: &[u32] = &[
 #[ignore = "requires the shipped Foundry Qwen3-0.6B int4 artifact and a CUDA device"]
 fn qwen3_0_6b_foundry_native_matches_golden() -> anyhow::Result<()> {
     decode_lock::assert_native_matches_golden(
-        "ONNX_GENAI_QWEN3_0_6B_FOUNDRY_DIR",
+        "NXRT_QWEN3_0_6B_FOUNDRY_DIR",
         PROMPT,
         EXPECTED_TOKENS,
     )

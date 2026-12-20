@@ -12,6 +12,7 @@ pub const SOURCE_OPSET: &str = "source_opset";
 pub const KV_COMPUTE_DTYPE: &str = "kv_compute_dtype";
 pub const SOURCE_VERSIONS: [u32; 3] = [23, 24, 25];
 pub const DTYPES: &[DataType] = &[
+    DataType::Float8E4M3FN,
     DataType::Float32,
     DataType::Float16,
     DataType::BFloat16,
@@ -20,7 +21,12 @@ pub const DTYPES: &[DataType] = &[
     DataType::Int32,
     DataType::Int64,
 ];
-const KV_DTYPES: &[DataType] = &[DataType::Float32, DataType::Float16, DataType::BFloat16];
+const KV_DTYPES: &[DataType] = &[
+    DataType::Float32,
+    DataType::Float16,
+    DataType::BFloat16,
+    DataType::Float8E4M3FN,
+];
 pub const INPUT_DTYPES: &[(usize, &[DataType])] = &[
     (0, &[DataType::Float32]),
     (1, KV_DTYPES),
@@ -270,7 +276,7 @@ fn load(
     };
     if !matches!(
         graph.value(stored).tensor_dtype(),
-        Some(DataType::Float16 | DataType::BFloat16)
+        Some(DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN)
     ) {
         return Ok(result);
     }
@@ -406,11 +412,16 @@ pub fn recognize(
                 "the source standard Attention Q/K/cache T1 relationship is invalid; storage lowering must not legalize a malformed source operator",
             ));
         }
+        if graph.value(value).dtype() == DataType::Float8E4M3FN {
+            return Ok(decline(
+                "FP8 storage must be explicitly widened by the source graph",
+            ));
+        }
         let found = load(graph, session, value)?;
         let dtype = graph.value(found.stored).dtype();
         if !matches!(
             dtype,
-            DataType::Float32 | DataType::Float16 | DataType::BFloat16
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
         ) {
             return Ok(decline(
                 "KV storage dtype is unsupported; keep the original provider or supply a declared floating storage representation",

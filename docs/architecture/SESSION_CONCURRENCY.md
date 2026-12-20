@@ -1,5 +1,11 @@
 # Session concurrency
 
+> **Implementation update.** The ORT execution islands, graph capture ID
+> allocator, stable component bindings and per-pass binding IDs described
+> below are historical. Native owns component execution. See the
+> [current execution boundary](NATIVE_ONLY.md#workflow-components).
+
+
 **Authoritative for:** what the public session API promises about threads, how
 sessions are owned and executed concurrently, and what may never be shared.
 

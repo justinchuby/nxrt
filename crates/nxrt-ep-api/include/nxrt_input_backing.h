@@ -2,7 +2,10 @@
 #define NXRT_INPUT_BACKING_H
 #include <stddef.h>
 #include <stdint.h>
-#include <onnxruntime_c_api.h>
+
+/* These handles are opaque. Consumers calling through OrtApi include their ABI header explicitly. */
+typedef struct OrtKernelContext OrtKernelContext;
+typedef struct OrtStatus OrtStatus;
 #ifdef __cplusplus
 extern "C" {
 #endif

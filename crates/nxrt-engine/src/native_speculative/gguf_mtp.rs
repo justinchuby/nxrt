@@ -75,6 +75,10 @@ impl GgufMtpRunner {
         )
         .with_context(|| format!("index MTP sidecar GGUF '{}'", path.display()))?;
 
+        anyhow::ensure!(
+            policy.cache_types().0 == policy.cache_types().1,
+            "this speculative GGUF graph requires a shared K/V dtype. Disable speculation or select matching cache types"
+        );
         let cache_dtype = match kv_storage {
             ImportedKvStorage::Float32 => DataType::Float32,
             ImportedKvStorage::Float16 => DataType::Float16,

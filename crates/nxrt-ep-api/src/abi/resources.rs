@@ -4,8 +4,8 @@ use super::host::{HostGraph, HostKernelContext, status_error};
 use crate::resources::{
     ResourceBinding, ResourceClass, ResourceDomain, ResourceScope, ResourceSlot,
 };
+use nxrt_api as ort;
 use nxrt_ir::{DeviceId, DeviceType};
-use nxrt_ort_sys as ort;
 use std::{
     ffi::{CStr, c_char, c_void},
     ptr::{self, NonNull},
@@ -594,11 +594,27 @@ pub(super) unsafe extern "C" fn get_api(
             {
                 super::input_backing::api_ptr()
             }
+            super::device_submission::API_NAME
+                if version == super::device_submission::SCRATCH_VERSION =>
+            {
+                super::device_submission::scratch_api_ptr()
+            }
+            super::device_submission::API_NAME
+                if version == super::device_submission::REPLAY_VERSION =>
+            {
+                super::device_submission::replay_api_ptr()
+            }
+            super::device_submission::API_NAME
+                if version == 0 || version == super::device_submission::API_VERSION =>
+            {
+                super::device_submission::api_ptr()
+            }
             _ => {
                 return Err(format!(
-                    "unsupported provider/version; request nxrt resource API version {RESOURCE_API_VERSION} or nxrt.input_backing version {} or nxrt.model_function version {}",
+                    "unsupported provider/version; request nxrt resource API version {RESOURCE_API_VERSION}, nxrt.input_backing version {}, nxrt.model_function version {}, or nxrt.device_submission version {}",
                     super::input_backing::API_VERSION,
                     super::model_function::API_VERSION,
+                    super::device_submission::API_VERSION,
                 ));
             }
         };

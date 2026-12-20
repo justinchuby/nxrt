@@ -231,6 +231,7 @@ impl ConnectorBridge {
     /// `num_tokens * recompute_ms_per_token` — so the connector never forces a
     /// slower path than plain prefill. This reports the opportunity but does not
     /// alter prefill, so generation output is unaffected.
+    #[cfg(test)]
     pub(crate) fn lookup_extension(
         &mut self,
         session_id: SessionId,
@@ -353,7 +354,7 @@ impl ConnectorBridge {
                 kv_data: payload,
                 priority,
                 ttl: None,
-                // This bridge only stores lossless F32 copies whose original
+                // This bridge only stores lossless typed copies whose original
                 // prompt can be prefetched again on a miss.
                 disposition: StateStorageDisposition::new(true, true),
             };
@@ -514,8 +515,8 @@ mod tests {
             dtype: KvPayloadDtype::F32,
             layers: (0..2)
                 .map(|_| KvLayerPayload {
-                    key: vec![0.0; per_layer],
-                    value: vec![0.0; per_layer],
+                    key: vec![0; per_layer * 4],
+                    value: vec![0; per_layer * 4],
                 })
                 .collect(),
         }

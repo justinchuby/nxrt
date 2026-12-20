@@ -3,12 +3,14 @@
 //! Add new library-internal runtime flags to [`RuntimeConfig`] instead of
 //! reading environment variables at their call sites.
 
+pub mod provider;
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-/// An execution provider requested through `ONNX_GENAI_EP`.
+/// An execution provider requested through `NXRT_EP`.
 ///
 /// Provider names are normalized but otherwise opaque. Provider-specific
 /// options are forwarded unchanged by the ORT layer.
@@ -37,12 +39,12 @@ impl EpSelection {
     }
 }
 
-/// A single execution-provider plugin described inline in the `ONNX_GENAI_EP`
+/// A single execution-provider plugin described inline in the `NXRT_EP`
 /// priority list (e.g. `plugin:/path/ep.so|device=GPU|opt.k=v`).
 ///
 /// Each inline plugin carries its own library, optional registration name,
 /// options, and device class, so several distinct plugins can be composed in
-/// one `ONNX_GENAI_EP` list. Nothing here is provider-specific: the concrete
+/// one `NXRT_EP` list. Nothing here is provider-specific: the concrete
 /// provider name is discovered from the plugin at load time.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PluginSpec {
@@ -60,7 +62,7 @@ pub struct PluginSpec {
     pub device: Option<String>,
 }
 
-/// One entry in the `ONNX_GENAI_EP` execution-provider priority list.
+/// One entry in the `NXRT_EP` execution-provider priority list.
 ///
 /// The list is ordered by descending priority: ORT tries the first entry's
 /// provider first, then falls back to later entries for nodes it cannot claim.
@@ -68,11 +70,11 @@ pub struct PluginSpec {
 pub enum ExecutionProviderEntry {
     /// A built-in provider name (`cpu`, `cuda`, `webgpu`, `metal`, `coreml`, `qnn`, ...).
     Builtin(EpSelection),
-    /// A plugin described inline in `ONNX_GENAI_EP` (`plugin:<library>[|attr=val]...`).
+    /// A plugin described inline in `NXRT_EP` (`plugin:<library>[|attr=val]...`).
     Plugin(PluginSpec),
 }
 
-/// Parsed `ONNX_GENAI_CUDA_DEVICE` value.
+/// Parsed `NXRT_CUDA_DEVICE` value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CudaDevice {
     /// A valid non-negative CUDA device identifier.
@@ -81,7 +83,7 @@ pub enum CudaDevice {
     Invalid(String),
 }
 
-/// Parsed `ONNX_GENAI_CUDA_ATTENTION` value.
+/// Parsed `NXRT_CUDA_ATTENTION` value.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum CudaAttentionMode {
     /// Let ONNX Runtime select the CUDA attention implementation.
@@ -95,7 +97,7 @@ pub enum CudaAttentionMode {
     Invalid(String),
 }
 
-/// Parsed `ONNX_GENAI_INTRA_OP_THREADS` value.
+/// Parsed `NXRT_INTRA_OP_THREADS` value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IntraOpThreads {
     /// No override was provided.
@@ -109,60 +111,60 @@ pub enum IntraOpThreads {
 /// Complete registry of ONNX GenAI library-internal runtime knobs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeConfig {
-    /// `ONNX_GENAI_EP` (`Vec<ExecutionProviderEntry>`, default: empty): the
+    /// `NXRT_EP` (`Vec<ExecutionProviderEntry>`, default: empty): the
     /// ordered execution-provider priority list. Parsed from a comma-separated
     /// list of built-in names (`cuda`, `webgpu`, `cpu`, ...) and/or inline
     /// `plugin:<path>[|name=<n>][|device=<class>][|opt.<k>=<v>]...` entries.
     /// Multiple plugins and built-ins can be composed; ORT tries them in order.
     /// Empty means no override (auto-detect).
     pub execution_providers: Vec<ExecutionProviderEntry>,
-    /// `ONNX_GENAI_CUDA_DEVICE` (`CudaDevice`, default: device 0): selects the CUDA device.
+    /// `NXRT_CUDA_DEVICE` (`CudaDevice`, default: device 0): selects the CUDA device.
     pub cuda_device: CudaDevice,
-    /// `ONNX_GENAI_CUDA_ATTENTION` (`CudaAttentionMode`, default: `auto`):
+    /// `NXRT_CUDA_ATTENTION` (`CudaAttentionMode`, default: `auto`):
     /// selects the CUDA attention policy (`auto`, `fused`, or `unfused`).
     pub cuda_attention_mode: CudaAttentionMode,
-    /// `ONNX_GENAI_INTRA_OP_THREADS` (`IntraOpThreads`, default: unset): overrides ORT intra-op threads when positive.
+    /// `NXRT_INTRA_OP_THREADS` (`IntraOpThreads`, default: unset): overrides ORT intra-op threads when positive.
     pub intra_op_threads: IntraOpThreads,
-    /// `ONNX_GENAI_WEBGPU_VALIDATION` (`bool`, default: false): keeps WebGPU validation enabled.
+    /// `NXRT_WEBGPU_VALIDATION` (`bool`, default: false): keeps WebGPU validation enabled.
     pub webgpu_validation: bool,
-    /// `ONNX_GENAI_WEBGPU_GRAPH_CAPTURE` (`bool`, default: false): enables WebGPU graph capture.
+    /// `NXRT_WEBGPU_GRAPH_CAPTURE` (`bool`, default: false): enables WebGPU graph capture.
     pub webgpu_graph_capture: bool,
-    /// `ONNX_GENAI_CUDA_GRAPH` (`Option<bool>`, default: `None`): tri-state
+    /// `NXRT_CUDA_GRAPH` (`Option<bool>`, default: `None`): tri-state
     /// CUDA graph capture policy.
     ///
     /// - `None` (unset): let the engine auto-decide from structural safety.
     /// - `Some(true)`: force CUDA graph capture on.
-    /// - `Some(false)`: explicit opt-out (e.g. `ONNX_GENAI_CUDA_GRAPH=0`),
+    /// - `Some(false)`: explicit opt-out (e.g. `NXRT_CUDA_GRAPH=0`),
     ///   which is always honored.
     pub cuda_graph: Option<bool>,
-    /// `ONNX_GENAI_REQUIRE_CUDA` (`bool`, default: false): rejects a session when
+    /// `NXRT_REQUIRE_CUDA` (`bool`, default: false): rejects a session when
     /// CUDA cannot claim every executable node instead of falling back to CPU.
     pub require_cuda: bool,
-    /// `ONNX_GENAI_EP_FALLBACK` (`bool`, default: false): explicitly permits a
+    /// `NXRT_EP_FALLBACK` (`bool`, default: false): explicitly permits a
     /// requested execution-provider failure to retry the session on CPU. When
     /// unset, requested EP failures are surfaced as errors.
     pub ep_fallback: bool,
-    /// `ONNX_GENAI_WEBGPU_DEVICE_KV` (`bool`, default: false): opts the
+    /// `NXRT_WEBGPU_DEVICE_KV` (`bool`, default: false): opts the
     /// experimental WebGPU device-resident KV buffers in. CUDA device-resident
     /// KV is always on and does not read this flag.
     pub webgpu_device_kv: bool,
-    /// `ONNX_GENAI_SHARED_KV_PRESENT_BINDING` (`bool`, default: false): opts unverified EPs into fixed-capacity present binding.
+    /// `NXRT_SHARED_KV_PRESENT_BINDING` (`bool`, default: false): opts unverified EPs into fixed-capacity present binding.
     pub shared_kv_present_binding: bool,
-    /// `ONNX_GENAI_METAL_EP_LIB` (`PathBuf`, default: unset): points to the external Metal EP dynamic library.
+    /// `NXRT_METAL_EP_LIB` (`PathBuf`, default: unset): points to the external Metal EP dynamic library.
     pub metal_ep_lib: Option<PathBuf>,
-    /// `ONNX_GENAI_ORT_SESSION_OPTIONS` (`Vec<(String,String)>`, default:
+    /// `NXRT_ORT_SESSION_OPTIONS` (`Vec<(String,String)>`, default:
     /// empty): generic ORT session config entries, parsed from `key=value,...`
     /// and applied via `AddSessionConfigEntry`.
     pub session_config_entries: Vec<(String, String)>,
-    /// `ONNX_GENAI_PLUGIN_FUSION_MIN_NET_SCORE` (`i64`, default: 0): minimum
+    /// `NXRT_PLUGIN_FUSION_MIN_NET_SCORE` (`i64`, default: 0): minimum
     /// metadata-estimated net benefit required before accepting a plugin EP
     /// subgraph claim. Higher values make plugin fusion more conservative; `0`
     /// accepts any claim estimated to beat the fixed ABI/marshalling overhead.
     pub plugin_fusion_min_net_score: i64,
-    /// `ONNX_GENAI_LOG_GROWING_SYMBOLS` (`bool`, default: false): logs capture
+    /// `NXRT_LOG_GROWING_SYMBOLS` (`bool`, default: false): logs capture
     /// disqualifying and fixed-capacity pinned symbol diagnostics to stderr.
     pub log_growing_symbols: bool,
-    /// `ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING` (`bool`, default: true): enables
+    /// `NXRT_DYNAMIC_KV_WEIGHT_LENDING` (`bool`, default: true): enables
     /// transactional KV/weight mapped-allowance lending on managed CUDA VMM.
     /// Opt out with `0`, `false`, `no`, or `off` (case-insensitive).
     pub dynamic_kv_weight_lending: bool,
@@ -188,10 +190,10 @@ impl RuntimeConfig {
     where
         F: Fn(&str) -> Option<OsString>,
     {
-        let execution_providers = env_string(&lookup, "ONNX_GENAI_EP")
+        let execution_providers = env_string(&lookup, "NXRT_EP")
             .map(|value| parse_execution_provider_list(&value))
             .unwrap_or_default();
-        let cuda_device = match env_string(&lookup, "ONNX_GENAI_CUDA_DEVICE") {
+        let cuda_device = match env_string(&lookup, "NXRT_CUDA_DEVICE") {
             Some(value) => value
                 .trim()
                 .parse::<i32>()
@@ -201,7 +203,7 @@ impl RuntimeConfig {
                 .unwrap_or_else(|| CudaDevice::Invalid(value)),
             None => CudaDevice::Id(0),
         };
-        let cuda_attention_mode = match env_string(&lookup, "ONNX_GENAI_CUDA_ATTENTION") {
+        let cuda_attention_mode = match env_string(&lookup, "NXRT_CUDA_ATTENTION") {
             Some(value) => match value.trim().to_ascii_lowercase().as_str() {
                 "" | "auto" => CudaAttentionMode::Auto,
                 "fused" => CudaAttentionMode::Fused,
@@ -210,7 +212,7 @@ impl RuntimeConfig {
             },
             None => CudaAttentionMode::Auto,
         };
-        let intra_op_threads = match env_string(&lookup, "ONNX_GENAI_INTRA_OP_THREADS") {
+        let intra_op_threads = match env_string(&lookup, "NXRT_INTRA_OP_THREADS") {
             Some(value) => match value.trim().parse::<i32>() {
                 Ok(threads) if threads > 0 => IntraOpThreads::Count(threads),
                 _ => IntraOpThreads::Invalid(value),
@@ -223,29 +225,21 @@ impl RuntimeConfig {
             cuda_device,
             cuda_attention_mode,
             intra_op_threads,
-            webgpu_validation: env_bool(&lookup, "ONNX_GENAI_WEBGPU_VALIDATION", false),
-            webgpu_graph_capture: env_bool(&lookup, "ONNX_GENAI_WEBGPU_GRAPH_CAPTURE", false),
-            cuda_graph: env_opt_bool(&lookup, "ONNX_GENAI_CUDA_GRAPH"),
-            require_cuda: env_bool(&lookup, "ONNX_GENAI_REQUIRE_CUDA", false),
-            ep_fallback: env_bool(&lookup, "ONNX_GENAI_EP_FALLBACK", false),
-            webgpu_device_kv: env_bool(&lookup, "ONNX_GENAI_WEBGPU_DEVICE_KV", false),
-            shared_kv_present_binding: env_bool(
-                &lookup,
-                "ONNX_GENAI_SHARED_KV_PRESENT_BINDING",
-                false,
-            ),
-            metal_ep_lib: env_path(&lookup, "ONNX_GENAI_METAL_EP_LIB")
+            webgpu_validation: env_bool(&lookup, "NXRT_WEBGPU_VALIDATION", false),
+            webgpu_graph_capture: env_bool(&lookup, "NXRT_WEBGPU_GRAPH_CAPTURE", false),
+            cuda_graph: env_opt_bool(&lookup, "NXRT_CUDA_GRAPH"),
+            require_cuda: env_bool(&lookup, "NXRT_REQUIRE_CUDA", false),
+            ep_fallback: env_bool(&lookup, "NXRT_EP_FALLBACK", false),
+            webgpu_device_kv: env_bool(&lookup, "NXRT_WEBGPU_DEVICE_KV", false),
+            shared_kv_present_binding: env_bool(&lookup, "NXRT_SHARED_KV_PRESENT_BINDING", false),
+            metal_ep_lib: env_path(&lookup, "NXRT_METAL_EP_LIB")
                 .filter(|path| !path.as_os_str().is_empty()),
-            session_config_entries: env_string(&lookup, "ONNX_GENAI_ORT_SESSION_OPTIONS")
+            session_config_entries: env_string(&lookup, "NXRT_ORT_SESSION_OPTIONS")
                 .map(|value| parse_key_value_list(&value))
                 .unwrap_or_default(),
-            plugin_fusion_min_net_score: env_i64(
-                &lookup,
-                "ONNX_GENAI_PLUGIN_FUSION_MIN_NET_SCORE",
-                0,
-            ),
-            log_growing_symbols: lookup("ONNX_GENAI_LOG_GROWING_SYMBOLS").is_some(),
-            dynamic_kv_weight_lending: !env_string(&lookup, "ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING")
+            plugin_fusion_min_net_score: env_i64(&lookup, "NXRT_PLUGIN_FUSION_MIN_NET_SCORE", 0),
+            log_growing_symbols: lookup("NXRT_LOG_GROWING_SYMBOLS").is_some(),
+            dynamic_kv_weight_lending: !env_string(&lookup, "NXRT_DYNAMIC_KV_WEIGHT_LENDING")
                 .is_some_and(|value| {
                     matches!(
                         value.trim().to_ascii_lowercase().as_str(),
@@ -263,7 +257,7 @@ impl RuntimeConfig {
 /// That is by design for production (the runtime policy must be stable for the
 /// life of the process), but it is a sharp edge for tests that set a knob and
 /// then expect it to take effect. In #804 a capture-OFF phase set
-/// `ONNX_GENAI_CUDA_GRAPH=0` *before* this `OnceLock` was first read, so every
+/// `NXRT_CUDA_GRAPH=0` *before* this `OnceLock` was first read, so every
 /// later phase in the same process silently inherited it and `captures=0` was
 /// misattributed to a model declining CUDA graph capture. See the debug-only
 /// [`freeze_guard`] below, which makes that mistake loud instead of silent.
@@ -292,7 +286,7 @@ pub fn runtime_config() -> &'static RuntimeConfig {
 /// # Why this exists
 ///
 /// [`runtime_config`] freezes its snapshot on first read. A test that sets an
-/// `ONNX_GENAI_*` knob *after* that first read believes it changed the runtime
+/// `NXRT_*` knob *after* that first read believes it changed the runtime
 /// policy, but the frozen snapshot never moves — the result then depends on the
 /// order tests ran in. That is exactly the #804 defect, and #794/#801 carried
 /// the resulting wrong attribution (`captures=0` read as a model structurally
@@ -419,19 +413,16 @@ mod freeze_guard {
 
         #[test]
         fn unchanged_environment_does_not_trip() {
-            let frozen = frozen(&[
-                ("ONNX_GENAI_CUDA_GRAPH", Some("1")),
-                ("ONNX_GENAI_EP", None),
-            ]);
-            assert!(find_changed(&frozen, lookup(&[("ONNX_GENAI_CUDA_GRAPH", "1")])).is_none());
+            let frozen = frozen(&[("NXRT_CUDA_GRAPH", Some("1")), ("NXRT_EP", None)]);
+            assert!(find_changed(&frozen, lookup(&[("NXRT_CUDA_GRAPH", "1")])).is_none());
         }
 
         #[test]
         fn a_changed_value_trips_with_both_readings() {
-            let frozen = frozen(&[("ONNX_GENAI_CUDA_GRAPH", Some("1"))]);
-            let hit = find_changed(&frozen, lookup(&[("ONNX_GENAI_CUDA_GRAPH", "0")]))
+            let frozen = frozen(&[("NXRT_CUDA_GRAPH", Some("1"))]);
+            let hit = find_changed(&frozen, lookup(&[("NXRT_CUDA_GRAPH", "0")]))
                 .expect("a changed knob must be detected");
-            assert_eq!(hit.0, "ONNX_GENAI_CUDA_GRAPH");
+            assert_eq!(hit.0, "NXRT_CUDA_GRAPH");
             assert_eq!(hit.1.as_deref(), Some(OsString::from("1").as_os_str()));
             assert_eq!(hit.2.as_deref(), Some(OsString::from("0").as_os_str()));
         }
@@ -440,19 +431,19 @@ mod freeze_guard {
         fn newly_set_variable_that_was_unset_when_frozen_trips() {
             // This is the #804 shape: the knob was absent at freeze time, then a
             // later phase set it and believed it took effect.
-            let frozen = frozen(&[("ONNX_GENAI_CUDA_GRAPH", None)]);
-            let hit = find_changed(&frozen, lookup(&[("ONNX_GENAI_CUDA_GRAPH", "0")]))
+            let frozen = frozen(&[("NXRT_CUDA_GRAPH", None)]);
+            let hit = find_changed(&frozen, lookup(&[("NXRT_CUDA_GRAPH", "0")]))
                 .expect("setting a knob that was unset at freeze must be detected");
-            assert_eq!(hit.0, "ONNX_GENAI_CUDA_GRAPH");
+            assert_eq!(hit.0, "NXRT_CUDA_GRAPH");
             assert!(hit.1.is_none());
         }
 
         #[test]
         fn clearing_a_variable_that_was_set_when_frozen_trips() {
-            let frozen = frozen(&[("ONNX_GENAI_CUDA_GRAPH", Some("1"))]);
+            let frozen = frozen(&[("NXRT_CUDA_GRAPH", Some("1"))]);
             let hit = find_changed(&frozen, lookup(&[]))
                 .expect("clearing a frozen knob must be detected");
-            assert_eq!(hit.0, "ONNX_GENAI_CUDA_GRAPH");
+            assert_eq!(hit.0, "NXRT_CUDA_GRAPH");
             assert!(hit.2.is_none());
         }
     }
@@ -519,7 +510,7 @@ fn parse_execution_provider(value: &str) -> EpSelection {
     EpSelection::new(value)
 }
 
-/// Parse the `ONNX_GENAI_EP` value into an ordered execution-provider priority
+/// Parse the `NXRT_EP` value into an ordered execution-provider priority
 /// list.
 ///
 /// Tokens are comma-separated and tried in order. Each token is either:
@@ -644,6 +635,17 @@ mod tests {
     }
 
     #[test]
+    fn runtime_settings_use_only_the_nxrt_namespace() {
+        let _ = RuntimeConfig::from_fn(|name| {
+            assert!(
+                name.starts_with("NXRT_"),
+                "unexpected runtime setting {name}"
+            );
+            None
+        });
+    }
+
+    #[test]
     fn every_flag_has_its_existing_default() {
         let actual = config(&[]);
         assert_eq!(actual.execution_providers, Vec::new());
@@ -670,7 +672,7 @@ mod tests {
             ("", CudaAttentionMode::Auto),
         ] {
             assert_eq!(
-                config(&[("ONNX_GENAI_CUDA_ATTENTION", value)]).cuda_attention_mode,
+                config(&[("NXRT_CUDA_ATTENTION", value)]).cuda_attention_mode,
                 expected
             );
         }
@@ -679,7 +681,7 @@ mod tests {
     #[test]
     fn cuda_attention_mode_preserves_invalid_value() {
         assert_eq!(
-            config(&[("ONNX_GENAI_CUDA_ATTENTION", "flash-only")]).cuda_attention_mode,
+            config(&[("NXRT_CUDA_ATTENTION", "flash-only")]).cuda_attention_mode,
             CudaAttentionMode::Invalid("flash-only".to_owned())
         );
     }
@@ -688,13 +690,13 @@ mod tests {
     fn standard_boolean_flags_accept_existing_truthy_variants() {
         for truthy in ["1", "true", "yes", "on", " TRUE ", "On"] {
             let actual = config(&[
-                ("ONNX_GENAI_WEBGPU_VALIDATION", truthy),
-                ("ONNX_GENAI_WEBGPU_GRAPH_CAPTURE", truthy),
-                ("ONNX_GENAI_CUDA_GRAPH", truthy),
-                ("ONNX_GENAI_REQUIRE_CUDA", truthy),
-                ("ONNX_GENAI_EP_FALLBACK", truthy),
-                ("ONNX_GENAI_WEBGPU_DEVICE_KV", truthy),
-                ("ONNX_GENAI_SHARED_KV_PRESENT_BINDING", truthy),
+                ("NXRT_WEBGPU_VALIDATION", truthy),
+                ("NXRT_WEBGPU_GRAPH_CAPTURE", truthy),
+                ("NXRT_CUDA_GRAPH", truthy),
+                ("NXRT_REQUIRE_CUDA", truthy),
+                ("NXRT_EP_FALLBACK", truthy),
+                ("NXRT_WEBGPU_DEVICE_KV", truthy),
+                ("NXRT_SHARED_KV_PRESENT_BINDING", truthy),
             ]);
             assert!(actual.webgpu_validation);
             assert!(actual.webgpu_graph_capture);
@@ -706,10 +708,10 @@ mod tests {
         }
 
         let actual = config(&[
-            ("ONNX_GENAI_WEBGPU_VALIDATION", "0"),
-            ("ONNX_GENAI_WEBGPU_DEVICE_KV", ""),
-            ("ONNX_GENAI_CUDA_GRAPH", "no"),
-            ("ONNX_GENAI_EP_FALLBACK", "off"),
+            ("NXRT_WEBGPU_VALIDATION", "0"),
+            ("NXRT_WEBGPU_DEVICE_KV", ""),
+            ("NXRT_CUDA_GRAPH", "no"),
+            ("NXRT_EP_FALLBACK", "off"),
         ]);
         assert!(!actual.webgpu_validation);
         assert!(!actual.webgpu_device_kv);
@@ -734,7 +736,7 @@ mod tests {
         ];
         for (value, expected_name) in cases {
             assert_eq!(
-                config(&[("ONNX_GENAI_EP", value)]).execution_providers,
+                config(&[("NXRT_EP", value)]).execution_providers,
                 vec![ep(expected_name)]
             );
         }
@@ -742,7 +744,7 @@ mod tests {
 
     #[test]
     fn execution_provider_list_parses_ordered_priority_entries() {
-        let actual = config(&[("ONNX_GENAI_EP", " cuda , webgpu ,cpu")]);
+        let actual = config(&[("NXRT_EP", " cuda , webgpu ,cpu")]);
         assert_eq!(
             actual.execution_providers,
             vec![ep("cuda"), ep("webgpu"), ep("cpu")]
@@ -753,12 +755,12 @@ mod tests {
     fn execution_provider_list_skips_empty_tokens_but_keeps_bare_empty_as_cpu() {
         // A trailing comma yields an empty token that is skipped.
         assert_eq!(
-            config(&[("ONNX_GENAI_EP", "cuda,")]).execution_providers,
+            config(&[("NXRT_EP", "cuda,")]).execution_providers,
             vec![ep("cuda")]
         );
         // An explicit empty value still resolves to a single CPU entry.
         assert_eq!(
-            config(&[("ONNX_GENAI_EP", "")]).execution_providers,
+            config(&[("NXRT_EP", "")]).execution_providers,
             vec![ep("cpu")]
         );
     }
@@ -766,7 +768,7 @@ mod tests {
     #[test]
     fn execution_provider_list_parses_inline_plugins_with_attributes() {
         let actual = config(&[(
-            "ONNX_GENAI_EP",
+            "NXRT_EP",
             "cuda,plugin:C:\\ep\\openvino.dll|device=GPU|name=ov|opt.device_type=GPU|opt.num_streams=2,\
              plugin:/opt/other_ep.so",
         )]);
@@ -797,11 +799,11 @@ mod tests {
     fn ort_plugin_and_session_options_parse_independently() {
         let actual = config(&[
             (
-                "ONNX_GENAI_EP",
+                "NXRT_EP",
                 r"plugin:C:\qnn\onnxruntime_providers_qnn.dll|device=NPU|opt.backend_path=C:\qnn\QnnHtp.dll|opt.htp_performance_mode=burst",
             ),
             (
-                "ONNX_GENAI_ORT_SESSION_OPTIONS",
+                "NXRT_ORT_SESSION_OPTIONS",
                 "session.disable_cpu_ep_fallback=1,ep.context_enable=1,ep.context_file_path=ctx.onnx,ep.context_embed_mode=1, =skip",
             ),
         ]);
@@ -831,14 +833,11 @@ mod tests {
     #[test]
     fn dynamic_kv_weight_lending_defaults_on_and_honors_opt_outs() {
         assert!(config(&[]).dynamic_kv_weight_lending);
-        assert!(config(&[("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING", "1")]).dynamic_kv_weight_lending);
-        assert!(
-            config(&[("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING", "true")]).dynamic_kv_weight_lending
-        );
+        assert!(config(&[("NXRT_DYNAMIC_KV_WEIGHT_LENDING", "1")]).dynamic_kv_weight_lending);
+        assert!(config(&[("NXRT_DYNAMIC_KV_WEIGHT_LENDING", "true")]).dynamic_kv_weight_lending);
         for disabled in ["0", " false ", "NO", "Off"] {
             assert!(
-                !config(&[("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING", disabled)])
-                    .dynamic_kv_weight_lending,
+                !config(&[("NXRT_DYNAMIC_KV_WEIGHT_LENDING", disabled)]).dynamic_kv_weight_lending,
                 "value {disabled:?} should opt out"
             );
         }
@@ -847,18 +846,18 @@ mod tests {
     #[test]
     fn integer_flags_preserve_validation_and_fallback_rules() {
         let actual = config(&[
-            ("ONNX_GENAI_CUDA_DEVICE", " 3 "),
-            ("ONNX_GENAI_INTRA_OP_THREADS", " 8 "),
-            ("ONNX_GENAI_PLUGIN_FUSION_MIN_NET_SCORE", "1250"),
+            ("NXRT_CUDA_DEVICE", " 3 "),
+            ("NXRT_INTRA_OP_THREADS", " 8 "),
+            ("NXRT_PLUGIN_FUSION_MIN_NET_SCORE", "1250"),
         ]);
         assert_eq!(actual.cuda_device, CudaDevice::Id(3));
         assert_eq!(actual.intra_op_threads, IntraOpThreads::Count(8));
         assert_eq!(actual.plugin_fusion_min_net_score, 1250);
 
         let invalid = config(&[
-            ("ONNX_GENAI_CUDA_DEVICE", "-1"),
-            ("ONNX_GENAI_INTRA_OP_THREADS", "0"),
-            ("ONNX_GENAI_PLUGIN_FUSION_MIN_NET_SCORE", "not-an-int"),
+            ("NXRT_CUDA_DEVICE", "-1"),
+            ("NXRT_INTRA_OP_THREADS", "0"),
+            ("NXRT_PLUGIN_FUSION_MIN_NET_SCORE", "not-an-int"),
         ]);
         assert_eq!(invalid.cuda_device, CudaDevice::Invalid("-1".to_owned()));
         assert_eq!(
@@ -870,13 +869,13 @@ mod tests {
 
     #[test]
     fn metal_library_path_preserves_empty_values() {
-        let actual = config(&[("ONNX_GENAI_METAL_EP_LIB", "/opt/lib/libmlx.dylib")]);
+        let actual = config(&[("NXRT_METAL_EP_LIB", "/opt/lib/libmlx.dylib")]);
         assert_eq!(
             actual.metal_ep_lib,
             Some(PathBuf::from("/opt/lib/libmlx.dylib"))
         );
 
-        let empty = config(&[("ONNX_GENAI_METAL_EP_LIB", "")]);
+        let empty = config(&[("NXRT_METAL_EP_LIB", "")]);
         assert_eq!(empty.metal_ep_lib, None);
     }
 }

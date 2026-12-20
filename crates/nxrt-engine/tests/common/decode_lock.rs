@@ -1,8 +1,10 @@
 use std::path::PathBuf;
 
+#[path = "reference.rs"]
+mod reference;
+
 use nxrt_engine::{
-    DecodePrecision, Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
-    NativeDecodeDevice,
+    DecodePrecision, Engine, EngineConfig, GeneratePrompt, GenerateRequest, NativeDecodeDevice,
 };
 
 #[allow(dead_code)]
@@ -16,7 +18,6 @@ pub fn assert_native_matches_ort_greedy(
     };
     let ort = generate(
         &model_dir,
-        EngineDecodeBackend::Ort,
         None,
         DecodePrecision::Model,
         prompt,
@@ -29,7 +30,6 @@ pub fn assert_native_matches_ort_greedy(
 
     let native = generate(
         &model_dir,
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
         DecodePrecision::Model,
         prompt,
@@ -62,7 +62,6 @@ pub fn assert_native_fp16_matches_ort_greedy(
     };
     let ort = generate(
         &model_dir,
-        EngineDecodeBackend::Ort,
         None,
         DecodePrecision::Model,
         prompt,
@@ -75,7 +74,6 @@ pub fn assert_native_fp16_matches_ort_greedy(
 
     let native_fp16 = generate(
         &model_dir,
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
         DecodePrecision::Fp16,
         prompt,
@@ -103,7 +101,6 @@ pub fn assert_native_matches_golden(
     };
     let native = generate(
         &model_dir,
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
         DecodePrecision::Model,
         prompt,
@@ -117,7 +114,7 @@ pub fn assert_native_matches_golden(
 }
 
 /// Like [`assert_native_matches_golden`], but pins CUDA-graph capture OFF
-/// (`ONNX_GENAI_CUDA_GRAPH=0`) so the golden is captured/checked on the eager
+/// (`NXRT_CUDA_GRAPH=0`) so the golden is captured/checked on the eager
 /// native CUDA decode path. Used by exports whose graph shape cannot yet be
 /// capture-planned (e.g. the composed Gemma-3n text export, whose merged
 /// present-KV sequence axis is an opaque symbol the prefill workspace planner
@@ -135,11 +132,10 @@ pub fn assert_native_matches_golden_eager(
         return Ok(());
     };
     unsafe {
-        std::env::set_var("ONNX_GENAI_CUDA_GRAPH", "0");
+        std::env::set_var("NXRT_CUDA_GRAPH", "0");
     }
     let native = generate(
         &model_dir,
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
         DecodePrecision::Model,
         prompt,
@@ -163,11 +159,10 @@ pub fn assert_native_long_context_eager_and_capture_match_prefix(
         return Ok(());
     };
     unsafe {
-        std::env::set_var("ONNX_GENAI_CUDA_GRAPH", "0");
+        std::env::set_var("NXRT_CUDA_GRAPH", "0");
     }
     let eager = generate(
         &model_dir,
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
         DecodePrecision::Model,
         prompt,
@@ -185,11 +180,10 @@ pub fn assert_native_long_context_eager_and_capture_match_prefix(
     );
 
     unsafe {
-        std::env::set_var("ONNX_GENAI_CUDA_GRAPH", "1");
+        std::env::set_var("NXRT_CUDA_GRAPH", "1");
     }
     let captured = generate(
         &model_dir,
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
         DecodePrecision::Model,
         prompt,
@@ -232,7 +226,6 @@ pub fn assert_generation_completes(
     };
     let tokens = generate(
         &model_dir,
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
         DecodePrecision::Model,
         prompt,
@@ -266,23 +259,29 @@ fn cuda_model_dir(model_dir_env: &str) -> Option<PathBuf> {
         return None;
     }
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cuda");
+        std::env::set_var("NXRT_EP", "cuda");
     }
     Some(model_dir)
 }
 
 fn generate(
     model_dir: &std::path::Path,
-    backend: EngineDecodeBackend,
+
     native_device: Option<NativeDecodeDevice>,
     decode_precision: DecodePrecision,
     prompt: &str,
     token_count: usize,
-) -> anyhow::Result<nxrt_engine::TokenIds> {
+) -> anyhow::Result<Vec<u32>> {
+    if native_device.is_none() {
+        return reference::Oracle::open(model_dir)?.greedy(
+            GeneratePrompt::Text(prompt.to_owned()),
+            token_count,
+            |_| Ok(()),
+        );
+    }
     let mut engine = Engine::from_dir(
         model_dir,
         EngineConfig {
-            decode_backend: backend,
             native_device,
             decode_precision,
             ..EngineConfig::default()
@@ -293,5 +292,5 @@ fn generate(
     request.options.temperature = 0.0;
     request.options.greedy = true;
     request.options.stop_on_eos = false;
-    Ok(engine.generate(request)?.token_ids)
+    Ok(engine.generate(request)?.token_ids.to_vec())
 }

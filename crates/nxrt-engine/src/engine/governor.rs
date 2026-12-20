@@ -7,9 +7,76 @@ use crate::memory_authority::{
     SharedMemoryAuthorityProvider,
 };
 
+pub(super) fn explicit_cuda_selection(
+    config: &EngineConfig,
+) -> anyhow::Result<Option<ExplicitCudaSelection>> {
+    if let Some(crate::NativeDecodeDevice::Cuda { index }) = config.native_device {
+        anyhow::ensure!(
+            nxrt_runtime_config::runtime_config().cuda_graph != Some(true),
+            "explicit Native CUDA plugin decode does not support graph capture; disable capture or select another device"
+        );
+        anyhow::ensure!(
+            crate::config::resolve_native_decode_batch(config.native_decode_batch)? == 1,
+            "explicit Native CUDA plugin decode requires native_decode_batch=1; select a single sequence or another device"
+        );
+        anyhow::ensure!(
+            matches!(config.speculative_mode, SpeculativeMode::None)
+                && config.draft_model.is_none(),
+            "explicit Native CUDA plugin decode does not support speculative modes; disable speculation or select another device"
+        );
+        anyhow::ensure!(
+            !nxrt_ep_api::offload::DeviceOffloadPolicy::from_env().enabled
+                && crate::native_decode::configured_cuda_kv_max_len()?.is_none(),
+            "explicit Native CUDA plugin decode requires device-resident weights and authored state capacity; disable weight offload and clear the CUDA KV capacity override or select another device"
+        );
+        return ExplicitCudaSelection::discover(index.unwrap_or(0)).map(Some);
+    }
+    Ok(None)
+}
+
+pub(crate) struct ExplicitCudaSelection {
+    ordinal: u32,
+    library: std::path::PathBuf,
+}
+
+impl ExplicitCudaSelection {
+    pub(crate) fn discover(ordinal: u32) -> anyhow::Result<Self> {
+        #[cfg(feature = "native-cuda")]
+        {
+            let library = nxrt_session::plugin_interop::cuda::discover_cuda_plugin_library().with_context(|| {
+                format!("explicit Native CUDA:{ordinal} requires the CUDA plugin; no fallback was performed")
+            })?;
+            Ok(Self { ordinal, library })
+        }
+        #[cfg(not(feature = "native-cuda"))]
+        {
+            anyhow::bail!(
+                "explicit Native CUDA:{ordinal} requires a CUDA-enabled plugin and a build with `--features native-cuda`; rebuild and install the plugin or select CPU explicitly"
+            )
+        }
+    }
+
+    pub(crate) fn spec(
+        self,
+        authority: DeviceMemoryAuthority,
+    ) -> anyhow::Result<crate::StrictDevicePluginSpec> {
+        use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginDeviceGeometry};
+        let memory = GovernedDeviceMemory::new(self.ordinal, Arc::new(authority))?;
+        // SAFETY: discovery selects the trusted first-party CUDA plugin image.
+        unsafe {
+            nxrt_session::plugin_interop::cuda::configured_device_spec(
+                self.library,
+                memory,
+                PluginDeviceGeometry::Static,
+            )
+        }
+        .with_context(|| format!("configure the strict Native CUDA:{} plugin", self.ordinal))
+    }
+}
+
 pub(crate) fn resolve_native_decode_device(
     configured: Option<crate::native_decode::NativeDecodeDevice>,
-    session_options: &SessionOptions,
+    session_options: &LoadOptions,
 ) -> anyhow::Result<crate::native_decode::NativeDecodeDevice> {
     use crate::native_decode::NativeDecodeDevice;
 
@@ -420,6 +487,7 @@ impl EngineResourceGovernor {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_authority(
         limits: ResourceLimits,
         allow_runtime_override: bool,
@@ -555,7 +623,7 @@ impl EngineResourceGovernor {
         // the provisional constants below.
         let limits = limits_with_env_os_reserve(&limits).map_err(|err| {
             ResourceError::initialization(
-                "parsing ONNX_GENAI_OS_MEMORY_RESERVE",
+                "parsing NXRT_OS_MEMORY_RESERVE",
                 err.into_boxed_dyn_error(),
             )
         })?;
@@ -997,15 +1065,6 @@ impl EngineResourceGovernor {
         }
     }
 
-    pub(crate) fn byte_budget(&self) -> nxrt_scheduler::ByteBudget {
-        self.inner
-            .byte_budget()
-            .with_ceiling(std::sync::Arc::new(LedgerAdmissionCeiling {
-                memory: self.memory.clone(),
-                kv_pool_bytes: self.plan().kv_pool_bytes_handle(),
-            }))
-    }
-
     pub(crate) fn byte_budget_after_native_load(&self) -> nxrt_scheduler::ByteBudget {
         use nxrt_memory_governor::MemoryGovernor as _;
 
@@ -1208,7 +1267,7 @@ pub(crate) fn capacity_providers_for_device(
 
 /// Environment override for the combined mapped-physical safe fraction (#1295).
 /// A finite value in `(0, 1]`; anything else is ignored with a warning.
-pub(crate) const VMM_MAPPED_FRACTION_ENV: &str = "ONNX_GENAI_VMM_MAPPED_FRACTION";
+pub(crate) const VMM_MAPPED_FRACTION_ENV: &str = "NXRT_VMM_MAPPED_FRACTION";
 
 /// Default fraction of *usable* (measured-free) device VRAM the combined mapped
 /// physical ceiling — weights + KV + activations — is held to (#1295).
@@ -1388,7 +1447,8 @@ pub(crate) fn governor_kv_config(
             .and_then(|value| value.checked_mul(head_dim))
             .context("KV page value count overflowed Resource Governor accounting")?;
         let layer_bytes = match config.kv_cache_dtype {
-            KvDType::F16 => values.checked_mul(2),
+            KvDType::Fp8E4M3FnUnit => Some(values),
+            KvDType::BF16 | KvDType::F16 => values.checked_mul(2),
             KvDType::F32 => values.checked_mul(4),
             KvDType::Int8 | KvDType::Fp8E4M3Fn | KvDType::Fp8E5M2 => {
                 let scales = 2_u64
@@ -1455,7 +1515,9 @@ pub(crate) fn decoder_abi_declares_only_fixed_state(
             .kv_outputs
             .as_ref()
             .is_some_and(|ports| !ports.is_empty());
-    has_state_pairs && !has_kv_pairs
+    // Indexed TensorScatter declares fixed buffers separately from whole-state
+    // replacements. Neither contributes growing rows to the paged KV pool.
+    (has_state_pairs || io.static_cache.is_some()) && !has_kv_pairs
 }
 
 /// Build a governor for a component that owns memory but is not the engine.
@@ -1831,7 +1893,7 @@ mod tests {
     fn an_explicitly_requested_device_is_never_second_guessed() {
         use crate::native_decode::NativeDecodeDevice;
 
-        let options = SessionOptions::default();
+        let options = LoadOptions::default();
 
         assert_eq!(
             resolve_native_decode_device(Some(NativeDecodeDevice::Cpu), &options).unwrap(),
@@ -1865,7 +1927,7 @@ mod tests {
     fn an_undeclared_device_probes_for_an_accelerator_instead_of_assuming_the_cpu() {
         use crate::native_decode::NativeDecodeDevice;
 
-        let resolved = resolve_native_decode_device(None, &SessionOptions::default()).unwrap();
+        let resolved = resolve_native_decode_device(None, &LoadOptions::default()).unwrap();
 
         if nxrt_ep_cuda::CudaExecutionProvider::is_available(0) {
             assert_eq!(

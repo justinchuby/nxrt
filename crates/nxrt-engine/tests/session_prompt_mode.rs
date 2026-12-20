@@ -1,13 +1,12 @@
 use nxrt_engine::{
-    Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest, GenerationBoundary,
-    GenerationControl, SessionPromptMode,
+    Engine, EngineConfig, GeneratePrompt, GenerateRequest, GenerationBoundary, GenerationControl,
+    SessionPromptMode,
 };
 
-fn engine(backend: EngineDecodeBackend) -> anyhow::Result<Engine> {
+fn engine() -> anyhow::Result<Engine> {
     Engine::from_dir(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm"),
         EngineConfig {
-            decode_backend: backend,
             native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
             ..EngineConfig::default()
         },
@@ -24,8 +23,8 @@ fn request(tokens: &[u32], mode: SessionPromptMode) -> GenerateRequest {
     request
 }
 
-fn boundaries(backend: EngineDecodeBackend) -> anyhow::Result<()> {
-    let mut engine = engine(backend)?;
+fn boundaries() -> anyhow::Result<()> {
+    let mut engine = engine()?;
     let session = engine.create_session()?;
     let other = engine.create_session()?;
     let mut history = vec![2, 4, 3];
@@ -120,18 +119,10 @@ fn boundaries(backend: EngineDecodeBackend) -> anyhow::Result<()> {
 
 #[test]
 fn native_session_prompt_boundaries_and_transactional_replacement() -> anyhow::Result<()> {
-    boundaries(EngineDecodeBackend::Native)
+    boundaries()
 }
 
-#[test]
-#[ignore = "explicit ORT reference test; requires ORT runtime"]
-fn ort_reference_session_prompt_boundaries_and_transactional_replacement() -> anyhow::Result<()> {
-    boundaries(EngineDecodeBackend::Ort)
-}
-
-fn context_capped_engine(
-    backend: EngineDecodeBackend,
-) -> anyhow::Result<(tempfile::TempDir, Engine)> {
+fn context_capped_engine() -> anyhow::Result<(tempfile::TempDir, Engine)> {
     let root = tempfile::tempdir()?;
     let source =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
@@ -153,7 +144,6 @@ fn context_capped_engine(
     let engine = Engine::from_dir(
         root.path(),
         EngineConfig {
-            decode_backend: backend,
             native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
             context_limit: std::num::NonZeroUsize::new(16),
             ..Default::default()
@@ -179,12 +169,12 @@ fn assert_typed_context_error(error: &anyhow::Error) {
         "{error:#}"
     );
 }
-fn explicit_global_context_admission(backend: EngineDecodeBackend) -> anyhow::Result<()> {
+fn explicit_global_context_admission() -> anyhow::Result<()> {
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    let (_root, mut engine) = context_capped_engine(backend)?;
+    let (_root, mut engine) = context_capped_engine()?;
     let forwards = Arc::new(AtomicUsize::new(0));
     for extent in [16, 20] {
         let mut input = request(&vec![4; extent], SessionPromptMode::Full);
@@ -293,13 +283,7 @@ fn explicit_global_context_admission(backend: EngineDecodeBackend) -> anyhow::Re
 #[test]
 fn native_explicit_context_cap_refuses_cold_and_normalized_session_prefill_before_forward()
 -> anyhow::Result<()> {
-    explicit_global_context_admission(EngineDecodeBackend::Native)
-}
-#[test]
-#[ignore = "explicit ORT reference test; requires ORT runtime"]
-fn ort_reference_explicit_context_cap_refuses_cold_and_normalized_session_prefill_before_forward()
--> anyhow::Result<()> {
-    explicit_global_context_admission(EngineDecodeBackend::Ort)
+    explicit_global_context_admission()
 }
 #[test]
 fn native_stream_explicit_context_cap_refuses_before_forward_and_retries() -> anyhow::Result<()> {
@@ -307,7 +291,7 @@ fn native_stream_explicit_context_cap_refuses_before_forward_and_retries() -> an
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    let (_root, mut engine) = context_capped_engine(EngineDecodeBackend::Native)?;
+    let (_root, mut engine) = context_capped_engine()?;
     let forwards = Arc::new(AtomicUsize::new(0));
     for extent in [16, 20] {
         let control = count_context_forwards(forwards.clone()).into_streaming()?;

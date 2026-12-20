@@ -274,7 +274,7 @@ pub fn reset_global_offload_stats() {
 
 // ----- Per-key page-in trace (#837 item 3 characterisation) -----
 //
-// OFF by default. When `ONNX_GENAI_WEIGHT_PAGING_KEY_TRACE` is truthy, every
+// OFF by default. When `NXRT_WEIGHT_PAGING_KEY_TRACE` is truthy, every
 // weight lookup routed through the residency cache is attributed to its key so
 // the bypassed population can be characterised by size **and read count per
 // decode step** — the question that decides whether admitting bypassed tensors
@@ -288,7 +288,7 @@ pub(super) fn key_trace_enabled() -> bool {
     static CACHE: OnceLock<bool> = OnceLock::new();
     *CACHE.get_or_init(|| {
         matches!(
-            std::env::var("ONNX_GENAI_WEIGHT_PAGING_KEY_TRACE")
+            std::env::var("NXRT_WEIGHT_PAGING_KEY_TRACE")
                 .ok()
                 .as_deref()
                 .map(|value| value.trim().to_ascii_lowercase()),
@@ -335,7 +335,7 @@ pub(super) fn reset_key_trace() {
 /// Snapshot the per-key weight-paging trace, sorted by the bytes each key
 /// **re-streams** per window (`bypass_page_ins * len`) descending, so the head
 /// of the list is the population that dominates the recoverable streaming gap
-/// (#837 item 3). Empty unless `ONNX_GENAI_WEIGHT_PAGING_KEY_TRACE` is set.
+/// (#837 item 3). Empty unless `NXRT_WEIGHT_PAGING_KEY_TRACE` is set.
 #[must_use]
 pub fn weight_paging_key_trace() -> Vec<(u64, WeightKeyTrace)> {
     let mut rows: Vec<(u64, WeightKeyTrace)> = key_trace_map()
@@ -353,7 +353,7 @@ pub fn weight_paging_key_trace() -> Vec<(u64, WeightKeyTrace)> {
 /// declines with [`PrefillReject::Disabled`], so the shipped path is
 /// byte-identical to today until this primitive is independently measured and
 /// wired into a lifecycle.
-pub const PREFILL_DOUBLE_BUFFER_ENV: &str = "ONNX_GENAI_PREFILL_DOUBLE_BUFFER";
+pub const PREFILL_DOUBLE_BUFFER_ENV: &str = "NXRT_PREFILL_DOUBLE_BUFFER";
 
 /// Whether the prefill double buffer is enabled via [`PREFILL_DOUBLE_BUFFER_ENV`].
 /// Only `1`/`true`/`yes`/`on` (case-insensitive) enable it; every other value,

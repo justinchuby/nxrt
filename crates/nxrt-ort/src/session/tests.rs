@@ -56,7 +56,7 @@ fn resolves_cpu_to_host_defaults() {
     );
     assert!(!resolved.is_strict());
     assert!(matches!(
-        resolved.strategy,
+        resolved.binding(),
         ep_compat::AppendStrategy::HostDefault
     ));
 }
@@ -74,7 +74,7 @@ fn resolves_qnn_to_conservative_plugin_npu() {
     assert!(!resolved.caps.has(capability::DEVICE_KV));
     assert!(!resolved.caps.has(capability::GRAPH_CAPTURE));
     assert!(resolved.is_strict());
-    match &resolved.strategy {
+    match resolved.binding() {
         ep_compat::AppendStrategy::PluginLibrary {
             lib,
             registration_name,
@@ -142,15 +142,9 @@ fn resolves_cuda_to_nvidia_gpu_capabilities() {
     ] {
         assert!(resolved.caps.has(flag), "cuda should advertise {flag}");
     }
-    #[cfg(feature = "cuda")]
     assert!(matches!(
-        resolved.strategy,
+        resolved.binding(),
         ep_compat::AppendStrategy::CudaTyped { .. }
-    ));
-    #[cfg(not(feature = "cuda"))]
-    assert!(matches!(
-        resolved.strategy,
-        ep_compat::AppendStrategy::CudaUnavailable
     ));
 }
 
@@ -166,7 +160,7 @@ fn cuda_selection_device_id_option_overrides_environment_default() {
     assert_eq!(resolved.caps.device_id(), Some(3));
     #[cfg(feature = "cuda")]
     assert!(matches!(
-        resolved.strategy,
+        resolved.binding(),
         ep_compat::AppendStrategy::CudaTyped { device_id: 3 }
     ));
 }
@@ -194,7 +188,7 @@ fn rejects_unrecognized_ep_names_without_conservative_append() {
             .has(capability::FIXED_CAPACITY_PRESENT_BINDING)
     );
     assert!(!resolved.is_strict());
-    match &resolved.strategy {
+    match resolved.binding() {
         ep_compat::AppendStrategy::UnsupportedName { name } => {
             assert_eq!(name, "openvino");
         }
@@ -212,7 +206,7 @@ fn rejects_unrecognized_ep_names_without_conservative_append() {
     )
     .expect_err("unrecognized provider names must be rejected");
     let message = error.to_string();
-    assert!(message.contains("Unrecognized ONNX_GENAI_EP value 'openvino'"));
+    assert!(message.contains("Unrecognized NXRT_EP value 'openvino'"));
     assert!(message.contains("Known values are"));
     assert!(message.contains("plugin:<library>"));
 }
@@ -237,7 +231,7 @@ fn named_generic_forwards_opaque_provider_options() {
 #[test]
 fn invalid_plugin_requests_are_preserved_as_session_creation_errors() {
     let bare = nxrt_runtime_config::RuntimeConfig::from_fn(|name| match name {
-        "ONNX_GENAI_EP" => Some("plugin".to_owned()),
+        "NXRT_EP" => Some("plugin".to_owned()),
         _ => None,
     });
     let resolved = resolve_execution_provider_entry(&bare.execution_providers[0]);
@@ -254,7 +248,7 @@ fn invalid_plugin_requests_are_preserved_as_session_creation_errors() {
     assert!(error.to_string().contains("plugin:<library>"), "{error}");
 
     let inline = nxrt_runtime_config::RuntimeConfig::from_fn(|name| match name {
-        "ONNX_GENAI_EP" => Some("plugin:".to_owned()),
+        "NXRT_EP" => Some("plugin:".to_owned()),
         _ => None,
     });
     let resolved = resolve_execution_provider_entry(&inline.execution_providers[0]);
@@ -298,7 +292,7 @@ fn resolves_webgpu_and_coreml_separator_aliases() {
         );
         assert_eq!(resolved.caps.name, "coreml");
         assert!(matches!(
-            resolved.strategy,
+            resolved.binding(),
             ep_compat::AppendStrategy::NamedGeneric { .. }
         ));
     }
@@ -363,8 +357,8 @@ fn unavailable_named_provider_errors_instead_of_falling_back() {
     assert!(message.contains("WebGpuExecutionProvider"));
     assert!(message.contains("was requested"));
     assert!(message.contains("Available providers"));
-    assert!(message.contains("ONNX_GENAI_EP=cpu"));
-    assert!(message.contains("ONNX_GENAI_EP_FALLBACK=1"));
+    assert!(message.contains("NXRT_EP=cpu"));
+    assert!(message.contains("NXRT_EP_FALLBACK=1"));
 }
 
 #[test]
@@ -441,10 +435,10 @@ fn same_provider_candidate_preserves_qnn_context_session_config() {
 fn inline_plugin_preserves_explicit_ort_session_options_only_for_their_scope() {
     let config = nxrt_runtime_config::RuntimeConfig::from_fn(|name| {
         match name {
-        "ONNX_GENAI_EP" => Some(
+        "NXRT_EP" => Some(
             "plugin:qnn.dll|device=NPU|opt.backend_path=QnnHtp.dll,plugin:other.dll|device=GPU,cpu".into(),
         ),
-        "ONNX_GENAI_ORT_SESSION_OPTIONS" => Some(
+        "NXRT_ORT_SESSION_OPTIONS" => Some(
             "session.disable_cpu_ep_fallback=1,ep.context_enable=1,ep.context_file_path=qnn.ctx,ep.context_embed_mode=0".into(),
         ),
         _ => None,
@@ -706,7 +700,7 @@ fn unavailable_cuda_error_is_actionable() {
     assert!(message.contains("CUDAExecutionProvider was requested"));
     assert!(message.contains(cuda_provider_library_name()));
     assert!(message.contains(cuda_library_search_path()));
-    assert!(message.contains("ONNX_GENAI_EP=cpu"));
+    assert!(message.contains("NXRT_EP=cpu"));
 }
 
 #[cfg(not(target_os = "macos"))]

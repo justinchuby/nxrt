@@ -1007,13 +1007,6 @@ pub(crate) fn reached_context_limit(
     max_context.is_some_and(|limit| current_context_len >= limit)
 }
 
-pub(crate) fn exceeded_context_limit(
-    current_context_len: usize,
-    max_context: Option<usize>,
-) -> bool {
-    max_context.is_some_and(|limit| current_context_len > limit)
-}
-
 #[cfg(test)]
 mod tests {
     #[test]

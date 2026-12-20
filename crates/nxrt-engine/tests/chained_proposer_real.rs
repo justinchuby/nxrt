@@ -2,9 +2,9 @@
 //!
 //! Two opt-in cases, both skipped unless their package is supplied:
 //!
-//! * `ONNX_GENAI_CHAINED_SPEC_PACKAGE` — the direct-`Engine` EAGLE-3 chain,
+//! * `NXRT_CHAINED_SPEC_PACKAGE` — the direct-`Engine` EAGLE-3 chain,
 //!   unchanged.
-//! * `ONNX_GENAI_CHAINED_WORKFLOW_PACKAGE` — a real `pipeline.workflow` package
+//! * `NXRT_CHAINED_WORKFLOW_PACKAGE` — a real `pipeline.workflow` package
 //!   whose `speculative.proposal_execution` is `chained`, driven by the
 //!   interpreter (`pipeline::speculative`). This is the real-model scale check
 //!   for the construct the hermetic `gemma4_chained` fixture pins: the published
@@ -61,9 +61,8 @@ fn engine(target: &Path, package: &Path, speculative: bool) -> anyhow::Result<En
 
 #[test]
 fn real_chained_proposer_matches_target_and_accepts_and_rejects() -> anyhow::Result<()> {
-    let Some(package) = std::env::var_os("ONNX_GENAI_CHAINED_SPEC_PACKAGE").map(PathBuf::from)
-    else {
-        eprintln!("skipping real chained-proposer test; set ONNX_GENAI_CHAINED_SPEC_PACKAGE");
+    let Some(package) = std::env::var_os("NXRT_CHAINED_SPEC_PACKAGE").map(PathBuf::from) else {
+        eprintln!("skipping real chained-proposer test; set NXRT_CHAINED_SPEC_PACKAGE");
         return Ok(());
     };
     let target = package.join("runtime-target");
@@ -121,10 +120,9 @@ fn real_chained_proposer_matches_target_and_accepts_and_rejects() -> anyhow::Res
 /// and that every declared `rollback_state` cell can be rolled back.
 #[test]
 fn real_chained_workflow_package_drives_through_the_interpreter() -> anyhow::Result<()> {
-    let Some(package) = std::env::var_os("ONNX_GENAI_CHAINED_WORKFLOW_PACKAGE").map(PathBuf::from)
-    else {
+    let Some(package) = std::env::var_os("NXRT_CHAINED_WORKFLOW_PACKAGE").map(PathBuf::from) else {
         eprintln!(
-            "skipping the real chained-workflow test; set ONNX_GENAI_CHAINED_WORKFLOW_PACKAGE \
+            "skipping the real chained-workflow test; set NXRT_CHAINED_WORKFLOW_PACKAGE \
              to a pipeline.workflow package whose speculative.proposal_execution is chained"
         );
         return Ok(());
@@ -142,9 +140,7 @@ fn real_chained_workflow_package_drives_through_the_interpreter() -> anyhow::Res
         ..
     } = &contract.proposal_execution
     else {
-        anyhow::bail!(
-            "ONNX_GENAI_CHAINED_WORKFLOW_PACKAGE must declare a chained proposal_execution"
-        );
+        anyhow::bail!("NXRT_CHAINED_WORKFLOW_PACKAGE must declare a chained proposal_execution");
     };
     assert!(
         folded_carry_output.is_some() || !recurrent.is_empty(),

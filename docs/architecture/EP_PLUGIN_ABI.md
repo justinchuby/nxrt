@@ -10,6 +10,15 @@ Every EP plugin `cdylib` speaks the **standard ONNX Runtime Plugin EP C ABI** as
 - **Third-party compatibility**: Any standard ORT EP plugin loads into `nxrt` with zero nxrt-specific exports.
 - **Upstream compatibility**: First-party plugins (`nxrt-ep-cpu-plugin`, `nxrt-ep-cuda-plugin`, `nxrt-ep-drift-plugin`) remain standard ORT EP plugins usable inside upstream ONNX Runtime.
 
+The Rust wire declarations live in [`nxrt-api`](../../crates/nxrt-api/README.md)
+and are shared by the Native host and plugin exports. They retain the ORT wire
+names and callback layout without requiring the ORT SDK, a reference runtime,
+or build-time binding generation. `nxrt-ep-api::abi` implements the Native
+host side; the ORT reference adapter is a separate consumer of the same
+declarations. For C or C++, the nxrt extension headers forward-declare opaque
+handles. Code that accesses the full `OrtApi` table must include the matching
+ABI header explicitly.
+
 ### Single Extension Discovery Entry Point (`nxrt_ep_query_extensions_v1`)
 
 Plugins that opt into nxrt-native capabilities export **one** additional C symbol alongside `CreateEpFactories`:
@@ -25,10 +34,16 @@ Design invariants (fail-closed):
 
 Legacy plugins and C test fixtures that do not export `nxrt_ep_query_extensions_v1` fall back to individual legacy symbol probing; new plugins MUST export `nxrt_ep_query_extensions_v1`.
 
-### Runtime Discovery for First-Party CUDA Plugin (`ONNX_GENAI_CUDA_EP_LIB`)
+The shared ABI transports hardware descriptors and factory options. It does not
+probe vendor runtimes or choose a provider, library path, or configuration.
+Device plugins either register their own hardware or receive an explicit
+`PluginHardwareDevice` selected by the caller. Versioned C wire slots retain
+their names and layout, including optional vendor interoperability callbacks.
 
-`nxrt-ep-api::abi::cuda_plugin::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda_plugin.so` / `nxrt_ep_cuda_plugin.dll` in deterministic order:
-1. `ONNX_GENAI_CUDA_EP_LIB` (explicit full path override; fails closed if missing).
+### Runtime Discovery for First-Party CUDA Plugin (`NXRT_CUDA_EP_LIB`)
+
+`nxrt_session::plugin_interop::cuda::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda_plugin.so` / `nxrt_ep_cuda_plugin.dll` in deterministic order:
+1. `NXRT_CUDA_EP_LIB` (explicit full path override; fails closed if missing).
 2. Registered search roots (`set_cuda_plugin_search_paths`, e.g. installed Python wheel roots).
 3. Sibling of `current_exe()` (covers `target/{debug,release}` and colocated binary distributions).
 
@@ -36,7 +51,7 @@ Legacy plugins and C test fixtures that do not export `nxrt_ep_query_extensions_
 
 Rust callers can build `nxrt-ep-cuda-plugin` with `--features cuda`, create a
 `GovernedDeviceMemory` for the intended CUDA ordinal, and pass their trusted
-library path and authored geometry to `StrictDevicePluginSpec::configured_cuda`.
+library path and authored geometry to `nxrt_session::plugin_interop::cuda::configured_device_spec`.
 Select that spec through the existing `EngineConfig.native_device =
 Some(NativeDecodeDevice::TrustedDevicePlugin(spec))`. The selected image must
 advertise `CAP_CREATE_CONFIGURED_FACTORY_V1`; neither a legacy factory nor
@@ -51,16 +66,23 @@ in a host that cannot use one. It declares statelessness only after inspecting
 every compiled kernel for private node state. Use a host and CUDA plugin from
 the same build for this path. External ORT retains its dispatcher registry.
 
-This route is for compatible authored token-input decoders with declared state
-and fixed single-row logits. It does not opt bare GGUF, CUDA graph replay,
-weight offload, or speculative streaming into the strict plugin contract.
-Ordinary `--device cuda`, `NativeDecodeDevice::Cuda` and Session GPU selection
-continue to use the built-in CUDA EP, including its capture and binding APIs.
-The default plugin cutover is deferred.
+The explicit CUDA device selector supports compatible authored token-input
+decoders with invariant state and fixed single-row logits in buffered named
+turns. It does not support bare GGUF, interpreted workflows, graph replay,
+weight offload, or speculative streaming.
+Explicit Native `--device cuda[:N]`, `EngineConfig.native_device =
+Some(NativeDecodeDevice::Cuda { .. })`, and Session
+`DevicePreference::Explicit { device_type: DeviceType::Cuda, .. }` use the strict plugin without
+CPU, built-in CUDA, or ORT fallback. Engine auto-detection and model-declared
+CUDA placement still use the built-in provider. Session's generic GPU
+preference keeps its existing placement and Session's default remains CPU.
+Applications that supply a concrete execution provider directly keep that
+provider's selection and binding contract.
 
 The configured CUDA route retains canonical FP32 `pkg.gguf::MulMat`
-projections over an owned immutable packed initializer rather than expanding
-their portable bodies into dense weights. Native checks the verified body,
+projections and unbatched `pkg.gguf::GetRows` embeddings over owned immutable
+packed initializers rather than expanding their portable bodies into dense
+weights. `GetRows` takes INT32 or INT64 indices. Native checks the verified body,
 ordered operands, types and packed extent before claim and again before
 compilation. This is packed operator support for authored graphs, not bare
 GGUF support or a change to external ORT admission.
@@ -95,12 +117,33 @@ For an explicitly selected Native strict Device partition, the session option
 `nxrt.pre_factory.amdgpu.masked_flash_graph=1` opts into the gfx942 masked
 Flash region profile. It accepts a closed opset-29 FP16 cache round trip
 around causal Attention, including a dense INT64 `[batch, past + query]`
-mask's Cast to BOOL and Unsqueeze with immutable axes `[1, 2]`. Each call
-launches one HIP graph with mask conversion and dependent Flash nodes and
-waits for completion. Unsupported regions fail rather than launching
-eagerly or falling back. This profile does not admit a mask conversion
-shared with another region, select ordinary ROCm graphs, or retain graph
-addresses across invocations.
+mask's Cast to BOOL and Unsqueeze with immutable axes `[1, 2]`. A private
+mask and Flash launch together in one HIP graph. When the mask is shared
+by otherwise closed Flash regions in a single partition, one conversion
+feeds those regions through invocation-owned BOOL scratch.
+
+The separate value `nxrt.pre_factory.amdgpu.masked_flash_graph=aggregate`
+records an admitted shared-mask partition into one invocation-local HIP
+graph in its compiled routing order. The private Native
+`nxrt.device_submission` v1 capability certifies the active Compute
+context, its exact stream and the lifetime of its State and bindings.
+The existing invocation fence gates publication and retirement; an
+uncertain fence quarantines both the graph and its bindings. These two
+per-invocation paths do not retain graph addresses across calls.
+
+Retained replay is a separate Native-private opt-in for eligible symbolic
+strict Device aggregate partitions. The caller prepares a replay from the
+compiled invocation with maximum symbolic extents and the exact compiled
+past/present port pairs. Independent mask conversions get separate typed
+scratch slots; each slot has a checked logical extent within its reserved
+capacity. Two disjoint private KV banks carry the last completed state and
+receive the next result. The provider can update and reuse the HIP Graph
+executable across steps within
+the declared extents. It exposes no Device buffer handles; Host results and
+new KV state are published only after completion and readback succeed. An
+unconfirmed submission quarantines its graph and backing instead of reusing
+them. Neither retained nor invocation-local execution captures the whole model,
+changes ordinary ROCm placement, or permits eager fallback.
 
 ### Closed rewrites with strict Device initializers
 

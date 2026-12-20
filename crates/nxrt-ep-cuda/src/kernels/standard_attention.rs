@@ -93,26 +93,15 @@ const BLOCK: u32 = 256;
 /// Threads per block for `attention_row` (one block services one score row).
 const ROW_THREADS: u32 = 128;
 
-/// Threads-per-block for `attention_row`, with an env override for tuning.
+/// Threads-per-block for `attention_row`, selected by query length.
 ///
 /// `attention_row` launches one block per (batch, q_head, query) row. In the
 /// decode regime (q_seq == 1) the grid is only `batch * q_heads` blocks (16 for
 /// a 16-head model), so the kernel is badly under-occupied and memory-latency
 /// bound on the per-key K/V load chains. Giving each block more warps lets it
 /// hide that latency without changing any reduction order, so the result stays
-/// byte-identical. `ONNX_GENAI_ATTN_ROW_THREADS` overrides the count for tuning.
+/// byte-identical.
 fn attention_row_threads(is_decode: bool) -> u32 {
-    use std::sync::OnceLock;
-    static OVERRIDE: OnceLock<Option<u32>> = OnceLock::new();
-    let over = *OVERRIDE.get_or_init(|| {
-        std::env::var("ONNX_GENAI_ATTN_ROW_THREADS")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .filter(|&n| (32..=1024).contains(&n) && n % 32 == 0)
-    });
-    if let Some(n) = over {
-        return n;
-    }
     if is_decode { 256 } else { ROW_THREADS }
 }
 
@@ -161,10 +150,6 @@ const ATTN_SPLIT_MIN_CHUNK: u64 = 128;
 /// V2-Lite's 16 decode rows this lands `num_splits` near 32 (grid ~512, the
 /// measured optimum) at deep context and scales down gracefully at shallow
 /// context, where `cap` alone caps the useful split count.
-///
-/// `ONNX_GENAI_ATTN_SPLITKV=0` forces the monolithic path (A/B baseline);
-/// `ONNX_GENAI_ATTN_SPLIT_CHUNK` pins a fixed keys-per-split, overriding the
-/// adaptive sizing (for A/B sweeps and backward compatibility).
 fn attention_split_config(
     is_decode: bool,
     dev_length_eligible: bool,
@@ -174,22 +159,6 @@ fn attention_split_config(
     total_rows: u64,
     _v_head_size: u64,
 ) -> Option<(u64, u64)> {
-    use std::sync::OnceLock;
-    static CFG: OnceLock<(bool, Option<u64>)> = OnceLock::new();
-    let (enabled, chunk_override) = *CFG.get_or_init(|| {
-        let enabled = std::env::var("ONNX_GENAI_ATTN_SPLITKV")
-            .ok()
-            .map(|s| {
-                let s = s.trim();
-                !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
-            })
-            .unwrap_or(true);
-        let chunk_override = std::env::var("ONNX_GENAI_ATTN_SPLIT_CHUNK")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .filter(|&n| n >= 32);
-        (enabled, chunk_override)
-    });
     // Split only on the capture-safe fixed-capacity decode route, and never when
     // the raw QK scores are an observable output (the score scratch is reused as
     // per-key storage inside the split kernel).
@@ -208,39 +177,23 @@ fn attention_split_config(
     // gating the causal form out keeps the newly capture-enabled causal decode
     // bit-for-bit equal to the pre-capture monolithic path while still capturing
     // (the split is a throughput optimization, not a capture requirement).
-    if !enabled || !is_decode || !dev_length_eligible || is_causal || want_qk || cap == 0 {
+    if !is_decode || !dev_length_eligible || is_causal || want_qk || cap == 0 {
         return None;
     }
-    attention_split_geometry(chunk_override, cap, total_rows)
+    attention_split_geometry(cap, total_rows)
 }
 
-/// Pure split-KV geometry: map (`chunk_override`, fixed `cap`, fixed
-/// `total_rows`) to `(num_splits, chunk)`, or `None` when a single split (the
-/// monolithic path plus combine overhead) is all that is warranted. Split out
-/// from [`attention_split_config`] so the capture-critical sizing arithmetic is
-/// unit-testable without touching process env.
-fn attention_split_geometry(
-    chunk_override: Option<u64>,
-    cap: u64,
-    total_rows: u64,
-) -> Option<(u64, u64)> {
+/// Use fixed capacity and row count so the geometry is stable across replays.
+fn attention_split_geometry(cap: u64, total_rows: u64) -> Option<(u64, u64)> {
     if cap == 0 {
         return None;
     }
     let rows = total_rows.max(1);
-    let num_splits = match chunk_override {
-        // Fixed-chunk mode: split count follows directly from the pinned chunk.
-        Some(chunk) => cap.div_ceil(chunk.max(1)).clamp(1, ATTN_SPLIT_MAX_SPLITS),
-        // Adaptive mode: target ~one occupancy wave of blocks, but never split a
-        // row finer than ATTN_SPLIT_MIN_CHUNK keys.
-        None => {
-            let target_splits = ATTN_SPLIT_TARGET_BLOCKS.div_ceil(rows);
-            let splits_by_cap = cap.div_ceil(ATTN_SPLIT_MIN_CHUNK);
-            target_splits
-                .min(splits_by_cap)
-                .clamp(1, ATTN_SPLIT_MAX_SPLITS)
-        }
-    };
+    let target_splits = ATTN_SPLIT_TARGET_BLOCKS.div_ceil(rows);
+    let splits_by_cap = cap.div_ceil(ATTN_SPLIT_MIN_CHUNK);
+    let num_splits = target_splits
+        .min(splits_by_cap)
+        .clamp(1, ATTN_SPLIT_MAX_SPLITS);
     // A single split is just the monolithic kernel plus combine overhead.
     if num_splits < 2 {
         return None;
@@ -3923,8 +3876,6 @@ mod row_threads_tests {
 
     #[test]
     fn decode_uses_wider_blocks_prefill_keeps_base() {
-        // No `ONNX_GENAI_ATTN_ROW_THREADS` override in the test environment, so
-        // the built-in defaults apply.
         assert_eq!(attention_row_threads(false), ROW_THREADS);
         assert_eq!(attention_row_threads(true), 256);
         // Both widths must be positive multiples of a warp.
@@ -5247,43 +5198,47 @@ mod workspace_governance_tests {
 
     #[test]
     fn adaptive_split_geometry_fills_a_wave_and_stays_capture_safe() {
-        // Adaptive mode (no chunk override): target ~ATTN_SPLIT_TARGET_BLOCKS
+        // Target ~ATTN_SPLIT_TARGET_BLOCKS
         // blocks = total_rows * num_splits, floored so no split covers fewer than
         // ATTN_SPLIT_MIN_CHUNK keys. For V2-Lite's 16 decode rows the deep-cap
         // optimum measured on H200 is num_splits=32 (grid ~512, ~one wave).
         let rows = 16;
         // Deep cap: capped by the target-blocks wave, not by cap.
-        let (n, chunk) = attention_split_geometry(None, 4096, rows).unwrap();
+        let (n, chunk) = attention_split_geometry(4096, rows).unwrap();
         assert_eq!(n, 32, "deep cap should target ~a full wave of blocks");
         assert_eq!(chunk, 128, "keys per split at the deep optimum");
         assert!(rows * n >= ATTN_SPLIT_TARGET_BLOCKS / 2);
         // Extreme cap: split count is clamped by the wave target (never explodes),
         // so chunk grows instead — keeps the combine loop + scratch bounded.
-        let (n_hi, chunk_hi) = attention_split_geometry(None, 16384, rows).unwrap();
+        let (n_hi, chunk_hi) = attention_split_geometry(16384, rows).unwrap();
         assert_eq!(n_hi, 32);
         assert_eq!(chunk_hi, 512);
         // Shallow cap: MIN_CHUNK floor caps useful splits (cap/MIN_CHUNK), so we
         // scale down gracefully rather than over-splitting tiny rows.
-        let (n_lo, chunk_lo) = attention_split_geometry(None, 512, rows).unwrap();
+        let (n_lo, chunk_lo) = attention_split_geometry(512, rows).unwrap();
         assert_eq!(n_lo, 4);
         assert_eq!(chunk_lo, 128);
         // Narrow cap: below 2*MIN_CHUNK there is no useful split — stay monolithic.
-        assert_eq!(attention_split_geometry(None, 128, rows), None);
-        assert_eq!(attention_split_geometry(None, 0, rows), None);
-        // Fixed-chunk override reproduces the pre-adaptive behaviour exactly.
+        assert_eq!(attention_split_geometry(128, rows), None);
+        assert_eq!(attention_split_geometry(0, rows), None);
+        // Causal and raw-score outputs must keep the monolithic route.
         assert_eq!(
-            attention_split_geometry(Some(256), 4096, rows),
-            Some((16, 256))
+            attention_split_config(true, true, true, false, 4096, rows, 64),
+            None
         );
         assert_eq!(
-            attention_split_geometry(Some(256), 512, rows),
-            Some((2, 256))
+            attention_split_config(true, true, false, true, 4096, rows, 64),
+            None
+        );
+        assert_eq!(
+            attention_split_config(true, true, false, false, 4096, rows, 64),
+            Some((n, chunk))
         );
         // Same fixed cap/rows always yields the same geometry — the property the
         // CUDA-graph capture path relies on (no dependence on live seqlen).
         assert_eq!(
-            attention_split_geometry(None, 4096, rows),
-            attention_split_geometry(None, 4096, rows)
+            attention_split_geometry(4096, rows),
+            attention_split_geometry(4096, rows)
         );
     }
 

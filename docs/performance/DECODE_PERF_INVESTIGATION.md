@@ -18,7 +18,7 @@ France is`, 128 generated tokens, two warmups, and three measured runs:
 | Explicit 8-thread decode Rayon pool | **22.38 tok/s** | **44.679 ms** |
 | Explicit 16-thread decode Rayon pool | 20.03 tok/s | 49.916 ms |
 
-The `ONNX_GENAI_CPU_DECODE_THREADS` sweep (64-token runs) corroborated the
+The `NXRT_CPU_DECODE_THREADS` sweep (64-token runs) corroborated the
 shape: 1/2/4/8/16/32/48/96 threads measured 64.108/50.818/46.685/46.906/
 55.024/63.853/67.434/64.808 ms per token.  Thus a 4--8 thread pool is already
 an immediately measurable **19%** improvement over the 53.340-ms baseline;
@@ -33,7 +33,7 @@ report uses the runtime's per-op timer plus `/proc`/`ps -L` observations.
 This is not a 96-core decode.  During a 512-token decode sampled every 0.5 s
 with `ps -L`, the default process had 97 threads but accumulated only
 approximately **270--281% CPU** (about 2.7 cores).  With
-`ONNX_GENAI_CPU_DECODE_THREADS=4`, it had 101 OS threads (the global Rayon
+`NXRT_CPU_DECODE_THREADS=4`, it had 101 OS threads (the global Rayon
 threads still exist plus the private pool), but only approximately
 **175--192% CPU** (about 1.8--1.9 cores).  The many threads are mostly parked;
 decode consists of many short serially ordered operator launches and small
@@ -49,7 +49,7 @@ excessive synchronization cost for the default many-thread path.
 
 ## Measured operator attribution
 
-With `ONNX_GENAI_PROFILE_OPS=1`, 32 forward calls (one warmup generation plus
+With `NXRT_PROFILE=ops`, 32 forward calls (one warmup generation plus
 one measured generation, 16 tokens each) attributed executor node time as:
 
 | Operator | Executor node time | Share |
@@ -129,7 +129,7 @@ There are 121 int4 `MatMulNBits` nodes per forward
 ## Resolution
 
 M=1 decode now defaults to a private 8-worker Rayon pool, capped by
-`available_parallelism`. `ONNX_GENAI_CPU_DECODE_THREADS` still accepts a
+`available_parallelism`. `NXRT_CPU_DECODE_THREADS` still accepts a
 positive explicit worker count; setting it to `0` is the escape hatch that
 restores the old global-pool behavior. The same 128-token, two-warmup,
 three-run benchmark measured:
@@ -137,8 +137,8 @@ three-run benchmark measured:
 | Configuration | Throughput | Time / generated token |
 |---|---:|---:|
 | Default (bounded pool, env unset) | **23.46 tok/s** | **42.624 ms** |
-| `ONNX_GENAI_CPU_DECODE_THREADS=0` (global pool) | 18.60 tok/s | 53.763 ms |
-| `ONNX_GENAI_CPU_DECODE_THREADS=8` | 22.59 tok/s | 44.259 ms |
+| `NXRT_CPU_DECODE_THREADS=0` (global pool) | 18.60 tok/s | 53.763 ms |
+| `NXRT_CPU_DECODE_THREADS=8` | 22.59 tok/s | 44.259 ms |
 
 The new default improved measured throughput by **26.1%** over the explicit
 global-pool opt-out. All configurations generated identical token IDs and

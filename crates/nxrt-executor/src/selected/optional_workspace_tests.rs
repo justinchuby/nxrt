@@ -324,7 +324,7 @@ fn real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls(
             .args(["--exact", &name, "--nocapture", "--test-threads=1"])
             .env("NXRT_SESSION_DENSE_OPTIONAL_CHILD", "1")
             .env("NXRT_CPU_GEMM_BACKEND", "simd")
-            .env("ONNX_GENAI_CPU_DECODE_THREADS", "1")
+            .env("NXRT_CPU_DECODE_THREADS", "1")
             .output()
             .unwrap();
         assert!(

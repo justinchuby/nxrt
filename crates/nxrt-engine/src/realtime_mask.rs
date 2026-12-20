@@ -3,8 +3,8 @@
 use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray};
 use anyhow::Context as _;
 use nxrt_model_io::DataType;
+use nxrt_model_io::MemoryPlacement;
 use nxrt_model_io::Value;
-use nxrt_ort::MemoryInfo;
 use std::{ops::Deref, sync::Arc};
 
 pub(super) struct RealtimeMask {
@@ -40,7 +40,7 @@ impl RealtimeMask {
         let length = bytes.len();
         let shape = [i64::try_from(length).context("realtime mask exceeds int64 tensor shape")?];
         let pointer = bytes.as_mut_slice().as_mut_ptr().cast::<std::ffi::c_void>();
-        let memory = MemoryInfo::cpu()?;
+        let memory = MemoryPlacement::cpu();
         // SAFETY: this exact u8 allocation contains one explicitly serialized
         // 0/1 Bool byte per entry. Box owns the ProcessorArray itself, not a
         // separate accounting token; it retains the buffer/provider/grants

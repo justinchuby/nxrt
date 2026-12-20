@@ -1,6 +1,7 @@
 import unittest
 from pathlib import Path
 
+from verify_documented_env_vars import historical_setting
 from verify_env_var_registry import collect_reads, manifest_keys, registry_errors
 
 
@@ -110,6 +111,30 @@ if "NXRT_MEMBER" in os.environ:
 
 
 class RegistryTests(unittest.TestCase):
+    def test_reports_preserve_measurements_without_enabling_stale_guides(self):
+        report = Path("benchmarks/2026-08-01-decode.md")
+        current = Path("benchmarks/README.md")
+        readers = {"NXRT_TRACE": {"crates/nxrt-tracer/src/lib.rs"}}
+        self.assertTrue(historical_setting("ONNX_GENAI_TRACE", report, readers))
+        self.assertFalse(historical_setting("NXRT_EXEC_PHASE_PROFILE", report, readers))
+        readers["NXRT_PROFILE"] = {"crates/nxrt-tracer/src/profile.rs"}
+        self.assertTrue(historical_setting("NXRT_EXEC_PHASE_PROFILE", report, readers))
+        self.assertFalse(historical_setting("NXRT_EXEC_PHASE_PROFILE", current, readers))
+        self.assertFalse(historical_setting("NXRT_PROFILE_OPS", current, readers))
+        self.assertFalse(historical_setting("ONNX_GENAI_TRACE", current, readers))
+        self.assertFalse(historical_setting("ONNX_GENAI_UNKNOWN", report, readers))
+        self.assertTrue(historical_setting("ONNX_GENAI_CPU_MM_INT4_GEBP", report, readers))
+        self.assertFalse(historical_setting("ONNX_GENAI_CPU_MM_INT4_GEBP", current, readers))
+
+    def test_rename_keeps_legacy_owner_and_rejects_retired_readers(self):
+        old = ("ONNX_GENAI_TRACE", "nxrt-tracer", "runtime")
+        new = ("NXRT_TRACE", "nxrt-tracer", "runtime")
+        moved = ("NXRT_TRACE", "nxrt-other", "runtime")
+        source = {"crates/nxrt-tracer/src/lib.rs:1"}
+        self.assertEqual(registry_errors({new: source}, {new}, set(), {old}), [])
+        self.assertIn("new legacy entry", registry_errors({moved: source}, {moved}, set(), {old})[0])
+        self.assertIn("retired prefix", registry_errors({old: source}, set(), {old})[0])
+
     def test_unknown_stale_and_wrong_scope_are_reported_with_evidence(self):
         reads = {
             ("NXRT_NEW", "nxrt-a", "runtime"): {"crates/nxrt-a/src/lib.rs:3"},

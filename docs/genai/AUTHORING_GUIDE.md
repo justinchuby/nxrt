@@ -285,9 +285,185 @@ owned by each window, including the final partial window, before `emit` with
 `mode: append`. Append concatenates the declared samples; it does not infer a
 hop size or remove overlap.
 
-See the 26 config-only examples in the [workflow catalogue](../../examples/inference_metadata/catalogue/README.md).
+The [workflow catalogue](../../examples/inference_metadata/catalogue/README.md)
+includes both a [streaming audio design](../../examples/inference_metadata/catalogue/26-ace-music-v1-flash.yaml)
+and an [exported caption-to-audio workflow](../../examples/inference_metadata/catalogue/27-ace-music-v1-flash-caption-to-audio.yaml)
+with graph-owned sampling and buffered WAV delivery.
 They illustrate declarations; execution evidence is tracked
 [separately](../../examples/inference_metadata/evidence/README.md).
+
+---
+
+### Sharing graphs and weights between execution modes
+
+A package can expose several entry points over a single set of ONNX files.
+Select a variant at load time with `EngineConfig::package_variant`. A manifest
+can point each variant at the same directory and give it a different
+`executor_info.nxrt.inference_metadata`. The first matching variant is the
+default. Keep the default first when serializing the manifest.
+
+The [ACE-Music exporter](../../scripts/ace_music_generation.py) writes these
+variants into one directory with one tokenizer and one copy of each graph and
+external weight file.
+
+| Variant | Input | Output | Graphs loaded |
+| --- | --- | --- | --- |
+| `generate` (default) | Caption and frame count | Token IDs and stereo PCM for WAV encoding | LM, sampler and renderer |
+| `codes` | Caption and frame count | Token IDs and a zero-based int64 `music_codes` row of shape `[1, frames]` | LM, sampler and row packing |
+| `continue_codes` | Caption, planned frame count, session ID and turn budget | Committed `music_codes` of shape `[1, generated]` | LM, sampler and cursor helpers |
+| `render` | Caption and `music_codes` | Stereo PCM for WAV encoding | Row unpacking and renderer |
+| `stream` | Caption and frame count | Token IDs and raw float PCM chunks | Same learned graphs with shorter overlapping windows |
+
+Music codes are generated inside the workflow. The condition graph supplies
+the seeded random draws and initial noise for the requested length. The
+sampling graph consumes LM logits and recent codes at each step. Its output
+feeds the next LM invocation. The seed and the solver schedule are export
+settings. Durations vary per request within the exported position budget.
+
+To branch a score, load the standalone `continue_codes` variant. Set
+`total_frames` once for the whole song and supply the same value and
+caption on each turn. The prompt includes the duration. Each turn advances
+by up to `max_new_tokens` frames and returns the entire committed prefix.
+Stop when the row reaches the planned length.
+
+```rust
+let turn = |session: &str, budget: usize, offset: i64| -> anyhow::Result<_> {
+    let mut req = GenerateRequest::new(GeneratePrompt::Text("Warm piano trio".into()));
+    req.options.max_new_tokens = budget;
+    Ok(PipelineGenerateRequest::new(req)
+        .with_session_id(session)
+        .with_input("total_frames", Value::from_slice_i64(&[32], &[1])?)
+        .with_input("draw_offset", Value::from_slice_i64(&[offset], &[1])?))
+};
+engine.run_generation_outputs(turn("take", 12, 0)?)?;
+let prefix = engine.checkpoint_workflow_session("take")?;
+let original = engine.run_generation_outputs(turn("take", 20, 0)?)?;
+engine.restore_workflow_session_checkpoint("alternate", &prefix)?;
+let alternate = engine.run_generation_outputs(turn("alternate", 20, 7)?)?;
+```
+
+The optional `draw_offset` rotates the exported random draws for this turn.
+It defaults to zero. Reuse the offset on later turns to keep that rotation.
+Checkpoints include the next token, cursor, score and hybrid LM state.
+Restore on the same engine. The caller owns checkpoint lifetime and lookup.
+This workflow caches music codes and LM state only. Render a completed row
+separately to obtain audio.
+
+For other workflows, list fixed input keys in `manifest.session_input_cells`.
+Each entry names a semantic session cell with a workflow input as its
+initializer and the same input as its next value in one top-level loop.
+The engine compares dtype, shape and bytes before resuming. Use small,
+host-readable keys. Keep mutable controls outside this set.
+
+For a single render, keep all stages in one workflow. For repeated renders,
+move the `music_codes` tensor from `PipelineOutputs::into_tensors()` into
+`PipelineGenerateRequest::with_input` on the `render` variant. The row
+shape determines the duration. Use the original caption and matching package
+to reproduce the original conditioning. Releasing the code generator first
+can reduce peak memory. A named additional workflow is useful when the same
+live engine should own both entry points.
+
+Disk sharing does not guarantee that independent engines share compiled
+programs, packed weights or device buffers. Within one engine, reuse a single
+component declaration across steps and named workflows. When graph topology
+must change, reference the same external tensor byte ranges from both ONNX
+files using `external_data` location, offset and length. Share only identical
+dtype, layout and contents. Keep references inside the package. Separate
+per-request KV, recurrent state, noise, cursor and output buffers.
+
+The root manifest can list `resident_programs` by name. Each such program
+borrows the worker's original Native component sessions during its turn.
+The named `streaming_program` also borrows those sessions and must accept the
+same inputs as the root. Use this only with invocation-local state and no
+external effects. The worker serializes these entry points. Applications
+opening separate engines or worker processes still get independent sessions.
+
+The exporter includes `codes`, `render` and `render_audio` as resident
+programs. Use `Engine::run_named_generation_outputs` with text captions.
+The standalone variants still support loading just the components needed
+for one task. The following example keeps the music codes in caller-owned
+memory and renders them twice on the same worker.
+
+```rust
+use nxrt_engine::{Engine, GeneratePrompt, GenerateRequest, PipelineGenerateRequest};
+use nxrt_model_io::Value;
+
+fn replay(engine: &mut Engine, caption: &str, frames: usize) -> anyhow::Result<()> {
+    let request = || {
+        let mut req = GenerateRequest::new(GeneratePrompt::Text(caption.into()));
+        req.options.max_new_tokens = frames;
+        PipelineGenerateRequest::new(req)
+    };
+    let codes = engine.run_named_generation_outputs("codes", request())?
+        .into_tensors().remove("music_codes").expect("exported code row");
+    let shared = Value::into_alias_with_shape(codes, &[1, frames as i64])?;
+    for _ in 0..2 {
+        let row = shared.try_alias_clone().expect("shared storage")?;
+        let audio = engine.run_named_generation_outputs(
+            "render", request().with_input("music_codes", row),
+        )?;
+        // Consume audio["audio"] before the next render.
+        assert_eq!(audio["audio"].shape()[2], frames as i64 * 1920);
+    }
+    Ok(())
+}
+```
+
+This reuses the complete score. It skips the LM and reruns the renderer.
+The row does not include recurrent state for continuing the LM. Preserve
+the caption, package revision, duration and generation settings with the
+row when reproducing a previous request. Use `run_named_pipeline_outputs`
+for raw tensor inputs such as the conditioning tensors of `render_audio`.
+
+#### Streaming and batching
+
+Use `Engine::stream_pcm` to receive incremental output. The default package
+selects `stream_audio` for PCM streaming and keeps buffered WAV generation on
+the root. Each graph chunk reserves transport capacity before commit. A later
+failure can end the body early. Streaming PCM cannot use the offline WAV
+encoder's whole-song peak measurement. Shortening the denoiser context can
+change the music even with identical codes, seed and solver schedule.
+
+Use one model ID with `nxrt-server --models-config` for both delivery modes.
+
+```json
+{"models":[{"id":"ace","path":"/models/ACE-Music.nxpackage","package_variant":"generate"}]}
+```
+
+```sh
+curl --fail http://127.0.0.1:8080/v1/audio/speech --json '{"model":"ace","input":"Warm piano trio","max_output_units":225,"response_format":"wav"}' -o song.wav
+curl --fail --no-buffer http://127.0.0.1:8080/v1/audio/speech --json '{"model":"ace","input":"Warm piano trio","max_output_units":225,"response_format":"pcm","stream":true}' -o song.pcm
+```
+
+Here 225 units produce nine seconds. The OpenAI speech endpoint sends
+interleaved signed little-endian PCM16 at 48 kHz in stereo for this export.
+Read sample counts from the byte stream. HTTP chunk boundaries may change in
+transit.
+
+The workflow manifest's `window_edges` describes the final sequence of
+counted loops. The source loop commits one row per iteration into a tensor
+with the requested total extent along axis zero. Each edge names a carried
+`cell` of its producer, plus immutable setup `inputs` for its consumer.
+Consumer iteration i may read through the exclusive end
+`min(total, first + i * stride)`. The consumer promises to leave all but
+`hold_back` rows of that prefix unchanged in its output, releasing the
+entire tail at the last iteration. Consumers must respect their declared
+read ranges. Use disjoint graph components and a single unconditional
+terminal append. One bounded channel per edge transfers stable deltas.
+The Native worker publishes in order and returns every session to its owner.
+
+With the default decoder the first denoising window needs 144 codes. It
+retains the last 16 rows and releases 128 rows for decoding. Later windows
+advance by 96 rows. The first trimmed chunk contains 112 frames (4.48 s).
+The decoder aligns its last window to the end of the song, including when
+the source is shorter than a full window.
+
+For throughput, queue independent requests by stage and compatible shape.
+The current export is single-row. Concurrent workers can reuse stored codes,
+but true tensor batching requires batch-aware graphs and explicit per-row
+lengths, masks, state ownership and output trimming. A manifest label alone
+cannot make a single-row graph accept a batch. If the tensor layouts stay
+identical, a batch-capable graph can reference the same weight shards.
 
 ---
 
@@ -300,13 +476,175 @@ model-family heuristics. Supported `proposal_execution` shapes:
 | --- | --- |
 | `block` | Independent draft model or self-speculative parallel block |
 | `chained` | Autoregressive drafter / EAGLE-3 (with `recurrent` or `folded_carry_output` + `token_embedding`) |
-| `mtp` | Multi-Token Prediction heads (`bsh` / `bshc`, `weights`, `ProposalLocal` / `AcceptedPrefix` state) |
-| `dflash_flat_block` | DFlash parallel block diffusion drafter (`version: "1"` / `"2"`) |
+| `recurrent_head` | Multi-Token Prediction heads (`bsh` / `bshc`, `weights`, `ProposalLocal` / `AcceptedPrefix` state) |
+| `masked_block` | Parallel masked proposals such as DFlash. Native executes version `"1"` and rejects version `"2"` at admission. |
 | `candidate_tree` | Branching tree speculation (Medusa / EAGLE-2 / Sequoia via parent pointers or ancestor mask) |
 
 Always list every state cell that must roll back together in `rollback_state`
 and link coupled hybrid groups (e.g., attention KV + SSM + causal conv) via
 `capabilities.cascade`.
+
+### Choosing a proposal shape
+
+Each example below is the complete top-level `speculative` section from
+a linked metadata file. Keep the matching workflow, component ports,
+initializers and state cells in the same package. The model names in
+the headings help authors choose a shape. Only the declared structure
+determines how a reader interprets it.
+
+#### MTP
+
+The target decoder emits `hidden_states.0`. The runtime feeds that value
+to the head's `hidden_states` port and looks up the current token's embedding
+for `inputs_embeds`. The head returns `mtp_hidden`. The declared decoder
+LM head projects it to token scores. Here the hidden width is 16 and the
+head's private state expires after each proposal. The two decoder KV cells
+must still roll back together on rejection.
+
+[Full MTP metadata](../../tests/fixtures/tiny-mtp-full/inference_metadata.yaml)
+
+```yaml
+speculative:
+  identity: onnx-genai.speculative
+  version: '1'
+  proposer: mtp
+  target: decoder
+  proposal_execution:
+    kind: recurrent_head
+    target_hidden: {component: decoder, output: hidden_states.0}
+    target_hidden_input: hidden_states
+    token_embedding_input: inputs_embeds
+    hidden_output: mtp_hidden
+    hidden_layout: bsh
+    hidden_size: 16
+    hc_mult: 1
+    weights:
+      embedding: {component: decoder, initializer: transformer.wte.weight}
+      lm_head: {component: decoder, initializer: lm_head.weight_t}
+    state: {kind: proposal_local}
+  target_port_bindings: {tokens: input_ids, scores: logits}
+  shared_state: []
+  shared_weights:
+  - {component: decoder, initializer: transformer.wte.weight}
+  - {component: decoder, initializer: lm_head.weight_t}
+  vocabulary: {kind: identical}
+  max_proposal_width: 8
+  distribution_preserving: false
+  verification:
+    target_output: {component: decoder, output: logits}
+    accepted_path: {kind: runtime, binding: accepted_prefix}
+  rollback_state: [decoder_kv.0000, decoder_kv.0001]
+```
+
+#### EAGLE-3
+
+Use `chained` when one draft invocation produces one distribution.
+In this Qwen3 example the proposer consumes the token embedding on
+`inputs_embeds` and the prepared target features on `fused_hidden`.
+The two recurrence bindings feed `next_hidden` and `present_key_values`
+back into the next draft step. A draft token index maps to a target token
+through `draft_to_target.i64`. Rejection restores both recurrent cells
+and the target cache.
+
+The binding `target_hidden_context` names the receiving port. It does
+not select or concatenate target layers. For a three-tap EAGLE-3 export,
+Mobius must resolve the three target outputs in the order expected by
+the head and supply the fused features. Declare separate recurrence
+entries if the export exposes separate K and V ports. This example shows
+the metadata contract with a combined cache port, not a runnable GGUF sidecar.
+
+[Full EAGLE-3 metadata](../../examples/inference_metadata/catalogue/22-qwen3-chained-speculative-decoding.yaml)
+
+```yaml
+speculative:
+  identity: onnx-genai.speculative
+  version: '1'
+  proposer: proposer
+  target: verifier
+  proposal_execution:
+    kind: chained
+    token_embedding_input: inputs_embeds
+    logits_output: draft_logits
+    recurrent:
+    - {state: draft_cache, input: past_key_values, output: present_key_values}
+    - {state: recycled_hidden, input: recycled_hidden, output: next_hidden}
+  port_bindings:
+    target_hidden_context: fused_hidden
+  shared_weights: [{component: verifier, initializer: target_embedding.f32}]
+  vocabulary: {kind: mapped, artifact: draft_to_target.i64}
+  max_proposal_width: 6
+  distribution_preserving: true
+  verification:
+    target_output: {component: verifier, output: logits}
+    accepted_path: {kind: runtime, binding: accepted_prefix}
+  rollback_state: [target_cache, draft_cache, recycled_hidden]
+```
+
+#### DFlash
+
+A single draft invocation predicts all masked positions in parallel.
+Concatenate the five target taps in the listed order along axis 2. Position
+0 holds the anchor and positions 1 through 7 hold the candidate block.
+The target verifies candidates with `logits`. After partial acceptance,
+select the matching recurrent snapshot along axis 1 and keep only the
+accepted history in each sequence cell. The draft history belongs to
+the proposer and still participates in rollback.
+
+[Full DFlash metadata](../../crates/nxrt-engine/tests/fixtures/dflash-session-version/inference_metadata.yaml)
+
+```yaml
+speculative:
+  identity: onnx-genai.speculative
+  version: "1"
+  proposer: proposer_component
+  target: target_component
+  proposal_execution:
+    kind: masked_block
+    version: "1"
+    conditioning:
+      sources:
+        - { component: target_component, output: tap_5 }
+        - { component: target_component, output: tap_19 }
+        - { component: target_component, output: tap_33 }
+        - { component: target_component, output: tap_47 }
+        - { component: target_component, output: tap_61 }
+      proposer_input: target_features
+      combination: { kind: concatenate, axis: 2 }
+    block:
+      noise_embeddings_input: noise_embeddings
+      masked_positions_input: masked_positions
+      position_ids_input: position_ids
+      attention_mask_input: attention_mask
+      anchor_position: 0
+      first_candidate_position: 1
+      mask_token_id: 0
+    outputs:
+      candidate_tokens: candidate_tokens
+      verifier_logits: { component: target_component, output: logits }
+    shared_weights:
+      input_embedding: { component: target_component, table: token_embedding }
+      output_projection:
+        component: target_component
+        initializer: lm_head
+        proposer_input: output_projection
+        layout: hidden_vocabulary
+    accepted_prefix_state:
+      recurrent: { kind: prefix_snapshots, source: { component: target_component, output: recurrent_prefixes }, axis: 1 }
+      token_history: { kind: sequence, source: { component: target_component, output: token_history_out } }
+      draft_history: { kind: sequence, source: { component: proposer_component, output: draft_history_out } }
+    draft_private_state: [draft_history]
+    structure: { kind: base }
+  shared_weights:
+    - { component: target_component, initializer: token_embedding }
+    - { component: target_component, initializer: lm_head }
+  vocabulary: { kind: identical }
+  max_proposal_width: 7
+  distribution_preserving: true
+  verification:
+    target_output: { component: target_component, output: logits }
+    accepted_path: { kind: runtime, binding: accepted_prefix }
+  rollback_state: [recurrent, token_history, draft_history]
+```
 
 ### Supporting Continuous Batching & Speculative Decoding ON/OFF in One Package
 

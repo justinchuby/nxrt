@@ -290,7 +290,7 @@ fn fused_matmul_bias_matches_matmul_then_bias() {
 )]
 #[test]
 fn private_gemm_epilogues_match_contrib_dispatch_bit_for_bit() {
-    const ENABLE: &str = "ONNX_GENAI_CUDA_ENABLE_FUSED_GEMM_FUSION";
+    const ENABLE: &str = "NXRT_CUDA_ENABLE_FUSED_GEMM_FUSION";
     if std::env::var(ENABLE).ok().as_deref() != Some("1") {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([

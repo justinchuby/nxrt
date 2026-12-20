@@ -542,8 +542,7 @@ async fn native_audio_http_executes_with_missing_ort_in_fresh_process() {
                     "--test-threads=1",
                 ])
                 .env(CHILD, "1")
-                .env("ONNX_GENAI_ORT_LIB", missing)
-                .env_remove("ONNX_GENAI_ORT_LIB_DIR")
+                .env("NXRT_ORT_LIB", missing)
                 .env_remove("NXRT_ORT_LIB_DIR")
                 .stdout(std::fs::File::create(&stdout).unwrap())
                 .stderr(std::fs::File::create(&stderr).unwrap());
@@ -577,7 +576,7 @@ async fn native_audio_http_executes_with_missing_ort_in_fresh_process() {
     }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
-    let invalid = std::env::var_os("ONNX_GENAI_ORT_LIB").unwrap();
+    let invalid = std::env::var_os("NXRT_ORT_LIB").unwrap();
     assert!(!std::path::Path::new(&invalid).exists());
     let router = app(AppState::load_with_config(
         &root,

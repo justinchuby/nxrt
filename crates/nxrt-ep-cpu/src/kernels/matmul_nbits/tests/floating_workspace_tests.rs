@@ -834,9 +834,9 @@ fn optional_nn_uses_only_the_current_offer_after_nt_admission_refusal() {
             .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
             .env(CHILD, "1")
             .env("NXRT_CPU_GEMM_BACKEND", "simd")
-            .env("ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL", "1")
-            .env("ONNX_GENAI_CPU_DECODE_THREADS", "1")
-            .env("ONNX_GENAI_CPU_DECODE_AFFINITY", "off")
+            .env("NXRT_CPU_DECODE_PERSISTENT_POOL", "1")
+            .env("NXRT_CPU_DECODE_THREADS", "1")
+            .env("NXRT_CPU_DECODE_AFFINITY", "off")
             .env("RAYON_NUM_THREADS", "1")
             .output()
             .unwrap();

@@ -183,7 +183,7 @@ fn private_block_descriptors_keep_packed_bytes_out_of_float_slots() {
 /// win. Prefill (`m > 1`) is unaffected either way: it splits the shards into
 /// row blocks, so the shard count is not a thread ceiling there.
 ///
-/// Setting `ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL` explicitly still wins, so a
+/// Setting `NXRT_CPU_DECODE_PERSISTENT_POOL` explicitly still wins, so a
 /// host that wants the pool can ask for it.
 ///
 /// This flips a default for the whole linked copy of `nxrt-ep-cpu`.
@@ -276,12 +276,12 @@ const _: nxrt_ep_api::abi::extensions::QueryEpExtensionsV1 = nxrt_ep_query_exten
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn CreateEpFactories(
     _registration_name: *const ::std::ffi::c_char,
-    api_base: *const nxrt_ep_plugin::nxrt_ort_sys::OrtApiBase,
-    _logger: *const nxrt_ep_plugin::nxrt_ort_sys::OrtLogger,
-    out_factories: *mut *mut nxrt_ep_plugin::nxrt_ort_sys::OrtEpFactory,
+    api_base: *const nxrt_ep_plugin::nxrt_api::OrtApiBase,
+    _logger: *const nxrt_ep_plugin::nxrt_api::OrtLogger,
+    out_factories: *mut *mut nxrt_ep_plugin::nxrt_api::OrtEpFactory,
     max_factories: usize,
     out_num: *mut usize,
-) -> *mut nxrt_ep_plugin::nxrt_ort_sys::OrtStatus {
+) -> *mut nxrt_ep_plugin::nxrt_api::OrtStatus {
     let out_factories_raw = out_factories;
     let out_num_raw = out_num;
     let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
@@ -313,7 +313,7 @@ pub unsafe extern "C" fn CreateEpFactories(
                 } else if let Some(create_status) = unsafe { (*api).CreateStatus } {
                     unsafe {
                         create_status(
-                            nxrt_ep_plugin::nxrt_ort_sys::ORT_INVALID_ARGUMENT,
+                            nxrt_ep_plugin::nxrt_api::ORT_INVALID_ARGUMENT,
                             message.as_ptr(),
                         )
                     }
@@ -406,8 +406,8 @@ pub unsafe extern "C" fn CreateEpFactories(
 /// If that macro arm changes, this must change in lockstep.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ReleaseEpFactory(
-    factory: *mut nxrt_ep_plugin::nxrt_ort_sys::OrtEpFactory,
-) -> *mut nxrt_ep_plugin::nxrt_ort_sys::OrtStatus {
+    factory: *mut nxrt_ep_plugin::nxrt_api::OrtEpFactory,
+) -> *mut nxrt_ep_plugin::nxrt_api::OrtStatus {
     let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
         // SAFETY: caller guarantees the pointer was returned by
         // CreateEpFactories from this library.
@@ -593,8 +593,8 @@ mod tests {
 
     #[test]
     fn hosted_causal_conv_factory_advertises_only_legacy_schemas() {
+        use nxrt_api as ort;
         use nxrt_ep_plugin::factory::ExportedFactory;
-        use nxrt_ort_sys as ort;
         use std::ptr;
 
         let host = match nxrt_ort_testkit::ort_test_process() {

@@ -22548,14 +22548,6 @@ fn strict_ml_label_encoder_packs_int16_keys_and_values() -> anyhow::Result<()> {
 }
 
 #[test]
-#[ignore = "requires built Drift plugin and native backend libraries"]
-fn strict_scalar_shape_replay() -> anyhow::Result<()> {
-    let build = strict_test_builder()?;
-    check_range(&build)?;
-    check_float_range(build)
-}
-
-#[test]
 #[ignore = "requires a Drift backend with subgroup support and built plugin libraries"]
 fn strict_symbolic_transposed_rhs_matmul() -> anyhow::Result<()> {
     let mut graph = Graph::new();

@@ -2,7 +2,7 @@
 //!
 //! # Why this exists
 //!
-//! `ONNX_GENAI_CPU_DECODE_THREADS=N` confines the whole process to N CPUs. A
+//! `NXRT_CPU_DECODE_THREADS=N` confines the whole process to N CPUs. A
 //! decode dispatch is a **barrier**, so a single unrelated thread landing on one
 //! of those N CPUs does not cost `1/N` of the dispatch -- it costs the *whole*
 //! dispatch, because every other worker finishes and idles waiting for the

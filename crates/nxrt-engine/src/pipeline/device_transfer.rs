@@ -122,89 +122,6 @@ pub unsafe fn copy_cuda(destination: &Value, source: &Value, device_id: i32) -> 
     }
 }
 
-/// # Safety
-/// Both values must be CUDA-accessible, and remain alive and ordered until
-/// the workflow's completion fence.
-unsafe fn enqueue_cuda_copy(destination: &Value, source: &Value, device_id: i32) -> Result<()> {
-    check_copy_geometry(destination, source, "asynchronous CUDA tensor copy")?;
-    if destination.is_host_resident()? || source.is_host_resident()? {
-        return Err(ModelIoError::InvalidArgument(
-            "asynchronous CUDA tensor copy requires device-resident tensors".into(),
-        ));
-    }
-    check_cuda_value(destination, device_id)?;
-    check_cuda_value(source, device_id)?;
-    #[cfg(feature = "cuda-workflow")]
-    {
-        let bytes = copy_bytes(destination)?;
-        if bytes == 0 {
-            return Ok(());
-        }
-        let dst = destination.data_ptr_addr()?;
-        let src = source.data_ptr_addr()?;
-        if !has_distinct_cuda_ranges(dst, src, bytes)? {
-            return Ok(());
-        }
-        let _guard = cudart::DeviceGuard::set(device_id).map_err(cuda_error)?;
-        // SAFETY: caller lifetime and stream ordering, with validated extents.
-        unsafe { cudart::memcpy_device_to_device_async(dst, src, bytes) }.map_err(cuda_error)
-    }
-    #[cfg(not(feature = "cuda-workflow"))]
-    {
-        let _ = device_id;
-        Err(ModelIoError::InvalidArgument(
-            "asynchronous CUDA copy requires the cuda-workflow feature".into(),
-        ))
-    }
-}
-
-/// Run a set of retained transfers and synchronize once, even if a later
-/// transfer fails. No destination is published before this returns.
-///
-/// # Safety
-/// The caller must order the last producer before this batch and retain the
-/// borrowed bindings across it.
-pub(super) unsafe fn copy_cuda_batch<'a>(
-    pairs: impl IntoIterator<Item = (&'a Value, &'a Value)>,
-    device_id: i32,
-    enqueue: bool,
-) -> anyhow::Result<()> {
-    let mut pairs = pairs.into_iter().peekable();
-    if pairs.peek().is_none() {
-        return Ok(());
-    }
-    #[cfg(feature = "cuda-workflow")]
-    let _guard = cudart::DeviceGuard::set(device_id)?;
-    let result = pairs.try_for_each(|(destination, source)| {
-        // SAFETY: the pair list borrows both bindings through completion.
-        unsafe {
-            if enqueue && !source.is_host_resident()? {
-                enqueue_cuda_copy(destination, source, device_id)
-            } else {
-                copy_cuda(destination, source, device_id)
-            }
-        }
-    });
-    #[cfg(feature = "cuda-workflow")]
-    let completion = || cudart::synchronize_default_stream().map_err(anyhow::Error::from);
-    #[cfg(not(feature = "cuda-workflow"))]
-    let completion = || Ok(());
-    complete_cuda_copy_batch(result, completion)
-}
-
-fn complete_cuda_copy_batch(
-    result: Result<()>,
-    completion: impl FnOnce() -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    match (result, completion()) {
-        (Ok(()), completion) => completion,
-        (Err(copy_error), Ok(())) => Err(copy_error.into()),
-        (Err(copy_error), Err(fence_error)) => Err(anyhow::anyhow!(
-            "CUDA transfer batch failed: {copy_error}; CUDA completion also failed: {fence_error:#}"
-        )),
-    }
-}
-
 /// Materialize a workflow value into a newly allocated Host tensor.
 ///
 /// # Safety
@@ -337,21 +254,5 @@ mod tests {
         assert!(has_distinct_cuda_ranges(80, 64, 16).unwrap());
         let error = has_distinct_cuda_ranges(64, 72, 16).unwrap_err();
         assert!(error.to_string().contains("buffers overlap"));
-    }
-
-    #[test]
-    fn workflow_copy_batch_fences_even_if_a_later_copy_fails() {
-        let mut fenced = false;
-        let err = complete_cuda_copy_batch(
-            Err(ModelIoError::InvalidArgument("second copy failed".into())),
-            || {
-                fenced = true;
-                anyhow::bail!("completion failed");
-            },
-        )
-        .unwrap_err();
-        assert!(fenced);
-        assert!(err.to_string().contains("second copy failed"));
-        assert!(err.to_string().contains("completion failed"));
     }
 }

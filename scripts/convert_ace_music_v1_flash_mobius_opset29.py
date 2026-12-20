@@ -4,13 +4,13 @@
 Builds all real components from the downloaded Hugging Face checkpoint:
   - lm_prelude.onnx           (Qwen3.5 layers 0..8 + embed + orthoinj write & init_state)
   - lm_recurrent_block.onnx   (orthoinj boundary + shared Qwen3.5 layers 8..16, invoked 2x/token)
-  - lm_coda.onnx              (Qwen3.5 layers 16..24 + OffsetRMSNorm + tied lm_head)
+  - lm_coda.onnx              (Qwen3.5 layers 16..24 + OffsetRMSNorm + tied music-code projection)
   - prompt_encoder.onnx       (24-layer causal Qwen3.5-1024 text tower)
   - lyrics_encoder.onnx       (24-layer causal Qwen3.5-1024 lyrics tower)
   - dit_prepare.onnx          (ODE-invariant projections, embeddings, silence tail)
   - dit_step.onnx             (FlowText2Music + 24-layer bidirectional Qwen3.5-2048 + layers 18..23 refiner)
   - audio_decoder.onnx        (EAR-VAE2 SpecDecoder + exact 4096-pt centered Hann iSTFT -> 48kHz stereo PCM)
-  - inference_metadata.yaml   (token workflow and a named windowed audio workflow)
+  - inference_metadata.yaml   (default caption-to-audio workflow and named audio renderer)
 
 All models use pure standard ONNX domain "" at IR 14 / opset 29 (including standard
 opset-29 LinearAttention, CausalConvWithState, Attention, RotaryEmbedding, RMSNormalization).
@@ -49,9 +49,9 @@ from mobius.components._rotary_embedding import (  # noqa: E402
 from mobius.models.qwen35 import Qwen35DecoderLayer
 
 if __package__:
-    from . import ace_music_audio_workflow
+    from . import ace_music_generation
 else:
-    import ace_music_audio_workflow
+    import ace_music_generation
 
 OPSET = 29
 IR_VERSION = 14
@@ -947,6 +947,7 @@ def _build_lm_stage(
     ortho_eps: float,
     out_path: Path,
     *,
+    music_ids: slice,
     stage: str,  # "prelude" | "recurrent" | "coda"
     max_pos: int = 2048,
 ) -> Path:
@@ -1067,7 +1068,7 @@ def _build_lm_stage(
 
             # Match upstream seed-42 initial_state table: randn(24576, 2048, seed=42) / sqrt(2048)
             gen = torch.Generator(device="cpu").manual_seed(42)
-            full_init = torch.randn(24576, hidden_dim, generator=gen) / math.sqrt(hidden_dim)
+            full_init = torch.randn(ace_music_generation.INITIAL_STATE_ROWS, hidden_dim, generator=gen) / math.sqrt(hidden_dim)
             init_tbl = init_f32("loop.initial_state", full_init[:max_pos].contiguous())
             init_state = op.Gather(init_tbl, pos_ids, axis=0)
             init_state.name = "init_state"
@@ -1079,7 +1080,7 @@ def _build_lm_stage(
             h.type = ir.TensorType(ir.DataType.FLOAT)
             h.shape = ir.Shape(["batch", "sequence", hidden_dim])
             primary_outputs = [h]
-        else:  # coda: norm + slice last token + tied lm_head
+        else:  # coda: norm + slice last token + tied music-code projection
             final_norm = OffsetRMSNorm(hidden_dim, eps=arch.rms_norm_eps)
             _bind_module_weights(final_norm, lm_tensors, prefix="model.language_model.norm.")
             _register_module_params(gb, final_norm)
@@ -1092,12 +1093,12 @@ def _build_lm_stage(
             h_norm = final_norm(op, h_last)
             lm_head_t = init_f32(
                 "lm_head.weight_T",
-                lm_tensors["model.language_model.embed_tokens.weight"].to(torch.float32).T.contiguous(),
+                lm_tensors["model.language_model.embed_tokens.weight"][music_ids].to(torch.float32).T.contiguous(),
             )
             logits = op.MatMul(h_norm, lm_head_t)
             logits.name = "logits"
             logits.type = ir.TensorType(ir.DataType.FLOAT)
-            logits.shape = ir.Shape(["batch", 1, arch.vocab_size])
+            logits.shape = ir.Shape(["batch", 1, music_ids.stop - music_ids.start])
             primary_outputs = [logits]
 
         model = _finish_model(gb, primary_outputs + present_outputs)
@@ -1106,9 +1107,14 @@ def _build_lm_stage(
     return out_path
 
 
-def export_lm(snapshot: Path, out_dir: Path, *, max_pos: int = 2048) -> None:
+def export_lm(snapshot: Path, out_dir: Path, *, max_pos: int = ace_music_generation.LM_POSITIONS) -> None:
     print("[4/5] Exporting Looped Qwen3.5-2B LM (prelude + shared recurrent_block + coda via mobius, opset 29)...")
+    from tokenizers import Tokenizer
+
     lm_dir = snapshot / "lm"
+    # The fixed-duration instrumental workflow can only select music codes.
+    # Restrict the tied output vocabulary before widening or transposing it.
+    music_ids = ace_music_generation.codebook(Tokenizer.from_file(str(lm_dir / "tokenizer.json")))
     raw_cfg = json.loads((lm_dir / "config.json").read_text())
     text_cfg = raw_cfg.get("text_config") or raw_cfg
     loop_cfg = json.loads((lm_dir / "loop" / "config.json").read_text())
@@ -1118,9 +1124,9 @@ def export_lm(snapshot: Path, out_dir: Path, *, max_pos: int = 2048) -> None:
     lm_tensors = map_safetensors(lm_dir / "model.safetensors")
     loop_tensors = map_safetensors(lm_dir / "loop" / "weights.safetensors")
 
-    _build_lm_stage("lm_prelude", arch, range(0, 8), lm_tensors, loop_tensors, ortho_eps, out_dir / "lm_prelude.onnx", stage="prelude", max_pos=max_pos)
-    _build_lm_stage("lm_recurrent_block", arch, range(8, 16), lm_tensors, loop_tensors, ortho_eps, out_dir / "lm_recurrent_block.onnx", stage="recurrent", max_pos=max_pos)
-    _build_lm_stage("lm_coda", arch, range(16, 24), lm_tensors, loop_tensors, ortho_eps, out_dir / "lm_coda.onnx", stage="coda", max_pos=max_pos)
+    _build_lm_stage("lm_prelude", arch, range(0, 8), lm_tensors, loop_tensors, ortho_eps, out_dir / "lm_prelude.onnx", music_ids=music_ids, stage="prelude", max_pos=max_pos)
+    _build_lm_stage("lm_recurrent_block", arch, range(8, 16), lm_tensors, loop_tensors, ortho_eps, out_dir / "lm_recurrent_block.onnx", music_ids=music_ids, stage="recurrent", max_pos=max_pos)
+    _build_lm_stage("lm_coda", arch, range(16, 24), lm_tensors, loop_tensors, ortho_eps, out_dir / "lm_coda.onnx", music_ids=music_ids, stage="coda", max_pos=max_pos)
     del lm_tensors, loop_tensors
     gc.collect()
 
@@ -1130,7 +1136,7 @@ def export_lm(snapshot: Path, out_dir: Path, *, max_pos: int = 2048) -> None:
 # ---------------------------------------------------------------------------
 
 
-def write_real_metadata(out_dir: Path) -> Path:
+def write_real_metadata(out_dir: Path, snapshot: Path, **plan) -> Path:
     print("[5/5] Writing inference_metadata.yaml (v1 self-contained contract)...")
     yaml_text = """schema_version: v1
 hardware_requirements:
@@ -1142,7 +1148,7 @@ pipeline:
   workflow:
     inputs:
       request.input_ids:
-        contract: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+        contract: { dtype: int64, shape: [batch, caption_length], batch_layout: { kind: request_aligned, axis: 0 } }
         role: { kind: runtime, version: "1.0", role: prompt_tokens }
         source: { kind: request }
       request.max_iterations:
@@ -1156,7 +1162,6 @@ pipeline:
         role: { kind: opaque }
         source: { kind: literal }
         required: false
-        default: 2048
       package.kv_empty_seed:
         contract: { dtype: float32, shape: [batch, 2, 0, 256], batch_layout: { kind: request_aligned, axis: 0 } }
         role: { kind: opaque }
@@ -1212,20 +1217,8 @@ pipeline:
           outputs:
             logits: { dtype: float32, shape: [batch, 1, 280845], batch_layout: { kind: request_aligned, axis: 0 } }
           roles: { logits: logits }
-      token_policy:
-        implementation: { kind: binding }
-        contract: { id: onnx-genai.token-policy, version: "1.0" }
-        ports:
-          inputs:
-            logits: { dtype: float32, shape: [batch, 1, 280845], batch_layout: { kind: request_aligned, axis: 0 } }
-          outputs:
-            token: { dtype: int64, shape: [batch, 1], batch_layout: { kind: request_aligned, axis: 0 } }
-            active: { dtype: bool, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
-            done: { dtype: bool, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
-            accepted_len: { dtype: int64, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
-          roles: { logits: logits }
     state:
-      sequence:      { contract: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }, scope: invocation, initializer: request.input_ids, recurrence: { kind: bounded, axis: 1, max: package.sequence_capacity } }
+      sequence:      { contract: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }, scope: invocation, initializer: prefix, recurrence: { kind: bounded, axis: 1, max: package.sequence_capacity } }
       active:        { contract: { dtype: bool,  shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }, scope: invocation, initializer: package.active, recurrence: { kind: invariant } }
       done:          { contract: { dtype: bool,  shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }, scope: invocation, initializer: package.done, recurrence: { kind: invariant } }
       accepted_len:  { contract: { dtype: int64, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }, scope: invocation, initializer: package.accepted_len, recurrence: { kind: invariant } }
@@ -1339,9 +1332,9 @@ pipeline:
       - kind: loop
         continue_when: active
         max_iterations: request.max_iterations
-        termination: generation_eos
         carried:
           - { cell: sequence, next: step.token }
+          - { cell: music_codes, next: sample.updated }
           - { cell: active, next: body.active }
           - { cell: done, next: body.done }
           - { cell: accepted_len, next: body.accepted_len }
@@ -1381,8 +1374,8 @@ pipeline:
             state_groups: [coda_kv, coda_ssm, coda_conv]
           - kind: invoke
             component: token_policy
-            inputs: { logits: step.logits }
-            outputs: { token: step.token, active: body.active, done: body.done, accepted_len: body.accepted_len }
+            inputs: { logits: step.logits, codes: music_codes, index: sample.index, draws: draws }
+            outputs: { updated: sample.updated, token: step.token, active: body.active, done: body.done, accepted_len: body.accepted_len }
           - kind: emit
             value: step.token
             when: active
@@ -1390,23 +1383,16 @@ pipeline:
             mode: append
 """
     p = out_dir / "inference_metadata.yaml"
-    p.write_text(ace_music_audio_workflow.add_audio_workflow(yaml_text), encoding="utf-8")
+    ace_music_generation.write_package(snapshot, out_dir, yaml_text, **plan)
     return p
 
 
-def convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None) -> None:
+def convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None, lm_positions: int = ace_music_generation.LM_POSITIONS, **plan) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     want = lambda k: (only is None) or (k in only)
 
     if want("decoder"):
         export_audio_decoder(snapshot, out_dir)
-        decoder = json.loads((snapshot / "decoder" / "config.json").read_text())
-        ace_music_audio_workflow.audio_helpers(
-            out_dir,
-            codec_chunk=decoder.get("chunk_frames", 128),
-            codec_overlap=decoder.get("chunk_overlap", 32),
-            samples_per_frame=decoder.get("samples_per_latent", 1920),
-        )
     if want("dit") or want("text"):
         dit_dir = snapshot / "dit"
         dit_cfg = json.loads((dit_dir / "config.json").read_text())
@@ -1421,9 +1407,9 @@ def convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None) 
         del dit_tensors
         gc.collect()
     if want("lm"):
-        export_lm(snapshot, out_dir)
+        export_lm(snapshot, out_dir, max_pos=lm_positions)
     if want("metadata"):
-        write_real_metadata(out_dir)
+        write_real_metadata(out_dir, snapshot, **plan)
 
 
 def main() -> None:
@@ -1436,8 +1422,18 @@ def main() -> None:
         choices=["decoder", "text", "dit", "lm", "metadata"],
         default=None,
     )
+    parser.add_argument("--bpm", type=int, default=104)
+    parser.add_argument("--key", default="C major")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--steps", type=int, default=16)
+    parser.add_argument("--lm-positions", type=int, default=ace_music_generation.LM_POSITIONS,
+                        help="Total prompt and music-code positions for the LM export (default 8192)")
     args = parser.parse_args()
-    convert_all(args.snapshot, args.output_dir, only=set(args.only) if args.only else None)
+    if not 1 <= args.lm_positions <= ace_music_generation.INITIAL_STATE_ROWS:
+        parser.error(f"--lm-positions must fit the initial-state table (1..{ace_music_generation.INITIAL_STATE_ROWS})")
+    if args.only and "lm" not in args.only and args.lm_positions != ace_music_generation.LM_POSITIONS:
+        parser.error("--lm-positions requires exporting the LM. Use --only lm metadata")
+    convert_all(args.snapshot, args.output_dir, only=set(args.only) if args.only else None, lm_positions=args.lm_positions, bpm=args.bpm, key=args.key, seed=args.seed, steps=args.steps)
     print(f"Done converting ACE-Music-V1-Flash to opset {OPSET} in {args.output_dir}")
 
 

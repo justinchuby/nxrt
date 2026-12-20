@@ -112,14 +112,9 @@ pub(super) fn supported(query_seq: usize, head_dim: usize) -> bool {
     query_seq == 1 && (1..=MAX_HEAD_DIM).contains(&head_dim)
 }
 
-/// Env toggle for the single-split direct-output fast path (shared by the f32
-/// and fp16 split-K decode kernels). When a decode step's on-device valid length
-/// selects a single split, the sole active CTA already owns the complete flash
-/// state, so it writes the normalized output directly and the merge pass skips
-/// that row — bit-identical to the two-step path, strictly less work. Set
-/// `ONNX_GENAI_CUDA_GQA_DIRECT_SINGLE_SPLIT=0` to force the original two-step
-/// path (A/B + rollback). The value is read once and cached; it is a scalar
-/// kernel argument fixed at graph-capture time.
+/// A single active CTA owns the complete state and can write the normalized
+/// output directly. The merge pass skips that row. The scalar kernel argument
+/// stays constant across graph capture and replay.
 pub(super) fn single_split_direct_flag() -> i32 {
     #[cfg(test)]
     {
@@ -128,31 +123,11 @@ pub(super) fn single_split_direct_flag() -> i32 {
             return override_value;
         }
     }
-    use std::sync::OnceLock;
-    static FLAG: OnceLock<i32> = OnceLock::new();
-    *FLAG.get_or_init(
-        || match std::env::var("ONNX_GENAI_CUDA_GQA_DIRECT_SINGLE_SPLIT") {
-            Ok(value) if value == "0" => 0,
-            _ => 1,
-        },
-    )
+    1
 }
 
-/// Optional split-count override for the split-K decode kernels. This is an
-/// A/B and rollback knob for flash-decoding tuning; the value is read once and
-/// clamped by the dtype-specific caller.
-pub(super) fn split_fill_override(max_splits: usize) -> Option<usize> {
-    use std::sync::OnceLock;
-    static VALUE: OnceLock<Option<usize>> = OnceLock::new();
-    *VALUE.get_or_init(|| {
-        let value = std::env::var("ONNX_GENAI_CUDA_GQA_SPLITS").ok()?;
-        let parsed = value.parse::<usize>().ok()?;
-        Some(parsed.clamp(1, max_splits))
-    })
-}
-
-/// Test-only override for [`single_split_direct_flag`]: `-1` defers to the env
-/// var (default), `0`/`1` force the two-step / direct path so parity tests can
+/// Test-only override for [`single_split_direct_flag`]. Use -1 for the
+/// production default. Force 0 or 1 to let parity tests
 /// A/B both branches within one process.
 #[cfg(test)]
 pub(super) static TEST_SINGLE_SPLIT_OVERRIDE: std::sync::atomic::AtomicI32 =

@@ -222,7 +222,7 @@ def one_launch(args, launch, widths):
     # cannot systematically favour one width.
     order = widths if launch % 2 == 0 else tuple(reversed(widths))
     rec["order"] = list(order)
-    extra = ({"ONNX_GENAI_CPU_DECODE_BLOCKTIME_US": args.blocktime}
+    extra = ({"NXRT_CPU_DECODE_BLOCKTIME_US": args.blocktime}
              if args.blocktime is not None else None)
     with H.LoadWatch() as watch:
         for w in order:
@@ -367,7 +367,7 @@ def main():
                     help="also measure width 4 for context; never part of the "
                          "pre-registered decision")
     ap.add_argument("--blocktime", default=None,
-                    help="ONNX_GENAI_CPU_DECODE_BLOCKTIME_US for the native "
+                    help="NXRT_CPU_DECODE_BLOCKTIME_US for the native "
                          "arm. Pass 0 to measure with the spin-wait unmasked: "
                          "`busy` counts a spinning worker as working, so at "
                          "the shipped 500 us default an idle pool reports as "

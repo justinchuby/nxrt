@@ -3,7 +3,7 @@
 fn version_reports_built_in_providers_without_ort() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_nxrt"))
         .arg("version")
-        .env("ONNX_GENAI_ORT_LIB", "/missing/nxrt-version/onnxruntime")
+        .env("NXRT_ORT_LIB", "/missing/nxrt-version/onnxruntime")
         .env("ORT_DYLIB_PATH", "/missing/nxrt-version/onnxruntime")
         .output()
         .expect("run nxrt version");

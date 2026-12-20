@@ -98,8 +98,7 @@ python3 scripts/ort_ab/gen_moe.py --out-dir /path/to/models/moe --tokens 1 32 51
 `gen_f16_gemv.py` additionally takes `--op {matmul,gemm}`. Since #1613 both ops
 take the half decode GEMV at every `m == 1` weight size -- the
 `HALF_PREFILL_GEBP_MIN_WEIGHT` handover to the fused widen-pack GEBP was
-retired for decode because it measured as a loss -- so neither op needs
-`ONNX_GENAI_CPU_MM_HALF_GEBP=0` to reach the GEMV any more. `--op gemm` emits
+retired for decode because it measured as a loss. `--op gemm` emits
 `Gemm` with `transB=0`, which has no weight gate and therefore measures the
 GEMV as a default build actually runs it.
 
@@ -157,7 +156,7 @@ python3 scripts/ort_ab/ab.py \
   native milliseconds rather than a ratio.
 * `--threads` — passed through as **both** `--native-threads N` and
   `--ort-intra-threads N`, so the two runtimes get matched pool widths.
-  `--native-threads` sets `ONNX_GENAI_CPU_DECODE_THREADS` (a decode-pool width
+  `--native-threads` sets `NXRT_CPU_DECODE_THREADS` (a decode-pool width
   budget, read once into a `OnceLock` before any session is built);
   `--ort-intra-threads` sets the ORT session's intra-op thread count. Neither
   sets process CPU affinity — the comparison is between equally-sized thread
@@ -193,7 +192,7 @@ arms within one run, never across sessions.
 * The driver **raises** if a cell produces no result line, rather than silently
   dropping it. Under heavy host contention a cell can fail this way; re-run it
   standalone before concluding anything.
-* Under `ONNX_GENAI_PROFILE_OPS=1` the GQA fusion decision inverts, so the
+* Under `NXRT_PROFILE=ops` the GQA fusion decision inverts, so the
   op-level profiler is not trustworthy for measuring scheduling changes. Use it
   to *locate* a hot op, then measure the op in isolation with these graphs.
 * `Softmax`/`RotaryEmbedding`/`Transpose`/`Concat` graphs are single-node, so

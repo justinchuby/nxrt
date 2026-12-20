@@ -60,7 +60,7 @@ mod canonical_refusal_tests {
             Engine::from_dir_with_session_options(
                 &decoder_package(),
                 crate::fixture_engine_config(),
-                nxrt_ort::SessionOptions::default(),
+                crate::engine::LoadOptions::default(),
             )?,
         ] {
             let workflow = engine
@@ -434,10 +434,7 @@ mod native_owner_pressure_tests {
                 .as_ref()
                 .and_then(super::super::NativeProposerModel::as_mtp)
                 .context("real separate MTP participant")?;
-            let head = match &model.session {
-                super::super::MtpHeadModel::Native(head) => head.clone(),
-                _ => anyhow::bail!("cleanup regression needs actual Native head"),
-            };
+            let head = model.session.0.clone();
             if poison_head {
                 head.poison_execution_state(
                     "intentional pre-existing proposer rollback refusal".into(),
@@ -855,182 +852,6 @@ mod session_prompt_boundary_tests {
             crate::GenerateOptions::default().session_prompt_mode,
             SessionPromptMode::Append
         );
-        Ok(())
-    }
-
-    #[test]
-    fn full_page_transfer_restores_sequence_metadata_before_retry() -> anyhow::Result<()> {
-        let mut cache = PagedKvCache::new(4, 8);
-        let original = cache.create_sequence();
-        cache.append(original, 5)?;
-        let backup = cache.fork(original, 5)?;
-        assert_ne!(backup, original);
-        let pages = cache.page_table.get_sequence(backup).unwrap().to_vec();
-        cache.rewind_to(original, 2)?;
-        restore_full_prompt_pages(&mut cache, original, backup)?;
-        assert_eq!(cache.len(original)?, 5);
-        assert_eq!(cache.page_table.sequence_start(original), Some(0));
-        assert_eq!(cache.page_table.sequence_sink_len(original), Some(0));
-        assert_eq!(cache.page_table.get_sequence(original).unwrap(), pages);
-        assert!(cache.page_table.get_sequence(backup).is_none());
-        cache.append(original, 1)?;
-        assert_eq!(cache.len(original)?, 6);
-        Ok(())
-    }
-
-    fn ort_kv_bytes(
-        state: &DecodeState,
-        cache: &PagedKvCache,
-        seq: SessionId,
-    ) -> anyhow::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        if state.has_runner() {
-            let mut tensors = state.export_runner_kv()?;
-            tensors.sort_by(|left, right| left.0.cmp(&right.0));
-            anyhow::ensure!(
-                !tensors.is_empty(),
-                "ORT rollback fixture must expose actual runner KV"
-            );
-            for (name, tensor) in tensors {
-                bytes.extend_from_slice(name.as_bytes());
-                bytes.extend_from_slice(&tensor.to_raw_bytes()?);
-            }
-        } else {
-            let materialized = cache.materialize_sequence(seq)?;
-            anyhow::ensure!(
-                !materialized.layers.is_empty(),
-                "ORT rollback fixture must expose actual paged KV"
-            );
-            for layer in materialized.layers {
-                for value in layer.key.into_iter().chain(layer.value) {
-                    bytes.extend_from_slice(&value.to_bits().to_le_bytes());
-                }
-            }
-        }
-        anyhow::ensure!(!bytes.is_empty(), "ORT rollback fixture KV bytes are empty");
-        Ok(bytes)
-    }
-
-    #[test]
-    #[ignore = "explicit ORT reference test; requires ORT runtime"]
-    fn ort_reference_full_replacement_restores_target_and_draft_kv_bytes() -> anyhow::Result<()> {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-        let root =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
-        for with_draft in [false, true] {
-            let mut engine = Engine::from_dir(
-                &root,
-                EngineConfig {
-                    decode_backend: EngineDecodeBackend::Ort,
-                    draft_model: with_draft.then(|| root.clone()),
-                    num_speculative_tokens: 2,
-                    ..Default::default()
-                },
-            )?;
-            let session = engine.create_session()?;
-            let request = |tokens: &[TokenId], mode| {
-                let mut request =
-                    GenerateRequest::new(crate::GeneratePrompt::TokenIds(tokens.to_vec()));
-                request.options.session_prompt_mode = mode;
-                request.options.max_new_tokens = 4;
-                request.options.greedy = true;
-                request.options.temperature = 0.;
-                request.options.stop_on_eos = false;
-                request
-            };
-            engine
-                .generate_in_session(session, request(&[2, 4, 5, 6], SessionPromptMode::Append))?;
-            for (replacement, cancel_turn) in [(&[2, 4][..], false), (&[2, 7, 8][..], true)] {
-                let state = &engine.sessions[&session];
-                let old_tokens = state.tokens.clone();
-                let old_count = state.kv_token_count;
-                let old_bytes = ort_kv_bytes(&state.decode_state, &engine.kv_cache, session)?;
-                let old_draft = if with_draft {
-                    let draft = state
-                        .draft
-                        .as_ref()
-                        .context("actual draft session missing")?;
-                    anyhow::ensure!(
-                        draft.kv_token_count > 0,
-                        "actual draft did not forward before rollback test"
-                    );
-                    Some((
-                        draft.tokens.clone(),
-                        draft.kv_token_count,
-                        ort_kv_bytes(
-                            &draft.decode_state,
-                            &engine.draft.as_ref().unwrap().kv_cache,
-                            draft.seq,
-                        )?,
-                    ))
-                } else {
-                    None
-                };
-                let control = crate::pipeline::GenerationControl::new();
-                let cancel = control.clone();
-                let reached = Arc::new(AtomicBool::new(false));
-                let witness = reached.clone();
-                let control = control.with_checkpoint(move |boundary| {
-                    if boundary == crate::pipeline::GenerationBoundary::BeforeSemanticCommit {
-                        witness.store(true, Ordering::SeqCst);
-                        if cancel_turn {
-                            assert!(cancel.cancel());
-                        } else {
-                            anyhow::bail!("injected Full replacement refusal after actual forward");
-                        }
-                    }
-                    Ok(())
-                });
-                engine
-                    .generate_in_session_with_control_callbacks(
-                        session,
-                        request(replacement, SessionPromptMode::Full),
-                        control,
-                        None,
-                        None,
-                    )
-                    .expect_err("replacement must fail after actual forward");
-                assert!(
-                    reached.load(Ordering::SeqCst),
-                    "must reach real precommit after forward"
-                );
-                let state = &engine.sessions[&session];
-                assert_eq!(state.tokens, old_tokens);
-                assert_eq!(state.kv_token_count, old_count);
-                assert_eq!(
-                    ort_kv_bytes(&state.decode_state, &engine.kv_cache, session)?,
-                    old_bytes
-                );
-                if let Some((tokens, count, bytes)) = old_draft {
-                    let draft = state.draft.as_ref().unwrap();
-                    assert_eq!(draft.tokens, tokens);
-                    assert_eq!(draft.kv_token_count, count);
-                    assert_eq!(
-                        ort_kv_bytes(
-                            &draft.decode_state,
-                            &engine.draft.as_ref().unwrap().kv_cache,
-                            draft.seq
-                        )?,
-                        bytes
-                    );
-                }
-                let fresh = engine.create_session()?;
-                let mut full = old_tokens;
-                full.push(9);
-                let expected =
-                    engine.generate_in_session(fresh, request(&full, SessionPromptMode::Full))?;
-                let actual = engine
-                    .generate_in_session(session, request(&[9], SessionPromptMode::Append))?;
-                assert_eq!(
-                    actual.token_ids, expected.token_ids,
-                    "healthy continuation after restoring actual KV"
-                );
-                engine.close_session(fresh)?;
-            }
-        }
         Ok(())
     }
 }

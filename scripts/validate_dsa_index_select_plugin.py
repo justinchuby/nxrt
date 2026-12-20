@@ -166,7 +166,7 @@ def main() -> int:
 
     reset_launches()
     reset_placement_queries()
-    os.environ["ONNX_GENAI_CUDA_RAW_POOL_BYTES"] = "0"
+    os.environ["NXRT_CUDA_RAW_POOL_BYTES"] = "0"
     registration_name = "nxrt_dsa_cuda_validation"
     ort.register_execution_provider_library(registration_name, plugin_path)
     devices = [device for device in ort.get_ep_devices() if device.ep_name == "cuda_ep"]

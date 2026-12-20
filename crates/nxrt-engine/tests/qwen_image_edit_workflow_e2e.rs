@@ -7,7 +7,7 @@
 //! input, and `QWEN_IMAGE_EDIT_OUTPUT_DIR` at a writable directory, then run:
 //!
 //! ```text
-//! ONNX_GENAI_EP=cuda cargo test -p nxrt-engine \
+//! NXRT_EP=cuda cargo test -p nxrt-engine \
 //!     --test qwen_image_edit_workflow_e2e -- --ignored --nocapture
 //! ```
 //!

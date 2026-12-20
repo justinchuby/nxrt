@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 
 use super::ffi_helpers::MAX_PLUGIN_THREAD_STATES;
 use super::host::{
@@ -58,7 +58,11 @@ impl PluginRuntime {
             }
             let registration = super::device::RegisteredDevice::open(
                 &runtime,
-                library.empty_device_enumeration || library.governed_device.is_some(),
+                if library.governed_device.is_some() {
+                    None
+                } else {
+                    library.device_candidate
+                },
             )?;
             if let Some(memory) = &library.governed_device
                 && registration.ordinal() != memory.ordinal()
@@ -516,6 +520,25 @@ pub struct PreparedDeviceInvocation {
 }
 
 impl PreparedDeviceInvocation {
+    /// Prepare a private two-bank replay for this exact compiled partition.
+    /// `maximum_extents` are ceilings on logical ONNX symbols, not physical
+    /// shapes. Each `(past_input, present_output)` pair is in compiled port order.
+    /// The initial past is empty; subsequent past is taken only from the last
+    /// completed call. No device buffers escape this handle.
+    #[doc(hidden)]
+    pub fn prepare_replay(
+        &self,
+        maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
+        state_pairs: &[(usize, usize)],
+    ) -> Result<super::PreparedDeviceReplay> {
+        super::device::prepare_replay(
+            &self.kernel.shared,
+            &self.host_slots,
+            maximum_extents,
+            state_pairs,
+        )
+    }
+
     /// Upload one nonempty input once and retain it on this invocation's
     /// Device allocator. Rebind the returned tensor with
     /// [`super::PluginDeviceInput::Resident`] to avoid uploading it on each run.

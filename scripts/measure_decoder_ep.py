@@ -14,7 +14,7 @@ Usage:
     python scripts/measure_decoder_ep.py <plugin_lib> <model.onnx> [seq_len]
 
 Env:
-    ONNX_GENAI_CUDA_DEVICE  GPU ordinal to select (default 0)
+    NXRT_CUDA_DEVICE  GPU ordinal to select (default 0)
 """
 
 import os
@@ -104,7 +104,7 @@ def main() -> int:
     lib = os.path.abspath(sys.argv[1])
     model_path = os.path.abspath(sys.argv[2])
     seq_len = int(sys.argv[3]) if len(sys.argv) > 3 else 8
-    device_index = int(os.environ.get("ONNX_GENAI_CUDA_DEVICE", "0"))
+    device_index = int(os.environ.get("NXRT_CUDA_DEVICE", "0"))
 
     print(f"onnxruntime {ort.__version__}")
     print(f"plugin lib: {lib}")

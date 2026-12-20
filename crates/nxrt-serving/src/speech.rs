@@ -15,6 +15,7 @@ pub const TEXT_ASSEMBLY_ABI: &str = "onnx-genai.text-assembly";
 pub enum SpeechOutputDelivery {
     Buffered,
     RawStreaming,
+    BufferedAndStreaming,
 }
 
 #[derive(Debug, Clone)]
@@ -193,47 +194,21 @@ fn strip_markdown(value: &str) -> anyhow::Result<String> {
 
 pub fn load_speech_prompt_processor(
     model_dir: &Path,
+    workflow: &nxrt_metadata::WorkflowSpec,
 ) -> anyhow::Result<Option<Arc<SpeechPromptProcessor>>> {
-    let metadata_path = ["inference_metadata.yaml", "inference_metadata.yml"]
-        .into_iter()
-        .map(|name| model_dir.join(name))
-        .find(|path| path.is_file());
-    let Some(metadata_path) = metadata_path else {
-        return Ok(None);
-    };
-    let document: serde_yaml::Value = serde_yaml::from_str(
-        &fs::read_to_string(&metadata_path)
-            .with_context(|| format!("failed to read {}", metadata_path.display()))?,
-    )
-    .with_context(|| format!("failed to parse {}", metadata_path.display()))?;
-    let components = document
-        .get("pipeline")
-        .and_then(|value| value.get("workflow"))
-        .and_then(|value| value.get("components"))
-        .and_then(serde_yaml::Value::as_mapping);
-    let Some(components) = components else {
-        return Ok(None);
-    };
-    // Collect every component that implements the text-assembly contract. Zero
-    // means the package is not speech-capable; more than one is ambiguous and
-    // must fail closed rather than silently binding the first match.
-    let mut adapters = Vec::new();
-    for (name, component) in components {
-        let id = component
-            .get("contract")
-            .and_then(|value| value.get("id"))
-            .and_then(serde_yaml::Value::as_str);
-        if id == Some(TEXT_ASSEMBLY_ABI) {
-            let label = name
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| TEXT_ASSEMBLY_ABI.to_string());
-            adapters.push((label, component));
-        }
-    }
+    let adapters = workflow
+        .components
+        .iter()
+        .filter(|(_, component)| {
+            component
+                .contract
+                .as_ref()
+                .is_some_and(|contract| contract.id == TEXT_ASSEMBLY_ABI)
+        })
+        .collect::<Vec<_>>();
     let component = match adapters.as_slice() {
         [] => return Ok(None),
-        [single] => single.1,
+        [(_, component)] => *component,
         many => {
             let names = many
                 .iter()
@@ -246,11 +221,13 @@ pub fn load_speech_prompt_processor(
             );
         }
     };
-    let artifact = component
-        .get("implementation")
-        .and_then(|value| value.get("artifact"))
-        .and_then(serde_yaml::Value::as_str)
-        .context("text-assembly adapter must declare an artifact")?;
+    let nxrt_metadata::ComponentImplementation::Adapter {
+        artifact: Some(artifact),
+        ..
+    } = &component.implementation
+    else {
+        bail!("text-assembly adapter must declare an artifact");
+    };
     let path = model_dir.join(artifact);
     let processor = serde_json::from_str::<SpeechPromptProcessor>(
         &fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?,
@@ -350,7 +327,7 @@ fn prepare_speech(
             handle.id
         ))
     })?;
-    if request.stream && capability.delivery != crate::speech::SpeechOutputDelivery::RawStreaming {
+    if request.stream && capability.delivery == crate::speech::SpeechOutputDelivery::Buffered {
         return Err(InputError::invalid_request(format!(
             "model '{}' output '{}' is buffered-only; stream=true requires a declared raw streaming PCM output",
             handle.id, capability.audio_output

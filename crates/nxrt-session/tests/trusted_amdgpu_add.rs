@@ -4,9 +4,9 @@ use nxrt_ep_api::abi::{
     PLUGIN_FUSED_OP, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
     PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition, PluginPartitionArtifact,
     StrictDevicePluginSpec,
-    amdgpu_plugin::{AMDGPU_PROVIDER_NAME, discover_amdgpu_plugin_library},
 };
 use nxrt_ir::{Attribute, DataType, DeviceType, Dim, Graph, Node, NodeId};
+use nxrt_session::plugin_interop::amdgpu::{AMDGPU_PROVIDER_NAME, discover_amdgpu_plugin_library};
 use nxrt_session::{InferenceSession, PluginExecutionProvider, Tensor};
 use std::{collections::HashMap, sync::Arc};
 

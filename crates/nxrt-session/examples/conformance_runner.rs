@@ -53,7 +53,7 @@ fn main() {
 }
 
 fn log_growing_symbols_from_env() -> bool {
-    std::env::var("ONNX_GENAI_LOG_GROWING_SYMBOLS")
+    std::env::var("NXRT_LOG_GROWING_SYMBOLS")
         .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "True"))
 }
 

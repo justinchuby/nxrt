@@ -3,43 +3,29 @@
 pub(crate) use crate::FimConfig;
 pub(crate) use crate::config::{ResolvedMtpConfig, validate_resolved_mtp_config};
 pub(crate) use crate::connector_bridge::ConnectorBridge;
-pub(crate) use crate::decode::{
-    DecodeState, ModelDecodePath, detect_model_decode_path, next_session_token_argmax,
-    next_session_token_logits, next_session_token_sampled,
-};
-pub(crate) use crate::decode_loop::{DecodeLoopBackend, DecodeLoopState, exceeded_context_limit};
-pub(crate) use crate::kv_bridge::common_prefix_len;
-pub(crate) use crate::kv_bridge::{
-    KvModelInfo, PlacedPayload, RewindRequest, RewindRunnerPolicy, attach_pages_to_sequence,
-    chunk_payload_from_exported, exported_layers_from_runner, infer_kv_model_info,
-    kv_model_past_is_f32, load_materialized_past, ort_session_has_recurrent_state,
-    past_kv_from_payloads, rewind_draft_state_to_len, rewind_target_state_to_len,
-    sequence_pages_for_len, validate_draft_state_rewind_to_len,
-    validate_target_state_rewind_to_len,
-};
+pub(crate) use crate::kv_bridge::{KvModelInfo, common_prefix_len, infer_kv_model_info};
 pub(crate) use crate::logits::{StopSequence, TokenId};
 pub(crate) use crate::processors::{
     build_processor_chain, load_fim_config_from_model_dir, push_unique_stop_sequence,
 };
 pub(crate) use crate::sampling::Sampler;
-pub(crate) use crate::session::{DraftModel, DraftSession, EngineSession};
+
 pub(crate) use anyhow::Context;
-pub(crate) use nxrt_kv::{
-    Device, KvCacheOps, KvDType, LocalTieredConnector, PagedKvCache, PrefixCache,
-};
+pub(crate) use nxrt_kv::{KvDType, LocalTieredConnector, PagedKvCache, PrefixCache};
 pub(crate) use nxrt_metadata::InferenceMetadata;
 use nxrt_model_io::DataType;
 use nxrt_model_io::ModelDirectory;
 use nxrt_model_io::Tokenizer;
-pub(crate) use nxrt_ort::Environment;
-pub(crate) use nxrt_ort::Session;
-pub(crate) use nxrt_ort::SessionOptions;
+mod options;
+#[cfg(test)]
+use nxrt_ort::{Environment, Session};
 pub(crate) use nxrt_scheduler::{
     CapacityProvider, CapacityProviders, FixedCapacity, GovernorReconfigureOutcome,
     GovernorSnapshot, ModelKvConfig, Priority, ResourceError, ResourceGovernor, ResourceLimit,
     ResourceLimits, ScheduledBudgetCap, ScheduledRequest, Scheduler, VramBreakdown,
 };
 pub(crate) use onnx_std::{MetadataHints, MetadataWarning, PlacementStrength};
+pub(crate) use options::LoadOptions;
 pub(crate) use std::collections::HashMap;
 pub(crate) use std::path::Path;
 pub(crate) use std::sync::Arc;
@@ -141,7 +127,6 @@ pub(crate) use speculative_load::*;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::{runtime::OrtSessions, session_state::rewind_to};
     use crate::decode_loop::logprob_for_token;
     use crate::logits::ProcessorContext;
     use crate::processors::{
@@ -149,6 +134,7 @@ mod tests {
     };
     use crate::sampling::Sampler;
     use nxrt_ir::{Attribute, DataType as IrDataType, Graph, Node, NodeId, Shape};
+    use nxrt_kv::KvCacheOps;
     use nxrt_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
     use proptest::prelude::*;
     use std::collections::BTreeMap;
@@ -157,7 +143,7 @@ mod tests {
     #[test]
     fn global_logical_context_cap_preserves_authored_metadata_and_request_fallback()
     -> anyhow::Result<()> {
-        let mut engine = model_free_rewind_test_engine(PagedKvCache::new(1, 1), HashMap::new())?;
+        let mut engine = model_free_test_engine(PagedKvCache::new(1, 1))?;
         engine.metadata.model = Some(nxrt_metadata::ModelCapabilities {
             max_sequence_length: Some(32),
             ..Default::default()
@@ -238,10 +224,7 @@ mod tests {
         Ok(())
     }
 
-    pub(super) fn model_free_rewind_test_engine(
-        kv_cache: PagedKvCache,
-        sessions: HashMap<SessionId, EngineSession>,
-    ) -> anyhow::Result<Engine> {
+    pub(super) fn model_free_test_engine(kv_cache: PagedKvCache) -> anyhow::Result<Engine> {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm/tokenizer.json")
             .canonicalize()?;
@@ -262,19 +245,16 @@ mod tests {
             workflow_selection_test_gate: None,
             session_fork_origin: SessionForkOrigin::new(),
             workflow: Box::new(crate::pipeline::generation::test_decoder_runtime()?),
-            decode_backend: EngineDecodeBackend::Ort,
+            decode_backend: EngineDecodeBackend::Native,
             metadata: InferenceMetadata::default(),
             metadata_hints: MetadataHints::default(),
             kv_cache,
             prefix_cache: PrefixCache::new(),
             kv_model: None,
-            decode_path: ModelDecodePath::Generic,
             scheduler: Scheduler::new(nxrt_scheduler::SchedulerConfig::default()),
             governor: Arc::new(governor),
-            sessions,
             workflow_sessions: HashMap::new(),
             workflow_session_ids: SharedSessionIds::new(),
-            session: None,
             native_session: None,
             resident_decoder_state: Default::default(),
             native_adapters: None,
@@ -289,14 +269,11 @@ mod tests {
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
             tiered_prefix_store: None,
             tiered_prefix_model_hint: Vec::new(),
-            draft: None,
-            ort_mtp: None,
             native_proposer: None,
             proposer_pool: Arc::new(std::sync::Mutex::new(
                 crate::speculative::pool::ProposerPool::new(),
             )),
             sidecar_load_context: None,
-            eagle3: None,
             tokenizer: Some(Arc::new(tokenizer)),
             fim_config: None,
             num_speculative_tokens: 1,
@@ -305,7 +282,6 @@ mod tests {
             connector: ConnectorBridge::null(),
             external_kv_request: None,
             _prepared_model: None,
-            _environment: None,
         })
     }
 
@@ -678,7 +654,7 @@ mod tests {
     }
 
     pub(super) fn native_prefix_snapshot_test_engine() -> anyhow::Result<Engine> {
-        let mut engine = model_free_rewind_test_engine(PagedKvCache::new(1, 1), HashMap::new())?;
+        let mut engine = model_free_test_engine(PagedKvCache::new(1, 1))?;
         engine.decode_backend = EngineDecodeBackend::Native;
         engine.native_session = Some(crate::native_decode::NativeDecodeSession::from_session(
             tiny_hybrid_native_decoder(),
@@ -693,7 +669,7 @@ mod tests {
     }
 
     fn native_dense_test_engine() -> anyhow::Result<Engine> {
-        let mut engine = model_free_rewind_test_engine(PagedKvCache::new(1, 1), HashMap::new())?;
+        let mut engine = model_free_test_engine(PagedKvCache::new(1, 1))?;
         engine.decode_backend = EngineDecodeBackend::Native;
         engine.native_session = Some(
             crate::native_decode::NativeDecodeSession::from_session_with_cuda_kv_max_len_and_io(
@@ -789,128 +765,6 @@ mod tests {
         assert_eq!(
             engine.recurrent_prefix_cache_stats(),
             RecurrentPrefixCacheStats::default()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn failed_rewind_of_windowed_evicted_position_leaves_session_unchanged() -> anyhow::Result<()> {
-        let mut kv_cache = PagedKvCache::new(4, 8);
-        let session_id = kv_cache.create_sequence();
-        kv_cache.append(session_id, 5)?;
-        let original_kv_len = kv_cache.len(session_id)?;
-        let state = EngineSession {
-            tokens: vec![10, 11, 12, 13, 14],
-            kv_token_count: 5,
-            decode_state: DecodeState::for_test_windowed(2, 2),
-            draft: None,
-            sampled_fastpath_failed: false,
-        };
-        let mut sessions = HashMap::new();
-        sessions.insert(session_id, state);
-        let mut engine = model_free_rewind_test_engine(kv_cache, sessions)?;
-
-        // The model-free fixture has no decode core. Exercise the ORT store
-        // directly without requiring an ORT runtime to load a decoder.
-        let error = rewind_to(
-            &mut OrtSessions(&mut engine),
-            session_id,
-            SessionPosition::new(2),
-        )
-        .expect_err("evicted sliding-window rewind must fail");
-
-        assert!(
-            error.to_string().contains("were evicted"),
-            "unexpected error: {error:#}"
-        );
-        let state = engine.sessions.get(&session_id).expect("session remains");
-        assert_eq!(state.tokens, [10, 11, 12, 13, 14]);
-        assert_eq!(state.kv_token_count, 5);
-        assert_eq!(engine.kv_cache.len(session_id)?, original_kv_len);
-        Ok(())
-    }
-
-    #[test]
-    fn failed_rewind_of_ort_owned_kv_leaves_session_unchanged() -> anyhow::Result<()> {
-        let mut kv_cache = PagedKvCache::new(4, 8);
-        let session_id = kv_cache.create_sequence();
-        kv_cache.append(session_id, 3)?;
-        let original_kv_len = kv_cache.len(session_id)?;
-        let state = EngineSession {
-            tokens: vec![20, 21, 22],
-            kv_token_count: 3,
-            decode_state: DecodeState::for_test_with_past(HashMap::new()),
-            draft: None,
-            sampled_fastpath_failed: false,
-        };
-        let mut sessions = HashMap::new();
-        sessions.insert(session_id, state);
-        let mut engine = model_free_rewind_test_engine(kv_cache, sessions)?;
-
-        let error = rewind_to(
-            &mut OrtSessions(&mut engine),
-            session_id,
-            SessionPosition::new(1),
-        )
-        .expect_err("ORT-owned KV without paged materialization must fail");
-
-        assert!(
-            error
-                .to_string()
-                .contains("without paged KV materialization"),
-            "unexpected error: {error:#}"
-        );
-        let state = engine.sessions.get(&session_id).expect("session remains");
-        assert_eq!(state.tokens, [20, 21, 22]);
-        assert_eq!(state.kv_token_count, 3);
-        assert_eq!(engine.kv_cache.len(session_id)?, original_kv_len);
-        Ok(())
-    }
-
-    #[test]
-    fn failed_rewind_of_runner_backed_state_leaves_session_unchanged() -> anyhow::Result<()> {
-        let mut kv_cache = PagedKvCache::new(4, 8);
-        let session_id = kv_cache.create_sequence();
-        kv_cache.append(session_id, 4)?;
-        let original_kv_len = kv_cache.len(session_id)?;
-        let original_pages = kv_cache
-            .page_table
-            .get_sequence(session_id)
-            .expect("sequence exists")
-            .to_vec();
-        let state = EngineSession {
-            tokens: vec![30, 31, 32, 33],
-            kv_token_count: 4,
-            decode_state: DecodeState::for_test_runner_backed(),
-            draft: None,
-            sampled_fastpath_failed: false,
-        };
-        let mut sessions = HashMap::new();
-        sessions.insert(session_id, state);
-        let mut engine = model_free_rewind_test_engine(kv_cache, sessions)?;
-
-        let error = rewind_to(
-            &mut OrtSessions(&mut engine),
-            session_id,
-            SessionPosition::new(2),
-        )
-        .expect_err("runner-backed rewind must fail closed");
-
-        assert!(
-            error.to_string().contains("runner-backed decoder state"),
-            "unexpected error: {error:#}"
-        );
-        let state = engine.sessions.get(&session_id).expect("session remains");
-        assert_eq!(state.tokens, [30, 31, 32, 33]);
-        assert_eq!(state.kv_token_count, 4);
-        assert_eq!(engine.kv_cache.len(session_id)?, original_kv_len);
-        assert_eq!(
-            engine
-                .kv_cache
-                .page_table
-                .get_sequence(session_id)
-                .expect("sequence remains"),
-            original_pages.as_slice()
         );
         Ok(())
     }
@@ -1093,7 +947,8 @@ mod tests {
     #[test]
     fn ort_cuda_graph_configuration_is_opt_in() {
         let model = write_scan_model(&[("", "MatMul")]);
-        let mut options = SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cuda"));
+        let mut options =
+            nxrt_ort::SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cuda"));
 
         options.graph_capture = false;
         configure_ort_cuda_graph(
@@ -1240,12 +1095,11 @@ mod tests {
             EngineConfig::default().decode_backend,
             EngineDecodeBackend::Native
         );
-        assert_eq!("ORT".parse(), Ok(EngineDecodeBackend::Ort));
         assert_eq!("nAtIvE".parse(), Ok(EngineDecodeBackend::Native));
-        for value in ["auto", "cuda"] {
+        for value in ["auto", "cuda", "ort"] {
             let error = value.parse::<EngineDecodeBackend>().unwrap_err();
             assert!(
-                error.contains(value) && error.contains("native, ort"),
+                error.contains(value) && error.contains("expected native"),
                 "{error}"
             );
         }
@@ -1864,7 +1718,12 @@ mod tests {
 
         assert_eq!(result.token_ids.len(), 3);
         assert_eq!(result.finish_reason, FinishReason::MaxTokens);
-        assert!(engine.sessions.is_empty());
+        assert_eq!(engine.native_sessions.len(), 1);
+        assert!(
+            engine
+                .native_sessions
+                .contains_key(&engine.native_default_session.context("private cache")?)
+        );
         Ok(())
     }
 
@@ -1922,7 +1781,12 @@ mod tests {
                 assert_eq!(result.text, expected);
                 assert_eq!(result.token_ids.len(), max_context - 3);
                 assert_eq!(result.finish_reason, FinishReason::Length);
-                assert!(engine.sessions.is_empty());
+                assert_eq!(engine.native_sessions.len(), 1);
+                assert!(
+                    engine
+                        .native_sessions
+                        .contains_key(&engine.native_default_session.context("private cache")?)
+                );
             }
         }
         Ok(())
@@ -1936,7 +1800,7 @@ mod tests {
         let mut engine = Engine::from_dir_with_session_options(
             &fixture,
             crate::fixture_engine_config(),
-            SessionOptions::default().with_intra_op_threads(1),
+            LoadOptions::default(),
         )?;
         let mut request = GenerateRequest::new("hello");
         request.options.max_new_tokens = 3;
@@ -1983,17 +1847,10 @@ mod tests {
         let mut engine = Engine::from_dir(
             &fixture,
             EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Ort,
+                decode_backend: crate::EngineDecodeBackend::Native,
                 ..EngineConfig::default()
             },
         )?;
-        assert!(matches!(
-            engine.decode_path,
-            ModelDecodePath::PastPresent {
-                shared_buffer: false,
-                ..
-            }
-        ));
         let mut request = GenerateRequest::new("hello");
         request.options.max_new_tokens = 3;
         request.options.temperature = 0.0;
@@ -2006,91 +1863,6 @@ mod tests {
     }
 
     #[test]
-    fn arc_owned_session_preserves_w1_generation_and_continuation_parity() -> anyhow::Result<()> {
-        fn request(tokens: Vec<TokenId>) -> GenerateRequest {
-            let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(tokens));
-            request.options.max_new_tokens = 2;
-            request.options.temperature = 0.0;
-            request.options.stop_on_eos = false;
-            request
-        }
-
-        fn two_turns(
-            engine: &mut Engine,
-        ) -> anyhow::Result<(crate::TokenIds, crate::TokenIds, usize)> {
-            let session = engine.create_session()?;
-            let first = engine.generate_in_session(session, request(vec![2, 4, 3]))?;
-            let second = engine.generate_in_session(session, request(vec![5, 7]))?;
-            let count = engine.session_token_count(session)?;
-            engine.close_session(session)?;
-            Ok((first.token_ids, second.token_ids, count))
-        }
-
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/tiny-llm")
-            .canonicalize()?;
-        let mut baseline = Engine::from_dir(
-            &fixture,
-            EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Ort,
-                ..EngineConfig::default()
-            },
-        )?;
-        let candidate = Engine::from_dir(
-            &fixture,
-            EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Ort,
-                ..EngineConfig::default()
-            },
-        )?;
-        let shared_session = std::sync::Arc::clone(
-            candidate
-                .session
-                .as_ref()
-                .context("ORT candidate must own a decoder session")?,
-        );
-        let session_address = std::sync::Arc::as_ptr(&shared_session);
-        let concurrent_run_support = shared_session.concurrent_run_support();
-
-        // Moving the holder and cloning only the immutable session resource must
-        // not move the pointee or change its provider capability signal.
-        let mut candidate = candidate;
-        let moved_session = candidate
-            .session
-            .as_ref()
-            .context("moved ORT candidate must retain its decoder session")?;
-        assert_eq!(std::sync::Arc::as_ptr(moved_session), session_address);
-        assert_eq!(
-            moved_session.concurrent_run_support(),
-            concurrent_run_support
-        );
-        assert!(std::sync::Arc::ptr_eq(moved_session, &shared_session));
-        drop(shared_session);
-
-        assert_eq!(two_turns(&mut candidate)?, two_turns(&mut baseline)?);
-        Ok(())
-    }
-
-    #[test]
-    fn scatter_fixture_does_not_select_static_cache_from_metadata() -> anyhow::Result<()> {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/tiny-llm-scatter")
-            .canonicalize()?;
-        let engine = Engine::from_dir(
-            &fixture,
-            EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Ort,
-                ..EngineConfig::default()
-            },
-        )?;
-        assert!(!matches!(
-            engine.decode_path,
-            ModelDecodePath::StaticCache { .. }
-        ));
-        Ok(())
-    }
-
-    #[test]
     fn tiny_fixture_speculative_matches_plain_greedy_with_k_gt_one() -> anyhow::Result<()> {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm")
@@ -2098,14 +1870,14 @@ mod tests {
         let mut baseline = Engine::from_dir(
             &fixture,
             EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Ort,
+                decode_backend: crate::EngineDecodeBackend::Native,
                 ..EngineConfig::default()
             },
         )?;
         let mut speculative = Engine::from_dir(
             &fixture,
             EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Ort,
+                decode_backend: crate::EngineDecodeBackend::Native,
                 draft_model: Some(fixture.clone()),
                 num_speculative_tokens: 3,
                 ..Default::default()
@@ -2116,9 +1888,10 @@ mod tests {
         request.options.max_new_tokens = 6;
         request.options.temperature = 0.0;
         request.options.stop_on_eos = false;
-        request.options.num_speculative_tokens = Some(3);
-
+        request.options.greedy = true;
         let baseline_result = baseline.generate(request.clone())?;
+        request.options.num_speculative_tokens = Some(3);
+        request.options.speculative_mode = Some(SpeculativeMode::DraftModel);
         let speculative_result = speculative.generate(request)?;
 
         assert_eq!(speculative_result.token_ids, baseline_result.token_ids);
@@ -2146,7 +1919,12 @@ mod tests {
 
         assert_eq!(result.token_ids.len(), 13);
         assert_eq!(result.finish_reason, FinishReason::Length);
-        assert!(engine.sessions.is_empty());
+        assert_eq!(engine.native_sessions.len(), 1);
+        assert!(
+            engine
+                .native_sessions
+                .contains_key(&engine.native_default_session.context("private cache")?)
+        );
         Ok(())
     }
 
@@ -2181,7 +1959,7 @@ mod tests {
         let mut engine = Engine::from_dir(
             &fixture,
             EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Ort,
+                decode_backend: crate::EngineDecodeBackend::Native,
                 ..EngineConfig::default()
             },
         )?;
@@ -2204,98 +1982,14 @@ mod tests {
         assert_eq!(first_result.token_ids.len(), 2);
         assert_eq!(second_result.token_ids.len(), 2);
         assert!(second_count > first_count);
-        assert!(engine.sessions[&session_id].kv_token_count > 0);
+        assert!(!engine.native_sessions[&session_id].tokens.is_empty());
         engine.close_session(session_id)?;
-        assert!(engine.sessions.is_empty());
+        assert!(engine.native_sessions.is_empty());
         Ok(())
     }
 
     #[test]
-    fn tiny_fixture_session_rewind_reports_unsupported_runner_state() -> anyhow::Result<()> {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/tiny-llm")
-            .canonicalize()?;
-        let mut engine = Engine::from_dir(
-            &fixture,
-            EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Ort,
-                ..EngineConfig::default()
-            },
-        )?;
-        assert!(matches!(
-            engine.decode_path,
-            ModelDecodePath::PastPresent { .. }
-        ));
-        let session_id = engine.create_session()?;
-        let initial = engine.session_position(session_id)?;
-
-        let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![2, 4, 3]));
-        request.options.max_new_tokens = 4;
-        request.options.temperature = 0.0;
-        request.options.stop_on_eos = false;
-
-        let first = engine.generate_in_session(session_id, request.clone())?;
-        let first_count = engine.session_token_count(session_id)?;
-        assert!(first_count > initial.get());
-
-        let error = engine
-            .rewind_session_to(session_id, initial)
-            .expect_err("PastPresent runner-backed session rewind is not supported");
-        assert!(
-            error.to_string().contains("runner-backed decoder state"),
-            "unexpected rewind error: {error:#}"
-        );
-        assert_eq!(
-            engine.session_token_count(session_id)?,
-            first_count,
-            "failed public rewind must leave session unchanged"
-        );
-        assert_eq!(first.token_ids.len(), 4);
-        engine.close_session(session_id)?;
-        Ok(())
-    }
-
-    #[test]
-    fn tiny_fixture_session_fork_fails_before_child_for_unsupported_runner_state()
-    -> anyhow::Result<()> {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/tiny-llm")
-            .canonicalize()?;
-        let mut engine = Engine::from_dir(
-            &fixture,
-            EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Ort,
-                ..EngineConfig::default()
-            },
-        )?;
-        let session_id = engine.create_session()?;
-        engine
-            .sessions
-            .get_mut(&session_id)
-            .expect("session exists")
-            .decode_state = DecodeState::for_test_runner_backed();
-        let sessions_before = engine.sessions.len();
-        let sequences_before = engine.kv_cache.page_table.sequences.len();
-
-        let error = engine
-            .prepare_session_fork(session_id, SessionPosition::new(0))
-            .expect_err("shared-buffer runner state must fail before a child exists");
-
-        let message = error.to_string();
-        assert!(
-            message.contains("target.decoder_state")
-                && message.contains("runner-backed test backend")
-                && message.contains("ort"),
-            "unexpected fork error: {message}"
-        );
-        assert_eq!(engine.sessions.len(), sessions_before);
-        assert_eq!(engine.kv_cache.page_table.sequences.len(), sequences_before);
-        engine.close_session(session_id)?;
-        Ok(())
-    }
-
-    #[test]
-    fn ort_fork_plan_rejects_cross_engine_id_collision_before_resource_mutation()
+    fn native_fork_plan_rejects_cross_engine_id_collision_before_resource_mutation()
     -> anyhow::Result<()> {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm")
@@ -2303,14 +1997,14 @@ mod tests {
         let mut engine_a = Engine::from_dir(
             &fixture,
             EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Ort,
+                decode_backend: crate::EngineDecodeBackend::Native,
                 ..EngineConfig::default()
             },
         )?;
         let mut engine_b = Engine::from_dir(
             &fixture,
             EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Ort,
+                decode_backend: crate::EngineDecodeBackend::Native,
                 ..EngineConfig::default()
             },
         )?;
@@ -2320,16 +2014,16 @@ mod tests {
             source_a, source_b,
             "the regression requires colliding engine-local session ids"
         );
-        let sessions_before = engine_b.sessions.len();
+        let sessions_before = engine_b.native_sessions.len();
         let sequences_before = engine_b.kv_cache.page_table.sequences.len();
         let pages_before = engine_b.kv_cache.page_table.pages.len();
 
         let plan = engine_a.prepare_session_fork(source_a, SessionPosition::new(0))?;
         let error = engine_b
             .fork_session(plan)
-            .expect_err("an ORT snapshot cannot cross engine ownership domains");
+            .expect_err("a Native snapshot cannot cross engine ownership domains");
         assert!(matches!(error, SessionForkError::ForeignOrigin { .. }));
-        assert_eq!(engine_b.sessions.len(), sessions_before);
+        assert_eq!(engine_b.native_sessions.len(), sessions_before);
         assert_eq!(
             engine_b.kv_cache.page_table.sequences.len(),
             sequences_before
@@ -2355,13 +2049,13 @@ mod tests {
         let mut engine = Engine::from_dir(
             &fixture,
             EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Ort,
+                decode_backend: crate::EngineDecodeBackend::Native,
                 ..EngineConfig::default()
             },
         )?;
         let source = engine.create_session()?;
         let plan = engine.prepare_session_fork(source, SessionPosition::new(0))?;
-        let sessions_before = engine.sessions.len();
+        let sessions_before = engine.native_sessions.len();
         let sequences_before = engine.kv_cache.page_table.sequences.len();
         engine.advance_session_fork_generation_for_test();
 
@@ -2369,7 +2063,7 @@ mod tests {
             .fork_session(plan)
             .expect_err("a prior engine generation must not publish a child");
         assert!(matches!(error, SessionForkError::StaleOrigin { .. }));
-        assert_eq!(engine.sessions.len(), sessions_before);
+        assert_eq!(engine.native_sessions.len(), sessions_before);
         assert_eq!(engine.kv_cache.page_table.sequences.len(), sequences_before);
         let next = engine.create_session()?;
         assert_eq!(
@@ -2383,19 +2077,18 @@ mod tests {
     }
 
     #[test]
-    fn semantic_forked_paged_sessions_diverge_and_prefix_hits_create_no_lineage()
-    -> anyhow::Result<()> {
+    fn semantic_forked_native_sessions_diverge_and_replay_creates_no_lineage() -> anyhow::Result<()>
+    {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm")
             .canonicalize()?;
         let mut engine = Engine::from_dir(
             &fixture,
             EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Ort,
+                decode_backend: crate::EngineDecodeBackend::Native,
                 ..EngineConfig::default()
             },
         )?;
-        engine.decode_path = ModelDecodePath::Generic;
         let parent = engine.create_session()?;
         let prompt = vec![2, 4, 3];
         let mut first = GenerateRequest::new(GeneratePrompt::TokenIds(prompt.clone()));
@@ -2404,30 +2097,19 @@ mod tests {
         first.options.stop_on_eos = false;
         engine.generate_in_session(parent, first.clone())?;
         let fork_position = engine.session_token_count(parent)?;
-        let parent_tokens = engine.sessions[&parent].tokens.clone();
-        let parent_pages = engine
-            .kv_cache
-            .page_table
-            .get_sequence(parent)
-            .expect("parent KV sequence")
-            .to_vec();
-
+        let parent_tokens = engine.native_sessions[&parent].tokens.clone();
+        let checkpoint = engine.checkpoint_native_session(parent)?;
         let plan = engine.prepare_session_fork(parent, SessionPosition::new(fork_position))?;
         assert!(plan.participants().iter().any(|participant| {
-            participant.kind == SessionForkParticipantKind::Kv && participant.name == "target.kv"
+            participant.kind == SessionForkParticipantKind::Kv
+                && participant.name == "native.host_past"
         }));
         let child = engine.fork_session(plan)?;
-        assert_eq!(engine.sessions[&child].tokens, parent_tokens);
-        assert_eq!(
-            engine
-                .kv_cache
-                .page_table
-                .get_sequence(child)
-                .expect("child KV sequence"),
-            parent_pages.as_slice(),
-            "the immutable prefix may be shared copy-on-write"
-        );
+        assert_eq!(engine.native_sessions[&child].tokens, parent_tokens);
 
+        let rollback_plan =
+            engine.prepare_session_fork(parent, SessionPosition::new(fork_position))?;
+        let rollback_child = engine.fork_session(rollback_plan)?;
         let mut parent_turn = GenerateRequest::new(GeneratePrompt::TokenIds(vec![5]));
         parent_turn.options.max_new_tokens = 1;
         parent_turn.options.temperature = 0.0;
@@ -2437,64 +2119,74 @@ mod tests {
         engine.generate_in_session(parent, parent_turn)?;
         engine.generate_in_session(child, child_turn)?;
         assert_ne!(
-            engine.sessions[&parent].tokens,
-            engine.sessions[&child].tokens
+            engine.native_sessions[&parent].tokens,
+            engine.native_sessions[&child].tokens
         );
         assert_eq!(
-            &engine.sessions[&parent].tokens[..fork_position],
+            &engine.native_sessions[&parent].tokens[..fork_position],
             parent_tokens.as_slice()
         );
         assert_eq!(
-            &engine.sessions[&child].tokens[..fork_position],
+            &engine.native_sessions[&child].tokens[..fork_position],
             parent_tokens.as_slice()
         );
 
-        let rollback_plan =
-            engine.prepare_session_fork(parent, SessionPosition::new(fork_position))?;
-        let rollback_child = engine.fork_session(rollback_plan)?;
+        assert!(matches!(
+            engine.prepare_session_fork(parent, SessionPosition::new(fork_position)),
+            Err(SessionForkError::PositionNotCommitted { .. })
+        ));
         assert_eq!(
-            engine.sessions[&rollback_child].tokens, parent_tokens,
+            engine.native_sessions[&rollback_child].tokens, parent_tokens,
             "a retained committed position must reproduce its exact content"
         );
-        let parent_before_rollback_child = engine.sessions[&parent].tokens.clone();
+        let parent_before_rollback_child = engine.native_sessions[&parent].tokens.clone();
         let mut rollback_turn = GenerateRequest::new(GeneratePrompt::TokenIds(vec![8]));
         rollback_turn.options.max_new_tokens = 1;
         rollback_turn.options.temperature = 0.0;
         rollback_turn.options.stop_on_eos = false;
         engine.generate_in_session(rollback_child, rollback_turn)?;
         assert_eq!(
-            engine.sessions[&parent].tokens, parent_before_rollback_child,
+            engine.native_sessions[&parent].tokens, parent_before_rollback_child,
             "advancing a rollback-bound fork must not mutate its parent"
         );
-        let child_before_parent_rollback = engine.sessions[&child].tokens.clone();
-        let rollback_child_before_parent_rollback = engine.sessions[&rollback_child].tokens.clone();
-        engine.rewind_session_to(parent, SessionPosition::new(fork_position))?;
+        let child_before_parent_rollback = engine.native_sessions[&child].tokens.clone();
+        let rollback_child_before_parent_rollback =
+            engine.native_sessions[&rollback_child].tokens.clone();
+        let error = engine
+            .rewind_session_to(parent, SessionPosition::new(fork_position))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("exact materialized boundary"),
+            "{error:#}"
+        );
         assert_eq!(
-            engine.sessions[&child].tokens, child_before_parent_rollback,
+            engine.native_sessions[&parent].tokens,
+            parent_before_rollback_child
+        );
+        engine.restore_native_session_checkpoint(&checkpoint)?;
+        assert_eq!(engine.native_sessions[&parent].tokens, parent_tokens);
+        assert_eq!(
+            engine.native_sessions[&child].tokens, child_before_parent_rollback,
             "accepted-prefix rollback in one branch must not alter a sibling"
         );
         assert_eq!(
-            engine.sessions[&rollback_child].tokens,
+            engine.native_sessions[&rollback_child].tokens,
             rollback_child_before_parent_rollback
         );
 
         let reused = engine.create_session()?;
-        let sessions_before_lookup = engine.sessions.len();
-        let reused_result = engine.generate_in_session(reused, first)?;
-        assert!(
-            reused_result.prefix_cache_hit_len > 0,
-            "the control session must exercise prefix-cache reuse"
-        );
+        let sessions_before_lookup = engine.native_sessions.len();
+        engine.generate_in_session(reused, first)?;
         assert_eq!(
-            engine.sessions.len(),
+            engine.native_sessions.len(),
             sessions_before_lookup,
             "a cache hit must not mint a hidden child session"
         );
-        let parent_after_hit = engine.sessions[&parent].tokens.clone();
+        let parent_after_hit = engine.native_sessions[&parent].tokens.clone();
         engine.reset_session(reused)?;
         engine.close_session(reused)?;
         assert_eq!(
-            engine.sessions[&parent].tokens, parent_after_hit,
+            engine.native_sessions[&parent].tokens, parent_after_hit,
             "cache reuse carries no parent/child semantic identity"
         );
 
@@ -2508,106 +2200,18 @@ mod tests {
         assert!(engine.session_token_count(child)? > child_count);
         engine.close_session(rollback_child)?;
         engine.close_session(child)?;
-        assert!(!engine.kv_cache.page_table.sequences.contains_key(&parent));
-        assert!(!engine.kv_cache.page_table.sequences.contains_key(&child));
-        assert!(
-            !engine
-                .kv_cache
-                .page_table
-                .sequences
-                .contains_key(&rollback_child)
-        );
+        assert!(engine.native_sessions.is_empty());
         Ok(())
     }
 
     #[test]
-    fn semantic_fork_clones_zero_copy_target_and_speculative_draft_cascade() -> anyhow::Result<()> {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/tiny-llm")
-            .canonicalize()?;
-        let mut engine = Engine::from_dir(
-            &fixture,
-            EngineConfig {
-                draft_model: Some(fixture.clone()),
-                num_speculative_tokens: 2,
-                ..EngineConfig {
-                    decode_backend: crate::EngineDecodeBackend::Ort,
-                    ..EngineConfig::default()
-                }
-            },
-        )?;
-        let parent = engine.create_session()?;
-        let mut first = GenerateRequest::new(GeneratePrompt::TokenIds(vec![2, 4, 3]));
-        first.options.max_new_tokens = 3;
-        first.options.temperature = 0.0;
-        first.options.stop_on_eos = false;
-        first.options.num_speculative_tokens = Some(2);
-        engine.generate_in_session(parent, first)?;
-        let position = engine.session_token_count(parent)?;
-        let parent_draft = engine.sessions[&parent]
-            .draft
-            .as_ref()
-            .context("draft session exists")?;
-        let draft_tokens = parent_draft.tokens.clone();
-        let draft_kv_count = parent_draft.kv_token_count;
-        let draft_seq = parent_draft.seq;
-
-        let plan = engine.prepare_session_fork(parent, SessionPosition::new(position))?;
-        assert!(plan.participants().iter().any(|participant| {
-            participant.kind == SessionForkParticipantKind::SpeculativeCascade
-                && participant.name == "draft"
-        }));
-        let child = engine.fork_session(plan)?;
-        let child_draft = engine.sessions[&child]
-            .draft
-            .as_ref()
-            .context("forked draft session exists")?;
-        assert_ne!(child_draft.seq, draft_seq);
-        assert_eq!(child_draft.tokens, draft_tokens);
-        assert_eq!(child_draft.kv_token_count, draft_kv_count);
-        assert_eq!(
-            engine.sessions[&child].tokens,
-            engine.sessions[&parent].tokens
-        );
-
-        let mut parent_turn = GenerateRequest::new(GeneratePrompt::TokenIds(vec![5]));
-        parent_turn.options.max_new_tokens = 1;
-        parent_turn.options.temperature = 0.0;
-        parent_turn.options.stop_on_eos = false;
-        parent_turn.options.num_speculative_tokens = Some(2);
-        let mut child_turn = parent_turn.clone();
-        child_turn.prompt = GeneratePrompt::TokenIds(vec![6]);
-        engine.generate_in_session(parent, parent_turn)?;
-        engine.generate_in_session(child, child_turn)?;
-        assert_ne!(
-            engine.sessions[&parent].tokens,
-            engine.sessions[&child].tokens
-        );
-        assert_ne!(
-            engine.sessions[&parent]
-                .draft
-                .as_ref()
-                .context("parent draft remains")?
-                .seq,
-            engine.sessions[&child]
-                .draft
-                .as_ref()
-                .context("child draft remains")?
-                .seq
-        );
-        engine.close_session(parent)?;
-        engine.close_session(child)?;
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires ONNX_GENAI_FIM_MODEL_DIR to point at a FIM-capable coder model"]
+    #[ignore = "requires NXRT_FIM_MODEL_DIR to point at a FIM-capable coder model"]
     fn fim_generation_runs_with_fim_capable_model() -> anyhow::Result<()> {
-        let Some(model_dir) = std::env::var("ONNX_GENAI_FIM_MODEL_DIR")
+        let Some(model_dir) = std::env::var("NXRT_FIM_MODEL_DIR")
             .ok()
             .map(std::path::PathBuf::from)
         else {
-            eprintln!("set ONNX_GENAI_FIM_MODEL_DIR to a Qwen2.5-Coder/StarCoder-style model");
+            eprintln!("set NXRT_FIM_MODEL_DIR to a Qwen2.5-Coder/StarCoder-style model");
             return Ok(());
         };
         let mut engine = Engine::from_dir(&model_dir, EngineConfig::default())?;
@@ -2728,7 +2332,7 @@ mod tests {
             original
                 .layers
                 .iter()
-                .any(|l| l.key.iter().any(|&v| v != 0.0))
+                .any(|l| l.key.iter().any(|&v| v != 0))
         );
         engine.close_session(id)?;
         assert!(engine.last_connector_stats().stores > 0);

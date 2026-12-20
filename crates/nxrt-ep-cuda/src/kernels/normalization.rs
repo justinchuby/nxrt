@@ -391,44 +391,6 @@ extern "C" __global__ __launch_bounds__(1024) void residual_rmsnorm_f32_exact(
     rmsnorm_f32_body<true>(x, scale, y, nullptr, skip, sum, red, num_groups, norm_size, epsilon);
 }
 
-// Strict left-to-right serial f32 RMSNorm kept for ONNX_GENAI_CUDA_DISABLE_NORM_CAST_FOLD=1
-// parity debugging/rollback (matches the original unfused cast->f32-norm->cast rounding).
-extern "C" __global__ void rmsnorm_f32_strict(
-    const float* __restrict__ x,
-    const float* __restrict__ scale,
-    float*       __restrict__ y,
-    float*       __restrict__ invstd_out,  // null when not requested
-    const int    num_groups,
-    const int    norm_size,
-    const float  epsilon)
-{
-    const int g = blockIdx.x;
-    if (g >= num_groups) return;
-    const size_t base = (size_t)g * norm_size;
-
-    extern __shared__ float red[];
-    const int tid = threadIdx.x;
-    const int nt  = blockDim.x;
-
-    if (tid == 0) {
-        float ss = 0.0f;
-        for (int j = 0; j < norm_size; ++j) {
-            const float xv = x[base + j];
-            ss = __fadd_rn(ss, __fmul_rn(xv, xv));
-        }
-        red[0] = ss;
-    }
-    __syncthreads();
-
-    const float ms = red[0] / (float)norm_size;
-    const float inv_std = 1.0f / sqrtf(ms + epsilon);
-    if (tid == 0 && invstd_out) invstd_out[g] = inv_std;
-
-    for (int j = tid; j < norm_size; j += nt) {
-        y[base + j] = x[base + j] * inv_std * scale[j];
-    }
-}
-
 extern "C" __global__ void rmsnorm_f16(
     const __half* x,
     const void*   scale,
@@ -497,16 +459,14 @@ extern "C" __global__ void rmsnorm_bf16(
     // Parallel f32 tree reduction of the mean-square. The bf16 activations
     // upcast to f32 losslessly, then accumulate in f32 (matmul-free: just x*x),
     // so precision is full-f32 throughout; only the *summation order* differs
-    // from the serial `rmsnorm_f32` reference (tree vs strict left-to-right).
+    // from a serial left-to-right reference.
     // A pairwise tree is at least as accurate as sequential accumulation (lower
     // error growth, O(log n) vs O(n)), and a per-element f64 oracle confirms the
     // tree result is within a couple of ulp of the f64 ground-truth RMS. Because
     // decode feeds an accuracy-level-4 int4 MatMulNBits (quantized activations),
     // a sub-ulp normalization difference can still flip a downstream int8
     // rounding boundary, so greedy token ids stay byte-exact for the first ~38
-    // steps then exhibit expected sub-ulp greedy sensitivity. The strict
-    // CPU-order serial path remains available via
-    // ONNX_GENAI_CUDA_DISABLE_NORM_CAST_FOLD=1 (routes back to rmsnorm_f32).
+    // steps then exhibit expected sub-ulp greedy sensitivity.
     float ss = 0.0f;
     for (int j = tid; j < norm_size; j += nt) {
         const float xv = __bfloat162float(x[base + j]);
@@ -1544,16 +1504,6 @@ pub(crate) const SKIP_RMSNORM_BLOCK_MAX_GROUPS: u32 = 8;
 /// of two and sizes the `red[tid]` reduction's dynamic shared memory.
 const SKIP_RMSNORM_BLOCK_THREADS: u32 = 1024;
 
-/// Environment opt-out for the decode multi-warp block skip-RMSNorm, mirroring
-/// the other CUDA A/B switches. Any value other than unset/empty/`0` forces the
-/// one-warp half4 kernel even at decode (for A/B measurement or rollback).
-const SKIP_RMSNORM_BLOCK_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_SKIP_RMSNORM_BLOCK";
-
-fn skip_rmsnorm_block_disabled() -> bool {
-    crate::bench_tuning::var_os(SKIP_RMSNORM_BLOCK_DISABLE_ENV)
-        .is_some_and(|value| value != "0" && !value.is_empty())
-}
-
 const SKIP_LAYERNORM_MODULE: &str = "skip_layernorm_typed_v2";
 
 /// Threads per block for the norm reductions (power of two → exact tree reduce).
@@ -1621,17 +1571,6 @@ struct SkipRmsnormSelection {
     reason: &'static str,
 }
 
-/// Environment opt-out for the fp32-gamma warp-half4 path, mirroring the other
-/// CUDA A/B switches. Any value other than unset/empty/`0` forces an fp16
-/// activation norm with an fp32 gamma back onto the generic warp kernel (for
-/// A/B measurement or rollback); an fp16 gamma is unaffected.
-const FP32_GAMMA_WARP_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_FP32_GAMMA_WARP_NORM";
-
-fn fp32_gamma_warp_disabled() -> bool {
-    crate::bench_tuning::var_os(FP32_GAMMA_WARP_DISABLE_ENV)
-        .is_some_and(|value| value != "0" && !value.is_empty())
-}
-
 /// Select the one-warp half4 path by its actual data-layout capabilities, never
 /// by a model-specific hidden dimension.
 fn select_skip_rmsnorm_variant(
@@ -1643,13 +1582,11 @@ fn select_skip_rmsnorm_variant(
 ) -> SkipRmsnormSelection {
     // gamma is only a final multiplicand (never part of the fp32 variance
     // accumulation), so the vectorized warp path serves an fp32 gamma at full
-    // precision too. The A/B switch keeps the pre-existing fp16-gamma-only gate.
-    let gamma_ok = gamma_is_half || !fp32_gamma_warp_disabled();
+    // precision too.
     if is_half
         && dense_skip
         && norm_size.is_multiple_of(SKIP_RMSNORM_WARP_HALF4_MULTIPLE)
         && !has_bias
-        && gamma_ok
     {
         SkipRmsnormSelection {
             variant: SkipRmsnormVariant::F16WarpHalf4,
@@ -2107,7 +2044,6 @@ impl KernelFactory for RmsNormFactory {
             axis,
             epsilon,
             stash,
-            strict_f32_parity: crate::optimizer::norm_cast_fold_disabled(),
             runtime: self.runtime.clone(),
             warmed_signature: Mutex::new(None),
             last_call_capture_safe: AtomicBool::new(false),
@@ -2121,7 +2057,6 @@ pub struct RmsNormKernel {
     axis: i64,
     epsilon: f32,
     stash: RmsNormStash,
-    strict_f32_parity: bool,
     runtime: Arc<CudaRuntime>,
     warmed_signature: Mutex<Option<NormCaptureSignature>>,
     last_call_capture_safe: AtomicBool,
@@ -2231,11 +2166,7 @@ impl RmsNormKernel {
         }
 
         let entry = if self.stash == RmsNormStash::Float32 {
-            if x.dtype == DataType::Float32 && self.strict_f32_parity {
-                "rmsnorm_f32_strict"
-            } else {
-                rmsnorm_entry(x.dtype)
-            }
+            rmsnorm_entry(x.dtype)
         } else {
             "rmsnorm_staged"
         };
@@ -3273,8 +3204,7 @@ impl SkipSimplifiedLayerNormKernel {
         // kernel. The residual/sum outputs stay byte-identical either way; only
         // the fp32 sum-of-squares reduction order changes.
         let use_skip_block = matches!(selection.variant, SkipRmsnormVariant::F16WarpHalf4)
-            && groups_u <= SKIP_RMSNORM_BLOCK_MAX_GROUPS
-            && !skip_rmsnorm_block_disabled();
+            && groups_u <= SKIP_RMSNORM_BLOCK_MAX_GROUPS;
         // The block-tree kernels finish the intra-warp offsets (<= 16) of the
         // sum-of-squares reduction with `__shfl_down_sync` in registers rather
         // than through shared memory, dropping 5 `__syncthreads` and 5 shared
@@ -4725,7 +4655,6 @@ mod tests {
             axis: -1,
             epsilon: 1e-5,
             stash: RmsNormStash::Float32,
-            strict_f32_parity: false,
             runtime: runtime.clone(),
             warmed_signature: Mutex::new(None),
             last_call_capture_safe: AtomicBool::new(false),
@@ -5007,7 +4936,6 @@ mod tests {
                 axis: -1,
                 epsilon: 1e-5,
                 stash: RmsNormStash::Float32,
-                strict_f32_parity: false,
                 runtime: runtime.clone(),
                 warmed_signature: Mutex::new(None),
                 last_call_capture_safe: AtomicBool::new(false),
@@ -5424,7 +5352,7 @@ mod tests {
     /// parallel f32 tree reduction in `rmsnorm_bf16`: the kernel output must
     /// match a per-element f64 ground-truth RMS to within one bf16 ulp, and the
     /// parallel tree mean-square must be at least as close to the f64 truth as
-    /// the strict left-to-right serial f32 order used by `rmsnorm_f32`. This is
+    /// a serial left-to-right f32 sum. This is
     /// the numerical justification (for Chew's precision gate) that the tree
     /// reduction is a legitimate full-f32-precision reduction, not a regression.
     #[test]
@@ -5501,7 +5429,6 @@ mod tests {
             axis: -1,
             epsilon,
             stash: RmsNormStash::Float32,
-            strict_f32_parity: false,
             runtime: runtime.clone(),
             warmed_signature: Mutex::new(None),
             last_call_capture_safe: AtomicBool::new(false),

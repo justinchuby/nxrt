@@ -13,8 +13,8 @@ use std::hint::black_box;
 #[test]
 fn qmoe_topk_and_softmax_storage_reuse_the_admitted_arena() {
     assert!(
-        std::env::var_os("ONNX_GENAI_QMOE_ROUTE_DUMP").is_none(),
-        "routing allocation witness requires normal execution; unset ONNX_GENAI_QMOE_ROUTE_DUMP to exclude explicit diagnostic Vecs"
+        std::env::var_os("NXRT_QMOE_ROUTE_DUMP").is_none(),
+        "routing allocation witness requires normal execution; unset NXRT_QMOE_ROUTE_DUMP to exclude explicit diagnostic Vecs"
     );
     const R: usize = 7;
     const H: usize = 16;

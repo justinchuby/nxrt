@@ -68,23 +68,6 @@ pub(crate) const FUSE_DECAY_SOFTPLUS_ATTR: &str = "com.microsoft.cuda_fuse_decay
 /// chain inline (`-round_store<T>(exp(A_log))`, byte-identical to the two ops).
 pub(crate) const FUSE_NEG_EXP_ATTR: &str = "com.microsoft.cuda_fuse_neg_exp";
 
-/// Whether the warp-cooperative `linear_attention_*_coop` kernel is disabled in
-/// favour of the original one-thread-per-column serial kernel. The warp-coop
-/// kernel distributes each state column across a warp's registers (no
-/// `sc[MAX_D_K]` local-memory spill) and reduces the d_k dot products with
-/// `__shfl_xor` instead of a serial loop; it is DEFAULT-ON. Its warp reductions
-/// sum the retrieval/readout dot products in tree order rather than the serial
-/// kernel's left-to-right order, so fp32 results shift at the ULP level (still
-/// f32 accumulation) — greedy argmax is unaffected. Set
-/// `ONNX_GENAI_CUDA_DISABLE_LINATTN_WARP_COOP=1` (or `true`/`on`) to fall back to
-/// the serial kernel for A/B measurement or to de-risk a future model.
-fn linattn_warp_coop_disabled() -> bool {
-    matches!(
-        crate::bench_tuning::var("ONNX_GENAI_CUDA_DISABLE_LINATTN_WARP_COOP").as_deref(),
-        Some("1") | Some("true") | Some("on")
-    )
-}
-
 const SOURCE: &str = concat!(
     include_str!("exp_cr.cuh"),
     r#"
@@ -776,7 +759,6 @@ impl KernelFactory for LinearAttentionFactory {
             fuse_beta_sigmoid,
             fuse_decay_softplus,
             fuse_neg_exp,
-            warp_coop: !linattn_warp_coop_disabled(),
         }))
     }
 }
@@ -792,7 +774,6 @@ struct LinearAttentionKernel {
     fuse_beta_sigmoid: bool,
     fuse_decay_softplus: bool,
     fuse_neg_exp: bool,
-    warp_coop: bool,
 }
 
 impl std::fmt::Debug for UpdateRule {
@@ -1180,7 +1161,9 @@ impl LinearAttentionKernel {
             return Ok(());
         }
 
-        let warp_coop = self.warp_coop && d_k <= MAX_D_K;
+        // A warp shares each state column across registers and reduces the
+        // dot products in tree order. Larger states use the scratch path.
+        let warp_coop = d_k <= MAX_D_K;
         let scratch_ptr = if geometry.scratch.bytes() == 0 {
             0
         } else {

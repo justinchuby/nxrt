@@ -24,6 +24,15 @@ use nxrt_model_io::Value;
 pub(crate) fn declared_policies(
     workflow: &WorkflowSpec,
 ) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    policies_for_executor(workflow, false)
+}
+
+// Only a decoder-owned executor can publish its committed logical length.
+// An interpreted policy can see logits but has no authority over cache state.
+fn policies_for_executor(
+    workflow: &WorkflowSpec,
+    owns_cache: bool,
+) -> anyhow::Result<std::collections::BTreeSet<String>> {
     let mut invoked = std::collections::BTreeSet::new();
     invoked_components(&workflow.steps, &mut invoked);
     let mut policies = std::collections::BTreeSet::new();
@@ -71,17 +80,17 @@ pub(crate) fn declared_policies(
             "runtime token-policy '{name}' has no 'token' output; declare the selected-token edge"
         );
         anyhow::ensure!(
-            component
-                .ports
-                .outputs
-                .keys()
-                .all(|p| matches!(p.as_str(), "token" | "active" | "done" | "accepted_len")),
+            component.ports.outputs.keys().all(|p| matches!(
+                p.as_str(),
+                "token" | "active" | "done" | "accepted_len"
+            ) || (owns_cache
+                && matches!(p.as_str(), "cache_lengths" | "lengths"))),
             "runtime token-policy '{name}' requests outputs beyond token/active/done/accepted_len; keep cache-length and other graph state authored in the workflow"
         );
         for (port, contract) in &component.ports.outputs {
             let (dtype, rank) = match port.as_str() {
                 "token" => ("int64", 2),
-                "accepted_len" => ("int64", 1),
+                "accepted_len" | "cache_lengths" | "lengths" => ("int64", 1),
                 "active" | "done" => ("bool", 1),
                 _ => unreachable!("output names checked above"),
             };
@@ -439,12 +448,12 @@ impl SelectionVocabulary {
         vocabulary.validate_tokenizer(tokenizer)?;
         Ok(vocabulary)
     }
-    pub(crate) fn for_workflow(
+    pub(crate) fn for_decoder_workflow(
         workflow: &WorkflowSpec,
         tokenizer: &Tokenizer,
         declared_model_width: Option<usize>,
     ) -> anyhow::Result<Self> {
-        let policies = declared_policies(workflow)?;
+        let policies = policies_for_executor(workflow, true)?;
         let vocabulary = if policies.is_empty() {
             match declared_model_width {
                 Some(width) => Self::fixed(width)?,
@@ -1675,6 +1684,7 @@ impl GenerationCore for HostedTokenPolicy<'_> {
 /// outputs. Selection and output validation stay inside the interpreter turn.
 pub(crate) fn run_structured_generation(
     runtime: &super::WorkflowRuntime,
+    mut graph_host: Option<&mut dyn WorkflowNodeHost>,
     request: PipelineGenerateRequest,
     scope: ProcessorAllocationScope,
 ) -> anyhow::Result<super::PipelineOutputs> {
@@ -1770,8 +1780,36 @@ pub(crate) fn run_structured_generation(
             }
             .into());
         }
+        // Graph-owned sampling still consumes request prompt tokens. Honor
+        // explicit tensor overrides and leave application inputs untouched.
+        if let crate::GeneratePrompt::Text(text) = &request.request.prompt
+            && runtime.workflow_spec().inputs.iter().any(|(name, input)| {
+                matches!(input.source, nxrt_metadata::WorkflowInputSource::Request)
+                    && matches!(
+                        input.role,
+                        nxrt_metadata::SemanticInputRole::Runtime {
+                            role: nxrt_metadata::RuntimeInputRole::PromptTokens,
+                            ..
+                        }
+                    )
+                    && !request.inputs.contains_key(name)
+            })
+        {
+            request.request.prompt = crate::GeneratePrompt::TokenIds(runtime.tokenize(text)?);
+        }
+        if graph_host.is_some() {
+            let mut plan = super::workflow::WorkflowExecutionPlan::new(runtime, request)?;
+            let (values, rows) = plan.execute_retained_with_host(&mut graph_host)?;
+            let publications =
+                std::mem::take(&mut *runtime.worker.last_output_publications.borrow_mut());
+            return Ok(runtime.package_outputs(values, rows, publications));
+        }
         return runtime.run_workflow_outputs(request);
     }
+    anyhow::ensure!(
+        graph_host.is_none(),
+        "interpreted PCM streaming requires graph-owned sampling"
+    );
     validate_structured_selection_edges(runtime.workflow_spec(), &policies)
         .map_err(crate::ProcessorConfigurationError::classify)?;
     let PreparedInterpretedGeneration {
@@ -3074,7 +3112,7 @@ graph {name:"actual_post_decoder_target_adapter"
             let missing = logs.path().join("absent-onnxruntime-library");
             let mut child=ChildOwner(std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact","pipeline::token_policy::tests::native_interpreted_policy_executes_after_real_ort_load_refusal_in_fresh_process","--nocapture","--test-threads=1"])
-                .env(CHILD,"1").env("ONNX_GENAI_ORT_LIB",missing).env_remove("ONNX_GENAI_ORT_LIB_DIR").env_remove("NXRT_ORT_LIB_DIR")
+                .env(CHILD,"1").env("NXRT_ORT_LIB",missing).env_remove("NXRT_ORT_LIB_DIR").env_remove("NXRT_ORT_LIB_DIR")
                 .stdout(std::fs::File::create(&stdout).unwrap()).stderr(std::fs::File::create(&stderr).unwrap()).spawn().unwrap());
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let status = loop {
@@ -3111,8 +3149,7 @@ graph {name:"actual_post_decoder_target_adapter"
         .expect("explicit ORT must fail in fresh invalid-library process");
         let message = format!("{error:#}");
         assert!(
-            message.contains("ONNX_GENAI_ORT_LIB")
-                && message.contains("absent-onnxruntime-library"),
+            message.contains("NXRT_ORT_LIB") && message.contains("absent-onnxruntime-library"),
             "{message}"
         );
         let mut engine = engine(EngineDecodeBackend::Native);
@@ -3283,7 +3320,7 @@ graph {name:"actual_post_decoder_target_adapter"
             assert!(tokenizer.inner().id_to_token(63).is_none());
             let workflow: WorkflowSpec =
                 serde_json::from_value(metadata["pipeline"]["workflow"].clone())?;
-            let authority = SelectionVocabulary::for_workflow(&workflow, &tokenizer, None)?;
+            let authority = SelectionVocabulary::for_decoder_workflow(&workflow, &tokenizer, None)?;
             assert_eq!(authority, SelectionVocabulary::fixed(64)?);
             assert!(authority.validate_row(63).is_err());
             assert!(SelectionVocabulary::fixed(7)?.validate_row(8).is_err());

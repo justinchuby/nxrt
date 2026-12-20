@@ -43,6 +43,7 @@ bench-tuning = []
 gpu-tests = ["bench-tuning", "nxrt-cuda-memory/gpu-tests"]
 
 [dependencies]
+nxrt-tracer = { workspace = true }
 nxrt-memory-api = { workspace = true }
 nxrt-ir = { workspace = true }
 nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.9", default-features = false }

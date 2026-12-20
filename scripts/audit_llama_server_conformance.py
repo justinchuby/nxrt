@@ -529,7 +529,7 @@ def cargo_context(
             (
                 "CARGO_",
                 "RUST",
-                "ONNX_GENAI_",
+                "NXRT_",
                 "ORT_",
                 "CC_",
                 "CXX_",

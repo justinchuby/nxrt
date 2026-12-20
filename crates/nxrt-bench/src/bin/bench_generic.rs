@@ -32,7 +32,7 @@ struct Args {
     /// after the measured runs. Warmups are excluded: the accumulator is reset
     /// once warmup finishes, so every printed total covers exactly `--runs`
     /// native runs. This is the only way to attribute the part of a run that
-    /// the per-op profiler (`ONNX_GENAI_PROFILE_OPS=1`) leaves undifferentiated,
+    /// the per-op profiler (`NXRT_PROFILE=ops`) leaves undifferentiated,
     /// because that one times node execution and nothing around it.
     ///
     /// Does not enable the activation-memory planner. That planner re-plans
@@ -66,7 +66,7 @@ struct Args {
     /// the native EP does not have.
     #[arg(long, default_value_t = 0)]
     ort_inter_threads: i32,
-    /// Native CPU decode-pool width. `0` leaves `ONNX_GENAI_CPU_DECODE_THREADS`
+    /// Native CPU decode-pool width. `0` leaves `NXRT_CPU_DECODE_THREADS`
     /// exactly as inherited. Any other value sets it before the session is
     /// built, so a thread-matched A/B is enforced by this tool rather than by
     /// the operator remembering to export the variable.
@@ -96,7 +96,7 @@ const F16_EPSILON: f32 = 9.765_625e-4;
 
 /// The native CPU EP's decode-pool width knob. Read once into a `OnceLock` by
 /// the EP, so it must be set before the first session is built.
-const NATIVE_DECODE_THREADS_ENV: &str = "ONNX_GENAI_CPU_DECODE_THREADS";
+const NATIVE_DECODE_THREADS_ENV: &str = "NXRT_CPU_DECODE_THREADS";
 
 struct InputPair {
     name: String,
@@ -630,7 +630,7 @@ impl Stats {
 /// CPU kernels in this build use the native implementation.
 /// What a row needs in order to carry a width label honestly.
 ///
-/// Two independent mechanisms answer to `ONNX_GENAI_CPU_DECODE_THREADS`, and a
+/// Two independent mechanisms answer to `NXRT_CPU_DECODE_THREADS`, and a
 /// row is only mislabelled if *neither* delivered what was asked for:
 ///
 /// - the **persistent SPMD decode pool**, entered only through
@@ -811,7 +811,7 @@ fn report_native_width(requested: Option<usize>) -> String {
 /// t=16 and still be worthless because a co-tenant owned two of the sixteen.
 ///
 /// Why this belongs in the shared binary rather than only in the decode bench:
-/// `ONNX_GENAI_CPU_DECODE_THREADS=N` confines the process to N CPUs, and a
+/// `NXRT_CPU_DECODE_THREADS=N` confines the process to N CPUs, and a
 /// dispatch is a barrier, so one foreign thread on one of those N CPUs costs the
 /// whole dispatch rather than `1/N` of it. Measured reversibly at width 2: a
 /// single pinned spinner inside the set was a clean 2x wall regression at
@@ -1032,7 +1032,7 @@ fn ort_spin_overlap_warning(
          before the native EP applies its process affinity. ORT's threads spin between runs, so a \
          share of that spin lands on the native arm's CPUs during its timed region and inflates \
          the native number only (measured +32% at width 8; ~78% of it recovered by \
-         ONNX_GENAI_ORT_SESSION_OPTIONS=session.intra_op.allow_spinning=0). Use --native-only for \
+         NXRT_ORT_SESSION_OPTIONS=session.intra_op.allow_spinning=0). Use --native-only for \
          a headline native number. Do NOT taskset both arms onto the same CPUs to make it \
          'symmetric': that concentrates the whole spin onto the native arm and measured 5x worse."
     ))
@@ -1074,7 +1074,7 @@ fn ort_spin_overlap_warning(
 /// 4. `--ort-only` opts out: there is no native arm to match, so narrowing ORT
 ///    there would silently alter the very baseline that mode exists to record.
 /// 5. Otherwise the budget is the width the operator asked the native pool for
-///    -- via `--native-threads` or an inherited `ONNX_GENAI_CPU_DECODE_THREADS`
+///    -- via `--native-threads` or an inherited `NXRT_CPU_DECODE_THREADS`
 ///    -- and it is applied only when ORT would otherwise build a *wider* pool
 ///    than that. A run that asked for no particular width is never matched:
 ///    there is no budget to match it to.
@@ -1108,7 +1108,7 @@ fn ort_spin_overlap_warning(
 ///
 /// The bias is therefore *not* "confined process versus machine-sized ORT". It
 /// is specifically **`--native-threads N` (or an inherited
-/// `ONNX_GENAI_CPU_DECODE_THREADS`)**, where the native pool pins the process
+/// `NXRT_CPU_DECODE_THREADS`)**, where the native pool pins the process
 /// *after* the ORT session has already been built at the startup mask's width.
 /// That ordering is what leaves 32 ORT threads spinning on N cores, and it is
 /// why the gate compares against `min(startup mask, online CPUs)`.
@@ -1238,7 +1238,7 @@ fn main() -> Result<()> {
             );
         }
         // Turn the executor's phase accounting on programmatically rather than
-        // through `NXRT_EXEC_PHASE_PROFILE`, so the flag works on its own and
+        // through `NXRT_PROFILE=phases`, so the flag works on its own and
         // cannot be half-set by an inherited environment.
         nxrt_session::diagnostics::enable_exec_phase_profile_for_process();
     }
@@ -1250,7 +1250,7 @@ fn main() -> Result<()> {
         .map_err(anyhow::Error::msg)?;
 
     // Set the native decode-pool width *before* anything builds a session: the
-    // EP reads `ONNX_GENAI_CPU_DECODE_THREADS` once into a `OnceLock`, so a
+    // EP reads `NXRT_CPU_DECODE_THREADS` once into a `OnceLock`, so a
     // later write would be ignored and silently produce an unmatched A/B.
     if args.native_threads > 0 {
         // SAFETY: single-threaded startup, before any session, thread pool or

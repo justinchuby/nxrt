@@ -551,11 +551,14 @@ mod context_limit_tests {
                 crate::NativeDecodeExtent::Query,
             )]);
         }
-        config = config.with_backend_config(super::BackendConfig::Ort);
-        assert_eq!(config.decode_backend, super::EngineDecodeBackend::Ort);
-        assert_eq!(config.native_device, None);
-        assert_eq!(config.native_decode_batch, None);
-        assert!(config.native_shared_kv_axes.is_none());
+        config = config.with_backend_config(super::BackendConfig::Native {
+            device: Some(crate::NativeDecodeDevice::Cpu),
+            decode_batch: Some(2),
+            decode_precision: nxrt_session::DecodePrecision::Model,
+        });
+        assert_eq!(config.decode_backend, super::EngineDecodeBackend::Native);
+        assert_eq!(config.native_decode_batch, Some(2));
+        assert!(config.native_shared_kv_axes.is_some());
 
         let err = GenerateOptions::default()
             .try_with_max_new_tokens(0)

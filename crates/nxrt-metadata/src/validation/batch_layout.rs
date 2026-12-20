@@ -1658,8 +1658,7 @@ pub(super) fn validate_session_continuity(workflow: &WorkflowSpec, errors: &mut 
                                 )),
                                 // The lease is written to that value before the
                                 // pass, which every way of invoking a component
-                                // reads — generically, fused into an execution
-                                // island, through a host contract, or redirected
+                                // reads — directly, through a host contract, or redirected
                                 // by an override. A step that also defines it
                                 // would overwrite the lease and restart the
                                 // session with no error, so such a package is

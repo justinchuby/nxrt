@@ -185,7 +185,7 @@ impl Engine {
         {
             self.require_active_cuda_checkpoint_owner(session)?;
             anyhow::ensure!(
-                self.native_proposer.is_none() && self.draft.is_none() && self.eagle3.is_none(),
+                self.native_proposer.is_none(),
                 "cannot checkpoint CUDA session {session} with separately owned proposer state; disable the proposer or use a supported host checkpoint"
             );
             let logical = self
@@ -668,10 +668,6 @@ impl Engine {
     }
 
     pub(super) fn require_native_file_participants(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.draft.is_none() && self.eagle3.is_none(),
-            "Native complete portable files require independently owned Native proposer codecs; reload the auxiliary graph through its Native participant instead of an ORT Draft/Eagle session"
-        );
         super::native_proposer_state::NativeProposerState::require_portable_supported(
             self.native_proposer.as_ref(),
         )
@@ -721,14 +717,16 @@ mod tests {
     fn parked_cuda_restore_fence_failure_quarantines_only_parked_owner() -> anyhow::Result<()> {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-native-scalar-gqa");
-        let mut engine = Engine::from_dir(
+        let mut engine = Engine::from_dir_with_session_options(
             &fixture,
             EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
-                native_device: Some(crate::NativeDecodeDevice::Cuda { index: Some(0) }),
                 native_decode_batch: Some(1),
                 ..EngineConfig::default()
             },
+            crate::engine::LoadOptions::with_execution_provider(
+                nxrt_runtime_config::EpSelection::new("cuda"),
+            ),
         )?;
         let parked = engine.create_session()?;
         let peer = engine.create_session()?;

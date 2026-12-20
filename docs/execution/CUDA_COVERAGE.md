@@ -71,7 +71,7 @@ untimed production-path assertions on an idle GPU. Each selector must report
 one passing test, not zero selected or one ignored.
 
 ```bash
-export CUDA_VISIBLE_DEVICES=0 ONNX_GENAI_CUDA_DEVICE=0 NXRT_REQUIRE_CUDA=1
+export CUDA_VISIBLE_DEVICES=0 NXRT_CUDA_DEVICE=0 NXRT_REQUIRE_CUDA=1
 scripts/hostlock.sh run --reason "M5 CUDA lifecycle assertions" --wait -- bash -eu -c '
   cargo test --release -p nxrt-engine --features gpu-tests,cuda-13000 \
     --test native_cuda_default_off_state_capture_gpu \
@@ -365,7 +365,7 @@ retains the same BF16 add rounding, normalization kernel, and residual output.
 Serializable standalone graphs keep the standard operators. Direct contrib
 models and ORT's internal fusion still use the existing contrib registration.
 
-The separate FP32 experiment, enabled by `ONNX_GENAI_CUDA_ENABLE_F32_RESIDUAL_RMS_FUSION=1`
+The separate FP32 experiment, enabled by `NXRT_CUDA_ENABLE_F32_RESIDUAL_RMS_FUSION=1`
 in a `bench-tuning` build, retains both the normalized output and its original
 rounded residual. It requires a constant FP32 scale vector and uses the
 standalone FP32 reduction rather than the

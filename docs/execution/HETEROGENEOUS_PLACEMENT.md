@@ -2,8 +2,8 @@
 
 > Native CUDA requests with top-level managed string operations attempt mixed
 > placement when CPU fallback is allowed. Other graphs still opt in with
-> `ONNX_GENAI_HETERO=1`. This is a static execution slice, not broad
-> stateful-decode support. `ONNX_GENAI_REQUIRE_CUDA=1` rejects CPU placement.
+> `NXRT_HETERO=1`. This is a static execution slice, not broad
+> stateful-decode support. `NXRT_REQUIRE_CUDA=1` rejects CPU placement.
 
 ## What exists today
 
@@ -20,7 +20,7 @@ for installed providers. Existing single-provider callers keep their placement b
 
 The ordered path selects the first configured EP that covers the whole graph,
 including managed strings and the bodies of control-flow nodes executed by the
-runtime. If none does, `ONNX_GENAI_HETERO=1` permits eligible static splits
+runtime. If none does, `NXRT_HETERO=1` permits eligible static splits
 across the configured EPs and the CPU fallback. Managed-string splits for a
 CUDA primary still use the existing CUDA/host placement path. Control-flow
 and sequence graphs cannot split; they use the existing CUDA-to-CPU fallback
@@ -142,7 +142,7 @@ cargo test --locked -p nxrt-session hetero::tests -- --nocapture
 The real CUDA acceptance test on a configured CUDA 13.1 host:
 
 ```powershell
-$env:ONNX_GENAI_HETERO = "1"
+$env:NXRT_HETERO = "1"
 $env:NXRT_REQUIRE_CUDA = "1"
 cargo test --locked -p nxrt-session --features gpu-tests `
   --test hetero_cuda_gpu -- --test-threads=1 --nocapture

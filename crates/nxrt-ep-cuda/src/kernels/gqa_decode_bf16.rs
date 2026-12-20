@@ -515,12 +515,11 @@ pub(super) fn run(
     // dependent-load latency is fully exposed. Aim for multiple waves of
     // concurrent CTAs across the device, then let the device-side per-split key
     // floor trim this back on short sequences. Four waves mirrors the fp16
-    // tuning and keeps the same rollback knob for bf16 decode.
+    // tuning for bf16 decode.
     const TARGET_WAVES: usize = 4;
     let multiprocessors = runtime.capabilities().multiprocessor_count().max(1) as usize;
     let target_blocks = multiprocessors.saturating_mul(TARGET_WAVES);
-    let split_fill = super::gqa_decode::split_fill_override(MAX_SPLITS)
-        .unwrap_or_else(|| target_blocks.div_ceil(rows.max(1)).clamp(1, MAX_SPLITS));
+    let split_fill = target_blocks.div_ceil(rows.max(1)).clamp(1, MAX_SPLITS);
     let split_fill_i = i32::try_from(split_fill).unwrap_or(MAX_SPLITS as i32);
 
     // Dynamic shared: warp_max[warps] + warp_sum[warps] + warp_acc[warps*head].

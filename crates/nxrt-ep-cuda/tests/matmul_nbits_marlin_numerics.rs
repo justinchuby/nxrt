@@ -357,7 +357,7 @@ fn current_path_matches_f64_oracle_projection_shapes() {
 }
 
 // ---------------------------------------------------------------------------
-// GPU gate: the opt-in fp16 (ORT-matching) wide GEMV (ONNX_GENAI_GEMV_FP16=1)
+// GPU gate: the opt-in fp16 (ORT-matching) wide GEMV (NXRT_GEMV_FP16=1)
 // ---------------------------------------------------------------------------
 
 /// glm's real block-128 decode (M=1) projection shapes. block-128 is the group
@@ -374,7 +374,7 @@ const GLM_DECODE_SHAPES: &[(&str, usize, usize)] = &[
 /// **Accuracy gate for the opt-in fp16 (ORT-matching) wide GEMV.**
 ///
 /// The fp16 kernel (`matmul_nbits_gemv_f16_general_bs_wide_multicol_fp16`,
-/// selected by `ONNX_GENAI_GEMV_FP16=1`) runs the per-chunk MAC in fp16
+/// selected by `NXRT_GEMV_FP16=1`) runs the per-chunk MAC in fp16
 /// `__hfma2` and keeps the *entire per-lane K reduction* in fp16 `__half2`
 /// accumulators — exactly matching ORT's `MatMulFloat4BitsKernelM1` (the
 /// equal-conditions fp16-vs-fp16 path); fp32 is used ONLY in the final
@@ -393,7 +393,7 @@ const GLM_DECODE_SHAPES: &[(&str, usize, usize)] = &[
 /// fp16 output actually diverges from fp32 (proving the fp16 kernel — not the
 /// fp32 fallback — was exercised).
 ///
-/// `ONNX_GENAI_GENERAL_SPLITK=0` pins the wide/multicol entry so the selection is
+/// `NXRT_GENERAL_SPLITK=0` pins the wide/multicol entry so the selection is
 /// deterministic regardless of the device's SM count.
 #[cfg_attr(
     not(feature = "gpu-tests"),
@@ -405,7 +405,7 @@ fn fp16_mixed_gemv_matches_f64_oracle_glm_decode() {
     // Pin the wide/multicol entry (not split-K) so both the fp32 reference and
     // the fp16 candidate route through the same wide GEMV family on every GPU.
     // SAFETY: single-threaded test body; restored before returning.
-    unsafe { std::env::set_var("ONNX_GENAI_GENERAL_SPLITK", "0") };
+    unsafe { std::env::set_var("NXRT_GENERAL_SPLITK", "0") };
 
     let mut fp16_overall = ParityReport {
         all_finite: true,
@@ -426,14 +426,14 @@ fn fp16_mixed_gemv_matches_f64_oracle_glm_decode() {
                 let p = Int4Problem::new(1, k, n, 128, scales_fp16, asymmetric, seed);
 
                 // fp32 multicol reference (env off) — the precise int4 kernel.
-                unsafe { std::env::remove_var("ONNX_GENAI_GEMV_FP16") };
+                unsafe { std::env::remove_var("NXRT_GEMV_FP16") };
                 let fp32 = run_matmul_nbits_f16(&ep, &p);
                 let fp32_report = p.parity(&fp32);
 
                 // fp16 mixed candidate (env on).
-                unsafe { std::env::set_var("ONNX_GENAI_GEMV_FP16", "1") };
+                unsafe { std::env::set_var("NXRT_GEMV_FP16", "1") };
                 let fp16 = run_matmul_nbits_f16(&ep, &p);
-                unsafe { std::env::remove_var("ONNX_GENAI_GEMV_FP16") };
+                unsafe { std::env::remove_var("NXRT_GEMV_FP16") };
                 let fp16_report = p.parity(&fp16);
 
                 // Sentinel: the fp16 kernel must actually have been selected —
@@ -468,7 +468,7 @@ fn fp16_mixed_gemv_matches_f64_oracle_glm_decode() {
             }
         }
     }
-    unsafe { std::env::remove_var("ONNX_GENAI_GENERAL_SPLITK") };
+    unsafe { std::env::remove_var("NXRT_GENERAL_SPLITK") };
 
     eprintln!(
         "[marlin-numerics] FP16-MIXED GLM DECODE (block-128, M=1): \

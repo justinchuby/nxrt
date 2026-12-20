@@ -24,7 +24,7 @@
 //! ```text
 //! cargo bench -p nxrt-ep-cpu --bench matmul_nbits_prefill_ab
 //! ```
-//! `ONNX_GENAI_PROFILE_MM=1` additionally prints the per-phase prepack lines
+//! `NXRT_PROFILE=mm` additionally prints the per-phase prepack lines
 //! (`dequant-kn` vs `dequant-nk`) the route change is visible in.
 
 mod common;

@@ -93,18 +93,21 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
     )?;
     // SAFETY: the test runner supplies the CUDA plugin built from this checkout.
     let spec = unsafe {
-        StrictDevicePluginSpec::configured_cuda(path, memory, PluginDeviceGeometry::Static)
+        nxrt_session::plugin_interop::cuda::configured_device_spec(
+            path,
+            memory,
+            PluginDeviceGeometry::Static,
+        )
     }?;
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
         Default::default(),
     )?);
-    let build = |tamper: bool, extra: bool, short: bool| -> SessionResult {
+    let build = |gather: bool, tamper: bool, extra: bool, short: bool| -> SessionResult {
         let mut graph = Graph::new();
         graph.set_opset_import("", 29);
         graph.set_opset_import(gguf_functions::DOMAIN, gguf_functions::VERSION as u64);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 32]));
         let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
-        graph.add_input(x);
         graph.add_output(y);
         let mut quant = Vec::new();
         for code in [1u8, 2] {
@@ -121,6 +124,34 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
                 quant,
             ))),
         );
+        if gather {
+            let ids = graph.create_named_value("ids", DataType::Int64, static_shape([2]));
+            graph.add_input(ids);
+            let rows = gguf_functions::PackedGetRows {
+                format: Format::Q8_0,
+                shape: vec![2, 32],
+                batch_dims: 0,
+                output_dtype: DataType::Float32,
+            }
+            .function()
+            .unwrap();
+            let mut call = Node::new(
+                NodeId(0),
+                &rows.name,
+                vec![Some(weight), Some(ids)],
+                vec![x],
+            );
+            call.set_domain(&rows.domain);
+            call.overload.clone_from(&rows.overload);
+            call.version = Some(gguf_functions::VERSION);
+            graph.insert_node(call);
+            graph.model_functions.insert(
+                ModelFunctionKey::from_function(&rows),
+                nxrt_loader::build_model_function(&rows, Some(12), Arc::from([]))?,
+            );
+        } else {
+            graph.add_input(x);
+        }
         let declaration = gguf_functions::packed_mul_mat(Format::Q8_0, 2, 32).unwrap();
         let mut f = declaration.clone();
         if tamper {
@@ -167,7 +198,7 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
         Ok(builder.model_bytes(bytes).build()?)
     };
 
-    let mut session = build(false, false, false)?;
+    let mut session = build(false, false, false, false)?;
     assert!(session.execution_provider_fallback_report().is_none());
     assert_eq!(session.graph().num_nodes(), 1);
     let artifact = session
@@ -200,17 +231,47 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
     assert_eq!(output.len(), 1);
     assert_eq!(output[0].to_vec_f32(), [32., 64., 32., 64.]);
     assert!(
-        build(true, false, false).is_err(),
+        build(false, true, false, false).is_err(),
         "tampered body must not be retained"
     );
     assert!(
-        build(false, true, false).is_err(),
+        build(false, false, true, false).is_err(),
         "extra operand must not become a CUDA bias"
     );
     assert!(
-        build(false, false, true).is_err(),
+        build(false, false, false, true).is_err(),
         "short weight must be refused at load"
     );
+    let mut decoder = build(true, false, false, false)?;
+    assert!(decoder.execution_provider_fallback_report().is_none());
+    assert_eq!(decoder.graph().num_nodes(), 1);
+    let artifact = decoder
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("configured CUDA decoder partition");
+    let projected = artifact.shape_graph();
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_eq!(
+        projected.inputs().len(),
+        1,
+        "the table remains owned by the plugin"
+    );
+    assert_eq!(projected.num_nodes(), 2);
+    assert!(projected.nodes().values().any(|node| {
+        node.domain() == gguf_functions::DOMAIN && node.op_type == gguf_functions::PACKED_GET_ROWS
+    }));
+    for (ids, expected) in [
+        ([1, 0], [64., 128., 32., 64.]),
+        ([0, 1], [32., 64., 64., 128.]),
+    ] {
+        let ids = Tensor::from_i64(&[2], &ids)?;
+        let output = decoder.run(&[("ids", &ids)])?;
+        assert_eq!(output[0].to_vec_f32(), expected);
+    }
     Ok(())
 }
 
@@ -228,6 +289,84 @@ fn relu_graph(extent: usize) -> Graph {
         vec![output],
     ));
     graph
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn explicit_cuda_missing_plugin_never_falls_back() -> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "NXRT_TEST_EXPLICIT_CUDA_MISSING_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let exe = std::env::current_exe()?;
+        let expected = exe.join("missing-cuda-plugin");
+        let result = std::process::Command::new(exe)
+            .args(["--exact", "explicit_cuda_missing_plugin_never_falls_back"])
+            .env(CHILD, &expected)
+            .env(
+                nxrt_session::plugin_interop::cuda::CUDA_EP_LIB_ENV,
+                &expected,
+            )
+            .output()?;
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return Ok(());
+    }
+    let result = InferenceSession::builder()
+        .model_graph(relu_graph(2), Default::default())
+        .device(explicit_cuda_preference())
+        .build();
+    let Err(error) = result else {
+        panic!("explicit CUDA accepted a missing plugin");
+    };
+    assert!(error.to_string().contains("missing-cuda-plugin"), "{error}");
+    let mut automatic = InferenceSession::builder()
+        .model_graph(relu_graph(2), Default::default())
+        .build()?;
+    let x = Tensor::from_f32(&[2], &[-2., 3.])?;
+    assert_eq!(automatic.run(&[("x", &x)])?[0].to_vec_f32(), [0., 3.]);
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn explicit_cuda_preference() -> nxrt_session::DevicePreference {
+    nxrt_session::DevicePreference::Explicit {
+        device_type: DeviceType::Cuda,
+        index: 0,
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires device 0 and the configured CUDA cdylib discoverable by ordinary Session selection"]
+fn explicit_cuda_device_preferences_use_the_configured_plugin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut session = InferenceSession::builder()
+        .model_graph(relu_graph(2), Default::default())
+        .device(explicit_cuda_preference())
+        .build()?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    let node = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .expect("one CUDA partition");
+    let artifact = node
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("explicit CUDA must load a Device plugin partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let x = Tensor::from_f32(&[2], &[-2., 3.])?;
+    assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [0., 3.]);
+    let mut preferred = InferenceSession::builder()
+        .model_graph(relu_graph(2), Default::default())
+        .device(nxrt_session::DevicePreference::Gpu { index: Some(0) })
+        .build()?;
+    assert_eq!(preferred.device_id(), nxrt_ir::DeviceId::cuda(0));
+    assert_eq!(preferred.run(&[("x", &x)])?[0].to_vec_f32(), [0., 3.]);
+    Ok(())
 }
 
 #[test]

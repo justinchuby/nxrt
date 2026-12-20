@@ -145,7 +145,7 @@ fn peek_head(engine: &Engine) -> anyhow::Result<Vec<u32>> {
         let mut decoder = model
             .session
             .decode(nxrt_mobius::proposal::mtp::MtpDecodeOptions {
-                kv_mode: model.kv_mode,
+                kv_mode: model.config.kv_mode,
                 batch_size: 1,
                 hc_mult: model.runtime_config.hc_mult,
                 hidden_state_rank4: model.runtime_config.target_hidden_layout
@@ -332,57 +332,6 @@ fn native_mtp_state_file_roundtrip_preserves_complete_head_target_and_warm_none(
             expected_state.cpu_kv_snapshot()
         );
     }
-    Ok(())
-}
-
-#[test]
-fn native_mtp_reference_model_does_not_create_native_owner_on_state_requests() -> anyhow::Result<()>
-{
-    use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
-    // This tests ReferenceBackend ownership refusal, not Native RNG support.
-    // Keep the same authored lifetime while loading the real original head.
-    let root = declared_fixture()?;
-    let metadata_path = root.path().join("inference_metadata.yaml");
-    let mut metadata: serde_yaml::Value = serde_yaml::from_slice(&std::fs::read(&metadata_path)?)?;
-    metadata["speculative"]["proposal_execution"]["kernel_state_lifetime"] =
-        serde_yaml::Value::String("session_retained".into());
-    std::fs::write(metadata_path, serde_yaml::to_string(&metadata)?)?;
-    assert!(
-        !std::fs::read_to_string(root.path().join("mtp/model.onnx.textproto"))?
-            .contains("independent_mtp_seeded_probe")
-    );
-    let reference = Engine::from_dir(
-        root.path(),
-        EngineConfig {
-            decode_backend: EngineDecodeBackend::Ort,
-            auto_enable_mtp: true,
-            ..Default::default()
-        },
-    )?;
-    let model = reference
-        .ort_mtp
-        .as_ref()
-        .context("the ORT reference fixture must load its declared MTP head")?;
-    assert!(matches!(
-        &model.native_owner,
-        NativeMtpModelOwner::ReferenceBackend
-    ));
-    let memory = reference.governor.memory();
-    let process = reference.governor.process_memory_manager();
-    let before = (memory.used(Tier::Host), process.process_used(Tier::Host));
-    assert!(model.native_physical_owner().is_err());
-    assert!(model.capture_native_state().is_err());
-    assert!(model.require_native_execution_state().is_err());
-    assert!(matches!(
-        &model.native_owner,
-        NativeMtpModelOwner::ReferenceBackend
-    ));
-    assert_eq!(
-        (memory.used(Tier::Host), process.process_used(Tier::Host)),
-        before,
-        "ReferenceBackend rejection must not allocate a Native owner or scope"
-    );
     Ok(())
 }
 

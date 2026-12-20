@@ -361,9 +361,49 @@ enum ResolvedKind {
         facts: Box<qwen4exp_facts::Qwen4ExpDefinition>,
         module: Box<crate::models::hybrid::HybridBackbone>,
         cache_dtype: DataType,
+        value_cache_dtype: DataType,
     },
 }
 impl ResolvedDecoder {
+    /// Override V independently of the K storage selected during resolution.
+    /// Recurrent and index state keep their own precision contracts.
+    pub fn set_value_cache_dtype(&mut self, dtype: DataType) -> Result<()> {
+        if !matches!(
+            dtype,
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
+        ) {
+            return Err(MobiusError::InvalidArgument(format!(
+                "invalid V storage {dtype:?}"
+            )));
+        }
+        match &mut self.model {
+            ResolvedKind::Dense(module) => module.value_cache_dtype = dtype,
+            ResolvedKind::Sequential(module) => module.value_cache_dtype = dtype,
+            ResolvedKind::NemoChonk(module) => module.value_cache_dtype = dtype,
+            ResolvedKind::DsaMhc(module) => module.value_cache_dtype = dtype,
+            ResolvedKind::Gemma4(module) => {
+                for layer in &mut module.layers {
+                    layer.attn.value_cache_dtype = dtype;
+                }
+            }
+            ResolvedKind::Lfm3(module) => {
+                for layer in &mut module.layers {
+                    if let crate::models::lfm3::Mixer::Attention(attn) = &mut layer.mixer {
+                        attn.value_cache_dtype = dtype;
+                    }
+                }
+            }
+            ResolvedKind::Hybrid {
+                value_cache_dtype, ..
+            } => *value_cache_dtype = dtype,
+            _ => {
+                return Err(MobiusError::InvalidArgument(
+                    "decoder does not support independent K/V storage".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
     fn source_value_requirements(&self) -> Result<Vec<UnvalidatedSourceValue>> {
         let bindings = match &self.model {
             ResolvedKind::Dense(module) => module.rotary_factor_bindings(),
@@ -819,6 +859,7 @@ impl ResolvedDecoder {
                 facts,
                 module,
                 cache_dtype,
+                value_cache_dtype,
             } => {
                 if sequence_source != nxrt_metadata::SequenceInputKind::TokenIds {
                     return Err(MobiusError::InvalidArgument("hybrid text task requires true token IDs; InputsEmbeds additionally needs explicit lexical IDs and actual media-position/mask producers, which this task does not declare".into()));
@@ -833,6 +874,7 @@ impl ResolvedDecoder {
                     prefer_fixed_qsa,
                     prefer_fixed_sparse_qsa,
                     *cache_dtype,
+                    *value_cache_dtype,
                     extras,
                 )
             }
@@ -1249,10 +1291,10 @@ fn resolve_header_topology(
     ) {
         if !matches!(
             options.cache_dtype,
-            DataType::Float32 | DataType::Float16 | DataType::Float8E4M3FN
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
         ) {
             return Err(MobiusError::InvalidArgument(
-                "hybrid text task requires F32, F16 or fixed-capacity FP8 K/V storage".into(),
+                "hybrid text task requires F32, F16, BF16 or FP8 K/V storage".into(),
             ));
         }
         let facts = qwen4exp_facts::Qwen4ExpDefinition::from_index(
@@ -1268,6 +1310,7 @@ fn resolve_header_topology(
             facts: Box::new(facts),
             module: Box::new(module),
             cache_dtype: options.cache_dtype,
+            value_cache_dtype: options.cache_dtype,
         })
     } else {
         wrap(ResolvedKind::Dense(Box::new(resolve_dense(

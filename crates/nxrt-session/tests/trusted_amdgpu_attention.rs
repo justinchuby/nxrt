@@ -5,12 +5,13 @@ use std::{collections::HashMap, sync::Arc};
 use nxrt_ep_api::abi::{
     PLUGIN_FUSED_OP, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
     PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition, PluginPartitionArtifact,
-    PluginSessionOptions, StrictDevicePluginSpec, amdgpu_plugin::discover_amdgpu_plugin_library,
+    PluginSessionOptions, StrictDevicePluginSpec,
 };
 use nxrt_ir::{
     Attribute, DataType, DeviceType, Dim, Graph, Node, NodeId, SymbolId, TensorData, ValueId,
     WeightRef,
 };
+use nxrt_session::plugin_interop::amdgpu::discover_amdgpu_plugin_library;
 use nxrt_session::{DevicePreference, InferenceSession, PluginExecutionProvider, Tensor};
 
 fn graph(
@@ -160,6 +161,327 @@ fn half_cache_graph(key: usize, value: usize) -> (Graph, [SymbolId; 3], ValueId)
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
 -> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(false, false, false, FlashKey::Host)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_shared_mask_flash_graph_matches_cpu_with_growing_cache()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, false, false, FlashKey::Host)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_aggregate_masked_flash_matches_cpu_with_growing_cache()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, false, FlashKey::Host)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_masked_flash_replays_growing_device_kv()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::Host)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_sealed_get_rows_feeds_masked_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::Packed)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_rms_norm_between_get_rows_and_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedRmsNorm)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlashKey {
+    Host,
+    Packed,
+    PackedRmsNorm,
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_flash_uses_distinct_typed_scratch_for_two_masks()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (graph, symbols, pairs) = two_independent_shared_masks()?;
+    let names = graph
+        .inputs()
+        .iter()
+        .map(|&id| graph.value(id).name.as_ref().unwrap().to_string())
+        .collect::<Vec<_>>();
+    let build = |g| {
+        InferenceSession::builder()
+            .model_graph(g, Default::default())
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+    };
+    // SAFETY: Match this fixture to the trusted local strict Device cdylib.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            discover_amdgpu_plugin_library()?,
+            None,
+            "amdgpu_ep",
+            DeviceType::Rocm,
+            PluginSessionOptions::new([(
+                "nxrt.pre_factory.amdgpu.masked_flash_graph".into(),
+                "aggregate".into(),
+            )])?,
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Symbolic,
+        )?
+    };
+    let provider = Arc::new(PluginExecutionProvider::new(
+        spec,
+        Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
+    )?);
+    let gpu = build(graph.clone())
+        .execution_provider(provider.clone())
+        .build()?;
+    assert!(gpu.execution_provider_fallback_report().is_none());
+    assert_eq!(gpu.graph().num_nodes(), 1);
+    let invocation =
+        provider.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Host; 12])?;
+    let ceiling = HashMap::from_iter(
+        symbols[0]
+            .into_iter()
+            .zip([2, 7, 9])
+            .chain(symbols[1].into_iter().zip([4, 12, 16])),
+    );
+    let mut replay = invocation.prepare_replay(&ceiling, &pairs)?;
+    let mut cpu = build(graph).device(DevicePreference::Cpu).build()?;
+    let empty = Tensor::zeros(DataType::Float16, vec![1, 1, 0, 64])?;
+    let mut states = [
+        [empty.clone(), empty.clone()],
+        [empty.clone(), empty.clone()],
+        [empty.clone(), empty.clone()],
+        [empty.clone(), empty],
+    ];
+    let mut past = [0, 0];
+    for (step, seq) in [[1, 3], [2, 1], [1, 4], [2, 2], [1, 1]]
+        .into_iter()
+        .enumerate()
+    {
+        let total = [past[0] + seq[0], past[1] + seq[1]];
+        assert_ne!(total[0], total[1]);
+        let extents = HashMap::from_iter(
+            symbols[0]
+                .into_iter()
+                .zip([seq[0], past[0], total[0]])
+                .chain(symbols[1].into_iter().zip([seq[1], past[1], total[1]])),
+        );
+        let mut tensors = Vec::new();
+        for (branch, state) in states.iter().enumerate() {
+            let s = seq[branch / 2];
+            tensors.extend([
+                data([1, s, 128], 7 + branch + step),
+                data([1, s, 64], 2 + 3 * branch + step),
+                data([1, s, 64], 3 + 5 * branch + step),
+                state[0].clone(),
+                state[1].clone(),
+            ]);
+        }
+        for (group, length) in total.into_iter().enumerate() {
+            let mask = (0..length)
+                .map(|index| {
+                    if step == group + 1 || index % 3 == group + 1 {
+                        0
+                    } else {
+                        -3 - group as i64
+                    }
+                })
+                .collect::<Vec<_>>();
+            tensors.push(Tensor::from_i64(&[1, length], &mask)?);
+        }
+        let expected = cpu.run(
+            &names
+                .iter()
+                .map(String::as_str)
+                .zip(&tensors)
+                .collect::<Vec<_>>(),
+        )?;
+        let seeds = tensors
+            .iter()
+            .enumerate()
+            .map(|(index, tensor)| (index >= 20 || index % 5 < 3).then(|| tensor.as_bytes()))
+            .collect::<Vec<_>>();
+        let actual = replay.run(&seeds, &extents)?;
+        assert_eq!(actual.len(), 12);
+        for (index, state) in states.iter_mut().enumerate() {
+            let group = index / 2;
+            let ports = &actual[3 * index..3 * index + 3];
+            let oracle = &expected[3 * index..3 * index + 3];
+            let y = ports[0].as_deref().unwrap();
+            assert_eq!(y.len(), oracle[0].as_bytes().len());
+            for (gpu, cpu) in as_f32(y).zip(oracle[0].to_vec_f32()) {
+                assert!(
+                    (gpu - cpu).abs() <= 2e-6,
+                    "wrong mask on group {group} step {step}"
+                );
+                if step == group + 1 {
+                    assert_eq!(gpu.to_bits(), 0);
+                }
+            }
+            for k in 0..2 {
+                let raw = ports[k + 1].as_deref().unwrap();
+                assert_eq!(
+                    raw,
+                    oracle[k + 1].as_bytes(),
+                    "wrong KV on branch {index} step {step}"
+                );
+                state[k] = Tensor::from_raw(DataType::Float16, vec![1, 1, total[group], 64], raw)?;
+            }
+        }
+        past = total;
+    }
+    Ok(())
+}
+
+type MultiMaskFixture = (Graph, [[SymbolId; 3]; 2], Vec<(usize, usize)>);
+
+fn two_independent_shared_masks() -> Result<MultiMaskFixture, Box<dyn std::error::Error>> {
+    let (mut branch, branch_symbols, _) = half_cache_graph(64, 64);
+    let attn = branch
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "Attention")
+        .unwrap();
+    let (id, add) = (
+        attn.id(),
+        branch.value(attn.inputs()[0].unwrap()).producer().unwrap(),
+    );
+    branch.replace_input(id, 0, Some(branch.inputs()[0]));
+    branch.remove_nodes(&[add]);
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let axes = graph.create_named_value("mask_axes", DataType::Int64, vec![2.into()]);
+    graph.set_initializer(
+        axes,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![2],
+            [1i64.to_le_bytes(), 2i64.to_le_bytes()].concat(),
+        ))),
+    );
+    let symbols = std::array::from_fn(|group| {
+        ["seq", "past", "present"].map(|name| graph.intern_symbol(&format!("{name}_{group}")))
+    });
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    let mut raw_masks = Vec::new();
+    let mut pairs = Vec::new();
+    for (group, group_symbols) in symbols.iter().enumerate() {
+        let length = Dim::Symbolic(group_symbols[2]);
+        let raw = graph.create_named_value(
+            format!("mask_{group}"),
+            DataType::Int64,
+            vec![1.into(), length],
+        );
+        let boolean = graph.create_value(DataType::Bool, vec![1.into(), length]);
+        cast_port(&mut graph, raw, boolean);
+        let mask = graph.create_value(DataType::Bool, vec![1.into(), 1.into(), 1.into(), length]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Unsqueeze",
+            vec![Some(boolean), Some(axes)],
+            vec![mask],
+        ));
+        raw_masks.push(raw);
+        for replica in 0..2 {
+            let mut remap = HashMap::new();
+            let mut map_value = |g: &mut Graph, id| {
+                let value = branch.value(id);
+                let shape = value
+                    .shape()
+                    .iter()
+                    .map(|&dim| {
+                        if let Dim::Symbolic(symbol) = dim
+                            && let Some(index) =
+                                branch_symbols.iter().position(|&item| item == symbol)
+                        {
+                            return Dim::Symbolic(group_symbols[index]);
+                        }
+                        dim
+                    })
+                    .collect();
+                let mapped = if value.is_graph_input() || value.is_graph_output() {
+                    g.create_named_value(
+                        format!("g{group}_r{replica}_{}", value.name.as_deref().unwrap()),
+                        value.dtype(),
+                        shape,
+                    )
+                } else {
+                    g.create_value(value.dtype(), shape)
+                };
+                remap.insert(id, mapped);
+                mapped
+            };
+            let (first_input, first_output) = (inputs.len(), outputs.len());
+            for &input in branch.inputs() {
+                inputs.push(map_value(&mut graph, input));
+            }
+            for node in branch.topological_order()? {
+                for output in branch.node(node).output_values() {
+                    map_value(&mut graph, output);
+                }
+            }
+            for node in branch.topological_order()? {
+                let source = branch.node(node);
+                let mut operands = source
+                    .inputs()
+                    .iter()
+                    .map(|slot| slot.map(|id| remap[&id]))
+                    .collect::<Vec<_>>();
+                if node == id {
+                    operands[3] = Some(mask);
+                }
+                let mut copy = Node::new(
+                    NodeId(0),
+                    &source.op_type,
+                    operands,
+                    source
+                        .output_values()
+                        .map(|id| remap[&id])
+                        .collect::<Vec<_>>(),
+                );
+                copy.attributes = source.attributes.clone();
+                graph.insert_node(copy);
+            }
+            outputs.extend(branch.outputs().iter().map(|id| remap[id]));
+            pairs.extend([
+                (first_input + 3, first_output + 1),
+                (first_input + 4, first_output + 2),
+            ]);
+        }
+    }
+    inputs.extend(raw_masks);
+    graph.set_inputs(inputs);
+    graph.set_outputs(outputs);
+    graph.validate().unwrap();
+    Ok((graph, symbols, pairs))
+}
+
+fn run_masked_flash_with_growing_cache(
+    shared: bool,
+    aggregate: bool,
+    retained: bool,
+    key_source: FlashKey,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let packed = key_source != FlashKey::Host;
+    let normalize = key_source == FlashKey::PackedRmsNorm;
+    let rms_scale = |col: usize| {
+        if col.is_multiple_of(2) {
+            0.5_f32
+        } else {
+            1.25_f32
+        }
+    };
     // SAFETY: Use the trusted local plugin in Native strict Device mode,
     // which owns each invocation's buffers until completion or quarantine.
     let spec = unsafe {
@@ -170,7 +492,7 @@ fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
             DeviceType::Rocm,
             PluginSessionOptions::new([(
                 "nxrt.pre_factory.amdgpu.masked_flash_graph".into(),
-                "1".into(),
+                if aggregate { "aggregate" } else { "1" }.into(),
             )])?,
             PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
             PluginDeviceGeometry::Symbolic,
@@ -180,7 +502,7 @@ fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
         spec,
         Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
     )?);
-    for s in [1, 17] {
+    for &s in if retained { &[1][..] } else { &[1, 17] } {
         let (mut graph, [seq, past, present], _) = half_cache_graph(64, 64);
         let attn = graph
             .nodes()
@@ -190,6 +512,65 @@ fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
         let id = attn.id();
         let q = graph.inputs()[0];
         let add = graph.value(attn.inputs()[0].unwrap()).producer().unwrap();
+        graph.replace_input(id, 0, Some(q));
+        graph.remove_nodes(&[add]);
+        let mut attention = vec![id];
+        if shared {
+            let inputs = graph.inputs().to_vec();
+            let mut mapping = HashMap::new();
+            for &input in &inputs {
+                let value = graph.value(input);
+                let name = format!("second_{}", value.name.as_deref().unwrap());
+                let copy = graph.create_named_value(name, value.dtype(), value.shape().to_vec());
+                mapping.insert(input, copy);
+            }
+            for node in graph.topological_order()? {
+                let source = graph.node(node).clone();
+                let inputs = source
+                    .inputs()
+                    .iter()
+                    .map(|slot| slot.map(|value| mapping[&value]))
+                    .collect();
+                let outputs = source
+                    .output_values()
+                    .map(|id| {
+                        let value = graph.value(id);
+                        let (dtype, shape) = (value.dtype(), value.shape().to_vec());
+                        let copy = if let Some(port) = graph.outputs().iter().position(|&v| v == id)
+                        {
+                            let name =
+                                ["second_y", "second_half_present_k", "second_half_present_v"];
+                            graph.create_named_value(name[port], dtype, shape)
+                        } else {
+                            graph.create_value(dtype, shape)
+                        };
+                        mapping.insert(id, copy);
+                        copy
+                    })
+                    .collect::<Vec<_>>();
+                let mut copy = Node::new(NodeId(0), &source.op_type, inputs, outputs);
+                copy.attributes = source.attributes.clone();
+                let copy = graph.insert_node(copy);
+                if node == id {
+                    attention.push(copy);
+                }
+            }
+            graph.set_inputs(
+                inputs
+                    .iter()
+                    .copied()
+                    .chain(inputs.iter().map(|id| mapping[id]))
+                    .collect(),
+            );
+            let outputs = graph.outputs();
+            graph.set_outputs(
+                outputs
+                    .iter()
+                    .copied()
+                    .chain(outputs.iter().map(|id| mapping[id]))
+                    .collect(),
+            );
+        }
         let raw_mask = graph.create_named_value(
             "mask",
             DataType::Int64,
@@ -216,21 +597,163 @@ fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
             vec![Some(bool_mask), Some(axes)],
             vec![mask],
         ));
-        graph.replace_input(id, 0, Some(q));
-        graph.replace_input(id, 3, Some(mask));
-        graph.remove_nodes(&[add]);
+        for id in attention {
+            graph.replace_input(id, 3, Some(mask));
+        }
         let mut inputs = graph.inputs().to_vec();
         inputs.push(raw_mask);
         let boundary = [inputs.as_slice(), &[axes]].concat();
         let mut graph =
             graph.isolate_region(&graph.topological_order()?, &boundary, graph.outputs())?;
         graph.set_inputs(inputs);
+        if packed {
+            use nxrt_ir::gguf_functions::{self, PackedGetRows};
+            let rows = 7;
+            let format = nxrt_ir::dequantize_packed::Format::Q5_0;
+            let mut packed_bytes = Vec::new();
+            for row in 0..rows {
+                for block in 0..2 {
+                    packed_bytes.extend(0x3400u16.to_le_bytes());
+                    let mut high = 0u32;
+                    let mut low = [0u8; 16];
+                    for lane in 0..32 {
+                        let code = ((row * 7 + block * 32 + lane as i64) % 19 + 7) as u8;
+                        high |= u32::from(code >> 4) << lane;
+                        low[lane % 16] |= (code & 15) << (4 * (lane / 16));
+                    }
+                    packed_bytes.extend(high.to_le_bytes());
+                    packed_bytes.extend(low);
+                }
+            }
+            let table = graph.create_named_value(
+                "packed_rows",
+                DataType::Uint8,
+                vec![packed_bytes.len().into()],
+            );
+            graph.set_initializer(
+                table,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Uint8,
+                    vec![packed_bytes.len()],
+                    packed_bytes,
+                ))),
+            );
+            let ids = graph.create_named_value(
+                "ids",
+                DataType::Int64,
+                vec![1.into(), Dim::Symbolic(seq)],
+            );
+            let mut inputs = graph.inputs().to_vec();
+            let k = std::mem::replace(&mut inputs[1], ids);
+            graph.set_inputs(inputs);
+            let fun = PackedGetRows {
+                format,
+                shape: vec![rows, 64],
+                batch_dims: 0,
+                output_dtype: DataType::Float32,
+            }
+            .function()
+            .ok_or("invalid packed GetRows fixture geometry")?;
+            let gathered = if normalize {
+                graph.create_named_value(
+                    "gathered",
+                    DataType::Float32,
+                    graph.value(k).shape().to_vec(),
+                )
+            } else {
+                k
+            };
+            let mut call = Node::new(
+                NodeId(0),
+                &fun.name,
+                vec![Some(table), Some(ids)],
+                vec![gathered],
+            );
+            call.set_domain(&fun.domain);
+            call.overload = fun.overload.clone();
+            call.version = Some(gguf_functions::VERSION);
+            graph.insert_node(call);
+            graph.set_opset_import(gguf_functions::DOMAIN, 1);
+            graph.model_functions.insert(
+                nxrt_ir::ModelFunctionKey::from_function(&fun),
+                nxrt_loader::build_model_function(&fun, Some(12), Arc::from([]))?,
+            );
+            graph.refresh_model_function_specializations();
+            if normalize {
+                let scale =
+                    graph.create_named_value("norm_scale", DataType::Float32, vec![64.into()]);
+                graph.set_initializer(
+                    scale,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        DataType::Float32,
+                        vec![64],
+                        (0..64)
+                            .flat_map(|col| rms_scale(col).to_le_bytes())
+                            .collect(),
+                    ))),
+                );
+                let mut rms = Node::new(
+                    NodeId(0),
+                    "RMSNormalization",
+                    vec![Some(gathered), Some(scale)],
+                    vec![k],
+                );
+                rms.attributes
+                    .insert("epsilon".into(), Attribute::Float(1e-5));
+                graph.insert_node(rms);
+            }
+        }
         let build = |g| {
             InferenceSession::builder()
                 .model_graph(g, Default::default())
                 .option("optimization", "none")
                 .option("opset_conversion", "none")
         };
+        if packed {
+            let mut derived = graph.clone();
+            let get_rows = derived
+                .nodes()
+                .values()
+                .find(|node| node.op_type == nxrt_ir::gguf_functions::PACKED_GET_ROWS)
+                .unwrap()
+                .id();
+            let ids = derived.inputs()[1];
+            let produced =
+                derived.create_value(DataType::Int64, derived.value(ids).shape().to_vec());
+            derived.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(ids)],
+                vec![produced],
+            ));
+            derived.replace_input(get_rows, 1, Some(produced));
+            assert!(
+                build(derived)
+                    .execution_provider(provider.clone())
+                    .build()
+                    .is_err(),
+                "strict retained GetRows must reject indices produced by a Device node"
+            );
+        }
+        if normalize {
+            let mut live_scale = graph.clone();
+            let scale = live_scale
+                .nodes()
+                .values()
+                .find(|node| node.op_type == "RMSNormalization")
+                .unwrap()
+                .inputs()[1]
+                .unwrap();
+            live_scale.remove_initializer(scale).unwrap();
+            live_scale.add_input(scale);
+            assert!(
+                build(live_scale)
+                    .execution_provider(provider.clone())
+                    .build()
+                    .is_err(),
+                "retained RMSNorm must reject a replaceable scale"
+            );
+        }
         let mut all_live = graph.clone();
         all_live
             .remove_initializer(axes)
@@ -247,13 +770,49 @@ fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
             .execution_provider(provider.clone())
             .build()?;
         assert!(gpu.execution_provider_fallback_report().is_none());
-        assert_eq!(gpu.graph().num_nodes(), 1);
-        let invoke =
-            provider.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Host; 3])?;
+        assert_eq!(
+            gpu.graph().num_nodes(),
+            1,
+            "the entire source is one strict Device partition"
+        );
+        let branches = if shared { 2 } else { 1 };
+        let invoke = provider.prepare_resident_invocation(
+            &gpu,
+            &vec![PluginOutputDisposition::Host; branches * 3],
+        )?;
+        let steps = if packed {
+            5
+        } else if retained {
+            7
+        } else {
+            3
+        };
+        let mut replay = if retained {
+            let ceilings =
+                HashMap::from([(seq, s), (past, (steps - 1) * s), (present, steps * s + 1)]);
+            for wrong in [
+                &[(3, 2), (4, 1), (8, 4), (9, 5)][..],
+                &[(3, 4), (4, 5), (8, 1), (9, 2)],
+                &[(3, 1), (4, 2), (8, 4)],
+            ] {
+                let error = invoke
+                    .prepare_replay(&ceilings, wrong)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(
+                    error.contains("exact compiled past/present ports"),
+                    "{error}"
+                );
+            }
+            Some(invoke.prepare_replay(&ceilings, &[(3, 1), (4, 2), (8, 4), (9, 5)])?)
+        } else {
+            None
+        };
         let mut cpu = build(graph).device(DevicePreference::Cpu).build()?;
-        let mut pk = Tensor::zeros(DataType::Float16, vec![1, 1, 0, 64])?;
-        let mut pv = pk.clone();
-        for p in [0, s, 2 * s] {
+        let empty = Tensor::zeros(DataType::Float16, vec![1, 1, 0, 64])?;
+        let mut state = vec![[empty.clone(), empty]; branches];
+        for p in (0..steps).map(|step| step * s) {
             let q = data([1, s, 128], 7);
             let input = |salt| {
                 let mut values = data([1, s, 64], salt).to_vec_f32();
@@ -262,51 +821,162 @@ fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
                 }
                 Tensor::from_f32(&[1, s, 64], &values)
             };
-            let k = input(2 + p)?;
+            let ids = [-7, 6, -1, 2, 0];
+            let k = if packed {
+                Tensor::from_i64(&[1, s], &[ids[p]])?
+            } else {
+                input(2 + p)?
+            };
             let v = input(9 + p)?;
+            let q_second = data([1, s, 128], 11);
+            let k_second = input(12 + p)?;
+            let v_second = input(16 + p)?;
             let all_false = p == 2 * s;
             let bits: Vec<i64> = (0..p + s)
                 .map(|i| if all_false || i % 3 == 1 { 0 } else { -3 })
                 .collect();
             let mask = Tensor::from_i64(&[1, p + s], &bits)?;
-            let binding = [
+            let mut binding = vec![
                 ("q", &q),
-                ("k", &k),
+                (if packed { "ids" } else { "k" }, &k),
                 ("v", &v),
-                ("half_past_k", &pk),
-                ("half_past_v", &pv),
-                ("mask", &mask),
+                ("half_past_k", &state[0][0]),
+                ("half_past_v", &state[0][1]),
             ];
-            let expected = cpu.run(&binding)?;
-            let actual = invoke.run(
-                binding
+            if shared {
+                binding.extend([
+                    ("second_q", &q_second),
+                    ("second_k", &k_second),
+                    ("second_v", &v_second),
+                    ("second_half_past_k", &state[1][0]),
+                    ("second_half_past_v", &state[1][1]),
+                ]);
+            }
+            binding.push(("mask", &mask));
+            let extents = HashMap::from([(seq, s), (past, p), (present, p + s)]);
+            if packed && p == 2 {
+                let original = binding
                     .iter()
-                    .map(|(_, x)| PluginDeviceInput::Host(x.as_bytes()))
-                    .collect(),
-                Some(&HashMap::from([(seq, s), (past, p), (present, p + s)])),
-            )?;
-            let [
-                PluginDeviceOutput::Host(y),
-                PluginDeviceOutput::Host(key),
-                PluginDeviceOutput::Host(value),
-            ] = actual.as_slice()
-            else {
-                panic!("expected Y, present K, and present V readbacks")
-            };
-            assert_eq!(y.len(), expected[0].as_bytes().len());
-            for (a, b) in as_f32(y).zip(expected[0].to_vec_f32()) {
-                assert!(
-                    (a - b).abs() <= 2e-6,
-                    "masked Flash diverges at S={s}, P={p}: {a} versus {b}"
-                );
-                if all_false {
-                    assert_eq!(a.to_bits(), 0);
+                    .enumerate()
+                    .map(|(index, (_, x))| (!matches!(index, 3 | 4 | 8 | 9)).then(|| x.as_bytes()))
+                    .collect::<Vec<_>>();
+                for bad_index in [-8i64, 7, i64::MIN] {
+                    let bytes = bad_index.to_ne_bytes();
+                    let mut bad = original.clone();
+                    bad[1] = Some(&bytes);
+                    let err = replay
+                        .as_mut()
+                        .unwrap()
+                        .run(&bad, &extents)
+                        .unwrap_err()
+                        .to_string();
+                    assert!(err.contains("outside [-7, 7)"), "{err}");
                 }
             }
-            assert_eq!(key, expected[1].as_bytes());
-            assert_eq!(value, expected[2].as_bytes());
-            pk = Tensor::from_raw(DataType::Float16, vec![1, 1, p + s, 64], key)?;
-            pv = Tensor::from_raw(DataType::Float16, vec![1, 1, p + s, 64], value)?;
+            if let Some(replay) = &mut replay
+                && !packed
+                && p == 3 * s
+            {
+                let mut mismatched = extents.clone();
+                mismatched.insert(present, p + s + 1);
+                let wrong_length = Tensor::from_i64(&[1, p + s + 1], &vec![1; p + s + 1])?;
+                let mut bad = binding
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, x))| (!matches!(index, 3 | 4 | 8 | 9)).then(|| x.as_bytes()))
+                    .collect::<Vec<_>>();
+                *bad.last_mut().unwrap() = Some(wrong_length.as_bytes());
+                let error = replay.run(&bad, &mismatched).err().unwrap().to_string();
+                assert!(error.contains("current logical KV length"), "{error}");
+            } else if aggregate && !retained && p == 0 {
+                let mut mismatched = extents.clone();
+                mismatched.insert(present, p + s + 1);
+                let wrong_length = Tensor::from_i64(&[1, p + s + 1], &vec![1; p + s + 1])?;
+                let mut malformed = binding
+                    .iter()
+                    .map(|(_, x)| PluginDeviceInput::Host(x.as_bytes()))
+                    .collect::<Vec<_>>();
+                *malformed.last_mut().unwrap() = PluginDeviceInput::Host(wrong_length.as_bytes());
+                let error = invoke
+                    .run(malformed, Some(&mismatched))
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(error.contains("current logical KV length"), "{error}");
+            }
+            let expected = cpu.run(&binding)?;
+            let actual = if let Some(replay) = &mut replay {
+                let seeds = binding
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, x))| (!matches!(index, 3 | 4 | 8 | 9)).then(|| x.as_bytes()))
+                    .collect::<Vec<_>>();
+                replay
+                    .run(&seeds, &extents)?
+                    .into_iter()
+                    .map(|value| PluginDeviceOutput::Host(value.expect("Host dispositions")))
+                    .collect()
+            } else {
+                invoke.run(
+                    binding
+                        .iter()
+                        .map(|(_, x)| PluginDeviceInput::Host(x.as_bytes()))
+                        .collect(),
+                    Some(&extents),
+                )?
+            };
+            assert_eq!(actual.len(), 3 * branches);
+            for (branch, ((actual, expected), state)) in actual
+                .chunks_exact(3)
+                .zip(expected.chunks_exact(3))
+                .zip(&mut state)
+                .enumerate()
+            {
+                let [
+                    PluginDeviceOutput::Host(y),
+                    PluginDeviceOutput::Host(key),
+                    PluginDeviceOutput::Host(value),
+                ] = actual
+                else {
+                    panic!("expected Y, present K, and present V readbacks")
+                };
+                assert_eq!(y.len(), expected[0].as_bytes().len());
+                for (a, b) in as_f32(y).zip(expected[0].to_vec_f32()) {
+                    assert!(
+                        (a - b).abs() <= 2e-6,
+                        "masked Flash branch {branch} diverges at S={s}, P={p}: {a} versus {b}"
+                    );
+                    if all_false {
+                        assert_eq!(a.to_bits(), 0);
+                    }
+                }
+                assert_eq!(key, expected[1].as_bytes());
+                assert_eq!(value, expected[2].as_bytes());
+                if packed && branch == 0 {
+                    let row = if ids[p] < 0 { ids[p] + 7 } else { ids[p] };
+                    let selected = (0..64)
+                        .map(|col| ((row * 7 + col) % 19 - 9) as f32 * 0.25)
+                        .collect::<Vec<_>>();
+                    let divisor =
+                        (selected.iter().map(|x| x * x).sum::<f32>() / 64.0 + 1e-5).sqrt();
+                    for (col, (word, scalar)) in key[key.len() - 128..]
+                        .chunks_exact(2)
+                        .zip(selected)
+                        .enumerate()
+                    {
+                        let scalar = if normalize {
+                            scalar / divisor * rms_scale(col)
+                        } else {
+                            scalar
+                        };
+                        assert_eq!(word, half::f16::from_f32(scalar).to_bits().to_ne_bytes());
+                    }
+                }
+                *state = [
+                    Tensor::from_raw(DataType::Float16, vec![1, 1, p + s, 64], key)?,
+                    Tensor::from_raw(DataType::Float16, vec![1, 1, p + s, 64], value)?,
+                ];
+            }
         }
     }
     Ok(())

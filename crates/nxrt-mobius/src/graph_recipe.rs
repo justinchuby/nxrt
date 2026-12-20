@@ -70,6 +70,7 @@ pub fn render_graph_recipe_into(
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
     env.set_auto_escape_callback(|_| AutoEscape::None);
     env.set_fuel(Some(max_operations.get()));
+    env.add_global("onnx_ir_version", nxrt_loader::DEFAULT_IR_VERSION);
     env.add_function(
         "exact_div",
         |field: &str, numerator: u64, denominator: u64| -> std::result::Result<u64, Error> {
@@ -137,7 +138,7 @@ mod tests {
     #[test]
     fn recipe_renders_arbitrary_per_port_geometry_through_the_canonical_onnx_parser() {
         let source = r#"
-          ir_version: 11
+          ir_version: {{ onnx_ir_version }}
           opset_import { version: 24 }
           graph {
             name: {{ graph_name | tojson }}
@@ -170,6 +171,7 @@ mod tests {
             &nxrt_loader::OnnxLoadLimits::default(),
         )
         .unwrap();
+        assert_eq!(model.ir_version, 14);
         let graph = model.graph.unwrap();
         assert_eq!(graph.name, facts["graph_name"].as_str().unwrap());
         let io = crate::io::model_graph_info_from_bytes(

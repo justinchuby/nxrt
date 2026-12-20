@@ -70,7 +70,7 @@ const MAX_H2PL: usize = 8;
 
 /// Warps grouped into one CTA. Each CTA owns one query head; its warps split-K
 /// the sequence.
-const DEFAULT_WARPS_PER_BLOCK: u32 = 8;
+const WARPS_PER_BLOCK: u32 = 8;
 const WARP_SIZE: u32 = 32;
 use super::gqa_decode::MAX_SPLITS;
 const MERGE_DIM_SPLITS: usize = 4;
@@ -90,18 +90,6 @@ fn h2_per_lane(head_dim: usize) -> usize {
     (head_dim / 2)
         .div_ceil(WARP_SIZE as usize)
         .clamp(1, MAX_H2PL)
-}
-
-fn warps_per_block() -> u32 {
-    use std::sync::OnceLock;
-    static VALUE: OnceLock<u32> = OnceLock::new();
-    *VALUE.get_or_init(|| {
-        std::env::var("ONNX_GENAI_CUDA_GQA_WARPS")
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok())
-            .filter(|&value| (1..=8).contains(&value))
-            .unwrap_or(DEFAULT_WARPS_PER_BLOCK)
-    })
 }
 
 const DECODE_SRC: &str = r#"
@@ -525,19 +513,17 @@ pub(super) fn run(
     // dependent-load latency is fully exposed. Aim for multiple waves of
     // concurrent CTAs across the device, then let the device-side per-split key
     // floor trim this back on short sequences. Four waves fills H200 better for
-    // long-context glm decode (where attention is otherwise under-parallelized)
-    // while the env override below remains an A/B rollback knob. This is a
-    // launch-time constant, so both launches below (and their graph replays)
-    // agree on it while the valid length stays device-resident.
+    // long-context glm decode (where attention is otherwise under-parallelized).
+    // Both launches and their replays use the same split count while the
+    // valid length stays device-resident.
     const TARGET_WAVES: usize = 4;
     let multiprocessors = runtime.capabilities().multiprocessor_count().max(1) as usize;
     let target_blocks = multiprocessors.saturating_mul(TARGET_WAVES);
-    let split_fill = super::gqa_decode::split_fill_override(MAX_SPLITS)
-        .unwrap_or_else(|| target_blocks.div_ceil(rows.max(1)).clamp(1, MAX_SPLITS));
+    let split_fill = target_blocks.div_ceil(rows.max(1)).clamp(1, MAX_SPLITS);
     let split_fill_i = i32::try_from(split_fill).unwrap_or(MAX_SPLITS as i32);
 
     // Dynamic shared: warp_max[warps] + warp_sum[warps] + warp_acc[warps*head].
-    let warps_per_block = warps_per_block();
+    let warps_per_block = WARPS_PER_BLOCK;
     let warps = warps_per_block as usize;
     let shared_floats = warps
         .checked_mul(2)

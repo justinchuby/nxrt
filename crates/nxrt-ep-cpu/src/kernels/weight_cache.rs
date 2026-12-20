@@ -19,7 +19,7 @@ pub(super) trait WeightCacheKey: Clone + Eq + Hash + Send + Sync + 'static {
 }
 
 pub(crate) const DEFAULT_DENSE_WEIGHT_CACHE_BYTES: usize = 256 * 1024 * 1024;
-const DENSE_WEIGHT_CACHE_BYTES_ENV: &str = "ONNX_GENAI_CPU_DENSE_WEIGHT_CACHE_BYTES";
+const DENSE_WEIGHT_CACHE_BYTES_ENV: &str = "NXRT_CPU_DENSE_WEIGHT_CACHE_BYTES";
 
 pub(crate) fn configured_dense_weight_cache_bytes() -> usize {
     static BYTES: OnceLock<usize> = OnceLock::new();

@@ -1231,7 +1231,8 @@ mod stream_admission_tests {
         }
     }
 
-    async fn assert_streaming_overload_response() {
+    #[tokio::test]
+    async fn streaming_admission_refuses_overload_before_sse() {
         let (tx, rx) = oneshot::channel();
         tx.send(Err(memory_overload())).unwrap();
 
@@ -1248,16 +1249,6 @@ mod stream_admission_tests {
         assert_eq!(body["error"]["type"], "resource_limit_error");
         assert_eq!(body["error"]["message"], MEMORY_OVERLOAD_MESSAGE);
         assert!(!body.to_string().contains("request_id"));
-    }
-
-    #[tokio::test]
-    async fn streaming_completion_refusal_is_http_overload_before_sse() {
-        assert_streaming_overload_response().await;
-    }
-
-    #[tokio::test]
-    async fn streaming_chat_refusal_is_http_overload_before_role_chunk() {
-        assert_streaming_overload_response().await;
     }
 
     #[tokio::test]
