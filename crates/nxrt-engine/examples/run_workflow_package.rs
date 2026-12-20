@@ -1,6 +1,6 @@
 //! Run a workflow package with caller-supplied tensors and dump its outputs.
 //!
-//! Usage: run_workflow_package <package_dir> <spec.json> [more specs...]
+//! Usage: run_workflow_package [--variant NAME] [--mapped-plugin PROVIDER LIBRARY] <package_dir> <spec.json> [more specs...]
 //!
 //! The spec names the request inputs, the raw little-endian tensor file backing
 //! each one, and where the outputs should be written. It exists so an external
@@ -23,7 +23,8 @@
 //! dtype recorded in `<outputs_dir>/outputs.json`.
 
 use nxrt_engine::{
-    Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest, PipelineGenerateRequest,
+    Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest, NativeDecodeDevice,
+    NativePluginHostResources, PipelineGenerateRequest,
 };
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
@@ -139,17 +140,94 @@ fn run_spec(engine: &mut Engine, spec_path: &Path, load_ms: f64) -> anyhow::Resu
     Ok(())
 }
 
-fn main() -> anyhow::Result<()> {
-    let mut args = std::env::args().skip(1);
-    let package_dir = PathBuf::from(args.next().expect("package_dir"));
+fn arguments(
+    args: impl Iterator<Item = String>,
+) -> anyhow::Result<(EngineConfig, PathBuf, Vec<PathBuf>)> {
+    let mut args = args.peekable();
+    let mut config = EngineConfig::default();
+    while args.peek().is_some_and(|arg| arg.starts_with("--")) {
+        let Some(option) = args.next() else { break };
+        let mut value = |label: &str| {
+            args.next()
+                .filter(|arg| !arg.trim().is_empty() && !arg.starts_with("--"))
+                .ok_or_else(|| anyhow::anyhow!("{option} requires {label}"))
+        };
+        match option.as_str() {
+            "--variant" if config.package_variant.is_none() => {
+                config.package_variant = Some(value("a package variant name from manifest.json")?);
+            }
+            "--mapped-plugin" if config.native_device.is_none() => {
+                config.native_device = Some(NativeDecodeDevice::Plugin {
+                    provider_name: value("a provider name and plugin library path")?,
+                    library: value("a plugin library path")?.into(),
+                    registration_name: None,
+                    session_options: Default::default(),
+                    require_full_graph: true,
+                    dimension_overrides: Vec::new(),
+                    plugin_host_resources: Some(NativePluginHostResources::MappedWeights),
+                });
+            }
+            _ => anyhow::bail!(
+                "unexpected or repeated {option}. Use --variant NAME and --mapped-plugin PROVIDER LIBRARY at most once each"
+            ),
+        }
+    }
+    let package_dir = PathBuf::from(args.next().ok_or_else(|| {
+        anyhow::anyhow!("supply the package directory followed by at least one spec.json")
+    })?);
     let spec_paths: Vec<PathBuf> = args.map(PathBuf::from).collect();
     anyhow::ensure!(!spec_paths.is_empty(), "at least one spec is required");
 
+    Ok((config, package_dir, spec_paths))
+}
+
+fn main() -> anyhow::Result<()> {
+    let (config, package_dir, spec_paths) = arguments(std::env::args().skip(1))?;
     let started = std::time::Instant::now();
-    let mut engine = Engine::from_dir(&package_dir, EngineConfig::default())?;
+    let mut engine = Engine::from_dir(&package_dir, config)?;
     let load_ms = started.elapsed().as_secs_f64() * 1000.0;
     for spec_path in &spec_paths {
         run_spec(&mut engine, spec_path, load_ms)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_selection_is_explicit_and_applies_to_every_spec() {
+        let parse = |args: &[&str]| arguments(args.iter().map(|s| s.to_string()));
+        let (default, _, _) = parse(&["pkg", "first"]).unwrap();
+        assert!(default.package_variant.is_none());
+        let (config, path, specs) = parse(&["--variant", "second", "pkg", "one", "two"]).unwrap();
+        assert_eq!(config.package_variant.as_deref(), Some("second"));
+        assert_eq!(path, Path::new("pkg"));
+        assert_eq!(specs, [PathBuf::from("one"), PathBuf::from("two")]);
+        let (config, _, _) = parse(&[
+            "--mapped-plugin",
+            "test",
+            "lib",
+            "--variant",
+            "second",
+            "pkg",
+            "one",
+        ])
+        .unwrap();
+        assert!(
+            matches!(config.native_device, Some(NativeDecodeDevice::Plugin {
+            provider_name, require_full_graph: true, plugin_host_resources: Some(NativePluginHostResources::MappedWeights), ..
+        }) if provider_name == "test")
+        );
+        for args in [
+            &["--mapped-plugin", "test"][..],
+            &["--variant"][..],
+            &["--variant", " "],
+            &["pkg"],
+            &[],
+        ] {
+            assert!(parse(args).is_err());
+        }
+    }
 }

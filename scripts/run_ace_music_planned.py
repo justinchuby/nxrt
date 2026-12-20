@@ -1,0 +1,174 @@
+"""Run the plan, ABC and planned song variants of one ACE-Music package."""
+
+import argparse
+import sys
+import json
+import math
+from pathlib import Path
+import re
+import subprocess
+import time
+import wave
+
+import numpy as np
+from tokenizers import Tokenizer
+import yaml
+
+from prepare_ace_music_v1_flash import RESERVED, dit_conditions, lm_chat
+
+
+def chat_prompt(caption, lyrics):
+    caption = caption.strip()
+    words = "\n".join(line.strip() for line in lyrics.splitlines())
+    if not caption or any(marker in caption or marker in words for marker in RESERVED):
+        raise ValueError("Supply a nonempty caption and exclude control tags from caption and lyrics")
+    if not re.sub(r"\[[^\]]*\]", "", words).strip():
+        words = "[Instrumental]"
+    return lm_chat(caption, words, use_abc=True)
+
+
+def score_fields(score):
+    """Convert ABC header units to quarter notes per minute and a metre numerator."""
+    fields = {}
+    for line in score.splitlines():
+        tag, _, value = line.partition(":")
+        value = value.strip()
+        if tag == "K" and (m := re.fullmatch(r"([A-G][b#]?)(m|min|minor|maj|major)?", value)):
+            mode = "minor" if m[2] in {"m", "min", "minor"} else "major"
+            fields["keyscale"] = m[1].replace("b", "♭") + " " + mode
+        elif tag == "M" and (m := re.fullmatch(r"(\d+)/\d+", value)):
+            fields["timesignature"] = int(m[1])
+        elif tag == "Q" and (m := re.fullmatch(r"(\d+)/(\d+)\s*=\s*(\d+(?:\.\d+)?)", value)):
+            if not int(m[2]):
+                raise ValueError(f"Invalid ABC tempo denominator in {line!r}")
+            bpm = round(float(m[3]) * (4 * int(m[1]) / int(m[2])), 1)
+            fields["bpm"] = int(bpm) if bpm.is_integer() else bpm
+    return fields
+
+
+def parse_plan(plan):
+    if not plan.startswith("<think>") or not plan.endswith("</think>"):
+        raise ValueError("Incomplete plan. Increase --lm-positions or try a different seed")
+    meta = yaml.safe_load(plan[len("<think>"):-len("</think>")])
+    if not isinstance(meta, dict) or type(meta.get("duration")) not in (float, int) or not math.isfinite(meta["duration"]):
+        raise ValueError("Expected a finite numeric duration in the generated YAML plan")
+    if meta.get("caption") is not None and not isinstance(meta["caption"], str):
+        raise ValueError("Expected a text caption in the generated YAML plan")
+    return meta
+
+
+def song_inputs(chat, plan, score, caption, lyrics, language=None):
+    meta = parse_plan(plan)
+    if not score.endswith("</abc>") or not score.removesuffix("</abc>").strip():
+        raise ValueError("Incomplete ABC score. Increase --lm-positions or try a different seed")
+    duration = min(600, max(30, meta["duration"]))
+    for key, value in dict(score_fields(score), duration=duration).items():
+        if str(meta.get(key)) == str(value):
+            continue
+        pattern = rf"^{key}:.*$"
+        if re.search(pattern, plan, re.M):
+            plan = re.sub(pattern, f"{key}: {value}", plan, count=1, flags=re.M)
+        else:
+            plan = plan.replace("</think>", f"{key}: {value}\n</think>")
+        meta[key] = value
+    if not re.sub(r"\[[^\]]*\]", "", lyrics).strip():
+        language = "zxx"
+    elif not language:
+        language = str(meta.get("language", "")).split(",")[0].strip()
+        if language in ("unknown", "und", "zxx", ""):
+            raise ValueError("The plan did not identify the vocals. Supply --lyrics-language")
+    if not re.fullmatch("[a-z]{2,3}", language):
+        raise ValueError("Supply a lowercase language code with --lyrics-language")
+    prompt, lyric = dit_conditions(
+        meta.get("caption") or caption, meta.get("bpm") or "N/A", meta.get("keyscale") or "N/A",
+        duration, lyrics=lyrics, language=language, timesignature=meta.get("timesignature") or "N/A",
+    )
+    return chat + plan + "\n<abc>\n" + score + "\n\n", prompt, lyric, math.floor(duration * 25)
+
+
+def write_audio(directory, manifest, count, path):
+    audio = "audio"
+    if audio not in manifest:
+        raise ValueError(f"Missing audio output in {directory}/outputs.json")
+    info = manifest[audio]
+    if info["dtype"] != "float32":
+        raise ValueError(f"Expected float32 audio, got {info}")
+    pcm = np.fromfile(directory / f"{audio}.bin", dtype="<f4").reshape(info["shape"]).squeeze()
+    if pcm.shape == (2, count * 1920):
+        pcm = pcm.T
+    if pcm.shape != (count * 1920, 2) or not np.isfinite(pcm).all() or not np.any(pcm):
+        raise ValueError(f"Expected finite non-silent stereo for {count} frames, got {pcm.shape}")
+    peak = float(np.max(np.abs(pcm)))
+    rms = float(np.sqrt(np.mean(np.square(pcm, dtype=np.float64))))
+    peak_samples = int(np.count_nonzero(np.abs(pcm) > 1.0))
+    with wave.open(str(path), "wb") as out:
+        out.setparams((2, 2, 48000, 0, "NONE", ""))
+        out.writeframes(np.rint(pcm * (32767 / max(1, peak))).astype("<i2").tobytes())
+    return {"peak": peak, "rms": rms, "samples_over_full_scale": peak_samples}
+
+
+def run(args):
+    started = time.monotonic()
+    root = args.output.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    package = args.package.resolve()
+    if not (package / "lm_tokenizer.json").is_file():
+        raise ValueError(f"Missing lm_tokenizer.json in {package}. Re-export with --planning --only lm metadata")
+    lm = Tokenizer.from_file(str(package / "lm_tokenizer.json"))
+    dit = Tokenizer.from_file(str(package / "tokenizer.json"))
+    lyrics = args.lyrics.read_text(encoding="utf-8-sig").strip() if args.lyrics else "[Instrumental]"
+    chat = chat_prompt(args.caption, lyrics)
+    timing = {"stages_ms": {}}
+
+    def invoke(name, prefix, count, **texts):
+        workflow = json.loads((package / f"{name}.yaml").read_text())["pipeline"]["workflow"]
+        capacity = workflow["inputs"]["package.sequence_capacity"]["default"]
+        ids = lm.encode(prefix, add_special_tokens=False).ids
+        remaining = capacity - len(ids)
+        if remaining <= 0 or (name == "planned" and count > remaining):
+            raise ValueError(f"{name} needs {len(ids) + count} positions. Re-export with more --lm-positions")
+        inputs = []
+        for port, text in texts.items():
+            row = dit.encode(text, add_special_tokens=False).ids
+            filename = port + ".i64"
+            np.asarray(row, dtype="<i8").tofile(root / filename)
+            inputs.append(dict(name=port, dtype="i64", file=filename, shape=[1, len(row)]))
+        spec = root / f"{name}.json"
+        spec.write_text(json.dumps(dict(prompt_tokens=ids, inputs=inputs,
+                                        outputs_dir=name, max_new_tokens=min(count, remaining))))
+        plugin = ["--mapped-plugin", *args.mapped_plugin] if args.mapped_plugin else []
+        subprocess.run([args.runner, "--variant", name, *plugin, package, spec], check=True)
+        directory = root / name
+        manifest = json.loads((directory / "outputs.json").read_text())
+        timing["stages_ms"][name] = manifest["__timing_ms"]
+        if name == "planned":
+            timing.update(write_audio(directory, manifest, count, root / "song.wav"))
+            return
+        ids = np.fromfile(directory / "tokens.row.0.bin", dtype="<i8")
+        result = lm.decode(ids.tolist(), skip_special_tokens=False)
+        (root / f"{name}.txt").write_text(result)
+        return result
+
+    plan = invoke("plan", chat, 1024)
+    parse_plan(plan)
+    score = invoke("abc", chat + plan + "\n<abc>\n", 8192)
+    prefix, prompt, words, frames = song_inputs(chat, plan, score, args.caption, lyrics, args.lyrics_language)
+    invoke("planned", prefix, frames, prompt_ids=prompt, lyric_ids=words)
+    timing["wall_seconds"] = time.monotonic() - started
+    timing["audio_seconds"] = frames / 25
+    (root / "timing.json").write_text(json.dumps(timing, indent=2))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("package", type=Path)
+    parser.add_argument("caption")
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--lyrics", type=Path)
+    parser.add_argument("--lyrics-language")
+    parser.add_argument("--mapped-plugin", nargs=2, metavar=("PROVIDER", "LIBRARY"))
+    parser.add_argument("--runner", default="target/release/examples/run_workflow_package")
+    try:
+        run(parser.parse_args())
+    except (OSError, ValueError, yaml.YAMLError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"ACE generation failed: {exc}")

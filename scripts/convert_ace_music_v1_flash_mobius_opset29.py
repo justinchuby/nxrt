@@ -946,7 +946,7 @@ def _build_lm_stage(
     ortho_eps: float,
     out_path: Path,
     *,
-    music_ids: slice,
+    projection_rows: slice,
     stage: str,  # "prelude" | "recurrent" | "coda"
     tap_ports: set[str] | None = None,
     verify: bool = False,
@@ -1085,10 +1085,10 @@ def _build_lm_stage(
                 op.Constant(value_ints=[1]),
             )
             h_norm = final_norm(op, h_last)
-            logits = _linear(gb, h_norm, "lm_head", lm_tensors["model.language_model.embed_tokens.weight"][music_ids])
+            logits = _linear(gb, h_norm, "lm_head", lm_tensors["model.language_model.embed_tokens.weight"][projection_rows])
             logits.name = "logits"
             logits.type = ir.TensorType(ir.DataType.FLOAT)
-            logits.shape = ir.Shape(["batch", "sequence" if verify else 1, music_ids.stop - music_ids.start])
+            logits.shape = ir.Shape(["batch", "sequence" if verify else 1, projection_rows.stop - projection_rows.start])
             primary_outputs = [logits]
 
         model = _finish_model(gb, primary_outputs + present_outputs + tapped)
@@ -1109,6 +1109,7 @@ def export_lm(
     draft_width: int | None = None,
     max_pos: int = ace_music_generation.LM_POSITIONS,
     seed: int = 42,
+    planning: bool = False,
 ) -> None:
     print("[4/5] Exporting Looped Qwen3.5-2B LM (prelude + shared recurrent_block + coda via mobius, opset 29)...")
     from tokenizers import Tokenizer
@@ -1165,8 +1166,16 @@ def export_lm(
             ports = {port for owner, _, port in taps if owner == stage} if prefix != "lm" else None
             _build_lm_stage(
                 name, arch, range(start, start + size), lm_tensors, loop_tensors, ortho_eps,
-                out_dir / f"{name}.onnx", music_ids=music_ids, stage=stage,
+                out_dir / f"{name}.onnx", projection_rows=music_ids, stage=stage,
                 max_pos=max_pos, tap_ports=ports, verify=prefix == "verify",
+            )
+        if planning and stage == "coda":
+            # Text and music partition the tied embedding. Neither task needs
+            # the other vocabulary projected at each decode position.
+            _build_lm_stage(
+                "text_coda", arch, range(start, start + size), lm_tensors, loop_tensors, ortho_eps,
+                out_dir / "text_coda.onnx", projection_rows=slice(0, music_ids.start),
+                stage=stage, max_pos=max_pos,
             )
         start += size
     del lm_tensors, loop_tensors
@@ -1468,7 +1477,7 @@ def _convert_all(
     if want("lm"):
         export_lm(
             snapshot, out_dir, max_pos=lm_positions, drafter=drafter,
-            draft_width=draft_width, seed=plan.get("seed", 42),
+            draft_width=draft_width, seed=plan.get("seed", 42), planning=plan.get("planning", False),
         )
     if want("metadata"):
         depth = None
@@ -1491,6 +1500,8 @@ def main() -> None:
                         help="Export DSpark proposal and all-row target verification graphs alongside the ordinary LM")
     parser.add_argument("--draft-width", type=int,
                         help="Maximum proposals per verification round (default checkpoint block size)")
+    parser.add_argument("--planning", action="store_true",
+                        help="Export shared text projection and plan/abc generation variants")
     parser.add_argument("--lyrics-language", help="Require request lyrics in instructions using this language code, e.g. en, zh or zxx for instrumental section tags")
     parser.add_argument("--abc-file", type=Path, help="UTF-8 ABC score without wrapper tags for the music prompt")
     parser.add_argument("--bpm", type=int, default=104)
@@ -1548,6 +1559,8 @@ def main() -> None:
         parser.error(f"--lm-positions must fit the initial-state table (1..{ace_music_generation.INITIAL_STATE_ROWS})")
     if args.draft_width is not None and not args.drafter:
         parser.error("--draft-width requires --drafter")
+    if args.planning and args.only and not {"lm", "metadata"}.intersection(args.only):
+        parser.error("--planning requires exporting at least the LM or metadata")
     if args.drafter and args.only and "lm" not in args.only:
         parser.error("--drafter requires exporting the LM. Use --only lm")
     if args.only and "lm" not in args.only and args.lm_positions != ace_music_generation.LM_POSITIONS:
@@ -1569,6 +1582,7 @@ def main() -> None:
         drafter=args.drafter,
         draft_width=args.draft_width,
         bpm=args.bpm,
+        planning=args.planning,
         lyrics_language=args.lyrics_language,
         score=score,
         key=args.key,
