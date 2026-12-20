@@ -1213,7 +1213,7 @@ impl SessionBuilder {
     /// | `"ep.context_embed_mode"`| `"0"` (external) / `"1"` (embed) | `"1"` | How the compiled blob is stored in each EPContext node. |
     ///
     /// `"all"` invokes the selected provider's graph optimizations.
-    /// `"basic"` runs folding and dead-node elimination at ingress.
+    /// `"basic"` limits the provider to folding and dead-node elimination.
     /// `"none"` skips both paths. Partition and compilation passes still run.
     /// Strict conversion requires a complete upgrade before placement.
     /// Automatic conversion upgrades only opted-in candidates and accepts
@@ -2056,24 +2056,6 @@ fn prepare_ingress(
     if conversion == OpsetConversionPolicy::Strict {
         convert_strict(graph, weights, level, providers)?;
     }
-    if level == OptimizationLevel::Basic {
-        // Basic is an explicit request for folding alone. Validate the source
-        // operators first so dead-node cleanup cannot conceal an invalid op.
-        nxrt_loader::validate_model_for_native_execution(graph)?;
-        let ctx = nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(
-            std::sync::Arc::new(nxrt_executor::WeightStoreInitializerResolver(
-                weights.clone(),
-            )),
-        );
-        if graph.validate().is_ok() {
-            nxrt_optimizer::run_folding_passes(
-                graph,
-                &nxrt_optimizer::default_passes(),
-                &ctx,
-                onnx_std::pipeline::refresh_after_folding,
-            )?;
-        }
-    }
     if level == OptimizationLevel::All {
         lower_ingress(
             graph,
@@ -2094,7 +2076,7 @@ impl PreparationOptions {
         weights: &std::sync::Arc<nxrt_loader::WeightStore>,
         export: bool,
     ) -> Option<nxrt_ir::graph_rewrite::PassContext> {
-        if self.level != OptimizationLevel::All {
+        if self.level == OptimizationLevel::None {
             return None;
         }
         let mut ctx = nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(
@@ -2102,6 +2084,9 @@ impl PreparationOptions {
                 weights.clone(),
             )),
         );
+        if self.level == OptimizationLevel::Basic {
+            ctx = ctx.with_folding_only();
+        }
         if export {
             ctx = ctx.with_serializable_graph();
         }

@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Enforce caller and export constraints. Run explicit strict conversion and required ingress lowering before placement. Handle explicitly requested basic folding. Under full optimization pass caller constraints to the executor and let providers perform automatic conversion and fusion. Plan heterogeneous placement in source IDs before preparing extracted partitions.
+- Enforce caller and export constraints. Run explicit strict conversion and required ingress lowering before placement. Pass the caller’s optimization limit to each private candidate. Keep basic folding and dead-node cleanup out of shared ingress so every provider sees the same source during placement. Plan heterogeneous placement in source IDs before preparing extracted partitions.
 - Native ONNX session construction, provider ordering, mixed placement/execution, sibling funding, and `EpContext` caching and export. Selected graph building and dispatch live in `nxrt-executor`; tensor and binding ownership lives in `nxrt-tensor`.
 - Validate caller-declared varying boundary axes and retain them through graph preparation; their resolution and interpretation for replay use the final graph.
 

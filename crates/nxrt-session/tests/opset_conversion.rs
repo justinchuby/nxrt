@@ -3062,21 +3062,26 @@ fn source_provider_retains_imports_attributes_optional_slots_and_dead_nodes() {
         max_opset: 29,
         optimize: false,
     });
-    let session = InferenceSession::builder()
-        .model_graph(g, Default::default())
-        .execution_providers(nxrt_session::ExecutionProviderOrder::new(source).then(cpu))
-        .build()
-        .unwrap();
-    assert_eq!(session.graph().opset_import(""), Some(11));
-    assert!(!seen.lock().unwrap().contains(&29));
-    let clip = session
-        .graph()
-        .nodes()
-        .values()
-        .find(|n| n.op_type == "Clip")
-        .unwrap();
-    assert_eq!(clip.inputs(), &[Some(x), None]);
-    assert!(clip.attributes.is_empty());
+    for level in ["all", "basic", "none"] {
+        let session = InferenceSession::builder()
+            .model_graph(g.clone(), Default::default())
+            .option("optimization", level)
+            .execution_providers(
+                nxrt_session::ExecutionProviderOrder::new(source.clone()).then(cpu.clone()),
+            )
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import(""), Some(11));
+        assert!(!seen.lock().unwrap().contains(&29));
+        let clip = session
+            .graph()
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Clip")
+            .unwrap_or_else(|| panic!("{level} removed the source Clip before provider selection"));
+        assert_eq!(clip.inputs(), &[Some(x), None]);
+        assert!(clip.attributes.is_empty());
+    }
 }
 
 #[test]
@@ -3151,7 +3156,12 @@ fn raw_schema_decline_allows_later_upgrade() {
 
 #[test]
 fn folding_respects_optimization_level_with_pinned_opsets() {
-    for (level, folded) in [("none", false), ("basic", true), ("all", true)] {
+    for (level, policy, folded) in [
+        ("none", "none", false),
+        ("basic", "none", true),
+        ("basic", "auto", true),
+        ("all", "none", true),
+    ] {
         let mut graph = Graph::new();
         graph.set_opset_import("", 17);
         let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
@@ -3162,7 +3172,7 @@ fn folding_respects_optimization_level_with_pinned_opsets() {
         let mut session = InferenceSession::builder()
             .model_graph(graph, Default::default())
             .option("optimization", level)
-            .option("opset_conversion", "none")
+            .option("opset_conversion", policy)
             .build()
             .unwrap();
         assert_eq!(session.graph().opset_import(""), Some(17));

@@ -95,8 +95,10 @@ feature in `nxrt-ep-ops` supplies the shared native helpers.
 
 `optimization=all` invokes the provider hook. The shared standard helper
 retains bounded folding and dead-node elimination before and after fusion.
-An explicit `optimization=basic` runs only the existing folding and cleanup
-pipeline at ingress. `optimization=none` skips both paths. The separate
+With `optimization=basic`, the same provider hook receives a folding-only
+limit. The shared helper folds constants and removes dead nodes on the
+private candidate without changing operator versions. The default hook
+leaves the source intact at both levels. `optimization=none` skips the hook. The separate
 accelerator weight precomputation still requires host and provider permission.
 Strict conversion pins the resulting imports for subsequent automatic passes.
 Disabled conversion and export also pin imports.

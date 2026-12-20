@@ -18,12 +18,14 @@ pub fn standard(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider
     if nxrt_loader::validate_native_operators(graph).is_err() {
         return Ok(());
     }
-    let passes = nxrt_optimizer::standard_fusion_passes_with_config(
-        nxrt_optimizer::StandardOpFusionConfig {
+    let passes = if ctx.folding_only() {
+        nxrt_optimizer::default_passes()
+    } else {
+        nxrt_optimizer::standard_fusion_passes_with_config(nxrt_optimizer::StandardOpFusionConfig {
             allow_opset_bump: !ctx.preserves_opsets(),
             ..Default::default()
-        },
-    );
+        })
+    };
     nxrt_optimizer::run_folding_passes(
         graph,
         &passes,

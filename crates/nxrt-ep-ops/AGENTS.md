@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- With the optional `onnx-passes` feature, provide reusable EP-side upgrades and standard optimizations. Check changed nodes against the invoking provider, retain source versions on decline and keep folding before and after fusion.
+- With the optional `onnx-passes` feature, provide reusable EP-side upgrades and standard optimizations. Check changed nodes against the invoking provider, retain source versions on decline and keep folding before and after fusion. For basic optimization run only constant folding and dead-node elimination on the selected candidate.
 - Shared private `pkg.nxrt._private` operator registrations and portable contracts for private and standard ONNX operators such as `Unique`, `Resize`/`Upsample`, and descriptor-only `Shape`/`Size`.
 - Shared native claim-time guards for operator capabilities implemented by multiple EPs, including GroupNormalization accumulation precision.
 - Checked `Gather` indexing and host lookups of rank-one integer metadata tables.
