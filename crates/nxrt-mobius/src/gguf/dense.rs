@@ -960,9 +960,15 @@ mod tests {
         let config = resolve_dense(&index, DenseProfile::Gemma, DataType::Float32, 4, 64)?;
         let model = lower(&config, 1024, 4096)?;
         assert_eq!(model.output_vocab, 13);
-        assert!(model.graph.nodes().values().any(|n| n.op_type == "Gelu"
+        assert!(model.graph.nodes().values().any(|n| n.op_type == "GeGLU"
             && matches!(&n.attributes["approximate"], Attribute::String(v) if v == b"tanh")));
-        assert!(!model.graph.nodes().values().any(|n| n.op_type == "Swish"));
+        assert!(
+            !model
+                .graph
+                .nodes()
+                .values()
+                .any(|n| matches!(n.op_type.as_str(), "Gelu" | "Swish" | "SwiGLU"))
+        );
         assert!(
             model
                 .graph

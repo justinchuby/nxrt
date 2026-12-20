@@ -73,6 +73,17 @@ static GATED_RMS_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     )
 });
 
+static PACKED_NATIVE_SWIGLU_PAIR_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_pattern(
+        "(x, gw, uw) => {
+            gate_proj = pkg.nxrt._private::PackedMatMul(x, gw)
+            up_proj = pkg.nxrt._private::PackedMatMul(x, uw)
+            out = SwiGLU(gate_proj, up_proj)
+            return out
+        }",
+    )
+});
+
 static PACKED_SWIGLU_PAIR_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     compile_pattern(
         "(x, gw, uw) => {
@@ -690,6 +701,18 @@ fn admits_source_node<'g>(
         // with an unbound extent needs the per-node runtime scalar sizing path.
         return false;
     }
+    if matches!(effective.op_type.as_str(), "SwiGLU" | "GeGLU") {
+        return nxrt_ir::standard_math::gated(effective, version).is_some()
+            && effective
+                .input_values()
+                .chain(effective.output_values())
+                .all(|id| {
+                    matches!(
+                        graph.value(id).dtype(),
+                        DataType::Float32 | DataType::Undefined
+                    )
+                });
+    }
     if effective.op_type == "Swish" {
         return crate::elementwise::swish_alpha(effective, version).is_some()
             && effective
@@ -889,6 +912,7 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
             || crate::scatter::is_tensor_scatter(effective, version)
             || crate::causal_conv::matches(effective, version)
             || crate::linear_attention::matches(effective, version)
+            || nxrt_ir::standard_math::gated(effective, version).is_some()
             || direct_gemm(graph, effective)
             || nxrt_ir::packed_matmul::is_transposed_gemm(graph, effective)
             || is_graph_conv_or_transpose(graph, effective)
@@ -3670,7 +3694,8 @@ fn compile_graph(
                 continue;
             }
             if let Some(pair) = match_packed_swiglu_pair(graph, &matcher, node, &skipped_views) {
-                skipped_views.extend([pair.gate_proj, pair.up_proj, pair.swish]);
+                skipped_views.extend([pair.gate_proj, pair.up_proj]);
+                skipped_views.extend(pair.swish);
                 packed_swiglu_pairs.insert(node.id(), pair);
             }
         }
@@ -5258,6 +5283,7 @@ fn compile_graph(
                 &skipped_views,
             ) {
                 skipped_views.extend(pair.private);
+                skipped_views.extend(pair.swish);
                 flat_pairs.insert(id, pair);
             }
         }
@@ -9256,7 +9282,7 @@ struct PackedSwiGluPair {
     output: ValueId,
     gate_proj: NodeId,
     up_proj: NodeId,
-    swish: NodeId,
+    swish: Option<NodeId>,
 }
 
 fn match_packed_swiglu_pair(
@@ -9265,9 +9291,14 @@ fn match_packed_swiglu_pair(
     mul: &Node,
     skipped: &std::collections::HashSet<NodeId>,
 ) -> Option<PackedSwiGluPair> {
-    if !mul.is_default_domain() || mul.op_type != "Mul" || !mul.attributes.is_empty() {
+    let native = nxrt_ir::standard_math::is_unit_swiglu(graph, mul);
+    let pattern = if native {
+        &PACKED_NATIVE_SWIGLU_PAIR_PATTERN
+    } else if mul.is_default_domain() && mul.op_type == "Mul" && mul.attributes.is_empty() {
+        &PACKED_SWIGLU_PAIR_PATTERN
+    } else {
         return None;
-    }
+    };
     use nxrt_ir::dequantize_packed::Format;
     let projection = |n: &Node| -> Option<(usize, usize, Format)> {
         if skipped.contains(&n.id()) || n.version != Some(1) {
@@ -9286,75 +9317,76 @@ fn match_packed_swiglu_pair(
         Some((columns, depth, meta.format()))
     };
     let mut found = None;
-    let _ = matcher.visit_at(
-        &PACKED_SWIGLU_PAIR_PATTERN,
-        mul.id(),
-        closed_options(),
-        |matched| {
-            if !no_artifacts_or_overload(graph, &matched)
-                || matched.nodes().iter().any(|id| skipped.contains(id))
-            {
-                return Ok(true);
-            }
-            let gate_proj_id = capture_node(&matched, "gate_proj")?;
-            let up_proj_id = capture_node(&matched, "up_proj")?;
-            let swish_id = capture_node(&matched, "swish")?;
-            if gate_proj_id == up_proj_id {
-                return Ok(true);
-            }
-            let swish = graph.node(swish_id);
+    let _ = matcher.visit_at(pattern, mul.id(), closed_options(), |matched| {
+        if !no_artifacts_or_overload(graph, &matched)
+            || matched.nodes().iter().any(|id| skipped.contains(id))
+        {
+            return Ok(true);
+        }
+        let gate_proj_id = capture_node(&matched, "gate_proj")?;
+        let up_proj_id = capture_node(&matched, "up_proj")?;
+        let swish_id = if native {
+            None
+        } else {
+            Some(capture_node(&matched, "swish")?)
+        };
+        if gate_proj_id == up_proj_id {
+            return Ok(true);
+        }
+        if let Some(id) = swish_id {
+            let swish = graph.node(id);
             if crate::elementwise::swish_alpha(swish, graph.effective_opset(swish).unwrap_or(0))
                 != Some(1.0)
             {
                 return Ok(true);
             }
-            let (Some((gn, gk, format)), Some((un, uk, up_format))) = (
-                projection(graph.node(gate_proj_id)),
-                projection(graph.node(up_proj_id)),
-            ) else {
-                return Ok(true);
-            };
-            let gx = capture_value(&matched, "x")?;
-            let gw = capture_value(&matched, "gw")?;
-            let uw = capture_value(&matched, "uw")?;
-            let output = capture_value(&matched, "out")?;
-            if format != up_format
-                || gn != un
-                || gk != uk
-                || graph.value(gw).dtype() != DataType::Uint8
-                || graph.value(uw).dtype() != DataType::Uint8
-            {
-                return Ok(true);
-            }
-            let (Ok(in_shape), Ok(out_shape)) =
-                (logical_shape(graph, gx), logical_shape(graph, output))
-            else {
-                return Ok(true);
-            };
-            let (Some((&depth, prefix)), Some((&cols, out_prefix))) =
-                (in_shape.split_last(), out_shape.split_last())
-            else {
-                return Ok(true);
-            };
-            let Some(rows) = nxrt_ir::checked_numel(prefix) else {
-                return Ok(true);
-            };
-            if depth != gk || cols != gn || prefix != out_prefix || rows == 0 || rows > 8 {
-                return Ok(true);
-            }
-            found = Some(PackedSwiGluPair {
-                format,
-                activation: gx,
-                gate_weights: gw,
-                up_weights: uw,
-                output,
-                gate_proj: gate_proj_id,
-                up_proj: up_proj_id,
-                swish: swish_id,
-            });
-            Ok(false)
-        },
-    );
+        }
+        let (Some((gn, gk, format)), Some((un, uk, up_format))) = (
+            projection(graph.node(gate_proj_id)),
+            projection(graph.node(up_proj_id)),
+        ) else {
+            return Ok(true);
+        };
+        let gx = capture_value(&matched, "x")?;
+        let gw = capture_value(&matched, "gw")?;
+        let uw = capture_value(&matched, "uw")?;
+        let output = capture_value(&matched, "out")?;
+        if format != up_format
+            || gn != un
+            || gk != uk
+            || graph.value(gw).dtype() != DataType::Uint8
+            || graph.value(uw).dtype() != DataType::Uint8
+        {
+            return Ok(true);
+        }
+        let (Ok(in_shape), Ok(out_shape)) =
+            (logical_shape(graph, gx), logical_shape(graph, output))
+        else {
+            return Ok(true);
+        };
+        let (Some((&depth, prefix)), Some((&cols, out_prefix))) =
+            (in_shape.split_last(), out_shape.split_last())
+        else {
+            return Ok(true);
+        };
+        let Some(rows) = nxrt_ir::checked_numel(prefix) else {
+            return Ok(true);
+        };
+        if depth != gk || cols != gn || prefix != out_prefix || rows == 0 || rows > 8 {
+            return Ok(true);
+        }
+        found = Some(PackedSwiGluPair {
+            format,
+            activation: gx,
+            gate_weights: gw,
+            up_weights: uw,
+            output,
+            gate_proj: gate_proj_id,
+            up_proj: up_proj_id,
+            swish: swish_id,
+        });
+        Ok(false)
+    });
     found
 }
 
@@ -11045,6 +11077,23 @@ fn emit(
             .map(|slot| 4 - kept.len() + slot)
     };
     let attributes = &node.attributes;
+    let glu = nxrt_ir::standard_math::gated(node, version);
+    if glu.is_some() {
+        let [gate, up] = inputs else {
+            return Err(unsupported(node, "GLU requires gate and up inputs"));
+        };
+        let shape = logical_shape(graph, output)?;
+        if gate.shape() != up.shape()
+            || node
+                .input_values()
+                .any(|id| logical_shape(graph, id).ok().as_ref() != Some(&shape))
+        {
+            return Err(unsupported(
+                node,
+                "GLU requires identical input and output shapes",
+            ));
+        }
+    }
     let value = match (node.op_type.as_str(), inputs) {
         ("MatMul", [a, b])
             if attributes.is_empty()
@@ -11209,7 +11258,16 @@ MAIN_FUNCTION($0) {{
                 broadcast_binary(builder, node, op, a, b)
             }
         }
-        ("Gelu", [x]) if version >= 20 => {
+        ("Gelu", [x]) | ("GeGLU", [x, _])
+            if (node.op_type == "Gelu" && version >= 20) || glu.is_some() =>
+        {
+            let mut sources = vec![(c"src", x)];
+            let product = if let [_, up] = inputs {
+                sources.push((c"up", up));
+                "res *= args.up.Read(x, y, s, b);"
+            } else {
+                ""
+            };
             let approx = node
                 .attr("approximate")
                 .and_then(|a| a.as_str())
@@ -11222,7 +11280,7 @@ MAIN_FUNCTION($0) {{
   float4 v = args.src.Read(x, y, s, b);
   float4 k = ucl::Init<float4>(0.7978845608f) * (v + ucl::Init<float4>(0.044715f) * v * v * v);
   float4 res = select(ucl::Init<float4>(0.5f) * v * (ucl::Init<float4>(1.0f) + tanh(k)), ucl::Init<float4>(0.0f), isinf(v) && (v < ucl::Init<float4>(0.0f)));
-  args.output.Write(res, x, y, s, b);
+
 "#
                 }
                 "none" => {
@@ -11234,7 +11292,7 @@ MAIN_FUNCTION($0) {{
   float4 erf_abs = ucl::Init<float4>(1.0f) - poly * exp(-z * z);
   float4 erf_v = copysign(erf_abs, v);
   float4 res = select(ucl::Init<float4>(0.5f) * v * (ucl::Init<float4>(1.0f) + erf_v), ucl::Init<float4>(0.0f), isinf(v) && (v < ucl::Init<float4>(0.0f)));
-  args.output.Write(res, x, y, s, b);
+
 "#
                 }
                 _ => return Err(unsupported(node, "unsupported Gelu approximate mode")),
@@ -11248,14 +11306,17 @@ MAIN_FUNCTION($0) {{
   int b = b_y / {h};
   int y = b_y % {h};
   if (s >= args.output.Slices() || x >= {w} || b >= {b}) return;
-{body}}}
+{body}
+  {product}
+  args.output.Write(res, x, y, s, b);
+}}
 "#
             );
             // SAFETY: grid coordinates match exact `[b, h, w, c]` tensor bounds.
             unsafe {
                 builder.shader(
                     &shader,
-                    &[(c"src", x)],
+                    &sources,
                     &[(c"output", Tensor::new(x.shape(), Scalar::F32)?)],
                     Some([slices, w as u32, (b * h) as u32]),
                     None,
@@ -11342,9 +11403,21 @@ MAIN_FUNCTION($0) {{
             let scale = builder.reshape(scale, scale_wire)?;
             spec.emit_graph_rms(builder, x, &scale, &kept, subgroup)
         }
-        ("Swish", [x]) => {
-            let alpha = crate::elementwise::swish_alpha(node, version)
-                .ok_or_else(|| unsupported(node, "invalid Swish signature or alpha"))?;
+        ("Swish", [x]) | ("SwiGLU", [x, _]) => {
+            let mut sources = vec![(c"input", x)];
+            let (alpha, product) =
+                if let (Some(nxrt_ir::standard_math::Math::SwiGlu { alpha }), [_, up]) =
+                    (glu, inputs)
+                {
+                    sources.push((c"up", up));
+                    (alpha, "result *= args.up.Read(x, y, slice, b);")
+                } else {
+                    (
+                        crate::elementwise::swish_alpha(node, version)
+                            .ok_or_else(|| unsupported(node, "invalid Swish signature or alpha"))?,
+                        "",
+                    )
+                };
             let alpha_bits = alpha.to_bits();
             let scale_expr = if alpha == 1.0 {
                 "float4 s = v;".to_owned()
@@ -11365,6 +11438,7 @@ MAIN_FUNCTION($0) {{
   float4 e = exp(-abs(s));
   float4 gate = select(e / (1.0f + e), 1.0f / (1.0f + e), s >= 0.0f);
   float4 result = v * gate;
+  {product}
   args.output.Write(result, x, y, slice, b);
 }}
 "#
@@ -11373,7 +11447,7 @@ MAIN_FUNCTION($0) {{
             let result = unsafe {
                 builder.shader(
                     &source,
-                    &[(c"input", x)],
+                    &sources,
                     &[(c"output", tensor(graph, output)?)],
                     None,
                     None,
@@ -11958,9 +12032,9 @@ fn emit_transpose_patches(
     };
     let dims = |id| -> Result<[i32; 4]> {
         let s = logical_shape(graph, id)?;
-        let d = match s.as_slice() {
-            &[a, b, c] => [a, b, 1, c],
-            &[a, b, c, d] => [a, b, c, d],
+        let d = match *s.as_slice() {
+            [a, b, c] => [a, b, 1, c],
+            [a, b, c, d] => [a, b, c, d],
             _ => return Err(unsupported(node, "ConvTranspose expects rank 3 or 4")),
         };
         if d.contains(&0)
@@ -16759,6 +16833,51 @@ fn metal_channels_last_filter_matches_reference() -> anyhow::Result<()> {
             assert_eq!(
                 a, e,
                 "transposed={transposed} batch={batch} oc={oc} index={i}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_native_glu_matches_ordered_gate_and_up() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, static_shape};
+    let gate = [-3.0_f32, -0.7, 0., 0.2, 2.];
+    let up = [1.5_f32, -2., 1., -1., 3.];
+    for (kind, attr) in [
+        ("SwiGLU", Some(("alpha", Attribute::Float(1.702)))),
+        (
+            "GeGLU",
+            Some(("approximate", Attribute::String(b"tanh".to_vec()))),
+        ),
+        ("GeGLU", None),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let [a, b, y] =
+            std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([1, 5])));
+        g.set_inputs(vec![a, b]);
+        g.set_outputs(vec![y]);
+        let mut n = Node::new(NodeId(0), kind, vec![Some(a), Some(b)], vec![y]);
+        let tanh = attr.is_some();
+        if let Some((key, value)) = attr {
+            n.attributes.insert(key.into(), value);
+        }
+        g.insert_node(n);
+        let actual = run_static_metal(&g, &[&gate, &up])?;
+        for (i, &x) in gate.iter().enumerate() {
+            let activated = if kind == "SwiGLU" {
+                x / (1. + (-1.702 * x).exp())
+            } else if tanh {
+                0.5 * x * (1. + (0.7978846 * (x + 0.044715 * x * x * x)).tanh())
+            } else {
+                [-0.004049694, -0.16937456, 0., 0.11585194, 1.9544997][i]
+            };
+            assert!(
+                (actual[i] - activated * up[i]).abs() < 2e-5,
+                "{kind} at {i}: {}",
+                actual[i]
             );
         }
     }

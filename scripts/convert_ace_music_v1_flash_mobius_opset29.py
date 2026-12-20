@@ -48,11 +48,11 @@ from mobius.models.qwen35 import Qwen35DecoderLayer
 
 if __package__:
     from . import ace_music_generation, export_precision, safetensor_export
-    from .onnx_projections import OPSET, use_linear_gemm
+    from .onnx_projections import OPSET, use_gated_activations, use_linear_gemm
     from .safetensor_export import map_safetensors
 else:
     import ace_music_generation, export_precision, safetensor_export
-    from onnx_projections import OPSET, use_linear_gemm
+    from onnx_projections import OPSET, use_gated_activations, use_linear_gemm
     from safetensor_export import map_safetensors
 
 IR_VERSION = 14
@@ -90,6 +90,7 @@ def _normalize_to_standard_opset29(model: ir.Model) -> ir.Model:
     graph.opset_imports.clear()
     graph.opset_imports[""] = OPSET
     use_linear_gemm(graph)
+    use_gated_activations(graph)
     model.ir_version = IR_VERSION
     return model
 

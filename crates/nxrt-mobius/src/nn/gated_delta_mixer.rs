@@ -480,14 +480,13 @@ impl Module for RmsNormGated {
         };
         let weighted32 = op.cast(&weighted, DataType::Float32)?;
         let gate = op.cast(&input.gate, DataType::Float32)?;
-        let gate = op.unary(
-            match self.gate {
-                GatedDeltaOutputGate::Silu => "Swish",
-                GatedDeltaOutputGate::Sigmoid => "Sigmoid",
-            },
-            &gate,
-        )?;
-        let output = op.mul(&weighted32, &gate)?;
+        let output = match self.gate {
+            GatedDeltaOutputGate::Silu => super::Activation::Silu.gated(op, gate, weighted32)?,
+            GatedDeltaOutputGate::Sigmoid => {
+                let gate = op.unary("Sigmoid", &gate)?;
+                op.mul(&weighted32, &gate)?
+            }
+        };
         let output = op.cast(&output, self.dtype)?;
         Ok(RmsNormGatedOutputs { output, weighted })
     }

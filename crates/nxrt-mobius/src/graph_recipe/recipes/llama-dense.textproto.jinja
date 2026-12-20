@@ -182,8 +182,7 @@ graph {
  {{ norm(layer ~ '.residual', stem ~ '.ffn_norm', layer ~ '.ffn.normalized') }}
  {{ linear(layer ~ '.ffn.normalized', stem ~ '.ffn_gate', layer ~ '.ffn.gate') }}
  {{ linear(layer ~ '.ffn.normalized', stem ~ '.ffn_up', layer ~ '.ffn.up') }}
- node { op_type: "Swish" input: {{ (layer ~ '.ffn.gate') | tojson }} output: {{ (layer ~ '.ffn.activated') | tojson }} }
- node { op_type: "Mul" input: {{ (layer ~ '.ffn.activated') | tojson }} input: {{ (layer ~ '.ffn.up') | tojson }} output: {{ (layer ~ '.ffn.product') | tojson }} }
+ node { op_type: "SwiGLU" input: {{ (layer ~ '.ffn.gate') | tojson }} input: {{ (layer ~ '.ffn.up') | tojson }} output: {{ (layer ~ '.ffn.product') | tojson }} }
  {{ linear(layer ~ '.ffn.product', stem ~ '.ffn_down', layer ~ '.ffn.output') }}
  node { op_type: "Add" input: {{ (layer ~ '.residual') | tojson }} input: {{ (layer ~ '.ffn.output') | tojson }} output: {{ ('layer.' ~ (i + 1) ~ '.input') | tojson }} }
  {% endfor %}

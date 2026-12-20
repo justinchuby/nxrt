@@ -11,7 +11,7 @@ import onnx
 import onnx_ir as ir
 
 import export_precision as precision
-from onnx_projections import use_linear_gemm
+from onnx_projections import use_gated_activations, use_linear_gemm
 
 
 def model_with_weight(dtype):
@@ -22,6 +22,27 @@ def model_with_weight(dtype):
 
 
 class ProjectionTest(unittest.TestCase):
+    def test_glu_preserves_attributes_order_and_observable_activations(self):
+        for op, attr, fused in [("Swish", {"alpha": 1.702}, "SwiGLU"),
+                                ("Gelu", {"approximate": "tanh"}, "GeGLU")]:
+            for width, expose in [(5, False), (1, False), (5, True)]:
+                gate = ir.val("gate", ir.DataType.FLOAT, shape=("tokens", 5))
+                up = ir.val("up", ir.DataType.FLOAT, shape=("tokens", width))
+                activated = ir.val("act", ir.DataType.FLOAT, shape=("tokens", 5))
+                act = ir.node(op, [gate], attr, outputs=[activated])
+                y = ir.val("y", ir.DataType.FLOAT, shape=("tokens", 5))
+                mul = ir.node("Mul", [up, activated], outputs=[y])
+                graph = ir.Graph([gate, up], [y, activated] if expose else [y],
+                                 nodes=[act, mul], opset_imports={"": 29}, name="gate")
+                use_gated_activations(graph)
+                if expose or width == 1:
+                    self.assertEqual([n.op_type for n in graph], [op, "Mul"])
+                else:
+                    self.assertEqual([n.op_type for n in graph], [fused])
+                    self.assertEqual(list(mul.inputs), [gate, up])
+                    self.assertEqual(dict(mul.attributes), dict(act.attributes))
+                onnx.checker.check_model(ir.to_proto(ir.Model(graph, ir_version=14)), full_check=True)
+
     def test_gemm_29_preserves_leading_dimensions_and_weight_bytes(self):
         from onnx.reference import ReferenceEvaluator
 

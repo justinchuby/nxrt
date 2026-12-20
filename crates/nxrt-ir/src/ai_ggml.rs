@@ -788,9 +788,15 @@ fn lower_glu(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         lowered.inputs = vec![Some(positive), Some(product), Some(zero)];
         lowered.op_type = "Where".into();
         lowered.version = Some(16);
-    } else if matches!(node.op_type.as_str(), GEGLU | GEGLU_ERF)
-        || (dtype == DataType::Float16 && node.op_type == GEGLU_QUICK)
-    {
+    } else if node.op_type == GEGLU_ERF || (node.op_type == GEGLU && dtype != DataType::Float16) {
+        lowered.op_type = "GeGLU".into();
+        lowered.version = Some(29);
+        if node.op_type == GEGLU {
+            lowered
+                .attributes
+                .insert("approximate".into(), Attribute::String(b"tanh".to_vec()));
+        }
+    } else if dtype == DataType::Float16 && matches!(node.op_type.as_str(), GEGLU | GEGLU_QUICK) {
         let activated = if node.op_type == GEGLU_QUICK {
             emit_node(
                 graph,
@@ -801,30 +807,18 @@ fn lower_glu(graph: &mut Graph, node: &Node) -> Result<Node, String> {
                 [("alpha", Attribute::Float(1.702))],
             )
         } else {
-            let approximate = if node.op_type == GEGLU {
-                "tanh"
-            } else {
-                "none"
-            };
             emit_node(
                 graph,
                 "Gelu",
                 20,
                 vec![Some(gate_id)],
                 DataType::Float32,
-                [(
-                    "approximate",
-                    Attribute::String(approximate.as_bytes().to_vec()),
-                )],
+                [("approximate", Attribute::String(b"tanh".to_vec()))],
             )
         };
         // The CPU ggml lookup tables store the activation itself in FP16.
-        let activated = if dtype == DataType::Float16 && node.op_type != GEGLU_ERF {
-            let rounded = cast(graph, activated, DataType::Float16);
-            cast(graph, rounded, DataType::Float32)
-        } else {
-            activated
-        };
+        let rounded = cast(graph, activated, DataType::Float16);
+        let activated = cast(graph, rounded, DataType::Float32);
         lowered.inputs = vec![Some(activated), Some(up_id)];
         lowered.op_type = "Mul".into();
         lowered.version = Some(14);

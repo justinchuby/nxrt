@@ -474,36 +474,39 @@ fn extend_swiglu(
             let [Some(activated)] = swish.outputs() else {
                 continue;
             };
-            if !swish.is_default_domain()
-                || swish.op_type != "Swish"
-                || swish.inputs() != [Some(*gate_value)]
-                || graph.effective_opset(swish).is_none_or(|opset| opset < 24)
-                || !swish.overload.is_empty()
-                || swish.has_runtime_artifact()
-                || !swish.attributes.iter().all(|(name, attr)| {
-                    name == "alpha" && matches!(attr, Attribute::Float(value) if *value == 1.0)
-                })
-            {
+            let native = nxrt_ir::standard_math::is_unit_swiglu(graph, swish);
+            if native {
+                if swish.inputs()[0] != Some(*gate_value) {
+                    continue;
+                }
+            } else if !is_unit_swish(graph, swish) || swish.inputs() != [Some(*gate_value)] {
                 continue;
             }
-            for mul in graph
-                .consumers(*activated)
-                .into_iter()
-                .map(|id| graph.node(id))
-            {
+            let products = if native {
+                vec![swish.id()]
+            } else {
+                graph.consumers(*activated)
+            };
+            for id in products {
+                let mul = graph.node(id);
                 let ([Some(left), Some(right)], [Some(product)]) = (mul.inputs(), mul.outputs())
                 else {
                     continue;
                 };
-                if !mul.is_default_domain()
-                    || mul.op_type != "Mul"
-                    || !mul.overload.is_empty()
-                    || !mul.attributes.is_empty()
-                    || mul.has_runtime_artifact()
+                if !native
+                    && (!mul.is_default_domain()
+                        || mul.op_type != "Mul"
+                        || !mul.overload.is_empty()
+                        || !mul.attributes.is_empty()
+                        || mul.has_runtime_artifact())
                 {
                     continue;
                 }
-                let other = if left == activated { right } else { left };
+                let other = if native || left == activated {
+                    right
+                } else {
+                    left
+                };
                 let Some(up) = siblings.iter().position(|(_, _, value, n, _)| {
                     value == other
                         && n == width

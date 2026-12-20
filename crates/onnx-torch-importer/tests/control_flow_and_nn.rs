@@ -3109,6 +3109,9 @@ fn torchao_int4_packed_emits_portable_dequantize_linear_without_com_microsoft() 
     );
     let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
     assert!(has_op(&imp.graph, "DequantizeLinear"));
+    assert!(has_op(&imp.graph, "Unpack"));
+    assert!(!has_op(&imp.graph, "BitShift"));
+    assert!(!has_op(&imp.graph, "BitwiseAnd"));
     assert!(has_op(&imp.graph, "Gemm"));
     assert!(!has_op(&imp.graph, "MatMul"));
     assert!(
@@ -3449,6 +3452,9 @@ fn int4_single_group_packed_zp_and_partial_k_slice_execute() {
     let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
     assert!(has_op(&imp.graph, "DequantizeLinear"));
     assert!(has_op(&imp.graph, "Slice"));
+    assert!(has_op(&imp.graph, "Unpack"));
+    assert!(!has_op(&imp.graph, "BitShift"));
+    assert!(!has_op(&imp.graph, "BitwiseAnd"));
     assert!(has_op(&imp.graph, "Gemm"));
 
     // Overflowing qGroupSize must return a clean import error, never panic.

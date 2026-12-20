@@ -482,6 +482,17 @@ pub(super) fn op(
             .map_or(Ok(-1), |a| a.as_int().ok_or_else(unsupported))
     };
     match (n.op_type.as_str(), args) {
+        ("SwiGLU" | "GeGLU", [x, up]) if x.shape() == up.shape() => {
+            use nxrt_ir::standard_math::{Math, gated};
+            let mode = match gated(n, version) {
+                Some(Math::SwiGlu { alpha: 1.0 }) => Activation::Silu,
+                Some(Math::GeGlu { tanh: true }) => Activation::GeluTanh,
+                Some(Math::GeGlu { tanh: false }) => Activation::Gelu,
+                _ => return Err(unsupported()),
+            };
+            mode.apply(b, x)
+                .and_then(|gate| b.multiplication(&gate, up))
+        }
         ("Gelu", [x]) if version >= 20 && only(&["approximate"]) => {
             let mode = match n.attr("approximate").map(|a| a.as_str()) {
                 None | Some(Some("none")) => Activation::Gelu,
@@ -869,6 +880,96 @@ mod tests {
         assert!(plan(&g, false).is_ok());
         g.set_opset_import("", 30);
         reject(&g, "opset 30");
+    }
+
+    #[test]
+    fn native_glu_requires_equal_shapes_and_supported_attributes() {
+        let b = Builder::new();
+        let x = b.placeholder([1, 16], Float16).unwrap();
+        let up = b.placeholder([1, 16], Float16).unwrap();
+        let narrow = b.placeholder([1, 1], Float16).unwrap();
+        for (kind, since) in [("SwiGLU", 28), ("GeGLU", 29)] {
+            let mut n = Node::new(
+                NodeId(0),
+                kind,
+                vec![Some(ValueId(0)), Some(ValueId(1))],
+                vec![ValueId(2)],
+            );
+            let result = op(&b, &n, 29, &[x, up], true).unwrap();
+            assert_eq!(
+                b.program(&[result], &[Float16])
+                    .unwrap()
+                    .feed_tensors()
+                    .len(),
+                2
+            );
+            assert!(op(&b, &n, since - 1, &[x, up], true).is_err());
+            assert!(op(&b, &n, 29, &[x, narrow], true).is_err());
+            n.attributes.insert("alpha".into(), Attribute::Float(2.0));
+            assert!(op(&b, &n, 29, &[x, up], true).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Apple Neural Engine"]
+    fn native_glu_on_ane_preserves_gate_order() {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+        use nxrt_ir::{DeviceId, compute_contiguous_strides};
+        let shape = [1, 128, 64];
+        let strides = compute_contiguous_strides(&shape).unwrap();
+        let gate = (0..8192)
+            .map(|i| (i % 31) as f32 / 8. - 2.)
+            .collect::<Vec<_>>();
+        let up = (0..8192)
+            .map(|i| (i % 13) as f32 / 8. - 0.5)
+            .collect::<Vec<_>>();
+        for kind in ["SwiGLU", "GeGLU"] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let [a, b, y] =
+                std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape(shape)));
+            g.set_inputs(vec![a, b]);
+            g.set_outputs(vec![y]);
+            let mut n = Node::new(NodeId(0), kind, vec![Some(a), Some(b)], vec![y]);
+            if kind == "GeGLU" {
+                n.attributes
+                    .insert("approximate".into(), Attribute::String(b"tanh".to_vec()));
+            }
+            g.insert_node(n);
+            let kernel = crate::AneExecutionProvider
+                .compile_fp32_with_fp16_compute(&g)
+                .unwrap();
+            let inputs = [&gate, &up].map(|v| {
+                TensorView::new(
+                    DevicePtr(v.as_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                )
+            });
+            let mut out = vec![0f32; gate.len()];
+            let output = TensorMut::new(
+                DevicePtrMut(out.as_mut_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            kernel.execute(&inputs, &mut [output]).unwrap();
+            for (i, &x) in gate.iter().enumerate() {
+                let act = if kind == "SwiGLU" {
+                    x / (1. + (-x).exp())
+                } else {
+                    0.5 * x * (1. + (0.7978846 * (x + 0.044715 * x * x * x)).tanh())
+                };
+                assert!(
+                    (out[i] - act * up[i]).abs() < 0.005,
+                    "{kind} at {i}: {}",
+                    out[i]
+                );
+            }
+        }
     }
 
     #[test]

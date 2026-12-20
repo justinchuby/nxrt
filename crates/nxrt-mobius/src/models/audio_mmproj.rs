@@ -720,9 +720,8 @@ impl AudioFfnMod {
                 activation,
             } => {
                 let g_raw = gate.forward(op, input.clone())?;
-                let g = activation.forward(op, g_raw)?;
                 let u = up.forward(op, input)?;
-                let gu = op.mul(&g, &u)?;
+                let gu = activation.gated(op, g_raw, u)?;
                 down.forward(op, gu)
             }
         }
@@ -1386,11 +1385,9 @@ impl AudioMmprojModel {
                         &[],
                     )?;
                     let gated = if *swapped {
-                        let sb = Activation::Silu.forward(op, b)?;
-                        op.mul(&sb, &a)?
+                        Activation::Silu.gated(op, b, a)?
                     } else {
-                        let sa = Activation::Silu.forward(op, a)?;
-                        op.mul(&sa, &b)?
+                        Activation::Silu.gated(op, a, b)?
                     };
                     let mid =
                         AudioNorm::new(d, mid_norm, d.projector_epsilon)?.forward(op, gated)?;

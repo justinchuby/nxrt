@@ -648,13 +648,12 @@ impl Gemma4 {
                         cur = op.with_scope("ple", |op| {
                             let pe_in = cur.clone();
                             let gate = ple_layer.inp_gate.forward(op, cur)?;
-                            let gate = Activation::GeluTanh.forward(op, gate)?;
                             let slice = op.onnx(
                                 "Gather",
                                 &[ple_tensor.into(), Input::I64(il as i64)],
                                 &[("axis", Attribute::Int(2))],
                             )?;
-                            let gated = op.mul(&gate, &slice)?;
+                            let gated = Activation::GeluTanh.gated(op, gate, slice)?;
                             let proj = ple_layer.proj.forward(op, gated)?;
                             let normed = ple_layer.post_norm.forward(op, proj)?;
                             op.add(&pe_in, &normed)

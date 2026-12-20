@@ -321,9 +321,8 @@ fn build_decoder_graph(
         DataType::Float32,
     )?;
     let gate_act = w_gate.forward(&mut op, h.clone())?;
-    let gate_act = Activation::Silu.forward(&mut op, gate_act)?;
     let up_act = w_up.forward(&mut op, h)?;
-    let gated = op.onnx("Mul", &[(&gate_act).into(), (&up_act).into()], &[])?;
+    let gated = Activation::Silu.gated(&mut op, gate_act, up_act)?;
     let ffn_out = w_down.forward(&mut op, gated)?;
     let prenorm = op.add(&ffn_out, &ffn_inp)?;
 

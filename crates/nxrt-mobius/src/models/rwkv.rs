@@ -913,9 +913,8 @@ impl RwkvDecoder {
             }
             RwkvChannelMix::SwiGlu { gate, up, down } => {
                 let g_lin = self.make_linear(gate)?.forward(op, cur.clone())?;
-                let g = Activation::Silu.forward(op, g_lin)?;
                 let u = self.make_linear(up)?.forward(op, cur.clone())?;
-                let gu = op.mul(&g, &u)?;
+                let gu = Activation::Silu.gated(op, g_lin, u)?;
                 self.make_linear(down)?.forward(op, gu)
             }
         }

@@ -340,8 +340,7 @@ impl Module for Mamba1Mixer {
         }
         let skip = op.mul(&x, &d_skip)?;
         let y = op.add(&ssm_y, &skip)?;
-        let z_gate = op.unary("Swish", &z)?;
-        let gated = op.mul(&y, &z_gate)?;
+        let gated = super::Activation::Silu.gated(op, z, y)?;
         let output = self.out_proj.forward(op, gated)?;
 
         Ok(Mamba1MixerOutputs {
