@@ -409,8 +409,6 @@ fn explicit_native_cuda_resolves_and_runs_a_named_decoder() -> anyhow::Result<()
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn exercise_resident_named_turn(engine: &mut Engine, growing: bool) -> anyhow::Result<()> {
-    use crate::pipeline::{GenerationBoundary, GenerationControl, StreamingGenerationControl};
-
     let owner = engine.create_session()?;
     let other = engine.create_session()?;
     let request = |token| {
@@ -437,6 +435,250 @@ fn exercise_resident_named_turn(engine: &mut Engine, growing: bool) -> anyhow::R
             .unwrap_err();
         assert!(format!("{error:#}").contains("does not support standalone prefill"));
     }
+    finish_resident_named_turn(engine, growing, owner, other, request)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn disposable_request(tokens: Vec<u32>, cold_start: bool) -> GenerateRequest {
+    let mut request = GenerateRequest::new(tokens);
+    request.options.max_new_tokens = 2;
+    request.options.greedy = true;
+    request.options.stop_on_eos = false;
+    request.options.cold_start = cold_start;
+    request
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn disposable_resident_turn_keeps_named_state_after_fenced_failure_and_retry() -> anyhow::Result<()>
+{
+    use crate::native_decode::resident::disposable_successor_retired;
+    let mut engine = tiny_native_cold_engine()?;
+    let (_directory, mut decoder) =
+        crate::native_decode::resident::fixture_decoder_with_registration(
+            engine.governor(),
+            false,
+            "decoder-disposable",
+        )?;
+    decoder.admit_disposable_cuda_turns()?;
+    engine.native_session = Some(decoder);
+    let mut named = disposable_request(vec![7], false);
+    named.options.max_new_tokens = 1;
+    let owner = engine.create_session()?;
+    engine.generate_in_session(owner, named)?;
+    let named_cursor = engine.native_session.as_ref().unwrap().current_len();
+    let sessions = engine.native_sessions.len();
+    for cold_start in [false, true] {
+        let result = engine.generate(disposable_request(vec![7, 8], cold_start))?;
+        assert_eq!(result.token_ids, [0, 0]);
+        assert_eq!(result.retained_cache_tokens, 0);
+        assert!(disposable_successor_retired());
+    }
+    let error = engine
+        .generate(disposable_request(vec![7, 13], false))
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("fixture failed after writing disposable state"),
+        "{error:#}"
+    );
+    assert!(disposable_successor_retired());
+    assert_eq!(
+        engine
+            .generate(disposable_request(vec![7, 8], false))?
+            .token_ids,
+        [0, 0]
+    );
+    assert_eq!(engine.native_sessions.len(), sessions);
+    assert_eq!(engine.native_default_session, None);
+    assert_eq!(engine.native_active_session, Some(owner));
+    assert_eq!(
+        engine.native_session.as_ref().unwrap().current_len(),
+        named_cursor
+    );
+    assert_eq!(engine.session_token_count(owner)?, 2);
+    let mut resumed = disposable_request(vec![9], false);
+    resumed.options.max_new_tokens = 1;
+    assert_eq!(
+        engine
+            .generate_in_session(owner, resumed)?
+            .retained_cache_tokens,
+        3
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn disposable_resident_turn_quarantines_an_unknown_fence() -> anyhow::Result<()> {
+    let mut engine = tiny_native_cold_engine()?;
+    let (_directory, mut decoder) =
+        crate::native_decode::resident::fixture_decoder_with_registration(
+            engine.governor(),
+            false,
+            "decoder-disposable",
+        )?;
+    decoder.admit_disposable_cuda_turns()?;
+    engine.native_session = Some(decoder);
+    let error = engine
+        .generate(disposable_request(vec![7, 14], false))
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("quarantined the submission"),
+        "{error:#}"
+    );
+    let error = engine
+        .generate(disposable_request(vec![7], false))
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("plan is quarantined"),
+        "{error:#}"
+    );
+    assert!(engine.native_sessions.is_empty());
+    assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "native-cuda"))]
+#[test]
+#[ignore = "requires device 0 and the configured CUDA cdylib discoverable by ordinary Engine selection"]
+fn explicit_cuda_disposable_resident_turns_match_host_control() -> anyhow::Result<()> {
+    use crate::native_decode::resident::disposable_successor_retired;
+    use crate::pipeline::{GenerationBoundary, GenerationControl};
+    use nxrt_metadata::decoder_workflow::{DecoderFacts, decoder_workflow};
+    use nxrt_metadata::{
+        BatchLayout, ComponentImplementation, InferenceMetadata, PipelineSpec, TensorContract,
+        TensorDimension,
+    };
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    let (model, io) = crate::native_decode::resident::write_resident_fixture(path, false, true)?;
+    let artifact = "model.onnx.textproto";
+    std::fs::rename(model, path.join(artifact))?;
+    let stock =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
+    std::fs::copy(stock.join("tokenizer.json"), path.join("tokenizer.json"))?;
+    let mut metadata: InferenceMetadata =
+        serde_yaml::from_reader(std::fs::File::open(stock.join("inference_metadata.yaml"))?)?;
+    let workflow = decoder_workflow(
+        &io,
+        ComponentImplementation::Onnx {
+            artifact: artifact.into(),
+        },
+        &DecoderFacts {
+            max_sequence_length: Some(16),
+            port_contracts: [(
+                "logits".into(),
+                TensorContract {
+                    dtype: "float32".into(),
+                    shape: vec![TensorDimension::Fixed(1), TensorDimension::Fixed(2)],
+                    optional: false,
+                    batch_layout: BatchLayout::RequestAligned { axis: 0 },
+                    padding: vec![],
+                },
+            )]
+            .into(),
+        },
+    )?;
+    metadata.pipeline = Some(PipelineSpec {
+        workflow,
+        additional_workflows: Default::default(),
+    });
+    std::fs::write(
+        path.join("inference_metadata.yaml"),
+        serde_yaml::to_string(&metadata)?,
+    )?;
+    let config = |device| {
+        let mut config = EngineConfig {
+            native_device: Some(device),
+            ..Default::default()
+        };
+        config.limits.vram_limit = nxrt_scheduler::ResourceLimit::Bytes(64 << 20);
+        config
+    };
+    let mut engine = Engine::from_dir(
+        path,
+        config(crate::NativeDecodeDevice::Cuda { index: Some(0) }),
+    )?;
+    let mut host = Engine::from_dir(path, config(crate::NativeDecodeDevice::Cpu))?;
+    let authority = engine.governor().device_authority();
+    let session = engine.native_session.as_ref().unwrap().inference_session();
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        session.graph().nodes().values().next().unwrap().op_type,
+        "NativePluginFused",
+    );
+    let wait_for_bytes = |expected| -> anyhow::Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while authority.used_bytes() != expected {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "resident retirement expected {expected} Device bytes, retained {}",
+                authority.used_bytes(),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(())
+    };
+    let request = |token, cold| disposable_request(vec![token], cold);
+    let compare = |engine: &mut Engine, host: &mut Engine, token, cold| -> anyhow::Result<()> {
+        let expected = host.generate(request(token, true))?;
+        let actual = engine.generate(request(token, cold))?;
+        assert_eq!(actual.token_ids, expected.token_ids);
+        assert_eq!(actual.token_ids, if token > 7 { [0, 1] } else { [1, 1] });
+        assert_eq!(actual.retained_cache_tokens, 0);
+        assert!(disposable_successor_retired());
+        Ok(())
+    };
+    compare(&mut engine, &mut host, 6, false)?;
+    compare(&mut engine, &mut host, 8, true)?;
+    assert!(engine.native_sessions.is_empty());
+    let named = engine.create_session()?;
+    engine.generate_in_session(named, request(7, false))?;
+    let cursor = engine.native_session.as_ref().unwrap().current_len();
+    let history = engine.session_token_count(named)?;
+    assert!(authority.used_bytes() > 0);
+    let control = GenerationControl::new();
+    let cancel = control.clone();
+    let error = engine
+        .generate_with_control_callbacks(
+            request(8, false),
+            control.with_checkpoint(move |boundary| {
+                if boundary == GenerationBoundary::BeforeSemanticCommit {
+                    assert!(cancel.cancel());
+                }
+                Ok(())
+            }),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .downcast_ref::<crate::pipeline::GenerationCancelled>()
+            .is_some(),
+        "{error:#}"
+    );
+    assert!(disposable_successor_retired());
+    compare(&mut engine, &mut host, 8, false)?;
+    assert_eq!(
+        engine.native_session.as_ref().unwrap().current_len(),
+        cursor
+    );
+    assert_eq!(engine.session_token_count(named)?, history);
+    assert_eq!(engine.native_active_session, Some(named));
+    assert_eq!(engine.native_sessions.len(), 1);
+    drop(engine);
+    wait_for_bytes(0)
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn finish_resident_named_turn(
+    engine: &mut Engine,
+    growing: bool,
+    owner: SessionId,
+    other: SessionId,
+    request: impl Fn(u32) -> GenerateRequest,
+) -> anyhow::Result<()> {
+    use crate::pipeline::{GenerationBoundary, GenerationControl, StreamingGenerationControl};
     let error = engine
         .generate_committed_stream_with_tool_policy_callbacks(
             Some(owner),

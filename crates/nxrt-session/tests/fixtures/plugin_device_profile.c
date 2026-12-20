@@ -32,7 +32,7 @@ static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
     *pending += 1;
     return NULL;
 }
-static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8; }
+static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9; }
 static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *device,
                                 const OrtKeyValuePairs *options, OrtSyncStreamImpl **out) {
     struct ResidentStream *stream = calloc(1, sizeof(*stream));
@@ -156,7 +156,7 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         ((struct ResidentStream *)stream)->pending = dst;
         return NULL;
     }
-    if (mode == 4 || mode == 5) {
+    if (mode == 4 || mode == 5 || mode == 9) {
         const OrtValue *input;
         const void *seed;
         OrtValue *output;
@@ -164,7 +164,7 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         const int64_t shape[] = {1};
         const int64_t decoder_shape[] = {1, 1};
         size_t input_count = 1;
-        if (mode == 5)
+        if (mode == 5 || mode == 9)
             CHECK(api->KernelContext_GetInputCount(context, &input_count));
         const size_t rank = input_count == 2 ? 2 : 1;
         const int64_t *dims = rank == 2 ? decoder_shape : shape;
@@ -175,7 +175,8 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
             CHECK(api->KernelContext_GetInput(context, 0, &input));
             CHECK(api->GetTensorData(input, &token));
             int64_t expected = *(const int64_t *)token;
-            if (expected && *(const float *)seed != (float)expected)
+            if (expected && !(mode == 9 && expected >= 13) &&
+                *(const float *)seed != (float)expected)
                 return api->CreateStatus(ORT_FAIL, "decoder did not resume from the expected committed owner");
         }
         CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
@@ -188,12 +189,22 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         CHECK(api->GetTensorMutableData(output, &value));
         *(float *)value = *(const float *)seed;
         ((struct ResidentStream *)stream)->pending = value;
-        if (mode == 5) {
+        if (mode == 5 || mode == 9) {
             CHECK(api->KernelContext_GetOutput(context, input_count == 2 ? 0 : 1, dims, rank, &output));
             CHECK(api->GetTensorMutableData(output, &value));
             *(float *)value = *(const float *)seed;
         }
         ++resident_calls;
+        if (mode == 9 && input_count == 2) {
+            const void *token;
+            CHECK(api->KernelContext_GetInput(context, 0, &input));
+            CHECK(api->GetTensorData(input, &token));
+            int64_t id = *(const int64_t *)token;
+            if (id == 14)
+                ((struct ResidentStream *)stream)->pending = NULL;
+            if (id == 13 || id == 14)
+                return api->CreateStatus(ORT_INVALID_ARGUMENT, "fixture failed after writing disposable state");
+        }
         return NULL;
     }
     if (mode == 3) {
@@ -401,9 +412,9 @@ static bool can_copy(const OrtDataTransferImpl *transfer, const OrtMemoryDevice 
                      const OrtMemoryDevice *dst) { return true; }
 static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtValue **dst,
                        OrtSyncStream **streams, size_t count) {
-    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && streams != NULL))
+    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && mode != 9 && streams != NULL))
         return api->CreateStatus(ORT_FAIL, "expected one synchronous boundary copy");
-    if (mode == 5 || mode == 7 || mode == 8) {
+    if (mode == 5 || mode == 7 || mode == 8 || mode == 9) {
         if (streams && *streams)
             ++resident_uploads;
         else
@@ -414,7 +425,7 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
     CHECK(api->GetTensorData(src[0], &from));
     CHECK(api->GetTensorMutableData(dst[0], &to));
     size_t bytes = sizeof(float) * (mode == 1 ? 2 : 1);
-    if (mode == 5 || mode == 6 || mode == 7 || mode == 8)
+    if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9)
         CHECK(api->GetTensorSizeInBytes(src[0], &bytes));
     memcpy(to, from, bytes);
     ++copies;
@@ -476,6 +487,7 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strcmp(name, "initializer") ? 3 :
            name && !strcmp(name, "resident") ? 4 :
            name && !strcmp(name, "resident-mixed") ? 5 :
+           name && !strcmp(name, "decoder-disposable") ? 9 :
            name && !strcmp(name, "staged") ? 6 :
            name && !strcmp(name, "explicit-extents") ? 7 :
            name && !strcmp(name, "decoder-growing") ? 8 : 0;

@@ -20,6 +20,7 @@ pub(super) struct ResidentPlan {
     resident_count: usize,
     logits_shape: Vec<usize>,
     growth: Option<Growth>,
+    disposable_turns: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -181,12 +182,31 @@ impl NativeDecodeSession {
             resident_count: self.kv_inputs.len(),
             logits_shape,
             growth: explicit_extents.then_some(growth),
+            disposable_turns: false,
         });
         Ok(())
     }
 
     pub(crate) fn has_resident_plan(&self) -> bool {
         self.resident_plan.is_some()
+    }
+
+    pub(crate) fn supports_disposable_resident_turn(&self) -> bool {
+        self.resident_plan
+            .as_ref()
+            .is_some_and(|plan| plan.disposable_turns)
+    }
+
+    pub(crate) fn admit_disposable_cuda_turns(&mut self) -> anyhow::Result<()> {
+        let plan = self.resident_plan.as_mut().context(
+            "explicit CUDA did not produce a resident decoder plan; use a compatible authored decoder",
+        )?;
+        ensure!(
+            plan.growth.is_none(),
+            "explicit CUDA stateless turns require fixed resident state geometry"
+        );
+        plan.disposable_turns = true;
+        Ok(())
     }
 
     pub(super) fn resident_next_logits(
@@ -201,26 +221,26 @@ impl NativeDecodeSession {
             .growth
             .as_ref()
         {
-            let end = self.current_len.checked_add(pending.len()).context(
+            let end = candidate.position.checked_add(pending.len()).context(
                 "trusted Device decoder suffix overflows its position; shorten the conversation",
             )?;
             growth.check_limit(end)?;
         }
         let mut logits = None;
         for token in pending {
-            let next = self
-                .current_len
+            let position = candidate.position;
+            let next = position
                 .checked_add(1)
                 .context("trusted Device decoder position overflow; shorten the conversation")?;
             ensure!(
-                candidate.current.is_some() == (self.current_len != 0),
+                candidate.current.is_some() == (position != 0),
                 "trusted Device recurrent owners and decoder cursor disagree at position {}; reload the decoder",
-                self.current_len
+                position
             );
-            self.check_fixed_attention_context(self.current_len, 1)?;
+            self.check_fixed_attention_context(position, 1)?;
             let mut tensors = self.prepare_cpu_step_inputs(
                 std::slice::from_ref(token),
-                self.current_len,
+                position,
                 next,
                 &[],
                 true,
@@ -237,7 +257,7 @@ impl NativeDecodeSession {
             let extents = plan
                 .growth
                 .as_ref()
-                .map(|growth| growth.invocation(self.current_len, next));
+                .map(|growth| growth.invocation(position, next));
             let bindings = plan.inputs.iter().map(|(port, slot)| {
                 let host = || tensors.iter().find(|(name, _)| name == port)
                     .with_context(|| format!("trusted Device decoder input '{port}' has no Host value; check decoder I/O metadata"))
@@ -259,7 +279,10 @@ impl NativeDecodeSession {
                 &bytes,
             )?;
             logits = LogitsBatch::from_host_rows(tensor::extract_logits(&tensor)?).pop();
-            self.current_len = next;
+            candidate.position = next;
+            if candidate.committed.is_some() {
+                self.current_len = next;
+            }
         }
         logits.context("trusted Device decoder requires a nonempty pending token suffix")
     }
@@ -267,21 +290,38 @@ impl NativeDecodeSession {
 
 type Owners = Rc<Vec<PluginDeviceTensor>>;
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+thread_local! {
+    static LAST_DISPOSABLE_SUCCESSOR: RefCell<Option<std::rc::Weak<Vec<PluginDeviceTensor>>>> =
+        const { RefCell::new(None) };
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn disposable_successor_retired() -> bool {
+    LAST_DISPOSABLE_SUCCESSOR.with(|slot| {
+        slot.borrow_mut()
+            .take()
+            .is_some_and(|owner| owner.strong_count() == 0)
+    })
+}
+
 /// Owned by the local runtime, never by the Send compiled decoder cache.
 #[derive(Default)]
 pub(crate) struct ResidentState(Rc<RefCell<Option<Owners>>>);
 
 /// Dropping a candidate abandons all turn-private versions.
 pub(crate) struct ResidentCandidate {
-    committed: Rc<RefCell<Option<Owners>>>,
+    committed: Option<Rc<RefCell<Option<Owners>>>>,
     current: Option<Owners>,
+    position: usize,
 }
 
 impl ResidentState {
-    pub(crate) fn begin(&self) -> ResidentCandidate {
+    pub(crate) fn begin(&self, position: usize) -> ResidentCandidate {
         ResidentCandidate {
-            committed: self.0.clone(),
+            committed: Some(self.0.clone()),
             current: self.0.borrow().clone(),
+            position,
         }
     }
 }
@@ -292,8 +332,22 @@ enum ResidentBinding<'a> {
 }
 
 impl ResidentCandidate {
+    pub(crate) fn disposable() -> Self {
+        Self {
+            committed: None,
+            current: None,
+            position: 0,
+        }
+    }
+
+    pub(crate) fn position(&self) -> usize {
+        self.position
+    }
+
     pub(crate) fn commit(self) {
-        *self.committed.borrow_mut() = self.current;
+        if let Some(committed) = self.committed {
+            *committed.borrow_mut() = self.current;
+        }
     }
 
     /// `index` addresses resident successors in Session output order, excluding logits.
@@ -341,7 +395,13 @@ impl ResidentCandidate {
             successors.len() == resident_count,
             "trusted decoder omitted recurrent successors; check plugin output bindings"
         );
-        self.current = Some(Rc::new(successors));
+        let successors = Rc::new(successors);
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        if self.committed.is_none() {
+            LAST_DISPOSABLE_SUCCESSOR
+                .with(|slot| *slot.borrow_mut() = Some(Rc::downgrade(&successors)));
+        }
+        self.current = Some(successors);
         Ok(logits)
     }
 }
@@ -350,6 +410,23 @@ impl ResidentCandidate {
 pub(crate) fn fixture_decoder(
     governor: &crate::EngineResourceGovernor,
     growing: bool,
+) -> anyhow::Result<(tempfile::TempDir, NativeDecodeSession)> {
+    fixture_decoder_with_registration(
+        governor,
+        growing,
+        if growing {
+            "decoder-growing"
+        } else {
+            "resident-mixed"
+        },
+    )
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn fixture_decoder_with_registration(
+    governor: &crate::EngineResourceGovernor,
+    growing: bool,
+    registration: &str,
 ) -> anyhow::Result<(tempfile::TempDir, NativeDecodeSession)> {
     use nxrt_session::{
         plugin_interop::PluginDeviceEnumeration, plugin_interop::PluginDeviceFactory,
@@ -361,14 +438,7 @@ pub(crate) fn fixture_decoder(
     let trusted = unsafe {
         crate::StrictDevicePluginSpec::new(
             library,
-            Some(
-                if growing {
-                    "decoder-growing"
-                } else {
-                    "resident-mixed"
-                }
-                .into(),
-            ),
+            Some(registration.into()),
             "fixture",
             nxrt_ir::DeviceType::Custom(42),
             Default::default(),
@@ -391,6 +461,41 @@ pub(crate) fn load_resident_fixture(
     growing: bool,
     trusted: crate::StrictDevicePluginSpec,
 ) -> anyhow::Result<NativeDecodeSession> {
+    let (model, io) = write_resident_fixture(directory, growing, false)?;
+    NativeDecodeSession::load_with_resources(
+        crate::native_model_source::NativeModelSource::File(model),
+        crate::NativeDecodeDevice::TrustedDevicePlugin(trusted),
+        NativeDecodeLoadOptions {
+            onnx_load_limits: &Default::default(),
+            state_scope: crate::ProcessorAllocationScope::external_host(
+                Arc::new(governor.memory().clone()),
+                &governor.process_memory_manager(),
+            )?,
+            parameter_overlay_sources: &[],
+            external_mapping_admission: Some(governor.mapping_admission()),
+            keyed_weight_files: &[],
+            cpu_resources: governor.cpu_memory_resources(Default::default()),
+            #[cfg(feature = "native-cuda")]
+            cuda_offload_policy: None,
+            #[cfg(feature = "native-cuda")]
+            cuda_memory_governor: Arc::new(governor.memory().clone()),
+            #[cfg(feature = "native-cuda")]
+            process_memory_manager: governor.process_memory_manager(),
+            io: Some(&io),
+            metadata_max_len: Some(16),
+            key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
+            decode_precision: nxrt_session::DecodePrecision::Model,
+            decode_batch: Some(1),
+        },
+    )
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn write_resident_fixture(
+    directory: &std::path::Path,
+    growing: bool,
+    discriminating_logits: bool,
+) -> anyhow::Result<(std::path::PathBuf, nxrt_metadata::DecoderAbi)> {
     use nxrt_metadata::{
         BatchLayout, DecoderAbi, DecoderStateGroup, DecoderStateInitializer,
         DecoderStateInitializerOrigin, DecoderStatePort, LiteralValue, LoopStatePair, ScalarValue,
@@ -410,7 +515,14 @@ pub(crate) fn load_resident_fixture(
             output { name: "next" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 } } } } }
         }
     "#;
-    let text = if growing {
+    let text = if discriminating_logits {
+        assert!(!growing);
+        text.replace("output: \"logits\" op_type: \"Cast\"", "output: \"score\" op_type: \"Cast\"")
+            .replace("input: \"state\" input: \"logits\" output: \"next\" op_type: \"Add\" }",
+                "input: \"state\" input: \"score\" output: \"next\" op_type: \"Add\" }\n\
+                 node { input: \"score\" input: \"state\" output: \"logits\" op_type: \"Concat\" attribute { name: \"axis\" type: INT i: 1 } }")
+            .replace("name: \"logits\" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 }", "name: \"logits\" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 2 }")
+    } else if growing {
         text.replace(
             "output: \"next\" op_type: \"Add\"",
             "output: \"next\" op_type: \"Concat\" attribute { name: \"axis\" type: INT i: 1 }",
@@ -432,7 +544,11 @@ pub(crate) fn load_resident_fixture(
             },
         ],
         optional: false,
-        batch_layout: BatchLayout::Shared,
+        batch_layout: if discriminating_logits {
+            BatchLayout::RequestAligned { axis: 0 }
+        } else {
+            BatchLayout::Shared
+        },
         padding: vec![],
     };
     let mut seed_contract = contract.clone();
@@ -448,7 +564,7 @@ pub(crate) fn load_resident_fixture(
         }]),
         state_groups: vec![DecoderStateGroup {
             name: "carry".into(),
-            kind: if growing {
+            kind: if growing || discriminating_logits {
                 StateKind::FullAttention
             } else {
                 StateKind::Recurrent
@@ -491,32 +607,7 @@ pub(crate) fn load_resident_fixture(
         }],
         ..Default::default()
     };
-    NativeDecodeSession::load_with_resources(
-        crate::native_model_source::NativeModelSource::File(model),
-        crate::NativeDecodeDevice::TrustedDevicePlugin(trusted),
-        NativeDecodeLoadOptions {
-            onnx_load_limits: &Default::default(),
-            state_scope: crate::ProcessorAllocationScope::external_host(
-                Arc::new(governor.memory().clone()),
-                &governor.process_memory_manager(),
-            )?,
-            parameter_overlay_sources: &[],
-            external_mapping_admission: Some(governor.mapping_admission()),
-            keyed_weight_files: &[],
-            cpu_resources: governor.cpu_memory_resources(Default::default()),
-            #[cfg(feature = "native-cuda")]
-            cuda_offload_policy: None,
-            #[cfg(feature = "native-cuda")]
-            cuda_memory_governor: Arc::new(governor.memory().clone()),
-            #[cfg(feature = "native-cuda")]
-            process_memory_manager: governor.process_memory_manager(),
-            io: Some(&io),
-            metadata_max_len: Some(16),
-            key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
-            decode_precision: nxrt_session::DecodePrecision::Model,
-            decode_batch: Some(1),
-        },
-    )
+    Ok((model, io))
 }
 
 #[cfg(test)]
@@ -628,6 +719,7 @@ mod tests {
             resident_count: 1,
             logits_shape: vec![1],
             growth: None,
+            disposable_turns: false,
         };
         drop(session);
         let seed = 7_f32.to_ne_bytes();
@@ -636,19 +728,19 @@ mod tests {
             seed: &seed,
         }];
         let state = ResidentState::default();
-        let mut first = state.begin();
+        let mut first = state.begin(0);
         assert_eq!(first.step(&plan, &bindings, None)?, seed);
         first.commit();
         {
-            let mut abort = state.begin();
+            let mut abort = state.begin(1);
             assert_eq!(abort.step(&plan, &bindings, None)?, 8_f32.to_ne_bytes());
             assert_eq!(abort.step(&plan, &bindings, None)?, 9_f32.to_ne_bytes());
         }
-        let mut retry = state.begin();
+        let mut retry = state.begin(1);
         assert_eq!(retry.step(&plan, &bindings, None)?, 8_f32.to_ne_bytes());
         retry.commit();
         assert_eq!(
-            state.begin().step(&plan, &bindings, None)?,
+            state.begin(2).step(&plan, &bindings, None)?,
             9_f32.to_ne_bytes()
         );
         Ok(())

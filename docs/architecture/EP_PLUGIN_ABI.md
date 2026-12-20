@@ -68,7 +68,9 @@ the same build for this path. External ORT retains its dispatcher registry.
 
 The explicit CUDA device selector supports compatible authored token-input
 decoders with invariant state and fixed single-row logits in buffered named
-turns. It does not support bare GGUF, interpreted workflows, graph replay,
+and stateless turns. Stateless turns start from the authored seed, retire
+their Device state after completion, and leave named state untouched.
+The route does not support bare GGUF, interpreted workflows, graph replay,
 weight offload, or speculative streaming.
 Explicit Native `--device cuda[:N]`, `EngineConfig.native_device =
 Some(NativeDecodeDevice::Cuda { .. })`, and Session

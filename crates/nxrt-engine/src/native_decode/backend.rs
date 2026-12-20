@@ -545,8 +545,12 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
         } else {
             self.state.pending_tokens.len()
         };
-        self.session
-            .current_len()
+        self.resident
+            .as_deref()
+            .map_or_else(
+                || self.session.current_len(),
+                super::resident::ResidentCandidate::position,
+            )
             .checked_add(rows)
             .context("Native workflow physical context length overflows")
     }
@@ -557,6 +561,10 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
         bindings: &std::collections::BTreeMap<String, String>,
         values: &crate::pipeline::PipelineTensors,
     ) -> anyhow::Result<LogitsRow> {
+        anyhow::ensure!(
+            self.resident.is_none(),
+            "trusted Device decoder does not support routed workflow inputs; use its authored token inputs without producer values"
+        );
         anyhow::ensure!(
             self.state.lookahead.is_empty(),
             "Native workflow decoder '{component}' cannot use buffered device tokens with newly evaluated step inputs; disable token-loop lookahead for this invocation"
@@ -619,7 +627,10 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
             .context("Native workflow decoder produced no logits")
     }
     fn context_len(&self) -> usize {
-        self.session.current_len() + self.state.pending_tokens.len()
+        self.resident.as_deref().map_or_else(
+            || self.session.current_len(),
+            super::resident::ResidentCandidate::position,
+        ) + self.state.pending_tokens.len()
     }
 
     fn processor_prompt_tokens(&self) -> &[TokenId] {
