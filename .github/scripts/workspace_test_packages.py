@@ -62,6 +62,9 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
     "audit.yml": (
         "audit",
     ),
+    "bazel.yml": (
+        "Bazel Rust targets (${{ matrix.os }})",
+    ),
     "benchmark.yml": (
         "Kernel micro-benchmarks",
     ),
@@ -175,6 +178,7 @@ _DOCS_ONLY_GUARD = "needs.changes.outputs.docs_only != 'true'"
 # Condition keys are job display names; None supplies a workflow-wide default.
 PR_TRIGGERED_WORKFLOWS: dict[str, dict[str | None, frozenset[str]]] = {
     "audit.yml": {},
+    "bazel.yml": {},
     "ci.yml": {None: frozenset({_DOCS_ONLY_GUARD})},
     "diff-guard.yml": {},
     "drift-ep.yml": {},

@@ -52,8 +52,8 @@ python -m pip install --pre nxrt-server
 nxrt version
 ```
 
-If there is no wheel for your platform, build from source using the repository's
-pinned Rust toolchain. Native dependencies and binding generation may need
+If there is no wheel for your platform, build from source using [Bazelisk](bazel/README.md)
+and the repository's pinned Rust toolchain. Native dependencies and binding generation may need
 a C compiler and libclang. The CPU EP uses Rust for
 [`RegexFullMatch`](docs/architecture/STRING_TENSOR_RUNTIME.md) and requires no C++ compiler of its own.
 Drift and C++ conformance tools use C++20.
@@ -61,9 +61,12 @@ Drift and C++ conformance tools use C++20.
 ```bash
 git clone --recurse-submodules https://github.com/justinchuby/nxrt.git
 cd nxrt
-cargo build --release --locked -p nxrt-cli --bin nxrt
-./target/release/nxrt version
+bazelisk build -c opt //:nxrt
+./bazel-bin/nxrt version
 ```
+
+For Windows, see the [MSVC setup](bazel/README.md#windows).
+Cargo remains supported with `cargo build --release --locked -p nxrt-cli --bin nxrt`.
 
 The default CLI build enables native CPU execution. Native CUDA requires the
 `native-cuda` build feature and its build prerequisites; installing an ORT CUDA
@@ -223,10 +226,15 @@ Contributors and AI agents must read [RULES.md](RULES.md). Changes should
 include relevant validation; performance results need a stated model,
 hardware, backend, and measurement conditions.
 
+The default [Bazel development build](bazel/README.md) shares a bounded disk
+cache across worktrees. Run `bazelisk build //:nxrt` for the CLI or
+`bazelisk test //...` for workspace builds and the Bazel test suites.
+Cargo remains the release and full test workflow.
+
 For a focused runtime development check:
 
 ```bash
-cargo test --locked -p nxrt-ir
+bazelisk test //:nxrt-ir-test
 cargo fmt --all -- --check
 ```
 

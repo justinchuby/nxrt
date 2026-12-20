@@ -1,0 +1,181 @@
+load("@crates//:crates.bzl", "all_crate_deps", "crate_edition")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//bazel:workspace.bzl", "workspace_crates")
+
+# Generate the same prost bindings and serialized descriptor as Cargo.
+cargo_build_script(
+    name = "onnx-proto",
+    srcs = ["crates/nxrt-ir/build.rs"],
+    crate_root = "crates/nxrt-ir/build.rs",
+    data = ["crates/nxrt-ir/proto/onnx.proto3"],
+    edition = crate_edition(package_name = "crates/nxrt-ir"),
+    rundir = "crates/nxrt-ir",
+    deps = all_crate_deps(
+        package_name = "crates/nxrt-ir",
+        build = True,
+    ),
+)
+
+config_setting(
+    name = "apple",
+    constraint_values = [
+        "@platforms//os:macos",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "linux",
+    constraint_values = ["@platforms//os:linux"],
+)
+
+workspace_crates()
+
+cargo_build_script(
+    name = "cpuinfo-build",
+    srcs = [
+        "crates/nxrt-cpuinfo/build.rs",
+        "crates/nxrt-cpuinfo/build_support.rs",
+    ],
+    build_script_env = {"CARGO_MANIFEST_DIR": "crates/nxrt-cpuinfo"},
+    build_script_env_files = ["@cmake_tool//:cmake.env"],
+    crate_root = "crates/nxrt-cpuinfo/build.rs",
+    data = ["@cmake_tool//:tool"] + glob(
+        ["crates/nxrt-cpuinfo/vendor/cpuinfo/**"],
+        allow_empty = True,  # build.rs diagnoses an uninitialized submodule.
+        exclude = [
+            "**/.git",
+            "**/test/**",
+            "**/bench/**",
+        ],
+    ),
+    edition = "2024",
+    use_default_shell_env = True,
+    deps = all_crate_deps(
+        package_name = "crates/nxrt-cpuinfo",
+        build = True,
+    ),
+)
+
+cargo_build_script(
+    name = "mlx-build",
+    srcs = [
+        "crates/nxrt-ep-mlx/build.rs",
+        "crates/nxrt-ep-mlx/build_metal.rs",
+    ],
+    build_script_env = {
+        "MACOSX_DEPLOYMENT_TARGET": "14.0",
+        "CXXFLAGS_aarch64_apple_darwin": "-std=c++20",
+    },
+    build_script_env_files = ["@mlx_sdk//:prefix.env"],
+    crate_root = "crates/nxrt-ep-mlx/build.rs",
+    data = ["@mlx_sdk//:sdk"] + glob([
+        "crates/nxrt-ep-mlx/src/**",
+        "crates/nxrt-ep-mlx/native/**",
+        "crates/nxrt-ep-mlx/*.h",
+        "crates/nxrt-ep-api/include/**",
+    ]),
+    edition = "2024",
+    rundir = "crates/nxrt-ep-mlx",
+    tags = ["manual"],
+    use_default_shell_env = True,
+    deps = all_crate_deps(
+        package_name = "crates/nxrt-ep-mlx",
+        build = True,
+    ),
+)
+
+cargo_build_script(
+    name = "server-assets",
+    srcs = ["crates/nxrt-server/build.rs"],
+    build_script_env = {"CARGO_MANIFEST_DIR": "crates/nxrt-server"},
+    crate_root = "crates/nxrt-server/build.rs",
+    data = glob(["crates/nxrt-server/vendor/llama-chat/assets/**"]),
+    edition = "2024",
+)
+
+config_setting(
+    name = "macos",
+    constraint_values = ["@platforms//os:macos"],
+)
+
+config_setting(
+    name = "release",
+    values = {"compilation_mode": "opt"},
+)
+
+rust_test(
+    name = "nxrt-cli-prompt-harness",
+    size = "small",
+    srcs = ["crates/nxrt-cli/tests/prompt_e2e.rs"],
+    edition = "2024",
+    rustc_env = select({
+        "@platforms//os:windows": {
+            "CARGO_BIN_EXE_nxrt": "./nxrt.exe",
+            "CARGO_MANIFEST_DIR": "crates/nxrt-cli",
+        },
+        "//conditions:default": {
+            "CARGO_BIN_EXE_nxrt": "./nxrt",
+            "CARGO_MANIFEST_DIR": "crates/nxrt-cli",
+        },
+    }),
+    tags = ["manual"],
+)
+
+rust_test(
+    name = "nxrt-engine-speculative-harness",
+    size = "small",
+    srcs = ["crates/nxrt-engine/tests/native_speculative_driver.rs"],
+    edition = "2024",
+    rustc_env = {"CARGO_MANIFEST_DIR": "crates/nxrt-engine"},
+    tags = ["manual"],
+    deps = [
+        ":nxrt-engine",
+        "@crates//:anyhow",
+    ],
+)
+
+rust_test(
+    name = "nxrt-ep-ops-test",
+    size = "small",
+    crate = ":nxrt-ep-ops",
+)
+
+rust_test(
+    name = "nxrt-cpuinfo-test",
+    size = "small",
+    crate = ":nxrt-cpuinfo",
+)
+
+rust_test(
+    name = "nxrt-cli-prompt",
+    size = "small",
+    srcs = ["//bazel:model_test.rs"],
+    args = [
+        "$(rootpath :nxrt-cli-prompt-harness)",
+        "tiny-llm",
+        "$(rootpath :nxrt)",
+    ],
+    crate_root = "//bazel:model_test.rs",
+    data = [
+        ":nxrt",
+        ":nxrt-cli-prompt-harness",
+    ] + glob(["tests/fixtures/tiny-llm/*"]),
+    edition = "2024",
+    use_libtest_harness = False,
+)
+
+rust_test(
+    name = "nxrt-engine-speculative",
+    size = "small",
+    srcs = ["//bazel:model_test.rs"],
+    args = [
+        "$(rootpath :nxrt-engine-speculative-harness)",
+        "tiny-native-engine",
+    ],
+    crate_root = "//bazel:model_test.rs",
+    data = [":nxrt-engine-speculative-harness"] + glob(["tests/fixtures/tiny-native-engine/*"]),
+    edition = "2024",
+    use_libtest_harness = False,
+)
