@@ -52,7 +52,7 @@ build="${CARGO_TARGET_DIR}/$target/release"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-drift-session.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 cargo build --locked --release --target "$target" --message-format=json-render-diagnostics \
-  -p nxrt-session -p nxrt-ep-drift-plugin --lib > "$scratch/artifacts.jsonl"
+  -p nxrt-session -p nxrt-ep-drift --lib > "$scratch/artifacts.jsonl"
 python3 "$repo/.github/scripts/drift_cargo_artifacts.py" rustc-args \
   "$scratch/artifacts.jsonl" "$build" \
   nxrt_ep_cpu nxrt_ir nxrt_loader nxrt_session prost \
@@ -64,7 +64,7 @@ done < "$scratch/rustc-args"
 
 "${RUSTC:-rustc}" --edition=2024 --target "$target" --crate-type staticlib -C opt-level=s \
   "${rust_args[@]}" "$session_source" -o "$scratch/session.a"
-cp "$build/nxrt_ep_drift_plugin.wasm" "$output/"
+cp "$build/nxrt_ep_drift.wasm" "$output/"
 emcc -fPIC -O2 -c "$test_dir/../../native/emscripten/preload.c" -o "$scratch/preload.o"
 em++ --no-entry -fwasm-exceptions --use-port=emdawnwebgpu -O2 \
   -sMAIN_MODULE=2 -sJSPI -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=8388608 "-sMAXIMUM_MEMORY=$maximum_memory" \
@@ -73,7 +73,7 @@ em++ --no-entry -fwasm-exceptions --use-port=emdawnwebgpu -O2 \
   "-sEXPORTED_FUNCTIONS=['_nxrt_browser_session_smoke','_nxrt_drift_browser_open_library']" \
   "-sEXPORTED_RUNTIME_METHODS=['ccall','FS']" \
   "$scratch/session.a" "$scratch/preload.o" \
-  "$output/nxrt_drift_browser_backend.wasm" "$output/nxrt_ep_drift_plugin.wasm" \
+  "$output/nxrt_drift_browser_backend.wasm" "$output/nxrt_ep_drift.wasm" \
   -o "$output/nxrt_browser_session.js"
 cp "$test_dir/session.html" "$output/session.html"
 cp "$test_dir/../../native/emscripten/preload.mjs" "$output/preload.mjs"

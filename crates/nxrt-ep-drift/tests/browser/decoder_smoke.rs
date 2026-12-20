@@ -136,7 +136,7 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
     {
         let provider = PluginExecutionProvider::new(
             nxrt_session::plugin_interop::NativePluginSpec::host(
-                PathBuf::from("/plugins/nxrt_ep_drift_plugin.wasm"),
+                PathBuf::from("/plugins/nxrt_ep_drift.wasm"),
                 Some("ml_drift:webgpu".into()),
                 "webgpu",
                 "webgpu",

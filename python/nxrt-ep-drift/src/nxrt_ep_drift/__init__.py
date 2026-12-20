@@ -11,9 +11,7 @@ REGISTRATION_NAME = f"ml_drift:{_DEFAULT}"
 
 def get_library_path() -> str:
     """Return the absolute plugin path suitable for a native host."""
-    plugin = (
-        Path(__file__).resolve().with_name(f"{_PREFIX}nxrt_ep_drift_plugin{_SUFFIX}")
-    )
+    plugin = Path(__file__).resolve().with_name(f"{_PREFIX}nxrt_ep_drift{_SUFFIX}")
     if not plugin.is_file():
         raise FileNotFoundError(f"Missing {plugin}. Reinstall the nxrt-ep-drift wheel.")
     return str(plugin)

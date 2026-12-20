@@ -8,7 +8,7 @@ Every EP plugin `cdylib` speaks the **standard ONNX Runtime Plugin EP C ABI** as
 
 - Required base symbols: `CreateEpFactories` (and `ReleaseEpFactory` for factory teardown), returning standard `OrtEpFactory` / `OrtEp` / `OrtNodeComputeInfo` vtables.
 - **Third-party compatibility**: Any standard ORT EP plugin loads into `nxrt` with zero nxrt-specific exports.
-- **Upstream compatibility**: First-party plugins (`nxrt-ep-cpu-plugin`, `nxrt-ep-cuda-plugin`, `nxrt-ep-drift-plugin`) remain standard ORT EP plugins usable inside upstream ONNX Runtime.
+- **Upstream compatibility**: First-party plugins (`nxrt-ep-cpu-plugin`, `nxrt-ep-cuda-plugin`, `nxrt-ep-drift`) remain standard ORT EP plugins usable inside upstream ONNX Runtime.
 
 The Rust wire declarations live in [`nxrt-api`](../../crates/nxrt-api/README.md)
 and are shared by the Native host and plugin exports. They retain the ORT wire

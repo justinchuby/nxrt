@@ -114,7 +114,7 @@ fn compile_metal4_metallib(out: &Path, source: &str, stem: &str) {
 
 pub fn build() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let mlx = env::var("MLX_PREFIX").expect("MLX_PREFIX is required. Run crates/nxrt-ep-mlx-plugin/scripts/setup_mlx.sh and set MLX_PREFIX to its install directory.");
+    let mlx = env::var("MLX_PREFIX").expect("MLX_PREFIX is required. Run crates/nxrt-ep-mlx/scripts/setup_mlx.sh and set MLX_PREFIX to its install directory.");
     println!("cargo:rerun-if-env-changed=MLX_PREFIX");
     println!("cargo:rerun-if-changed=wrapper_resources.h");
     println!("cargo:rerun-if-changed=wrapper_mlx.h");

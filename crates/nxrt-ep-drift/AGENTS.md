@@ -1,4 +1,4 @@
-# nxrt-ep-drift-plugin
+# nxrt-ep-drift
 
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 

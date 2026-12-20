@@ -47,7 +47,7 @@ Compile fixed declarative text once inside `std::sync::LazyLock` (use `Pattern::
 | --- | --- | --- |
 | `""` (default ONNX) | `Node::is_default_domain()` | Standard ONNX ops. |
 | `"pkg.nxrt._private"` | `nxrt_ir::RUNTIME_DOMAIN` (`crates/nxrt-ir/src/node.rs`) | Cross-EP internal ops shared by IR, optimizer, shape inference, or multiple EPs (`PackedMatMul`, `PackedGroupedMatMul`, `SampleLogits`, `RankHistogramLookup`). |
-| `"pkg.nxrt._private.drift"` | `drift::DRIFT_DOMAIN` (`crates/nxrt-ep-drift-plugin/src/drift/mod.rs`) | All Drift EP-private fused custom ops (`IndexVisibility`, `StreamWriteback`, `StreamMix`, `StreamProjectionSlices`, `SigmoidMul`, `Region`, `CastInt64View`, `CompareSelect`). Keep every EP custom op strictly at the EP level — claim via `claim_graph`/`get_graph_kernel` with EP-owned `Kernel::resolve_output_shapes`, never hardcode EP custom ops in pre-partition passes or shared `nxrt-ep-plugin` shape tables. Emit with `drift_node(...)` and match with `is_drift_op(...)` (`drift/rewrite.rs`). |
+| `"pkg.nxrt._private.drift"` | `drift::DRIFT_DOMAIN` (`crates/nxrt-ep-drift/src/drift/mod.rs`) | All Drift EP-private fused custom ops (`IndexVisibility`, `StreamWriteback`, `StreamMix`, `StreamProjectionSlices`, `SigmoidMul`, `Region`, `CastInt64View`, `CompareSelect`). Keep every EP custom op strictly at the EP level — claim via `claim_graph`/`get_graph_kernel` with EP-owned `Kernel::resolve_output_shapes`, never hardcode EP custom ops in pre-partition passes or shared `nxrt-ep-plugin` shape tables. Emit with `drift_node(...)` and match with `is_drift_op(...)` (`drift/rewrite.rs`). |
 
 In IR pattern text, qualify custom domains with `::` (e.g. `pkg.nxrt._private::PackedMatMul`, `pkg.nxrt._private.drift::IndexVisibility`).
 
@@ -55,23 +55,23 @@ In IR pattern text, qualify custom domains with `::` (e.g. `pkg.nxrt._private::P
 
 1. **Fast CPU IR rewrite tests** (no GPU required) — verify emitted domain/opset/op_type, `graph.validate()`, commutative operand orders, escaping-intermediate rejection, and multi-candidate disambiguation:
    ```sh
-   cargo test --release -p nxrt-ep-drift-plugin --lib \
+   cargo test --release -p nxrt-ep-drift --lib \
      drift::rewrite::tests::drift_private_passes_rewrite_into_pkg_nxrt_private_drift_domain -- --exact
-   cargo test --release -p nxrt-ep-drift-plugin --lib
+   cargo test --release -p nxrt-ep-drift --lib
    ```
 2. **Hardware Metal v5 lowering tests** (both Metal 4 enabled and disabled):
    ```sh
    NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/target/release/libnxrt_drift_metal.dylib" \
-     cargo test --release -p nxrt-ep-drift-plugin --lib metal_v5 -- --ignored
+     cargo test --release -p nxrt-ep-drift --lib metal_v5 -- --ignored
    NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/target/release/libnxrt_drift_metal.dylib" \
    NXRT_DRIFT_METAL_DISABLE_TENSOR=1 \
-     cargo test --release -p nxrt-ep-drift-plugin --lib metal_v5 -- --ignored
+     cargo test --release -p nxrt-ep-drift --lib metal_v5 -- --ignored
    ```
 3. **End-to-end fusion census & parity** (for whole-graph refactors): run with `NXRT_DRIFT_METAL_TIMING=1` to confirm identical fusion counts (`drift-fused-stream-slices`, `drift-q8-fusions`, `drift-sparse-indexed-attention`, etc.) and check full-vocab logits parity (`max_abs_diff = 0` for pure matcher refactors) plus bracketed A/B timing on a fixed config (using `tq run` on this machine).
 
 ## Verified reference paths (#3456)
 
 - Pattern engine & authoring guide: `docs/architecture/IR_PATTERNS.md`, `crates/nxrt-ir/src/pattern/mod.rs`, `crates/nxrt-optimizer/src/recognition.rs`
-- Shared Drift rewrite helpers & unit tests: `crates/nxrt-ep-drift-plugin/src/drift/rewrite.rs`, `crates/nxrt-ep-drift-plugin/src/drift/mod.rs`
-- Declarative rewrite passes: `crates/nxrt-ep-drift-plugin/src/drift/visibility.rs`, `crates/nxrt-ep-drift-plugin/src/drift/stream_writeback.rs`, `crates/nxrt-ep-drift-plugin/src/operators/elementwise.rs`
-- Shared-`MatchSession` whole-graph recognizers: `crates/nxrt-ep-drift-plugin/src/drift/graph.rs`, `crates/nxrt-ep-drift-plugin/src/drift/rotary_layout.rs`, `crates/nxrt-ep-drift-plugin/src/drift/packed_rhs_matmul.rs`, `crates/nxrt-ep-drift-plugin/src/drift/prologue_fusion.rs`
+- Shared Drift rewrite helpers & unit tests: `crates/nxrt-ep-drift/src/drift/rewrite.rs`, `crates/nxrt-ep-drift/src/drift/mod.rs`
+- Declarative rewrite passes: `crates/nxrt-ep-drift/src/drift/visibility.rs`, `crates/nxrt-ep-drift/src/drift/stream_writeback.rs`, `crates/nxrt-ep-drift/src/operators/elementwise.rs`
+- Shared-`MatchSession` whole-graph recognizers: `crates/nxrt-ep-drift/src/drift/graph.rs`, `crates/nxrt-ep-drift/src/drift/rotary_layout.rs`, `crates/nxrt-ep-drift/src/drift/packed_rhs_matmul.rs`, `crates/nxrt-ep-drift/src/drift/prologue_fusion.rs`

@@ -13,7 +13,7 @@ nxrt_ep_drift.register()
 ```
 
 Build from the nxrt source checkout. Follow the
-[Drift build instructions](../../crates/nxrt-ep-drift-plugin/README.md)
+[Drift build instructions](../../crates/nxrt-ep-drift/README.md)
 to stage a fresh `drift-artifacts/` directory, then run
 `python -m pip wheel --no-deps ./python/nxrt-ep-drift`.
 The wheel contains the native libraries. No backend path variable is required.

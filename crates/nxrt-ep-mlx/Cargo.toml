@@ -1,5 +1,5 @@
 [package]
-name = "nxrt-ep-mlx-plugin"
+name = "nxrt-ep-mlx"
 description = "MLX execution provider for NXRT on Apple Silicon"
 version.workspace = true
 edition.workspace = true

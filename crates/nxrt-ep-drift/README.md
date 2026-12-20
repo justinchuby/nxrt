@@ -12,7 +12,7 @@ Build and deploy the backend and plugin from the same nxrt revision.
 
 ```sh
 mkdir -p drift-runtime
-crates/nxrt-ep-drift-plugin/native/build-backend.sh /path/to/ml-drift metal drift-runtime/libnxrt_drift_metal.dylib
+crates/nxrt-ep-drift/native/build-backend.sh /path/to/ml-drift metal drift-runtime/libnxrt_drift_metal.dylib
 cp /path/to/ml-drift/LICENSE drift-runtime/ML-Drift-LICENSE
 cargo xtask build-ep drift --bundle-runtime drift-runtime --output drift-artifacts
 ```
@@ -34,7 +34,7 @@ after staging the plugin, backend and ML Drift license.
 For native GenAI applications using environment configuration, set
 
 ```sh
-export NXRT_EP="plugin:$PWD/drift-artifacts/libnxrt_ep_drift_plugin.dylib|name=ml_drift:metal|device=GPU"
+export NXRT_EP="plugin:$PWD/drift-artifacts/libnxrt_ep_drift.dylib|name=ml_drift:metal|device=GPU"
 export NXRT_ORT_SESSION_OPTIONS='session.disable_cpu_ep_fallback=1'
 ```
 
@@ -68,9 +68,9 @@ fallback disabled.
 
 ```sh
 NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/libnxrt_drift_metal.dylib" \
-  NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/target/release/libnxrt_ep_drift_plugin.dylib" \
+  NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/target/release/libnxrt_ep_drift.dylib" \
   NXRT_ML_DRIFT_TEST_DEVICE=metal \
-  cargo test --locked --release -p nxrt-ep-drift-plugin \
+  cargo test --locked --release -p nxrt-ep-drift \
     --test strict_session -- strict_session --exact --ignored --nocapture
 ```
 
@@ -172,4 +172,4 @@ projections and the fused router still requires Q8_0.
 Set `NXRT_DRIFT_METAL_TIMING=1` for a separate trace and inspect
 `drift-q4_0-fusions swiglu=` and `graph_nodes=` for the decode graph.
 With the backend library configured as above, run the packed pair and
-router tests with `cargo test --locked -p nxrt-ep-drift-plugin --lib swiglu -- --ignored --test-threads=1`.
+router tests with `cargo test --locked -p nxrt-ep-drift --lib swiglu -- --ignored --test-threads=1`.

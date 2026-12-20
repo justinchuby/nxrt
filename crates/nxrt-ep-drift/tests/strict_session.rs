@@ -37,7 +37,7 @@ fn check_metal_shared_tensor_handoff(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
     backend_path: &std::path::Path,
 ) -> anyhow::Result<()> {
-    use nxrt_ep_drift_plugin::shared_tensor::SharedBackend;
+    use nxrt_ep_drift::shared_tensor::SharedBackend;
     use nxrt_session::ExternalTensorBinding;
 
     // SAFETY: this is the same explicitly selected library used by the Session plugin.
@@ -121,7 +121,7 @@ fn check_metal_shared_tensor_batch(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
     backend_path: &std::path::Path,
 ) -> anyhow::Result<()> {
-    use nxrt_ep_drift_plugin::shared_tensor::SharedBackend;
+    use nxrt_ep_drift::shared_tensor::SharedBackend;
     use nxrt_session::ExternalMemorySpec;
 
     // SAFETY: this explicitly selected library backs the strict Session.

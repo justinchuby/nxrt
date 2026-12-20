@@ -29,7 +29,7 @@ class Bundle(build_py):
             "linux": ("lib", ".so", "opencl"),
             "win32": ("", ".dll", "opencl"),
         }[sys.platform]
-        plugin = f"{prefix}nxrt_ep_drift_plugin{suffix}"
+        plugin = f"{prefix}nxrt_ep_drift{suffix}"
         backend = f"{prefix}nxrt_drift_{default}{suffix}"
         names = [plugin, backend, "ML-Drift-LICENSE"]
         if (
@@ -44,9 +44,10 @@ class Bundle(build_py):
                 raise FileNotFoundError(
                     f"Missing {path}. Run cargo xtask build-ep drift with --bundle-runtime first."
                 )
-        for old in dest.glob(f"{prefix}nxrt_drift_*{suffix}"):
-            if old.name not in names:
-                old.unlink()
+        for stem in ("nxrt_drift", "nxrt_ep_drift"):
+            for old in dest.glob(f"{prefix}{stem}_*{suffix}"):
+                if old.name not in names:
+                    old.unlink()
         for name in names:
             shutil.copy2(ARTIFACTS / name, dest / name)
         for notice in ("LICENSE", "THIRD_PARTY_NOTICES.md"):

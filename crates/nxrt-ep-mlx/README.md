@@ -13,9 +13,9 @@ Python 3 and the workspace Rust toolchain. From the repository root run
 ```sh
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export MLX_PREFIX="$PWD/target/mlx-scoped"
-bash crates/nxrt-ep-mlx-plugin/scripts/setup_mlx.sh "$MLX_PREFIX"
-cargo build --locked -p nxrt-ep-mlx-plugin
-bash crates/nxrt-ep-mlx-plugin/scripts/check_metal.sh
+bash crates/nxrt-ep-mlx/scripts/setup_mlx.sh "$MLX_PREFIX"
+cargo build --locked -p nxrt-ep-mlx
+bash crates/nxrt-ep-mlx/scripts/check_metal.sh
 ```
 
 The installer pins MLX 0.32.4 and mlx-c and applies the [scoped allocator patch](patches/README.md).
@@ -25,7 +25,7 @@ search path. Rebuild the plugin when changing SDKs. Mixing a system MLX with
 the patched allocator can invalidate storage ownership.
 
 For NXRT's Metal provider configuration, set `NXRT_EP=metal` and
-`NXRT_METAL_EP_LIB` to the absolute path of `libnxrt_ep_mlx_plugin.dylib`
+`NXRT_METAL_EP_LIB` to the absolute path of `libnxrt_ep_mlx.dylib`
 (under `target/debug` with the build above). For direct Native registration see
 [the exclusive placement fixture](tests/strict_session.rs).
 

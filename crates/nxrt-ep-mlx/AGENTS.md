@@ -1,4 +1,4 @@
-# nxrt-ep-mlx-plugin
+# nxrt-ep-mlx
 
 Follow the repository [rules](../../RULES.md) and the [Metal verification instructions](README.md).
 
