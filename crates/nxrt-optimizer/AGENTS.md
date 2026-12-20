@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Expose reusable passes and their configuration. Keep the choice of portable fusions with the provider and the authorization of required ingress lowering with the caller.
 - Device-independent graph-to-graph optimization passes over `nxrt-ir` (DCE, bounded constant folding, pre-EP `com.microsoft` lowering, structural rewrites).
 
 ## Does not own
