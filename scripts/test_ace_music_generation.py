@@ -43,6 +43,97 @@ class CodePolicyTest(FloatWorkflowTest):
             with self.assertRaisesRegex(ValueError, "LM tokenizer"):
                 _text_sampler(32, [32], [31], score=False)
 
+    def test_reference_cases_pin_text_order_and_seeds(self):
+        import hashlib
+        import json
+        from unittest.mock import patch
+        import benchmark_ace_music as bench
+
+        rows = [{"id": "01", "example_id": "a", "seed": 3},
+                {"id": "02", "example_id": "b", "seed": 9}]
+        texts = [{"id": "a", "caption": "风", "lyrics": "歌"},
+                 {"id": "b", "caption": "Wind", "lyrics": "[Intro]"}]
+        cases = [dict(row, caption=t["caption"], lyrics=t["lyrics"]) for row, t in zip(rows, texts, strict=True)]
+        digest = hashlib.sha256(json.dumps(
+            cases, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode()).hexdigest()
+        suite = dict(samples=rows, version=2, duration_policy="model", sha256=digest)
+        with patch.object(bench, "SUITE_SHA256", digest):
+            self.assertEqual(bench.load_cases(suite, texts), cases)
+            with self.assertRaisesRegex(ValueError, "Missing example"):
+                bench.load_cases(suite, texts[:1])
+            with self.assertRaisesRegex(ValueError, "suite-v2"):
+                bench.load_cases(dict(suite, version=3), texts)
+            with self.assertRaisesRegex(ValueError, "order"):
+                bench.load_cases(dict(suite, samples=rows[::-1]), texts)
+            with self.assertRaisesRegex(ValueError, "prompts"):
+                bench.load_cases(suite, [texts[0], dict(texts[1], lyrics="modified")])
+            with self.assertRaisesRegex(ValueError, "seeds"):
+                bench.load_cases(dict(suite, samples=[rows[0], dict(rows[1], seed=10)]), texts)
+
+    def test_benchmark_retains_completed_songs_on_failure(self):
+        from contextlib import nullcontext
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import benchmark_ace_music as bench
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = root / "fixture.json"
+            data.write_text("{}")
+            args = SimpleNamespace(package=root, examples=data, suite=data, output=root, mapped_plugin=None)
+            cases = [dict(id=str(n), caption="piano", lyrics="[Intro]", language=None, seed=n) for n in (1, 2)]
+            inputs = {"package.solver_evaluations": {"default": 2},
+                      "package.sequence_capacity": {"default": 24576}}
+
+            def package():
+                workflow = {"inputs": inputs, "components": {}}
+                (root / "planned.yaml").write_text(json.dumps({"pipeline": {"workflow": workflow}}))
+
+            def render(path, caption, lyrics, language, seed):
+                self.assertEqual(path.name, str(seed))
+                if seed == 2:
+                    raise ValueError("bad second score")
+                return {"seed": seed}
+
+            with patch.object(bench, "load_cases", return_value=cases), \
+                 patch.object(bench, "session", return_value=nullcontext(render)) as opened, \
+                 patch.object(bench, "audio_quality", return_value={"silent_100ms_blocks": 0}):
+                package()
+                with self.assertRaisesRegex(ValueError, "steps 15"):
+                    bench.run(args)
+                opened.assert_not_called()
+                inputs["package.solver_evaluations"]["default"] = 15
+                package()
+                with self.assertRaisesRegex(ValueError, "second score"):
+                    bench.run(args)
+                opened.assert_called_once()
+            report = json.loads((root / "results.json").read_text())
+            self.assertEqual(report["status"], "failed")
+            self.assertEqual(report["samples"], [{"id": "1", "seed": 1, "silent_100ms_blocks": 0}])
+
+    def test_audio_quality_distinguishes_treble_and_silent_blocks(self):
+        from benchmark_ace_music import audio_quality
+        import wave
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.wav"
+            for hz in (1000, 16000, 0):
+                tone = np.sin(np.arange(4800) * (2 * np.pi * hz / 48000))
+                samples = np.zeros((9600, 2), dtype="<i2")
+                samples[:4800] = (tone * 16000).astype("<i2")[:, None]
+                with wave.open(str(path), "wb") as file:
+                    file.setparams((2, 2, 48000, 0, "NONE", ""))
+                    file.writeframes(samples.tobytes())
+                if hz == 0:
+                    with self.assertRaisesRegex(ValueError, "No measurable audio"):
+                        audio_quality(path)
+                    continue
+                metrics = audio_quality(path)
+                self.assertEqual(metrics["silent_100ms_blocks"], 1)
+                self.assertAlmostEqual(metrics["energy_fraction_above_12khz"], float(hz > 12000), places=5)
+
     def test_planned_audio_has_stereo_layout_and_shared_gain(self):
         from run_ace_music_planned import write_audio
         import wave
@@ -683,11 +774,40 @@ class PackageTest(FloatWorkflowTest):
 
             planned = json.loads((root / "planned.yaml").read_text())["pipeline"]
             shared = planned["workflow"]
-            self.assertEqual(shared["manifest"]["resident_programs"], ["plan", "abc"])
-            self.assertEqual(set(planned["additional_workflows"]), {"plan", "abc"})
+            from run_ace_music_planned import request_variates
+
+            programs = planned["additional_workflows"]
+            expected = ["plan", "abc", "sample_plan", "sample_abc", "sample_planned"]
+            self.assertEqual(shared["manifest"]["resident_programs"], expected)
+            self.assertEqual(list(programs), expected)
+            for name in ("plan", "abc", "planned"):
+                program, values = request_variates(programs, name, 42, 7)
+                supplied = programs[program]
+                original = shared if name == "planned" else programs[name]
+                self.assertEqual(supplied["steps"][1:], original["steps"][1:])
+                self.assertEqual(supplied["steps"][0]["component"], "empty_codes")
+                self.assertEqual(set(supplied["inputs"]) - set(original["inputs"]), set(values))
+                for port in values:
+                    self.assertEqual(supplied["inputs"][port]["source"], {"kind": "application", "name": port})
+                artifact = shared["components"][original["steps"][0]["component"]]["implementation"]["artifact"]
+                frames = {"frames": np.array([7], np.int64)}
+                defaults = ReferenceEvaluator(str(root / artifact)).run(None, frames)
+                empty, = ReferenceEvaluator(str(root / "empty_codes.onnx")).run(None, frames)
+                expected_values = dict(zip(original["steps"][0]["outputs"], defaults, strict=True))
+                np.testing.assert_array_equal(empty, expected_values["empty_codes"])
+                _, other = request_variates(programs, name, 43, 7)
+                for key, data in values.items():
+                    np.testing.assert_array_equal(data, expected_values[key])
+                    self.assertFalse(np.array_equal(data, other[key]))
+            for seed in (-1, 2**64 - 1):
+                with self.assertRaisesRegex(ValueError, "seed"):
+                    request_variates(programs, "plan", seed, 7)
+            with self.assertRaisesRegex(ValueError, "Re-export"):
+                request_variates({}, "abc", 42, 7)
             registry = shared["components"]
             self.assertEqual(registry["text_coda"]["implementation"]["artifact"], "text_coda.onnx")
-            for name, program in planned["additional_workflows"].items():
+            for name in ("plan", "abc"):
+                program = programs[name]
                 self.assertNotIn("components", program)
                 self.assertEqual(program["steps"][0]["component"], name + "_prefix")
                 loop = program["steps"][1]

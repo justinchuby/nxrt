@@ -1,6 +1,8 @@
 """Run the plan, ABC and planned song variants of one ACE-Music package."""
 
 import argparse
+from contextlib import contextmanager
+from functools import partial
 import sys
 import json
 import math
@@ -14,6 +16,7 @@ import numpy as np
 from tokenizers import Tokenizer
 import yaml
 
+from ace_music_sampling import draws_for, noise_for
 from prepare_ace_music_v1_flash import RESERVED, dit_conditions, lm_chat
 
 
@@ -107,23 +110,49 @@ def write_audio(directory, manifest, count, path):
     return {"peak": peak, "rms": rms, "samples_over_full_scale": peak_samples}
 
 
-def run(args):
-    started = time.monotonic()
-    root = args.output.resolve()
-    root.mkdir(parents=True, exist_ok=True)
+def request_variates(programs, name, seed, count):
+    if not 0 <= seed < 2**64 - 1:
+        raise ValueError("Use a seed from 0 through 2**64 - 2 to reserve seed + 1 for music")
+    program = "sample_" + name
+    if program not in programs:
+        raise ValueError(f"Missing {program}. Re-export --planning --only metadata for per-request seeds")
+    stage_seed = seed + int(name == "planned")
+    values = {"draws": draws_for(stage_seed, count)}
+    if name == "planned":
+        width = programs[program]["inputs"]["noise"]["contract"]["shape"][1]
+        values["noise"] = noise_for(stage_seed, count, width)
+    return program, values
+
+
+@contextmanager
+def session(args):
+    """Open the package once, with independent workflow state for each song."""
     package = args.package.resolve()
     if not (package / "lm_tokenizer.json").is_file():
         raise ValueError(f"Missing lm_tokenizer.json in {package}. Re-export with --planning --only lm metadata")
     lm = Tokenizer.from_file(str(package / "lm_tokenizer.json"))
     dit = Tokenizer.from_file(str(package / "tokenizer.json"))
-    lyrics = args.lyrics.read_text(encoding="utf-8-sig").strip() if args.lyrics else "[Instrumental]"
-    chat = chat_prompt(args.caption, lyrics)
-    timing = {"stages_ms": {}}
-
     pipeline = json.loads((package / "planned.yaml").read_text())["pipeline"]
     programs = pipeline.get("additional_workflows", {})
     if not {"plan", "abc"}.issubset(programs):
         raise ValueError("Re-export --planning --only metadata to include resident plan and abc programs")
+
+    plugin = ["--mapped-plugin", *args.mapped_plugin] if args.mapped_plugin else []
+    command = [args.runner, "--variant", "planned", *plugin, package, "-"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as worker:
+        yield partial(generate, worker, lm, dit, pipeline)
+    if worker.returncode:
+        raise subprocess.CalledProcessError(worker.returncode, command)
+
+
+def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *, started=None):
+    if started is None:
+        started = time.monotonic()
+    root = root.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    chat = chat_prompt(caption, lyrics)
+    programs = pipeline["additional_workflows"]
+    timing = {"stages_ms": {}, "tokens": {}}
 
     def invoke(name, prefix, count, **texts):
         workflow = pipeline["workflow"] if name == "planned" else programs[name]
@@ -132,7 +161,16 @@ def run(args):
         remaining = capacity - len(ids)
         if remaining <= 0 or (name == "planned" and count > remaining):
             raise ValueError(f"{name} needs {len(ids) + count} positions. Re-export with more --lm-positions")
+        count = min(count, remaining)
         inputs = []
+        program = None if name == "planned" else name
+        if seed is not None:
+            program, values = request_variates(programs, name, seed, count)
+            timing["seed"] = seed
+            for port, data in values.items():
+                filename = f"{name}.{port}.f32"
+                data.tofile(root / filename)
+                inputs.append(dict(name=port, dtype="f32", file=filename, shape=data.shape))
         for port, text in texts.items():
             row = dit.encode(text, add_special_tokens=False).ids
             filename = port + ".i64"
@@ -140,8 +178,8 @@ def run(args):
             inputs.append(dict(name=port, dtype="i64", file=filename, shape=[1, len(row)]))
         spec = root / f"{name}.json"
         spec.write_text(json.dumps(dict(
-            program=None if name == "planned" else name,
-            prompt_tokens=ids, inputs=inputs, outputs_dir=name, max_new_tokens=min(count, remaining),
+            program=program,
+            prompt_tokens=ids, inputs=inputs, outputs_dir=name, max_new_tokens=count,
         )))
         worker.stdin.write(json.dumps(str(spec)) + "\n")
         worker.stdin.flush()
@@ -154,23 +192,28 @@ def run(args):
             timing.update(write_audio(directory, manifest, count, root / "song.wav"))
             return
         ids = np.fromfile(directory / "tokens.row.0.bin", dtype="<i8")
+        timing["tokens"][name] = int(ids.size)
         result = lm.decode(ids.tolist(), skip_special_tokens=False)
         (root / f"{name}.txt").write_text(result)
         return result
 
-    plugin = ["--mapped-plugin", *args.mapped_plugin] if args.mapped_plugin else []
-    command = [args.runner, "--variant", "planned", *plugin, package, "-"]
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as worker:
-        plan = invoke("plan", chat, 1024)
-        parse_plan(plan)
-        score = invoke("abc", chat + plan + "\n<abc>\n", 8192)
-        prefix, prompt, words, frames = song_inputs(chat, plan, score, args.caption, lyrics, args.lyrics_language)
-        invoke("planned", prefix, frames, prompt_ids=prompt, lyric_ids=words)
-    if worker.returncode:
-        raise subprocess.CalledProcessError(worker.returncode, command)
+    plan = invoke("plan", chat, 1024)
+    parse_plan(plan)
+    score = invoke("abc", chat + plan + "\n<abc>\n", 8192)
+    prefix, prompt, words, frames = song_inputs(chat, plan, score, caption, lyrics, language)
+    invoke("planned", prefix, frames, prompt_ids=prompt, lyric_ids=words)
     timing["wall_seconds"] = time.monotonic() - started
+    timing["tokens"]["music"] = frames
     timing["audio_seconds"] = frames / 25
     (root / "timing.json").write_text(json.dumps(timing, indent=2))
+    return timing
+
+
+def run(args):
+    started = time.monotonic()
+    lyrics = args.lyrics.read_text(encoding="utf-8-sig").strip() if args.lyrics else "[Instrumental]"
+    with session(args) as render:
+        return render(args.output, args.caption, lyrics, args.lyrics_language, args.seed, started=started)
 
 
 if __name__ == "__main__":
@@ -178,6 +221,7 @@ if __name__ == "__main__":
     parser.add_argument("package", type=Path)
     parser.add_argument("caption")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--seed", type=int, help="Override the exported seed for this request")
     parser.add_argument("--lyrics", type=Path)
     parser.add_argument("--lyrics-language")
     parser.add_argument("--mapped-plugin", nargs=2, metavar=("PROVIDER", "LIBRARY"))

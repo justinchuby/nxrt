@@ -14,10 +14,12 @@ from tokenizers import Tokenizer
 if __package__:
     from . import ace_music_audio_workflow as audio, onnx_verify
     from .prepare_ace_music_v1_flash import RESERVED, conditions
+    from .ace_music_sampling import draws_for, noise_for
 else:
     import ace_music_audio_workflow as audio
     import onnx_verify
     from prepare_ace_music_v1_flash import RESERVED, conditions
+    from ace_music_sampling import draws_for, noise_for
 
 TEXT_POSITIONS = 2048
 LM_POSITIONS = 8192
@@ -30,24 +32,12 @@ REPETITION_WINDOW = 50
 REPETITION_PENALTY = 1.2
 
 
-def _draws(seed, count):
-    """Xorshift64 draws in the same order as the original fixed-plan renderer."""
-    x = seed or 0x9E3779B97F4A7C15
-    for _ in range(count):
-        x ^= (x << 13) & ((1 << 64) - 1)
-        x ^= x >> 7
-        x ^= (x << 17) & ((1 << 64) - 1)
-        yield (x >> 40) / (1 << 24)
-
-
 FIELD_SEPARATOR = "<|im_end|>"
 
 
 def _song_inputs(capacity, seed):
-    noise = np.random.default_rng(seed).standard_normal(
-        (capacity, audio.LATENT_WIDTH)
-    ).astype("float32")
-    draws = np.fromiter(_draws(seed, capacity), dtype=np.float32)
+    noise = noise_for(seed, capacity, audio.LATENT_WIDTH)
+    draws = draws_for(seed, capacity)
 
     def build(op, frames):
         return (
@@ -416,7 +406,7 @@ def _text_workflows(out_dir, codes, tokenizer, seed):
                       _text_sampler(width, stop, eos, score=name == "abc"))
 
         def prepare(op, frames):
-            draws = np.fromiter(_draws(seed, budget), dtype=np.float32)
+            draws = draws_for(seed, budget)
             length = op.Min(frames, [budget])
             return op.Slice(op.Constant(value=ir.tensor(draws)), [0], length, [0]), op.Expand([0], length)
 
@@ -453,6 +443,27 @@ def _resident_text_program(root, workflow):
                 aliases[key]: ports for key, ports in group["port_templates"].items()
             }
     return program
+
+
+def _request_sampling_programs(out_dir, root, programs):
+    """Bind caller-provided variates directly to the same policies and solver."""
+    inputs = {"frames": audio.COUNT}
+    outputs = {"empty_codes": audio.IDS}
+    audio._save_helper(out_dir, "empty_codes", lambda op, n: (op.Expand([0], n),), inputs, outputs)
+    root["components"]["empty_codes"] = audio._component("empty_codes", inputs, outputs)
+    for name, workflow in {**programs, "planned": root}.items():
+        program = copy.deepcopy({k: v for k, v in workflow.items() if k != "components"})
+        first = program["steps"][0]
+        ports = root["components"][first["component"]]["ports"]["outputs"]
+        for port in sorted(first["outputs"].keys() - outputs.keys()):
+            program["inputs"][port] = {
+                "contract": ports[port], "role": {"kind": "opaque"},
+                "source": {"kind": "application", "name": port},
+            }
+        program["steps"][0] = audio._invoke(
+            "empty_codes", {"frames": "request.max_iterations"}, {"empty_codes": "empty_codes"}
+        )
+        yield "sample_" + name, program
 
 
 def _planned_song(out_dir, root, seed):
@@ -944,6 +955,7 @@ def _publish_variants(
         text_programs = {
             name: _resident_text_program(planned, spec) for name, spec, _ in text_entries
         }
+        text_programs.update(_request_sampling_programs(out_dir, planned, text_programs))
         planned.setdefault("manifest", {})["resident_programs"] = list(text_programs)
         learned.add("text_coda")
         entries.append(("planned", planned, "lm_prelude"))

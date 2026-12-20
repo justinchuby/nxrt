@@ -1,0 +1,134 @@
+"""Run the ten-song ACE-Music V1 Flash reference workload on one resident package."""
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+import numpy as np
+import onnx
+import yaml
+
+from run_ace_music_planned import session
+
+
+# The published suite-v2 digest covers all ten input texts, seeds and their order.
+SUITE_SHA256 = "aac33c434835a408abecdbd04eafcfa67df2dae1de81d91ac8d99132a13e0643"
+
+
+def load_cases(suite, examples):
+    if suite.get("version") != 2 or suite.get("duration_policy") != "model":
+        raise ValueError("Use the ten-song suite-v2.json with model-selected duration")
+    by_id = {item["id"]: item for item in examples}
+    cases = []
+    for case in suite["samples"]:
+        item = by_id.get(case["example_id"])
+        if item is None:
+            raise ValueError(f"Missing example {case['example_id']} in examples.json")
+        cases.append({**case, "caption": item["caption"], "lyrics": item["lyrics"]})
+    data = json.dumps(cases, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    if hashlib.sha256(data).hexdigest() != SUITE_SHA256 or suite["sha256"] != SUITE_SHA256:
+        raise ValueError("Reference prompts, order or seeds differ from suite v2. Use matching examples.json")
+    return cases
+
+
+def weight_types(package, components):
+    """Report observed storage types separately from execution precision."""
+    observed = {}
+    for name, spec in components.items():
+        path = package / spec["implementation"]["artifact"]
+        model = onnx.load(path, load_external_data=False)
+        types = Counter(onnx.TensorProto.DataType.Name(t.data_type)
+                        for t in model.graph.initializer if t.external_data)
+        if types:
+            observed[name] = dict(types)
+    return observed
+
+
+def audio_quality(path):
+    """Measure treble energy and silent blocks in the delivered stereo WAV."""
+    import wave
+
+    energy = 0.0
+    treble = 0.0
+    silent = 0
+    with wave.open(str(path), "rb") as wav:
+        if (wav.getnchannels(), wav.getframerate(), wav.getsampwidth()) != (2, 48000, 2):
+            raise ValueError(f"Expected 48 kHz stereo 16-bit PCM in {path}")
+        # Non-overlapping 100 ms windows. Keep memory bounded for long songs.
+        window = np.hanning(4800)[:, None]
+        while data := wav.readframes(48000):
+            pairs = np.frombuffer(data, dtype="<i2").reshape(-1, 2)
+            if len(pairs) % 4800:
+                pairs = np.pad(pairs, ((0, -len(pairs) % 4800), (0, 0)))
+            blocks = pairs.reshape(-1, 4800, 2)
+            silent += int(np.sum(~np.any(blocks, axis=(1, 2))))
+            power = np.abs(np.fft.rfft(blocks * window, axis=1)) ** 2
+            energy += float(power.sum())
+            treble += float(power[:, 1200:, :].sum())
+    if not energy:
+        raise ValueError(f"No measurable audio in {path}. Check decoder and gain.")
+    return {"energy_fraction_above_12khz": treble / energy, "silent_100ms_blocks": silent}
+
+
+def run(args):
+    cases = load_cases(json.loads(args.suite.read_text()), json.loads(args.examples.read_text()))
+    pipeline = json.loads((args.package / "planned.yaml").read_text())["pipeline"]
+    settings = pipeline["workflow"]["inputs"]
+    steps = settings["package.solver_evaluations"]["default"]
+    if steps != 15:
+        raise ValueError(f"Found {steps} solver evaluations. Export with --planning --steps 15")
+    args.output.mkdir(parents=True, exist_ok=True)
+    results = args.output / "results.json"
+    report = {
+        "suite_sha256": SUITE_SHA256,
+        "package": str(args.package.resolve()),
+        "provider": args.mapped_plugin[0] if args.mapped_plugin else "cpu",
+        "mode": "whole", "concurrency": 1, "solver_evaluations": steps,
+        "sequence_capacity": settings["package.sequence_capacity"]["default"],
+        "external_weight_types": weight_types(args.package, pipeline["workflow"]["components"]),
+        "samples": [], "status": "running",
+    }
+
+    def save():
+        temporary = results.with_suffix(".tmp")
+        temporary.write_text(json.dumps(report, indent=2, allow_nan=False))
+        temporary.replace(results)
+
+    save()
+    started = time.monotonic()
+    try:
+        with session(args) as render:
+            for case in cases:
+                name = case["id"]
+                print(f"Generating {name} with seed {case['seed']}", flush=True)
+                metrics = render(args.output / name, case["caption"], case["lyrics"],
+                                 case["language"], case["seed"])
+                metrics.update(audio_quality(args.output / name / "song.wav"))
+                report["samples"].append({"id": name, **metrics})
+                save()
+        report["status"] = "complete"
+    except (Exception, KeyboardInterrupt) as exc:
+        report.update(status="failed", error=str(exc))
+        raise
+    finally:
+        report["wall_seconds"] = time.monotonic() - started
+        save()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("package", type=Path)
+    parser.add_argument("suite", type=Path)
+    parser.add_argument("examples", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--mapped-plugin", nargs=2, metavar=("PROVIDER", "LIBRARY"))
+    parser.add_argument("--runner", default="target/release/examples/run_workflow_package")
+    try:
+        run(parser.parse_args())
+    except (OSError, ValueError, KeyError, yaml.YAMLError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"ACE benchmark failed: {exc}")
