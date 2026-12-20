@@ -32,7 +32,13 @@ uint32_t my_sample(void *user_data, const float *logits, size_t logits_len,
 ```
 
 `logits` are the post-processor scores for the step (length == vocabulary size;
-filtered-out tokens are `-inf`); return the chosen token id.
+filtered-out tokens are `-inf`). Return an index below `logits_len`.
+An out-of-range result fails the turn. The engine rolls back its state.
+Any external side effects of earlier callback invocations belong to the caller.
+
+Native decoder generation supplies host logits and bypasses device token
+selection and speculative proposals for a custom sampler. A workflow with
+its own graph-defined sampling step cannot accept a replacement callback.
 
 ## Build
 

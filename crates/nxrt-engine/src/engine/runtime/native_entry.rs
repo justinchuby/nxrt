@@ -517,10 +517,12 @@ impl Engine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn generate_native_in_session_with_callbacks(
         &mut self,
         target: NativeSessionTarget,
         mut request: GenerateRequest,
+        custom_sampler: Option<Box<dyn Sampler>>,
         tool_call_policy: ToolCallPolicy,
         control: Option<&crate::pipeline::GenerationControl>,
         admission_callback: Option<&mut dyn FnMut()>,
@@ -531,6 +533,7 @@ impl Engine {
             engine.generate_native_in_session_with_callbacks_with_bound_adapters(
                 target,
                 request,
+                custom_sampler,
                 tool_call_policy,
                 control,
                 admission_callback,
@@ -539,10 +542,12 @@ impl Engine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn generate_native_in_session_with_callbacks_with_bound_adapters(
         &mut self,
         target: NativeSessionTarget,
         request: GenerateRequest,
+        custom_sampler: Option<Box<dyn Sampler>>,
         tool_call_policy: ToolCallPolicy,
         control: Option<&crate::pipeline::GenerationControl>,
         mut admission_callback: Option<&mut dyn FnMut()>,
@@ -552,6 +557,16 @@ impl Engine {
         let session_id = target.id();
         request.options.validate()?;
         let mut options = request.options;
+        if custom_sampler.is_some() {
+            // Foreign callbacks can have side effects. Proposals and rejected
+            // tokens must never consume a draw or advance caller-owned state.
+            anyhow::ensure!(
+                matches!(options.speculative_mode, None | Some(SpeculativeMode::None))
+                    && options.num_speculative_tokens.is_none(),
+                "a custom sampler selects one token per committed step; remove the explicit speculation mode and width to use it"
+            );
+            options.speculative_mode = Some(SpeculativeMode::None);
+        }
         self.resolve_native_speculation_options(&mut options);
         reject_native_request_speculation(&options)?;
         self.apply_eos_defaults(&mut options)?;
@@ -576,7 +591,7 @@ impl Engine {
         let chain = self
             .build_governed_processor_chain(
                 &mut options,
-                false,
+                custom_sampler.is_some(),
                 crate::text_execution::TextExecutionDemand::IfProjected,
                 &tool_call_policy,
             )?
@@ -913,6 +928,7 @@ impl Engine {
                             prepared.prefix,
                             &options,
                             &chain,
+                            custom_sampler,
                             tokenizer,
                             runtime,
                             control,
