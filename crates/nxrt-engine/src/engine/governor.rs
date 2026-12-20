@@ -420,6 +420,7 @@ impl EngineResourceGovernor {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_authority(
         limits: ResourceLimits,
         allow_runtime_override: bool,
@@ -995,15 +996,6 @@ impl EngineResourceGovernor {
             limit,
             headroom: limit.saturating_sub(used),
         }
-    }
-
-    pub(crate) fn byte_budget(&self) -> nxrt_scheduler::ByteBudget {
-        self.inner
-            .byte_budget()
-            .with_ceiling(std::sync::Arc::new(LedgerAdmissionCeiling {
-                memory: self.memory.clone(),
-                kv_pool_bytes: self.plan().kv_pool_bytes_handle(),
-            }))
     }
 
     pub(crate) fn byte_budget_after_native_load(&self) -> nxrt_scheduler::ByteBudget {

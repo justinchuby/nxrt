@@ -267,6 +267,7 @@ pub(crate) struct CanonicalDecoded {
     _lease: ProcessorExternalAdmission,
 }
 impl CanonicalDecoded {
+    #[cfg(test)]
     pub(crate) fn as_str(&self) -> &str {
         &self.text
     }
@@ -359,56 +360,6 @@ pub(crate) fn decode(
         "canonical tokenizer output exceeded its admitted UTF-8 payload bound (length {}, capacity {}, output bound {output}, grant {live}); report decoder metadata/source mismatch",
         text.len(),
         text.capacity()
-    );
-    Ok(CanonicalDecoded {
-        text,
-        _lease: lease,
-    })
-}
-
-/// Text presented to speculative processors is an immutable decoded prefix,
-/// not a speculative end-of-input match. A terminal-only plan yields empty
-/// text while its token history still drives the exact content constraint.
-pub(crate) fn stable_decode(
-    tokenizer: &Tokenizer,
-    ids: &[TokenId],
-    options: &crate::GenerateOptions,
-    context: crate::publication_decoder::PublicationContext<'_>,
-    role: ProcessorAllocationRole,
-) -> anyhow::Result<CanonicalDecoded> {
-    if !crate::contextual_decoder::ContextualDecoderPlan::required(tokenizer)? {
-        return decode(
-            tokenizer,
-            ids,
-            &options.effective_preserved_tokens(),
-            context.scope,
-            role,
-        );
-    }
-    let (output, live) = payload_bounds(tokenizer, ids, context.scope)?;
-    let lease = grant(context.scope, live, role)?;
-    let prepared = crate::publication_decoder::PreparedPublicationDecoder::replay(
-        tokenizer,
-        &options.effective_preserved_tokens(),
-        crate::publication_decoder::ReplayTokens::selected(ids),
-        std::num::NonZeroUsize::new(options.max_constraint_bytes)
-            .context("contextual speculative prefix needs a positive response byte budget")?,
-        context.scope,
-        context.prepared,
-    )?
-    .context("contextual speculative prefix lost its owned plan")?;
-    let mut decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(
-        &options.effective_preserved_tokens(),
-        context.scope,
-    );
-    decoder.bind_preparation(prepared);
-    let mut text = String::new();
-    for &id in ids {
-        text.push_str(&decoder.step(tokenizer, id)?);
-    }
-    anyhow::ensure!(
-        text.len() <= output && text.capacity() <= live,
-        "contextual stable speculative prefix exceeded its admitted canonical payload"
     );
     Ok(CanonicalDecoded {
         text,

@@ -1,74 +1,59 @@
-//! Engine-side decode policy and ORT decode-step adapters.
-//!
-//! The ORT crate owns a single forward pass and its runtime KV buffers. This
-//! module converts engine token context into those low-level calls and exposes
-//! [`DecodeBackend`] as the seam used by engine generation policy.
-//! [`ModelDecodePath`] is only the model-I/O selection enum; despite the older
-//! issue wording, it is not the boundary trait. Multi-step generation, token
-//! selection, stopping, constraints, and KV-management policy remain in the
-//! engine.
-
-use crate::logits_batch::{LogitsBatch, LogitsRow};
-
-use crate::config::{GenerateOptions, SessionId};
-use crate::kv_bridge::{KvModelInfo, mirror_present_kv_to_pages};
-use crate::logits::{ProcessorChain, ProcessorContext, TokenId};
-use crate::processors::select_next_token_with_rng;
-use crate::sampling::SamplingRng;
-use crate::session::{DraftModel, DraftSession, EngineSession};
+//! Native decoder input policies and step interface. Legacy paged execution is only used by differential tests.
+use crate::TokenId;
+use crate::logits_batch::LogitsBatch;
+#[cfg(test)]
 use anyhow::Context;
-use nxrt_ir::sample_logits::DeviceSampleParams;
-use nxrt_kv::{KvCacheOps, PagedKvCache};
-use nxrt_metadata::{InferenceMetadata, LoopStatePair, PositionProgram};
+#[cfg(test)]
+use nxrt_metadata::{LoopStatePair, PositionProgram};
+use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
-use nxrt_model_io::{DataType, GraphIo, TensorInfo};
+#[cfg(test)]
+use nxrt_model_io::{GraphIo, TensorInfo};
+#[cfg(test)]
 use nxrt_ort::{
-    DecodeKvMode, DecodeSession, DecodeSessionOptions, Session, StaticCacheDecodeOptions,
+    DecodeSession, DecodeSessionOptions, Session, StaticCacheDecodeOptions,
     StaticCacheDecodeSession,
 };
+#[cfg(test)]
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
 use std::sync::Arc;
 
+#[cfg(test)]
 mod logits;
 mod metadata;
+#[cfg(test)]
 mod resolved_io;
+#[cfg(test)]
 mod state;
+#[cfg(test)]
 mod step;
-mod token_sampling;
 mod values;
 
 #[cfg(test)]
 mod tests;
 
-pub(crate) use logits::extract_logits_sequence_with_io;
 #[cfg(test)]
 pub(crate) use logits::extract_next_token_logits_from_outputs;
 pub(crate) use metadata::{KeySequenceLengthsPolicy, key_sequence_lengths_policy};
-pub(crate) use metadata::{
-    SharedKvOffer, detect_model_decode_path, graph_accepts_padded_past,
-    graph_uses_explicit_kv_length_attention, sink_tokens_from_metadata,
-    sliding_window_from_metadata,
-};
-pub(crate) use state::{DecodeState, DecodeTurnBaseline};
+#[cfg(test)]
+pub(crate) use metadata::{SharedKvOffer, detect_model_decode_path};
+#[cfg(test)]
+pub(crate) use state::DecodeState;
+#[cfg(test)]
 pub(crate) use step::{run_decode_session_logits, run_decode_step};
-pub(crate) use token_sampling::{
-    DraftProposalRequest, apply_paged_sliding_window, next_session_token_argmax,
-    next_session_token_logits, next_session_token_logits_and_hidden,
-    next_session_token_logits_and_hiddens, next_session_token_sampled, propose_draft_tokens,
-};
 pub(crate) use values::clone_value;
 
+#[cfg(test)]
 use logits::{extract_logits_value_next, extract_logits_value_sequence};
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 /// Model-I/O strategy used to construct the appropriate [`DecodeBackend`].
 pub(crate) enum ModelDecodePath {
     /// Explicit generic static-cache execution. Metadata loading no longer
     /// selects this path; callers must opt into the low-level static-cache API.
-    #[allow(dead_code)]
-    StaticCache {
-        max_len: usize,
-    },
+    StaticCache,
     PastPresent {
         shared_buffer: bool,
         max_len: Option<usize>,
@@ -80,55 +65,7 @@ pub(crate) enum ModelDecodePath {
     Generic,
 }
 
-impl ModelDecodePath {
-    /// One-line summary of the decode path actually chosen, for startup
-    /// reporting.
-    ///
-    /// This exists because the choice is invisible at the call site and silently
-    /// changes what a measurement means. ORT CUDA-graph capture needs **two**
-    /// things, and only one of them is the `enable_cuda_graph` request: the
-    /// decode session captures only on `DecodeKvMode::SharedBuffer` (see
-    /// `will_sample_on_device`). `PastPresent { shared_buffer: false }` rebinds a
-    /// growing past every step, so it runs uncaptured no matter what the session
-    /// options say, and per-token cost scales with context.
-    ///
-    /// Measured consequence: a native-vs-ORT benchmark can put captured,
-    /// fixed-capacity native against uncaptured, growing-KV ORT and read like a
-    /// backend comparison. Nothing in the output said so before this line.
-    pub fn summary(&self) -> String {
-        match self {
-            Self::StaticCache { max_len } => {
-                format!("static-cache max_len={max_len}")
-            }
-            Self::PastPresent {
-                shared_buffer,
-                max_len,
-                sliding_window,
-                sink_tokens,
-            } => {
-                let kv = if *shared_buffer {
-                    "shared-buffer (fixed capacity, capture-eligible)"
-                } else {
-                    "zero-copy-rebind (growing past, capture-ineligible)"
-                };
-                let mut out = format!("past-present kv={kv}");
-                if let Some(max_len) = max_len {
-                    out.push_str(&format!(" max_len={max_len}"));
-                }
-                if let Some(window) = sliding_window {
-                    out.push_str(&format!(" sliding_window={window}"));
-                }
-                if let Some(sinks) = sink_tokens {
-                    out.push_str(&format!(" sink_tokens={sinks}"));
-                }
-                out
-            }
-            Self::Generic => "generic".to_string(),
-        }
-    }
-}
-
-/// Engine-facing boundary over low-level ORT forward-pass/KV-buffer sessions.
+/// Low-level step execution boundary for Native decoding.
 ///
 /// Implementations produce logits and maintain or rewind their local KV buffer
 /// cursor. Callers decide which tokens to feed, when to stop, and how logical
@@ -147,25 +84,9 @@ pub(crate) trait DecodeBackend {
     ) -> anyhow::Result<Option<u32>> {
         Ok(None)
     }
-    /// Whether [`Self::decode_argmax`] can select the token internally. Backends
-    /// return `false` unless they support the fast path so callers can decide
-    /// without triggering the step's side effects.
-    fn supports_argmax(&self) -> bool {
-        false
-    }
-    fn decode_sampled(
-        &mut self,
-        _token_ids: &[TokenId],
-        _past_len: usize,
-        _params: &DeviceSampleParams,
-    ) -> anyhow::Result<Option<u32>> {
-        Ok(None)
-    }
-    fn supports_sampled(&self) -> bool {
-        false
-    }
 }
 
+#[cfg(test)]
 enum DecodeRunner {
     StaticCache(Box<StaticCacheDecodeSession<'static>>),
     PastPresent(Box<DecodeSession<'static>>),
@@ -174,20 +95,13 @@ enum DecodeRunner {
     Native(Box<crate::native_decode::NativeDecodeSession>),
 }
 
+#[cfg(test)]
 impl DecodeRunner {
     fn as_backend(&mut self) -> &mut dyn DecodeBackend {
         match self {
             DecodeRunner::StaticCache(runner) => runner.as_mut(),
             DecodeRunner::PastPresent(runner) => runner.as_mut(),
             DecodeRunner::Native(runner) => runner.as_mut(),
-        }
-    }
-
-    fn supports_argmax(&self) -> bool {
-        match self {
-            DecodeRunner::StaticCache(runner) => runner.supports_argmax(),
-            DecodeRunner::PastPresent(runner) => runner.supports_argmax(),
-            DecodeRunner::Native(runner) => runner.supports_argmax(),
         }
     }
 
@@ -201,18 +115,12 @@ impl DecodeRunner {
             _ => None,
         }
     }
-
-    fn supports_sampled(&self) -> bool {
-        match self {
-            DecodeRunner::PastPresent(runner) => runner.supports_sampled(),
-            _ => false,
-        }
-    }
 }
 
 // A logical provider step is the narrowest exposed ORT execution boundary.
 // Keep each physical step distinct (static-cache decode may loop), and disclose
 // unknown completed work when this boundary fails during internal binding/readback.
+#[cfg(test)]
 fn observed_provider_step<T>(
     tokens: usize,
     total_len: usize,
@@ -235,6 +143,7 @@ fn observed_provider_step<T>(
     }
 }
 
+#[cfg(test)]
 impl DecodeBackend for DecodeSession<'static> {
     fn decode(&mut self, token_ids: &[TokenId], past_len: usize) -> anyhow::Result<LogitsBatch> {
         let total_len = past_len + token_ids.len();
@@ -274,38 +183,9 @@ impl DecodeBackend for DecodeSession<'static> {
         })?;
         Ok(Some(token))
     }
-
-    fn supports_argmax(&self) -> bool {
-        true
-    }
-
-    fn decode_sampled(
-        &mut self,
-        token_ids: &[TokenId],
-        past_len: usize,
-        params: &DeviceSampleParams,
-    ) -> anyhow::Result<Option<u32>> {
-        let total_len = past_len + token_ids.len();
-        let input_ids = token_ids
-            .iter()
-            .map(|&id| i64::from(id))
-            .collect::<Vec<_>>();
-        let attention_mask = vec![1_i64; total_len];
-        let position_ids = (past_len..total_len)
-            .map(|pos| i64::try_from(pos).context("position id exceeds i64 range"))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(Some(observed_provider_step(
-            token_ids.len(),
-            total_len,
-            || self.step_sampled(&input_ids, &attention_mask, &position_ids, params),
-        )?))
-    }
-
-    fn supports_sampled(&self) -> bool {
-        self.will_sample_on_device()
-    }
 }
 
+#[cfg(test)]
 impl DecodeBackend for StaticCacheDecodeSession<'static> {
     fn decode(&mut self, token_ids: &[TokenId], _past_len: usize) -> anyhow::Result<LogitsBatch> {
         let input_ids = token_ids

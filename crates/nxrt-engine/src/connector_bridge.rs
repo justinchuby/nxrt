@@ -231,6 +231,7 @@ impl ConnectorBridge {
     /// `num_tokens * recompute_ms_per_token` — so the connector never forces a
     /// slower path than plain prefill. This reports the opportunity but does not
     /// alter prefill, so generation output is unaffected.
+    #[cfg(test)]
     pub(crate) fn lookup_extension(
         &mut self,
         session_id: SessionId,

@@ -181,7 +181,6 @@ pub enum SessionForkError {
 enum PreparedSessionFork {
     Native(native::PreparedNativeFork),
     Workflow(PreparedWorkflowFork),
-    Ort(Box<PreparedOrtFork>),
 }
 
 impl PreparedSessionFork {
@@ -189,7 +188,6 @@ impl PreparedSessionFork {
         match self {
             Self::Native(prepared) => prepared.origin,
             Self::Workflow(prepared) => prepared.origin,
-            Self::Ort(prepared) => prepared.origin,
         }
     }
 }
@@ -198,22 +196,6 @@ struct PreparedWorkflowFork {
     origin: SessionForkOrigin,
     source_version: crate::pipeline::SessionTurnVersion,
     snapshot: crate::pipeline::WorkflowSessionSnapshot,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum PreparedKvFork {
-    Empty,
-    CopyOnWrite { source: SessionId, position: usize },
-}
-
-struct PreparedOrtFork {
-    origin: SessionForkOrigin,
-    source_tokens: Vec<TokenId>,
-    source_kv_token_count: usize,
-    source_draft: Option<(SessionId, Vec<TokenId>, usize)>,
-    state: EngineSession,
-    target_kv: PreparedKvFork,
-    draft_kv: Option<PreparedKvFork>,
 }
 
 impl Engine {
@@ -226,10 +208,7 @@ impl Engine {
         if !self.holds_decode_core() {
             return self.prepare_workflow_session_fork(source, position);
         }
-        if self.decode_backend == EngineDecodeBackend::Native {
-            return self.prepare_native_session_fork(source, position);
-        }
-        self.prepare_ort_session_fork(source, position)
+        self.prepare_native_session_fork(source, position)
     }
 
     /// Publish a child from a fully admitted plan.
@@ -247,9 +226,6 @@ impl Engine {
             }
             PreparedSessionFork::Workflow(prepared) => {
                 self.publish_workflow_session_fork(source, position, prepared)
-            }
-            PreparedSessionFork::Ort(prepared) => {
-                self.publish_ort_session_fork(source, position, *prepared)
             }
         }
     }
@@ -441,347 +417,6 @@ impl Engine {
         self.workflow_sessions.insert(child, position.get());
         Ok(child)
     }
-
-    fn prepare_ort_session_fork(
-        &self,
-        source: SessionId,
-        position: SessionPosition,
-    ) -> Result<SessionForkPlan, SessionForkError> {
-        let state = self
-            .sessions
-            .get(&source)
-            .ok_or(SessionForkError::SessionNotFound { session: source })?;
-        let current = state.tokens.len();
-        if position.get() > current {
-            return Err(SessionForkError::PositionOutOfBounds {
-                session: source,
-                requested: position.get(),
-                current,
-            });
-        }
-        let historical = position.get() < current;
-        let fixed_state_names = state.decode_state.fixed_state_names();
-        if historical && state.decode_state.has_runner() {
-            return Err(SessionForkError::PositionNotCommitted {
-                session: source,
-                requested: position.get(),
-                current,
-                participant: "runner-owned decoder KV".to_string(),
-            });
-        }
-        if historical && !fixed_state_names.is_empty() {
-            return Err(SessionForkError::PositionNotCommitted {
-                session: source,
-                requested: position.get(),
-                current,
-                participant: "recurrent/convolution fixed state".to_string(),
-            });
-        }
-        if historical && state.draft.is_some() {
-            return Err(SessionForkError::PositionNotCommitted {
-                session: source,
-                requested: position.get(),
-                current,
-                participant: "speculative draft cascade".to_string(),
-            });
-        }
-        if historical && position.get() > state.kv_token_count {
-            return Err(SessionForkError::PositionNotCommitted {
-                session: source,
-                requested: position.get(),
-                current,
-                participant: format!(
-                    "target KV materialized only through token {}",
-                    state.kv_token_count
-                ),
-            });
-        }
-
-        let mut participants = vec![
-            SessionForkParticipant::new(
-                SessionForkParticipantKind::LogicalPosition,
-                "session.logical_position",
-                format!("committed token boundary {}", position.get()),
-                "ort",
-            ),
-            SessionForkParticipant::new(
-                SessionForkParticipantKind::ContinuationCursor,
-                "target.tokens",
-                "ordered token continuation and KV cursor",
-                "ort",
-            ),
-            SessionForkParticipant::new(
-                SessionForkParticipantKind::RandomState,
-                "turn_rng",
-                "empty at committed boundary; next turn constructs an independent stream",
-                "runtime",
-            ),
-            SessionForkParticipant::new(
-                SessionForkParticipantKind::GrammarConstraint,
-                "turn_constraints",
-                "empty at committed boundary; next turn constructs independent processors",
-                "runtime",
-            ),
-            SessionForkParticipant::new(
-                SessionForkParticipantKind::OutputPublication,
-                "tokens",
-                "commit-only output closed at the committed turn boundary",
-                "runtime",
-            ),
-        ];
-        if state.decode_state.use_kv {
-            participants.push(SessionForkParticipant::new(
-                SessionForkParticipantKind::Kv,
-                "target.kv",
-                format!("materialized through token {}", state.kv_token_count),
-                "ort",
-            ));
-        }
-        for name in fixed_state_names {
-            participants.push(SessionForkParticipant::new(
-                SessionForkParticipantKind::RecurrentOrConvolution,
-                format!("target.{name}"),
-                "fixed loop-carried replace state",
-                "ort",
-            ));
-        }
-
-        let target_kv_position = if historical {
-            position.get()
-        } else {
-            state.kv_token_count
-        };
-        let target_kv = if state.decode_state.has_runner() || !state.decode_state.use_kv {
-            PreparedKvFork::Empty
-        } else {
-            self.kv_cache
-                .validate_fork(source, target_kv_position)
-                .map_err(|error| SessionForkError::UnsupportedParticipant {
-                    participant: "target.kv".to_string(),
-                    state: source.to_string(),
-                    state_type: "paged KV".to_string(),
-                    backend: "nxrt-kv".to_string(),
-                    reason: error.to_string(),
-                })?;
-            PreparedKvFork::CopyOnWrite {
-                source,
-                position: target_kv_position,
-            }
-        };
-        let target_decode =
-            self.new_target_decode_state()
-                .and_then(|mut target| {
-                    if historical && state.decode_state.use_kv {
-                        let session = self.session.as_deref().context(MISSING_ORT_SESSION)?;
-                        let kv_model = self.kv_model.as_ref().context(
-                            "historical paged-KV fork requires resolved KV model geometry",
-                        )?;
-                        let materialized = self
-                            .kv_cache
-                            .materialize_sequence_to(source, target_kv_position)
-                            .map_err(|error| anyhow::anyhow!("{error}"))?;
-                        load_materialized_past(session, kv_model, &mut target, &materialized)?;
-                        Ok(target)
-                    } else if historical {
-                        Ok(target)
-                    } else {
-                        state.decode_state.clone_for_session_fork(
-                            target,
-                            state.kv_token_count,
-                            "target.decoder_state",
-                            "ort",
-                        )
-                    }
-                })
-                .map_err(|error| SessionForkError::SnapshotFailed {
-                    participant: "target.decoder_state".to_string(),
-                    state: source.to_string(),
-                    state_type: "KV, recurrent/convolution state, and logical cursors".to_string(),
-                    backend: "ort".to_string(),
-                    reason: format!("{error:#}"),
-                })?;
-
-        let (prepared_draft, draft_kv, source_draft) = match (&self.draft, &state.draft) {
-            (Some(model), Some(draft)) => {
-                participants.push(SessionForkParticipant::new(
-                    SessionForkParticipantKind::SpeculativeCascade,
-                    "draft",
-                    "draft tokens, KV, fixed state, and accepted-prefix cursor",
-                    "ort",
-                ));
-                if draft.decode_state.use_kv {
-                    participants.push(SessionForkParticipant::new(
-                        SessionForkParticipantKind::Kv,
-                        "draft.kv",
-                        format!("materialized through token {}", draft.kv_token_count),
-                        "ort",
-                    ));
-                }
-                for name in draft.decode_state.fixed_state_names() {
-                    participants.push(SessionForkParticipant::new(
-                        SessionForkParticipantKind::RecurrentOrConvolution,
-                        format!("draft.{name}"),
-                        "fixed loop-carried replace state",
-                        "ort",
-                    ));
-                }
-                let draft_kv = if draft.decode_state.has_runner() || !draft.decode_state.use_kv {
-                    PreparedKvFork::Empty
-                } else {
-                    model
-                        .kv_cache
-                        .validate_fork(draft.seq, draft.kv_token_count)
-                        .map_err(|error| SessionForkError::UnsupportedParticipant {
-                            participant: "draft.kv".to_string(),
-                            state: draft.seq.to_string(),
-                            state_type: "speculative paged KV".to_string(),
-                            backend: "nxrt-kv".to_string(),
-                            reason: error.to_string(),
-                        })?;
-                    PreparedKvFork::CopyOnWrite {
-                        source: draft.seq,
-                        position: draft.kv_token_count,
-                    }
-                };
-                let target = DecodeState::new_for_path_with_io(
-                    &model.session,
-                    &model.decode_path,
-                    model.io.as_ref(),
-                )
-                .and_then(|target| {
-                    draft.decode_state.clone_for_session_fork(
-                        target,
-                        draft.kv_token_count,
-                        "draft.decoder_state",
-                        "ort",
-                    )
-                })
-                .map_err(|error| SessionForkError::SnapshotFailed {
-                    participant: "draft.decoder_state".to_string(),
-                    state: draft.seq.to_string(),
-                    state_type: "speculative KV, recurrent/convolution state, and cursor"
-                        .to_string(),
-                    backend: "ort".to_string(),
-                    reason: format!("{error:#}"),
-                })?;
-                (
-                    Some(Box::new(DraftSession {
-                        seq: draft.seq,
-                        tokens: draft.tokens.clone(),
-                        kv_token_count: draft.kv_token_count,
-                        decode_state: target,
-                    })),
-                    Some(draft_kv),
-                    Some((draft.seq, draft.tokens.clone(), draft.kv_token_count)),
-                )
-            }
-            (None, None) => (None, None, None),
-            _ => {
-                return Err(SessionForkError::UnsupportedParticipant {
-                    participant: "draft".to_string(),
-                    state: source.to_string(),
-                    state_type: "speculative cascade topology".to_string(),
-                    backend: "ort".to_string(),
-                    reason: "the engine draft model and source draft session do not form a \
-                             complete participant pair"
-                        .to_string(),
-                });
-            }
-        };
-
-        Ok(SessionForkPlan {
-            source,
-            position,
-            participants,
-            prepared: PreparedSessionFork::Ort(Box::new(PreparedOrtFork {
-                origin: self.session_fork_origin,
-                source_tokens: state.tokens.clone(),
-                source_kv_token_count: state.kv_token_count,
-                source_draft,
-                state: EngineSession {
-                    tokens: state.tokens[..position.get()].to_vec(),
-                    kv_token_count: target_kv_position,
-                    decode_state: target_decode,
-                    draft: prepared_draft,
-                    sampled_fastpath_failed: state.sampled_fastpath_failed,
-                },
-                target_kv,
-                draft_kv,
-            })),
-        })
-    }
-
-    fn publish_ort_session_fork(
-        &mut self,
-        source: SessionId,
-        position: SessionPosition,
-        mut prepared: PreparedOrtFork,
-    ) -> Result<SessionId, SessionForkError> {
-        let live = self
-            .sessions
-            .get(&source)
-            .ok_or(SessionForkError::SessionNotFound { session: source })?;
-        if live.tokens != prepared.source_tokens
-            || live.kv_token_count != prepared.source_kv_token_count
-        {
-            return Err(SessionForkError::StalePlan {
-                session: source,
-                position: position.get(),
-                reason: "target tokens or KV cursor changed after admission".to_string(),
-            });
-        }
-        match (&prepared.source_draft, &live.draft) {
-            (Some((seq, tokens, kv_token_count)), Some(draft))
-                if *seq == draft.seq
-                    && *tokens == draft.tokens
-                    && *kv_token_count == draft.kv_token_count => {}
-            (None, None) => {}
-            _ => {
-                return Err(SessionForkError::StalePlan {
-                    session: source,
-                    position: position.get(),
-                    reason: "speculative draft topology or cursor changed after admission"
-                        .to_string(),
-                });
-            }
-        }
-        self.sessions.try_reserve(1).map_err(|error| {
-            SessionForkError::Publication(format!(
-                "failed to reserve the child decoder-session entry: {error}"
-            ))
-        })?;
-
-        let child = publish_kv_fork(&mut self.kv_cache, prepared.target_kv)?;
-        let child_draft = match (self.draft.as_mut(), prepared.draft_kv) {
-            (Some(model), Some(kv)) => match publish_kv_fork(&mut model.kv_cache, kv) {
-                Ok(seq) => Some(seq),
-                Err(error) => {
-                    let _ = self.kv_cache.remove(child);
-                    return Err(error);
-                }
-            },
-            (None, None) | (Some(_), None) => None,
-            (None, Some(_)) => {
-                let _ = self.kv_cache.remove(child);
-                return Err(SessionForkError::StalePlan {
-                    session: source,
-                    position: position.get(),
-                    reason: "draft model disappeared after admission".to_string(),
-                });
-            }
-        };
-        if let Some(draft) = prepared.state.draft.as_mut() {
-            let Some(child_draft) = child_draft else {
-                let _ = self.kv_cache.remove(child);
-                return Err(SessionForkError::Publication(
-                    "prepared draft state has no child KV sequence".to_string(),
-                ));
-            };
-            draft.seq = child_draft;
-        }
-        self.sessions.insert(child, prepared.state);
-        Ok(child)
-    }
 }
 
 fn validate_requested_position(
@@ -947,21 +582,4 @@ fn validate_workflow_service(
         validate_workflow_service(state_plan, cascade, validated, cascade_edges, backend)?;
     }
     Ok(())
-}
-
-fn publish_kv_fork(
-    cache: &mut PagedKvCache,
-    prepared: PreparedKvFork,
-) -> Result<SessionId, SessionForkError> {
-    match prepared {
-        PreparedKvFork::Empty => Ok(cache.create_sequence()),
-        PreparedKvFork::CopyOnWrite { source, position } => {
-            cache.fork(source, position).map_err(|error| {
-                SessionForkError::Publication(format!(
-                    "failed to publish copy-on-write KV child from sequence {source} at token \
-                 {position}: {error}"
-                ))
-            })
-        }
-    }
 }

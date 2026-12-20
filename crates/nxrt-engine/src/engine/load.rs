@@ -1,4 +1,4 @@
-//! `Engine` construction: ORT and native model directory constructors.
+//! `Engine` loads Native decoders and hosted workflows.
 
 use super::*;
 use crate::engine::memory_plan::Holder;
@@ -914,357 +914,48 @@ impl Engine {
                 || decode_backend == EngineDecodeBackend::Native,
             "native_state_files=Required requires backend=native; disable state files for the ORT reference/testing backend"
         );
-        if decode_backend == EngineDecodeBackend::Native {
-            {
-                let native_device =
-                    resolve_native_decode_device(config.native_device.clone(), &session_options)?;
-                // An imported GGUF retains original keyed mappings under its
-                // admitted Host authority for unscoped plugins, while devices
-                // with dedicated Device-tier VRAM authority retain that domain
-                // (`planning.local` still governs Host-side mapped bytes).
-                let domain = if prepared.is_imported() {
-                    imported_native_device_domain(&native_device)
-                } else {
-                    native_device_domain(&native_device)
-                };
-                validate_shared_authority_limit(
-                    authority_provider.as_ref(),
-                    &domain,
-                    config.limits.vram_limit,
-                )?;
-                let startup_lora = !config.startup_lora.is_empty();
-                let result = Self::from_native_model_directory(
-                    model_directory,
-                    config,
-                    metadata_hints,
-                    metadata,
-                    native_device,
-                    NativeLoadAuthority {
-                        provider: authority_provider.as_ref(),
-                        domain: &domain,
-                        shared_cpu_derived_weights,
-                        shared_decoder_source,
-                    },
-                    &prepared,
-                );
-                return if startup_lora {
-                    result.context("load explicit startup LoRA files on the proved Native CPU decoder; repair the named source/target or memory policy before retrying")
-                } else if prepared.is_imported() {
-                    result.context("load the admitted direct GGUF product on its selected Native placement; repair the named graph contract, source tensor or Native resource limit rather than selecting ORT, which does not execute this product")
-                } else {
-                    augment_backend_error(result, EngineDecodeBackend::Native)
-                };
-            }
-        }
-        Self::from_ort_model_directory(
-            model_directory,
-            config,
-            session_options,
-            metadata_hints,
-            metadata,
-            authority_provider,
-        )
-    }
-
-    // Backend-specific construction lives in separate frames: Native owners
-    // must not reserve ORT session/Engine temporaries for a branch never run.
-    #[inline(never)]
-    fn from_ort_model_directory(
-        model_directory: ModelDirectory,
-        config: EngineConfig,
-        mut session_options: SessionOptions,
-        metadata_hints: MetadataHints,
-        metadata: InferenceMetadata,
-        authority_provider: Option<SharedMemoryAuthorityProvider>,
-    ) -> anyhow::Result<Box<Self>> {
-        // Required package semantics are known without loading an executor.
-        // Reject unsupported contracts before inspecting graph resources or
-        // initializing ORT, so a missing runtime cannot mask this refusal.
-        admit_inference_metadata(&metadata)?;
-        let decode_backend = EngineDecodeBackend::Ort;
-        let domain = session_device_domain(&session_options)?;
+        anyhow::ensure!(
+            decode_backend == EngineDecodeBackend::Native,
+            "ORT decoder execution is available through nxrt-ort reference sessions only"
+        );
+        let native_device =
+            resolve_native_decode_device(config.native_device.clone(), &session_options)?;
+        // An imported GGUF retains original keyed mappings under its
+        // admitted Host authority for unscoped plugins, while devices
+        // with dedicated Device-tier VRAM authority retain that domain
+        // (`planning.local` still governs Host-side mapped bytes).
+        let domain = if prepared.is_imported() {
+            imported_native_device_domain(&native_device)
+        } else {
+            native_device_domain(&native_device)
+        };
         validate_shared_authority_limit(
             authority_provider.as_ref(),
             &domain,
             config.limits.vram_limit,
         )?;
-        let decoder_abi = metadata.decoder_io();
-        let kv_inputs = decoder_abi
-            .and_then(|abi| abi.kv_inputs.clone())
-            .unwrap_or_default();
-        let kv_outputs = decoder_abi
-            .and_then(|abi| abi.kv_outputs.clone())
-            .unwrap_or_default();
-        let graph_io = nxrt_model_io::graph_io_from_model_path_for_kv_pairs(
-            &model_directory.model_path,
-            &kv_inputs,
-            &kv_outputs,
-            &config.onnx_load_limits,
-        )
-        .map_err(|e| anyhow::anyhow!("Failed to read decoder graph I/O for KV geometry: {e}"))?;
-        let kv_model = infer_kv_model_info(
-            &graph_io,
-            decoder_abi,
-            config.page_size,
-            config.kv_cache_dtype,
-        )?;
-        let plan_kv_config = match kv_model.as_ref() {
-            Some(kv_model) => governor_kv_config(Some(kv_model), &config)?,
-            None if decoder_abi_declares_only_fixed_state(decoder_abi) => {
-                governor_no_paged_kv_config(&config)?
-            }
-            None => governor_kv_config(None, &config)?,
-        };
-        let model_weight_bytes =
-            device_weight_package_bytes(&model_directory.model_path, &config.onnx_load_limits)?;
-        // ORT backend manages its own device memory (advisory-only governor),
-        // so it has no native CUDA ordinal to resolve the VRAM fraction against.
-        // The device (VRAM) capacity stays honestly `None` when it cannot be
-        // measured (#947): it is reported verbatim as `resolved_device_budget`
-        // and never borrows the host tier. The residency verdict is a separate
-        // fact, sized against the physical hot tier the weights actually occupy
-        // -- the measured VRAM budget when a device is queryable, else the
-        // measured host-RAM ceiling -- so a fitting model reads `FullResident`
-        // instead of `Unknown` without fabricating a device number.
-        let resolved_vram_bytes = resolve_vram_limit_bytes(&config.limits, None)?;
-        let residency_ceiling_bytes = resolve_memory_strategy_hot_tier_bytes(&config.limits, None)?;
-        let graph_memory =
-            analyze_model_memory(&model_directory.model_path, &config.onnx_load_limits)?;
-        let minimum_useful_weight_budget_bytes = graph_memory
-            .per_layer_weight_bytes
-            .iter()
-            .map(|layer| layer.bytes)
-            .max()
-            .unwrap_or(0);
-        let memory_strategy_plan = build_memory_strategy_plan(MemoryStrategyPlanInput {
-            config: &config,
-            resolved_vram_bytes,
-            residency_ceiling_bytes,
-            model_weight_bytes,
-            // ORT backend uses its own kernels, not the CPU EP MatMulNBits f32
-            // decode cache, so there is no #971 expansion to account for here.
-            resident_f32_cache_bytes: 0,
-            kv_config: plan_kv_config,
-            graph: graph_memory,
-            required_device_non_weight_bytes: 0,
-            minimum_useful_weight_budget_bytes,
-            default_dynamic_device_budget_bytes: None,
-            // ORT backend: managed no-spill VMM is not available here, so the
-            // plan stays keyed on an explicit byte limit as before #755.
-            inferred_policy_enabled: matches!(config.limits.vram_limit, ResourceLimit::Bytes(_)),
-            managed_vmm: matches!(config.limits.vram_limit, ResourceLimit::Bytes(_)),
-            overrides: MemoryStrategyOverrides::default(),
-            advisory_only: true,
-            // ORT backend: no managed offload happens here (advisory only), but
-            // keep the platform signal consistent with the native path.
-            shared_memory_weight_fallback: cfg!(windows),
-            force_managed_weight_streaming: force_managed_weight_streaming_enabled(),
-        });
-        log_memory_strategy_plan(&memory_strategy_plan, "single_model_ort");
-        fail_explicit_vram_limit_without_offload(
-            &memory_strategy_plan,
-            session_options
-                .execution_providers
-                .iter()
-                .any(|provider| !provider.caps.is_host()),
-        )?;
-
-        // ORT CUDA graph capture is opt-in via NXRT_CUDA_GRAPH (default
-        // off, resolved per-EP as `ResolvedEp::graph_capture_env`): it fails with
-        // unconstructed OrtValue outputs on some Foundry exports. Note that
-        // requesting it is not sufficient — the decode session only captures on
-        // `DecodeKvMode::SharedBuffer`, so a model on the zero-copy-rebind path
-        // runs uncaptured regardless. Native whole-step capture is separate.
-        configure_ort_cuda_graph(
-            &mut session_options,
-            &model_directory.model_path,
-            &config.onnx_load_limits,
-        )?;
-
-        let environment = Arc::new({
-            let _span = nxrt_tracer::prof_span!("engine.ort_environment");
-            Environment::new("nxrt-engine")
-                .map_err(|e| anyhow::anyhow!("Failed to create ORT environment: {e}"))?
-        });
-        let session = Arc::new({
-            let _span = nxrt_tracer::prof_span!("engine.ort_session_load");
-            augment_backend_error(
-                Session::new(
-                    &environment,
-                    &model_directory.model_path,
-                    session_options.clone(),
-                )
-                .map_err(|e| anyhow::anyhow!("Failed to load ORT session: {e}")),
-                EngineDecodeBackend::Ort,
-            )?
-        });
-
-        // Stage: metadata and decode-path resolution.
-        let shared_kv = shared_kv_offer(
-            &session,
-            &metadata,
-            &model_directory.model_path,
-            &config.onnx_load_limits,
-        )?;
-        let MetadataResolution {
-            metadata,
-            decode_path,
-        } = resolve_metadata_and_decode_path(metadata, shared_kv, session.graph_capture())?;
-
-        let tokenizer = {
-            let _span = nxrt_tracer::prof_span!("engine.tokenizer_load");
-            model_directory
-                .tokenizer_asset
-                .load()
-                .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?
-        };
-        let fim_config =
-            load_fim_config_from_model_dir(&model_directory.root, &metadata, &tokenizer)?;
-        // Stage: resource governor and batch scheduler.
-        let (governor, scheduler) = build_governor_and_scheduler(
-            &config,
-            &model_directory,
-            kv_model.as_ref(),
-            &decode_path,
-            authority_provider.as_ref(),
-            &domain,
-        )?;
-        // Stage: draft-model loading. Kept before KV-cache allocation to preserve
-        // the original constructor's fallible-step ordering.
-        let draft = load_draft_model(&config, &environment, &session_options, &governor)?;
-
-        // Stage: runtime KV-cache allocation, granted by the governor built above.
-        let kv_cache = allocate_kv_cache(&config, kv_model.as_ref(), &governor)?;
-
-        // Stage: speculative-assistant loading. The configuration selects
-        // whether an MTP optimization is wanted; every MTP graph/state/weight
-        // fact comes from the package's canonical contract.
-        let canonical_mtp = metadata.speculative.as_ref().is_some_and(|contract| {
-            matches!(
-                contract.proposal_execution,
-                nxrt_metadata::SpeculativeProposalExecution::RecurrentHead { .. }
-            )
-        });
-        let mtp_requested = matches!(&config.speculative_mode, SpeculativeMode::Mtp(_));
-        let mtp_auto_enabled = config.auto_enable_mtp
-            && matches!(&config.speculative_mode, SpeculativeMode::None)
-            && metadata
-                .speculative
-                .as_ref()
-                .is_some_and(|contract| contract.distribution_preserving);
-        if mtp_requested && !canonical_mtp {
-            anyhow::bail!(
-                "MTP was requested through runtime configuration, but this package declares no \
-                 canonical MTP proposal contract. Runtime configuration controls enablement and \
-                 width only; re-export `inference_metadata` with \
-                 speculative.proposal_execution.kind: mtp."
-            );
-        }
-        let (speculative_mode, resolved_mtp_config) =
-            if canonical_mtp && (mtp_requested || mtp_auto_enabled) {
-                let vocab_size = metadata
-                    .model
-                    .as_ref()
-                    .and_then(|model| model.vocab_size)
-                    .filter(|&value| value > 0)
-                    .context(
-                        "canonical MTP speculation requires model.vocab_size; declare the target \
-                     vocabulary in package metadata",
-                    )?;
-                let resolved = ResolvedMtpConfig::from_canonical_metadata(
-                    &metadata,
-                    &model_directory.root,
-                    vocab_size,
-                    config.num_speculative_tokens,
-                )?;
-                (
-                    SpeculativeMode::Mtp(resolved.public_config.clone()),
-                    Some(resolved),
-                )
-            } else {
-                resolve_speculative_mode(config.speculative_mode.clone(), draft.is_some())?
-            };
-        let mtp = load_mtp_model(
-            resolved_mtp_config,
-            &session,
-            &environment,
-            &session_options,
-            &model_directory,
-        )?;
-        let eagle3 =
-            load_eagle3_model(&speculative_mode, &session, &environment, &session_options)?;
-
-        let connector = {
-            let _span = nxrt_tracer::prof_span!("engine.connector_bridge");
-            build_connector_bridge(&config.kv_connector, &model_directory, kv_model.as_ref())?
-        };
-
-        // The interpreter that executes this package's declared workflow, with
-        // the decode core above it as the executor for the declared decode
-        // step. Built after the core so a package this runtime cannot execute
-        // as declared is refused before it is handed back as loaded.
-        let workflow = Self::hosted_workflow_runtime(
-            &model_directory,
-            &metadata,
-            decode_backend,
-            &memory_strategy_plan,
-            &governor,
-            &config.onnx_load_limits,
-        )?;
-        workflow.admit_named_programs()?;
-        Ok(Box::new(Self {
-            context_limit: config.context_limit,
-            session_fork_origin: SessionForkOrigin::new(),
-            workflow,
-            decode_backend,
-            metadata,
+        let startup_lora = !config.startup_lora.is_empty();
+        let result = Self::from_native_model_directory(
+            model_directory,
+            config,
             metadata_hints,
-            kv_cache,
-            prefix_cache: PrefixCache::new(),
-            kv_model,
-            decode_path,
-            scheduler,
-            governor,
-            sessions: HashMap::new(),
-            workflow_sessions: HashMap::new(),
-            workflow_session_ids: SharedSessionIds::new(),
-            external_kv_request: None,
-            _prepared_model: None,
-            _environment: Some(environment),
-            session: Some(session),
-            native_session: None,
-            resident_decoder_state: Default::default(),
-            native_adapters: None,
-            weight_placement: None,
-            memory_strategy_plan,
-            native_sessions: HashMap::new(),
-            native_active_session: None,
-            native_session_ids: SharedSessionIds::new(),
-            native_access_counter: 0,
-            native_default_session: None,
-            native_max_sessions: config.native_max_sessions,
-            native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
-            tiered_prefix_store: None,
-            tiered_prefix_model_hint: Vec::new(),
-            draft,
-            ort_mtp: mtp,
-            native_proposer: None,
-            proposer_pool: Arc::new(std::sync::Mutex::new(
-                crate::speculative::pool::ProposerPool::new(),
-            )),
-            sidecar_load_context: None,
-            eagle3,
-            tokenizer: Some(Arc::new(tokenizer)),
-            fim_config,
-            num_speculative_tokens: config.num_speculative_tokens.max(1),
-            speculative_mode,
-            #[cfg(any(test, feature = "test-output-staging"))]
-            native_stream_test_gate: config.__test_hooks.native_stream_test_gate.clone(),
-            #[cfg(feature = "workflow-test-support")]
-            workflow_selection_test_gate: config.__test_hooks.workflow_selection_test_gate.clone(),
-            last_speculative_stats: SpeculativeStats::default(),
-            connector,
-        }))
+            metadata,
+            native_device,
+            NativeLoadAuthority {
+                provider: authority_provider.as_ref(),
+                domain: &domain,
+                shared_cpu_derived_weights,
+                shared_decoder_source,
+            },
+            &prepared,
+        );
+        if startup_lora {
+            result.context("load explicit startup LoRA files on the proved Native CPU decoder; repair the named source/target or memory policy before retrying")
+        } else if prepared.is_imported() {
+            result.context("load the admitted direct GGUF product on its selected Native placement; repair the named graph contract, source tensor or Native resource limit rather than selecting ORT, which does not execute this product")
+        } else {
+            augment_backend_error(result, EngineDecodeBackend::Native)
+        }
     }
 
     #[inline(never)]
@@ -2476,13 +2167,10 @@ impl Engine {
             kv_cache: PagedKvCache::new(config.page_size, native_kv_pages),
             prefix_cache: PrefixCache::new(),
             kv_model,
-            decode_path: ModelDecodePath::Generic,
             scheduler,
             governor,
-            sessions: HashMap::new(),
             workflow_sessions: HashMap::new(),
             workflow_session_ids: SharedSessionIds::new(),
-            session: None,
             native_session: Some(native_session),
             resident_decoder_state: Default::default(),
             native_adapters,
@@ -2497,12 +2185,9 @@ impl Engine {
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
             tiered_prefix_store,
             tiered_prefix_model_hint,
-            draft: None,
-            ort_mtp: None,
             native_proposer,
             proposer_pool,
             sidecar_load_context,
-            eagle3: None,
             tokenizer: Some(Arc::new(tokenizer)),
             fim_config,
             num_speculative_tokens: config.num_speculative_tokens.max(1),
@@ -2515,7 +2200,6 @@ impl Engine {
             connector,
             external_kv_request: None,
             _prepared_model: None,
-            _environment: None,
         }))
     }
 }
@@ -2704,13 +2388,6 @@ fn package_selection_from_session_options(
     }
 }
 
-/// Resolved model inference metadata plus the decode-path derived from it.
-/// Produced by [`resolve_metadata_and_decode_path`] as the first construction stage.
-struct MetadataResolution {
-    metadata: InferenceMetadata,
-    decode_path: ModelDecodePath,
-}
-
 pub(super) fn load_inference_metadata(
     model_directory: &ModelDirectory,
 ) -> anyhow::Result<InferenceMetadata> {
@@ -2808,169 +2485,6 @@ pub(super) fn admit_inference_metadata(metadata: &InferenceMetadata) -> anyhow::
         );
     }
     Ok(())
-}
-
-fn resolve_metadata_and_decode_path(
-    metadata: InferenceMetadata,
-    shared_kv: crate::decode::SharedKvOffer,
-    capture_requested: bool,
-) -> anyhow::Result<MetadataResolution> {
-    // Canonical metadata is the sole execution contract. Core conformance and
-    // required semantic extensions are admitted before decode-path selection.
-    admit_inference_metadata(&metadata)?;
-
-    let sliding_window = crate::decode::sliding_window_from_metadata(&metadata)?;
-    let sink_tokens = crate::decode::sink_tokens_from_metadata(&metadata);
-    let decode_path = {
-        let _span = nxrt_tracer::prof_span!("engine.detect_decode_path");
-        detect_model_decode_path(
-            metadata.decoder_io(),
-            sliding_window,
-            sink_tokens,
-            shared_kv,
-        )?
-    };
-    // Report the resolved decode path together with whether the session even
-    // asked for CUDA-graph capture. Both matter and neither was visible before:
-    // ORT capture requires `DecodeKvMode::SharedBuffer` (see
-    // `will_sample_on_device`), so a model that lands on zero-copy-rebind runs
-    // uncaptured no matter what `enable_cuda_graph` says. A benchmark can
-    // therefore compare two backends on two different KV strategies and read
-    // like a backend comparison. Emitting this once at load makes it visible in
-    // every CLI, server and benchmark run.
-    tracing::info!(
-        decode_path = %decode_path.summary(),
-        graph_capture_requested = capture_requested,
-        "resolved decode path"
-    );
-    eprintln!(
-        "decode_path: {} graph_capture_requested={capture_requested}",
-        decode_path.summary()
-    );
-    Ok(MetadataResolution {
-        metadata,
-        decode_path,
-    })
-}
-
-/// Resolve what this deployment can offer for an aliased KV buffer.
-///
-/// A shared buffer is a fixed reservation, so it needs a capacity, and the only
-/// capacity known at load time is the one the package declares as its context
-/// window. Without that bound the runtime declines to reserve rather than
-/// guessing a size.
-fn shared_kv_offer(
-    session: &Session,
-    metadata: &InferenceMetadata,
-    model_path: &Path,
-    limits: &nxrt_loader::OnnxLoadLimits,
-) -> anyhow::Result<crate::decode::SharedKvOffer> {
-    let max_len = metadata
-        .model
-        .as_ref()
-        .and_then(|model| model.max_sequence_length);
-    // The EP capability is necessary but not sufficient. Whether a
-    // capacity-padded past is legal is a property of the attention *operator*:
-    // the standard opset `Attention` derives `total_sequence_length` from the
-    // past tensor's own extent and cross-checks it against the mask, so a
-    // capacity-sized past makes the two disagree and ORT refuses to run. Ask the
-    // graph before offering a shared buffer, so such a model falls back to the
-    // exact-length rebind path instead of failing at the first decode step.
-    //
-    // Best-effort and short-circuited: the graph is only read when a shared
-    // buffer is otherwise on the table, and a graph that cannot be read leaves
-    // the offer as the session alone described it.
-    let ep_supports = session.supports_fixed_capacity_present_binding();
-    let present_binding_supported = ep_supports
-        && (max_len.is_none()
-            || match nxrt_loader::load_model(model_path, limits) {
-                Ok(graph) => {
-                    let accepts = crate::decode::graph_accepts_padded_past(&graph);
-                    let explicit_kv_length =
-                        crate::decode::graph_uses_explicit_kv_length_attention(&graph);
-                    if !accepts {
-                        tracing::debug!(
-                            "decoder graph uses the standard opset Attention op, which \
-                             cross-checks the attention mask against the past KV extent; \
-                             declining the shared KV buffer for this deployment"
-                        );
-                    } else if explicit_kv_length {
-                        tracing::debug!(
-                            "decoder graph uses attention with an explicit valid KV length; \
-                             fixed-capacity present binding is graph-compatible"
-                        );
-                    }
-                    accepts
-                }
-                Err(error @ nxrt_loader::LoaderError::LoadLimit { .. }) => {
-                    return Err(error.into());
-                }
-                Err(_) => true,
-            });
-    Ok(crate::decode::SharedKvOffer {
-        present_binding_supported,
-        max_len,
-    })
-}
-
-fn build_governor_and_scheduler(
-    config: &EngineConfig,
-    model_directory: &ModelDirectory,
-    kv_model: Option<&KvModelInfo>,
-    decode_path: &ModelDecodePath,
-    authority_provider: Option<&SharedMemoryAuthorityProvider>,
-    authority_domain: &DeviceCompatibilityDomain,
-) -> anyhow::Result<(Arc<EngineResourceGovernor>, Scheduler)> {
-    let governor_kv_config = match (kv_model, decode_path) {
-        (None, ModelDecodePath::StaticCache { .. } | ModelDecodePath::Generic) => {
-            governor_no_paged_kv_config(config)?
-        }
-        _ => governor_kv_config(kv_model, config)?,
-    };
-    let governor = Arc::new({
-        let _span = nxrt_tracer::prof_span!("engine.resource_governor");
-        EngineResourceGovernor::new_with_authority(
-            config.limits.clone(),
-            config.allow_runtime_override,
-            governor_kv_config,
-            device_weight_package_bytes(&model_directory.model_path, &config.onnx_load_limits)?,
-            None,
-            authority_provider,
-            Some(authority_domain),
-        )
-        .map_err(|error| anyhow::anyhow!("Failed to initialize Resource Governor: {error}"))?
-    });
-    let scheduler = build_worker_scheduler(config, kv_model, decode_path, &governor)?;
-    Ok((governor, scheduler))
-}
-
-fn build_worker_scheduler(
-    config: &EngineConfig,
-    kv_model: Option<&KvModelInfo>,
-    decode_path: &ModelDecodePath,
-    governor: &EngineResourceGovernor,
-) -> anyhow::Result<Scheduler> {
-    let governor_kv_config = match (kv_model, decode_path) {
-        (None, ModelDecodePath::StaticCache { .. } | ModelDecodePath::Generic) => {
-            governor_no_paged_kv_config(config)?
-        }
-        _ => governor_kv_config(kv_model, config)?,
-    };
-    let mut scheduler_config = config.scheduler.clone();
-    if scheduler_config.bytes_per_token.is_none() {
-        scheduler_config.bytes_per_token = match governor_kv_config.bytes_per_token() {
-            Some(bytes_per_token) => Some(bytes_per_token),
-            None if governor_kv_config.page_geometry_required => {
-                required_bytes_per_token_from_kv_config(governor_kv_config)?
-            }
-            None => None,
-        };
-    }
-
-    Ok(Scheduler::with_byte_budget(
-        scheduler_config,
-        governor.byte_budget(),
-    ))
 }
 
 pub(crate) fn validate_shared_authority_limit(
@@ -3080,85 +2594,6 @@ fn populate_scheduler_bytes_per_token(
     Ok(())
 }
 
-fn load_draft_model(
-    config: &EngineConfig,
-    environment: &Environment,
-    session_options: &SessionOptions,
-    governor: &EngineResourceGovernor,
-) -> anyhow::Result<Option<DraftModel>> {
-    let draft = if let Some(draft_model_path) = &config.draft_model {
-        let draft_directory = ModelDirectory::load(draft_model_path)
-            .map_err(|e| anyhow::anyhow!("Failed to resolve draft model directory: {e}"))?;
-        let draft_io = draft_directory
-            .metadata_path
-            .as_deref()
-            .map(nxrt_metadata::load_metadata)
-            .transpose()?
-            .and_then(|metadata| metadata.decoder_io().cloned());
-        let draft_session = Arc::new(
-            Session::new(
-                environment,
-                &draft_directory.model_path,
-                session_options.clone(),
-            )
-            .map_err(|e| anyhow::anyhow!("Failed to load draft ORT session: {e}"))?,
-        );
-        let draft_decode_path =
-            // Draft models are loaded with sliding_window=None and sink_tokens=0:
-            // draft architectures are typically distinct from the target (e.g. a
-            // smaller model with a full KV cache) and declare their own attention
-            // constraints through their own inference metadata. Even if the target
-            // uses SWA + attention sinks (sink_tokens > 0), propagating the
-            // target's sink_tokens to the draft would be a silent no-op — all
-            // sink/window management is gated on `sliding_window.is_some()`, which
-            // is None here — and it would mask a future bug if a windowed draft
-            // path were introduced without explicitly loading draft metadata.
-            // If a draft model needs its own SWA + sinks, load its
-            // inference_metadata.yaml and pass the values from there.
-            detect_model_decode_path(None, None, 0, crate::decode::SharedKvOffer::default())?;
-        let draft_kv_model = infer_kv_model_info(
-            draft_session.as_ref(),
-            draft_io.as_ref(),
-            config.page_size,
-            config.kv_cache_dtype,
-        )?;
-        let draft_kv_cache =
-            if let Some(kv_model) = &draft_kv_model {
-                let draft_pages = kv_pages_for_budget(
-                    governor.snapshot().derived_budget.kv_bytes,
-                    governor.snapshot().resolved_limits.host_ram_bytes,
-                    config.scheduler.max_total_tokens,
-                    kv_model.tensor_config.page_size,
-                    kv_model.tensor_config.dtype,
-                    &kv_model.layer_configs,
-                );
-                governor.plan().kv_pool(
-                Holder::DraftKvPool,
-                kv_model.tensor_config.page_size,
-                kv_model.tensor_config.dtype,
-                kv_model.layer_configs.clone(),
-                draft_pages,
-            )
-            .context(
-                "cannot allocate the draft model's KV page pool within the device KV budget; a \
-                 draft model needs its own pages alongside the target model's",
-            )?
-            } else {
-                PagedKvCache::new(config.page_size, BOOKKEEPING_POOL_PAGES)
-            };
-        Some(DraftModel {
-            session: draft_session,
-            decode_path: draft_decode_path,
-            io: draft_io,
-            kv_model: draft_kv_model,
-            kv_cache: draft_kv_cache,
-        })
-    } else {
-        None
-    };
-    Ok(draft)
-}
-
 /// Pages retained by a pool that holds no KV data.
 ///
 /// Without per-layer geometry a page carries no storage, so this bounds only
@@ -3176,6 +2611,7 @@ const BOOKKEEPING_POOL_PAGES: usize = 1024;
 /// millions of pages, and the pool would try to allocate a `Page` for every one
 /// of them. The page count has to come from the geometry the pages will
 /// actually have.
+#[cfg(test)]
 pub(crate) fn kv_pages_for_budget(
     kv_budget_bytes: u64,
     host_ram_bytes: u64,
@@ -3628,6 +3064,7 @@ fn reconcile_cuda_offload_budget_after_native_load(
     Ok(Some(resolution.policy))
 }
 
+#[cfg(test)]
 fn fail_explicit_vram_limit_without_offload(
     plan: &MemoryStrategyPlan,
     device_weights_are_selected: bool,
@@ -3648,174 +3085,6 @@ fn fail_explicit_vram_limit_without_offload(
     );
 }
 
-fn allocate_kv_cache(
-    config: &EngineConfig,
-    kv_model: Option<&KvModelInfo>,
-    governor: &EngineResourceGovernor,
-) -> anyhow::Result<PagedKvCache> {
-    let budget = governor.snapshot().derived_budget;
-    if let Some(kv_model) = kv_model {
-        let num_pages = kv_pages_for_budget(
-            budget.kv_bytes,
-            governor.snapshot().resolved_limits.host_ram_bytes,
-            config.scheduler.max_total_tokens,
-            kv_model.tensor_config.page_size,
-            kv_model.tensor_config.dtype,
-            &kv_model.layer_configs,
-        );
-        let mut span = nxrt_tracer::prof_span!("engine.kv_cache_alloc");
-        span.set_arg("page_size", kv_model.tensor_config.page_size as u64);
-        span.set_arg("num_gpu_pages", num_pages as u64);
-        span.set_arg("kv_budget_bytes", budget.kv_bytes);
-        span.set_arg("layers", kv_model.layer_configs.len() as u64);
-        // The paged tensor layout is derived from present-KV outputs: each
-        // layer has key/value tensors shaped like [batch, kv_heads, seq, head_dim].
-        // Per-layer geometry (heterogeneous head_dim across layers, e.g. the
-        // Gemma-4 sliding/full split) is fed from the model's own KV output
-        // shapes so mixed-geometry models page correctly.
-        governor.plan().kv_pool(
-            Holder::KvPool,
-            kv_model.tensor_config.page_size,
-            kv_model.tensor_config.dtype,
-            kv_model.layer_configs.clone(),
-            num_pages,
-        )
-        .with_context(|| {
-            format!(
-                "cannot allocate the KV page pool: {num_pages} page(s) of {} token(s) across {} \
-                 layer(s) do not fit the {} byte KV budget; lower the context length, raise the \
-                 device limit, or use a smaller KV precision",
-                kv_model.tensor_config.page_size,
-                kv_model.layer_configs.len(),
-                budget.kv_bytes,
-            )
-        })
-    } else {
-        let mut span = nxrt_tracer::prof_span!("engine.kv_cache_alloc");
-        span.set_arg("page_size", config.page_size as u64);
-        span.set_arg("num_gpu_pages", BOOKKEEPING_POOL_PAGES as u64);
-        Ok(PagedKvCache::new(config.page_size, BOOKKEEPING_POOL_PAGES))
-    }
-}
-
-fn resolve_speculative_mode(
-    requested_mode: SpeculativeMode,
-    draft_present: bool,
-) -> anyhow::Result<(SpeculativeMode, Option<ResolvedMtpConfig>)> {
-    let (speculative_mode, resolved_mtp_config) = match requested_mode {
-        SpeculativeMode::None if draft_present => (SpeculativeMode::DraftModel, None),
-        SpeculativeMode::None => (SpeculativeMode::None, None),
-        SpeculativeMode::Mtp(config) => (
-            SpeculativeMode::Mtp(config.clone()),
-            Some(ResolvedMtpConfig::from_manual(config)),
-        ),
-        mode => (mode, None),
-    };
-    if let SpeculativeMode::PromptLookup { ngram, max_tokens } = &speculative_mode
-        && (*ngram == 0 || *max_tokens == 0)
-    {
-        anyhow::bail!("prompt-lookup ngram and max_tokens must be greater than zero");
-    }
-    Ok((speculative_mode, resolved_mtp_config))
-}
-
-fn load_mtp_model(
-    resolved_mtp_config: Option<ResolvedMtpConfig>,
-    session: &Session,
-    environment: &Environment,
-    session_options: &SessionOptions,
-    model_directory: &ModelDirectory,
-) -> anyhow::Result<Option<MtpModel>> {
-    let mtp = if let Some(mtp_config) = resolved_mtp_config {
-        validate_resolved_mtp_config(&mtp_config)?;
-        if mtp_config.cache_scope() == MtpCacheScope::AcceptedPrefix
-            || mtp_config.kernel_state_lifetime
-                == nxrt_metadata::ProposalKernelStateLifetime::AcceptedPrefix
-        {
-            anyhow::bail!(
-                "MTP kv_mode accepted_prefix remains gated: this Engine backend has not admitted the complete target-history, KV/cursor, cancellation, correction-input replay and portable participant; preserve the declared contract and select a profile with complete validated alignment support"
-            );
-        }
-        let hidden_output = session
-            .outputs()
-            .iter()
-            .find(|output| output.name == mtp_config.public_config.target_hidden_output)
-            .with_context(|| {
-                format!(
-                    "MTP target model must expose hidden-state output '{}'",
-                    mtp_config.public_config.target_hidden_output
-                )
-            })?;
-        if !matches!(
-            hidden_output.dtype,
-            DataType::Float32 | DataType::Float16 | DataType::BFloat16
-        ) {
-            anyhow::bail!(
-                "MTP target hidden-state output '{}' must be Float32, Float16, or BFloat16, got {:?}",
-                hidden_output.name,
-                hidden_output.dtype
-            );
-        }
-        match mtp_config.target_hidden_layout {
-            MtpHiddenLayout::Bsh
-                if hidden_output.shape.len() == 3
-                    && hidden_output.shape.last().copied().filter(|dim| *dim > 0)
-                        == Some(mtp_config.public_config.hidden_size as i64) => {}
-            MtpHiddenLayout::Bshc
-                if hidden_output.shape.len() == 4
-                    && hidden_output.shape[2] == mtp_config.hc_mult as i64
-                    && hidden_output.shape[3] == mtp_config.public_config.hidden_size as i64 => {}
-            _ => anyhow::bail!(
-                "MTP target hidden-state output '{}' shape {:?} does not match configured {:?} with hc_mult {} and hidden size {}",
-                hidden_output.name,
-                hidden_output.shape,
-                mtp_config.target_hidden_layout,
-                mtp_config.hc_mult,
-                mtp_config.public_config.hidden_size
-            ),
-        }
-        let head = MtpHeadModel::Ort(Arc::new(
-            Session::new(
-                environment,
-                &mtp_config.public_config.head_model,
-                session_options.clone(),
-            )
-            .context("load the selected ORT reference MTP head")?,
-        ));
-        Some(build_mtp_model_from_resolved(
-            mtp_config,
-            head,
-            // The ORT target path has no native projection device; a quantised
-            // shared LM-head therefore still fails fast in the adapter loader,
-            // preserving the existing ORT-backend behaviour exactly.
-            None,
-            || {
-                nxrt_loader::load_model_with_weights(
-                    &model_directory.model_path,
-                    &session_options.onnx_load_limits,
-                )
-                .map(|(_, store)| store)
-                .with_context(|| {
-                    format!(
-                        "load original ORT-reference MTP target initializer source '{}'",
-                        model_directory.model_path.display()
-                    )
-                })
-            },
-            F32WeightAllocator::standalone(),
-            None,
-        )?)
-    } else {
-        None
-    };
-    Ok(mtp)
-}
-
-/// Build shared embedding/projection and validate the resolved head executor.
-/// Target hidden metadata is validated by the caller for its selected backend.
-/// Resolve the original source only if the declared weights need it, after
-/// existing head/configuration validation. Native supplies its already-loaded
-/// canonical store; the reference backend performs one canonical cold load.
 fn build_mtp_model_from_resolved(
     mtp_config: ResolvedMtpConfig,
     head_session: MtpHeadModel,
@@ -3824,15 +3093,6 @@ fn build_mtp_model_from_resolved(
     weight_allocator: F32WeightAllocator,
     native_target: Option<&crate::native_decode::NativeDecodeSession>,
 ) -> anyhow::Result<MtpModel> {
-    if (mtp_config.cache_scope() == MtpCacheScope::AcceptedPrefix
-        || mtp_config.kernel_state_lifetime
-            == nxrt_metadata::ProposalKernelStateLifetime::AcceptedPrefix)
-        && matches!(&head_session, MtpHeadModel::Ort(_))
-    {
-        anyhow::bail!(
-            "Reference MTP kv_mode accepted_prefix remains gated: this backend has not admitted the complete target-history, KV/cursor, cancellation, correction-input replay and portable participant; preserve the declared contract and select a profile with complete validated alignment support"
-        );
-    }
     let decode_options = nxrt_mobius::proposal::mtp::MtpDecodeOptions {
         kv_mode: mtp_config.public_config.kv_mode,
         batch_size: 1,
@@ -3905,11 +3165,8 @@ fn build_mtp_model_from_resolved(
             "MTP embedding_weights and lm_head_weights must both use files or both use target initializers"
         ),
     };
-    let native_portable_binding=match &head_session {
-        MtpHeadModel::Native(head)=>head.portable_artifact_identity().map(|identity|crate::speculative::mtp_execution_identity(&embedder,&lm_head,&mtp_config,identity)).transpose()
-            .context("fix complete Native MTP graph/projection/port/cell initialization identity from its actual immutable loaded owners")?,
-        MtpHeadModel::Ort(_)=>None,
-    };
+    let native_portable_binding=head_session.0.portable_artifact_identity().map(|identity|crate::speculative::mtp_execution_identity(&embedder,&lm_head,&mtp_config,identity)).transpose()
+            .context("fix complete Native MTP graph/projection/port/cell initialization identity from its actual immutable loaded owners")?;
     let native_owner = MtpModel::prepare_native_owner(
         &head_session,
         &mtp_config,
@@ -3923,11 +3180,10 @@ fn build_mtp_model_from_resolved(
         config: mtp_config.public_config.clone(),
         runtime_config: mtp_config.clone(),
         session: head_session,
+        #[cfg(test)]
         embedder,
+        #[cfg(test)]
         lm_head,
-        hidden_output: mtp_config.public_config.target_hidden_output.clone(),
-        kv_mode: mtp_config.public_config.kv_mode,
-        num_speculative_tokens: mtp_config.public_config.num_speculative_tokens,
     })
 }
 
@@ -4034,7 +3290,7 @@ fn load_native_mtp_proposer(
     // target loads retain their configured allocation policy.
     let resources = draft_projection.cpu_resources.clone();
     let weight_allocator = F32WeightAllocator::from_cpu_resources(&draft_projection.cpu_resources);
-    let head = MtpHeadModel::Native(
+    let head = MtpHeadModel(
         crate::pipeline::NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
             onnx_load_limits,
             component_name: "mtp_head",
@@ -4048,7 +3304,8 @@ fn load_native_mtp_proposer(
         })
         .context("load the metadata-declared Native MTP head")?,
     );
-    if let MtpHeadModel::Native(head) = &head {
+    {
+        let MtpHeadModel(head) = &head;
         head.bind_semantic_payload_scope(state_scope.clone())
             .context("bind the target's actual Host/process scope before preparing the original Native MTP participant")?;
     }
@@ -4063,10 +3320,7 @@ fn load_native_mtp_proposer(
     Ok(Some(model))
 }
 
-/// Validate the target decoder's hidden-state seed output against the target
-/// ONNX graph for the native MTP path — the analogue of [`load_mtp_model`]'s
-/// ORT-`Session` validation, but reading only the declared hidden port from the
-/// graph so the 17GB target is never loaded into ORT just to be inspected.
+/// Validate the MTP seed port directly from the target graph before execution.
 fn validate_native_mtp_hidden_output(
     model_path: &Path,
     mtp_config: &ResolvedMtpConfig,
@@ -4121,155 +3375,6 @@ fn validate_native_mtp_hidden_output(
         );
     }
     Ok(())
-}
-
-fn load_eagle3_model(
-    speculative_mode: &SpeculativeMode,
-    session: &Session,
-    environment: &Environment,
-    session_options: &SessionOptions,
-) -> anyhow::Result<Option<Eagle3Model>> {
-    let eagle3 = if let SpeculativeMode::Eagle3(eagle_config) = speculative_mode {
-        crate::config::validate_eagle3_config(eagle_config)?;
-        let mut target_activation_dtype = None;
-        for output_name in &eagle_config.target_hidden_outputs {
-            let hidden_output = session
-                .outputs()
-                .iter()
-                .find(|output| output.name == *output_name)
-                .with_context(|| {
-                    format!("EAGLE-3 target model must expose hidden-state output '{output_name}'")
-                })?;
-            if !matches!(
-                hidden_output.dtype,
-                DataType::Float32 | DataType::Float16 | DataType::BFloat16
-            ) {
-                anyhow::bail!(
-                    "chained proposer target context '{}' must be Float32, Float16, or BFloat16, got {:?}",
-                    hidden_output.name,
-                    hidden_output.dtype
-                );
-            }
-            if let Some(dtype) = target_activation_dtype {
-                if hidden_output.dtype != dtype {
-                    anyhow::bail!(
-                        "chained proposer target context outputs must share one dtype; '{}' is {:?}, expected {:?}",
-                        hidden_output.name,
-                        hidden_output.dtype,
-                        dtype
-                    );
-                }
-            } else {
-                target_activation_dtype = Some(hidden_output.dtype);
-            }
-            if hidden_output.shape.last().copied().filter(|dim| *dim > 0)
-                != Some(eagle_config.hidden_size as i64)
-            {
-                anyhow::bail!(
-                    "EAGLE-3 target hidden-state output '{}' shape {:?} does not end in configured hidden size {}",
-                    hidden_output.name,
-                    hidden_output.shape,
-                    eagle_config.hidden_size
-                );
-            }
-        }
-        let head_session = Arc::new(
-            Session::new(
-                environment,
-                &eagle_config.head_model,
-                session_options.clone(),
-            )
-            .map_err(|error| anyhow::anyhow!("Failed to load EAGLE-3 head: {error}"))?,
-        );
-        let head_signature =
-            nxrt_mobius::proposal::eagle3::Eagle3HeadSignature::detect(head_session.as_ref())
-                .map_err(|error| anyhow::anyhow!("Failed to inspect EAGLE-3 head: {error}"))?
-                .context("configured EAGLE-3 head model does not expose EAGLE-3 head I/O")?;
-        if head_signature.hidden_size != eagle_config.hidden_size {
-            anyhow::bail!(
-                "EAGLE-3 head hidden size {} does not match configured target hidden size {}",
-                head_signature.hidden_size,
-                eagle_config.hidden_size
-            );
-        }
-        if Some(head_signature.activation_dtype) != target_activation_dtype {
-            anyhow::bail!(
-                "chained proposer activation dtype {:?} does not match target context dtype {:?}",
-                head_signature.activation_dtype,
-                target_activation_dtype
-            );
-        }
-        let expected_fused=eagle_config.hidden_size.checked_mul(eagle_config.target_hidden_outputs.len()).context("EAGLE configured feature count/hidden width overflows; reduce the declared input geometry")?;
-        if head_signature.fused_hidden_size != expected_fused {
-            anyhow::bail!(
-                "EAGLE-3 head fused hidden size {} does not match the declared target feature inventory totaling {}",
-                head_signature.fused_hidden_size,
-                expected_fused
-            );
-        }
-        if head_signature.draft_vocab_size > eagle_config.vocab_size {
-            anyhow::bail!(
-                "EAGLE-3 draft vocabulary {} exceeds target embedding vocabulary {}",
-                head_signature.draft_vocab_size,
-                eagle_config.vocab_size
-            );
-        }
-        let embedding = F32WeightAllocator::standalone().read_matrix(
-            &eagle_config.embedding_weights,
-            eagle_config.vocab_size,
-            eagle_config.hidden_size,
-        )?;
-        let token_map = eagle_config
-            .token_map
-            .as_ref()
-            .map(|path| {
-                let bytes = std::fs::read(path).with_context(|| {
-                    format!("Failed to read proposer vocabulary map '{}'", path.display())
-                })?;
-                if bytes.len() % std::mem::size_of::<i64>() != 0 {
-                    anyhow::bail!(
-                        "proposer vocabulary map '{}' has byte length {}, which is not divisible by 8",
-                        path.display(),
-                        bytes.len()
-                    );
-                }
-                bytes
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|bytes| {
-                        let token = i64::from_le_bytes(*bytes);
-                        TokenId::try_from(token).with_context(|| {
-                            format!("mapped proposer token id {token} is outside the target range")
-                        })
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()
-            })
-            .transpose()?;
-        if token_map
-            .as_ref()
-            .is_some_and(|map| map.len() < head_signature.draft_vocab_size)
-        {
-            anyhow::bail!("proposer vocabulary map has fewer entries than the draft vocabulary");
-        }
-        Some(Eagle3Model {
-            config: eagle_config.clone(),
-            session: head_session,
-            embedder: LinearEmbedder::from_weights(
-                embedding,
-                eagle_config.vocab_size,
-                eagle_config.hidden_size,
-            )
-            .map_err(|error| anyhow::anyhow!("Invalid EAGLE-3 embedding weights: {error}"))?,
-            token_map,
-            hidden_outputs: eagle_config.target_hidden_outputs.clone(),
-            kv_mode: eagle_config.kv_mode,
-            num_speculative_tokens: eagle_config.num_speculative_tokens,
-        })
-    } else {
-        None
-    };
-    Ok(eagle3)
 }
 
 #[cfg(test)]

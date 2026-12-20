@@ -237,23 +237,14 @@ mod tests {
     #[test]
     fn native_slot_optional_files_do_not_reject_unrelated_workflows() -> anyhow::Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
-        for (fixture, backend) in [
-            ("tiny-llm", EngineDecodeBackend::Ort),
-            (
-                "onnx_genai_workflows/reranking",
-                EngineDecodeBackend::Native,
-            ),
-        ] {
-            let e = Engine::from_dir(
-                &root.join(fixture),
-                EngineConfig {
-                    decode_backend: backend,
-                    native_state_files: crate::NativeStateFilePolicy::WhenSupported,
-                    ..Default::default()
-                },
-            )?;
-            assert!(e.native_slot_state().is_none());
-        }
+        let e = Engine::from_dir(
+            &root.join("onnx_genai_workflows/reranking"),
+            EngineConfig {
+                native_state_files: crate::NativeStateFilePolicy::WhenSupported,
+                ..Default::default()
+            },
+        )?;
+        assert!(e.native_slot_state().is_none());
         Ok(())
     }
     #[test]

@@ -98,10 +98,6 @@ impl DecodeBackend for NativeDecodeSession {
         }
         Ok(token)
     }
-
-    fn supports_argmax(&self) -> bool {
-        true
-    }
 }
 
 impl NativeDecodeSession {

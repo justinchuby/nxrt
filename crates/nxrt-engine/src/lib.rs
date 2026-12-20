@@ -89,6 +89,7 @@ mod response_constraint;
 pub mod response_template;
 pub mod runtime_trace;
 pub mod sampling;
+#[cfg(test)]
 pub(crate) mod session;
 pub mod speculative;
 mod task_inputs;

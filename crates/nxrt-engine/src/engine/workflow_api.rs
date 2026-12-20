@@ -447,7 +447,7 @@ impl Engine {
         if prompt_only && self.holds_decode_core() {
             let tool_call_policy = request.tool_call_policy.clone();
             return match request.session_id.as_deref().and_then(|id| id.parse().ok()) {
-                Some(session) if self.sessions.contains_key(&session) => self
+                Some(session) if self.native_sessions.contains_key(&session) => self
                     .generate_in_session_with_tool_policy_callbacks(
                         session,
                         request.request,
@@ -949,7 +949,7 @@ mod tests {
     fn every_engine_execution_family_consumes_the_canonical_admission() -> anyhow::Result<()> {
         let mut engine = refused_engine()?;
         let before_runs = engine.workflow_performance_diagnostic().runs;
-        let before_sessions = engine.sessions.len();
+        let before_sessions = engine.native_sessions.len();
         let before_outputs = engine.workflow.output_publication_state_for_test();
         let mut admitted = false;
         let mut published = false;
@@ -1017,7 +1017,7 @@ mod tests {
             "refusal must precede scheduler admission callback"
         );
         assert!(!published, "refusal must precede output callback");
-        assert_eq!(engine.sessions.len(), before_sessions);
+        assert_eq!(engine.native_sessions.len(), before_sessions);
         assert_eq!(engine.workflow_performance_diagnostic().runs, before_runs);
         assert_eq!(
             engine.workflow.output_publication_state_for_test(),

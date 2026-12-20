@@ -275,3 +275,15 @@ is inferred. An indexed update alone grants no right to alias memory.
 The independent ORT test arm checks cold greedy sequences, top-eight scores
 and Native MTP against target-only generation. These comparisons use raw
 sessions and do not share the production decoding loop.
+
+### Decoder ownership
+
+Each Native decoder retains one private default cache for unnamed calls.
+Named sessions own separate logical cursors. A fork uses a complete committed
+boundary. Save a checkpoint before advancing if a dormant session may need
+to return to an earlier position. Checkpoint restore preserves sibling
+sessions, and speculative participants travel with the target.
+
+Run paged eviction, failed KV publication and missing-logits comparisons
+against raw reference sessions in the Engine unit tests. Those tests own
+their graph inputs and page tables. They cannot select a product decoder.

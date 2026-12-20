@@ -3297,10 +3297,6 @@ onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),component_name:"mtp_he
                 ..Default::default()
             },
         )?;
-        anyhow::ensure!(
-            engine._environment.is_none(),
-            "Native MTP created an ORT environment"
-        );
         let request = crate::GenerateRequest {
             prompt: crate::GeneratePrompt::TokenIds(vec![2, 5]),
             options: crate::GenerateOptions {

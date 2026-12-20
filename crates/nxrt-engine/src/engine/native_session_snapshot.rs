@@ -185,7 +185,7 @@ impl Engine {
         {
             self.require_active_cuda_checkpoint_owner(session)?;
             anyhow::ensure!(
-                self.native_proposer.is_none() && self.draft.is_none() && self.eagle3.is_none(),
+                self.native_proposer.is_none(),
                 "cannot checkpoint CUDA session {session} with separately owned proposer state; disable the proposer or use a supported host checkpoint"
             );
             let logical = self
@@ -668,10 +668,6 @@ impl Engine {
     }
 
     pub(super) fn require_native_file_participants(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.draft.is_none() && self.eagle3.is_none(),
-            "Native complete portable files require independently owned Native proposer codecs; reload the auxiliary graph through its Native participant instead of an ORT Draft/Eagle session"
-        );
         super::native_proposer_state::NativeProposerState::require_portable_supported(
             self.native_proposer.as_ref(),
         )

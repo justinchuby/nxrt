@@ -455,6 +455,7 @@ pub(crate) fn ir_dtype_name(dtype: nxrt_ir::DataType) -> &'static str {
 }
 
 /// Preserve explicit ORT graph settings and warn about known-unsafe opt-ins.
+#[cfg(test)]
 pub(crate) fn configure_ort_cuda_graph(
     options: &mut SessionOptions,
     model_path: &Path,
@@ -481,6 +482,7 @@ pub(crate) fn configure_ort_cuda_graph(
 /// Returns `true` whenever the model cannot be inspected. CUDA graph capture is
 /// an optional optimization, so uncertain models conservatively skip it rather
 /// than risking ORT's pathological uncaptured per-Run path.
+#[cfg(test)]
 pub(crate) fn model_has_control_flow_nodes(
     model_path: &Path,
     limits: &nxrt_loader::OnnxLoadLimits,
@@ -490,6 +492,7 @@ pub(crate) fn model_has_control_flow_nodes(
 
 /// Control-flow op names that block CUDA graph capture, in the default ONNX
 /// domain (`""`/`ai.onnx`).
+#[cfg(test)]
 const CONTROL_FLOW_OPS: [&str; 3] = ["If", "Loop", "Scan"];
 
 /// A deliberately minimal view of an ONNX `ModelProto` carrying only the fields
@@ -579,6 +582,7 @@ struct ScanStringEntryProto {
 /// path. An earlier revision gave up on any file over 512 MB and conservatively
 /// reported "has control flow", which wrongly disabled CUDA graph capture for
 /// large inline-weight models (a ~20% decode-throughput loss).
+#[cfg(test)]
 pub(crate) fn scan_top_level_control_flow(
     model_path: &Path,
     limits: &nxrt_loader::OnnxLoadLimits,

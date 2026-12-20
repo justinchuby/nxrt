@@ -175,8 +175,8 @@ pub fn package_execution_error(error: &anyhow::Error) -> Option<PackageExecution
 /// What a session already holds in front of the next turn's prompt.
 ///
 /// `attended` contributes to context admission and usage. `reprefilled`
-/// contributes to work metrics. They differ for an ORT decode core, whose
-/// retained sequence is attended from KV without being recomputed.
+/// contributes to work metrics. A retained KV prefix can be attended without
+/// recomputing the corresponding prompt rows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SessionPrefillCarry {
     /// Tokens the model holds in front of this turn's prompt.

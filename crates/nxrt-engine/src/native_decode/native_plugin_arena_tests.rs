@@ -231,10 +231,6 @@ fn engine_mode(scoped: bool) -> anyhow::Result<()> {
         },
     )?;
     assert!(
-        engine._environment.is_none(),
-        "Native Engine must not create ORT"
-    );
-    assert!(
         engine.native_session.is_some(),
         "use the actual decoder loader"
     );
