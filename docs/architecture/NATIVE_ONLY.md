@@ -318,3 +318,12 @@ Python and both C surfaces. The check covers default, minimal and CUDA
 feature resolution. Run the CPU plugin against stock ORT independently
 to verify ABI compatibility. A dependency check cannot establish that
 an accelerator executes a graph correctly.
+
+### ABI-only builds
+
+Workspace users of `nxrt-ort-sys` disable default features. The reference
+adapter explicitly enables `reference-runtime`. Standalone tests of the
+bindings crate also enable it. Build shipping artifacts from the product
+packages without selecting the reference packages in the same Cargo
+invocation, since Cargo unifies dependency features across selected roots.
+The dependency check also rejects an enabled ORT loader in the raw bindings.

@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Raw C FFI bindings and dynamic library discovery (`OrtSearchEnv`) for the ONNX Runtime C API.
+- Generate raw ABI declarations for plugin hosts. Keep runtime discovery and loading behind reference-runtime. Only the ORT adapter enables it in workspace dependencies.
 
 ## Does not own
 - Safe Rust session/GenAI wrappers (those live in `nxrt-ort` and `nxrt-ep-api`).
