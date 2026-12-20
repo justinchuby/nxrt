@@ -728,6 +728,39 @@ impl AudioFfnMod {
     }
 }
 
+fn axis_length(op: &mut OpBuilder<'_>, x: &Value, axis: i64) -> Result<Value> {
+    op.onnx(
+        "Shape",
+        &[x.into()],
+        &[
+            ("start", Attribute::Int(axis)),
+            ("end", Attribute::Int(axis + 1)),
+        ],
+    )
+}
+
+fn pad_to_multiple(op: &mut OpBuilder<'_>, x: &Value, axis: i64, multiple: i64) -> Result<Value> {
+    // Floor Mod with a positive divisor yields zero for already aligned lengths.
+    let length = axis_length(op, x, axis)?;
+    let neg = op.unary("Neg", &length)?;
+    let right = op.onnx("Mod", &[(&neg).into(), Input::Ints(&[multiple])], &[])?;
+    let pads = op.onnx(
+        "Concat",
+        &[Input::Ints(&[0]), (&right).into()],
+        &[("axis", Attribute::Int(0))],
+    )?;
+    op.onnx(
+        "Pad",
+        &[
+            x.into(),
+            (&pads).into(),
+            Input::Missing,
+            Input::Ints(&[axis]),
+        ],
+        &[],
+    )
+}
+
 fn stack_audio_frames(
     op: &mut OpBuilder<'_>,
     x: Value,
@@ -738,36 +771,7 @@ fn stack_audio_frames(
         return Ok(x);
     }
     let k = stack_factor as i64;
-    let x_shape = op.shape(&x)?;
-    let t_1d = op.onnx(
-        "Slice",
-        &[
-            Input::Value(&x_shape),
-            Input::Ints(&[1]),
-            Input::Ints(&[2]),
-            Input::Ints(&[0]),
-        ],
-        &[],
-    )?;
-    // Right-pad time axis so T % k == 0: rem = T % k; pad = (k - rem) % k.
-    let rem = op.onnx("Mod", &[Input::Value(&t_1d), Input::Ints(&[k])], &[])?;
-    let k_const = op.constant(&nxrt_ir::TensorData::from_raw(
-        DataType::Int64,
-        vec![1],
-        k.to_le_bytes().to_vec(),
-    ))?;
-    let diff = op.sub(&k_const, &rem)?;
-    let pad_t = op.onnx("Mod", &[Input::Value(&diff), Input::Ints(&[k])], &[])?;
-    let pads = op.onnx(
-        "Concat",
-        &[
-            Input::Ints(&[0, 0, 0, 0]),
-            Input::Value(&pad_t),
-            Input::Ints(&[0]),
-        ],
-        &[("axis", Attribute::Int(0))],
-    )?;
-    let padded = op.onnx("Pad", &[Input::Value(&x), Input::Value(&pads)], &[])?;
+    let padded = pad_to_multiple(op, &x, 1, k)?;
     op.reshape_to(&padded, &[0, -1, k * hidden])
 }
 
@@ -918,34 +922,7 @@ impl AudioMmprojModel {
                     // `[n_chunks, 1, n_mel, chunk_size]` so each chunk convolves independently
                     // (matching Qwen3-Audio's 100-frame chunked Conv2D stem).
                     let cs_i64 = cs as i64;
-                    let inp_shape = op.shape(&input)?;
-                    let t_1d = op.onnx(
-                        "Slice",
-                        &[
-                            Input::Value(&inp_shape),
-                            Input::Ints(&[2]),
-                            Input::Ints(&[3]),
-                            Input::Ints(&[0]),
-                        ],
-                        &[],
-                    )?;
-                    let rem =
-                        op.onnx("Mod", &[Input::Value(&t_1d), Input::Ints(&[cs_i64])], &[])?;
-                    let cs_const = op.constant(&nxrt_ir::TensorData::from_raw(
-                        DataType::Int64,
-                        vec![1],
-                        cs_i64.to_le_bytes().to_vec(),
-                    ))?;
-                    let diff = op.sub(&cs_const, &rem)?;
-                    let pad_t =
-                        op.onnx("Mod", &[Input::Value(&diff), Input::Ints(&[cs_i64])], &[])?;
-                    let pads = op.onnx(
-                        "Concat",
-                        &[Input::Ints(&[0, 0, 0, 0, 0]), Input::Value(&pad_t)],
-                        &[("axis", Attribute::Int(0))],
-                    )?;
-                    let padded =
-                        op.onnx("Pad", &[Input::Value(&input), Input::Value(&pads)], &[])?;
+                    let padded = pad_to_multiple(op, &input, 2, cs_i64)?;
                     // [1, n_mel, n_chunks * cs] -> [1, n_mel, n_chunks, cs] -> [n_chunks, 1, n_mel, cs]
                     let chunked = op.reshape_to(&padded, &[1, d.n_mel as i64, -1, cs_i64])?;
                     op.transpose(&chunked, &[2, 0, 1, 3])?
@@ -1019,17 +996,7 @@ impl AudioMmprojModel {
             let pos_param = param(d, pos_key)?;
             x = graph.ops().with_scope("audio/pos_embd", |op| {
                 let pos = nn::read_parameter(op, &pos_param, DataType::Float32)?;
-                let xs = op.shape(&x)?;
-                let t_len = op.onnx(
-                    "Slice",
-                    &[
-                        Input::Value(&xs),
-                        Input::Ints(&[1]),
-                        Input::Ints(&[2]),
-                        Input::Ints(&[0]),
-                    ],
-                    &[],
-                )?;
+                let t_len = axis_length(op, &x, 1)?;
                 let pos_slice = if let Some(per_chunk) = chunk_out_len {
                     // Repeat `[0..per_chunk)` positions for each chunk via Gather(Range(0, T) % per_chunk).
                     let t_0d =
@@ -1068,17 +1035,7 @@ impl AudioMmprojModel {
         // Dynamic 1D RoPE tables when configured
         let rope_pair = if let Some(theta) = d.rope_theta {
             Some(graph.ops().with_scope("audio/rope", |op| {
-                let xs = op.shape(&x)?;
-                let t_1d = op.onnx(
-                    "Slice",
-                    &[
-                        Input::Value(&xs),
-                        Input::Ints(&[1]),
-                        Input::Ints(&[2]),
-                        Input::Ints(&[0]),
-                    ],
-                    &[],
-                )?;
+                let t_1d = axis_length(op, &x, 1)?;
                 let t_0d = op.onnx("Squeeze", &[Input::Value(&t_1d), Input::Ints(&[0])], &[])?;
                 let pos_i64 = op.onnx(
                     "Range",

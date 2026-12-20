@@ -1531,21 +1531,42 @@ fn emits_and_executes_native_opset29_ops_and_4d_gqa_attention() {
 }
 
 #[test]
-fn masked_select_only_expands_broadcast_inputs() {
-    for (xs, ms, expands, expected) in [
-        (vec![2], vec![2], 0, vec![1.]),
-        (vec![2, 2], vec![2], 1, vec![1., 3.]),
-        (vec![2, 1], vec![1, 2], 2, vec![1., 2.]),
+fn boolean_selection_flattens_only_full_masks_and_expands_only_for_broadcast() {
+    for (index, xs, ms, expands, expected) in [
+        (true, vec![2, 2], vec![2, 2], 0, vec![1., 4.]),
+        (true, vec![2, 2, 2], vec![2, 2], 0, vec![1., 2., 7., 8.]),
+        (true, vec![2, 2, 1, 2], vec![2, 2], 0, vec![1., 2., 7., 8.]),
+        (true, vec![2, 2], vec![2, 2], 0, vec![]),
+        (false, vec![2], vec![2], 0, vec![1.]),
+        (false, vec![2, 2], vec![2], 1, vec![1., 3.]),
+        (false, vec![2, 1], vec![1, 2], 2, vec![1., 2.]),
     ] {
         let tensor = |name: &str| json!({"as_tensor":{"name":name}});
+        let (target, mask_arg) = if index {
+            (
+                "torch.ops.aten.index.Tensor",
+                json!({"name":"indices","arg":{"as_optional_tensors":[tensor("mask")]},"kind":1}),
+            )
+        } else {
+            (
+                "torch.ops.aten.masked_select.default",
+                json!({"name":"mask","arg":tensor("mask"),"kind":1}),
+            )
+        };
+        let partial = index && xs.len() > ms.len();
+        let output = if partial {
+            [&[2][..], &xs[ms.len()..]].concat()
+        } else {
+            vec![expected.len() as i64]
+        };
         let ep = wrap_ep(
             json!({
                 "inputs":[tensor("x"),tensor("mask")], "outputs":[tensor("y")],
-                "nodes":[{"target":"torch.ops.aten.masked_select.default","inputs":[
+                "nodes":[{"target":target,"inputs":[
                     {"name":"self","arg":tensor("x"),"kind":1},
-                    {"name":"mask","arg":tensor("mask"),"kind":1}],
+                    mask_arg],
                     "outputs":[tensor("y")],"metadata":{},"name":"select"}],
-                "tensor_values":{"x":dense_meta(7,&xs),"mask":dense_meta(12,&ms),"y":dense_meta(7,&[expected.len() as i64])},
+                "tensor_values":{"x":dense_meta(7,&xs),"mask":dense_meta(12,&ms),"y":dense_meta(7,&output)},
                 "sym_int_values":{}, "sym_bool_values":{}
             }),
             json!({
@@ -1562,24 +1583,46 @@ fn masked_select_only_expands_broadcast_inputs() {
             nodes.values().filter(|n| n.op_type == "Expand").count(),
             expands
         );
-        assert!(
-            nodes
-                .values()
-                .any(|n| n.op_type == "Compress" && n.attr("axis").is_none())
-        );
-        if expands == 0 {
-            assert_eq!(nodes.len(), 1);
+        if partial {
+            assert_eq!(nodes.len(), 3);
+            assert!(nodes.values().any(|n| n.op_type == "Compress"
+                && matches!(n.attr("axis"), Some(nxrt_ir::Attribute::Int(0)))));
+        } else {
+            assert!(
+                nodes
+                    .values()
+                    .any(|n| n.op_type == "Compress" && n.attr("axis").is_none())
+            );
+            if index {
+                assert_eq!(nodes.len(), 2);
+            } else if expands == 0 {
+                assert_eq!(nodes.len(), 1);
+            }
         }
         let mut session = native_cpu_session(imported);
         let xs: Vec<_> = xs.iter().map(|&n| n as usize).collect();
-        let x = Tensor::from_f32(&xs, &[1., 2., 3., 4.][..xs.iter().product()]).unwrap();
+        let x = Tensor::from_f32(
+            &xs,
+            &[1., 2., 3., 4., 5., 6., 7., 8.][..xs.iter().product()],
+        )
+        .unwrap();
         let mask = Tensor::from_raw(
             DataType::Bool,
             ms.iter().map(|&n| n as usize).collect(),
-            &[1, 0],
+            if expected.is_empty() {
+                &[0; 4]
+            } else if index {
+                &[1, 0, 0, 1]
+            } else {
+                &[1, 0]
+            },
         )
         .unwrap();
         let outs = session.run(&[("x", &x), ("mask", &mask)]).unwrap();
+        assert_eq!(
+            outs[0].shape,
+            output.iter().map(|&d| d as usize).collect::<Vec<_>>()
+        );
         assert_eq!(outs[0].to_vec_f32(), expected);
     }
 }
