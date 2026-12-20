@@ -8,19 +8,21 @@ provider the selected backend will use.
 
 | Path | How to enable it | Who executes the graph? |
 | --- | --- | --- |
-| Native CUDA plugin | Build with `native-cuda`, install the CUDA-enabled `nxrt-ep-cuda-plugin` beside the executable, and select `--device cuda[:N]`. See the [plugin guide](architecture/EP_PLUGIN_ABI.md). | Strict CUDA plugin; unsupported requests fail without fallback. |
-| Built-in Native CUDA | Leave device selection automatic in a build with `native-cuda`. | nxrt's `nxrt-ep-cuda` when auto-detection selects NVIDIA. |
+| Native CUDA plugin | Build with `native-cuda`, install the CUDA-enabled `nxrt-ep-cuda` beside the executable, and select `--device cuda[:N]`. See the [plugin guide](architecture/EP_PLUGIN_ABI.md). | Strict CUDA plugin; unsupported requests fail without fallback. |
+| Automatic CUDA placement | Install the same plugin and leave device selection automatic in a build with `native-cuda`. | Engine probes the plugin and stages claimed partitions. |
 | ONNX Runtime CUDA reference | Use the separate `nxrt-bench` reference tools with `ort-cuda` and a GPU ONNX Runtime installation. | ONNX Runtime's CUDA execution provider. |
 
 The CLI and server wheels use Native CPU execution. Build the CLI with
-`native-cuda` to include the Native CUDA provider.
+`native-cuda` for CUDA discovery and device memory support. Build the plugin
+separately and place it beside the executable or set `NXRT_CUDA_EP_LIB` to
+its absolute path.
 
 ## Check what is running
 
-Use `cargo tree -p nxrt-cli --features native-cuda -i nxrt-ep-cuda` to check the
-built-in provider's dependency path. A dynamically loaded plugin does not appear
-there. At runtime, check the selected backend, device, and placement or fallback
-report. Ask for the same backend and precision when comparing two builds.
+Run `cargo tree -p nxrt-cli --features native-cuda --edges normal`. Neither
+`nxrt-ep-cuda` nor `nxrt-ep-amdgpu` should appear. Direct Rust dependencies
+on these providers are confined to kernel test fixtures. Check actual
+partition placement and the fallback report to verify device execution.
 
 ## Crate-specific features
 
@@ -41,17 +43,18 @@ example, build the standalone HTTP binary with
 `cargo build -p nxrt-server --features nxrt-engine/native-cuda,nxrt-engine/cuda-13000`.
 
 The HTTP metrics endpoint formats the engine's public provider snapshots.
-A scrape observes the built-in provider or the CUDA plugin already retained
+A scrape observes the CUDA plugin already retained
 by the EP API. It never loads a plugin. Missing telemetry omits that family
 of metrics. The existing `onnx_genai_cuda_weight_offload_*` names are preserved.
 
 ## Examples
 
 ```sh
-# Built-in CUDA EP, with native CPU and reference backends available.
+# Place the plugin beside the Native CLI.
+cargo build --locked --release -p nxrt-ep-cuda --lib
 cargo build --locked --release -p nxrt-cli --features native-cuda --bin nxrt
 
-# Native CPU with metrics, without the built-in nxrt CUDA EP.
+# Native CPU with metrics.
 cargo build --locked --release -p nxrt-cli --no-default-features \
   --features cuda-13000,nxrt-server/metrics --bin nxrt
 ```

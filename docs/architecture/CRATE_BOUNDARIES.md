@@ -203,7 +203,6 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-ep-cpu`](../../crates/nxrt-ep-cpu/Cargo.toml) | CPU execution provider for the ORT 2.0 runtime |
 | [`nxrt-ep-cpu-plugin`](../../crates/nxrt-ep-cpu-plugin/Cargo.toml) | CPU execution provider exported as an ORT plugin-EP cdylib |
 | [`nxrt-ep-cuda`](../../crates/nxrt-ep-cuda/Cargo.toml) | CUDA execution provider for the ONNX runtime using dynamically loaded NVIDIA libraries and NVRTC kernels |
-| [`nxrt-ep-cuda-plugin`](../../crates/nxrt-ep-cuda-plugin/Cargo.toml) | CUDA execution provider exported as an ORT plugin-EP cdylib |
 | [`nxrt-ep-ops`](../../crates/nxrt-ep-ops/Cargo.toml) | Shared private-operator contracts and portable implementations, including the host fallback for CUDA `CompressedSparseAttention` |
 | [`nxrt-ep-plugin`](../../crates/nxrt-ep-plugin/Cargo.toml) | Outbound adapter: projects any nxrt ExecutionProvider through the ORT plugin-EP C ABI so upstream ORT can load it as a real EP |
 | [`nxrt-executor`](../../crates/nxrt-executor/Cargo.toml) | Selected-provider graph build, live buffer and kernel ownership, dispatch, and control flow. Used by Session and by the CPU and Drift factories' native graph compiler |

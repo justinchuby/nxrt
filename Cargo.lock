@@ -2795,18 +2795,10 @@ dependencies = [
  "libloading 0.8.9",
  "nxrt-ep-api",
  "nxrt-ep-ops",
+ "nxrt-ep-plugin",
  "nxrt-ir",
  "prost",
  "tracing",
-]
-
-[[package]]
-name = "nxrt-ep-amdgpu-plugin"
-version = "0.1.0-dev.9"
-dependencies = [
- "nxrt-ep-amdgpu",
- "nxrt-ep-api",
- "nxrt-ep-plugin",
 ]
 
 [[package]]
@@ -2906,40 +2898,29 @@ dependencies = [
  "cudarc",
  "half",
  "libloading 0.8.9",
+ "nxrt-api",
  "nxrt-cuda-memory",
  "nxrt-cuda-version-guard",
  "nxrt-einsum-conformance",
  "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-ops",
+ "nxrt-ep-plugin",
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-memory-api",
  "nxrt-memory-governor",
  "nxrt-optimizer",
+ "nxrt-ort-testkit",
  "nxrt-paged-attention-conformance",
  "nxrt-quantization",
  "nxrt-shape-inference",
  "nxrt-tracer",
  "nxrt-virtual-memory",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "nxrt-ep-cuda-plugin"
-version = "0.1.0-dev.9"
-dependencies = [
- "libloading 0.8.9",
- "nxrt-api",
- "nxrt-cuda-memory",
- "nxrt-ep-api",
- "nxrt-ep-cuda",
- "nxrt-ep-plugin",
- "nxrt-ir",
- "nxrt-ort-testkit",
  "onnx-std",
  "prost",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

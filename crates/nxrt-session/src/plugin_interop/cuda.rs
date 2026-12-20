@@ -1,10 +1,9 @@
 //! Dynamic discovery and process-level search-root registry for the first-party
-//! CUDA plugin execution provider (`libnxrt_ep_cuda_plugin.so` /
-//! `nxrt_ep_cuda_plugin.dll`).
+//! CUDA plugin execution provider (`libnxrt_ep_cuda.so` /
+//! `nxrt_ep_cuda.dll`).
 //!
 //! Host crates (`nxrt-session`, `nxrt-engine`, `nxrt-python`)
-//! use this module to locate and load `nxrt-ep-cuda-plugin` at runtime
-//! instead of statically linking `nxrt-ep-cuda`.
+//! use this module to locate and load `nxrt-ep-cuda` at runtime.
 
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
@@ -43,15 +42,15 @@ fn release_status(status: ort::OrtStatusPtr) {
 /// Explicit path override pointing directly to the CUDA plugin `cdylib`.
 pub const CUDA_EP_LIB_ENV: &str = "NXRT_CUDA_EP_LIB";
 
-/// Platform shared-library filename for `nxrt-ep-cuda-plugin`.
+/// Platform shared-library filename for `nxrt-ep-cuda`.
 #[must_use]
 pub const fn cuda_plugin_filename() -> &'static str {
     if cfg!(windows) {
-        "nxrt_ep_cuda_plugin.dll"
+        "nxrt_ep_cuda.dll"
     } else if cfg!(target_os = "macos") {
-        "libnxrt_ep_cuda_plugin.dylib"
+        "libnxrt_ep_cuda.dylib"
     } else {
-        "libnxrt_ep_cuda_plugin.so"
+        "libnxrt_ep_cuda.so"
     }
 }
 
@@ -61,7 +60,7 @@ fn search_roots_store() -> &'static Mutex<Vec<PathBuf>> {
 }
 
 /// Register ordered root directories (for example Python wheel `site-packages`
-/// roots) to search when discovering `nxrt-ep-cuda-plugin` and forwarding
+/// roots) to search when discovering `nxrt-ep-cuda` and forwarding
 /// `nxrt.pre_factory.cuda.wheel_search_paths` to the plugin.
 pub fn set_cuda_plugin_search_paths(paths: impl IntoIterator<Item = PathBuf>) {
     let mut guard = search_roots_store()
@@ -83,7 +82,7 @@ pub fn cuda_plugin_search_paths() -> Vec<PathBuf> {
 }
 
 /// Encode the canonical pre-factory configuration key/value pairs for
-/// `nxrt-ep-cuda-plugin` (`cuda.wheel_search_paths`,
+/// `nxrt-ep-cuda` (`cuda.wheel_search_paths`,
 /// `cuda.device_ordinal`, and `cuda.offload.*`).
 ///
 /// Fails closed if any registered wheel search root cannot be encoded into a
@@ -207,7 +206,7 @@ fn discover_cuda_plugin_library_with(
             path: explicit.clone(),
             reason: format!(
                 "{CUDA_EP_LIB_ENV} points to '{}', which does not exist or is not a file; \
-                 build `nxrt-ep-cuda-plugin --features cuda` or point {CUDA_EP_LIB_ENV} to a valid {filename}",
+                 build `nxrt-ep-cuda --features cuda` or point {CUDA_EP_LIB_ENV} to a valid {filename}",
                 explicit.display()
             ),
         });
@@ -254,7 +253,7 @@ fn discover_cuda_plugin_library_with(
         path: PathBuf::from(filename),
         reason: format!(
             "could not locate CUDA EP plugin '{filename}' (checked: {attempted}); \
-             build `cargo build --release -p nxrt-ep-cuda-plugin --features cuda`, \
+             build `cargo build --release -p nxrt-ep-cuda --features cuda`, \
              install the `nxrt-ep-cuda` wheel, or set {CUDA_EP_LIB_ENV} to its full path"
         ),
     })
@@ -622,7 +621,7 @@ impl CudaPluginFactoryHandle {
                 .ok_or_else(|| EpError::EpLoadFailed {
                     path: path.clone(),
                     reason: "CUDA plugin does not advertise CAP_CREATE_CONFIGURED_FACTORY_V1; \
-                         rebuild nxrt-ep-cuda-plugin against current nxrt-ep-api"
+                         rebuild nxrt-ep-cuda against current nxrt-ep-api"
                         .into(),
                 })?;
         let query_runtime =
@@ -632,7 +631,7 @@ impl CudaPluginFactoryHandle {
                 .ok_or_else(|| EpError::EpLoadFailed {
                     path: path.clone(),
                     reason: "CUDA plugin does not advertise CAP_DEVICE_RUNTIME_V1; \
-                             rebuild nxrt-ep-cuda-plugin with --features cuda"
+                             rebuild nxrt-ep-cuda with --features cuda"
                         .into(),
                 })?;
 

@@ -1,6 +1,9 @@
 use super::*;
 use std::path::PathBuf;
 
+#[cfg(all(feature = "native-cuda", any(test, feature = "gpu-tests")))]
+type CudaKernelFactory = fn(u32) -> nxrt_ep_api::Result<Arc<dyn nxrt_ep_api::ExecutionProvider>>;
+
 static NATIVE_CUDA_PROVIDER_CONSTRUCTION_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 
 fn with_declared_state_extents(
@@ -621,15 +624,14 @@ impl NativeDecodeSession {
             let policy = options
                 .cuda_offload_policy
                 .unwrap_or_else(cuda_offload_policy_from_env);
-            let ep = nxrt_ep_cuda::CudaExecutionProvider::
-                initialized_with_offload_policy_governor_and_manager(
-                    index.unwrap_or(0),
-                    policy,
-                    options.cuda_memory_governor,
-                    options.process_memory_manager,
-                )
-                .context("initialize native CUDA execution provider")?;
-            builder = builder.execution_provider(Arc::new(ep));
+            let ep = nxrt_session::load_cuda_plugin_provider(
+                index.unwrap_or(0),
+                Some(policy),
+                Some(options.cuda_memory_governor),
+                Arc::clone(&cpu),
+            )
+            .context("initialize governed CUDA plugin for decoder partitions")?;
+            builder = builder.execution_provider(ep);
         }
         let mut shared_state_allocator = None;
         let mut plugin_ep: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>> = None;
@@ -887,7 +889,13 @@ impl NativeDecodeSession {
         options: NativeDecodeCudaOptions,
         io: Option<&DecoderAbi>,
     ) -> anyhow::Result<Self> {
-        Self::load_with_cuda_options_and_io(path, device, options, io, None, None, None)
+        Self::load_with_cuda_options_and_io(
+            path,
+            device,
+            options,
+            io,
+            Some(super::tests::create_cuda_kernel_fixture),
+        )
     }
 
     fn load_requested_device(
@@ -963,13 +971,23 @@ impl NativeDecodeSession {
             decoder.configure_resident_plan(&provider, io, false, false)?;
             return Ok(decoder);
         }
-        Self::load_with_cuda_options_and_io(path, device, options, io, None, None, None)
+        Self::load_with_cuda_options_and_io(
+            path,
+            device,
+            options,
+            io,
+            #[cfg(all(feature = "native-cuda", any(test, feature = "gpu-tests")))]
+            None,
+        )
     }
 
-    /// Construct the concrete built-in provider for CUDA kernel regression fixtures.
+    /// Exercise device-local KV and graph capture with a test-supplied kernel
+    /// provider. Staged plugin sessions expose host bindings and cannot provide
+    /// the raw device pointers these tests inspect.
     #[cfg(all(feature = "native-cuda", any(test, feature = "gpu-tests")))]
     #[doc(hidden)]
-    pub fn load_builtin_cuda_fixture(
+    pub fn load_cuda_kernel_fixture(
+        create: CudaKernelFactory,
         path: impl AsRef<Path>,
         options: NativeDecodeCudaOptions,
     ) -> anyhow::Result<Self> {
@@ -990,9 +1008,7 @@ impl NativeDecodeSession {
             NativeDecodeDevice::Cuda { index: Some(0) },
             options,
             io,
-            None,
-            None,
-            None,
+            Some(create),
         )
     }
 
@@ -1001,31 +1017,10 @@ impl NativeDecodeSession {
         device: NativeDecodeDevice,
         options: NativeDecodeCudaOptions,
         io: Option<&DecoderAbi>,
-        #[cfg(feature = "native-cuda")] cuda_governor: Option<
-            Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
-        >,
-        #[cfg(not(feature = "native-cuda"))] _cuda_governor: Option<()>,
-        #[cfg(feature = "native-cuda")] cuda_manager: Option<
-            nxrt_memory_governor::ProcessMemoryManager,
-        >,
-        #[cfg(not(feature = "native-cuda"))] _cuda_manager: Option<()>,
-        #[cfg(feature = "native-cuda")] cuda_offload_policy: Option<
-            nxrt_ep_api::offload::DeviceOffloadPolicy,
-        >,
-        #[cfg(not(feature = "native-cuda"))] _cuda_offload_policy: Option<()>,
+        #[cfg(all(feature = "native-cuda", any(test, feature = "gpu-tests")))]
+        kernel_fixture: Option<CudaKernelFactory>,
     ) -> anyhow::Result<Self> {
         device.require_retained_state_support()?;
-        #[cfg(feature = "native-cuda")]
-        let mut options = options;
-        // Issue #716: the managed no-spill authority path installs the VMM arena
-        // and physical granule pool, so weight page-ins run on reserved-once
-        // stable virtual addresses. Record that here — where the effective
-        // offload policy is known — so the decode session can keep whole-step
-        // CUDA graph capture ON while offload is active.
-        #[cfg(feature = "native-cuda")]
-        if let Some(policy) = cuda_offload_policy {
-            options.weight_offload_stable_va = Some(policy.enabled && policy.managed_no_spill);
-        }
         let requested_cuda = matches!(&device, NativeDecodeDevice::Cuda { .. });
         if requested_cuda {
             NATIVE_CUDA_PROVIDER_CONSTRUCTION_ATTEMPTS.fetch_add(1, AtomicOrdering::Relaxed);
@@ -1075,28 +1070,9 @@ impl NativeDecodeSession {
         // A Plugin installs an envelope only after all its explicit native
         // arenas are prepared below; None retains its unscoped execution path.
 
-        #[cfg(feature = "native-cuda")]
-        if let NativeDecodeDevice::Cuda { index } = &device {
-            let policy = cuda_offload_policy.unwrap_or_else(cuda_offload_policy_from_env);
-            let ordinal = index.unwrap_or(0);
-            let ep = match (cuda_governor, cuda_manager) {
-                (Some(governor), Some(manager)) => nxrt_ep_cuda::CudaExecutionProvider::
-                    initialized_with_offload_policy_governor_and_manager(
-                        ordinal,
-                        policy,
-                        governor,
-                        manager,
-                    ),
-                (Some(governor), None) => nxrt_ep_cuda::CudaExecutionProvider::
-                    initialized_with_offload_policy_and_governor(
-                        ordinal,
-                        policy,
-                        governor,
-                    ),
-                (None, _) => nxrt_ep_cuda::CudaExecutionProvider::initialized(ordinal),
-            }
-            .context("initialize governed native CUDA execution provider")?;
-            builder = builder.execution_provider(Arc::new(ep));
+        #[cfg(all(feature = "native-cuda", any(test, feature = "gpu-tests")))]
+        if let (NativeDecodeDevice::Cuda { index }, Some(create)) = (&device, kernel_fixture) {
+            builder = builder.execution_provider(create(index.unwrap_or(0))?);
         }
         let mut plugin_ep: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>> = None;
         let mut shared_state_allocator = None;

@@ -128,7 +128,7 @@ Overridable inputs are not owned constants. The stock ORT path keeps its
 existing initializer routing.
 
 On a CUDA runner, build the producer separately with
-`cargo build -p nxrt-ep-cuda-plugin --features cuda`. Set
+`cargo build -p nxrt-ep-cuda --features cuda`. Set
 `NXRT_CUDA_PLUGIN_PATH` to the resulting library and run
 `cargo test -p nxrt-session --test trusted_cuda_plugin governed_cuda_plugin_denies_then_runs_with_host_funding -- --ignored`.
 
@@ -202,7 +202,7 @@ The **outbound** direction (upstream ORT loads our EPs as plugins) is the gap.
 |-------|-------------|---------|
 | `nxrt-ep-plugin` | `["lib"]` | Shared adapter: owns 100% of the `unsafe` FFI that projects any `ExecutionProvider` out through the ORT plugin-EP C ABI. Pure Rust library; no `cdylib`. |
 | `nxrt-ep-cpu-plugin` | `["cdylib", "lib"]` | Thin shim: instantiates `CpuExecutionProvider`, calls the adapter, and exports `CreateEpFactories` / `ReleaseEpFactory`. |
-| `nxrt-ep-cuda-plugin` | `["cdylib", "lib"]` | Same pattern for `CudaExecutionProvider`. |
+| `nxrt-ep-cuda` | `["cdylib", "rlib"]` | CUDA kernels and ABI exports in one crate. The rlib supports direct tests. |
 
 ### Dependency graph
 
@@ -213,9 +213,9 @@ nxrt-ep-cpu-plugin (cdylib)
         └── nxrt-ort-sys (vendored ORT C types)
   └── nxrt-ep-cpu (the real EP)
 
-nxrt-ep-cuda-plugin (cdylib)
+nxrt-ep-cuda (cdylib)
   └── nxrt-ep-plugin (adapter, lib)
-  └── nxrt-ep-cuda (the real EP)
+  └── src/plugin.rs (ABI exports) and src/provider (CUDA implementation)
 ```
 
 ### Why one shared adapter crate

@@ -314,14 +314,19 @@ fn explicit_cuda_missing_plugin_never_falls_back() -> Result<(), Box<dyn std::er
         );
         return Ok(());
     }
-    let result = InferenceSession::builder()
-        .model_graph(relu_graph(2), Default::default())
-        .device(explicit_cuda_preference())
-        .build();
-    let Err(error) = result else {
-        panic!("explicit CUDA accepted a missing plugin");
-    };
-    assert!(error.to_string().contains("missing-cuda-plugin"), "{error}");
+    for preference in [
+        explicit_cuda_preference(),
+        nxrt_session::DevicePreference::Gpu { index: Some(0) },
+    ] {
+        let result = InferenceSession::builder()
+            .model_graph(relu_graph(2), Default::default())
+            .device(preference)
+            .build();
+        let Err(error) = result else {
+            panic!("CUDA selection accepted a missing plugin");
+        };
+        assert!(error.to_string().contains("missing-cuda-plugin"), "{error}");
+    }
     let mut automatic = InferenceSession::builder()
         .model_graph(relu_graph(2), Default::default())
         .build()?;
@@ -364,7 +369,16 @@ fn explicit_cuda_device_preferences_use_the_configured_plugin()
         .model_graph(relu_graph(2), Default::default())
         .device(nxrt_session::DevicePreference::Gpu { index: Some(0) })
         .build()?;
-    assert_eq!(preferred.device_id(), nxrt_ir::DeviceId::cuda(0));
+    assert!(preferred.execution_provider_fallback_report().is_none());
+    let partition = preferred
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .unwrap()
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("generic GPU selection must load a Device plugin partition");
+    assert_eq!(partition.kernel().registered_device_ordinal(), Some(0));
     assert_eq!(preferred.run(&[("x", &x)])?[0].to_vec_f32(), [0., 3.]);
     Ok(())
 }

@@ -254,7 +254,7 @@ class ActiveResult(LibtestResult):
 
 BASE_CONFIG = FeatureConfig("without-gpu-tests", "cuda")
 GPU_CONFIG = FeatureConfig("with-gpu-tests", "cuda,gpu-tests")
-CUDA_PLUGIN_PACKAGE = "nxrt-ep-cuda-plugin"
+CUDA_PLUGIN_PACKAGE = "nxrt-ep-cuda"
 CUDA_PLUGIN_TARGET = "cuda_unique_ort_e2e"
 CUDA_PLUGIN_FEATURES = "cuda"
 CUDA_CANARY_FEATURES = "cuda,cuda-13000"

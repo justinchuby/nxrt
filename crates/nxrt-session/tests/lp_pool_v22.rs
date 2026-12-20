@@ -116,7 +116,7 @@ fn check_cases(device: DevicePreference, expected_device: DeviceId) {
             let label = format!("{} at opset {opset} on {expected_device:?}", case.name);
             let mut session = InferenceSession::builder()
                 .model_bytes(model(case, opset))
-                .device(device.clone())
+                .kernel_device(device.clone())
                 .option("optimization", "none")
                 .build()
                 .unwrap_or_else(|err| panic!("{label}: {err}"));
@@ -198,3 +198,7 @@ fn lp_pool_v18_cpu_rejects_bf16() {
 fn lp_pool_v22_cuda_matches_onnx_reference_without_fallback() {
     check_cases(DevicePreference::Gpu { index: Some(0) }, DeviceId::cuda(0));
 }
+
+#[path = "support/kernel_device.rs"]
+mod kernel_device;
+use kernel_device::KernelFixture;

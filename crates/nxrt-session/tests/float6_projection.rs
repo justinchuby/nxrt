@@ -108,7 +108,7 @@ fn check_projection<const K: usize, const N: usize>(device: DevicePreference, cu
         };
         let mut session = InferenceSession::builder()
             .model_bytes(model.encode_to_vec())
-            .device(device.clone())
+            .kernel_device(device.clone())
             .keyed_weight_file(KeyedWeightFile::safetensors(&path))
             .build()
             .unwrap();
@@ -175,3 +175,7 @@ fn float6_safetensors_projection_cuda() {
     check_projection::<1024, 2048>(device.clone(), true);
     check_projection::<14, 132>(device, true);
 }
+
+#[path = "support/kernel_device.rs"]
+mod kernel_device;
+use kernel_device::KernelFixture;

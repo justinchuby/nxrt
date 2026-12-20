@@ -70,7 +70,7 @@ fn check_cases(device: DevicePreference, expected_device: DeviceId) {
         let label = format!("{} v22 BF16 p={:?} on {expected_device:?}", case.op, case.p);
         let mut session = InferenceSession::builder()
             .model_bytes(model(case))
-            .device(device.clone())
+            .kernel_device(device.clone())
             .option("optimization", "none")
             .build()
             .unwrap_or_else(|err| panic!("{label}: could not build session: {err}"));
@@ -109,3 +109,7 @@ fn global_pool_v22_bf16_cpu() {
 fn global_pool_v22_bf16_cuda_without_fallback() {
     check_cases(DevicePreference::Gpu { index: Some(0) }, DeviceId::cuda(0));
 }
+
+#[path = "support/kernel_device.rs"]
+mod kernel_device;
+use kernel_device::KernelFixture;

@@ -77,7 +77,7 @@ fn run_golden(opset: u64, dtype: DataType, device: DevicePreference, expected_de
     let label = format!("InstanceNormalization-{opset} {dtype:?} on {expected_device:?}");
     let mut session = InferenceSession::builder()
         .model_bytes(model(opset, dtype))
-        .device(device)
+        .kernel_device(device)
         .option("optimization", "none")
         .build()
         .unwrap_or_else(|error| panic!("{label}: could not build session: {error}"));
@@ -158,3 +158,7 @@ fn instance_normalization_v22_bf16_strict_cuda_golden() {
         DeviceId::cuda(0),
     );
 }
+
+#[path = "support/kernel_device.rs"]
+mod kernel_device;
+use kernel_device::KernelFixture;

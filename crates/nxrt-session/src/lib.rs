@@ -1107,8 +1107,8 @@ impl SessionBuilder {
     ///
     /// For an explicitly trusted Device plugin (including CUDA), bind a
     /// [`plugin_interop::StrictDevicePluginSpec`] to a CPU staging provider
-    /// using [`PluginExecutionProvider::new`]. This bypasses built-in CUDA
-    /// construction; an exclusive plugin's load or claim failure does not
+    /// using [`PluginExecutionProvider::new`]. An exclusive plugin's load or
+    /// claim failure does not
     /// select another provider. The session still exposes host-staged inputs
     /// and outputs, not resident allocations on the plugin's execution device.
     pub fn execution_provider(
@@ -1834,7 +1834,7 @@ fn select_execution_provider(
             device_type: DeviceType::Cpu,
             index: 0,
         } => session_build::auto_detect_cpu_ep(),
-        DevicePreference::Gpu { index } => preferred_gpu_execution_provider(index.unwrap_or(0)),
+        DevicePreference::Gpu { index } => cuda_execution_provider(index.unwrap_or(0)),
         DevicePreference::Explicit {
             device_type: DeviceType::Cuda,
             index,
@@ -1886,7 +1886,7 @@ fn amdgpu_plugin_provider(
     Ok(std::sync::Arc::new(provider))
 }
 
-/// Dynamically discover and wrap `nxrt-ep-cuda-plugin` as an
+/// Dynamically discover and wrap `nxrt-ep-cuda` as an
 /// [`nxrt_ep_api::ExecutionProvider`] without statically linking
 /// `nxrt-ep-cuda`.
 ///
@@ -1940,24 +1940,6 @@ pub fn load_cuda_plugin_provider(
     }?;
     let provider = PluginExecutionProvider::new(spec, cpu)?;
     Ok(std::sync::Arc::new(provider))
-}
-
-#[cfg(feature = "cuda")]
-fn preferred_gpu_execution_provider(
-    index: u32,
-) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
-    Ok(std::sync::Arc::new(
-        nxrt_ep_cuda::CudaExecutionProvider::initialized(index)?,
-    ))
-}
-
-#[cfg(not(feature = "cuda"))]
-fn preferred_gpu_execution_provider(
-    index: u32,
-) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
-    Err(SessionError::ExecutionProviderUnavailable(format!(
-        "CUDA:{index} requested, but nxrt-session was built without the `cuda` feature"
-    )))
 }
 
 #[cfg(feature = "cuda")]

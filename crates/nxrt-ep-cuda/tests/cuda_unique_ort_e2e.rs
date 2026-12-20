@@ -137,7 +137,7 @@ unsafe fn session_with_fallback(
 ) -> Option<Session> {
     let process = nxrt_ort_testkit::ort_test_process().ok()?;
     let plugin_path =
-        nxrt_ort_testkit::find_plugin_cdylib_with_features("nxrt-ep-cuda-plugin", &["cuda"])?;
+        nxrt_ort_testkit::find_plugin_cdylib_with_features("nxrt-ep-cuda", &["cuda"])?;
     let plugin = unsafe { libloading::Library::new(&plugin_path) }.ok()?;
     let reset_compiled: libloading::Symbol<'_, unsafe extern "C" fn()> =
         unsafe { plugin.get(b"nxrt_ep_reset_compiled_node_count") }.ok()?;
@@ -737,7 +737,7 @@ fn i64s(bytes: &[u8]) -> Vec<i64> {
 fn cuda_unique_is_claimed_and_materialized_through_real_ort_plugin() {
     let _lock = lock_ort();
     let Some(plugin_path) =
-        nxrt_ort_testkit::find_plugin_cdylib_with_features("nxrt-ep-cuda-plugin", &["cuda"])
+        nxrt_ort_testkit::find_plugin_cdylib_with_features("nxrt-ep-cuda", &["cuda"])
     else {
         if std::env::var("NXRT_REQUIRE_ORT_TESTS").as_deref() == Ok("1") {
             panic!("CUDA plugin unavailable");

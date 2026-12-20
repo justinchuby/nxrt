@@ -76,7 +76,7 @@ fn check_cases(
         let case = format!("{op:?}-{opset} {dtype:?} on {device:?}");
         let mut session = InferenceSession::builder()
             .model_bytes(op.model(ir, opset, dtype))
-            .device(preference.clone())
+            .kernel_device(preference.clone())
             .option("optimization", "basic")
             .build()
             .unwrap_or_else(|err| panic!("{case}: build session: {err}"));
@@ -192,3 +192,7 @@ fn modern_shape_dynamic_cuda() {
 fn modern_size_dynamic_cuda() {
     check_cuda(MetadataOp::Size);
 }
+
+#[path = "support/kernel_device.rs"]
+mod kernel_device;
+use kernel_device::KernelFixture;

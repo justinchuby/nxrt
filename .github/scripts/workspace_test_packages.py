@@ -549,6 +549,10 @@ BACKEND_NEUTRAL_RUNTIME_PACKAGES = frozenset({"nxrt-tensor", "nxrt-executor"})
 
 def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
     if section != "dev-dependencies":
+        # The application loads GPU providers through the plugin ABI.
+        # Permit direct kernel fixtures, but never linked production providers.
+        if dep in {"nxrt-ep-amdgpu", "nxrt-ep-cuda", "nxrt-ep-drift", "nxrt-ep-mlx"}:
+            return True
         if dep == "nxrt-session" and (
             package in INGRESS_LAYER_PACKAGES or package == "nxrt-executor"
             or package.startswith("nxrt-ep-")
@@ -3365,6 +3369,20 @@ def _self_test_arms() -> tuple[int, int]:
             {"simulate_inverted_dep": ("nxrt-executor", "build-dependencies", "nxrt-ep-cuda")},
             1,
             ["nxrt-executor", "nxrt-ep-cuda", "use dev-dependencies for independent test fixtures"],
+        ),
+        (
+            "verify rejects a linked CUDA provider in the engine",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-engine", "dependencies", "nxrt-ep-cuda")},
+            1,
+            ["nxrt-engine", "nxrt-ep-cuda"],
+        ),
+        (
+            "verify rejects a linked AMD provider in Session",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-session", "dependencies", "nxrt-ep-amdgpu")},
+            1,
+            ["nxrt-session", "nxrt-ep-amdgpu"],
         ),
         (
             "verify permits concrete CPU test oracles below Session",

@@ -316,7 +316,7 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.25s
 ```
 
 Workspace compiles cleanly (warnings in unrelated `nxrt-bench/src/bin/compare.rs`
-— pre-existing, not introduced by this branch). The `nxrt-ep-cuda-plugin`
+— pre-existing, not introduced by this branch). The `nxrt-ep-cuda`
 crate compiles because it is feature-gated behind `cuda`; `cargo check --workspace`
 uses the default feature set, which excludes it. No CUDA toolkit required for the
 workspace-level build.
@@ -421,9 +421,9 @@ and `DeviceSyncStream` (OrtSyncStreamImpl). Integrated into `factory.rs`.
 Exercised by mock GPU/CPU EPs in device tests (`device::tests::*`, 30 tests)
 on a machine with no GPU.
 
-### New `nxrt-ep-cuda-plugin` crate (Nabil)
+### New `nxrt-ep-cuda` crate (Nabil)
 
-`crates/nxrt-ep-cuda-plugin/` — feature-gated behind `cuda`, workspace
+`crates/nxrt-ep-cuda/` — feature-gated behind `cuda`, workspace
 member but not a default member. `cargo check --workspace` passes with no CUDA
 toolkit because the default feature set excludes it.
 
@@ -440,7 +440,7 @@ toolkit because the default feature set excludes it.
 
 ## Known Limitations / Not In Scope
 
-- **CUDA EP:** The `nxrt-ep-cuda-plugin` shim crate exists (M2) but is
+- **CUDA EP:** The `nxrt-ep-cuda` shim crate exists (M2) but is
   **implementation-blocked**. Four defects prevent correct operation on any host,
   GPU or not (see `docs/execution/CUDA_EP_STATUS.md` §1). The plugin now fails closed: zero
   factories, actionable error status. Design work for context/stream sharing,

@@ -81,6 +81,8 @@ compile_error!(
     "nxrt CUDA build: multiple CUDA versions selected; cudarc bindings cannot compile with more than one. Enable exactly one of cuda-12060 | cuda-12080 | cuda-12090 | cuda-13000 (and set default-features = false on inter-crate deps if you override the default)."
 );
 
+pub mod plugin;
+
 pub mod arch;
 mod bench_tuning;
 pub mod blas;

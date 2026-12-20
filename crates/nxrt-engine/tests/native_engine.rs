@@ -154,7 +154,7 @@ fn native_backend_rejects_cuda_without_cuda_feature() {
 
 #[cfg(feature = "native-cuda")]
 fn native_cuda_engine(model_dir: &Path) -> anyhow::Result<Engine> {
-    let engine = Engine::from_dir(
+    let mut engine = Engine::from_dir(
         model_dir,
         EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
@@ -162,8 +162,16 @@ fn native_cuda_engine(model_dir: &Path) -> anyhow::Result<Engine> {
         },
     )?;
     anyhow::ensure!(
-        engine.native_cuda_debug_stats().is_some(),
-        "automatic selection must load the built-in CUDA decoder for this fixture"
+        engine
+            .native_decode_session_mut()
+            .is_some_and(
+                |decoder| decoder.compiled_graph().nodes().values().any(|node| node
+                    .runtime_artifact::<nxrt_ep_api::abi::PluginPartitionArtifact>()
+                    .is_some_and(
+                        |artifact| artifact.kernel().registered_device_ordinal() == Some(0)
+                    ))
+            ),
+        "automatic selection must compile a CUDA plugin partition on device 0"
     );
     Ok(engine)
 }
