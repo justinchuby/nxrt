@@ -156,7 +156,7 @@ fn aggregate_recording_refuses_mixed_or_ordinary_compute_entries() {
 }
 
 #[test]
-fn retained_shape_preservation_needs_certified_prior_scratch_and_owned_scale() {
+fn retained_scratch_geometry_needs_certified_source_and_owned_weight() {
     use nxrt_ep_api::device_recording::ReplayScratchSpec;
     let entry = CompiledKernelEntry {
         kernel: Box::new(DeviceKernelSizedMock {
@@ -187,10 +187,24 @@ fn retained_shape_preservation_needs_certified_prior_scratch_and_owned_scale() {
         NodeInputSource::Weight(0),
     ));
     assert_eq!(
-        compiled.replay_shape_preserving_scratch(0, &[prior]),
+        compiled.replay_scratch_from_prior(0, &[prior], None),
         Some(ReplayScratchSpec { slot: 1, ..prior }),
     );
-    assert_eq!(compiled.replay_shape_preserving_scratch(0, &[]), None);
+    assert_eq!(compiled.replay_scratch_from_prior(0, &[], None), None);
+    assert_eq!(
+        compiled.replay_scratch_from_prior(0, &[prior], Some((64, 96))),
+        Some(ReplayScratchSpec {
+            slot: 1,
+            trailing_width: 96,
+            ..prior
+        }),
+    );
+    for widths in [(32, 96), (64, 0), (0, 96)] {
+        assert_eq!(
+            compiled.replay_scratch_from_prior(0, &[prior], Some(widths)),
+            None
+        );
+    }
     for invalid in [
         ReplayScratchSpec { slot: 1, ..prior },
         ReplayScratchSpec {
@@ -199,17 +213,17 @@ fn retained_shape_preservation_needs_certified_prior_scratch_and_owned_scale() {
         },
     ] {
         assert_eq!(
-            compiled.replay_shape_preserving_scratch(0, &[invalid]),
+            compiled.replay_scratch_from_prior(0, &[invalid], None),
             None
         );
     }
     compiled.set_routing(route(NodeInputSource::Buffer(0), NodeInputSource::Ort(1)));
-    assert_eq!(compiled.replay_shape_preserving_scratch(0, &[prior]), None);
+    assert_eq!(compiled.replay_scratch_from_prior(0, &[prior], None), None);
     compiled.set_routing(route(
         NodeInputSource::OrtOutput(0),
         NodeInputSource::Weight(0),
     ));
-    assert_eq!(compiled.replay_shape_preserving_scratch(0, &[prior]), None);
+    assert_eq!(compiled.replay_scratch_from_prior(0, &[prior], None), None);
 }
 
 #[test]

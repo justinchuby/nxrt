@@ -587,13 +587,15 @@ impl ExportedComputeInfo {
         }
     }
 
-    /// Inherit only shape geometry from a previously certified scratch slot.
-    /// The provider must have proved exact shape preservation for this entry.
+    /// Inherit only shape geometry from a previously certified scratch slot,
+    /// optionally replacing a proved appended width with a new positive width.
+    /// The provider must have proved preservation of every other axis.
     #[doc(hidden)]
-    pub fn replay_shape_preserving_scratch(
+    pub fn replay_scratch_from_prior(
         &self,
         entry: usize,
         prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
+        replacement_widths: Option<(usize, usize)>,
     ) -> Option<nxrt_ep_api::device_recording::ReplayScratchSpec> {
         let routing = self.routing.as_ref()?;
         let (
@@ -612,8 +614,16 @@ impl ExportedComputeInfo {
         if source.slot != *input || *slot != prior.len() || source.onnx_dtype != dtype.to_onnx() {
             return None;
         }
+        let trailing_width = match replacement_widths {
+            None => source.trailing_width,
+            Some((depth, width)) if depth != 0 && depth == source.trailing_width && width != 0 => {
+                width
+            }
+            Some(_) => return None,
+        };
         Some(nxrt_ep_api::device_recording::ReplayScratchSpec {
             slot: *slot,
+            trailing_width,
             ..*source
         })
     }
