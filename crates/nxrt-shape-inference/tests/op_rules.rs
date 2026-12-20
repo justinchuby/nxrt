@@ -1226,7 +1226,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        351,
+        355,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -1235,7 +1235,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        417,
+        421,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -9534,7 +9534,9 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("ai.ggml", "TopKMask", 1),
     ("ai.onnx.ml", "ArrayFeatureExtractor", 1),
     ("ai.onnx.ml", "Binarizer", 1),
+    ("ai.onnx.ml", "CastMap", 1),
     ("ai.onnx.ml", "CategoryMapper", 1),
+    ("ai.onnx.ml", "DictVectorizer", 1),
     ("ai.onnx.ml", "FeatureVectorizer", 1),
     ("ai.onnx.ml", "Imputer", 1),
     ("ai.onnx.ml", "LabelEncoder", 1),
@@ -9547,6 +9549,8 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("ai.onnx.ml", "SVMClassifier", 1),
     ("ai.onnx.ml", "SVMRegressor", 1),
     ("ai.onnx.ml", "Scaler", 1),
+    ("ai.onnx.ml", "TreeEnsemble", 5),
+    ("ai.onnx.ml", "ZipMap", 1),
     ("com.microsoft", "Attention", 1),
     ("com.microsoft", "BiasAdd", 1),
     ("com.microsoft", "BiasGelu", 1),
