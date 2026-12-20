@@ -155,16 +155,8 @@ fn claim_ep<'e>(
 }
 /// Reject node-local opsets that would be lost in an EPContext export.
 pub fn validate_ep_context_opsets(graph: &Graph) -> Result<()> {
-    for node in graph.nodes().values() {
-        // A version no reader honours is not lost by an export that drops it,
-        // so judge representability with the same rule everything else uses.
-        let Some(node_version) = node.local_opset() else {
-            continue;
-        };
-        let graph_version = graph.opset_imports().get(node.domain()).copied();
-        if graph_version == Some(node_version) {
-            continue;
-        }
+    if let Some((node, node_version)) = graph.conflicting_opset() {
+        let graph_version = graph.opset_import(node.domain());
         return Err(PreparationError::EpContextMixedNodeVersion {
             op_type: node.op_type.clone(),
             node: if node.name.is_empty() {

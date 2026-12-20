@@ -8,7 +8,14 @@ repository.workspace = true
 keywords = ["onnx", "execution-provider", "gguf", "quantization", "runtime"]
 categories = ["science", "hardware-support"]
 
+[features]
+onnx-passes = ["dep:onnx-std", "dep:nxrt-optimizer", "dep:nxrt-loader", "dep:tracing"]
+
 [dependencies]
+onnx-std = { workspace = true, optional = true }
+nxrt-optimizer = { workspace = true, optional = true }
+nxrt-loader = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 half = { workspace = true }
 nxrt-ep-api = { workspace = true, default-features = false }
 nxrt-ir = { workspace = true }

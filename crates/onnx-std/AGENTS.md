@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Share domain discovery across nested scopes and refresh inferred shape facts after folding. Let callers decide when to run each pass.
 - `GraphPipeline` composes opt-in opset conversion, inference-graph IR upgrades, schema canonicalization, shape inference and caller-supplied IR passes. Project claims back to source nodes and boundary values. Require a whole-scope claim after passes without reliable replacement provenance.
 - Pure-Rust ONNX standard library: ONNX model I/O, textual/textproto/JSON codecs, extensible schema/spec validation, and transactional opset conversion for `ai.onnx` and `ai.onnx.ml` built on `nxrt-ir`.
 

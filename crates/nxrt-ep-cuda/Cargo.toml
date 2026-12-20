@@ -46,7 +46,7 @@ gpu-tests = ["bench-tuning", "nxrt-cuda-memory/gpu-tests"]
 nxrt-memory-api = { workspace = true }
 nxrt-ir = { workspace = true }
 nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.8", default-features = false }
-nxrt-ep-ops = { workspace = true }
+nxrt-ep-ops = { workspace = true, features = ["onnx-passes"] }
 nxrt-virtual-memory = { workspace = true }
 nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.8", default-features = false }
 nxrt-memory-governor = { workspace = true }

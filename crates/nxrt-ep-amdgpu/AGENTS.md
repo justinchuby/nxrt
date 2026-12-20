@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md).
 
 ## Owns
-- Request `GraphPreparation::STANDARD` and opt in separately to accelerator weight precomputation for native candidates. Preserve the plugin source contract when compiling an ORT partition.
+- Run `nxrt_ep_ops::optimize::standard` on private native candidates. Retain the separate accelerator weight precomputation opt-in. Preserve the plugin source contract when compiling an ORT partition.
 - The native Linux AMD GPU EP: provider admission, HIP/HIPRTC kernel modules, HIP device memory/stream ownership, and MIGraphX compilation of admitted ONNX operators.
 - Direct bindings for compatible device buffers. Keep transfers explicit when layouts, residency, or ownership require them.
 - Pointwise Add specializes equal FP32 shapes and a matching trailing vector; other admitted broadcasts use the general dense-stride kernel.

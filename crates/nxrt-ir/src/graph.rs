@@ -292,6 +292,16 @@ impl Graph {
             .or_else(|| self.opset_imports.get(node.domain.as_str()).copied())
     }
 
+    /// Find the first effective local version that cannot be represented
+    /// by this scope's domain imports alone. Invalid local hints are ignored
+    /// just as they are in `effective_opset`.
+    pub fn conflicting_opset(&self) -> Option<(&Node, u64)> {
+        self.nodes().values().find_map(|node| {
+            let local = node.local_opset()?;
+            (self.opset_import(node.domain()) != Some(local)).then_some((node, local))
+        })
+    }
+
     /// Read-only view of the node arena.
     #[inline]
     pub fn nodes(&self) -> &Arena<NodeId, Node> {

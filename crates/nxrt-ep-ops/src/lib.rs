@@ -37,6 +37,8 @@ pub mod ml_maps;
 pub mod ml_preprocess;
 pub mod non_max_suppression;
 pub mod one_hot_encoder;
+#[cfg(feature = "onnx-passes")]
+pub mod optimize;
 pub mod planar_block_quant;
 pub mod range;
 pub mod resize;
