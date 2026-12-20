@@ -25,7 +25,12 @@ pub(super) fn matches(node: &Node, opset: u64) -> bool {
 // Validate known extents here and resolve symbolic batch and length at binding.
 pub(super) fn claims_dilated(node: &Node, graph: &nxrt_ir::Graph) -> bool {
     let opset = graph.effective_opset(node).unwrap_or(0);
-    if !node.is_default_domain() || opset < 29 || !matches(node, opset) {
+    opset >= 29 && admits_standard(node, graph)
+}
+
+pub(crate) fn admits_standard(node: &Node, graph: &nxrt_ir::Graph) -> bool {
+    let opset = graph.effective_opset(node).unwrap_or(0);
+    if !node.is_default_domain() || !matches(node, opset) {
         return false;
     }
     let Ok(spec) = Spec::parse(node, opset) else {

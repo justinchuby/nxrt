@@ -7132,6 +7132,20 @@ fn check_causal_conv_with_state(
                     .insert("activation".into(), Attribute::String("silu".into()));
             }
             graph.insert_node(node);
+            if let Some(carry) =
+                state.filter(|_| matches!(dtype, DataType::Float16 | DataType::BFloat16))
+            {
+                let trace = graph.create_named_value(
+                    "trace",
+                    dtype,
+                    static_shape([batch, channels, history + chunk]),
+                );
+                graph.add_output(trace);
+                let mut concat =
+                    Node::new(NodeId(1), "Concat", vec![Some(carry), Some(x)], vec![trace]);
+                concat.attributes.insert("axis".into(), Attribute::Int(-1));
+                graph.insert_node(concat);
+            }
             graph
         };
         let expected_tensor = encode(dtype, vec![batch, channels, length], &expected)?;
@@ -7201,7 +7215,25 @@ fn check_causal_conv_with_state(
             if let Some(past) = past.as_ref() {
                 feeds.push(("past", past));
             }
-            let result = build(graph_for(chunk, past.is_some(), true))?.run(&feeds)?;
+            let mut session = build(graph_for(chunk, past.is_some(), true))?;
+            let result = session.run(&feeds)?;
+            if let Some(previous) = past
+                .as_ref()
+                .filter(|_| matches!(dtype, DataType::Float16 | DataType::BFloat16))
+            {
+                assert_eq!(
+                    session.graph().nodes().len(),
+                    1,
+                    "packed convolution and trace must share one partition"
+                );
+                let expected: Vec<_> = previous
+                    .as_bytes()
+                    .chunks_exact(history * 2)
+                    .zip(x.as_bytes().chunks_exact(chunk * 2))
+                    .flat_map(|(a, b)| a.iter().chain(b.iter()).copied())
+                    .collect();
+                assert_eq!(result[2].as_bytes(), expected);
+            }
             compare(
                 &result[0],
                 &encode(dtype, vec![batch, channels, chunk], &slice_rows(&expected))?,
