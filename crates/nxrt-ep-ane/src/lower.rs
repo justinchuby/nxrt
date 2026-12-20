@@ -112,6 +112,28 @@ fn gather_repeats(g: &Graph, node: &Node, version: u64) -> Result<usize> {
     Ok(repeats)
 }
 
+/// ANE convolution descriptors expect OIHW. An immutable OHWI source can
+/// supply those bytes while constructing the constant, without a MIL transpose.
+pub(super) fn filter_source(g: &Graph, view: ValueId) -> Option<ValueId> {
+    let uses = g.uses(view);
+    let [(id, 1)] = uses.as_slice() else {
+        return None;
+    };
+    let conv = g.node(*id);
+    if conv.op_type != "Conv" {
+        return None;
+    }
+    let (_, source) = nxrt_ir::conv::channels_last_filter(g, conv)?;
+    g.is_constant_initializer(source).then_some(source)
+}
+
+pub(super) fn filter_indices([oc, ic, h, w]: [usize; 4]) -> impl Iterator<Item = usize> {
+    let taps = h * w;
+    (0..oc).flat_map(move |o| {
+        (0..ic).flat_map(move |i| (0..taps).map(move |tap| (o * taps + tap) * ic + i))
+    })
+}
+
 // Capability checks run the same shape and operator checks, without copying weights.
 pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
     if g.outputs().is_empty() {
@@ -136,6 +158,36 @@ pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
             return Err(error(format!("node {id:?} requires one output")));
         };
         let version = g.effective_opset(node).unwrap_or(0);
+        if node.op_type == "Transpose"
+            && (7..=29).contains(&version)
+            && let Some(raw) = filter_source(g, out)
+        {
+            let dims: [usize; 4] = shape(g, out)?
+                .try_into()
+                .map_err(|_| error("expected OIHW filter"))?;
+            let Some(WeightRef::Inline(w)) = g.initializer(raw) else {
+                return Err(error(format!(
+                    "resolve OHWI filter {raw:?} to inline FP16 bytes before ANE compilation"
+                )));
+            };
+            if w.dtype != DataType::Float16
+                || w.dims != shape(g, raw)?
+                || w.checked_expected_bytes() != Some(w.data.len())
+            {
+                return Err(error(format!(
+                    "expected FP16 OHWI storage for filter {raw:?}"
+                )));
+            }
+            let packed = materialize.then(|| {
+                let mut bytes = Vec::with_capacity(w.data.len());
+                for i in filter_indices(dims) {
+                    bytes.extend_from_slice(&w.data[i * 2..i * 2 + 2]);
+                }
+                bytes
+            });
+            tensors.insert(out, source(&b, &dims, packed.as_deref())?);
+            continue;
+        }
         let repeats = if node.is_default_domain() && node.op_type == "Gather" {
             Some(gather_repeats(g, node, version)?)
         } else {
@@ -143,11 +195,9 @@ pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
         };
         let mut args = Vec::new();
         if node.op_type == "Conv"
-            && node
-                .inputs()
-                .iter()
-                .skip(1)
-                .any(|v| !v.is_some_and(|id| g.is_constant_initializer(id)))
+            && node.inputs().iter().skip(1).any(|v| {
+                !v.is_some_and(|id| g.is_constant_initializer(id) || filter_source(g, id).is_some())
+            })
         {
             return Err(error(format!(
                 "Conv at {id:?} requires immutable weights and bias"

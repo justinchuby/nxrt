@@ -1175,6 +1175,11 @@ fn recurrent_boundary_layouts(graph: &Graph, subgroup: bool) -> Result<HashMap<V
     Ok(layouts)
 }
 
+fn channels_last_filter(graph: &Graph, conv: &Node) -> Option<(NodeId, ValueId)> {
+    let matched = nxrt_ir::conv::channels_last_filter(graph, conv)?;
+    is_graph_conv_or_transpose(graph, conv).then_some(matched)
+}
+
 // The GEMV reads original [N,K] rows. The transpose can be omitted only
 // when this MatMul exclusively consumes it and its wire shapes match the shader.
 fn direct_matmul_source(graph: &Graph, transpose: &Node) -> Option<(NodeId, ValueId, i32)> {
@@ -3024,6 +3029,13 @@ fn compile_graph(
     let mut l2_normalizations = HashMap::new();
     let mut l2_divides = HashMap::new();
     let mut direct_matmuls = HashMap::new();
+    let mut direct_filters = HashMap::new();
+    for conv in graph.nodes().values() {
+        if let Some((view, source)) = channels_last_filter(graph, conv) {
+            skipped_views.insert(view);
+            direct_filters.insert(conv.id(), source);
+        }
+    }
     let mut packed_rhs_matmuls = HashMap::new();
     if subgroup && builder.supports_x_workgroup(32)? {
         for node in graph.nodes().values() {
@@ -7207,6 +7219,11 @@ MAIN_FUNCTION($0) {{
                 .then(|| broadcast_indices.get(&id))
                 .flatten();
             let id = index_source
+                .or_else(|| {
+                    (index == 1)
+                        .then(|| direct_filters.get(&node.id()))
+                        .flatten()
+                })
                 .or_else(|| packed_update_casts.get(&id))
                 .or_else(|| {
                     (node.is_default_domain() && node.op_type == "Conv" && matches!(index, 1 | 2))
@@ -11906,8 +11923,8 @@ MAIN_FUNCTION($0) {
     Ok(result[0].clone())
 }
 
-/// Form the patch matrix as [batch, input spatial, output channel * taps].
-/// Keeping batch on the left lets every image share the same filter matrix.
+/// Form patches using the original filter storage. IOHW multiplies on the
+/// right, OHWI on the left. Both share the filter across all images.
 fn emit_transpose_patches(
     graph: &Graph,
     builder: &mut Builder,
@@ -11976,9 +11993,29 @@ fn emit_transpose_patches(
             "ConvTranspose patch matrix exceeds i32 indexing",
         ));
     }
-    let x = patch_input_matrix(builder, x, [batch, ic, ih, iw])?;
-    let w = builder.reshape(w, [1, 1, ic, width])?;
-    let patches = builder.matmul(&x, &w)?;
+    let (patches, read_patch) = if channels_last_filter(graph, node).is_some() {
+        // W[O*KH*KW,I] × X[I,B*H*W]. The common single-image case
+        // needs only views. For larger batches interchange B and I once.
+        let input = builder.reshape(x, [batch, ic, ih, iw])?;
+        let input = if batch == 1 || ic == 1 {
+            input
+        } else {
+            builder.transpose(&input, [1, 0, 2, 3])?
+        };
+        let input = builder.reshape(&input, [1, 1, ic, batch * ih * iw])?;
+        let filter = builder.reshape(w, [1, 1, width, ic])?;
+        (
+            builder.matmul(&filter, &input)?,
+            format!("args.patches.Read(j,0,((b*{ih}+iy)*{iw}+ix)/4,0)[((b*{ih}+iy)*{iw}+ix)%4]"),
+        )
+    } else {
+        let x = patch_input_matrix(builder, x, [batch, ic, ih, iw])?;
+        let w = builder.reshape(w, [1, 1, ic, width])?;
+        (
+            builder.matmul(&x, &w)?,
+            format!("args.patches.Read(iy*{iw}+ix,b,j/4,0)[j%4]"),
+        )
+    };
     let bias = rest
         .first()
         .map(|b| builder.reshape(b, [1, 1, 1, oc]))
@@ -12010,7 +12047,7 @@ MAIN_FUNCTION($0) {{
        int ix=(x+{pl}-kx)/{sw};
        if(ix>={iw}) continue;
        int j=(c*{kh}+ky)*{kw}+kx;
-       sum+=args.patches.Read(iy*{iw}+ix,b,j/4,0)[j%4];
+       sum+={read_patch};
      }}
    }}
    v[lane]=sum;
@@ -12214,7 +12251,13 @@ fn emit_graph_conv2d_or_3d(
         let w_ic_i32 = i32::try_from(w_ic).map_err(|_| unsupported(node, "Conv w_ic overflow"))?;
         let group_i32 =
             i32::try_from(group).map_err(|_| unsupported(node, "Conv group overflow"))?;
-        let w_4d = builder.reshape(w, [oc_i32, w_ic_i32, kd_kh, k_dhw[2]])?;
+        let channels_last = channels_last_filter(graph, node).is_some();
+        let layout = if channels_last {
+            [oc_i32, kd_kh, k_dhw[2], w_ic_i32]
+        } else {
+            [oc_i32, w_ic_i32, kd_kh, k_dhw[2]]
+        };
+        let w_4d = builder.reshape(w, layout)?;
         let b_4d = bias
             .map(|b_val| builder.reshape(b_val, [1, oc_i32, 1, 1]))
             .transpose()?;
@@ -12231,6 +12274,7 @@ fn emit_graph_conv2d_or_3d(
             dilations,
             pads_before,
             group_i32,
+            channels_last,
         )?
     };
     let target = tensor(graph, output)?.shape();
@@ -16612,6 +16656,89 @@ fn metal_flat_gather_checks_logical_index_bounds() -> anyhow::Result<()> {
         for (v, i) in result.chunks_exact(12).zip(indices) {
             let row = i.rem_euclid(19) as usize;
             assert_eq!(v, &table[row * 12..row * 12 + 12]);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn filter_view_graph(transposed: bool, batch: usize, oc: usize) -> (Graph, NodeId) {
+    use nxrt_ir::{Attribute, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let (op, filter, perm, h, w) = if transposed {
+        ("ConvTranspose", [5, oc, 2, 3], vec![3, 0, 1, 2], 5, 11)
+    } else {
+        ("Conv", [oc, 5, 2, 3], vec![0, 3, 1, 2], 3, 7)
+    };
+    let [x, raw, view, y] = [[batch, 5, 4, 9], [oc, 2, 3, 5], filter, [batch, oc, h, w]]
+        .map(|s| g.create_value(DataType::Float32, static_shape(s)));
+    g.set_inputs(vec![x, raw]);
+    g.set_outputs(vec![y]);
+    let mut t = Node::new(NodeId(0), "Transpose", vec![Some(raw)], vec![view]);
+    t.attributes.insert("perm".into(), Attribute::Ints(perm));
+    g.insert_node(t);
+    let id = g.insert_node(Node::new(NodeId(0), op, vec![Some(x), Some(view)], vec![y]));
+    (g, id)
+}
+
+#[test]
+fn channels_last_filter_requires_private_view() {
+    for transposed in [true, false] {
+        let (mut g, id) = filter_view_graph(transposed, 2, 9);
+        let view = g.node(id).inputs()[1].unwrap();
+        let src = g.inputs()[1];
+        assert_eq!(
+            channels_last_filter(&g, g.node(id)),
+            Some((g.value(view).producer().unwrap(), src))
+        );
+        g.set_outputs(vec![g.outputs()[0], view]);
+        assert_eq!(channels_last_filter(&g, g.node(id)), None);
+    }
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_channels_last_filter_matches_reference() -> anyhow::Result<()> {
+    for (transposed, batch, oc) in [(false, 2, 3), (false, 1, 9), (true, 1, 3), (true, 2, 3)] {
+        let (g, id) = filter_view_graph(transposed, batch, oc);
+        assert!(channels_last_filter(&g, g.node(id)).is_some());
+        let x: Vec<_> = (0..batch * 5 * 4 * 9)
+            .map(|i| ((i * 7 % 17) as f32 - 8.) / 4.)
+            .collect();
+        let w: Vec<_> = (0..oc * 2 * 3 * 5)
+            .map(|i| ((i * 13 % 19) as f32 - 9.) / 8.)
+            .collect();
+        let actual = run_static_metal(&g, &[&x, &w])?;
+        let (oh, ow) = if transposed { (5, 11) } else { (3, 7) };
+        let mut expected = vec![0f32; batch * oc * oh * ow];
+        for b in 0..batch {
+            for o in 0..oc {
+                for y in 0..if transposed { 4 } else { 3 } {
+                    for x0 in 0..if transposed { 9 } else { 7 } {
+                        for ky in 0..2 {
+                            for kx in 0..3 {
+                                let (iy, ix, oy, ox) = if transposed {
+                                    (y, x0, y + ky, x0 + kx)
+                                } else {
+                                    (y + ky, x0 + kx, y, x0)
+                                };
+                                for c in 0..5 {
+                                    expected[((b * oc + o) * oh + oy) * ow + ox] += x
+                                        [((b * 5 + c) * 4 + iy) * 9 + ix]
+                                        * w[((o * 2 + ky) * 3 + kx) * 5 + c];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(
+                a, e,
+                "transposed={transposed} batch={batch} oc={oc} index={i}"
+            );
         }
     }
     Ok(())
