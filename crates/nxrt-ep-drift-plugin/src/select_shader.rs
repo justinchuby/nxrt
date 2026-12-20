@@ -177,6 +177,37 @@ fn compile_int64(
     builder.finish(&[result])
 }
 
+/// Paired words encode a signed high half and an unsigned low half.
+/// Apply the lower bound first so an inverted interval returns the upper bound.
+pub(super) fn int64_clip_source(min: bool, max: bool) -> String {
+    let mut shader = INT64_START.to_owned();
+    shader.push_str("  result = args.src.Read(x, y, s, b);\n");
+    for (enabled, name, cmp) in [(min, "lower", "<"), (max, "upper", ">")] {
+        if enabled {
+            writeln!(
+                shader,
+                r#"
+  {{
+    int4 limit = args.{name}.Read(0, 0, 0, 0);
+    for (int i = 0; i < 4; i += 2) {{
+      if (s * 4 + i >= args.output.Channels()) break;
+      int hi = result[i + 1];
+      uint lo = ucl::Reinterpret<int, uint>(result[i]);
+      uint bound_lo = ucl::Reinterpret<int, uint>(limit[0]);
+      if (hi {cmp} limit[1] || (hi == limit[1] && lo {cmp} bound_lo)) {{
+        result[i] = limit[0];
+        result[i + 1] = limit[1];
+      }}
+    }}
+  }}"#
+            )
+            .unwrap();
+        }
+    }
+    shader.push_str(SHADER_END);
+    shader
+}
+
 pub(super) fn int64_predicate_source(op: SelectOp, inputs: &[Shape]) -> Result<String> {
     let where_op = op == SelectOp::Where;
     let invalid = || EpError::KernelFailed("ML Drift INT64 predicate signature is invalid".into());

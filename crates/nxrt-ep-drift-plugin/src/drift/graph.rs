@@ -10679,11 +10679,16 @@ fn emit(
             )
             .map_err(|error| unsupported(node, error));
         }
-        if dtype == DataType::Int64 && matches!(target, DataType::Float32 | DataType::Bool) {
+        if matches!(
+            (dtype, target),
+            (DataType::Int64, DataType::Float32 | DataType::Bool)
+                | (DataType::Float32, DataType::Bool)
+        ) {
             let count = nxrt_ir::checked_numel(&shape)
                 .ok_or_else(|| unsupported(node, "Cast element count overflows"))?;
-            return crate::cast::emit_graph_int64(
+            return crate::cast::emit_graph_word_cast(
                 builder,
+                dtype,
                 target,
                 input,
                 tensor(graph, output)?,
@@ -11015,13 +11020,6 @@ fn emit(
         )?;
         return builder.reshape(&value, tensor(graph, output)?.shape());
     }
-    if node
-        .input_values()
-        .chain([output])
-        .any(|id| graph.value(id).dtype() != DataType::Float32)
-    {
-        return Err(unsupported(node, "this operator requires FP32 tensors"));
-    }
     if node.op_type == "Clip" {
         let shapes = node
             .input_values()
@@ -11032,9 +11030,55 @@ fn emit(
         if first != logical_shape(graph, output)? {
             return Err(unsupported(node, "Clip must preserve its input shape"));
         }
+        if node
+            .input_values()
+            .any(|id| graph.value(id).dtype() != dtype)
+        {
+            return Err(unsupported(
+                node,
+                "Clip bounds and data must have the output dtype",
+            ));
+        }
+        if dtype == DataType::Int64 && version >= 12 {
+            let min = node.inputs().get(1).is_some_and(Option::is_some);
+            let max = node.inputs().get(2).is_some_and(Option::is_some);
+            let names = [
+                Some(c"src"),
+                min.then_some(c"lower"),
+                max.then_some(c"upper"),
+            ];
+            let bindings: Vec<_> = names.into_iter().flatten().zip(inputs).collect();
+            let source = crate::select_shader::int64_clip_source(min, max);
+            let output_tensor = tensor(graph, output)?;
+            // SAFETY: Clip::new_graph validates scalar bounds. Each dispatch
+            // reads and writes the same paired-word slice of the data tensor.
+            let values = unsafe {
+                builder.shader(
+                    &source,
+                    &bindings,
+                    &[(c"output", output_tensor)],
+                    None,
+                    None,
+                )
+            }?;
+            return Ok(values[0].clone());
+        }
+        if dtype != DataType::Float32 {
+            return Err(unsupported(
+                node,
+                "Clip requires FP32 or opset 12+ INT64 values",
+            ));
+        }
         return spec
             .emit_graph(builder, inputs)
             .map_err(|error| unsupported(node, error));
+    }
+    if node
+        .input_values()
+        .chain([output])
+        .any(|id| graph.value(id).dtype() != DataType::Float32)
+    {
+        return Err(unsupported(node, "this operator requires FP32 tensors"));
     }
     if crate::rotary::Rotary::accepts_graph_node(node, version) {
         let mut shapes = Vec::with_capacity(node.inputs().len());

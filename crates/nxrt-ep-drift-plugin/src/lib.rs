@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use nxrt_ep_api::{
     DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, GraphKernelCompiler,
-    GraphKernelScope, Kernel, KernelMatch, Result, TensorMut, TensorView, WorkspacePlanning,
-    resources::ExecutionResources,
+    GraphKernelScope, Kernel, KernelFactory, KernelMatch, Result, TensorMut, TensorView,
+    WorkspacePlanning, resources::ExecutionResources,
 };
 use nxrt_ep_ops::tensor_metadata::TensorMetadataQuery;
 use nxrt_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
@@ -667,6 +667,29 @@ fn drift_shape(shapes: &[Vec<usize>]) -> Option<Vec<i32>> {
         return None;
     }
     checked_dims(first)
+}
+
+// A standalone Constant has no activation inputs. Its output still costs
+// the full payload size when a graph cannot fold it into a consumer.
+fn constant_bytes(node: &Node, opset: u64) -> Option<u64> {
+    if !node.is_default_domain()
+        || node.op_type != "Constant"
+        || opset == 0
+        || !node.inputs().is_empty()
+        || !matches!(node.outputs(), [Some(_)])
+        || node.attributes.len() != 1
+    {
+        return None;
+    }
+    if opset < 12 && node.attr("value").is_none() {
+        return None;
+    }
+    let value = nxrt_ep_ops::constant::numeric_value(node)?;
+    let bytes = value.checked_expected_bytes()?;
+    (value.dtype.byte_size() != 0
+        && !value.dtype.is_sub_byte()
+        && bytes == value.data.as_slice().len())
+    .then_some(bytes as u64)
 }
 
 fn checked_dims(shape: &[usize]) -> Option<Vec<i32>> {
@@ -1354,13 +1377,14 @@ impl ExecutionProvider for DriftProvider {
         dtypes: &[DataType],
         _layouts: &[TensorLayout],
     ) -> KernelMatch {
-        // These operators only inspect tensor descriptors. Keep their work
-        // in the Session's host metadata path without moving activation data.
-        if TensorMetadataQuery::for_node(node, opset).is_some() {
+        let host_bytes = constant_bytes(node, opset).or_else(|| {
+            TensorMetadataQuery::for_node(node, opset)
+                .map(|_| nxrt_ep_api::structural_input_bytes(shapes, dtypes))
+        });
+        if let Some(bytes) = host_bytes {
             return KernelMatch::Supported {
                 workspace_planning: WorkspacePlanning::None,
-                cost: nxrt_ep_api::Cost::ZERO
-                    .with_bytes_moved(nxrt_ep_api::structural_input_bytes(shapes, dtypes)),
+                cost: nxrt_ep_api::Cost::ZERO.with_bytes_moved(bytes),
                 required_input_layouts: None,
                 output_layouts: vec![TensorLayout::contiguous()],
             };
@@ -2485,6 +2509,9 @@ impl ExecutionProvider for DriftProvider {
                 arithmetic,
             ));
         }
+        if constant_bytes(node, opset).is_some() {
+            return nxrt_ep_ops::constant::ConstantFactory.create(node, shapes);
+        }
         if let Some(query) = TensorMetadataQuery::for_node(node, opset) {
             return Ok(Box::new(query));
         }
@@ -2831,11 +2858,7 @@ impl ExecutionProvider for DriftProvider {
             }));
         }
         if slice::is_slice(node, opset) {
-            return Ok(Box::new(slice::SliceKernel::new(
-                node,
-                shapes,
-                Arc::clone(&self.backend),
-            )?));
+            return Ok(Box::new(slice::SliceKernel::new(Arc::clone(&self.backend))));
         }
         if is_expand(node, opset) || is_tile(node, opset) {
             return Ok(Box::new(RepeatKernel {
@@ -3490,6 +3513,25 @@ pub unsafe extern "C" fn ReleaseEpFactory(factory: *mut ort::OrtEpFactory) -> *m
 mod tests {
     use super::*;
     use nxrt_ir::{Attribute, NodeId, ValueId};
+
+    #[test]
+    fn constant_admission_checks_payload_and_syntax_revision() {
+        let mut node = Node::new(NodeId(0), "Constant", vec![], vec![ValueId(0)]);
+        node.attributes
+            .insert("value_int".into(), Attribute::Int(2));
+        assert_eq!(constant_bytes(&node, 11), None);
+        assert_eq!(constant_bytes(&node, 12), Some(8));
+        node.attributes.clear();
+        node.attributes.insert(
+            "value".into(),
+            Attribute::Tensor(nxrt_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![2],
+                vec![0; 4],
+            )),
+        );
+        assert_eq!(constant_bytes(&node, 29), None);
+    }
 
     #[cfg(feature = "bundle-runtime")]
     #[test]

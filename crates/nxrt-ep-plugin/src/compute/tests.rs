@@ -1057,6 +1057,36 @@ fn dsa_index_select_runtime_shape_rule_rechecks_dtype_and_dimensions() {
 // ── Shapes carried in input values ───────────────────────────────────────
 
 #[test]
+fn numeric_constant_shapes_do_not_require_inputs() {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, ValueId};
+    for (key, value, expected) in [
+        (
+            "value",
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Int64,
+                vec![1, 2],
+                vec![0; 16],
+            )),
+            vec![1, 2],
+        ),
+        ("value_int", Attribute::Int(3), vec![]),
+        ("value_floats", Attribute::Floats(vec![1., 2., 3.]), vec![3]),
+    ] {
+        let mut node = Node::new(NodeId(0), "Constant", vec![], vec![ValueId(0)]);
+        node.version = Some(29);
+        node.attributes.insert(key.into(), value);
+        let strategy = ShapeInference::for_node(&node, &[], 1);
+        assert_eq!(infer(&strategy, &[]).unwrap(), vec![expected]);
+        node.attributes
+            .insert("value_ints".into(), Attribute::Ints(vec![3]));
+        assert!(matches!(
+            ShapeInference::for_node(&node, &[], 1),
+            ShapeInference::Declined { .. }
+        ));
+    }
+}
+
+#[test]
 fn constant_of_shape_takes_its_rank_from_the_value_length() {
     let dims = [2i64, 3, 4];
     let t = i64_scalar(&dims, &[3], &[1]);

@@ -188,6 +188,18 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
             return Some(&[1]);
         }
         match (op, opset) {
+            ("Constant", 1..)
+                if node.inputs().is_empty()
+                    && matches!(node.outputs(), [Some(_)])
+                    && node.attributes.len() == 1
+                    && (node.attr("value").is_some()
+                        || (opset >= 12
+                            && ["value_int", "value_ints", "value_float", "value_floats"]
+                                .iter()
+                                .any(|key| node.attr(key).is_some()))) =>
+            {
+                return Some(&[]);
+            }
             ("RandomNormal" | "RandomNormalLike" | "RandomUniform" | "RandomUniformLike", 1..)
             | ("Bernoulli", 15..)
             | ("Multinomial", 7..)
