@@ -717,8 +717,29 @@ fn admits_source_node<'g>(
         let Some(ports) = crate::elementwise::narrow_add_ports(effective, graph, version) else {
             return false;
         };
-        // Whole-graph output binding can skip specialization for empty runs.
-        // Leave unresolved narrow broadcasts to the checked per-node path.
+        // Equal symbolic dimensions and literal singleton axes prove the
+        // broadcast even when empty outputs skip concrete specialization.
+        if let [Some(left), Some(right), Some(out)] = ports.map(|v| v.tensor_shape())
+            && out.iter().any(|d| !d.is_static())
+            && (out.len() <= 4 || left == right)
+            && out.len() == left.len().max(right.len())
+        {
+            fn padded(shape: &[nxrt_ir::Dim]) -> impl Iterator<Item = nxrt_ir::Dim> + '_ {
+                shape
+                    .iter()
+                    .rev()
+                    .copied()
+                    .chain(std::iter::repeat(nxrt_ir::Dim::Static(1)))
+            }
+            return out
+                .iter()
+                .rev()
+                .zip(padded(left).zip(padded(right)))
+                .all(|(&y, (a, b))| {
+                    (a == y && (b == y || b.as_static() == Some(1)))
+                        || (b == y && a.as_static() == Some(1))
+                });
+        }
         let [Some(a), Some(b), Some(y)] = ports.map(|value| {
             value
                 .tensor_shape()
@@ -10975,32 +10996,25 @@ fn emit(
                 "narrow Add broadcast result differs from the declared shape",
             ));
         }
-        let mut unpack = |value, shape: [i32; 4]| {
-            crate::cast::emit_graph_packed_float(
-                builder,
-                value,
-                dtype,
-                Tensor::new(shape, Scalar::F32)?,
-                shape.into_iter().map(|n| n as usize).product(),
-                true,
+        let format = crate::elementwise::narrow_add_format(dtype)
+            .ok_or_else(|| unsupported(node, "expected FP16 or BF16 Add"))?;
+        let (grid, code) = crate::region::word_cast_shader::packed_add(&geometry, format)?;
+        let words = |dims: [i32; 4]| [1, 1, 1, (dims.iter().product::<i32>() + 1) / 2];
+        if left.shape() != words(geometry.left) || right.shape() != words(geometry.right) {
+            return Err(unsupported(node, "expected densely packed Add operands"));
+        }
+        // SAFETY: The checked broadcast maps every logical output to a valid
+        // element in each flat input. The shader zeroes unused word lanes.
+        let values = unsafe {
+            builder.shader(
+                &code,
+                &[(c"left", left), (c"right", right)],
+                &[(c"output", tensor(graph, output)?)],
+                Some(grid.map(|n| n as u32)),
+                None,
             )
-        };
-        let left = unpack(left, geometry.left)?;
-        let right = unpack(right, geometry.right)?;
-        let sum = broadcast_binary(builder, node, Binary::Add, &left, &right)?;
-        return crate::cast::emit_graph_packed_float(
-            builder,
-            &sum,
-            dtype,
-            tensor(graph, output)?,
-            geometry
-                .output_bhwc
-                .into_iter()
-                .map(|n| n as usize)
-                .product(),
-            false,
-        )
-        .map_err(|error| unsupported(node, error));
+        }?;
+        return Ok(values[0].clone());
     }
     if node.op_type == "Transpose"
         && node
@@ -16154,6 +16168,97 @@ fn whole_graph_rms_admission_proves_scale_broadcast_and_storage() {
             "{dtype:?} scale [{channels}]"
         );
     }
+}
+
+#[cfg(test)]
+fn packed_add_graph(dtype: DataType, shapes: [nxrt_ir::Shape; 3]) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [a, b, y] = shapes.map(|shape| g.create_value(dtype, shape));
+    g.set_inputs(vec![a, b]);
+    g.set_outputs(vec![y]);
+    g.insert_node(Node::new(NodeId(0), "Add", vec![Some(a), Some(b)], vec![y]));
+    g
+}
+
+#[test]
+fn packed_add_accepts_proven_symbolic_extents() {
+    use nxrt_ir::{
+        Dim::{Static, Symbolic},
+        SymbolId,
+    };
+    let m = Symbolic(SymbolId(0));
+    let n = Symbolic(SymbolId(1));
+    let full = vec![m, n, Static(5)];
+    for dt in [DataType::Float16, DataType::BFloat16] {
+        for rhs in [full.clone(), vec![Static(5)], vec![m, Static(1), Static(5)]] {
+            assert!(admits_source(&packed_add_graph(
+                dt,
+                [full.clone(), rhs, full.clone()]
+            )));
+        }
+        for rhs in [vec![n, m, Static(5)], vec![Static(4)]] {
+            assert!(!admits_source(&packed_add_graph(
+                dt,
+                [full.clone(), rhs, full.clone()]
+            )));
+        }
+        assert!(!admits_source(&packed_add_graph(
+            dt,
+            [
+                vec![Static(1), Static(5)],
+                vec![Static(5)],
+                vec![m, Static(5)]
+            ]
+        )));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn packed_residual_and_bias_use_one_shader() -> anyhow::Result<()> {
+    use nxrt_ir::static_shape;
+    for dt in [DataType::Float16, DataType::BFloat16] {
+        let x = static_shape([1, 3, 7]);
+        for rhs in [x.clone(), static_shape([7]), static_shape([])] {
+            let graph = packed_add_graph(dt, [x.clone(), rhs, x.clone()]);
+            crate::drift::tests::assert_single_shader(&graph)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_packed_add_broadcasts_without_widened_buffers() -> anyhow::Result<()> {
+    use nxrt_ir::static_shape;
+    for dt in [DataType::Float16, DataType::BFloat16] {
+        let encode = |x| {
+            if dt == DataType::Float16 {
+                half::f16::from_f32(x).to_bits()
+            } else {
+                half::bf16::from_f32(x).to_bits()
+            }
+        };
+        for rows in [1, 3, 4097] {
+            let x = static_shape([rows, 1, 5]);
+            let y = static_shape([1, 3, 1]);
+            let out = static_shape([rows, 3, 5]);
+            let g = packed_add_graph(dt, [x, y, out]);
+            let left = (0..rows * 5)
+                .map(|i| encode((i % 17) as f32 - 8.))
+                .collect::<Vec<_>>();
+            let rhs = [0.5, -2., 0.00390625];
+            let right = rhs.map(encode);
+            let actual = run_typed_metal(&g, &[&left, &right], dt, 0xdead)?;
+            for (i, &value) in actual.iter().enumerate() {
+                let source = i / 15 * 5 + i % 5;
+                let expected = encode((source % 17) as f32 - 8. + rhs[i / 5 % 3]);
+                assert_eq!(value, expected, "{dt:?} row count {rows} lane {i}");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
