@@ -892,6 +892,32 @@ impl PagedKvCache {
         head: usize,
         position: usize,
     ) -> Result<Option<&[f32]>, KvError> {
+        self.resolve_head_row(seq, layer_idx, kind, head, position, None)
+    }
+
+    /// Borrow FP32 rows in place. Decode any other representation into the
+    /// caller's single reusable head row and return None.
+    pub fn read_head_row(
+        &self,
+        seq: SequenceId,
+        layer_idx: usize,
+        kind: crate::KvKind,
+        head: usize,
+        position: usize,
+        scratch: &mut [f32],
+    ) -> Result<Option<&[f32]>, KvError> {
+        self.resolve_head_row(seq, layer_idx, kind, head, position, Some(scratch))
+    }
+
+    fn resolve_head_row(
+        &self,
+        seq: SequenceId,
+        layer_idx: usize,
+        kind: crate::KvKind,
+        head: usize,
+        position: usize,
+        scratch: Option<&mut [f32]>,
+    ) -> Result<Option<&[f32]>, KvError> {
         if self.page_table.tensor_config.is_none() {
             return Err(KvError::TensorStorageNotConfigured);
         }
@@ -933,7 +959,27 @@ impl PagedKvCache {
             .get(&page_id)
             .ok_or(KvError::PageNotFound(page_id))?;
         let component = layer_idx * 2 + if kind == crate::KvKind::Key { 0 } else { 1 };
-        Ok(page.head_token_f32(page_size, geom.head_dim, component, head, token_offset))
+        if head >= geom.num_kv_heads || scratch.as_ref().is_some_and(|v| v.len() != geom.head_dim) {
+            return Err(KvError::InvalidTensorShape(
+                "KV head or scratch width mismatch",
+            ));
+        }
+        let row = page.head_token_f32(page_size, geom.head_dim, component, head, token_offset);
+        if row.is_none()
+            && let Some(dst) = scratch
+        {
+            for (dim, value) in dst.iter_mut().enumerate() {
+                *value = page.value_at_slot(
+                    page_size,
+                    geom.head_dim,
+                    component,
+                    head,
+                    token_offset,
+                    dim,
+                )?;
+            }
+        }
+        Ok(row)
     }
 
     /// Validate that `seq` can rewind to `position` without mutating page state.

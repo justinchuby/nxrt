@@ -40,7 +40,7 @@ grid to the corresponding graph or use its feature count for admission.
 
 For NemoChonk Nano, point `nxrt generate` at the first decoder shard and keep
 the other shard in the same directory. The importer keeps the original packed
-expert banks and uses Float32 KV and recurrent state. Choose a context budget
+expert banks and uses the selected KV precision. Recurrent state stays Float32. Choose a context budget
 appropriate for the available memory; at or below the checkpoint's indexer
 TopK, the graph omits indexer scoring and state because no causal key is
 excluded. Above TopK, sparse selection is supported by the graph, but the
@@ -206,19 +206,45 @@ not short-convolution history. Keys are rounded after normalization/RoPE and
 values after projection, before attention; attention accumulation remains
 Float32. Short-convolution history and audio-component state remain Float32.
 
-Bare GGUF attention K/V and the host paged mirror both default to Float16.
-Use `--gguf-kv-storage` or `NXRT_GGUF_KV_STORAGE` to select graph
-storage for all bare GGUF models in the invocation. The independent
-`--kv-cache-dtype` or `NXRT_KV_CACHE_DTYPE` controls mirror storage.
-Bare GGUF accepts f16 and f32 for the mirror. Use both flags with `f32`
-to reproduce the previous precision. Existing ONNX graph ports keep their
-declared types. The opt-in windowed image worker requires explicit Float32
-append storage in the engine API and selects it by default on the CLI.
+### Independent attention cache precision
 
-The native CPU EP can lower compatible attention subgraphs to
-storage-aware kernels that read retained Float16/Bfloat16 KV directly and
-accumulate in Float32 with bounded tiled scratch. Other paths retain the
-canonical graph casts. Half-sized retained state alone is not a speedup claim.
+Bare GGUF attention defaults to Float16 for both components. Set the common
+default with `--gguf-kv-storage` or `NXRT_GGUF_KV_STORAGE`. Each explicit
+component overrides only its own default, regardless of argument order.
+
+```sh
+nxrt generate model.gguf --cache-type-k f16 --cache-type-v fp8 --prompt "Hello"
+```
+
+Each flag accepts `f32`, `f16`, `bf16` or `fp8`. For equal head dimensions
+the example retains three bytes per K/V element pair, compared with four
+for two Float16 components. This counts payload only. FP8 uses E4M3FN with
+constant scale 1, round-to-nearest ties-to-even and saturation at ±448.
+Current rows round before attention so chunking keeps the same storage
+boundary. Quantization can change tokens. Validate quality on your workload.
+
+Rust callers set `GgufImportPolicy.cache_type_k` and `.cache_type_v`.
+`cache_types()` resolves defaults. `page_storage(layers)` builds the
+corresponding `KvQuantConfig` for `PagedKvCache::new_with_quant_config`.
+The unit-scale FP8 page encoding preserves graph rounding. The separate
+paged quantization policy can use per-token, per-head scales for other
+workloads. The optional host mirror codec (`--kv-cache-dtype`) accepts f16
+and f32 for GGUF. Native contiguous execution needs no duplicate mirror.
+
+The CPU EP lowers eligible Attention graphs to `StorageAttention`. It reads
+each retained component in tiles with FP32 accumulation. Paged GQA borrows
+FP32 rows and decodes narrower rows into reusable head-sized scratch.
+EPs check their own graph and dtype capabilities. Graphs without a matching
+lowering can execute explicit ONNX casts or fail provider admission.
+The CUDA storage fusion requires matching supported types. Compact verify
+also requires an explicit plugin declaration for each compiled port pair.
+
+Connector chunks carry native-endian bytes and distinct K and V tags.
+They require uniform geometry and encoding across layers, dynamic attention
+and no additional recurrent state. Restores check every chunk before writing.
+Existing ONNX packages declare their own port types. The component flags
+apply to GGUF import. Speculative GGUF sidecars currently require matching
+K/V types and the windowed image worker requires Float32 for both.
 
 Native packed projections default to Float32 activation arithmetic.
 Set `NXRT_PACKED_ACTIVATION_ARITHMETIC=q8_k,q8_0` before starting the

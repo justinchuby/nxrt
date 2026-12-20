@@ -548,11 +548,42 @@ pub fn sdpa_decode_row_accessor<'a>(
     head_sink: Option<f32>,
     output: &mut [f32],
 ) {
+    let Ok(()) = try_sdpa_decode_row_accessor::<std::convert::Infallible>(
+        q,
+        |i, _| Ok(Some(k_row(i))),
+        |i, _| Ok(Some(v_row(i))),
+        lo,
+        hi,
+        scale,
+        softcap,
+        exp,
+        head_sink,
+        output,
+        &mut [],
+    );
+}
+
+/// Accessors either lend an FP32 row or fill the shared scratch row. Only
+/// one row is live during a dot product or weighted value accumulation.
+#[allow(clippy::too_many_arguments)]
+pub fn try_sdpa_decode_row_accessor<'a, E>(
+    q: &[f32],
+    mut k_row: impl FnMut(usize, &mut [f32]) -> Result<Option<&'a [f32]>, E>,
+    mut v_row: impl FnMut(usize, &mut [f32]) -> Result<Option<&'a [f32]>, E>,
+    lo: usize,
+    hi: usize,
+    scale: f32,
+    softcap: Option<f32>,
+    exp: SoftmaxExp,
+    head_sink: Option<f32>,
+    output: &mut [f32],
+    scratch: &mut [f32],
+) -> Result<(), E> {
     debug_assert!(lo <= hi);
 
     let mut scores = vec![0.0f32; hi - lo];
     for (i, ks) in (lo..hi).enumerate() {
-        let mut score = dot_f32(q, k_row(ks));
+        let mut score = dot_f32(q, k_row(ks, scratch)?.unwrap_or(scratch));
         score *= scale;
         if let Some(softcap) = softcap {
             score = softcap * (score / softcap).tanh();
@@ -584,8 +615,9 @@ pub fn sdpa_decode_row_accessor<'a>(
         if probability == 0.0 {
             continue;
         }
-        axpy_f32(output, probability, v_row(ks));
+        axpy_f32(output, probability, v_row(ks, scratch)?.unwrap_or(scratch));
     }
+    Ok(())
 }
 
 /// Run **every query head that shares one KV head** against that head's KV

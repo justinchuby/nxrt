@@ -168,12 +168,19 @@ impl IndexedSparseAttention {
             .filter(|dtype| {
                 matches!(
                     dtype,
-                    DataType::Float16 | DataType::Float8E4M3FN | DataType::Float32
+                    DataType::Float16
+                        | DataType::BFloat16
+                        | DataType::Float8E4M3FN
+                        | DataType::Float32
                 )
             })
-            .ok_or_else(|| invalid("fixed QSA requires FP8, F16, or FP32 K/V"))?;
+            .ok_or_else(|| invalid("fixed QSA requires FP8, F16, BF16, or FP32 K/V"))?;
         let key = op.cast(&key, cache_dtype)?;
-        let value = op.cast(&value, cache_dtype)?;
+        let value_dtype = op
+            .type_info(past_value)?
+            .ok_or_else(|| invalid("missing V dtype"))?
+            .dtype;
+        let value = op.cast(&value, value_dtype)?;
         let key = update(op, past_key, &key)?;
         let value = update(op, past_value, &value)?;
         let attention_key = op.cast(&key, DataType::Float32)?;
@@ -255,10 +262,16 @@ impl IndexedSparseAttention {
             .ok_or_else(|| invalid("indexed past key needs actual shape contract"))?;
         let value = op
             .type_info(&input.past_value)?
+            .cloned()
             .ok_or_else(|| invalid("indexed past value needs actual shape contract"))?;
-        if !(matches!(key.dtype, DataType::Float32 | DataType::Float16)
-            || (fixed_positions.is_some() && key.dtype == DataType::Float8E4M3FN))
-            || value.dtype != key.dtype
+        let supported = |dtype| {
+            matches!(
+                dtype,
+                DataType::Float32 | DataType::Float16 | DataType::BFloat16
+            ) || dtype == DataType::Float8E4M3FN
+        };
+        if !supported(key.dtype)
+            || !supported(value.dtype)
             || key.rank() != 4
             || key.shape != value.shape
             || key.shape[0] != hidden.shape[0]
@@ -266,7 +279,7 @@ impl IndexedSparseAttention {
             || key.shape[3].as_const() != Some(self.config.head_width as i64)
         {
             return Err(invalid(
-                "indexed attention past K/V must be aligned [B,kv_heads,past_positions,head_width] with matching storage, F32 or F16 for growing cache, including explicit zero-length initial history",
+                "indexed attention past K/V must be aligned [B,kv_heads,past_positions,head_width] with independently typed storage, F32/F16/BF16/E4M3FN, including explicit zero-length initial history",
             ));
         }
         let full_boundaries = input.indexer.boundary_counts.clone();
@@ -379,7 +392,7 @@ impl IndexedSparseAttention {
             // Match the stored precision for both current and past K/V,
             // so splitting the prompt cannot change the rounding boundary.
             let current_key = op.cast(&input.key, key.dtype)?;
-            let current_value = op.cast(&input.value, key.dtype)?;
+            let current_value = op.cast(&input.value, value.dtype)?;
             let current_key = op.cast(&current_key, DataType::Float32)?;
             let current_value = op.cast(&current_value, DataType::Float32)?;
             let past_key = op.cast(&input.past_key, DataType::Float32)?;
@@ -413,7 +426,7 @@ impl IndexedSparseAttention {
                 invalid("canonical Attention must return context and complete present K/V")
             })?;
             let [context, k, v] = result;
-            [context, op.cast(&k, key.dtype)?, op.cast(&v, key.dtype)?]
+            [context, op.cast(&k, key.dtype)?, op.cast(&v, value.dtype)?]
         };
         Ok(IndexedSparseAttentionOutputs {
             context,

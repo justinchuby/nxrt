@@ -11245,7 +11245,7 @@
       "kind": "rust",
       "source": "crates/nxrt-engine/src/engine/prepared_import_tests.rs",
       "target": "lib",
-      "test": "engine::prepared_import::tests::bare_gguf_explicit_accelerator_refuses_before_source_admission_without_cpu_fallback",
+      "test": "engine::prepared_import::tests::bare_gguf_explicit_cuda_refuses_before_source_admission_without_cpu_fallback",
       "execution_contract": "Source-defined Native GGUF placement contract; fresh exact-revision execution is required. CPU-positive cases require Native CPU without native-cuda; accelerator refusal is a capability rejection, not accelerator execution.",
       "assertions": "Explicit unsupported accelerator selection fails before source admission rather than silently selecting CPU.",
       "source_markers": [],

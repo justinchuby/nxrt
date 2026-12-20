@@ -115,6 +115,12 @@ pub struct EngineArgs {
     /// --kv-cache-dtype independently controls the paged mirror.
     #[arg(long, value_name = "f32|f16|bf16|fp8", env = "NXRT_GGUF_KV_STORAGE", value_parser = parse_gguf_kv_storage)]
     pub gguf_kv_storage: Option<ImportedKvStorage>,
+    /// Override bare GGUF key storage. FP8 uses E4M3FN with scale 1.
+    #[arg(long, value_name="f32|f16|bf16|fp8",value_parser=parse_gguf_kv_storage)]
+    pub cache_type_k: Option<ImportedKvStorage>,
+    /// Override bare GGUF value storage independently of keys.
+    #[arg(long, value_name="f32|f16|bf16|fp8",value_parser=parse_gguf_kv_storage)]
+    pub cache_type_v: Option<ImportedKvStorage>,
     /// Original GGUF multimodal companion for the selected decoder.
     /// The Engine validates its complete graph and source contract at load time.
     #[arg(long, env = "LLAMA_ARG_MMPROJ", value_name = "FILE")]
@@ -333,6 +339,8 @@ impl EngineArgs {
         if let Some(storage) = self.gguf_kv_storage {
             config.gguf_import.kv_storage = storage;
         }
+        config.gguf_import.cache_type_k = self.cache_type_k;
+        config.gguf_import.cache_type_v = self.cache_type_v;
         for (role, path) in &self.gguf_source_config {
             anyhow::ensure!(
                 config
@@ -1198,6 +1206,14 @@ mod model_config_cli_tests {
             assert_eq!(config.gguf_import.kv_storage, expected, "{value}");
             assert_eq!(config.kv_cache_dtype, nxrt_engine::KvDType::F16);
         }
+        let mixed = parse(&["nxrt", "--cache-type-k", "bf16", "--cache-type-v", "fp8"])
+            .unwrap()
+            .to_config()
+            .unwrap();
+        assert_eq!(
+            mixed.gguf_import.cache_types(),
+            (ImportedKvStorage::Bfloat16, ImportedKvStorage::Float8E4M3Fn)
+        );
         for bad in ["int8", "float16", "q8_0"] {
             let error = parse(&["nxrt", "--gguf-kv-storage", bad])
                 .err()

@@ -798,7 +798,7 @@ impl NativeStateBindings {
             let verify_contract = positions
                 .filter(|_| {
                     !indexed && fixed_kv.is_some()
-                        && matches!(meta.dtype, DataType::Float16 | DataType::Float8E4M3FN)
+                        && matches!(meta.dtype, DataType::Float16 | DataType::Float8E4M3FN |DataType::BFloat16|DataType::Float32)
                         && declared.is_some_and(|(group, _)| {
                             nxrt_metadata::named_state_kv_layout(&group.layout)
                                 == Some(nxrt_metadata::KvCacheLayout::head_major_bnsh())

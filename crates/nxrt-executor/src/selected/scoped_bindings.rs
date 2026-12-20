@@ -54,9 +54,15 @@ pub fn caller_sized_kv_tail_shapes(
         let &[1, heads, capacity, width] = history.shape() else {
             return Err(invalid(format!("history '{past}' must be batch-one BNSH")));
         };
-        if history.dtype() != DataType::Float16 || heads == 0 || width == 0 || rows >= capacity {
+        if !matches!(
+            history.dtype(),
+            DataType::Float16 | DataType::Float8E4M3FN | DataType::BFloat16 | DataType::Float32
+        ) || heads == 0
+            || width == 0
+            || rows >= capacity
+        {
             return Err(invalid(format!(
-                "history '{past}' must be FP16 with nonempty heads and width and capacity larger than draft width {rows}"
+                "history '{past}' must use supported KV storage with nonempty heads and width and capacity larger than draft width {rows}"
             )));
         }
         let retained_history = if require_retained {
@@ -80,13 +86,13 @@ pub fn caller_sized_kv_tail_shapes(
         let mut matching = bindings.iter().filter(|b| b.output_name() == Some(present));
         let exact = matching.next().is_some_and(|b| {
             !b.binds_input()
-                && b.dtype == DataType::Float16
+                && b.dtype == history.dtype()
                 && b.physical_shape() == expected
                 && b.logical_shape() == expected
         });
         if !exact || matching.next().is_some() {
             return Err(invalid(format!(
-                "bind '{present}' once as an output-only FP16 buffer with exact draft shape {expected:?}"
+                "bind '{present}' once as an output-only buffer matching the history dtype with exact draft shape {expected:?}"
             )));
         }
         let value = graph
@@ -96,6 +102,14 @@ pub fn caller_sized_kv_tail_shapes(
             .find(|&id| graph.value(id).name.as_deref() == Some(present))
             .ok_or_else(|| invalid(format!("'{present}' must be a graph output")))?;
         let info = graph.value(value);
+        if info.tensor_dtype() != Some(history.dtype())
+            || retained_history
+                .is_some_and(|id| graph.value(id).tensor_dtype() != Some(history.dtype()))
+        {
+            return Err(invalid(format!(
+                "compact KV pair {past} -> {present} must preserve the compiled storage dtype"
+            )));
+        }
         let terminal =
             info.consumers().is_empty() && !captures.values().any(|ids| ids.contains(&value));
         let limit = info.producer().filter(|_| terminal).and_then(|producer| {

@@ -59,9 +59,15 @@ impl Geometry {
         let q = to_4d(op, p.query, self.heads)?;
         let mut k = to_4d(op, p.key, self.kv_heads)?;
         let mut v = to_4d(op, p.value, self.kv_heads)?;
+        let value_dtype = op
+            .type_info(&cache.value)?
+            .ok_or_else(|| crate::MobiusError::InvalidArgument("missing V cache dtype".into()))?
+            .dtype;
         if self.cache_dtype != DataType::Float32 {
             k = op.cast(&k, self.cache_dtype)?;
-            v = op.cast(&v, self.cache_dtype)?;
+        }
+        if value_dtype != DataType::Float32 {
+            v = op.cast(&v, value_dtype)?;
         }
         let scatter = |op: &mut OpBuilder<'_>, past: &Value, upd: &Value| -> Result<Value> {
             op.onnx(
@@ -75,13 +81,15 @@ impl Geometry {
         };
         let present_key = scatter(op, &cache.key, &k)?;
         let present_value = scatter(op, &cache.value, &v)?;
-        let (k_attn, v_attn) = if self.cache_dtype != DataType::Float32 {
-            (
-                op.cast(&present_key, DataType::Float32)?,
-                op.cast(&present_value, DataType::Float32)?,
-            )
+        let k_attn = if self.cache_dtype == DataType::Float32 {
+            present_key.clone()
         } else {
-            (present_key.clone(), present_value.clone())
+            op.cast(&present_key, DataType::Float32)?
+        };
+        let v_attn = if value_dtype == DataType::Float32 {
+            present_value.clone()
+        } else {
+            op.cast(&present_value, DataType::Float32)?
         };
         let ctx_4d = op.onnx(
             "Attention",

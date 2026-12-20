@@ -133,29 +133,47 @@ pub enum KvCacheLocation {
     NotFound,
 }
 
-/// Element type of the f32-materialized KV payload carried by the connector.
-///
-/// Only [`KvPayloadDtype::F32`] is produced today; the field makes the on-wire
-/// contract explicit and lets a future revision carry compressed/quantized host
-/// data (e.g. FP8) without changing the trait surface. The `kv` crate treats the
-/// payload purely as typed host data — it never interprets its *meaning*.
+/// Physical component encoding. FP8 is E4M3FN with scale 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum KvPayloadDtype {
-    /// 32-bit IEEE-754 host floats (the only format materialized today).
-    F32,
+#[repr(u8)]
+pub enum KvElement {
+    F32 = 0,
+    F16 = 1,
+    BF16 = 2,
+    Fp8E4M3Fn = 3,
+}
+impl KvElement {
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::F16 | Self::BF16 => 2,
+            Self::Fp8E4M3Fn => 1,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KvPayloadDtype {
+    pub key: KvElement,
+    pub value: KvElement,
+}
+impl KvPayloadDtype {
+    pub const F32: Self = Self {
+        key: KvElement::F32,
+        value: KvElement::F32,
+    };
 }
 
 /// Real, owned host KV bytes for one cached chunk (DESIGN §38.4, milestone K4).
 ///
 /// This replaces the K1–K3 size-only placeholder: a connector now carries the
 /// *actual* KV so it can be reused across sessions/nodes. It is deliberately
-/// **opaque in meaning** — the `kv` crate never interprets these floats as
+/// **opaque in meaning** — the `kv` crate never interprets these bytes as
 /// attention state; it only stores, sizes, and round-trips them. The engine
 /// owns the semantics (which model, which layers, RoPE positions, etc.).
 ///
 /// ## Byte-layout contract (must match [`crate::MaterializedLayerKv`])
 ///
-/// - `layers[l].key` / `layers[l].value` are each a contiguous `f32` buffer of
+/// - `layers[l].key` / `layers[l].value` are each a contiguous native-endian byte buffer of
 ///   exactly `num_kv_heads * num_tokens * head_dim` elements.
 /// - The element for head `h`, chunk-relative token `t`, dim `d` lives at
 ///   flat index `(h * num_tokens + t) * head_dim + d` — i.e. **head-major**
@@ -190,26 +208,25 @@ pub struct KvPayload {
 /// documented on [`KvPayload`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct KvLayerPayload {
-    pub key: Vec<f32>,
-    pub value: Vec<f32>,
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
 }
 
 impl KvPayload {
-    /// Number of `f32` elements expected in each per-layer key (or value)
+    /// Number of logical elements expected in each per-layer key (or value)
     /// buffer under the layout contract.
     pub fn elements_per_layer(&self) -> usize {
-        self.num_kv_heads * self.num_tokens * self.head_dim
+        self.num_kv_heads
+            .saturating_mul(self.num_tokens)
+            .saturating_mul(self.head_dim)
     }
 
     /// Total host bytes occupied by all key/value data. Used for honest size
     /// accounting / eviction math in place of the old placeholder `size_bytes`.
     pub fn byte_size(&self) -> usize {
-        let elem = match self.dtype {
-            KvPayloadDtype::F32 => std::mem::size_of::<f32>(),
-        };
         self.layers
             .iter()
-            .map(|layer| (layer.key.len() + layer.value.len()) * elem)
+            .map(|layer| layer.key.len() + layer.value.len())
             .sum()
     }
 
@@ -222,10 +239,19 @@ impl KvPayload {
         if self.layers.len() != self.num_layers {
             return false;
         }
-        let expected = self.elements_per_layer();
-        self.layers
-            .iter()
-            .all(|layer| layer.key.len() == expected && layer.value.len() == expected)
+        let Some(n) = self
+            .num_kv_heads
+            .checked_mul(self.num_tokens)
+            .and_then(|n| n.checked_mul(self.head_dim))
+        else {
+            return false;
+        };
+        n > 0
+            && self.num_layers > 0
+            && self.layers.iter().all(|l| {
+                n.checked_mul(self.dtype.key.bytes()) == Some(l.key.len())
+                    && n.checked_mul(self.dtype.value.bytes()) == Some(l.value.len())
+            })
     }
 }
 
@@ -727,8 +753,14 @@ mod tests {
         let per_layer = num_kv_heads * num_tokens * head_dim;
         let layers = (0..num_layers)
             .map(|l| KvLayerPayload {
-                key: (0..per_layer).map(|i| (l * 1000 + i) as f32).collect(),
-                value: (0..per_layer).map(|i| -((l * 1000 + i) as f32)).collect(),
+                key: (0..per_layer)
+                    .map(|i| (l * 1000 + i) as f32)
+                    .flat_map(f32::to_ne_bytes)
+                    .collect(),
+                value: (0..per_layer)
+                    .map(|i| -((l * 1000 + i) as f32))
+                    .flat_map(f32::to_ne_bytes)
+                    .collect(),
             })
             .collect();
         KvPayload {

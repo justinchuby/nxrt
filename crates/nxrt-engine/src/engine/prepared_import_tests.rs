@@ -4427,3 +4427,68 @@ fn paired_omni_vision_and_audio_mmproj_orchestrates_all_four_modality_combinatio
     assert_eq!(r_aud_only.token_ids.len(), 2);
     Ok(())
 }
+
+#[test]
+fn bare_gguf_mixed_kv_replays_native_and_connector_snapshots() {
+    use crate::connector_bridge::{ConnectorFetchOutcome, FetchedChunk};
+    use ImportedKvStorage::{Bfloat16, Float8E4M3Fn as F8, Float16, Float32};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("mixed.gguf");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(12, vec![4, 4, 4]).bare_container(),
+    )
+    .unwrap();
+    let types = [Float16, Bfloat16, F8, Float32];
+    for (key, value) in types.into_iter().flat_map(|k| types.map(|v| (k, v))) {
+        let mut policy = config();
+        policy.gguf_import.cache_type_k = Some(key);
+        policy.gguf_import.cache_type_v = Some(value);
+        let mut engine = Engine::from_dir(&path, policy).unwrap();
+        let model = engine.kv_model.clone().unwrap();
+        let session = engine.native_decode_session_mut().unwrap();
+        assert!(session.admits_connector(&model), "{model:?}");
+        drop(session.decode(&[1, 3], 0).unwrap());
+        let snapshot = session.snapshot_past().unwrap();
+        assert!(
+            snapshot.cpu_kv_snapshot().is_some(),
+            "CPU must consume typed KV directly"
+        );
+        let payload = session.connector_chunk(&model, 0, 2).unwrap();
+        let bytes = |dtype: ImportedKvStorage| dtype.data_type().byte_size();
+        assert_eq!(payload.dtype.key.bytes(), bytes(key));
+        assert_eq!(payload.dtype.value.bytes(), bytes(value));
+        let next = |session: &mut crate::native_decode::NativeDecodeSession| {
+            session.decode(&[2], 2).unwrap().get(0).unwrap().to_vec()
+        };
+        let expected = next(session);
+        session.restore_past_snapshot(&snapshot).unwrap();
+        assert_eq!(next(session), expected);
+        session.reset().unwrap();
+        let fetch = |payload| ConnectorFetchOutcome {
+            chunk_hits: 1,
+            fetched_tokens: 2,
+            chunks: vec![FetchedChunk {
+                start: 0,
+                num_tokens: 2,
+                payload,
+            }],
+        };
+        let mut wrong = payload.clone();
+        if key == value {
+            wrong.dtype.key = if key == Float32 {
+                nxrt_kv::KvElement::F16
+            } else {
+                nxrt_kv::KvElement::F32
+            };
+        } else {
+            std::mem::swap(&mut wrong.dtype.key, &mut wrong.dtype.value);
+        }
+        assert!(session.restore_connector(&model, fetch(wrong)).is_err());
+        session
+            .restore_connector(&model, fetch(payload.clone()))
+            .unwrap();
+        assert_eq!(session.connector_chunk(&model, 0, 2).unwrap(), payload);
+        assert_eq!(next(session), expected);
+    }
+}
