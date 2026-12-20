@@ -1240,6 +1240,42 @@ impl OpBuilder<'_> {
     pub fn div(&mut self, x: &Value, y: &Value) -> Result<Value> {
         self.op(Operator::onnx("Div"), &[x.into(), y.into()], &[])
     }
+    pub(crate) fn attention_scale(
+        &mut self,
+        query: Value,
+        scale: Option<f32>,
+    ) -> Result<(Value, Option<f32>)> {
+        // Attention distributes sqrt(scale) over Q and K. Retain a signed
+        // source coefficient by moving only its exact sign onto Q; an explicit
+        // zero must not be confused with an operator's default-scale sentinel.
+        // Positive and absent scales keep their original graph unchanged.
+        Ok(match scale {
+            Some(0.) => (
+                self.onnx("Mul", &[Input::Value(&query), Input::F32(0.)], &[])?,
+                Some(1.),
+            ),
+            Some(scale) if scale < 0. => (self.unary("Neg", &query)?, Some(-scale)),
+            scale => (query, scale),
+        })
+    }
+    /// Keep projected [batch, sequence, heads * width] activations packed.
+    pub(crate) fn packed_attention(
+        &mut self,
+        q: &Value,
+        k: &Value,
+        v: &Value,
+        heads: i64,
+        scale: Option<f32>,
+    ) -> Result<Value> {
+        let mut attrs = vec![
+            ("q_num_heads", Attribute::Int(heads)),
+            ("kv_num_heads", Attribute::Int(heads)),
+        ];
+        if let Some(scale) = scale {
+            attrs.push(("scale", Attribute::Float(scale)));
+        }
+        self.onnx("Attention", &[q.into(), k.into(), v.into()], &attrs)
+    }
     pub fn matmul(&mut self, x: &Value, y: &Value) -> Result<Value> {
         self.op(Operator::onnx("MatMul"), &[x.into(), y.into()], &[])
     }

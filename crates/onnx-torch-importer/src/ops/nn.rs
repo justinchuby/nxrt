@@ -707,7 +707,7 @@ fn expand_n(vals: &[i64], n: usize, default: i64) -> Vec<i64> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn can_use_native_attention_4d(
+fn can_use_native_attention(
     ctx: &LoweringCtx<'_, '_>,
     q: ValueId,
     k: ValueId,
@@ -715,6 +715,7 @@ fn can_use_native_attention_4d(
     attn_mask: Option<ValueId>,
     dropout_p: f64,
     scale: Option<f64>,
+    is_causal: bool,
     enable_gqa: bool,
     need_logsumexp: bool,
 ) -> bool {
@@ -730,18 +731,26 @@ fn can_use_native_attention_4d(
     ) else {
         return false;
     };
-    if qs.len() != 4 || ks.len() != 4 || vs.len() != 4 {
+    let rank = qs.len();
+    if !matches!(rank, 3 | 4) || ks.len() != rank || vs.len() != rank {
         return false;
     }
-    // ONNX Attention requires matching batch sizes (no batch broadcasting) and matching K/V sequence lengths.
-    if qs[0] != ks[0] || ks[0] != vs[0] {
+    let seq = rank - 2;
+    // Torch SDPA uses an upper-left causal triangle. ONNX Attention
+    // right-aligns unequal sequence lengths, so retain explicit Trilu there.
+    if qs[0] != ks[0]
+        || ks[0] != vs[0]
+        || ks[seq] != vs[seq]
+        || qs[seq + 1] != ks[seq + 1]
+        || (is_causal && qs[seq] != ks[seq])
+    {
         return false;
     }
-    if ks[2] != vs[2] {
-        return false;
-    }
-    if qs[3] != ks[3] {
-        return false;
+    if rank == 3 {
+        // Each leading slice is an independent single-head attention.
+        // A per-slice mask would align with the ONNX head axis instead.
+        return !enable_gqa
+            && attn_mask.is_none_or(|m| ctx.builder.rank(m).is_some_and(|r| r <= 2));
     }
     // Head geometry: K and V must have identical head counts; Q heads must match (MHA) or be a
     // positive multiple of KV heads (GQA/MQA when enable_gqa=true).
@@ -842,9 +851,9 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
     let need_logsumexp = is_flash_family && ctx.output_slot_is_live(1);
     let dt = ctx.builder.dtype(q);
 
-    // Emit ONNX opset 23+ native `Attention` directly for eligible 4D zero-dropout MHA/GQA/MQA
+    // Emit native Attention for independent 3D slices and 4D MHA/GQA/MQA
     // (without repeating K/V for GQA).
-    if can_use_native_attention_4d(
+    if can_use_native_attention(
         ctx,
         q,
         k,
@@ -852,10 +861,17 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
         attn_mask,
         dropout_p,
         scale,
+        is_causal,
         enable_gqa,
         need_logsumexp,
     ) {
         let mut attrs = vec![("is_causal", Attribute::Int(i64::from(is_causal)))];
+        if ctx.builder.rank(q) == Some(3) {
+            attrs.extend([
+                ("q_num_heads", Attribute::Int(1)),
+                ("kv_num_heads", Attribute::Int(1)),
+            ]);
+        }
         if let Some(sc) = scale {
             attrs.push(("scale", Attribute::Float(sc as f32)));
         }

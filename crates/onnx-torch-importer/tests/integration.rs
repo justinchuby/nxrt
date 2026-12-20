@@ -3005,7 +3005,28 @@ fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
     let out0 = sess0.run(&[("q", &q0), ("k", &k0), ("v", &v0)]).unwrap();
     assert_close(&out0[0].to_vec_f32(), &[20.0, 30.0], 1e-4);
 
-    // 2. Fallback split sqrt(abs(scale)) across Q and K prevents overflow on large Q * tiny K
+    // Rectangular Torch SDPA masks from the upper left. ONNX is_causal
+    // would allow both keys for this single query.
+    let mut rectangular = zero_scale_ep.clone();
+    let inputs = &mut rectangular["graph_module"]["graph"]["nodes"][0]["inputs"];
+    inputs[5]["arg"] = json!({"as_bool": true});
+    inputs[6]["arg"] = json!({"as_float": 1.0});
+    let mut fixture = Pt2FixtureBuilder::new("package/");
+    fixture.add_model(
+        "model",
+        &rectangular,
+        &json!({"config": {}}),
+        &json!({"config": {}}),
+    );
+    let imported = import_pt2_bytes(&fixture.build(), &ImportOptions::default()).unwrap();
+    let mut session = native_cpu_session(imported);
+    let query = Tensor::from_f32(&[1, 1, 1, 2], &[0.0, 0.0]).unwrap();
+    let outputs = session
+        .run(&[("q", &query), ("k", &k0), ("v", &v0)])
+        .unwrap();
+    assert_close(&outputs[0].to_vec_f32(), &[10.0, 20.0], 1e-4);
+
+    // 2. Native and fallback split sqrt(abs(scale)) across Q and K prevents overflow on large Q * tiny K
     //    with large scale (Q=1e25, K=1e-25, scale=1e15 on 3D; negative scale -1e15 on 4D).
     let split_ep = wrap_ep(
         json!({
@@ -3103,6 +3124,14 @@ fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
         &json!({"config": {}}),
     );
     let imp1 = import_pt2_bytes(&b1.build(), &ImportOptions::default()).unwrap();
+    assert_eq!(
+        imp1.graph
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "Attention")
+            .count(),
+        1
+    );
     let mut sess1 = native_cpu_session(imp1);
     let q3 = Tensor::from_f32(&[1, 2, 2], &[1e25, 0.0, 1e25, 0.0]).unwrap();
     let k3 = Tensor::from_f32(&[1, 2, 2], &[1e-25, 0.0, 0.0, 0.0]).unwrap();

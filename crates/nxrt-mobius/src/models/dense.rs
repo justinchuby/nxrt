@@ -2072,18 +2072,7 @@ pub(crate) fn causal_attention(
         value = op.cast(&stored, DataType::Float32)?;
         past_value = op.cast(&past_value, DataType::Float32)?;
     }
-    // Attention distributes sqrt(scale) over Q and K. Retain a signed
-    // source coefficient by moving only its exact sign onto Q; an explicit
-    // zero must not be confused with an operator's default-scale sentinel.
-    // Positive and absent scales keep their original graph unchanged.
-    let (query, scale) = match scale {
-        Some(0.) => (
-            op.onnx("Mul", &[Input::Value(&query), Input::F32(0.)], &[])?,
-            Some(1.),
-        ),
-        Some(scale) if scale < 0. => (op.unary("Neg", &query)?, Some(-scale)),
-        scale => (query, scale),
-    };
+    let (query, scale) = op.attention_scale(query, scale)?;
     let (window, left_window_size, is_causal) = match mask {
         CausalAttentionMask::AppendOrder { mask, window } => {
             (mask.cloned(), window.map(SlidingWindowMask::left_extent), 1)

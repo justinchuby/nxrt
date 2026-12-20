@@ -500,7 +500,9 @@ pub(super) fn op(
             };
             mode.apply(b, x)
         }
-        ("Attention", [q, k, v]) if version >= 23 && only(&["is_causal", "scale"]) => {
+        ("Attention", [q, k, v])
+            if version >= 23 && only(&["is_causal", "scale", "q_num_heads", "kv_num_heads"]) =>
+        {
             let causal = match n.attr("is_causal").map(|a| a.as_int()) {
                 None | Some(Some(0)) => false,
                 Some(Some(1)) => true,
@@ -510,18 +512,48 @@ pub(super) fn op(
                 .attr("scale")
                 .map(|a| a.as_float().ok_or_else(unsupported))
                 .transpose()?;
-            return attention(
-                b,
-                q,
-                k,
-                v,
-                scale,
-                if causal {
-                    transformer::Mask::Causal
-                } else {
-                    transformer::Mask::None
-                },
-            );
+            let mask = if causal { Mask::Causal } else { Mask::None };
+            if q.shape().len() == 3 {
+                let heads = |key| {
+                    n.attr(key)
+                        .and_then(|a| a.as_int())
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|&h| h > 0)
+                        .ok_or_else(unsupported)
+                };
+                let h = heads("q_num_heads")?;
+                let kh = heads("kv_num_heads")?;
+                let split = |x: &Tensor, count: usize| -> Result<Tensor> {
+                    let &[batch, rows, width] = x.shape() else {
+                        return Err(unsupported());
+                    };
+                    if width == 0 || !width.is_multiple_of(count) {
+                        return Err(unsupported());
+                    }
+                    let x = b
+                        .reshape(x, [batch, rows, count, width / count])
+                        .map_err(error)?;
+                    b.transpose(&x, [0, 2, 1, 3]).map_err(error)
+                };
+                let y = attention(
+                    b,
+                    &split(q, h)?,
+                    &split(k, kh)?,
+                    &split(v, kh)?,
+                    scale,
+                    mask,
+                )?;
+                let &[batch, _, rows, depth] = y.shape() else {
+                    return Err(unsupported());
+                };
+                let width = h.checked_mul(depth).ok_or_else(unsupported)?;
+                let y = b.transpose(&y, [0, 2, 1, 3]).map_err(error)?;
+                return b.reshape(&y, [batch, rows, width]).map_err(error);
+            }
+            if n.attr("q_num_heads").is_some() || n.attr("kv_num_heads").is_some() {
+                return Err(unsupported());
+            }
+            return attention(b, q, k, v, scale, mask);
         }
         ("Tanh", [x]) if only(&[]) => b.tanh(x),
         ("HardSigmoid", [x]) if only(&["alpha", "beta"]) => {
