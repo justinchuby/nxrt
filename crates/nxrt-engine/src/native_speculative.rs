@@ -841,7 +841,15 @@ impl<'a> NativeSpeculativeDriver<'a> {
             "prepared speculative physical prefix is shorter than its admitted proof; restore/reset the session before proposal execution"
         );
         if prefix.tokens() == 0 {
-            self.session.reset()?;
+            let identity = authority.logical_identity();
+            if self.session.current_len() == 0 && self.session.owns_logical_state(identity) {
+                // This empty CUDA generation is already admitted. Resetting it
+                // would invalidate the enclosing turn's rollback checkpoint.
+                self.session.ensure_logical_state(identity)?;
+            } else {
+                self.session.reset()?;
+                self.session.bind_logical_state(identity)?;
+            }
         } else if self.session.current_len() > prefix.tokens() {
             self.session.rewind(prefix.tokens())?;
         }
