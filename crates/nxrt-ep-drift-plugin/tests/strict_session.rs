@@ -1929,6 +1929,60 @@ fn check_scatter_nd(
         }
         println!("PASS: strict FP32 ScatterND-{opset} {reduction} with {dtype:?} slice indices");
     }
+    use nxrt_ir::Dim;
+    for depth in [1, 2] {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 29);
+        let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+        let n = Dim::Symbolic(graph.intern_symbol("updates"));
+        let mut shape = vec![rows, Dim::Static(3)];
+        if depth == 2 {
+            shape.insert(1, Dim::Static(2));
+        }
+        let x = graph.create_named_value("x", DataType::Float32, shape.clone());
+        let i = graph.create_named_value("i", DataType::Int64, vec![n, Dim::Static(depth)]);
+        let u = graph.create_named_value("u", DataType::Float32, vec![n, Dim::Static(3)]);
+        let y = graph.create_named_value("y", DataType::Float32, shape);
+        for input in [x, i, u] {
+            graph.add_input(input);
+        }
+        graph.add_output(y);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "ScatterND",
+            vec![Some(x), Some(i), Some(u)],
+            vec![y],
+        ));
+        let mut session = build(graph)?;
+        for (rows, n, start) in [(2, 1, 1.), (5, 2, 2.), (5, 2, 7.), (2, 1, -1.)] {
+            let shape = if depth == 1 {
+                vec![rows, 3]
+            } else {
+                vec![rows, 2, 3]
+            };
+            let mut expected = vec![0.; shape.iter().product()];
+            let data = Tensor::from_f32(&shape, &expected)?;
+            let coords = if depth == 1 {
+                vec![-1, 0]
+            } else {
+                vec![-1, -1, 0, 0]
+            };
+            let index = Tensor::from_i64(&[n, depth], &coords[..n * depth])?;
+            let changes = [start, 2., 3., 4., 5., 6.];
+            let updates = Tensor::from_f32(&[n, 3], &changes[..n * 3])?;
+            let last = expected.len() - 3;
+            expected[last..].copy_from_slice(&changes[..3]);
+            if n == 2 {
+                expected[..3].copy_from_slice(&changes[3..]);
+            }
+            let result = session.run(&[("x", &data), ("i", &index), ("u", &updates)])?;
+            anyhow::ensure!(
+                result[0].shape == shape && result[0].to_vec_f32() == expected,
+                "dynamic ScatterND depth {depth}, shape {shape:?}, expected {expected:?}, got {:?}",
+                result[0].to_vec_f32()
+            );
+        }
+    }
     Ok(())
 }
 

@@ -2106,10 +2106,10 @@ impl ExecutionProvider for DriftProvider {
                 gather_elements::supports(node, shapes, dtypes),
                 "ML Drift GatherElements needs compatible rank 1–4 whole-word data and INT32 or INT64 indices",
             ))
-        } else if scatter::is_scatter_elements(node, opset) {
+        } else if scatter::is_indexed_scatter(node, opset) {
             Some((
-                scatter::supports_elements(node, opset, shapes, dtypes),
-                "ML Drift ScatterElements needs compatible data, indices, updates and reduction",
+                scatter::supports_indexed(node, opset, shapes, dtypes),
+                "ML Drift ScatterElements or ScatterND needs compatible data, indices, updates and reduction",
             ))
         } else if let Some(reduction) = reduction::Reduction::for_node(node, opset) {
             Some((
@@ -2516,10 +2516,10 @@ impl ExecutionProvider for DriftProvider {
                 compiled: Mutex::new(None),
             }));
         }
-        if scatter::is_scatter_elements(node, opset)
+        if scatter::is_indexed_scatter(node, opset)
             && shapes.iter().flatten().any(|&extent| extent == 0)
         {
-            return Ok(scatter::prepare_elements(
+            return Ok(scatter::prepare_indexed(
                 node,
                 opset,
                 Arc::clone(&self.backend),
