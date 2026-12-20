@@ -2827,6 +2827,53 @@ fn native_cuda_reused_session_rezeros_recurrent_state() -> anyhow::Result<()> {
     ignore = "requires a CUDA device; enable gpu-tests to execute"
 )]
 #[test]
+fn native_cuda_empty_rewind_checkpoint_restores_zero_fixed_state() -> anyhow::Result<()> {
+    let mut native = build_cuda_recurrent_logits_decoder(16)?;
+    let owner = NativeLogicalStateIdentity {
+        session_id: SessionId::from(42_u64),
+        generation: 1,
+    };
+    native.bind_logical_state(owner)?;
+    native.decode(&[5], 0)?;
+    let fixed = native
+        .cuda
+        .as_ref()
+        .unwrap()
+        .fixed_state_binding_range
+        .start;
+    let bytes = |native: &mut NativeDecodeSession| -> anyhow::Result<Vec<u8>> {
+        Ok(native.cuda.as_mut().unwrap().bindings[fixed].read_bytes()?)
+    };
+    assert!(bytes(&mut native)?.iter().any(|&byte| byte != 0));
+    native.rewind(0)?;
+    let checkpoint = native
+        .capture_cuda_turn_checkpoint()?
+        .context("stock CUDA checkpoint")?;
+    let conditioning = native.capture_conditioning_checkpoint();
+    native.decode(&[7], 0)?;
+    native.restore_cuda_turn_checkpoint(&checkpoint, conditioning)?;
+    native.ensure_logical_state(owner)?;
+    assert_eq!(native.current_len(), 0);
+    assert!(bytes(&mut native)?.iter().all(|&byte| byte == 0));
+    let retry = native.decode(&[9], 0)?;
+    let mut fresh = build_cuda_recurrent_logits_decoder(16)?;
+    let expected = fresh.decode(&[9], 0)?;
+    let bits = |batch: LogitsBatch| {
+        batch
+            .iter()
+            .flat_map(|row| row.iter().map(|value| value.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(bits(retry), bits(expected));
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires a CUDA device; enable gpu-tests to execute"
+)]
+#[test]
 fn native_cuda_independent_checkpoint_restores_overwritten_kv_in_place() -> anyhow::Result<()> {
     let mut native = build_cuda_recurrent_logits_decoder(16)?;
     let identity = NativeLogicalStateIdentity {
