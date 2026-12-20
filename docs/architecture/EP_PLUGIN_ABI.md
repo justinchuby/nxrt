@@ -102,12 +102,20 @@ For an explicitly selected Native strict Device partition, the session option
 `nxrt.pre_factory.amdgpu.masked_flash_graph=1` opts into the gfx942 masked
 Flash region profile. It accepts a closed opset-29 FP16 cache round trip
 around causal Attention, including a dense INT64 `[batch, past + query]`
-mask's Cast to BOOL and Unsqueeze with immutable axes `[1, 2]`. Each call
-launches one HIP graph with mask conversion and dependent Flash nodes and
-waits for completion. Unsupported regions fail rather than launching
-eagerly or falling back. This profile does not admit a mask conversion
-shared with another region, select ordinary ROCm graphs, or retain graph
-addresses across invocations.
+mask's Cast to BOOL and Unsqueeze with immutable axes `[1, 2]`. A private
+mask and Flash launch together in one HIP graph. When the mask is shared
+by otherwise closed Flash regions in a single partition, one conversion
+feeds those regions through invocation-owned BOOL scratch.
+
+The separate value `nxrt.pre_factory.amdgpu.masked_flash_graph=aggregate`
+records an admitted shared-mask partition into one invocation-local HIP
+graph in its compiled routing order. The private Native
+`nxrt.device_submission` v1 capability certifies the active Compute
+context, its exact stream and the lifetime of its State and bindings.
+The existing invocation fence gates publication and retirement; an
+uncertain fence quarantines both the graph and its bindings. Neither
+profile changes ordinary ROCm placement, permits eager fallback, or
+retains graph addresses across invocations.
 
 ### Closed rewrites with strict Device initializers
 

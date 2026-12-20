@@ -28,6 +28,8 @@ pub mod amdgpu_plugin;
 mod code;
 pub mod cuda_plugin;
 mod device;
+#[doc(hidden)]
+pub mod device_submission;
 pub mod extensions;
 mod ffi_helpers;
 mod governed;

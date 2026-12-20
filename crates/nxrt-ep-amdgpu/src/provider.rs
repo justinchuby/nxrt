@@ -64,6 +64,7 @@ pub struct AmdGpuExecutionProvider {
     masked_flash_module: OnceLock<Result<Arc<HipKernel>>>,
     flash_mask_conversion_module: OnceLock<Result<Arc<HipKernel>>>,
     masked_flash_graph: bool,
+    masked_flash_aggregate: bool,
     cache_attention_wave64_module: OnceLock<Option<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
     group_normalization_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -95,8 +96,9 @@ impl AmdGpuExecutionProvider {
     /// is unconfirmed, as the strict Device invocation does. Do not expose
     /// the opt-in provider through the standard ORT factory or direct executor.
     #[doc(hidden)]
-    pub unsafe fn with_masked_flash_graph(mut self) -> Self {
+    pub unsafe fn with_masked_flash_graph(mut self, aggregate: bool) -> Self {
         self.masked_flash_graph = true;
+        self.masked_flash_aggregate = aggregate;
         self
     }
 
@@ -129,6 +131,7 @@ impl AmdGpuExecutionProvider {
             masked_flash_module: OnceLock::new(),
             flash_mask_conversion_module: OnceLock::new(),
             masked_flash_graph: false,
+            masked_flash_aggregate: false,
             cache_attention_wave64_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
             group_normalization_module: OnceLock::new(),
@@ -422,6 +425,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 kernel,
                 graph_api,
                 device: self.device,
+                aggregate: self.masked_flash_aggregate,
             }));
         }
         if swiglu::matches(request.node) {
@@ -455,6 +459,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         if cache_attention::matches(request.node) {
             let spec = cache_attention::check_node(request.graph, request.node, opset)?;
             if let Some(binding) = cache_attention::mask_binding(request.node) {
+                if self.masked_flash_aggregate && binding != attention::MaskBinding::Converted {
+                    return Err(EpError::KernelFailed(
+                        "AMD aggregate Flash requires closed Flash regions with a shared converted mask; use amdgpu.masked_flash_graph=1 for exclusive mask regions".into(),
+                    ));
+                }
                 let kernel = self.hip_kernel(
                     &self.masked_flash_module,
                     concat!(include_str!("masked_flash.hip"), "\0"),
@@ -467,7 +476,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     device: self.device,
                     cache: attention::Cache::Float16,
                     wave64_decode: None,
-                    masked_graph: Some((graph_api, binding)),
+                    masked_graph: Some(attention::MaskedGraph {
+                        api: graph_api,
+                        binding,
+                        aggregate: self.masked_flash_aggregate,
+                    }),
                 }));
             }
             return Ok(Box::new(Attention {
