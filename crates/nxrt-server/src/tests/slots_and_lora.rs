@@ -231,26 +231,26 @@ mod native_slots_http {
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         }
-        let reference = app(AppState::load_with_config(
+        let serial = app(AppState::load_with_config(
             &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm"),
             None,
             ServerConfig {
                 parallel: ParallelWorkerCount::ONE,
                 engine_config: EngineConfig {
-                    decode_backend: EngineDecodeBackend::Ort,
+                    decode_backend: EngineDecodeBackend::Native,
                     ..Default::default()
                 },
                 ..Default::default()
             },
         )
         .unwrap());
-        let (_, props) = call(reference.clone(), "GET", "/props", Value::Null).await;
+        let (_, props) = call(serial.clone(), "GET", "/props", Value::Null).await;
         assert_eq!(props["total_slots"], 1);
-        assert_eq!(props["endpoint_slots"], false);
-        let (status, _) = call(reference.clone(), "GET", "/slots", Value::Null).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(props["endpoint_slots"], true);
+        let (status, _) = call(serial.clone(), "GET", "/slots", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
         let (status, body) = call(
-            reference.clone(),
+            serial.clone(),
             "POST",
             "/completion",
             json!({"prompt":[0],"n_predict":1,"temperature":0,"ignore_eos":true,"return_tokens":true,"id_slot":0}),
@@ -259,7 +259,7 @@ mod native_slots_http {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["tokens"].as_array().unwrap().len(), 1, "{body}");
         let (status, body) = call(
-            reference,
+            serial,
             "POST",
             "/completion",
             json!({"prompt":[0],"n_predict":1,"id_slot":1}),

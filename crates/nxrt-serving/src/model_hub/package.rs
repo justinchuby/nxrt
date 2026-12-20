@@ -729,22 +729,69 @@ pub(crate) mod tests {
     use std::sync::Mutex;
     #[tokio::test]
     async fn selected_package_plan_downloads_only_the_authored_variant_and_keeps_its_identity() {
-        package_lifecycle(false, nxrt_engine::EngineDecodeBackend::Native).await;
+        package_lifecycle(false, None).await;
     }
     #[tokio::test]
     async fn default_package_plan_preserves_runtime_candidates_and_resume_identity() {
-        package_lifecycle(true, nxrt_engine::EngineDecodeBackend::Native).await;
+        package_lifecycle(true, None).await;
     }
 
     #[tokio::test]
     #[ignore = "runs explicitly with the real ORT reference runtime"]
     async fn ort_reference_package_lifecycle() {
+        let env = nxrt_ort::Environment::new("package-differential").unwrap();
         for default_selection in [false, true] {
-            package_lifecycle(default_selection, nxrt_engine::EngineDecodeBackend::Ort).await;
+            package_lifecycle(default_selection, Some(&env)).await;
         }
     }
 
-    async fn package_lifecycle(default_selection: bool, backend: nxrt_engine::EngineDecodeBackend) {
+    // Run the two-token fixture through raw ORT feeds. Sharing the Engine
+    // decoder here would make this comparison blind to routing regressions.
+    fn reference_tokens(
+        env: &nxrt_ort::Environment,
+        path: &std::path::Path,
+        variant: Option<String>,
+    ) -> anyhow::Result<Vec<u32>> {
+        use nxrt_model_io::Value;
+        let selection = onnx_model_package::SelectionRequest {
+            variant,
+            execution_provider: Some("CPUExecutionProvider".into()),
+            precision: None,
+        };
+        let model = nxrt_model_io::ModelDirectory::load_with_package_selection(path, &selection)?;
+        let session = nxrt_ort::Session::new(
+            env,
+            &model.model_path,
+            nxrt_ort::SessionOptions::default().with_intra_op_threads(1),
+        )?;
+        let mut key = Value::from_vec_f32(vec![], &[1, 1, 0, 1])?;
+        let mut value = Value::from_vec_f32(vec![], &[1, 1, 0, 1])?;
+        let mut result = Vec::new();
+        for step in 0..2 {
+            let ids = Value::from_vec_i64(
+                vec![i64::from(result.last().copied().unwrap_or(0u32))],
+                &[1, 1],
+            )?;
+            let mask = Value::from_vec_i64(vec![1; step + 1], &[1, (step + 1) as i64])?;
+            let positions = Value::from_vec_i64(vec![step as i64], &[1, 1])?;
+            let mut outputs = session.run(&[
+                ("input_ids", &ids),
+                ("attention_mask", &mask),
+                ("position_ids", &positions),
+                ("past_key_values.0.key", &key),
+                ("past_key_values.0.value", &value),
+            ])?;
+            assert_eq!(outputs.len(), 3);
+            value = outputs.pop().unwrap();
+            key = outputs.pop().unwrap();
+            let logits = outputs[0].to_vec_f32_lossy()?;
+            assert_eq!(logits.len(), 2);
+            result.push(u32::from(logits[1] > logits[0]));
+        }
+        Ok(result)
+    }
+
+    async fn package_lifecycle(default_selection: bool, reference: Option<&nxrt_ort::Environment>) {
         let id = if default_selection {
             "owner/package"
         } else {
@@ -951,7 +998,6 @@ pub(crate) mod tests {
                             let mut engine = nxrt_engine::Engine::from_dir(
                                 path,
                                 nxrt_engine::EngineConfig {
-                                    decode_backend: backend,
                                     package_variant: spec.package_variant.clone(),
                                     native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
                                     ..Default::default()
@@ -964,11 +1010,15 @@ pub(crate) mod tests {
                             request.options.greedy = true;
                             request.options.max_new_tokens = 2;
                             request.options.stop_on_eos = false;
-                            assert_eq!(
-                                engine.generate(request).unwrap().token_ids,
-                                vec![1, 1],
-                                "{backend:?}"
-                            );
+                            let tokens = engine.generate(request).unwrap().token_ids;
+                            assert_eq!(tokens, vec![1, 1]);
+                            if let Some(env) = reference {
+                                assert_eq!(
+                                    tokens,
+                                    reference_tokens(env, path, spec.package_variant.clone())
+                                        .unwrap()
+                                );
+                            }
                         }
                     }
                     let mut spec = spec;

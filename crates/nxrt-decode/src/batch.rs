@@ -245,6 +245,12 @@ pub trait BatchedDecodeSession<'a> {
     fn supports_chunked_prefill(&self) -> bool {
         false
     }
+    /// Whether advancing N rows issues N independent forwards. Such a
+    /// decoder also supports single-token calls to `prefill_row_chunk`.
+    /// The manager times these separately from a fused device batch.
+    fn interleaves_independent_rows(&self) -> bool {
+        false
+    }
     /// Attempt to restore a cached prefix checkpoint (e.g., from a tiered
     /// RAM+SSD prefix block store) into an empty newly assigned `row`,
     /// returning the number of restored prefix tokens (`0` on miss).

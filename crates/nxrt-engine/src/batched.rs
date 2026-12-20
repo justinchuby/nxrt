@@ -1667,10 +1667,15 @@ impl<'a> ContinuousBatchManager<'a> {
             };
             let _rate_binding = rate.as_ref().map(|r| r.enter());
             self.record_forward(1, "prefill_row_chunk");
-            let position_ids = [row_len as i64];
-            let execution = self.observe_forward(&[row_index], &position_ids);
-            let _batch_owner =
-                crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::Prompt);
+            let execution = crate::execution_metrics::BatchForwardObservation::new(
+                crate::execution_metrics::ExecutedTokens(token_ids.len()),
+                crate::execution_metrics::ForwardRows(0),
+                crate::execution_metrics::SequenceLength(end),
+                crate::execution_metrics::BusyRequests(self.rows.iter().flatten().count()),
+            );
+            let _batch_owner = crate::execution_metrics::phase(
+                crate::execution_metrics::ExecutionClass::NestedBatch,
+            );
             let started = std::time::Instant::now();
             let maybe_logits = self
                 .decode
@@ -1699,6 +1704,41 @@ impl<'a> ContinuousBatchManager<'a> {
             return Ok(());
         }
 
+        // Independent slots share a scheduler turn, not a physical forward.
+        // Keep a separate rate owner per selection so a failed later row
+        // cannot hide work that has already completed.
+        if self.decode.interleaves_independent_rows() {
+            for (index, position) in decode_rows {
+                let rate = crate::execution_metrics::rate_step();
+                let _binding = rate.enter();
+                let row = self.rows[index]
+                    .as_mut()
+                    .context("missing interleaved row")?;
+                let token = *row
+                    .context_tokens
+                    .get(position)
+                    .context("missing interleaved token")?;
+                row.pending_rate = Some(rate.clone());
+                self.record_forward(1, "interleaved_row");
+                let observation = self.observe_forward(&[index], &[position as i64]);
+                let phase = crate::execution_metrics::phase(
+                    crate::execution_metrics::ExecutionClass::NestedBatch,
+                );
+                let start = std::time::Instant::now();
+                let logits = self
+                    .decode
+                    .prefill_row_chunk(index, &[i64::from(token)], position, true)
+                    .inspect_err(|_| crate::execution_metrics::uncovered_operation())?
+                    .context("interleaved single-row forward returned no logits")?;
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                observation.completed();
+                drop(phase);
+                self.prefill_pacer.repay_decode(elapsed);
+                let mut wrapped = nxrt_decode::batch::BatchStepLogits::HostRows(vec![Some(logits)]);
+                self.take_row_pending(&mut wrapped, index, 0)?;
+            }
+            return Ok(());
+        }
         let rate = crate::execution_metrics::rate_step();
         let _rate_binding = rate.enter();
         for &(row_index, _) in &decode_rows {
@@ -2781,6 +2821,10 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
             )?));
         }
         Ok(nxrt_decode::batch::BatchStepLogits::HostRows(rows))
+    }
+
+    fn interleaves_independent_rows(&self) -> bool {
+        true
     }
 
     fn supports_chunked_prefill(&self) -> bool {

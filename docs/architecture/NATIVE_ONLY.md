@@ -240,3 +240,16 @@ width, layer order, vocabulary mapping and weight aliases. Engine admits
 the source files and owns sessions, memory limits, verification, rollback
 and token generation. The metadata crate only describes portable contracts.
 Old wire discriminators remain readable.
+
+### Serving validation
+
+Run HTTP contracts through Native. For package selection, the explicit
+`ort_reference_package_lifecycle` test opens the CPU candidate through a
+test-only ORT session, builds independent input tensors and checks the
+two-token result against Native on both selected and unpruned packages.
+
+The HTTP driver sends the full rendered prompt. A session hit saves prompt
+work without appending the previous turn a second time. In continuous
+batching, report each physical interleaved row forward separately. Busy
+slots count all active requests when a forward runs. Two active CPU slots
+can therefore yield two busy slots per forward with one row advancing.

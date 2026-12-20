@@ -1,4 +1,4 @@
-//! Real Native and explicit ORT reference execution with contextual Regex
+//! Native execution with contextual Regex
 //! decoders. The pinned tokenizer is an independent terminal oracle; model
 //! output is selected by actual graph/logit processing, never a mocked stream.
 use axum::{
@@ -6,7 +6,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use nxrt_engine::execution_metrics::ExecutionMetrics;
-use nxrt_engine::{EngineConfig, EngineDecodeBackend, NativeDecodeDevice};
+use nxrt_engine::{EngineConfig, NativeDecodeDevice};
 use nxrt_server::{AppState, ParallelWorkerCount, ServerConfig, app};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
@@ -32,25 +32,17 @@ fn package(pattern: &str, content: &str) -> tempfile::TempDir {
     std::fs::write(path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
     root
 }
-fn fixture(
-    backend: EngineDecodeBackend,
-    pattern: &str,
-    content: &str,
-) -> (tempfile::TempDir, axum::Router) {
+fn fixture(pattern: &str, content: &str) -> (tempfile::TempDir, axum::Router) {
     let root = package(pattern, content);
-    let router = router(root.path(), backend, Arc::default());
+    let router = router(root.path(), Arc::default());
     (root, router)
 }
-fn router(
-    root: &Path,
-    backend: EngineDecodeBackend,
-    execution_metrics: Arc<ExecutionMetrics>,
-) -> axum::Router {
-    router_with_budget(root, backend, execution_metrics, 4 * 1024 * 1024)
+fn router(root: &Path, execution_metrics: Arc<ExecutionMetrics>) -> axum::Router {
+    router_with_budget(root, execution_metrics, 4 * 1024 * 1024)
 }
 fn router_with_budget(
     root: &Path,
-    backend: EngineDecodeBackend,
+
     execution_metrics: Arc<ExecutionMetrics>,
     replay_buffer_bytes: usize,
 ) -> axum::Router {
@@ -62,7 +54,6 @@ fn router_with_budget(
             replay_buffer_bytes,
             parallel: ParallelWorkerCount::ONE,
             engine_config: EngineConfig {
-                decode_backend: backend,
                 native_device: Some(NativeDecodeDevice::Cpu),
                 ..Default::default()
             },
@@ -160,14 +151,8 @@ fn adversarial_bias(root: &Path) -> Value {
     Value::Object(bias)
 }
 
-async fn constrained_case(
-    backend: EngineDecodeBackend,
-    pattern: &str,
-    content: &str,
-    tokens: usize,
-    schema: Value,
-) {
-    let (root, router) = fixture(backend, pattern, content);
+async fn constrained_case(pattern: &str, content: &str, tokens: usize, schema: Value) {
+    let (root, router) = fixture(pattern, content);
     let canonical = upstream_tokenizers::Tokenizer::from_file(root.path().join("tokenizer.json"))
         .unwrap()
         .decode(&vec![22; tokens], true)
@@ -201,9 +186,9 @@ async fn constrained_case(
         body["logprobs"] = json!(true);
         body["top_logprobs"] = json!(3);
         let (status, wire) = request(router.clone(), body).await;
-        assert_eq!(status, StatusCode::OK, "backend={backend:?} {wire}");
+        assert_eq!(status, StatusCode::OK, "Native {wire}");
         let (text, probabilities, count) = response_text(&wire, stream);
-        assert_eq!(text, canonical, "backend={backend:?}");
+        assert_eq!(text, canonical, "Native");
         assert_eq!(count, Some(tokens as u64));
         assert_eq!(
             probabilities.len(),
@@ -219,63 +204,19 @@ async fn constrained_case(
 }
 #[tokio::test]
 async fn native_contextual_anchored_regex_json_buffered_sse_probability_and_retry_are_canonical() {
-    constrained_case(
-        EngineDecodeBackend::Native,
-        r"\A(?:@source@)+\z",
-        "7",
-        2,
-        json!({"const":7}),
-    )
-    .await;
-}
-#[tokio::test]
-async fn explicit_ort_contextual_anchored_regex_json_buffered_sse_probability_and_retry_are_canonical()
- {
-    constrained_case(
-        EngineDecodeBackend::Ort,
-        r"\A(?:@source@)+\z",
-        "7",
-        2,
-        json!({"const":7}),
-    )
-    .await;
+    constrained_case(r"\A(?:@source@)+\z", "7", 2, json!({"const":7})).await;
 }
 #[tokio::test]
 async fn native_contextual_backreference_exact_continuation_masks_before_true_terminal() {
-    constrained_case(
-        EngineDecodeBackend::Native,
-        r"(@source@)\1",
-        "7",
-        2,
-        json!({"const":7}),
-    )
-    .await;
-}
-#[tokio::test]
-async fn explicit_ort_contextual_backreference_exact_continuation_and_probability_are_canonical() {
-    constrained_case(
-        EngineDecodeBackend::Ort,
-        r"(@source@)\1",
-        "7",
-        2,
-        json!({"const":7}),
-    )
-    .await;
+    constrained_case(r"(@source@)\1", "7", 2, json!({"const":7})).await;
 }
 #[tokio::test]
 async fn native_contextual_regex_capture_replacement_is_literal_content() {
-    constrained_case(
-        EngineDecodeBackend::Native,
-        r"(@source@)",
-        "\"$1\"",
-        1,
-        json!({"const":"$1"}),
-    )
-    .await;
+    constrained_case(r"(@source@)", "\"$1\"", 1, json!({"const":"$1"})).await;
 }
 #[tokio::test]
 async fn native_contextual_lookahead_uses_real_future_tokens_in_buffered_and_sse() {
-    let (root, router) = fixture(EngineDecodeBackend::Native, r"@source@(?=@source@)", "X");
+    let (root, router) = fixture(r"@source@(?=@source@)", "X");
     let canonical = upstream_tokenizers::Tokenizer::from_file(root.path().join("tokenizer.json"))
         .unwrap()
         .decode(&[22, 22], true)
@@ -289,7 +230,7 @@ async fn native_contextual_lookahead_uses_real_future_tokens_in_buffered_and_sse
 }
 #[tokio::test]
 async fn native_contextual_regex_does_not_reinterpret_raw_gbnf_or_lark_as_replaced_content() {
-    let (root, router) = fixture(EngineDecodeBackend::Native, r"(?:@source@)+", "7");
+    let (root, router) = fixture(r"(?:@source@)+", "7");
     let bias = adversarial_bias(root.path());
     let mut control = base(1, false);
     control["ignore_eos"] = json!(false);
@@ -347,7 +288,7 @@ async fn native_contextual_unicode_regex_obeys_whole_invalid_byte_run_and_actual
         canonical, "���",
         "invalid ByteFallback run invalidates its earlier valid-looking pair"
     );
-    let router = router(root.path(), EngineDecodeBackend::Native, Arc::default());
+    let router = router(root.path(), Arc::default());
     for stream in [false, true] {
         let mut body = base(3, stream);
         body.as_object_mut().unwrap().remove("logit_bias");
@@ -567,7 +508,7 @@ async fn live_wire(
     }
     String::from_utf8(bytes).unwrap()
 }
-async fn long_lifecycle(backend: EngineDecodeBackend) {
+async fn long_lifecycle() {
     let tokens = 512;
     let root = long_package(tokens);
     let original =
@@ -579,32 +520,8 @@ async fn long_lifecycle(backend: EngineDecodeBackend) {
         "lookahead must actually replace source, not only pass through"
     );
     let metrics = Arc::new(ExecutionMetrics::default());
-    let router = router(root.path(), backend, metrics.clone());
-    // Native callbacks must publish while execution is still active. The
-    // explicit ORT interpreted workflow declares whole-turn commit publication;
-    // its reference proof checks the complete canonical result instead.
-    let wire = if backend == EngineDecodeBackend::Native {
-        live_wire(router.clone(), &metrics, tokens, &canonical, false).await
-    } else {
-        let before = metrics.snapshot().predicted_tokens;
-        let (status, wire) = request(router.clone(), base(tokens, false)).await;
-        assert_eq!(status, StatusCode::OK, "whole-turn reference: {wire}");
-        assert_eq!(response_text(&wire, false).0, canonical);
-        assert_eq!(response_text(&wire, false).2, Some(tokens as u64));
-        wait_idle(&metrics).await;
-        assert_eq!(metrics.snapshot().predicted_tokens - before, tokens as u64);
-        let response = post_stream(router.clone(), base(tokens, true), None).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
-            .await
-            .unwrap();
-        wait_idle(&metrics).await;
-        assert_eq!(
-            metrics.snapshot().predicted_tokens - before,
-            2 * tokens as u64
-        );
-        String::from_utf8(bytes.to_vec()).unwrap()
-    };
+    let router = router(root.path(), metrics.clone());
+    let wire = live_wire(router.clone(), &metrics, tokens, &canonical, false).await;
     let (text, _, count) = response_text(&wire, true);
     assert_eq!(text, canonical);
     assert_eq!(count, Some(tokens as u64));
@@ -651,7 +568,7 @@ async fn long_lifecycle(backend: EngineDecodeBackend) {
         before_replay,
         "GET replay must not execute another generation/POST"
     );
-    if backend == EngineDecodeBackend::Native {
+    {
         let _cancelled = live_wire(router.clone(), &metrics, tokens, &canonical, true).await;
     }
     let before_retry = metrics.snapshot().predicted_tokens;
@@ -667,13 +584,13 @@ async fn long_lifecycle(backend: EngineDecodeBackend) {
     );
     wait_idle(&metrics).await;
     assert_eq!(metrics.snapshot().predicted_tokens - before_retry, 2);
-    if backend == EngineDecodeBackend::Ort {
+    {
         // This is the real response-byte policy passed to GenerateOptions, not
         // a shortened token request: the same 512-token canonical result does
         // not fit, whereas a two-token retry does. Whole-turn failures must not
         // publish a successful response or poison subsequent execution.
         let limited_metrics = Arc::new(ExecutionMetrics::default());
-        let limited = router_with_budget(root.path(), backend, limited_metrics.clone(), 1024);
+        let limited = router_with_budget(root.path(), limited_metrics.clone(), 1024);
         let (status, error) = request(limited.clone(), base(tokens, false)).await;
         assert!(
             !status.is_success(),
@@ -690,7 +607,7 @@ async fn long_lifecycle(backend: EngineDecodeBackend) {
         assert_eq!(
             status,
             StatusCode::OK,
-            "healthy reference retry after budget refusal: {wire}"
+            "healthy Native retry after budget refusal: {wire}"
         );
         assert_eq!(
             response_text(&wire, false).0,
@@ -702,9 +619,5 @@ async fn long_lifecycle(backend: EngineDecodeBackend) {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_regex_long_live_prefix_replay_and_active_cancel_keep_actual_execution_authority() {
-    long_lifecycle(EngineDecodeBackend::Native).await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explicit_ort_regex_long_whole_turn_canonical_sse_replay_and_budget_retry() {
-    long_lifecycle(EngineDecodeBackend::Ort).await;
+    long_lifecycle().await;
 }

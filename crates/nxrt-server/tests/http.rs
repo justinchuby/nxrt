@@ -927,11 +927,11 @@ async fn session_fork_routes_worker_local_id_collisions_without_leaking_failed_c
 }
 
 #[tokio::test]
-async fn session_fork_endpoint_reports_the_unsupported_participant_before_child() {
+async fn session_fork_endpoint_rejects_future_position_before_child() {
     let app = test_app_with_config(ServerConfig {
         parallel: nxrt_server::ParallelWorkerCount::ONE,
         engine_config: nxrt_engine::EngineConfig {
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+            decode_backend: nxrt_engine::EngineDecodeBackend::Native,
             ..Default::default()
         },
         ..Default::default()
@@ -967,7 +967,7 @@ async fn session_fork_endpoint_reports_the_unsupported_participant_before_child(
                 .method("POST")
                 .uri(format!("/v1/sessions/{source}/fork"))
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "position": 0 }).to_string()))
+                .body(Body::from(json!({ "position": 99999 }).to_string()))
                 .unwrap(),
         )
         .await
@@ -979,7 +979,7 @@ async fn session_fork_endpoint_reports_the_unsupported_participant_before_child(
         body["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("runner-owned decoder KV"),
+            .contains("current committed length"),
         "{body}"
     );
 
@@ -2303,11 +2303,11 @@ async fn streaming_chat_completions_stop_sequence_finishes_before_max_tokens() {
 }
 
 #[tokio::test]
-async fn ort_chat_completions_reuses_persistent_session() {
+async fn native_chat_completions_reuses_persistent_session() {
     let app = test_app_with_config(ServerConfig {
         parallel: nxrt_server::ParallelWorkerCount::ONE,
         engine_config: nxrt_engine::EngineConfig {
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+            decode_backend: nxrt_engine::EngineDecodeBackend::Native,
             ..Default::default()
         },
         ..Default::default()
