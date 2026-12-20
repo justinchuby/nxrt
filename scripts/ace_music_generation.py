@@ -198,7 +198,15 @@ def _lm_capacity(out_dir):
 
 
 def write_package(
-    snapshot, out_dir, source, *, bpm=104, key="C major", seed=42, steps=16
+    snapshot,
+    out_dir,
+    source,
+    *,
+    bpm=104,
+    key="C major",
+    seed=42,
+    steps=16,
+    stream_first_frames=None,
 ):
     if not 0 <= seed < 2**64:
         raise ValueError("use an unsigned 64-bit seed for music sampling")
@@ -304,7 +312,7 @@ def write_package(
         loop,
         *program["steps"],
     ]
-    _publish_variants(out_dir, package, program, decoder)
+    _publish_variants(out_dir, package, program, decoder, stream_first_frames)
 
 
 def _continuation(out_dir, codes):
@@ -412,7 +420,7 @@ def _continuation(out_dir, codes):
     return program
 
 
-def _publish_variants(out_dir, package, program, decoder):
+def _publish_variants(out_dir, package, program, decoder, stream_first_frames=None):
     """Keep one copy of every model graph and vary only the orchestration."""
     root = package["pipeline"]["workflow"]
     condition, loop, *_ = root["steps"]
@@ -507,7 +515,7 @@ def _publish_variants(out_dir, package, program, decoder):
             "audio": {**pcm, "media": {**pcm["media"], "delivery": "streaming"}},
         },
     }
-    audio.pipeline_windows(stream, out_dir, decoder)
+    audio.pipeline_windows(stream, out_dir, decoder, stream_first_frames)
     # The converter stores each learned graph's weights in one adjacent
     # .onnx.data shard. Use file sizes without loading weights into Python.
     learned = set(audio.audio_models()) | {

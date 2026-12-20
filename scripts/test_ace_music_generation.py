@@ -144,9 +144,7 @@ class PackageTest(unittest.TestCase):
             for a, b in zip(short, long, strict=True):
                 np.testing.assert_array_equal(a, b[:64])
 
-    def test_variants_use_the_same_graphs_and_transfer_code_rows(self):
-        import json
-
+    def publish(self, root, first=None):
         import yaml
         from ace_music_generation import _publish_variants
 
@@ -157,22 +155,129 @@ class PackageTest(unittest.TestCase):
         package = yaml.safe_load(
             (catalogue / "27-ace-music-v1-flash-caption-to-audio.yaml").read_text()
         )
+        import ace_music_audio_workflow as audio
+
+        for key in set(audio.audio_models()) | {
+            "lm_prelude",
+            "lm_recurrent_block",
+            "lm_coda",
+        }:
+            (root / f"{key}.onnx.data").write_bytes(bytes(1024))
+        _publish_variants(
+            root,
+            package,
+            package["pipeline"]["additional_workflows"]["render_audio"],
+            {},
+            first,
+        )
+
+    def test_stream_prefix_and_tail_are_contiguous(self):
+        import json
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            import ace_music_audio_workflow as audio
-
-            for key in set(audio.audio_models()) | {
-                "lm_prelude",
-                "lm_recurrent_block",
-                "lm_coda",
-            }:
-                (root / f"{key}.onnx.data").write_bytes(bytes(1024))
-            _publish_variants(
-                root,
-                package,
-                package["pipeline"]["additional_workflows"]["render_audio"],
-                {},
+            self.publish(root, 96)
+            stream = json.loads((root / "stream.yaml").read_text())["pipeline"][
+                "workflow"
+            ]
+            package = json.loads((root / "inference_metadata.yaml").read_text())[
+                "pipeline"
+            ]
+            full = package["workflow"]
+            resident = package["additional_workflows"][
+                full["manifest"]["streaming_program"]
+            ]
+            self.assertEqual(stream["steps"], resident["steps"])
+            self.assertEqual(
+                full["steps"][-1]["steps"][0]["component"], "open_codec_window"
             )
+            self.assertEqual(
+                stream["steps"][-1]["steps"][0]["component"], "stream_open_codec_window"
+            )
+            for key, component in stream["components"].items():
+                self.assertEqual(full["components"][key], component)
+            edges = stream["manifest"]["window_edges"]
+            self.assertEqual(
+                [(e["first"], e["stride"]) for e in edges], [(112, 96), (96, 96)]
+            )
+
+            def graph(step):
+                name = step["component"]
+                return ReferenceEvaluator(
+                    str(root / stream["components"][name]["implementation"]["artifact"])
+                )
+
+            denoise, codec = stream["steps"][-2:]
+            count = graph(stream["steps"][3])
+            open_window = graph(denoise["steps"][0])
+            open_codec = graph(codec["steps"][0])
+            for size in (
+                1,
+                95,
+                96,
+                97,
+                112,
+                113,
+                127,
+                128,
+                129,
+                192,
+                193,
+                208,
+                209,
+                4500,
+            ):
+                with self.subTest(size=size):
+                    ids = np.arange(size, dtype=np.int64)
+                    song = np.broadcast_to(ids[:, None], (size, 128)).astype(np.float32)
+                    _, windows, chunks = count.run(None, {"noise": song})
+                    stable = 0
+                    for i in range(windows.item()):
+                        codes, _, _, rows, mask, _ = open_window.run(
+                            None,
+                            {
+                                "codes": ids,
+                                "noise": song,
+                                "song": song,
+                                "index": np.array([i], np.int64),
+                            },
+                        )
+                        np.testing.assert_array_equal(codes, rows)
+                        self.assertEqual(rows[-1] + 1, min(size, 112 + i * 96))
+                        self.assertEqual(rows[~mask[:, 0]][0], stable)
+                        stable = size if rows[-1] + 1 == size else rows[-1] + 1 - 16
+                    self.assertEqual(stable, size)
+                    played = []
+                    for i in range(chunks.item()):
+                        latent, start, end = open_codec.run(
+                            None, {"song": song, "index": np.array([i], np.int64)}
+                        )
+                        self.assertEqual(latent[0, -1, 0] + 1, min(size, 96 + i * 96))
+                        self.assertEqual(start.item() % 1920, 0)
+                        self.assertEqual(end.item() % 1920, 0)
+                        self.assertTrue(
+                            0 <= start.item() < end.item() <= latent.shape[1] * 1920
+                        )
+                        played.extend(
+                            latent[0, start.item() // 1920 : end.item() // 1920, 0]
+                        )
+                    np.testing.assert_array_equal(played, ids)
+
+    def test_first_window_must_leave_room_for_overlap(self):
+        import ace_music_audio_workflow as audio
+
+        for first in (0, 32, 129):
+            with self.assertRaisesRegex(
+                ValueError, f"stream-first-frames.*got {first}"
+            ):
+                audio.pipeline_windows({}, None, {}, first)
+
+    def test_variants_use_the_same_graphs_and_transfer_code_rows(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.publish(root)
             manifest = json.loads((root / "manifest.json").read_text())
             variants = manifest["components"]["model"]["variants"]
             self.assertEqual(
@@ -257,6 +362,14 @@ class PackageTest(unittest.TestCase):
                 [e["cell"] for e in stream["manifest"]["window_edges"]],
                 ["music_codes", "song"],
             )
+            self.assertEqual(
+                [
+                    (edge["first"], edge["stride"])
+                    for edge in stream["manifest"]["window_edges"]
+                ],
+                [(144, 96), (128, 96)],
+            )
+            self.assertNotIn("stream_open_codec_window", full["components"])
             self.assertNotIn("lm_coda", workflows["render"]["components"])
             self.assertNotIn("audio_decoder", workflows["codes"]["components"])
             adapter = full["components"]["speech_text_assembly"]
