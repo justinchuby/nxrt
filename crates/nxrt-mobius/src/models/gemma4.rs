@@ -174,6 +174,7 @@ pub(crate) struct Gemma4Attention {
     pub(crate) head_width: usize,
     pub(crate) epsilon: f32,
     pub(crate) cache_dtype: DataType,
+    pub(crate) value_cache_dtype: DataType,
     pub(crate) window: Option<SlidingWindowMask>,
 }
 
@@ -318,7 +319,7 @@ impl Gemma4 {
                         i,
                         "value",
                         &shape,
-                        layer.attn.cache_dtype,
+                        layer.attn.value_cache_dtype,
                         mode(StatePortRole::Value),
                     )?;
                     let g_idx = groups.len();
@@ -524,7 +525,7 @@ impl Gemma4 {
                                 } else {
                                     src.key.clone()
                                 };
-                                let v_4d = if a.cache_dtype != DataType::Float32 {
+                                let v_4d = if a.value_cache_dtype != DataType::Float32 {
                                     op.cast(&src.value, DataType::Float32)?
                                 } else {
                                     src.value.clone()

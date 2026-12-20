@@ -50,15 +50,14 @@
 # 1. Cannot catch RUNTIME dispatch errors (e.g. a backend enum arm that
 #    compiles but is never reached).  That is dispatch-reachability territory
 #    (check_dispatch_reachability.py).
-# 2. On macOS local dev, crates with FFI build scripts (ort-sys, cpuinfo) fail
+# 2. On macOS local dev, crates with FFI build scripts (cpuinfo) fail
 #    cross-compilation because Linux system headers are unavailable.  The
-#    script falls back to the ort-sys-free subset.  CI (Linux) runs the full
+#    script falls back to the FFI-free subset.  CI (Linux) runs the full
 #    set.
 # 3. Windows-specific cfg issues (target_os = "windows") are not exercised.
 #    The portable test matrix covers Windows; this script covers "not macOS."
 # 4. The aarch64 pass needs a cross toolchain, not just a rustup target:
-#    ort-sys runs bindgen against onnxruntime_c_api.h for the target (so clang
-#    needs arm64 libc headers) and nxrt-cpuinfo's cmake build script
+#    nxrt-cpuinfo uses bindgen with arm64 libc headers and its CMake script
 #    compiles C for the target.  ubuntu-latest ships neither, so the workflow
 #    installs gcc-aarch64-linux-gnu and libc6-dev-arm64-cross.  Without them
 #    the pass drops to the FFI-free subset — which excludes nxrt-ep-cpu
@@ -78,9 +77,10 @@ TARGET="x86_64-unknown-linux-gnu"
 ARCH_TARGET="aarch64-unknown-linux-gnu"
 
 # The full offline crate set from CI — every crate whose normal+dev dependency
-# tree contains no ort-sys/CUDA dependency that needs a native toolchain.
+# tree contains no reference-runtime/CUDA dependency that needs a native toolchain.
 # Keep this native package list aligned with the offline CI lane.
 CRATES_FULL=(
+    nxrt-api
     nxrt-metadata
     nxrt-kv
     nxrt-runtime-config
@@ -108,17 +108,13 @@ CRATES_FULL=(
     nxrt-hostmon
 )
 
-# Subset that compiles without ort-sys or cmake-based build scripts.
+# Subset that compiles without cmake-based build scripts.
 # These crates have no FFI build dependencies that require cross-linker
 # or system headers for the target.  On macOS this is the best we can do
 # without installing a Linux sysroot.
 #
-# Excluded from the full set:
-#   nxrt-ep-api, nxrt-ep-cpu — depend on nxrt-ort-sys
-#   nxrt-session, nxrt-capi  — depend on nxrt-ort-sys
-#   nxrt-eager                       — depends on nxrt-ort-sys
-#   nxrt-cpuinfo                     — cmake build script needs gcc
 CRATES_NO_FFI=(
+    nxrt-api
     nxrt-metadata
     nxrt-kv
     nxrt-runtime-config
@@ -181,23 +177,23 @@ if [ "$HOST_OS" = "Linux" ]; then
         # exports CI=1 for unrelated reasons does not get this failure.
         echo "✗ aarch64 cross toolchain missing on GitHub Actions." >&2
         echo "  The cross-arch pass needs gcc-aarch64-linux-gnu and" >&2
-        echo "  libc6-dev-arm64-cross: ort-sys runs bindgen for the target and" >&2
-        echo "  clang needs arm64 libc headers to parse onnxruntime_c_api.h." >&2
+        echo "  libc6-dev-arm64-cross: nxrt-cpuinfo uses target headers and" >&2
+        echo "  clang needs arm64 libc headers to parse cpuinfo.h." >&2
         echo "  Add them to the workflow step that runs this script." >&2
         exit 2
     else
         ARCH_CRATES=("${CRATES_NO_FFI[@]}")
-        ARCH_SKIPPED="nxrt-ep-cpu and the other ort-sys/cmake crates"
+        ARCH_SKIPPED="nxrt-ep-cpu and the other cmake crates"
         ARCH_SKIP_HINT="Install gcc-aarch64-linux-gnu and libc6-dev-arm64-cross to check them; CI does. Until then this pass cannot see arch-gating bugs in the CPU kernels, which is the main thing it is for."
         ARCH_SCOPE_NOTE="FFI-free subset (no aarch64 cross toolchain)"
     fi
 else
-    # On macOS (or other non-Linux hosts), ort-sys and cpuinfo need Linux
+    # On macOS (or other non-Linux hosts), cpuinfo needs Linux
     # system headers that are unavailable without a cross-sysroot.  Fall back
     # to the FFI-free subset.  This still catches os-gating errors in the IR,
     # optimizer, and loader crates — and CI (Linux) covers the rest.
     CRATES=("${CRATES_NO_FFI[@]}")
-    SCOPE_NOTE="FFI-free subset (ort-sys/cpuinfo excluded — CI covers the full set)"
+    SCOPE_NOTE="FFI-free subset (cpuinfo excluded — CI covers the full set)"
     ARCH_CRATES=("${CRATES_NO_FFI[@]}")
     ARCH_SCOPE_NOTE="$SCOPE_NOTE"
     ARCH_SKIPPED="nxrt-ep-cpu and the other FFI crates"

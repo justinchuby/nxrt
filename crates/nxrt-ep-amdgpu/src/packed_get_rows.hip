@@ -11,7 +11,9 @@ extern "C" __global__ void packed_get_rows(
                                           : static_cast<const int*>(ids)[selected];
         const long long row = raw < 0 ? raw + rows : raw;
         if (row < 0 || row >= rows) {
+#ifndef NXRT_PACKED_ROWS_SEALED
             if (lane % width == 0) atomicOr(invalid, 1u);
+#endif
             continue;
         }
         const unsigned long long source = static_cast<unsigned long long>(row) * width + lane % width;

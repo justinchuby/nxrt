@@ -10,6 +10,15 @@ Every EP plugin `cdylib` speaks the **standard ONNX Runtime Plugin EP C ABI** as
 - **Third-party compatibility**: Any standard ORT EP plugin loads into `nxrt` with zero nxrt-specific exports.
 - **Upstream compatibility**: First-party plugins (`nxrt-ep-cpu-plugin`, `nxrt-ep-cuda-plugin`, `nxrt-ep-drift-plugin`) remain standard ORT EP plugins usable inside upstream ONNX Runtime.
 
+The Rust wire declarations live in [`nxrt-api`](../../crates/nxrt-api/README.md)
+and are shared by the Native host and plugin exports. They retain the ORT wire
+names and callback layout without requiring the ORT SDK, a reference runtime,
+or build-time binding generation. `nxrt-ep-api::abi` implements the Native
+host side; the ORT reference adapter is a separate consumer of the same
+declarations. For C or C++, the nxrt extension headers forward-declare opaque
+handles. Code that accesses the full `OrtApi` table must include the matching
+ABI header explicitly.
+
 ### Single Extension Discovery Entry Point (`nxrt_ep_query_extensions_v1`)
 
 Plugins that opt into nxrt-native capabilities export **one** additional C symbol alongside `CreateEpFactories`:
@@ -119,9 +128,22 @@ graph in its compiled routing order. The private Native
 `nxrt.device_submission` v1 capability certifies the active Compute
 context, its exact stream and the lifetime of its State and bindings.
 The existing invocation fence gates publication and retirement; an
-uncertain fence quarantines both the graph and its bindings. Neither
-profile changes ordinary ROCm placement, permits eager fallback, or
-retains graph addresses across invocations.
+uncertain fence quarantines both the graph and its bindings. These two
+per-invocation paths do not retain graph addresses across calls.
+
+Retained replay is a separate Native-private opt-in for eligible symbolic
+strict Device aggregate partitions. The caller prepares a replay from the
+compiled invocation with maximum symbolic extents and the exact compiled
+past/present port pairs. Independent mask conversions get separate typed
+scratch slots; each slot has a checked logical extent within its reserved
+capacity. Two disjoint private KV banks carry the last completed state and
+receive the next result. The provider can update and reuse the HIP Graph
+executable across steps within
+the declared extents. It exposes no Device buffer handles; Host results and
+new KV state are published only after completion and readback succeed. An
+unconfirmed submission quarantines its graph and backing instead of reusing
+them. Neither retained nor invocation-local execution captures the whole model,
+changes ordinary ROCm placement, or permits eager fallback.
 
 ### Closed rewrites with strict Device initializers
 

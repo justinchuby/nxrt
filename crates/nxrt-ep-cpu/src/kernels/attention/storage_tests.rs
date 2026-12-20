@@ -34,11 +34,27 @@ fn stored(dtype: DataType, shape: &[usize], data: &[f32]) -> Owned {
         DataType::Float32 => Owned::f32(shape, data),
         DataType::Float16 => Owned::f16(shape, data),
         DataType::BFloat16 => Owned::bf16(shape, data),
+        DataType::Float8E4M3FN => {
+            use nxrt_ep_api::float8_cast::{CastOptions, Float8};
+            let mut out = Owned::zeros(dtype, shape);
+            out.bytes = data
+                .iter()
+                .map(|&v| Float8::E4M3FN.encode(v.into(), CastOptions::defaults(23)))
+                .collect();
+            out
+        }
         _ => panic!("test fixture requested a non-cache dtype"),
     }
 }
 
 fn dense(tensor: &Owned) -> Vec<f32> {
+    if tensor.dtype == DataType::Float8E4M3FN {
+        return tensor
+            .bytes
+            .iter()
+            .map(|&x| nxrt_ep_api::float8_cast::Float8::E4M3FN.decode(x) as f32)
+            .collect();
+    }
     to_dense_f32_widen("independent test storage", &tensor.view())
         .unwrap()
         .into_owned()
@@ -112,7 +128,7 @@ fn expected_present(past: &Owned, current: &Owned) -> Owned {
 }
 
 fn compare_case(
-    dtype: DataType,
+    (dtype, value_dtype): (DataType, DataType),
     precision: KvComputePrecision,
     q_seq: usize,
     past_seq: usize,
@@ -136,7 +152,7 @@ fn compare_case(
         &data(batch * kv_heads * q_seq * dim, 1.),
     );
     let v = stored(
-        dtype,
+        value_dtype,
         &[batch, kv_heads, q_seq, v_dim],
         &data(batch * kv_heads * q_seq * v_dim, 2.),
     );
@@ -146,7 +162,7 @@ fn compare_case(
         &data(batch * kv_heads * past_seq * dim, 3.),
     );
     let pv = stored(
-        dtype,
+        value_dtype,
         &[batch, kv_heads, past_seq, v_dim],
         &data(batch * kv_heads * past_seq * v_dim, 4.),
     );
@@ -208,7 +224,7 @@ fn compare_case(
     let mut actual = vec![
         output_y(),
         Owned::zeros(dtype, &k_expected.shape),
-        Owned::zeros(dtype, &v_expected.shape),
+        Owned::zeros(value_dtype, &v_expected.shape),
     ];
     if capture.is_some() {
         actual.push(output_qk());
@@ -269,10 +285,21 @@ fn compare_case(
 
 #[test]
 fn storage_attention_preserves_gqa_masks_windows_and_live_qk_outputs() {
+    use DataType::{BFloat16, Float8E4M3FN as F8, Float16, Float32};
+    for pair in [(Float16, F8), (F8, BFloat16), (Float32, F8), (F8, F8)] {
+        compare_case(pair, KvComputePrecision::Storage, 1, 19, true, Some(3));
+    }
     for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
         for window in [false, true] {
             for capture in [None, Some(0), Some(1), Some(2), Some(3)] {
-                compare_case(dtype, KvComputePrecision::Storage, 3, 2, window, capture);
+                compare_case(
+                    (dtype, dtype),
+                    KvComputePrecision::Storage,
+                    3,
+                    2,
+                    window,
+                    capture,
+                );
             }
         }
     }
@@ -282,7 +309,14 @@ fn storage_attention_preserves_gqa_masks_windows_and_live_qk_outputs() {
 fn temporary_audio_kv_rounding_keeps_persistent_float32_history() {
     for precision in [KvComputePrecision::Float16, KvComputePrecision::BFloat16] {
         for capture in [None, Some(3)] {
-            compare_case(DataType::Float32, precision, 2, 600, false, capture);
+            compare_case(
+                (DataType::Float32, DataType::Float32),
+                precision,
+                2,
+                600,
+                false,
+                capture,
+            );
         }
     }
 }

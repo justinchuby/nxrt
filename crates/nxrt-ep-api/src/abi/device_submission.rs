@@ -2,14 +2,15 @@
 
 use std::{ffi::c_void, num::NonZeroUsize, ptr};
 
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 
 use super::host::{HostKernelContext, status_error};
-use crate::device_recording::ReplaySubmission;
+use crate::device_recording::{ReplayIndexSeal, ReplaySubmission};
 
 pub(super) const API_NAME: &[u8] = b"nxrt.device_submission";
 pub(super) const API_VERSION: u32 = 1;
 pub(super) const REPLAY_VERSION: u32 = 2;
+pub(super) const SCRATCH_VERSION: u32 = 3;
 
 #[repr(C)]
 struct DeviceSubmissionApi {
@@ -41,12 +42,204 @@ static REPLAY_API: DeviceReplayApi = DeviceReplayApi {
     active_slot,
 };
 
+type ScratchCallback = unsafe extern "C" fn(
+    *const ort::OrtKernelContext,
+    *const ort::OrtMemoryInfo,
+    usize,
+    i32,
+    usize,
+    *mut *mut c_void,
+) -> ort::OrtStatusPtr;
+type IndexCallback =
+    unsafe extern "C" fn(*const ort::OrtKernelContext, ReplayIndexSeal, usize) -> u8;
+
+#[repr(C)]
+struct DeviceReplayScratchApi {
+    size: u32,
+    version: u32,
+    allocate: ScratchCallback,
+    verify_index: IndexCallback,
+}
+
+static SCRATCH_API: DeviceReplayScratchApi = DeviceReplayScratchApi {
+    size: size_of::<DeviceReplayScratchApi>() as u32,
+    version: SCRATCH_VERSION,
+    allocate: allocate_scratch,
+    verify_index,
+};
+
+unsafe extern "C" fn verify_index(
+    context: *const ort::OrtKernelContext,
+    seal: ReplayIndexSeal,
+    address: usize,
+) -> u8 {
+    if context.is_null() || address == 0 {
+        return 0;
+    }
+    // SAFETY: Only the Native host services this call for its live context.
+    let host = unsafe { &*context.cast::<HostKernelContext<'_>>() };
+    u8::from(
+        host.device_submission_active
+            && host.device_replay.is_some()
+            && host.device_index_seal == Some(seal)
+            && host.matches_sealed_index(seal.input, address),
+    )
+}
+
 pub(super) fn api_ptr() -> *const c_void {
     ptr::from_ref(&API).cast()
 }
 
 pub(super) fn replay_api_ptr() -> *const c_void {
     ptr::from_ref(&REPLAY_API).cast()
+}
+
+pub(super) fn scratch_api_ptr() -> *const c_void {
+    ptr::from_ref(&SCRATCH_API).cast()
+}
+
+unsafe extern "C" fn allocate_scratch(
+    context: *const ort::OrtKernelContext,
+    info: *const ort::OrtMemoryInfo,
+    slot: usize,
+    dtype: i32,
+    bytes: usize,
+    out: *mut *mut c_void,
+) -> ort::OrtStatusPtr {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if out.is_null() {
+            return Err("retained scratch needs a writable allocation result".to_owned());
+        }
+        unsafe { out.write(ptr::null_mut()) };
+        if context.is_null() || info.is_null() {
+            return Err(
+                "retained scratch needs a live Compute context and Device memory descriptor".into(),
+            );
+        }
+        // SAFETY: Only the Native host services this call for its context.
+        let host = unsafe { &*context.cast::<HostKernelContext<'_>>() };
+        let scratch = host
+            .device_scratch
+            .as_ref()
+            .filter(|_| host.device_submission_active && host.device_replay.is_some())
+            .ok_or("retained scratch requires the active Native Device replay call")?;
+        let mut scratch = scratch
+            .try_borrow_mut()
+            .map_err(|_| "retained scratch callback cannot be reentered")?;
+        let address = scratch
+            .allocate_replay(info, slot, dtype, bytes)
+            .map_err(|error| error.to_string())?;
+        unsafe { out.write(address) };
+        Ok(())
+    }));
+    match result {
+        Ok(Ok(())) => ptr::null_mut(),
+        Ok(Err(error)) => status_error(&error),
+        Err(_) => status_error(
+            "retained scratch callback panicked; recreate the prepared Device recording",
+        ),
+    }
+}
+
+/// Scoped binding of the Native retained scratch capability.
+pub struct ReplayScratchAllocator<'a> {
+    api: &'a ort::OrtApi,
+    context: *const ort::OrtKernelContext,
+    allocate: ScratchCallback,
+    verify_index: Option<IndexCallback>,
+}
+
+impl<'a> ReplayScratchAllocator<'a> {
+    /// # Safety
+    /// Use only with the live, certified retained Compute context from `api`
+    /// and never extend its lifetime.
+    pub unsafe fn discover(
+        api: &'a ort::OrtApi,
+        context: *const ort::OrtKernelContext,
+    ) -> Result<Self, String> {
+        let unsupported = || {
+            "retained Device recording needs typed replay scratch support from the matching Native host".to_owned()
+        };
+        let (Some(query), Some(release)) = (api.GetExecutionProviderApi, api.ReleaseStatus) else {
+            return Err(unsupported());
+        };
+        let mut table = ptr::null();
+        let status = unsafe {
+            query(
+                c"nxrt.device_submission".as_ptr(),
+                SCRATCH_VERSION,
+                &mut table,
+            )
+        };
+        if !status.is_null() {
+            unsafe { release(status) };
+            return Err(unsupported());
+        }
+        if table.is_null() {
+            return Err(unsupported());
+        }
+        let table = table.cast::<DeviceReplayScratchApi>();
+        let size = unsafe { ptr::addr_of!((*table).size).read() } as usize;
+        if size < std::mem::offset_of!(DeviceReplayScratchApi, verify_index)
+            || unsafe { ptr::addr_of!((*table).version).read() } != SCRATCH_VERSION
+        {
+            return Err(unsupported());
+        }
+        let allocate = unsafe { ptr::addr_of!((*table).allocate).read() };
+        let verify_index = (size >= size_of::<DeviceReplayScratchApi>())
+            .then(|| unsafe { ptr::addr_of!((*table).verify_index).read() });
+        Ok(Self {
+            api,
+            context,
+            allocate,
+            verify_index,
+        })
+    }
+
+    /// # Safety
+    /// The context must still be active, and the address must come from the
+    /// exact routed GetRows operand, before any recording touches it.
+    pub unsafe fn verify_index(&self, seal: ReplayIndexSeal, address: usize) -> bool {
+        self.verify_index
+            .is_some_and(|verify| unsafe { verify(self.context, seal, address) == 1 })
+    }
+
+    /// # Safety
+    /// The memory descriptor must belong to the current Device context;
+    /// only use the address through this call's owned recording.
+    pub unsafe fn allocate(
+        &self,
+        info: *const ort::OrtMemoryInfo,
+        slot: usize,
+        dtype: i32,
+        bytes: usize,
+    ) -> Result<*mut c_void, String> {
+        let mut address = ptr::null_mut();
+        let status =
+            unsafe { (self.allocate)(self.context, info, slot, dtype, bytes, &mut address) };
+        if !status.is_null() {
+            let info = self.api.GetErrorMessage.map(|get| unsafe { get(status) });
+            let reason = info
+                .filter(|info| !info.is_null())
+                .map(|info| unsafe {
+                    std::ffi::CStr::from_ptr(info)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_else(|| {
+                    "Native did not return a scratch diagnostic; inspect compiled scratch bindings"
+                        .into()
+                });
+            unsafe { self.api.ReleaseStatus.expect("checked scratch ABI")(status) };
+            return Err(reason);
+        }
+        if address.is_null() {
+            return Err(format!(
+                "Native returned a null retained scratch slot {slot}; recreate the prepared Device recording"
+            ));
+        }
+        Ok(address)
+    }
 }
 
 unsafe extern "C" fn active_slot(

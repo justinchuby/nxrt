@@ -2,12 +2,12 @@
 //! `OrtApi::GetTensorMemoryInfo` on a CPU tensor.
 //!
 //! Lives in `nxrt-ort-testkit` so `nxrt-ep-api` can test with
-//! `--no-default-features` without pulling `nxrt-ort-sys` / `libclang`.
+//! `--no-default-features` without pulling the plugin bridge.
 
 use std::ptr;
 
+use nxrt_api as ort;
 use nxrt_ir::DataType;
-use nxrt_ort_sys as ort;
 
 fn assert_cpu_memory_descriptor(api: &ort::OrtApi, value: *const ort::OrtValue) {
     unsafe {

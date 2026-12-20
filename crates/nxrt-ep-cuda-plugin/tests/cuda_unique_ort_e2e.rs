@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Mutex, MutexGuard};
 
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 
 static ORT_LOCK: Mutex<()> = Mutex::new(());
 

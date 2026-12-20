@@ -63,15 +63,34 @@ pub use provider::AmdGpuExecutionProvider;
 /// ONNX opset supported by the native AMD GPU path.
 pub const ONNX_OPSET: u64 = 29;
 
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn is_retained_rms_norm(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
+    kernel
+        .as_any()
+        .downcast_ref::<rms_norm::RmsNorm>()
+        .is_some_and(|norm| norm.graph_api.is_some() && norm.kernel.replay_supported())
+}
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn retained_get_rows_width(kernel: &dyn nxrt_ep_api::Kernel) -> Option<usize> {
+    kernel
+        .as_any()
+        .downcast_ref::<packed_get_rows::GetRows>()?
+        .retained_width()
+}
+
 /// Typed scope of the first retained profile: one shared BOOL scratch value
 /// produced by the aggregate INT64 mask converter.
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
-pub fn retained_mask_scratch_divisor(kernel: &dyn nxrt_ep_api::Kernel) -> Option<usize> {
-    let converter = kernel
+pub fn retained_mask_dtype(kernel: &dyn nxrt_ep_api::Kernel) -> Option<nxrt_ir::DataType> {
+    kernel
         .as_any()
-        .downcast_ref::<cache_attention::MaskConversion>()?;
-    (converter.aggregate && converter.kernel.replay_supported()).then_some(size_of::<i64>())
+        .downcast_ref::<cache_attention::MaskConversion>()
+        .filter(|converter| converter.aggregate && converter.kernel.replay_supported())
+        .map(|_| nxrt_ir::DataType::Bool)
 }
 
 /// (Original compiled kernel input, output) in K then V order.

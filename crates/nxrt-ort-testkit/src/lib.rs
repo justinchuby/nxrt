@@ -36,7 +36,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 
 /// One real ONNX Runtime library and default environment for the test process.
 ///
@@ -202,39 +202,6 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// The ORT version this workspace pins, read from `ort-sys`' build script.
-///
-/// `ort-sys` declares `const ORT_VERSION: &str = "x.y.z"` and downloads exactly
-/// that native wheel, so the build script is the single source of truth. The
-/// generated bindings expose the ABI version but not this release string, so
-/// the testkit reads the declaration from the build script.
-///
-/// `None` means the pin could not be established — the source tree is not
-/// present beside the test binary, which happens when a prebuilt binary is run
-/// on a machine that no longer has the checkout. Callers must degrade
-/// *visibly*, never silently.
-fn pinned_ort_version() -> Option<String> {
-    static PIN: OnceLock<Option<String>> = OnceLock::new();
-    PIN.get_or_init(|| {
-        let build_rs = workspace_root().join("crates/nxrt-ort-sys/build.rs");
-        let text = std::fs::read_to_string(build_rs).ok()?;
-        parse_pinned_version(&text)
-    })
-    .clone()
-}
-
-/// Extract `const ORT_VERSION: &str = "..."` from `ort-sys`' build script.
-///
-/// Split out from the read so the parse can be tested against the real file
-/// contents without a filesystem fixture.
-fn parse_pinned_version(build_rs: &str) -> Option<String> {
-    let line = build_rs
-        .lines()
-        .find(|line| line.trim_start().starts_with("const ORT_VERSION"))?;
-    let value = line.split('"').nth(1)?;
-    (!value.is_empty()).then(|| value.to_string())
-}
-
 /// Version recorded in the native-runtime cache by
 /// `ort-sys`' build script.
 ///
@@ -297,29 +264,23 @@ fn scan_build_dir(build_dir: &Path) -> Vec<PathBuf> {
 ///
 /// So the pin decides. Candidates that are not the pinned version are not
 /// eligible, however many or few there are, and a single stale extraction is
-/// refused exactly like a mixed set. Only when the pin cannot be read at all
-/// does this fall back to requiring the candidates to agree with each other.
+/// refused exactly like a mixed set. The release pin is compiled into nxrt-api.
 fn single_candidate(build_dir: &Path) -> Option<PathBuf> {
     let candidates = scan_build_dir(build_dir);
     let versions: Vec<Option<String>> = candidates
         .iter()
         .map(|d| candidate_ort_version(d))
         .collect();
-    let pin = pinned_ort_version();
-    if pin.is_none() && !candidates.is_empty() {
-        warn_pin_unreadable();
-    }
-    match resolve_candidates(&candidates, &versions, pin.as_deref()) {
+    match resolve_candidates(&candidates, &versions, Some(ort::ORT_VERSION)) {
         Resolved::Absent => None,
         Resolved::Chosen(dir) => Some(dir),
         Resolved::Ambiguous => panic!(
             "{}",
-            ambiguity_message(build_dir, &candidates, &versions, pin.as_deref())
+            ambiguity_message(build_dir, &candidates, &versions, Some(ort::ORT_VERSION))
         ),
     }
 }
 
-/// Outcome of the selection rule.
 /// Outcome of the selection rule.
 ///
 /// `Absent` and `Ambiguous` are separate variants on purpose. A first draft
@@ -379,25 +340,6 @@ fn resolve_candidates(
     }
 }
 
-/// Warn, once per process, that staleness cannot be detected.
-///
-/// The pin is only unreadable when the source tree is gone from beside the test
-/// binary, which is rare but real (a prebuilt binary shipped to another
-/// machine). Degrading to the weaker "candidates must agree" rule is the right
-/// behaviour, but doing it silently would leave a reader believing a check ran
-/// that did not — the failure this whole change exists to prevent.
-fn warn_pin_unreadable() {
-    static WARNED: OnceLock<()> = OnceLock::new();
-    WARNED.get_or_init(|| {
-        eprintln!(
-            "warning: could not read the pinned ORT version from \
-             crates/nxrt-ort-sys/build.rs; ORT discovery can no longer \
-             detect a stale extraction, only a disagreement between several. \
-             Set NXRT_ORT_LIB_DIR to be certain which library is loaded."
-        );
-    });
-}
-
 /// Diagnostic listing every candidate, the version it holds, and the pin.
 ///
 /// Prints the whole set deliberately: the actionable facts are which
@@ -434,7 +376,7 @@ fn ambiguity_message(
         ));
     }
     msg.push_str(
-        "Rebuild so ort-sys extracts the pinned release, set NXRT_ORT_LIB_DIR to \
+        "Provision the pinned reference release, set NXRT_ORT_LIB_DIR to \
          the directory you mean, or `cargo clean` to drop the stale build \
          directories. Refusing to guess: a stale-but-loadable ORT runs to \
          completion and reports results under the wrong version.",
@@ -962,11 +904,8 @@ mod tests {
     /// say "not the pin" without hard-coding what the pin currently is.
     const NOT_THE_PIN: &str = "0.0.0-stale";
 
-    fn pin_or_skip() -> String {
-        pinned_ort_version().expect(
-            "the workspace pin must be readable from the testkit; without it \
-             every pin-based check below degrades silently",
-        )
+    fn workspace_pin() -> String {
+        ort::ORT_VERSION.to_owned()
     }
 
     fn dirs(names: &[&str]) -> Vec<PathBuf> {
@@ -980,14 +919,9 @@ mod tests {
             .collect()
     }
 
-    /// Anti-vacuity guard for every pin-based test in this module, and for the
-    /// production rule itself. If the pin stops being readable the selection
-    /// quietly weakens to "candidates must agree", which is exactly the
-    /// property that failed to catch six stale extractions beside one current
-    /// one — they agreed with each other.
     #[test]
     fn the_workspace_pin_is_readable_and_looks_like_a_version() {
-        let pin = pin_or_skip();
+        let pin = workspace_pin();
         assert!(
             pin.split('.').count() >= 2 && pin.starts_with(char::is_numeric),
             "pin {pin:?} does not look like an ORT version"
@@ -995,31 +929,6 @@ mod tests {
         assert_ne!(pin, NOT_THE_PIN);
     }
 
-    #[test]
-    fn the_pin_is_parsed_from_the_ort_sys_declaration() {
-        assert_eq!(
-            parse_pinned_version("const ORT_VERSION: &str = \"1.29.0\";").as_deref(),
-            Some("1.29.0")
-        );
-        assert_eq!(
-            parse_pinned_version("    const ORT_VERSION: &str = \"9.9.9\";\n").as_deref(),
-            Some("9.9.9")
-        );
-        assert_eq!(
-            parse_pinned_version("const OTHER: &str = \"1.29.0\";"),
-            None
-        );
-        assert_eq!(
-            parse_pinned_version("const ORT_VERSION: &str = \"\";"),
-            None
-        );
-        assert_eq!(parse_pinned_version(""), None);
-    }
-
-    /// The observed case, and the reason this exists: after a version bump the
-    /// tree held six 1.28.0 extractions beside one 1.29.0. The pinned one is
-    /// eligible and the stale ones are not, so this *resolves* — it does not
-    /// merely refuse.
     #[test]
     fn only_the_pinned_version_is_eligible() {
         let candidates = dirs(&["/b/a/lib", "/b/b/lib", "/b/c/lib", "/b/d/lib"]);
@@ -1123,7 +1032,7 @@ mod tests {
     #[test]
     fn first_entry_wins_would_have_chosen_the_stale_directory() {
         let scratch = Scratch::new("mutation");
-        let pin = pin_or_skip();
+        let pin = workspace_pin();
         let build = fake_build_dir(
             scratch.path(),
             &[("aaa", Some(NOT_THE_PIN)), ("bbb", Some(&pin))],
@@ -1163,7 +1072,7 @@ mod tests {
             .expect("panic payload is the diagnostic");
         assert!(msg.contains("no usable ONNX Runtime"), "{msg}");
         assert!(msg.contains(NOT_THE_PIN), "{msg}");
-        assert!(msg.contains(&pin_or_skip()), "{msg}");
+        assert!(msg.contains(&workspace_pin()), "{msg}");
     }
 
     #[test]
@@ -1180,7 +1089,7 @@ mod tests {
     #[test]
     fn candidates_come_back_in_a_stable_order() {
         let scratch = Scratch::new("order");
-        let pin = pin_or_skip();
+        let pin = workspace_pin();
         let build = fake_build_dir(
             scratch.path(),
             &[

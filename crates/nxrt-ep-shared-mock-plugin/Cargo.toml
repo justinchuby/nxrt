@@ -20,7 +20,7 @@ nxrt-memory-governor = { workspace = true }
 nxrt-ep-cpu = { workspace = true }
 nxrt-session = { workspace = true }
 libloading = { workspace = true }
-nxrt-ort-sys = { workspace = true }
+nxrt-api = { workspace = true }
 nxrt-ort-testkit = { workspace = true }
 onnx-std = { workspace = true }
 

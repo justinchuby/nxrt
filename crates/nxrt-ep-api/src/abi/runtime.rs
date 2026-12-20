@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 
 use super::ffi_helpers::MAX_PLUGIN_THREAD_STATES;
 use super::host::{

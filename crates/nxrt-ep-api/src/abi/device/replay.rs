@@ -1,5 +1,7 @@
 use super::*;
-use crate::device_recording::{ReplayStatePair, ReplaySubmission};
+use crate::device_recording::{
+    ReplayIndexSeal, ReplayScratchSpec, ReplayStatePair, ReplaySubmission,
+};
 use std::{
     cell::RefCell,
     sync::atomic::{AtomicU64, Ordering},
@@ -11,9 +13,101 @@ type QueryRetained = unsafe extern "C" fn(
     *const ort::OrtNodeComputeInfo,
     *const ReplayStatePair,
     usize,
+    *mut ReplayScratchSpec,
     *mut usize,
-    *mut usize,
+    *mut ReplayIndexSeal,
 ) -> u8;
+
+struct TypedScratch {
+    source: usize,
+    dtype: DataType,
+    trailing_width: usize,
+}
+
+impl TypedScratch {
+    fn resolve(&self, inputs: &[TensorSpec]) -> Result<TensorSpec> {
+        let input = &inputs[self.source];
+        let mut shape = input.shape.clone();
+        if self.trailing_width != 0 {
+            shape.push(self.trailing_width);
+        }
+        let len = checked_expected_bytes(self.dtype, &shape)
+            .filter(|&bytes| bytes != 0 && bytes <= isize::MAX as usize)
+            .ok_or_else(|| kernel_error(format!(
+                "retained {:?} scratch from input {} shape {:?} needs a nonempty addressable extent",
+                self.dtype, self.source, input.shape
+            )))?;
+        Ok(TensorSpec {
+            dtype: self.dtype,
+            shape,
+            len,
+        })
+    }
+}
+
+pub(super) struct ScratchLoans {
+    slots: Vec<(Rc<DeviceBuffer>, TensorSpec)>,
+    next: usize,
+    rejected: bool,
+}
+
+impl ScratchLoans {
+    pub(super) fn take(
+        &mut self,
+        slot: usize,
+        dtype: i32,
+        bytes: usize,
+        live: &mut HashSet<*mut c_void>,
+    ) -> Result<*mut c_void> {
+        if self.rejected {
+            return Err(kernel_error(
+                "a retained scratch request already failed in this generation; discard the recording",
+            ));
+        }
+        let result = self.try_take(slot, dtype, bytes, live);
+        self.rejected = result.is_err();
+        result
+    }
+
+    fn try_take(
+        &mut self,
+        slot: usize,
+        dtype: i32,
+        bytes: usize,
+        live: &mut HashSet<*mut c_void>,
+    ) -> Result<*mut c_void> {
+        let Some((storage, logical)) = self.slots.get(slot).filter(|_| slot == self.next) else {
+            return Err(kernel_error(format!(
+                "retained scratch slot {slot} is out of order; the next compiled slot is {} of {}",
+                self.next,
+                self.slots.len()
+            )));
+        };
+        if dtype != logical.dtype.to_onnx()
+            || bytes != logical.len
+            || bytes > storage.len
+            || !live.insert(storage.token)
+        {
+            return Err(kernel_error(format!(
+                "retained scratch slot {slot} requests dtype {dtype} and {bytes} bytes; expected {:?} with {} logical bytes in a distinct {}-byte allocation",
+                logical.dtype, logical.len, storage.len
+            )));
+        }
+        self.next += 1;
+        Ok(storage.token)
+    }
+
+    fn require_complete(&self) -> Result<()> {
+        if self.rejected || self.next != self.slots.len() {
+            return Err(kernel_error(format!(
+                "retained recording acquired only {} of {} compiled scratch slots; withhold the successor and recompile the exact Device route",
+                self.next,
+                self.slots.len()
+            )));
+        }
+        Ok(())
+    }
+}
 
 struct ReplayLayout {
     capacity: Partition,
@@ -120,7 +214,7 @@ impl ReplayLayout {
 struct ReplayBank {
     state: Option<State>,
     outputs: Vec<Rc<DeviceBuffer>>,
-    scratch: Rc<DeviceBuffer>,
+    scratch: Vec<Rc<DeviceBuffer>>,
     slot: u64,
 }
 
@@ -149,6 +243,8 @@ pub struct PreparedDeviceReplay {
     shared: Arc<PluginKernelShared>,
     owner: Option<ReplayOwner>,
     layout: ReplayLayout,
+    scratch: Vec<TypedScratch>,
+    index_seal: Option<ReplayIndexSeal>,
     host_slots: Box<[usize]>,
 }
 
@@ -183,14 +279,18 @@ pub(crate) fn prepare_replay(
             "this compiled Device plan does not authorize retained replay with these state pairs; select a supported aggregate partition and supply its exact compiled past/present ports",
         )
     };
-    // SAFETY: This optional v1 symbol comes from the image retained by the
+    // SAFETY: This optional v2 symbol comes from the image retained by the
     // exact compiled info it will inspect, and receives writable output slots.
-    let (mut source, mut divisor) = (usize::MAX, 0);
+    // The bounded replay tier has at most one scratch port per certified
+    // carry pair. Several ports may use the same boundary shape source.
+    let mut count = pairs.len();
+    let mut scratch = vec![ReplayScratchSpec::default(); count];
+    let mut seal = ReplayIndexSeal::default();
     let query = unsafe {
         runtime
             .lib
             .library()
-            .get::<QueryRetained>(b"nxrt_query_retained_device_v1\0")
+            .get::<QueryRetained>(b"nxrt_query_retained_device_v3\0")
     }
     .map_err(|_| unsupported())?;
     let requested = pairs
@@ -202,14 +302,26 @@ pub(crate) fn prepare_replay(
             shared.info,
             requested.as_ptr(),
             requested.len(),
-            &mut source,
-            &mut divisor,
+            scratch.as_mut_ptr(),
+            &mut count,
+            &mut seal,
         )
     } != 1
     {
         return Err(unsupported());
     }
-    prepare_authorized(shared, host_slots, maximum_extents, pairs, source, divisor)
+    let scratch = scratch
+        .get(..count)
+        .filter(|specs| !specs.is_empty())
+        .ok_or_else(unsupported)?;
+    prepare_authorized(
+        shared,
+        host_slots,
+        maximum_extents,
+        pairs,
+        scratch,
+        (seal != ReplayIndexSeal::default()).then_some(seal),
+    )
 }
 
 pub(super) fn prepare_authorized(
@@ -217,8 +329,8 @@ pub(super) fn prepare_authorized(
     host_slots: &[usize],
     maximum_extents: &HashMap<SymbolId, usize>,
     pairs: &[(usize, usize)],
-    source: usize,
-    divisor: usize,
+    specs: &[ReplayScratchSpec],
+    index_seal: Option<ReplayIndexSeal>,
 ) -> Result<PreparedDeviceReplay> {
     let runtime = &shared.runtime;
     let Some((boundary, DeviceContract::Explicit(template))) =
@@ -234,16 +346,38 @@ pub(super) fn prepare_authorized(
         )
     };
     let layout = ReplayLayout::new(template.resolve(maximum_extents, true)?, pairs, host_slots)?;
-    let scratch_bytes = layout
-        .capacity
-        .inputs
-        .get(source)
-        .filter(|spec| {
-            layout.carry[source].is_none() && divisor != 0 && spec.len.is_multiple_of(divisor)
-        })
-        .and_then(|spec| spec.len.checked_div(divisor))
-        .filter(|&bytes| bytes != 0)
-        .ok_or_else(unsupported)?;
+    if let Some(seal) = index_seal {
+        let valid = layout.capacity.inputs.get(seal.input).is_some_and(|spec| {
+            layout.carry[seal.input].is_none()
+                && matches!(spec.dtype, DataType::Int32 | DataType::Int64)
+                && seal.onnx_dtype == spec.dtype.to_onnx()
+                && spec.len != 0
+                && seal.rows > 0
+        });
+        if !valid {
+            return Err(kernel_error(
+                "retained index seal must describe an exact non-carried signed Host input and a positive compiled packed table row bound",
+            ));
+        }
+    }
+    let scratch = specs.iter().enumerate().map(|(order, spec)| {
+        let dtype = DataType::from_onnx(spec.onnx_dtype)
+            .filter(|dtype| dtype.byte_size() != 0 && !matches!(dtype, DataType::Undefined | DataType::String));
+        match dtype {
+            Some(dtype) if spec.slot == order
+                && layout.carry.get(spec.source_input) == Some(&None) =>                 Ok(TypedScratch { source: spec.source_input, dtype, trailing_width: spec.trailing_width }),
+            _ => Err(kernel_error(format!(
+                "invalid retained scratch descriptor {spec:?}; use the complete ordered typed route sized from its non-carried source inputs"
+            ))),
+        }
+    }).collect::<Result<Vec<_>>>()?;
+    if scratch.is_empty() {
+        return Err(unsupported());
+    }
+    let capacity = scratch
+        .iter()
+        .map(|item| item.resolve(&layout.capacity.inputs))
+        .collect::<Result<Vec<_>>>()?;
     let _transaction = available(boundary)?;
     let stream = InvocationStream::create(runtime, boundary)?.ok_or_else(unsupported)?;
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
@@ -297,11 +431,7 @@ pub(super) fn prepare_authorized(
                 allocate(spec)
             })
             .collect::<Result<_>>()?;
-        let scratch = allocate(&TensorSpec {
-            dtype: DataType::Uint8,
-            shape: vec![scratch_bytes],
-            len: scratch_bytes,
-        })?;
+        let scratch = capacity.iter().map(&mut allocate).collect::<Result<_>>()?;
         Ok(ReplayBank {
             state: None,
             outputs,
@@ -320,6 +450,8 @@ pub(super) fn prepare_authorized(
             last: None,
         }),
         layout,
+        scratch,
+        index_seal,
         host_slots: host_slots.into(),
     })
 }
@@ -382,7 +514,14 @@ impl PreparedDeviceReplay {
                     let SubmissionInput::Staged(Some(staged)) = stage_input(spec, bytes)? else {
                         unreachable!("staging always returns owned bytes")
                     };
+                    if let Some(seal) = self.index_seal.filter(|seal| seal.input == index) {
+                        seal_host_indices(&staged, spec, seal.rows)?;
+                    }
                     uploads.push((index, staged));
+                } else if self.index_seal.is_some_and(|seal| seal.input == index) {
+                    return Err(kernel_error(
+                        "retained packed GetRows requires nonempty sealed Host indices",
+                    ));
                 }
                 (
                     owner.inputs[index].as_ref().expect("uncarried allocation"),
@@ -396,6 +535,15 @@ impl PreparedDeviceReplay {
             .iter()
             .zip(&partition.outputs)
             .map(|(buffer, spec)| bind(buffer, spec, true, &mut live))
+            .collect::<Result<_>>()?;
+        let scratch = owner.banks[slot]
+            .scratch
+            .iter()
+            .zip(&self.scratch)
+            .map(|(buffer, spec)| {
+                spec.resolve(&partition.inputs)
+                    .map(|logical| (buffer.clone(), logical))
+            })
             .collect::<Result<_>>()?;
         let mut readbacks = self
             .host_slots
@@ -418,11 +566,15 @@ impl PreparedDeviceReplay {
         let state = bank.state.as_ref().expect("retained state");
         let mut context = HostKernelContext::device(bound, outputs);
         context.device_scratch = Some(RefCell::new(DeviceScratch {
-            allocator: bank.scratch.allocator.clone(),
+            allocator: bank.scratch[0].allocator.clone(),
             info: boundary.info,
             live,
             buffers: Vec::new(),
-            replay: Some((bank.scratch.clone(), false)),
+            replay: Some(ScratchLoans {
+                slots: scratch,
+                next: 0,
+                rejected: false,
+            }),
         }));
         context.device_replay = Some(ReplaySubmission {
             stream: 0,
@@ -444,6 +596,19 @@ impl PreparedDeviceReplay {
                     Some(&stream),
                 )?;
             }
+            if let Some(seal) = self.index_seal {
+                let Some(HostOrtValue {
+                    storage: HostOrtValueStorage::Replay { writable, .. },
+                    ..
+                }) = &mut context.device_inputs_mut()[seal.input]
+                else {
+                    return Err(kernel_error(
+                        "retained packed indices lost their exact owned upload endpoint",
+                    ));
+                };
+                *writable = false;
+                context.device_index_seal = Some(seal);
+            }
             Ok(())
         })();
         context.stream = Some(stream);
@@ -452,6 +617,19 @@ impl PreparedDeviceReplay {
             compute_and_flush(&mut context, runtime, shared.index, |context| unsafe {
                 (shared.compute)(shared.info, state.raw, context)
             })?;
+            context
+                .device_scratch
+                .as_ref()
+                .expect("replay scratch")
+                .borrow()
+                .replay
+                .as_ref()
+                .expect("retained scratch")
+                .require_complete()
+                .map_err(|error| ComputeFailure {
+                    error,
+                    completed: true,
+                })?;
             let written = context.acquired_device_outputs()?;
             for (index, host) in &mut readbacks {
                 owner.transfer.copy(

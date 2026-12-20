@@ -30,6 +30,7 @@ members = [
     "crates/nxrt-router",
     "crates/nxrt-bench",
     "crates/nxrt-genai-capi",
+    "crates/nxrt-api",
     "crates/nxrt-ort-sys",
 
     # ── ORT 2.0 runtime layer (new — see docs/architecture/ORT2.md) ──
@@ -115,14 +116,13 @@ default-members = [
     "crates/nxrt-scheduler",
     "crates/nxrt-decode",
     "crates/nxrt-engine",
-    "crates/nxrt-ort",
     "crates/nxrt-model-io",
     "crates/nxrt-serving",
     "crates/nxrt-server",
     "crates/nxrt-router",
     "crates/nxrt-bench",
     "crates/nxrt-genai-capi",
-    "crates/nxrt-ort-sys",
+    "crates/nxrt-api",
     "crates/nxrt-ir",
     "crates/nxrt-memory",
     "crates/nxrt-virtual-memory",
@@ -238,7 +238,8 @@ nxrt-scheduler = { path = "crates/nxrt-scheduler", version = "=0.1.0-dev.9" }
 nxrt-decode = { path = "crates/nxrt-decode", version = "=0.1.0-dev.9" }
 nxrt-engine = { path = "crates/nxrt-engine", version = "=0.1.0-dev.9" }
 nxrt-ort = { path = "crates/nxrt-ort", version = "=0.1.0-dev.9" }
-nxrt-ort-sys = { default-features = false, path = "crates/nxrt-ort-sys", version = "=0.1.0-dev.9" }
+nxrt-api = { path = "crates/nxrt-api", version = "=0.1.0-dev.9" }
+nxrt-ort-sys = { path = "crates/nxrt-ort-sys", version = "=0.1.0-dev.9" }
 nxrt-genai-capi = { path = "crates/nxrt-genai-capi", version = "=0.1.0-dev.9" }
 nxrt-serving = { path = "crates/nxrt-serving", version = "=0.1.0-dev.9", default-features = false }
 nxrt-server = { path = "crates/nxrt-server", version = "=0.1.0-dev.9" }

@@ -22,7 +22,7 @@
 //! * **Attention reads pages in place.** For each query row the SDPA core reads
 //!   each attended token's K/V row straight from its owning page
 //!   ([`PagedKvCache::head_token_row`]) via
-//!   [`sdpa_decode_row_accessor`], with **no** per-step concat into a fresh
+//!   [`try_sdpa_decode_row_accessor`], with **no** per-step concat into a fresh
 //!   present buffer and **no** output copy. Because that accessor runs the exact
 //!   same `dot`/`scale`/`softcap`/f64-softmax/`axpy` sequence as the contiguous
 //!   [`nxrt_ep_cpu::kernels::sdpa::sdpa_decode_row`], the output is
@@ -36,7 +36,7 @@
 //! identify its absolute positions; pinned sinks and CUDA are not admitted.
 
 use anyhow::{Context, Result};
-use nxrt_ep_cpu::kernels::sdpa::{SoftmaxExp, sdpa_decode_row, sdpa_decode_row_accessor};
+use nxrt_ep_cpu::kernels::sdpa::{SoftmaxExp, sdpa_decode_row, try_sdpa_decode_row_accessor};
 use nxrt_ir::{Graph, NodeId, ValueId};
 use nxrt_kv::{KvCacheOps, KvKind, LayerKv, PagedKvCache, SequenceId};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -699,20 +699,10 @@ pub(super) fn paged_gqa_decode_step_with_sinks(
             let q_row = &q[q_base..q_base + d];
             let out_base = (qh * q_seq + qs) * d;
             let out_row = &mut out[out_base..out_base + d];
-            sdpa_decode_row_accessor(
+            try_sdpa_decode_row_accessor(
                 q_row,
-                |s| {
-                    cache
-                        .head_token_row(seq, 0, KvKind::Key, kvh, absolute(s))
-                        .expect("paged key row in range")
-                        .expect("paged key row is f32")
-                },
-                |s| {
-                    cache
-                        .head_token_row(seq, 0, KvKind::Value, kvh, absolute(s))
-                        .expect("paged value row in range")
-                        .expect("paged value row is f32")
-                },
+                |s, scratch| cache.read_head_row(seq, 0, KvKind::Key, kvh, absolute(s), scratch),
+                |s, scratch| cache.read_head_row(seq, 0, KvKind::Value, kvh, absolute(s), scratch),
                 0,
                 sinks + (hi - lo),
                 cfg.scale,
@@ -725,7 +715,8 @@ pub(super) fn paged_gqa_decode_step_with_sinks(
                 // agreement.
                 None,
                 out_row,
-            );
+                &mut key_row[..d],
+            )?;
         }
     }
     Ok(())
@@ -924,6 +915,52 @@ mod tests {
             scale: 1.0 / (head_dim as f32).sqrt(),
             softcap: None,
             local_window: 0,
+        }
+    }
+
+    #[test]
+    fn paged_mixed_kv_matches_rounded_reference_across_pages() {
+        let _guard = serial();
+        let cfg = cfg(4, 2, 8);
+        let policy = crate::GgufImportPolicy {
+            cache_type_k: Some(crate::ImportedKvStorage::Bfloat16),
+            cache_type_v: Some(crate::ImportedKvStorage::Float8E4M3Fn),
+            ..Default::default()
+        };
+        let mut cache = PagedKvCache::new_with_quant_config(
+            PageTensorConfig {
+                num_layers: 1,
+                num_kv_heads: 2,
+                head_dim: 8,
+                page_size: 2,
+                dtype: KvDType::BF16,
+            },
+            policy.page_storage(1),
+            4,
+        )
+        .unwrap();
+        let seq = cache.create_sequence();
+        let mut rng = Lcg(42);
+        let (mut pk, mut pv) = (Vec::new(), Vec::new());
+        for step in 0..5 {
+            let (q, k, v) = (rng.fill(32), rng.fill(16), rng.fill(16));
+            let mut actual = vec![0.; 32];
+            paged_gqa_decode_step(&mut cache, seq, &cfg, &q, &k, &v, 1, step, &mut actual).unwrap();
+            let k = k
+                .into_iter()
+                .map(|x| half::bf16::from_f32(x).to_f32())
+                .collect::<Vec<_>>();
+            let v = v
+                .into_iter()
+                .map(|x| {
+                    use nxrt_ep_api::float8_cast::{CastOptions, Float8};
+                    let format = Float8::E4M3FN;
+                    format.decode(format.encode(x.into(), CastOptions::defaults(23))) as f32
+                })
+                .collect::<Vec<_>>();
+            let mut expected = vec![0.; 32];
+            (pk, pv) = flat_gqa_decode_step(&cfg, &q, &k, &v, &pk, &pv, 1, step, &mut expected);
+            assert_eq!(actual, expected);
         }
     }
 

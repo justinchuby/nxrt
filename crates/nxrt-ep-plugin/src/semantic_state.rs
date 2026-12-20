@@ -2,8 +2,8 @@
 
 use std::{borrow::Cow, ffi::c_char, ptr};
 
+use nxrt_api::OrtNodeComputeInfo;
 use nxrt_ep_api::abi::extensions::write_c_error;
-use nxrt_ort_sys::OrtNodeComputeInfo;
 
 use crate::compute::ExportedComputeInfo;
 

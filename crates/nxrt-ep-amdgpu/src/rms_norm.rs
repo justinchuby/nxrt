@@ -1,11 +1,16 @@
 use std::{ffi::c_void, sync::Arc};
 
-use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use nxrt_ir::{Attribute, DataType, DeviceId, Node, Shape, TensorLayout};
+use nxrt_ep_api::{
+    EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView,
+    device_recording::{DeviceRecording, DeviceRecordingKernel},
+};
+use nxrt_ir::{Attribute, DataType, DeviceId, Graph, Node, Shape, TensorLayout};
 
-use crate::hip::{HipKernel, overlaps, ptr_arg};
+use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
 
 pub(crate) const THREADS: u32 = 128;
+const SHARED_BYTES: u32 = THREADS * size_of::<f32>() as u32;
+pub(crate) const SOURCE: &str = concat!(include_str!("rms_norm.hip"), "\0");
 
 pub(crate) fn matches(node: &Node) -> bool {
     node.is_default_domain() && node.op_type == "RMSNormalization"
@@ -137,10 +142,118 @@ pub(crate) struct RmsNorm {
     pub(crate) spec: Spec,
     pub(crate) kernel: Arc<HipKernel>,
     pub(crate) device: DeviceId,
+    pub(crate) graph_api: Option<GraphApi>,
+}
+
+pub(crate) fn replay_spec(graph: &Graph, node: &Node, opset: u64) -> Result<Spec> {
+    let spec = Spec::parse(node, opset)?;
+    let ([Some(x), Some(scale)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+        return Err(unavailable("bind input, immutable scale and output"));
+    };
+    if node.has_runtime_artifact()
+        || graph.inputs().contains(scale)
+        || graph.value(*scale).producer().is_some()
+        || graph.value(*x).producer().is_none()
+    {
+        return Err(unavailable(
+            "retained RMSNorm requires an internal typed input and immutable compiled scale",
+        ));
+    }
+    let [x, scale, y] = [x, scale, y].map(|id| graph.value(*id));
+    spec.check_inputs(
+        &[x.shape().to_vec(), scale.shape().to_vec()],
+        &[x.dtype(), scale.dtype()],
+        &[x.layout.clone(), scale.layout.clone()],
+    )?;
+    if y.dtype() != DataType::Float32
+        || y.shape() != x.shape()
+        || !(y.layout.strides.is_none()
+            || nxrt_ir::as_static_shape(y.shape())
+                .is_some_and(|shape| y.layout.is_contiguous(&shape)))
+    {
+        return Err(unavailable(
+            "retained RMSNorm output must preserve the exact dense FP32 input shape",
+        ));
+    }
+    Ok(spec)
 }
 
 impl Kernel for RmsNorm {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        self.graph_api.is_some()
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if self.graph_api.is_none() {
+            return Ok(None);
+        }
+        let [x, scale] = inputs else {
+            return Err(unavailable("bind FP32 input and scale metadata"));
+        };
+        if !x.present
+            || !scale.present
+            || x.dtype != DataType::Float32
+            || scale.dtype != DataType::Float32
+        {
+            return Err(unavailable("bind present FP32 input and scale metadata"));
+        }
+        let (_, blocks) = self.spec.geometry(x.shape, scale.shape)?;
+        if blocks == 0 {
+            return Err(unavailable(
+                "retained RMSNorm requires nonempty logical rows",
+            ));
+        }
+        Ok(Some(vec![x.shape.to_vec()]))
+    }
+
+    fn device_recording(&self) -> Option<&dyn DeviceRecordingKernel> {
+        self.graph_api.map(|_| self as &dyn DeviceRecordingKernel)
+    }
+
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        if self.graph_api.is_some() {
+            return Err(unavailable(
+                "use the retained Native replay path; direct execution is disabled",
+            ));
+        }
+        self.execute_bound(inputs, outputs, None)
+    }
+}
+
+impl DeviceRecordingKernel for RmsNorm {
+    fn begin_recording(&self, stream: std::num::NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
+        let api = self
+            .graph_api
+            .ok_or_else(|| unavailable("ordinary RMSNorm cannot begin retained recording"))?;
+        InvocationGraph::for_partition(&self.kernel, api, stream)
+    }
+
+    unsafe fn record(
+        &self,
+        recording: &mut dyn DeviceRecording,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+    ) -> Result<()> {
+        let recording = InvocationGraph::from_recording(recording)?;
+        if self.graph_api.is_none() || !recording.is_retained() {
+            return Err(unavailable(
+                "use the certified retained Native recording with a compiled input route",
+            ));
+        }
+        self.execute_bound(inputs, outputs, Some(recording))
+    }
+}
+
+impl RmsNorm {
+    fn execute_bound(
+        &self,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+        recording: Option<&mut InvocationGraph>,
+    ) -> Result<()> {
         let ([x, scale], [y]) = (inputs, outputs) else {
             return Err(unavailable("bind X, scale and one output"));
         };
@@ -165,11 +278,25 @@ impl Kernel for RmsNorm {
             )));
         }
         if blocks == 0 {
+            if recording.is_some() {
+                return Err(unavailable(
+                    "retained RMSNorm requires nonempty logical rows",
+                ));
+            }
             return Ok(());
         }
         let mut src = x.data_ptr::<c_void>();
         let mut weight = scale.data_ptr::<c_void>();
         let mut dst = y.data_ptr_mut::<c_void>();
+        if recording.is_some()
+            && [src.addr(), weight.addr(), dst.addr()]
+                .into_iter()
+                .any(|address| !address.is_multiple_of(align_of::<f32>()))
+        {
+            return Err(unavailable(
+                "bind naturally aligned FP32 storage for retained RMSNorm",
+            ));
+        }
         if [(src, x.byte_size()), (weight, scale.byte_size())]
             .into_iter()
             .any(|(ptr, len)| overlaps(ptr.addr(), len, dst.addr(), y.byte_size()))
@@ -185,15 +312,25 @@ impl Kernel for RmsNorm {
             ptr_arg(&mut width),
             ptr_arg(&mut epsilon),
         ];
+        if let Some(recording) = recording {
+            // SAFETY: The existing ABI, including dynamic LDS, is unchanged.
+            // Native retains the checked input, scale and output through its fence.
+            return unsafe {
+                self.kernel.record_graph_node_with_shared(
+                    recording,
+                    "retained RMSNorm",
+                    blocks,
+                    THREADS,
+                    SHARED_BYTES,
+                    &mut args,
+                )
+            };
+        }
         // SAFETY: ABI, device, extent and disjointness were checked above, and
         // the buffers stay borrowed until the stream completes.
         unsafe {
-            self.kernel.launch_with_shared(
-                blocks,
-                THREADS,
-                THREADS * size_of::<f32>() as u32,
-                &mut args,
-            )
+            self.kernel
+                .launch_with_shared(blocks, THREADS, SHARED_BYTES, &mut args)
         }
     }
 }
@@ -202,6 +339,36 @@ impl Kernel for RmsNorm {
 mod tests {
     use super::*;
     use nxrt_ir::{Dim, NodeId, SymbolId, ValueId, static_shape};
+
+    #[test]
+    fn retained_rms_shape_preservation_refuses_mismatched_output_or_scale() {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let axis = Dim::Symbolic(graph.intern_symbol("seq"));
+        let shape = vec![axis, 64.into()];
+        let host = graph.create_value(DataType::Float32, shape.clone());
+        let x = graph.create_value(DataType::Float32, shape.clone());
+        let y = graph.create_value(DataType::Float32, shape);
+        let scale = graph.create_value(DataType::Float32, vec![64.into()]);
+        graph.set_inputs(vec![host]);
+        graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(host)], vec![x]));
+        let id = graph.insert_node(Node::new(
+            NodeId(0),
+            "RMSNormalization",
+            vec![Some(x), Some(scale)],
+            vec![y],
+        ));
+        replay_spec(&graph, graph.node(id), 29).unwrap();
+        graph.value_mut(scale).set_dim(0, 63.into());
+        assert!(replay_spec(&graph, graph.node(id), 29).is_err());
+        graph.value_mut(scale).set_dim(0, 64.into());
+        let another = graph.intern_symbol("not_seq");
+        graph.value_mut(y).set_dim(0, Dim::Symbolic(another));
+        assert!(replay_spec(&graph, graph.node(id), 29).is_err());
+        graph.value_mut(y).set_dim(0, axis);
+        graph.insert_input(1, scale);
+        assert!(replay_spec(&graph, graph.node(id), 29).is_err());
+    }
 
     #[test]
     fn symbolic_batch_requires_a_known_compatible_scale_and_final_axis() {

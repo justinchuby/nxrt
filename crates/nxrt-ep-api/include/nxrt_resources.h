@@ -2,7 +2,12 @@
 #define NXRT_RESOURCES_H
 #include <stddef.h>
 #include <stdint.h>
-#include <onnxruntime_c_api.h>
+
+/* These handles are opaque. Consumers calling through OrtApi include their ABI header explicitly. */
+typedef struct OrtGraph OrtGraph;
+typedef struct OrtKernelContext OrtKernelContext;
+typedef struct OrtMemoryInfo OrtMemoryInfo;
+typedef struct OrtStatus OrtStatus;
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -139,16 +144,44 @@ typedef struct NxrtDeviceReplayStatePair {
   size_t present;
 } NxrtDeviceReplayStatePair;
 
+/* v3 (explicit version 3 lookup) acquires an already-owned scratch slot in
+ * compiled order. Dtype and bytes describe the logical view, not capacity.
+ * The address must not escape the certified replay recording. */
+typedef struct NxrtDeviceReplayIndexSeal {
+  size_t input;
+  int32_t onnx_dtype;
+  int64_t rows;
+} NxrtDeviceReplayIndexSeal;
+typedef struct NxrtDeviceReplayScratchApi {
+  uint32_t struct_size;
+  uint32_t version;
+  OrtStatus* (*allocate)(const OrtKernelContext*, const OrtMemoryInfo*,
+                         size_t slot, int32_t dtype, size_t bytes, void**);
+  /* Optional trailing callback (when present in struct_size). */
+  uint8_t (*verify_index)(const OrtKernelContext*, NxrtDeviceReplayIndexSeal,
+                          uintptr_t address);
+} NxrtDeviceReplayScratchApi;
+typedef struct NxrtDeviceReplayScratchSpec {
+  size_t slot;
+  size_t source_input;
+  int32_t onnx_dtype;
+  size_t trailing_width;
+} NxrtDeviceReplayScratchSpec;
+
 /* An optional export from the compiled plugin image:
- * uint8_t nxrt_query_retained_device_v1(const OrtNodeComputeInfo*,
+ * uint8_t nxrt_query_retained_device_v3(const OrtNodeComputeInfo*,
  *                                      const NxrtDeviceReplayStatePair*,
  *                                      size_t pair_count,
- *                                      size_t* scratch_input,
- *                                      size_t* scratch_divisor);
- * Return 1 only for the exact compiled graph-only plan, with one internal
- * scratch allocation bounded by the ceiling bytes of the designated input
- * divided by the nonzero divisor. The requested pairs must match the entire
- * compiled carry boundary. No retained allocations or Compute call
+ *                                      NxrtDeviceReplayScratchSpec* scratch,
+ *                                      size_t* scratch_count,
+ *                                      NxrtDeviceReplayIndexSeal*);
+ * Return 1 only for the exact compiled graph-only plan and complete carry
+ * boundary. scratch_count's input is writable array capacity, its output
+ * is the complete ordered scratch route (at most pair_count entries).
+ * Each scratch dtype and source
+ * input determine physical capacity and runtime logical bytes, optionally
+ * with a nonzero appended row width. A nonzero seal requires validation
+ * of the exact signed Host staging bytes against its row count. No retained allocations or Compute call
  * may precede this authorization.
  */
 #ifdef __cplusplus

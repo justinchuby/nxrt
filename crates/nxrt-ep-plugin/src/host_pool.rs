@@ -33,10 +33,10 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use nxrt_api as ort;
 use nxrt_ep_api::HostParallel;
 use nxrt_ep_api::host_parallel;
 use nxrt_ep_api::host_parallel::HOST_HELPED;
-use nxrt_ort_sys as ort;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 

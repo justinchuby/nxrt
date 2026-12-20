@@ -1656,7 +1656,7 @@ impl Engine {
                     && kv_model
                         .as_ref()
                         .is_some_and(|model| native_session.admits_connector(model)),
-                "Native KV connectors require unconditioned dynamic FP32 attention state with uniform head geometry"
+                "Native KV connectors require unconditioned dynamic attention state with uniform head geometry and per-component storage types"
             );
         }
         if config.gguf_import.fixed_attention && native_adapters.is_none() {
@@ -2151,7 +2151,7 @@ impl Engine {
         let sidecar_load_context = Some(super::model::SidecarLoadContext {
             device: native_device.clone(),
             context_limit: config.context_limit,
-            kv_storage: config.gguf_import.kv_storage,
+            kv_storage: config.gguf_import.cache_types().0,
             gguf_import: config.gguf_import.clone(),
             onnx_load_limits: config.onnx_load_limits,
             trunk_gguf_sources: trunk_gguf_sources.clone(),
@@ -2257,7 +2257,7 @@ fn build_sidecar_proposer_pool(
             trunk_gguf_sources,
             native_device.clone(),
             config.context_limit,
-            config.gguf_import.kv_storage,
+            config.gguf_import.cache_types().0,
             &config.gguf_import,
             &config.onnx_load_limits,
             governor,
@@ -2275,7 +2275,7 @@ fn build_sidecar_proposer_pool(
             dflash_path,
             trunk_gguf_sources,
             native_device.clone(),
-            config.gguf_import.kv_storage,
+            config.gguf_import.cache_types().0,
             &config.gguf_import,
             &config.onnx_load_limits,
             governor,
@@ -2302,7 +2302,7 @@ fn build_sidecar_proposer_pool(
             trunk_tap_layers,
             native_device.clone(),
             config.context_limit,
-            config.gguf_import.kv_storage,
+            config.gguf_import.cache_types().0,
             &config.gguf_import,
             &config.onnx_load_limits,
             governor,

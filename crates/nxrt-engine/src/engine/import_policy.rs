@@ -11,6 +11,17 @@ pub enum ImportedKvStorage {
     Bfloat16,
     Float8E4M3Fn,
 }
+impl ImportedKvStorage {
+    pub(crate) fn data_type(self) -> nxrt_ir::DataType {
+        use nxrt_ir::DataType;
+        match self {
+            Self::Float32 => DataType::Float32,
+            Self::Float16 => DataType::Float16,
+            Self::Bfloat16 => DataType::BFloat16,
+            Self::Float8E4M3Fn => DataType::Float8E4M3FN,
+        }
+    }
+}
 /// Bare GGUF in-memory construction limits. These bound major scratch and logical
 /// third-party constructor inputs; they do not claim aggregate Host/RSS coverage.
 #[derive(Clone, Debug)]
@@ -23,7 +34,10 @@ pub struct GgufImportPolicy {
     pub auxiliary_configs: std::collections::BTreeMap<String, std::path::PathBuf>,
     /// Request a fixed-capacity unpadded dense attention graph.
     pub fixed_attention: bool,
+    /// Shared default. Component overrides also select the physical page format.
     pub kv_storage: ImportedKvStorage,
+    pub cache_type_k: Option<ImportedKvStorage>,
+    pub cache_type_v: Option<ImportedKvStorage>,
     /// Opt in to a Native CPU windowed-image worker with this combined Host KV
     /// payload ceiling. The ordinary GGUF workflows do not select this mode.
     pub windowed_image_max_peak_kv_bytes: Option<NonZeroUsize>,
@@ -44,6 +58,8 @@ impl Default for GgufImportPolicy {
             auxiliary_configs: Default::default(),
             fixed_attention: false,
             kv_storage: ImportedKvStorage::Float16,
+            cache_type_k: None,
+            cache_type_v: None,
             windowed_image_max_peak_kv_bytes: None,
             windowed_cuda_image_max_peak_kv_bytes: None,
             graph_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
@@ -56,6 +72,26 @@ impl Default for GgufImportPolicy {
 }
 
 impl GgufImportPolicy {
+    /// Resolved physical (K, V) types, in port order.
+    pub fn cache_types(&self) -> (ImportedKvStorage, ImportedKvStorage) {
+        (
+            self.cache_type_k.unwrap_or(self.kv_storage),
+            self.cache_type_v.unwrap_or(self.kv_storage),
+        )
+    }
+    /// Physical page layout for the same cache as the generated graph.
+    /// Native contiguous bindings do not require a second paged mirror.
+    pub fn page_storage(&self, num_layers: usize) -> nxrt_kv::KvQuantConfig {
+        use nxrt_kv::KvDType;
+        let component = |v| match v {
+            ImportedKvStorage::Float32 => KvDType::F32,
+            ImportedKvStorage::Float16 => KvDType::F16,
+            ImportedKvStorage::Bfloat16 => KvDType::BF16,
+            ImportedKvStorage::Float8E4M3Fn => KvDType::Fp8E4M3FnUnit,
+        };
+        let (k, v) = self.cache_types();
+        nxrt_kv::KvQuantConfig::paired(component(k), component(v), num_layers)
+    }
     pub(super) fn windowed_image_peak_kv_bytes(&self) -> anyhow::Result<Option<NonZeroUsize>> {
         anyhow::ensure!(
             self.windowed_image_max_peak_kv_bytes.is_none()

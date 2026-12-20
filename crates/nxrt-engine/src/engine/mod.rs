@@ -2332,7 +2332,7 @@ mod tests {
             original
                 .layers
                 .iter()
-                .any(|l| l.key.iter().any(|&v| v != 0.0))
+                .any(|l| l.key.iter().any(|&v| v != 0))
         );
         engine.close_session(id)?;
         assert!(engine.last_connector_stats().stores > 0);

@@ -25,7 +25,7 @@ nxrt-ir = { workspace = true }
 nxrt-optimizer = { workspace = true }
 nxrt-tracer = { workspace = true }
 nxrt-shape-inference = { workspace = true }
-nxrt-ort-sys = { workspace = true }
+nxrt-api = { workspace = true }
 
 # `pin.rs` takes one never-released reference to this library's own module so
 # ORT's unregister cannot unmap text that thread-local destructors and
