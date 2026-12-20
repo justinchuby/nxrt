@@ -43,9 +43,11 @@ cover CPU registrations not suitable for this first generator slice:
 suite generator; `ReduceMean` and `Unsqueeze` currently exercise nxrt's legacy
 attribute-form kernels; and the upstream `Gather` strategy can raise while
 constructing an empty-axis case before the driver's non-empty predicate applies.
-`Conv` is a focused passing case. A synthetic focused `Det` model is expected to
-remain `UNSUPPORTED` so the unsupported-op classification is exercised without
-allowing any current passing operator to regress silently.
+`Conv` and opset-29 `MeanVarianceNormalization` are focused passing cases.
+The normalization fixture uses the native kernel rather than upgrading an
+older revision into several operators. An ONNX `LRN` model is the negative
+control: it must evaluate in the ONNX reference runner and be declined by
+the Native CPU provider.
 
 ## Run
 
@@ -64,7 +66,7 @@ python3 conformance/run_onnx_tests.py \
 Scratch models and tensor files are written under ignored `target/ep-conformance`.
 Use `--json PATH` only when a disposable machine-readable report is wanted.
 The driver exits non-zero when any operator's exact expected status changes:
-the 28 current baseline cases must stay `PASS`, and only the synthetic `Det`
+the 29 current baseline cases must stay `PASS`, and only the synthetic `LRN`
 case is expected to stay `UNSUPPORTED`. `.github/workflows/ci.yml` runs this
 gate in the `EP conformance (Linux x86_64)` job.
 
@@ -115,7 +117,7 @@ Current CI baseline against `cbourjau/onnx-tests` commit `e1a55a4`.
 
 Each operator has one baseline case. This proves the end-to-end harness,
 enumerates every default-domain op in `PHASE1_OPS`, and proves unsupported
-classification with a synthetic `Det` case; it does not yet cover all dtypes,
+classification with a synthetic `LRN` case; it does not yet cover all dtypes,
 shapes, attributes, opsets, optional inputs, or contrib-domain fused kernels.
 
 ## Native Celu coverage
