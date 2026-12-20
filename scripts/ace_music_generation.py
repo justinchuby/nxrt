@@ -14,12 +14,12 @@ from tokenizers import Tokenizer
 if __package__:
     from . import ace_music_audio_workflow as audio, onnx_verify
     from .prepare_ace_music_v1_flash import RESERVED, conditions
-    from .ace_music_sampling import draws_for, noise_for
+    from .ace_music_sampling import draws_for, noise_for, verification_draws
 else:
     import ace_music_audio_workflow as audio
     import onnx_verify
     from prepare_ace_music_v1_flash import RESERVED, conditions
-    from ace_music_sampling import draws_for, noise_for
+    from ace_music_sampling import draws_for, noise_for, verification_draws
 
 TEXT_POSITIONS = 2048
 LM_POSITIONS = 8192
@@ -35,15 +35,17 @@ REPETITION_PENALTY = 1.2
 FIELD_SEPARATOR = "<|im_end|>"
 
 
-def _song_inputs(capacity, seed):
+def _song_inputs(capacity, seed, *, speculative=False):
     noise = noise_for(seed, capacity, audio.LATENT_WIDTH)
     draws = draws_for(seed, capacity)
+    verify = verification_draws(seed, capacity) if speculative else ()
 
     def build(op, frames):
         return (
             op.Slice(op.Constant(value=ir.tensor(noise)), [0], frames, [0]),
             op.Slice(op.Constant(value=ir.tensor(draws)), [0], frames, [0]),
             op.Expand([0], frames),
+            *(op.Slice(op.Constant(value=ir.tensor(stream)), [0], frames, [0]) for stream in verify),
         )
 
     return build
@@ -201,12 +203,12 @@ def _normalized(op, probs, cutoff, limit):
     return op.Where(op.LessOrEqual(list(range(TOP_K)), cutoff), op.Div(probs, limit), 0.0)
 
 
-def write_verify_policy(out_dir, first_music, *, seed=42):
+def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False):
     """Use two independent streams indexed by absolute output position."""
     rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(1,)))
     streams = rng.random((2, MAX_PLAN_SECONDS * FPS), dtype=np.float32)
 
-    def decide(op, logits, codes, index, proposals, proposal_ids, proposal_probs):
+    def decide(op, logits, codes, index, proposals, proposal_ids, proposal_probs, *uniforms):
         scores = op.Squeeze(logits, [0])
         rows = op.Shape(scores, start=0, end=1)
         positions = op.Range(op.Squeeze(index, [0]), op.Squeeze(op.Add(index, rows), [0]), 1)
@@ -221,9 +223,8 @@ def write_verify_policy(out_dir, first_music, *, seed=42):
             op.Where(op.Less(offsets, [0]), 1.0, REPETITION_PENALTY), axis=1, reduction="mul",
         )
         ids, probs, _, cutoff, limit = _nucleus(op, scores, factors, block=True)
-        accept, redraw = (
-            op.Gather(op.Constant(value=ir.tensor(stream)), positions) for stream in streams
-        )
+        sources = uniforms or tuple(op.Constant(value=ir.tensor(stream)) for stream in streams)
+        accept, redraw = (op.Gather(stream, positions) for stream in sources)
         selected = onnx_verify.sampled_prefix(
             op, draft, proposal_ids, proposal_probs, ids, _normalized(op, probs, cutoff, limit), accept, redraw
         )
@@ -233,12 +234,14 @@ def write_verify_policy(out_dir, first_music, *, seed=42):
         cursor = op.Add(index, keep)
         return token, updated, cursor, keep, op.Sub(rows, keep), op.Equal(cursor, op.Shape(codes)), op.Less(cursor, op.Shape(codes))
 
-    audio._save_helper(out_dir, "verify_policy", decide, {
+    name = "sample_verify_policy" if request_draws else "verify_policy"
+    audio._save_helper(out_dir, name, decide, {
         "logits": (audio.F, [1, "sequence", CODE_COUNT]),
         "codes": audio.IDS, "index": audio.COUNT,
         "proposals": (audio.I, ["draft"]),
         "proposal_ids": (audio.I, ["sequence", TOP_K]),
         "proposal_probs": (audio.F, ["sequence", TOP_K]),
+        **(_VERIFY_INPUTS if request_draws else {}),
     }, {
         "token": (audio.I, [1, 1]), "updated": audio.IDS, "cursor": audio.COUNT,
         "accepted_len": audio.COUNT, "rejected": audio.COUNT, "done": (audio.B, [1]), "active": (audio.B, [1]),
@@ -466,12 +469,15 @@ def _request_sampling_programs(out_dir, root, programs):
         yield "sample_" + name, program
 
 
-def _planned_song(out_dir, root, seed):
+_VERIFY_INPUTS = {name: (audio.F, ["frames"]) for name in ("accept_draws", "redraws")}
+
+
+def _planned_song(out_dir, root, seed, *, speculative=False):
     """Use a completed LM prefix and independent DiT token rows supplied by the caller."""
     workflow = copy.deepcopy(root)
     capacity = workflow["inputs"]["package.sequence_capacity"]["default"]
     # The music sampler starts one seed after the planning and score stages.
-    samples = _song_inputs(min(capacity, MAX_PLAN_SECONDS * FPS), seed + 1)
+    samples = _song_inputs(min(capacity, MAX_PLAN_SECONDS * FPS), seed + 1, speculative=speculative)
 
     outputs = workflow["components"]["condition"]["ports"]["outputs"]
     for port in ("prompt_ids", "lyric_ids"):
@@ -479,8 +485,10 @@ def _planned_song(out_dir, root, seed):
             "contract": outputs[port], "role": {"kind": "opaque"},
             "source": {"kind": "application", "name": port},
         }
-    _bind_prefix(out_dir, workflow, "planned_condition", samples, {
+    helper = "planned_draft_condition" if speculative else "planned_condition"
+    _bind_prefix(out_dir, workflow, helper, samples, {
         "noise": audio.SONG, "draws": (audio.F, ["frames"]), "empty_codes": audio.IDS,
+        **(_VERIFY_INPUTS if speculative else {}),
     })
     return workflow
 
@@ -641,6 +649,8 @@ def write_package(
     ]
     if draft_depth is not None:
         write_verify_policy(out_dir, first, seed=seed)
+        if planning:
+            write_verify_policy(out_dir, first, request_draws=True)
     if planning:
         shutil.copyfile(snapshot / "lm/tokenizer.json", out_dir / "lm_tokenizer.json")
     _publish_variants(
@@ -948,17 +958,22 @@ def _publish_variants(
         ("stream", stream, "lm_prelude"),
         ("continue_codes", _continuation(out_dir, codes), "lm_prelude"),
     ]
+    planning_programs = {}
     if text_variants is not None:
         text_entries = list(_text_workflows(out_dir, codes, *text_variants))
         entries.extend(text_entries)
-        planned = _planned_song(out_dir, root, text_variants[1])
-        text_programs = {
-            name: _resident_text_program(planned, spec) for name, spec, _ in text_entries
-        }
-        text_programs.update(_request_sampling_programs(out_dir, planned, text_programs))
-        planned.setdefault("manifest", {})["resident_programs"] = list(text_programs)
         learned.add("text_coda")
-        entries.append(("planned", planned, "lm_prelude"))
+
+        def add_planned(name, workflow, entry):
+            programs = {
+                key: _resident_text_program(workflow, spec) for key, spec, _ in text_entries
+            }
+            programs.update(_request_sampling_programs(out_dir, workflow, programs))
+            workflow.setdefault("manifest", {})["resident_programs"] = list(programs)
+            planning_programs[name] = programs
+            entries.append((name, workflow, entry))
+
+        add_planned("planned", _planned_song(out_dir, root, text_variants[1]), "lm_prelude")
     if draft_depth is not None:
         if __package__:
             from . import ace_music_speculative
@@ -966,6 +981,12 @@ def _publish_variants(
             import ace_music_speculative
         speculative = ace_music_speculative.workflow(out_dir, root, draft_depth)
         entries.append(("dspark", speculative, "prefill_prelude"))
+        if text_variants is not None:
+            planned = _planned_song(out_dir, root, text_variants[1], speculative=True)
+            draft_song = ace_music_speculative.workflow(
+                out_dir, planned, draft_depth, policy="sample_verify_policy"
+            )
+            add_planned("planned_dspark", draft_song, "prefill_prelude")
         for key, component in speculative["components"].items():
             if key.startswith(("prefill_", "verify_", "draft_")):
                 learned.add(key)
@@ -976,9 +997,9 @@ def _publish_variants(
             if name == "generate"
             else {**package, "pipeline": {"workflow": workflow}}
         )
-        if name == "planned":
-            doc["pipeline"]["additional_workflows"] = text_programs
-        if name in ("plan", "abc", "planned"):
+        if name in planning_programs:
+            doc["pipeline"]["additional_workflows"] = planning_programs[name]
+        if name in ("plan", "abc") or name in planning_programs:
             doc["package"] = {"tokenizer": {
                 **package["package"]["tokenizer"],
                 "vocab_size": text_variants[0].get_vocab_size(),

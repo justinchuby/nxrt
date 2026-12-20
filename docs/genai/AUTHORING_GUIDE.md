@@ -1052,6 +1052,13 @@ The smaller graph omits trailing mask queries and their sampling work.
 Measure committed codes per second over the same prompts and sampler
 settings when choosing a width.
 
+With `--planning`, the `planned_dspark` variant also exposes a
+`sample_planned` program. Provide two additional float32 vectors of
+shape `[frames]`, `accept_draws` and `redraws`. Use independent uniform
+draws in [0, 1) for acceptance and residual sampling, indexed by absolute
+music position. The root workflow supplies these vectors from the export
+seed. The runner generates them per request when given `--seed`.
+
 Run `verify_*` on the anchor followed by the proposals. Give `verify_policy`
 the all-row logits, global proposals without the anchor, the committed
 codes (including the anchor), and the next output index. Also pass the

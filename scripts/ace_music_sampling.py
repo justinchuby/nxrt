@@ -19,3 +19,9 @@ def draws_for(seed, count):
 
 def noise_for(seed, frames, width):
     return np.random.default_rng(seed).standard_normal((frames, width)).astype("<f4")
+
+
+def verification_draws(seed, count):
+    """Separate position-indexed uniforms for acceptance and residual sampling."""
+    rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(1,)))
+    return rng.random((count, 2), dtype=np.float32).T.copy()

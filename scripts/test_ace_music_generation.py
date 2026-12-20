@@ -82,7 +82,7 @@ class CodePolicyTest(FloatWorkflowTest):
             root = Path(directory)
             data = root / "fixture.json"
             data.write_text("{}")
-            args = SimpleNamespace(package=root, examples=data, suite=data, output=root, mapped_plugin=None)
+            args = SimpleNamespace(package=root, examples=data, suite=data, output=root, mapped_plugin=None, dspark=False)
             cases = [dict(id=str(n), caption="piano", lyrics="[Intro]", language=None, seed=n) for n in (1, 2)]
             inputs = {"package.solver_evaluations": {"default": 2},
                       "package.sequence_capacity": {"default": 24576}}
@@ -245,6 +245,47 @@ class CodePolicyTest(FloatWorkflowTest):
                 self.assertEqual(set(ids[:2]), {1, 2})
                 self.assertEqual(token.item(), 17 + ids[int(draw > 0.5)])
                 self.assertEqual(updated[-1], token.item() - 17)
+
+    def test_speculative_request_draws_match_exported_prefix_and_change_decisions(self):
+        from ace_music_generation import _song_inputs, write_verify_policy
+        import ace_music_audio_workflow as audio
+        from run_ace_music_planned import request_variates
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio._save_helper(root, "condition", _song_inputs(16, 43, speculative=True),
+                               {"frames": audio.COUNT}, {
+                                   "noise": audio.SONG, "draws": (audio.F, ["frames"]), "empty_codes": audio.IDS,
+                                   "accept_draws": (audio.F, ["frames"]), "redraws": (audio.F, ["frames"]),
+                               })
+            programs = {"sample_planned": {"inputs": {
+                "noise": {"contract": {"shape": [8, audio.LATENT_WIDTH]}},
+                "accept_draws": {}, "redraws": {},
+            }}}
+            _, inputs = request_variates(programs, "planned", 42, 8)
+            model = ReferenceEvaluator(str(root / "condition.onnx"))
+            exported = model.run(list(inputs), {"frames": np.array([8], np.int64)})
+            for actual, expected in zip(exported, inputs.values(), strict=True):
+                np.testing.assert_array_equal(actual, expected)
+            self.assertFalse(np.array_equal(inputs["accept_draws"], inputs["redraws"]))
+            _, other = request_variates(programs, "planned", 43, 8)
+            self.assertFalse(np.array_equal(inputs["accept_draws"], other["accept_draws"]))
+            write_verify_policy(root, 19, request_draws=True)
+            verify = ReferenceEvaluator(str(root / "sample_verify_policy.onnx"))
+            logits = np.full((1, 2, CODE_COUNT), -100, np.float32)
+            logits[:, :, 2:4] = 10
+            probs = np.zeros((2, 100), np.float32)
+            probs[0, 2] = 1
+            for accept, keep in [(0.0, 2), (0.99, 1)]:
+                result = verify.run(None, {
+                    "logits": logits, "codes": np.zeros(8, np.int64), "index": np.array([1], np.int64),
+                    "proposals": np.array([21], np.int64),
+                    "proposal_ids": np.tile(np.arange(100, dtype=np.int64), (2, 1)), "proposal_probs": probs,
+                    "accept_draws": np.full(8, accept, np.float32), "redraws": inputs["redraws"],
+                })
+                self.assertEqual(result[3].item(), keep)
+                self.assertEqual(result[4].item(), 2 - keep)
+                self.assertEqual(result[1][1], 2 if keep == 2 else 3)
 
     def test_point_mass_policy_commits_exactly_the_sequential_sample_prefix(self):
         from ace_music_generation import write_verify_policy
@@ -1032,7 +1073,7 @@ class DraftGraphTest(FloatWorkflowTest):
             }[name.split("_", 1)[1]]
             return ports([*args, "past_key"], [*results, "present_key"])
 
-        root = {"inputs": {}, "outputs": {"audio": {}}, "state": {}, "components": {}, "steps": [{}, {}]}
+        root = {"inputs": {}, "outputs": {"audio": {}}, "state": {"sequence": {"initializer": "prefix"}}, "components": {}, "steps": [{}, {}]}
         with tempfile.TemporaryDirectory() as tmp, patch.object(spec, "_component", component):
             graph = spec.workflow(Path(tmp), root, 2)
         loop = graph["steps"][-1]
@@ -1181,6 +1222,79 @@ class DraftGraphTest(FloatWorkflowTest):
 
 
 class PrefixCommitTest(FloatWorkflowTest):
+    def test_batched_rejection_and_next_step_match_sequential_state(self):
+        import onnx
+        import onnx_ir as ir
+        from onnxscript import GraphBuilder
+        from onnx_verify import prefix_commit
+
+        graph = ir.Graph([], [], nodes=[], opset_imports={"": 29}, name="hybrid")
+        gb = GraphBuilder(graph)
+
+        def port(name, shape):
+            return gb.input(name, dtype=ir.DataType.FLOAT, shape=shape)
+
+        x = port("x", [1, "sequence", 2])
+        decay = port("decay", [1, "sequence", 1])
+        beta = port("beta", [1, "sequence", 1])
+        conv = port("conv", [1, 2, 3])
+        state = port("state", [1, 1, 2, 2])
+        k = port("k", [1, 1, "past", 2])
+        v = port("v", [1, 1, "past", 2])
+        op = gb.op
+        weight = op.Constant(value=ir.tensor(np.arange(8, dtype=np.float32).reshape(2, 1, 4) / 16))
+        convolved, history = op.CausalConvWithState(op.Transpose(x, perm=[0, 2, 1]), weight, None, conv,
+                                                   _outputs=2)
+        y = op.Transpose(convolved, perm=[0, 2, 1])
+        hidden, ssm = op.LinearAttention(x, y, x, state, decay, beta, q_num_heads=1, kv_num_heads=1,
+                                         update_rule="gated_delta", _outputs=2)
+        q = op.Unsqueeze(hidden, [1])
+        output, key, value = op.Attention(q, op.Unsqueeze(x, [1]), op.Unsqueeze(y, [1]), None, k, v,
+                                          is_causal=1, _outputs=3)
+        pairs = [(conv, history), (state, ssm), (k, key), (v, value)]
+        for past, present in pairs:
+            present.type = past.type
+            present.shape = ir.Shape([1, 1, "total", 2]) if past in (k, v) else past.shape
+            gb.add_output(present, "next_" + past.name)
+        output.type = x.type
+        output.shape = ir.Shape([1, 1, "sequence", 2])
+        gb.add_output(output, "output")
+        commit = prefix_commit(graph, pairs)
+
+        def runner(model):
+            proto = ir.to_proto(model)
+            onnx.checker.check_model(proto, full_check=True)
+            reference = ReferenceEvaluator(proto)
+
+            def run(**feeds):
+                return dict(zip(reference.output_names, reference.run(None, feeds), strict=True))
+            return run
+
+        target = runner(ir.Model(graph, ir_version=14))
+        select = runner(commit)
+        rng = np.random.default_rng(1)
+        initial = {p.name: rng.normal(size=[d if isinstance(d, int) else 2 for d in p.shape]).astype(np.float32)
+                   for p, _ in pairs}
+        data = rng.normal(size=(1, 5, 2)).astype(np.float32)
+
+        def visit(cache, tokens):
+            shape = (*tokens.shape[:2], 1)
+            return target(**cache, x=tokens, decay=np.full(shape, -0.2, np.float32),
+                          beta=np.full(shape, 0.7, np.float32))
+
+        block = visit(initial, data[:, :4])
+        serial = initial
+        for keep in range(1, 5):
+            step = visit(serial, data[:, keep - 1:keep])
+            serial = {p.name: step[o.name] for p, o in pairs}
+            committed = select(rejected=np.array([4 - keep], np.int64),
+                               **{i.name: block[i.name] for i in commit.graph.inputs if i.name != "rejected"})
+            for name in serial:
+                np.testing.assert_allclose(committed[name], serial[name], rtol=1e-6, atol=1e-6)
+            # Use a replacement token independent of every rejected suffix.
+            np.testing.assert_allclose(visit(committed, data[:, 4:])["output"],
+                                       visit(serial, data[:, 4:])["output"], rtol=1e-6, atol=1e-6)
+
     def test_commit_keeps_exact_rows_in_every_cache(self):
         import onnx
         import onnx_ir as ir
