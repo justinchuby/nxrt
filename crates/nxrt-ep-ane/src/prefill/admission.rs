@@ -221,7 +221,11 @@ impl Region {
         if let Some(pair) = node.runtime_artifact::<chain::Pair>() {
             return (rows == pair.region.rows).then(|| pair.region.clone());
         }
-        let depth = if node.op_type == nxrt_ir::packed_matmul::HALF_OP {
+        let depth = if dense_projection(node).is_some() {
+            *g.initializer(node.inputs().get(1).copied().flatten()?)?
+                .dims()
+                .first()?
+        } else if node.op_type == nxrt_ir::packed_matmul::HALF_OP {
             Self::half_shape(node)?[1]
         } else {
             usize::try_from(node.attr("K")?.as_int()?).ok()?
@@ -682,6 +686,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dense_matmul_requires_a_constant_matrix_and_preserves_column_order() -> Result<()> {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([2, 64, 1024]));
+        let w = g.create_named_value("w", DataType::Float32, nxrt_ir::static_shape([1024, 512]));
+        let y = g.create_named_value("y", DataType::Float32, nxrt_ir::static_shape([2, 64, 512]));
+        let id = g.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(x), Some(w)],
+            vec![y],
+        ));
+        let p = Profile {
+            linear_prefill: true,
+            ..super::super::tests::profile()
+        };
+        assert!(!p.candidate(&g, g.node(id)));
+        g.set_initializer(
+            w,
+            nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![1024, 512],
+                vec![0; 1024 * 512 * 4],
+            ))),
+        );
+        assert!(p.candidate(&g, g.node(id)));
+        let r = Region::from_graph(&g, g.node(id), 128).unwrap();
+        assert_eq!((r.k, r.n, r.rows), (1024, 512, 128));
+        assert!(Region::parse(g.node(id), &[vec![128, 1024], vec![1, 1024, 512]]).is_none());
+        assert!(Region::parse(g.node(id), &[vec![128, 1023], vec![1024, 512]]).is_none());
+        assert!(
+            Region::parse(
+                g.node(id),
+                &[vec![64, MAX_CHANNELS], vec![MAX_CHANNELS, 2048]]
+            )
+            .is_none()
+        );
+        g.add_input(w);
+        assert!(!p.candidate(&g, g.node(id)));
+        let bytes: Vec<_> = (0..12).flat_map(|x| (x as f32).to_le_bytes()).collect();
+        let selected = dense_columns(&bytes, 3, 4, 1..3)?;
+        assert_eq!(
+            selected.into_iter().map(f16::to_f32).collect::<Vec<_>>(),
+            [1., 5., 9., 2., 6., 10.]
+        );
+        assert!(dense_columns(&bytes[1..], 3, 4, 1..3).is_err());
+        Ok(())
+    }
+
     fn half_graph() -> (Graph, NodeId) {
         let mut g = Graph::new();
         g.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
@@ -756,28 +810,96 @@ mod tests {
     fn half_prefill_uses_transposed_initializer_with_blockwise_enabled() -> Result<()> {
         let (mut g, id) = half_graph();
         bind_half(&mut g, id);
+        check_projection(&g, id, [512, 1024], 1, 0)
+    }
+
+    #[test]
+    #[ignore = "requires an Apple Neural Engine"]
+    fn dense_matmul_shares_input_and_joins_two_column_banks() -> Result<()> {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([128, 1024]));
+        let w = g.create_named_value("w", DataType::Float32, nxrt_ir::static_shape([1024, 512]));
+        let y = g.create_named_value("y", DataType::Float32, nxrt_ir::static_shape([128, 512]));
+        let mut weights = vec![0f32; 1024 * 512];
+        for i in 0..512 {
+            weights[(1023 - i) * 512 + i] = 1.;
+        }
+        g.set_initializer(
+            w,
+            nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![1024, 512],
+                bytemuck::cast_slice(&weights).to_vec(),
+            ))),
+        );
+        let id = g.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(x), Some(w)],
+            vec![y],
+        ));
+        let pairs = usize::from(crate::engine_count()?.get() > 1);
+        check_projection(&g, id, [1024, 512], 29, pairs)?;
+        let bias = g.create_named_value("bias", DataType::Float32, nxrt_ir::static_shape([512]));
+        let offsets = (0..512).map(|i| (i % 11) as f32).collect::<Vec<_>>();
+        g.set_initializer(
+            bias,
+            nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![512],
+                bytemuck::cast_slice(&offsets).to_vec(),
+            ))),
+        );
+        let inputs = vec![Some(x), Some(w), Some(bias)];
+        g.replace_node(id, Node::new(id, "Gemm", inputs.clone(), vec![y]));
+        check_projection(&g, id, [1024, 512], 29, pairs)?;
+        g.set_opset_import("com.microsoft", 1);
+        g.replace_node(
+            id,
+            Node::new(id, "FusedMatMulBias", inputs, vec![y]).with_domain("com.microsoft"),
+        );
+        check_projection(&g, id, [1024, 512], 1, pairs)
+    }
+
+    fn check_projection(
+        g: &Graph,
+        id: NodeId,
+        dims: [usize; 2],
+        opset: u64,
+        pairs: usize,
+    ) -> Result<()> {
         let node = g.node(id);
         let provider = MixedPrecisionProvider::new(
             Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
             Profile {
                 linear_prefill: true,
+                dispatch_us: 1.,
+                staging_gb_s: 1000.,
                 ..super::super::tests::profile()
             },
         )?
-        .with_blockwise_weights();
+        .with_blockwise_weights()
+        .with_parallel_projection_budget(ProjectionBudget::Extra(1));
+        let mut shapes = vec![vec![128, 1024], dims.to_vec()];
+        let mut flags = vec![false, true];
+        if node.inputs().len() == 3 {
+            shapes.push(vec![512]);
+            flags.push(true);
+        }
         let mut kernel = provider.get_graph_kernel(
             ep::GraphKernelRequest {
-                graph: &g,
+                graph: g,
                 node,
                 inputs: node.inputs(),
                 scope: ep::GraphKernelScope::Unscoped,
                 execution_resources: None,
                 initializer_resolver: None,
             },
-            &[vec![128, 1024], vec![512, 1024]],
-            1,
+            &shapes,
+            opset,
         )?;
-        kernel.set_constant_inputs(&[false, true]);
+        kernel.set_constant_inputs(&flags);
         let data: Vec<_> = (0..128 * 1024).map(|i| (i % 251) as f32).collect();
         let mut out = vec![f32::NAN; 128 * 512];
         let x = TensorView::new(
@@ -791,11 +913,12 @@ mod tests {
         else {
             unreachable!()
         };
+        let strides = [dims[1] as i64, 1];
         let bank = TensorView::new(
             ep::DevicePtr(w.data.as_ptr().cast()),
-            DataType::Float16,
-            &[512, 1024],
-            &[1024, 1],
+            w.dtype,
+            &dims,
+            &strides,
             DeviceId::cpu(),
         );
         let y = TensorMut::new(
@@ -805,10 +928,29 @@ mod tests {
             &[512, 1],
             DeviceId::cpu(),
         );
-        kernel.execute(&[x, bank], &mut [y])?;
-        assert_eq!(provider.counters().snapshot().1, 1);
+        let mut args = vec![x, bank];
+        if let Some(Some(b)) = node.inputs().get(2) {
+            let nxrt_ir::WeightRef::Inline(bias) = g.initializer(*b).unwrap() else {
+                unreachable!()
+            };
+            args.push(TensorView::new(
+                ep::DevicePtr(bias.data.as_ptr().cast()),
+                DataType::Float32,
+                &[512],
+                &[1],
+                DeviceId::cpu(),
+            ));
+        }
+        kernel.execute(&args, &mut [y])?;
+        assert_eq!(provider.counters().parallel_projection_pairs(), pairs);
+        assert!(provider.counters().snapshot().1 > 0);
         for (i, &v) in out.iter().enumerate() {
-            assert_eq!(v, data[i / 512 * 1024 + 1023 - i % 512]);
+            let shift = if args.len() == 3 {
+                (i % 512 % 11) as f32
+            } else {
+                0.
+            };
+            assert_eq!(v, data[i / 512 * 1024 + 1023 - i % 512] + shift);
         }
         Ok(())
     }

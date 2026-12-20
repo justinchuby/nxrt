@@ -495,6 +495,16 @@ impl<'a> InferenceContext<'a> {
         }
     }
 
+    /// Preserve a schema's element type even when dimensions are unavailable.
+    pub(crate) fn propagate_dtype(&mut self, input: usize, output: usize) {
+        if let Some(dtype) = self
+            .input_dtype(input)
+            .filter(|d| *d != DataType::Undefined)
+        {
+            self.set_output_dtype(output, dtype);
+        }
+    }
+
     /// Set only the element type of output `i`, without inferring rank.
     pub fn set_output_dtype(&mut self, i: usize, dtype: DataType) {
         if let Some(slot) = self.outputs.get_mut(i) {

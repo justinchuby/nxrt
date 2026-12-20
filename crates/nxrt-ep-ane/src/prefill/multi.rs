@@ -181,16 +181,26 @@ pub(super) fn publish_parts(
     bias: &TensorView,
 ) -> Result<()> {
     let bias = host::contiguous_f32_slice(bias)?;
-    if bias.is_empty()
+    publish_columns(dst, start, bias.len(), parts, Some(bias))
+}
+pub(super) fn publish_columns(
+    dst: &mut TensorMut,
+    start: usize,
+    channels: usize,
+    parts: &[&[f32]],
+    bias: Option<&[f32]>,
+) -> Result<()> {
+    if channels == 0
+        || bias.is_some_and(|b| b.len() != channels)
         || parts.is_empty()
-        || !bias.len().is_multiple_of(parts.len())
+        || !channels.is_multiple_of(parts.len())
         || !dst.is_contiguous()
     {
         return Err(error(
             "invalid ANE projection tile; check contiguous destination and bias width",
         ));
     }
-    let width = bias.len() / parts.len();
+    let width = channels / parts.len();
     let len = parts[0].len();
     if !len.is_multiple_of(width)
         || parts.iter().any(|p| p.len() != len)
@@ -207,12 +217,23 @@ pub(super) fn publish_parts(
     // SAFETY: validated host F32 output. The bounds above cover all rows.
     // Distinct channel slices fill disjoint columns and need no merge buffer.
     for row in 0..len / width {
-        for (index, (part, shifts)) in parts.iter().zip(bias.chunks_exact(width)).enumerate() {
+        for (index, part) in parts.iter().enumerate() {
             let src = &part[row * width..(row + 1) * width];
+            let offset = start + row * channels + index * width;
+            let Some(shifts) = bias.map(|b| &b[index * width..][..width]) else {
+                // SAFETY: distinct IOSurface and output, validated byte extent above.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr().cast::<u8>(),
+                        ptr.add(offset).cast::<u8>(),
+                        width * 4,
+                    );
+                }
+                continue;
+            };
             for (i, (&value, &shift)) in src.iter().zip(shifts).enumerate() {
                 unsafe {
-                    ptr.add(start + row * bias.len() + index * width + i)
-                        .write_unaligned(value + shift);
+                    ptr.add(offset + i).write_unaligned(value + shift);
                 }
             }
         }

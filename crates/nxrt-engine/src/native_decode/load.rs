@@ -563,16 +563,7 @@ impl NativeDecodeSession {
                 device == NativeDecodeDevice::Cpu && options.parameter_overlay_sources.is_empty(),
                 "Host placement requires Native CPU with immutable weights. Disable adapters and select --device cpu"
             );
-            let (provider, run) = policy.attach(cpu)?;
-            let funding = options.state_scope.host_resource_funding()?;
-            anyhow::ensure!(
-                provider.device_id().is_host_accessible()
-                    && provider
-                        .host_payload_funding()
-                        .is_some_and(|proof| funding.matches_host_payload(&proof)),
-                "provider '{}' must retain the supplied CPU owner and its Host allocation authority",
-                provider.name()
-            );
+            let (provider, run) = super::attach_host_placement(policy, cpu, &options.state_scope)?;
             (provider, Some(run))
         } else {
             (cpu, None)

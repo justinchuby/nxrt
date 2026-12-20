@@ -33,6 +33,8 @@ use super::{
     row_binding::{RowBinding, RowIndexCompiler},
 };
 
+mod snake;
+
 static L2_NORMALIZATION_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     compile_pattern(
         "(x, axes, epsilon) => {
@@ -639,6 +641,9 @@ fn admits_source_node<'g>(
             || crate::packed_matmul::accepts_graph(effective)
             || crate::packed_grouped::accepts_graph(effective);
     }
+    if effective.op_type == "Pad" {
+        return matches!(effective.outputs(), [Some(output)] if constant_pad_schema(graph,effective,*output,version));
+    }
     if effective.op_type == "MatMul" {
         return graph_float_matmul_fits_primitive(graph, effective)
             || matmul_result_is_shape_only(graph, effective);
@@ -713,6 +718,7 @@ fn admits_source_node<'g>(
     }
     admits_grouped_projection(graph, effective, grouped_matcher, supports_whole_graph)
         || is_static_view(effective)
+        || crate::einsum::vector_outer_product(graph, effective, version)
         || graph_reduction(graph, effective).is_some()
         || crate::cast::cast_target(effective, version).is_some()
         || crate::cast::is_cast_like(effective, version)
@@ -759,6 +765,7 @@ fn admits_source_node<'g>(
                 | "Mod"
                 | "Mul"
                 | "Neg"
+                | "Reciprocal"
                 | "Relu"
                 | "Sigmoid"
                 | "Sign"
@@ -2628,10 +2635,9 @@ fn compile_graph(
             .nodes()
             .values()
             .any(|node| node.op_type == "Slice" && node.is_default_domain());
-    let fold_shapes = graph
-        .nodes()
-        .values()
-        .any(|node| node.is_default_domain() && node.op_type == "Shape");
+    let fold_shapes = graph.nodes().values().any(|node| {
+        node.is_default_domain() && matches!(node.op_type.as_str(), "Shape" | "Constant")
+    });
     let normalize_cast_like = graph
         .nodes()
         .values()
@@ -2984,6 +2990,20 @@ fn compile_graph(
     let mut values = HashMap::new();
 
     let mut skipped_views = std::collections::HashSet::new();
+    let mut snakes = HashMap::new();
+    if graph.nodes().values().any(|n| n.op_type == "Sin") {
+        for matched in matcher
+            .find_matches(&snake::PATTERN, closed_options())
+            .map_err(|e| invalid(format!("matching Snake activations: {e}")))?
+        {
+            if let Some(fusion) = snake::Snake::recognize(graph, &matched) {
+                let root = capture_node(&matched, "out")
+                    .map_err(|e| invalid(format!("missing Snake output: {e}")))?;
+                skipped_views.extend(matched.nodes().iter().copied().filter(|&id| id != root));
+                snakes.insert(root, fusion);
+            }
+        }
+    }
     let mut l2_normalizations = HashMap::new();
     let mut l2_divides = HashMap::new();
     let mut direct_matmuls = HashMap::new();
@@ -6150,6 +6170,14 @@ MAIN_FUNCTION($0) {{
                 continue;
             }
         }
+        if let Some(fusion) = snakes.remove(&id) {
+            let [x, a, b] = fusion
+                .inputs
+                .map(|v| bind_value(graph, &mut builder, &mut values, v));
+            let result = snake::emit(&mut builder, [x?, a?, b?], tensor(graph, fusion.output)?)?;
+            values.insert(fusion.output, result);
+            continue;
+        }
         if let Some(x) = l2_normalizations.remove(&id) {
             let x = bind_value(graph, &mut builder, &mut values, x)?;
             let output = node.output_values().next().expect("normalized output");
@@ -8075,7 +8103,15 @@ fn l2_square_reduction(
 
 fn graph_reduction(graph: &Graph, node: &Node) -> Option<crate::reduction::Reduction> {
     let spec = crate::reduction::Reduction::for_node(node, graph.effective_opset(node)?)?;
-    (spec.graph_primitive().is_some() || spec.graph_int64_scan() || spec.graph_l2()).then_some(spec)
+    (spec.graph_primitive().is_some()
+        || spec.graph_int64_scan()
+        || spec.graph_l2()
+        || (spec.graph_sum_square()
+            && node
+                .input_values()
+                .next()
+                .is_some_and(|id| graph.value(id).dtype() == DataType::Float32)))
+    .then_some(spec)
 }
 
 pub(super) fn constant_i64(graph: &Graph, node: &Node, slot: usize) -> Result<Vec<i64>> {
@@ -8520,6 +8556,18 @@ fn constant_pad_tail(graph: &Graph, value: ValueId, shape: &[usize]) -> Option<u
     extent.checked_sub(tail)
 }
 
+// Whole-graph lowering supports only constant padding. The standalone
+// kernel also implements edge and reflection, so leave those nodes to it.
+fn constant_pad_schema(graph: &Graph, node: &Node, output: ValueId, opset: u64) -> bool {
+    use nxrt_ir::Attribute;
+    graph.value(output).dtype() == DataType::Float32
+        && opset >= 11
+        && (2..=if opset >= 18 { 4 } else { 3 }).contains(&node.inputs().len())
+        && node.attributes.iter().all(|(key, attr)| {
+            key == "mode" && matches!(attr, Attribute::String(mode) if mode == b"constant")
+        })
+}
+
 fn emit_pad(
     graph: &Graph,
     builder: &mut Builder,
@@ -8529,14 +8577,7 @@ fn emit_pad(
     output: ValueId,
     opset: u64,
 ) -> Result<Value> {
-    use nxrt_ir::Attribute;
-    if graph.value(output).dtype() != DataType::Float32
-        || opset < 11
-        || !(2..=if opset >= 18 { 4 } else { 3 }).contains(&node.inputs().len())
-        || !node.attributes.iter().all(|(key, attr)| {
-            key == "mode" && matches!(attr, Attribute::String(mode) if mode == b"constant")
-        })
-    {
+    if !constant_pad_schema(graph, node, output, opset) {
         return Err(unsupported(node, "Pad requires constant FP32 padding"));
     }
     let pads = constant_i64(graph, node, 1)?;
@@ -10326,6 +10367,24 @@ fn emit(
         };
         return emit_view(graph, builder, node, input, output, version);
     }
+    if crate::einsum::vector_outer_product(graph, node, version) {
+        let [a, b] = inputs else {
+            return Err(unsupported(
+                node,
+                "Einsum outer product requires two vectors",
+            ));
+        };
+        let target = tensor(graph, output)?.shape();
+        let [1, 1, m, n] = target else {
+            return Err(unsupported(
+                node,
+                "Einsum outer product requires a matrix result",
+            ));
+        };
+        let col = builder.reshape(a, [1, 1, m, 1])?;
+        let row = builder.reshape(b, [1, 1, 1, n])?;
+        return builder.matmul(&col, &row);
+    }
     if let Some(spec) = graph_reduction(graph, node) {
         let ([input], Some(data)) = (inputs, node.input_values().next()) else {
             return Err(unsupported(node, "expected one data operand for reduction"));
@@ -10371,7 +10430,9 @@ fn emit(
             ));
         }
         let result = if mask == 0 {
-            if spec.graph_l2()
+            if spec.graph_sum_square() && shape.is_empty() {
+                builder.binary(Binary::Mul, input, input)?
+            } else if spec.graph_l2()
                 && dtype == DataType::Float32
                 && !(shape.is_empty() && spec.is_noop_empty_axes())
                 && !(axes.as_deref().is_some_and(|a| a.is_empty()) && spec.is_noop_empty_axes())
@@ -10404,7 +10465,10 @@ fn emit(
             } else {
                 builder.reshape(input, collapsed_wire)?
             };
-            if spec.graph_l2() {
+            if spec.graph_sum_square() {
+                let square = builder.binary(Binary::Mul, &prepared, &prepared)?;
+                builder.reduce(crate::drift::builder::Reduction::Sum, &square, mask)?
+            } else if spec.graph_l2() {
                 emit_graph_reduce_l2(builder, &prepared, mask)?
             } else {
                 builder.reduce(
@@ -11109,7 +11173,7 @@ MAIN_FUNCTION($0) {{
             }?;
             Ok(result[0].clone())
         }
-        ("Relu" | "Softplus" | "Cos" | "Sin", [x])
+        ("Reciprocal" | "Relu" | "Softplus" | "Cos" | "Sin", [x])
             if attributes.is_empty()
                 && let Some(crate::Lowering::Elementwise {
                     code: opcode,
@@ -12378,7 +12442,8 @@ MAIN_FUNCTION($0) {{
   if (s >= args.output.Slices() || c >= {oc} || b >= {batch}) return;
   float4 v = args.src.Read(c, b, s, 0);
   float bv = args.bias.Read(0, 0, c / 4, 0)[c % 4];
-  args.output.Write(v + ucl::Init<float4>(bv), c, b, s, 0);
+  float4 biased = v + ucl::Init<float4>(bv);
+  args.output.Write(biased, c, b, s, 0);
 }}
 "#
     );
@@ -15389,5 +15454,104 @@ fn metal_batched_convolution_preserves_tiles_and_tails() -> anyhow::Result<()> {
             assert_eq!(actual, expected, "batch {batch}, index {i}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn nonconstant_padding_is_left_to_the_standalone_kernel() {
+    use nxrt_ir::{Attribute, NodeId, static_shape};
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_value(DataType::Float32, static_shape([4]));
+    let pads = graph.create_value(DataType::Int64, static_shape([2]));
+    let out = graph.create_value(DataType::Float32, static_shape([6]));
+    let mut n = Node::new(NodeId(0), "Pad", vec![Some(x), Some(pads)], vec![out]);
+    for mode in ["constant", "edge", "reflect"] {
+        n.attributes
+            .insert("mode".into(), Attribute::String(mode.as_bytes().to_vec()));
+        assert_eq!(
+            admits_source_node(&graph, &n, &OnceCell::new(), &|| true),
+            mode == "constant"
+        );
+    }
+}
+
+#[cfg(test)]
+fn vector_product_graph(equation: &str) -> Graph {
+    use nxrt_ir::{Attribute, static_shape};
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 29);
+    let mut make = |shape: Vec<usize>| graph.create_value(DataType::Float32, static_shape(shape));
+    let x = make(vec![2]);
+    let y = make(vec![3]);
+    let outer = make(vec![2, 3]);
+    let sum = make(vec![1, 1]);
+    let out = make(vec![1, 1]);
+    graph.add_input(x);
+    graph.add_input(y);
+    graph.add_output(out);
+    let mut product = Node::new(NodeId(0), "Einsum", vec![Some(x), Some(y)], vec![outer]);
+    product.attributes.insert(
+        "equation".into(),
+        Attribute::String(equation.as_bytes().to_vec()),
+    );
+    graph.insert_node(product);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "ReduceSumSquare",
+        vec![Some(outer)],
+        vec![sum],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Reciprocal",
+        vec![Some(sum)],
+        vec![out],
+    ));
+    graph
+}
+
+#[test]
+fn vector_outer_product_admission_respects_axis_order_and_contractions() {
+    assert!(admits_source(&vector_product_graph("i , j -> i j")));
+    for equation in ["i,j->ji", "i,i->i", "i,j->i", "i,i->"] {
+        assert!(!admits_source(&vector_product_graph(equation)));
+    }
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_outer_product_sum_square_reciprocal() -> anyhow::Result<()> {
+    let graph = vector_product_graph("a,b->ab");
+    let actual = run_static_metal(&graph, &[&[1., -2.], &[2., -3., 4.]])?;
+    assert!((actual[0] - 1.0 / 145.0).abs() < 1e-7);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_conv1d_bias_links_into_residual_add() -> anyhow::Result<()> {
+    use nxrt_ir::static_shape;
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, w, conv, residual, y] = [[1, 1, 5], [1, 1, 1], [1, 1, 5], [1, 1, 5], [1, 1, 5]]
+        .map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
+    let bias = g.create_value(DataType::Float32, static_shape([1]));
+    g.set_inputs(vec![x, w, bias, residual]);
+    g.set_outputs(vec![y]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Conv",
+        vec![Some(x), Some(w), Some(bias)],
+        vec![conv],
+    ));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(conv), Some(residual)],
+        vec![y],
+    ));
+    let actual = run_static_metal(&g, &[&[1., 2., 3., 4., 5.], &[2.], &[-1.], &[3.; 5]])?;
+    assert_eq!(actual, [4., 6., 8., 10., 12.]);
     Ok(())
 }

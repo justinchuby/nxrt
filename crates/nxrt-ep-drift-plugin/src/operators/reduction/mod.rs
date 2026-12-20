@@ -242,6 +242,13 @@ impl Reduction {
         matches!(self.operation, Operation::CumSum) && self.scan.is_some()
     }
 
+    pub(crate) fn graph_sum_square(&self) -> bool {
+        !self.spatial_only
+            && !self.noop_empty_axes
+            && self.scan.is_none()
+            && matches!(self.operation, Operation::SumSquare)
+    }
+
     pub(crate) fn graph_l2(&self) -> bool {
         !self.spatial_only && self.scan.is_none() && matches!(self.operation, Operation::L2)
     }

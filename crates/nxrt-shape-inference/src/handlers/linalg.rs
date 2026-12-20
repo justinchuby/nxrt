@@ -11,7 +11,13 @@ use crate::registry::InferenceRegistry;
 pub fn matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let a = ctx.input_shape(0).map(<[DimExpr]>::to_vec);
     let b = ctx.input_shape(1).map(<[DimExpr]>::to_vec);
-    let dtype = ctx.input_dtype(0);
+    let dtype = ctx
+        .input_dtype(0)
+        .filter(|d| *d != nxrt_ir::DataType::Undefined)
+        .or_else(|| ctx.input_dtype(1));
+    if let Some(dtype) = dtype {
+        ctx.set_output_dtype(0, dtype);
+    }
     if let (Some(a), Some(b), Some(dtype)) = (a, b, dtype) {
         let shape = matmul_shape(ctx, &a, &b, "MatMul")?;
         ctx.set_output(0, dtype, shape);

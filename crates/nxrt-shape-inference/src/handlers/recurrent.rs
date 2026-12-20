@@ -13,6 +13,9 @@ fn recurrent(
     honor_layout: bool,
     infer_hidden_from_r: bool,
 ) -> Result<(), ShapeInferError> {
+    for i in 0..ctx.num_outputs() {
+        ctx.propagate_dtype(0, i);
+    }
     let Some(x) = ctx.input_type(0).cloned() else {
         return Ok(());
     };

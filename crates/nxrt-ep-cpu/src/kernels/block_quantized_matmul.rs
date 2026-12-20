@@ -647,6 +647,16 @@ fn packed_configuration(
 }
 
 impl Kernel for BlockQuantizedMatMulKernel {
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        self.metadata_rows(inputs)?;
+        let mut shape = inputs[0].shape.to_vec();
+        *shape.last_mut().expect("projection_rows requires K") = self.n;
+        Ok(Some(vec![shape]))
+    }
+
     fn shareable_constant_state(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         if !self.retains_derived_weights() {
             return None;
@@ -4003,6 +4013,25 @@ mod tests {
             .expect("CPU EP must register BlockQuantizedMatMul")
     }
 
+    #[test]
+    fn graph_projection_resolves_dynamic_prefix_without_activations() {
+        let (graph, node) = model_node("mxfp4", &[1, 32], &[5, 1, 17], &[1, 5], 32, 5, false);
+        let kernel = kernel(&graph, node);
+        for rows in [0, 1, 7] {
+            let shape = [2, rows, 32];
+            assert_eq!(
+                kernel
+                    .resolve_output_shapes(&[TensorMetadata::new(DataType::Float32, &shape, true)])
+                    .unwrap(),
+                Some(vec![vec![2, rows, 5]])
+            );
+        }
+        assert!(
+            kernel
+                .resolve_output_shapes(&[TensorMetadata::new(DataType::Float32, &[2, 31], true)])
+                .is_err()
+        );
+    }
     #[test]
     fn execution_refinement_selects_current_pool_and_consumes_plan() {
         use std::num::NonZeroUsize;

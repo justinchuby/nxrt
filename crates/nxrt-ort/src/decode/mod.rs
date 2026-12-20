@@ -3,12 +3,14 @@
 //! This module owns one forward pass at a time: raw tensor I/O, IoBinding, and
 //! runtime-owned KV buffer state including cursors and rewind. It deliberately
 //! does not select tokens, apply sampling or constraints, enforce stop
-//! conditions, or drive a multi-step generation loop. Those policies belong to
-//! `nxrt-engine`, behind its `DecodeBackend` adapter seam.
+//! conditions, or drive a multi-step generation loop. Reference callers own these policies.
 
 #![allow(clippy::arc_with_non_send_sync)]
 // ORT Values are session-owned handles. These Arcs provide shared ownership inside
 // one decode session; they are not used to move Values across threads.
+
+mod reference;
+pub use reference::ReferenceSession;
 
 use std::collections::HashMap;
 use std::sync::Arc;

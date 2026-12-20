@@ -35,6 +35,7 @@ fn layer_norm_shapes(
     ctx: &mut InferenceContext,
     stats_dtype: Option<DataType>,
 ) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let Some(x) = ctx.input_type(0).cloned() else {
         return Ok(());
     };
@@ -94,6 +95,7 @@ pub fn skip_simplified_layer_norm(ctx: &mut InferenceContext) -> Result<(), Shap
 /// `RMSNormalization`: output 0 has the input shape and the scale element type
 /// (`V` in the standard schema).
 pub fn rms_norm(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(1, 0);
     if let (Some(shape), Some(dtype)) = (
         ctx.input_shape(0).map(<[DimExpr]>::to_vec),
         ctx.input_dtype(1),
@@ -106,6 +108,7 @@ pub fn rms_norm(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 /// `BatchNormalization` in inference mode: output `Y` preserves the shape and
 /// dtype of `X`. Training-only outputs are intentionally left unresolved.
 pub fn batch_norm(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     if let Some(x) = ctx.input_type(0).cloned() {
         ctx.set_output_type(0, x);
     }
@@ -114,6 +117,7 @@ pub fn batch_norm(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 
 /// `InstanceNormalization`: output `Y` preserves the shape and dtype of `X`.
 pub fn instance_norm(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     if let Some(x) = ctx.input_type(0).cloned() {
         ctx.set_output_type(0, x);
     }
@@ -216,6 +220,7 @@ pub fn group_query_attention(ctx: &mut InferenceContext) -> Result<(), ShapeInfe
 
 /// `Softmax`/`LogSoftmax`: shape- and dtype-preserving.
 pub fn softmax(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     if let Some(t) = ctx.input_type(0).cloned() {
         ctx.set_output_type(0, t);
     }
@@ -225,6 +230,7 @@ pub fn softmax(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 /// `ReduceMean`/`ReduceSum`/… — reduce over `axes` (from the attribute pre-opset
 /// 18, or input 1 as shape-data from opset 18), honouring `keepdims`.
 pub fn reduce(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let Some(x) = ctx.input_type(0).cloned() else {
         return Ok(());
     };

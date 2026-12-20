@@ -11,6 +11,7 @@ use super::{checked_extent, const_ints, validate_vector_input};
 
 /// `Transpose`: permute dimensions by `perm` (default: reverse).
 pub fn transpose(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let Some(t) = ctx.input_type(0).cloned() else {
         return Ok(());
     };
@@ -105,6 +106,7 @@ pub fn sum_to_shape(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 /// `Reshape`: output shape from the (shape-data) target vector, resolving `0`
 /// (copy) and `-1` (infer) dims symbolically.
 pub fn reshape(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let Some(input) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());
     };
@@ -236,6 +238,7 @@ pub fn flatten(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 
 /// `Squeeze` with axes taken from an attribute (opset < 13).
 pub fn squeeze_v1(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let axes = ctx
         .node
         .attr("axes")
@@ -246,6 +249,7 @@ pub fn squeeze_v1(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 
 /// `Squeeze` with axes taken from input 1 (opset ≥ 13).
 pub fn squeeze_v13(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     // A runtime axes tensor can remove a variable number of dimensions, so its
     // output rank is not statically knowable.
     if ctx.has_input(1) && const_ints(ctx, 1).is_none() {
@@ -305,6 +309,7 @@ fn squeeze_common(
 
 /// `Unsqueeze` with axes from an attribute (opset < 13).
 pub fn unsqueeze_v1(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let axes = ctx
         .node
         .attr("axes")
@@ -315,6 +320,7 @@ pub fn unsqueeze_v1(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 
 /// `Unsqueeze` with axes from input 1 (opset ≥ 13).
 pub fn unsqueeze_v13(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     validate_vector_input(ctx, 1, "Unsqueeze")?;
     let axes = const_ints(ctx, 1);
     if axes.is_none() {
@@ -372,6 +378,7 @@ fn unsqueeze_common(
 /// `Expand` (opset 8+): bidirectionally broadcast the input shape against the
 /// values of the shape-tensor input.
 pub fn expand(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let Some(input) = ctx.input_type(0).cloned() else {
         return Ok(());
     };

@@ -43,7 +43,7 @@ impl RuntimeBudget {
         let gain = |node: &Node, r: &Region| {
             profile.savings_us(node, r) - peer.map_or(0., |p| p.savings_us(profile, r))
         };
-        if region.rows < 2 || gain(node, region) <= 0. {
+        if region.rows < profile.min_rows.get() || gain(node, region) <= 0. {
             return Ok(false);
         }
         let budget = self.0.get().ok_or_else(|| {

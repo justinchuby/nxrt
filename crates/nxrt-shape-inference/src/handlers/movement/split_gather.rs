@@ -10,6 +10,9 @@ use super::const_ints;
 
 /// `Split`: divide the input along `axis` into the requested sizes (or equally).
 pub fn split(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    for i in 0..ctx.num_outputs() {
+        ctx.propagate_dtype(0, i);
+    }
     let Some(t) = ctx.input_type(0).cloned() else {
         return Ok(());
     };
@@ -189,6 +192,7 @@ pub fn split(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 
 /// `Gather`: `data[:axis] + indices.shape + data[axis+1:]`.
 pub fn gather(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     gather_impl(ctx, false)
 }
 
@@ -292,10 +296,11 @@ fn gather_impl(ctx: &mut InferenceContext, dequantize: bool) -> Result<(), Shape
         op: "Gather".into(),
         detail: format!("axis {axis} is out of range for rank {rank}"),
     })?;
-    let idx_shape = ctx
-        .input_shape(1)
-        .map(<[DimExpr]>::to_vec)
-        .unwrap_or_default();
+    // Missing rank is distinct from a scalar index.
+    let Some(idx_shape) = ctx.input_shape(1) else {
+        ctx.set_output_dtype(0, dtype);
+        return Ok(());
+    };
 
     let mut out = Vec::with_capacity(rank - 1 + idx_shape.len());
     out.extend_from_slice(&data[..axis]);

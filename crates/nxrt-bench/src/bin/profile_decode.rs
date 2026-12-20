@@ -1,6 +1,6 @@
-//! Direct-engine decode profiler.
+//! Direct ORT decode profiler.
 //!
-//! Loads a model with the real `nxrt` engine (no HTTP/SSE), runs a fixed
+//! Loads a model with the ORT reference decoder (no HTTP/SSE), runs a fixed
 //! number of decode steps, and prints the env-gated per-stage profiler report.
 //! This isolates the per-token decode cost inside our runtime so it can be
 //! attributed to ORT kernel time (`ort.session_run`) versus our orchestration
@@ -21,9 +21,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use nxrt_engine::{Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest};
+use nxrt_bench::ort_reference::{ReferenceDecoder, ReferenceResult};
+use nxrt_engine::{GeneratePrompt, GenerateRequest};
 use nxrt_model_io::{ChatMessage, ChatTemplate, Tokenizer};
-use nxrt_ort::SessionOptions;
 use nxrt_tracer::profile;
 
 #[derive(Debug, Clone, Copy)]
@@ -190,22 +190,6 @@ fn resolve_prompt(args: &Args) -> String {
     }
 }
 
-fn build_engine(args: &Args) -> Engine {
-    let config = EngineConfig {
-        decode_backend: EngineDecodeBackend::Ort,
-        ..Default::default()
-    };
-    match args.threads {
-        Some(n) => Engine::from_dir_with_session_options(
-            &args.model,
-            config,
-            SessionOptions::default().with_intra_op_threads(n),
-        ),
-        None => Engine::from_dir(&args.model, config),
-    }
-    .expect("model must load")
-}
-
 fn request(args: &Args, prompt: &str) -> GenerateRequest {
     let mut request = GenerateRequest::new(prompt.to_string());
     request.options.max_new_tokens = args.tokens;
@@ -226,23 +210,22 @@ fn tokenized_request(args: &Args, token_ids: &[u32]) -> GenerateRequest {
 }
 
 fn run_timed_generation(
-    engine: &mut Engine,
+    engine: &mut ReferenceDecoder,
     request: GenerateRequest,
-) -> anyhow::Result<(nxrt_engine::GenerateResult, RunTiming)> {
+) -> anyhow::Result<(ReferenceResult, RunTiming)> {
     let start = Instant::now();
     let mut tokens = 0usize;
     let mut first_token = None;
     let mut last_token = None;
-    let mut callback = |_token: nxrt_engine::GenerateToken| -> anyhow::Result<()> {
+    let callback = || {
         let elapsed = start.elapsed();
         if first_token.is_none() {
             first_token = Some(elapsed);
         }
         last_token = Some(elapsed);
         tokens += 1;
-        Ok(())
     };
-    let result = engine.generate_with_callback(request, Some(&mut callback))?;
+    let result = engine.generate(&request, false, callback)?;
     let total = start.elapsed();
     Ok((
         result,
@@ -272,7 +255,7 @@ fn main() {
         profile::enabled()
     );
 
-    let mut engine = build_engine(&args);
+    let mut engine = ReferenceDecoder::open(&args.model, args.threads).expect("load ORT reference");
     let prompt = resolve_prompt(&args);
     let tokenizer =
         Tokenizer::from_file(args.model.join("tokenizer.json")).expect("tokenizer must load");

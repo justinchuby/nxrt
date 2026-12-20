@@ -22,7 +22,7 @@ use tokio::{
 };
 
 #[cfg(feature = "bench-native")]
-use nxrt_engine::{Engine, EngineConfig, EngineDecodeBackend, GenerateRequest, NativeDecodeDevice};
+use nxrt_engine::{Engine, EngineConfig, GenerateRequest, NativeDecodeDevice};
 use nxrt_model_io::{ChatMessage, ChatTemplate};
 #[cfg(feature = "bench-native")]
 use nxrt_ort::available_execution_providers;
@@ -613,31 +613,36 @@ fn run_direct_once(
     run: usize,
 ) -> Result<DirectSample> {
     configure_direct_backend(backend)?;
-    let mut config = EngineConfig {
-        decode_backend: match backend {
-            DirectBackend::Native => EngineDecodeBackend::Native,
-            DirectBackend::Ort => EngineDecodeBackend::Ort,
-        },
-        ..EngineConfig::default()
-    };
-    config.native_device = Some(NativeDecodeDevice::Cpu);
-
     let load_started = Instant::now();
-    let mut engine = Engine::from_dir(model_dir, config)
-        .with_context(|| format!("load {} from {}", backend.label(), model_dir.display()))?;
+    type Generate = dyn FnMut(GenerateRequest, &mut (dyn FnMut() + Send)) -> Result<usize>;
+    let mut generate: Box<Generate> = match backend {
+        DirectBackend::Native => {
+            let config = EngineConfig {
+                native_device: Some(NativeDecodeDevice::Cpu),
+                ..Default::default()
+            };
+            let mut engine = Engine::from_dir(model_dir, config)?;
+            Box::new(move |request, notify| {
+                Ok(engine
+                    .generate_with_callback(
+                        request,
+                        Some(&mut |_| {
+                            notify();
+                            Ok(())
+                        }),
+                    )?
+                    .token_ids
+                    .len())
+            })
+        }
+        DirectBackend::Ort => {
+            let mut decoder = nxrt_bench::ort_reference::ReferenceDecoder::open(model_dir, None)?;
+            Box::new(move |request, notify| {
+                Ok(decoder.generate(&request, false, notify)?.token_ids.len())
+            })
+        }
+    };
     let model_load = load_started.elapsed();
-    if backend == DirectBackend::Ort && engine.decode_backend() != EngineDecodeBackend::Ort {
-        bail!(
-            "requested ORT CPU backend but engine resolved {:?}",
-            engine.decode_backend()
-        );
-    }
-    if backend == DirectBackend::Native && engine.decode_backend() != EngineDecodeBackend::Native {
-        bail!(
-            "requested native CPU backend but engine resolved {:?}",
-            engine.decode_backend()
-        );
-    }
 
     let mut request = GenerateRequest::new(prompt.to_string());
     request.options.max_new_tokens = args.max_tokens;
@@ -649,15 +654,11 @@ fn run_direct_once(
 
     let generate_started = Instant::now();
     let mut token_times = Vec::with_capacity(args.max_tokens);
-    let mut callback = |_| {
-        token_times.push(generate_started.elapsed());
-        Ok(())
-    };
-    let result = engine
-        .generate_with_callback(request, Some(&mut callback))
-        .with_context(|| format!("generate with {}", backend.label()))?;
+    let generated_tokens = generate(request, &mut || {
+        token_times.push(generate_started.elapsed())
+    })
+    .with_context(|| format!("generate with {}", backend.label()))?;
     let total = generate_started.elapsed();
-    let generated_tokens = result.token_ids.len();
     if generated_tokens == 0 || token_times.is_empty() {
         bail!("{} generated no tokens", backend.label());
     }

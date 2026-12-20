@@ -221,6 +221,7 @@ fn concat_from_sequence(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
     let Some(element) = sequence_element_tensor(ctx, 0) else {
         return Ok(());
     };
+    ctx.set_output_dtype(0, element.dtype);
     let Some(mut shape) = element.shape else {
         return Ok(());
     };

@@ -354,7 +354,7 @@ def manual_model(op: str) -> onnx.ModelProto:
         node = (
             helper.make_node("LRN", ["X"], ["Y"], size=3)
             if op == SYNTHETIC_UNSUPPORTED_OP
-            else helper.make_node(op, ["X"], ["Y"])
+            else helper.make_node(op, ["X"], ["Y"], axes=[0, 2, 3])
         )
         graph = helper.make_graph(
             [node],
@@ -365,8 +365,14 @@ def manual_model(op: str) -> onnx.ModelProto:
         )
     else:
         raise KeyError(op)
-    opset = 12 if op in {"ReduceMean", "Unsqueeze"} else 17
-    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=9)
+    # Older MVN revisions expand during conversion and never run the CPU kernel.
+    if op == "MeanVarianceNormalization":
+        opset, ir_version = 29, 11
+    else:
+        opset, ir_version = (12 if op in {"ReduceMean", "Unsqueeze"} else 17), 9
+    return helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=ir_version
+    )
 
 
 def smoke_model(case: str) -> onnx.ModelProto:
