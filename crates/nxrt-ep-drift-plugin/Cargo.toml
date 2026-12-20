@@ -30,6 +30,9 @@ nxrt-ep-plugin = { path = "../nxrt-ep-plugin" }
 nxrt-executor.workspace = true
 nxrt-tensor.workspace = true
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
+
 [dev-dependencies]
 nxrt-ep-cpu.workspace = true
 nxrt-session.workspace = true
