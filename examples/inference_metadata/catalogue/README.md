@@ -86,7 +86,19 @@ The ONNX graphs reference the package-local `lm.safetensors`, `loop.safetensors`
 `dit.safetensors` and `decoder.safetensors` directly. Keep these files beside
 the graphs when moving the package. All variants share them.
 
-Open the directory with `Engine::from_dir`, pass a plain single-line
+For lyrics, add `--lyrics-language en` (or another lowercase language
+code) at export. Send the caption in `input` and lyrics in `instructions`
+to the speech endpoint. Both fields are required in this mode. For
+instrumentals with section labels use `--lyrics-language zxx`. The LM
+gets `[Instrumental]` and the DiT receives the supplied labels. Direct
+text callers bypassing speech assembly must serialize
+`caption<|im_end|>lyrics` and exclude control tags from both fields.
+Optionally pass `--abc-file score.abc` to include a fixed ABC score.
+The plan, score and seed are configured at export. Allow space for
+both the song and text with `--lm-positions 24576` for long inputs.
+
+With the default instrumental export, open the directory with
+`Engine::from_dir`, pass a plain single-line
 caption as `GeneratePrompt::Text` and set `max_new_tokens` to the number
 of music frames (25 per second). Use 4,500 frames for three minutes.
 The formatted prompt and frames share 8,192 LM positions by default.
