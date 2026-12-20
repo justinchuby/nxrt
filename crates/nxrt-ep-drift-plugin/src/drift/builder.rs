@@ -33,6 +33,8 @@ pub(crate) enum Scalar {
 pub(crate) struct Tensor {
     raw: ffi::NxrtDriftTensorDesc,
     pub(super) bytes: usize,
+    // A hint to attempt a certified import. The backend checks actual strides.
+    pub(super) matrix_import_candidate: bool,
     scalar: Scalar,
 }
 
@@ -61,6 +63,7 @@ impl Tensor {
                 scalar: raw_scalar,
             },
             bytes,
+            matrix_import_candidate: false,
             scalar,
         })
     }
@@ -284,11 +287,13 @@ MAIN_FUNCTION($0) {{
         self.declare_input(tensor, self.device.table().input)
     }
 
-    pub(super) fn matrix_input(&mut self, tensor: Tensor) -> Result<Value> {
-        self.declare_input(
-            tensor,
-            self.device.0.api.matrix_input.or(self.device.table().input),
-        )
+    pub(super) fn matrix_input(&mut self, mut tensor: Tensor) -> Result<Value> {
+        let Some(input) = self.device.0.api.matrix_input else {
+            return self.input(tensor);
+        };
+        tensor.matrix_import_candidate = matches!(tensor.scalar, Scalar::F32)
+            && matches!(tensor.shape(), [1, 1, rows, c] if rows > 1 && c % 4 == 0);
+        self.declare_input(tensor, Some(input))
     }
 
     fn declare_input(

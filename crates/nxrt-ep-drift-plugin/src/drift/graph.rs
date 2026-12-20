@@ -14661,12 +14661,16 @@ impl GraphKernel {
             .execution
             .get_mut()
             .map_err(|_| invalid("whole graph execution lock is poisoned"))?;
-        // An imported non-flat weight can leave a private packed copy in
-        // every cached executable. Keep one transferable resident buffer for
-        // immutable FP32 ports instead. A split input must fit on every port.
+        // A private matrix port can preserve dense row order even when the
+        // ordinary BHWC port would reorder the channels. Keep the certified
+        // mapping eligible only if every port for that slot can consume it.
+        // The backend can still decline direct binding, so reserve the full
+        // fallback repack cost against the inactive profile budget.
         for ((slot, _), port) in self.bindings.iter().zip(&exec.executable.inputs) {
             if self.constants[*slot] && !direct_weight_layout(port.shape()) {
-                self.is_mapped_slot[*slot] = false;
+                if !port.matrix_import_candidate {
+                    self.is_mapped_slot[*slot] = false;
+                }
                 let channels = port.shape()[3] as usize;
                 let packed = (port.bytes / channels).saturating_mul(channels.next_multiple_of(4));
                 self.repack_bytes = self.repack_bytes.saturating_add(packed);
@@ -15255,6 +15259,59 @@ fn matrix_layout_requires_a_private_right_operand() {
     let copy = g.create_value(DataType::Float32, nxrt_ir::static_shape([17, 12]));
     g.insert_node(Node::new(NodeId(1), "Identity", vec![Some(b)], vec![copy]));
     assert!(!private_matrix_rhs(&g, b));
+}
+
+#[test]
+#[ignore = "requires a Drift Metal backend with the optional matrix input"]
+fn metal_matrix_profile_keeps_only_aligned_imports() -> anyhow::Result<()> {
+    use nxrt_ir::{TensorData, WeightRef};
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let api = backend.primitive_api;
+    assert!(
+        api.matrix_input.is_some(),
+        "rebuild the Metal backend with nxrt_drift_matrix_input_v1"
+    );
+    for (matrix, columns, mapped) in [
+        (true, 1024, true),
+        (true, 1025, false),
+        (false, 1024, false),
+    ] {
+        let mut api = api.clone();
+        if !matrix {
+            api.matrix_input = None;
+        }
+        let mut g = matrix_product_graph(columns);
+        let w = g.inputs()[1];
+        g.set_initializer(
+            w,
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Float32,
+                    vec![17, columns],
+                    vec![0; 17 * columns * 4],
+                )
+                .into(),
+            ),
+        );
+        let mut kernel = prepare_graph_kernel(
+            Device::open_device(api, 0)?,
+            &g,
+            crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
+            &[],
+            None,
+        )?;
+        assert_eq!(kernel.mapped_input_slots(), &[1]);
+        kernel.set_profile_constants(&[false, true])?;
+        assert_eq!(
+            kernel.is_mapped_slot,
+            [false, mapped],
+            "matrix={matrix}, columns={columns}"
+        );
+        assert_eq!(kernel.repack_bytes, 17 * columns.next_multiple_of(4) * 4);
+    }
+    Ok(())
 }
 
 #[test]
