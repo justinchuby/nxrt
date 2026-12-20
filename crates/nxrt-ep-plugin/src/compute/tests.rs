@@ -156,6 +156,97 @@ fn aggregate_recording_refuses_mixed_or_ordinary_compute_entries() {
 }
 
 #[test]
+fn retained_residual_pair_rejects_foreign_shapes_weights_and_output_aliases() {
+    use nxrt_ep_api::device_recording::ReplayScratchSpec;
+    let mut compiled = ExportedComputeInfo::new(
+        vec![CompiledKernelEntry {
+            kernel: Box::new(DeviceKernelSizedMock {
+                prepares: Arc::new(AtomicUsize::new(0)),
+                materializes: Arc::new(AtomicUsize::new(0)),
+            }),
+            num_inputs: 3,
+            num_outputs: 2,
+            output_dtypes: vec![DataType::Float32; 2],
+            absent_output_slots: Default::default(),
+            shape_inference: ShapeInference::StaticOutputs(Vec::new()),
+            input_slots: Vec::new(),
+        }],
+        None,
+    );
+    let routing = |inputs, outputs| SubgraphRouting {
+        input_sources: vec![inputs],
+        output_sinks: vec![outputs],
+        num_intermediate_buffers: 4,
+    };
+    let inputs = vec![
+        NodeInputSource::Buffer(0),
+        NodeInputSource::Buffer(1),
+        NodeInputSource::Weight(0),
+    ];
+    let outputs = vec![NodeOutputSink::Buffer(2), NodeOutputSink::Buffer(3)];
+    compiled.set_routing(routing(inputs.clone(), outputs.clone()));
+    let lhs = ReplayScratchSpec {
+        slot: 0,
+        source_input: 4,
+        onnx_dtype: DataType::Float32.to_onnx(),
+        trailing_width: 64,
+    };
+    let rhs = ReplayScratchSpec { slot: 1, ..lhs };
+    assert_eq!(
+        compiled.replay_scratch_pair_from_two_prior_and_weight(0, &[lhs, rhs], 64),
+        Some([2, 3].map(|slot| ReplayScratchSpec { slot, ..lhs }))
+    );
+    for foreign in [
+        ReplayScratchSpec {
+            source_input: 5,
+            ..rhs
+        },
+        ReplayScratchSpec {
+            trailing_width: 96,
+            ..rhs
+        },
+        ReplayScratchSpec { slot: 0, ..rhs },
+    ] {
+        assert!(
+            compiled
+                .replay_scratch_pair_from_two_prior_and_weight(0, &[lhs, foreign], 64)
+                .is_none()
+        );
+    }
+    for foreign in [
+        vec![
+            NodeInputSource::Buffer(0),
+            NodeInputSource::Buffer(0),
+            NodeInputSource::Weight(0),
+        ],
+        vec![
+            NodeInputSource::Buffer(0),
+            NodeInputSource::Buffer(1),
+            NodeInputSource::Ort(0),
+        ],
+    ] {
+        compiled.set_routing(routing(foreign, outputs.clone()));
+        assert!(
+            compiled
+                .replay_scratch_pair_from_two_prior_and_weight(0, &[lhs, rhs], 64)
+                .is_none()
+        );
+    }
+    for foreign in [
+        vec![NodeOutputSink::Buffer(3), NodeOutputSink::Buffer(2)],
+        vec![NodeOutputSink::Buffer(2), NodeOutputSink::Buffer(2)],
+        vec![NodeOutputSink::Buffer(2), NodeOutputSink::Ort(0)],
+    ] {
+        compiled.set_routing(routing(inputs.clone(), foreign));
+        assert!(
+            compiled
+                .replay_scratch_pair_from_two_prior_and_weight(0, &[lhs, rhs], 64)
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn retained_context_preserves_query_geometry_without_reusing_carry_sinks() {
     use nxrt_ep_api::device_recording::ReplayScratchSpec;
     let entry = |num_inputs, output_dtypes: Vec<DataType>| CompiledKernelEntry {

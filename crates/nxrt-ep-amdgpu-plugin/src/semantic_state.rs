@@ -105,6 +105,18 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 scratch_specs.push(spec);
                 continue;
             }
+            if let Some(width) = nxrt_ep_amdgpu::retained_residual_rms_width(entry.kernel.as_ref())
+            {
+                let Some(pair) = compiled.replay_scratch_pair_from_two_prior_and_weight(
+                    index,
+                    &scratch_specs,
+                    width,
+                ) else {
+                    return 0;
+                };
+                scratch_specs.extend(pair);
+                continue;
+            }
             if let Some((dtype, width)) =
                 nxrt_ep_amdgpu::retained_rotary_phase_spec(entry.kernel.as_ref())
             {
