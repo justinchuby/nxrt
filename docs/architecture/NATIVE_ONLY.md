@@ -192,3 +192,15 @@ not increment those counters.
 A speculative block, auxiliary workflow or request with bound adapters runs
 as one admitted request. If a peer fails, scheduler reservations are cancelled
 and already committed Native prefixes remain part of their conversations.
+
+### Inspecting components and embedding outputs
+
+`Engine::models()?` returns a borrowed `nxrt_model_io::PipelineAssets`.
+Access `directory`, `graph_io_metadata` and `tokenizer_for` directly.
+The previous `.assets` indirection and public session map are gone.
+For execution diagnostics use `execution_provider_status` and
+`native_component_run_count`. The engine retains its execution resources.
+
+Use the declared embedding workflow where available. Decoder hidden-state
+extraction uses Native CPU. The differential test constructs the reference
+feeds directly and checks pooling against the full hidden-state output.

@@ -13,7 +13,7 @@
 //! own declaration internally.
 
 use anyhow::Context as _;
-use nxrt_ort::PipelineModels;
+use nxrt_model_io::PipelineAssets;
 
 use crate::config::{GenerateResult, GenerateTokenCallback};
 use crate::engine::Engine;
@@ -644,10 +644,12 @@ impl Engine {
             .encode_audio_output(outputs, output_name, format)
     }
 
-    pub fn models(&self) -> anyhow::Result<&PipelineModels> {
+    /// Inspect admitted graph ports, directory, limits and tokenizers.
+    /// Execution resources stay private to their owning runtime.
+    pub fn models(&self) -> anyhow::Result<&PipelineAssets> {
         self.reject_candidate_tree_raw_workflow_api("Engine::models")?;
         self.reject_dflash_raw_workflow_api("Engine::models")?;
-        Ok(self.workflow_runtime().models())
+        Ok(&self.workflow_runtime().models().assets)
     }
 
     pub fn output_for_role<'a>(
@@ -884,6 +886,33 @@ mod tests {
     use super::*;
     use crate::pipeline::WorkflowExecutionAdmission;
     use nxrt_scheduler::{ModelKvConfig, ResourceLimits};
+
+    #[test]
+    fn native_workflow_keeps_assets_without_reference_sessions() -> anyhow::Result<()> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/static_cache");
+        let engine = Engine::from_dir(&root, crate::EngineConfig::default())?;
+        let models = engine.workflow_runtime().models();
+        assert!(models.sessions.is_empty());
+        assert!(std::ptr::eq(engine.models()?, &models.assets));
+        assert!(!engine.models()?.graph_io_metadata.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn reference_workflow_builds_component_sessions() -> anyhow::Result<()> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/static_cache");
+        let engine = Engine::from_dir(
+            &root,
+            crate::EngineConfig {
+                decode_backend: crate::EngineDecodeBackend::Ort,
+                ..Default::default()
+            },
+        )?;
+        assert!(!engine.workflow_runtime().models().sessions.is_empty());
+        Ok(())
+    }
 
     fn refused_engine() -> anyhow::Result<Engine> {
         let mut runtime = crate::pipeline::generation::test_decoder_runtime()?;
