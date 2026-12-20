@@ -3,7 +3,7 @@
 def _mlx_impl(ctx):
     prefix = ctx.getenv("MLX_PREFIX")
     if not prefix or not prefix.startswith("/") or not ctx.path(prefix + "/lib/libmlxc.dylib").exists:
-        fail("Set MLX_PREFIX to the absolute SDK prefix from crates/nxrt-ep-mlx-plugin/scripts/setup_mlx.sh and pass --repo_env=MLX_PREFIX.")
+        fail("Set MLX_PREFIX to the absolute SDK prefix from crates/nxrt-ep-mlx/scripts/setup_mlx.sh and pass --repo_env=MLX_PREFIX.")
     ctx.symlink(prefix + "/include", "include")
     ctx.symlink(prefix + "/lib", "lib")
     ctx.file("prefix.env", "MLX_PREFIX=" + prefix + "\n")

@@ -19,11 +19,12 @@ and the executable name for a binary. The facade and router libraries use
 `//:nxrt-lib` and `//:nxrt-router-lib`. The standalone server executable uses
 `//:nxrt-server-bin`. Shared and static variants of a Rust library add
 `-shared` and `-static`. A cdylib-only package keeps its package name.
+Invoke `bazel-bin/xtask` from the checkout root for tasks that launch Cargo.
 
 ```sh
 bazelisk build //:nxrt-ep-cpu //:nxrt-ep-cuda //:nxrt-ep-qnn
 bazelisk build //:nxrt-ep-cpu-plugin-shared //:nxrt-ep-cuda-plugin-shared
-bazelisk build //:nxrt-ep-drift-plugin-shared //:nxrt-ep-ane-shared
+bazelisk build //:nxrt-ep-drift-shared //:nxrt-ep-ane-shared
 bazelisk query 'filter("nxrt-ep-", //:*)'
 ```
 
@@ -31,11 +32,11 @@ Cargo platform guards still apply. For instance, the AMD GPU plugin has
 its implementation on Linux. Building a plugin does not supply its runtime
 drivers. The ML Drift native overlay belongs in the upstream Drift workspace.
 The Apple Silicon MLX plugin requires a local patched SDK and Xcode Metal
-tools. Follow the [SDK instructions](../../crates/nxrt-ep-mlx-plugin/README.md),
+tools. Follow the [SDK instructions](../../crates/nxrt-ep-mlx/README.md),
 then build this manual target explicitly with the exported absolute prefix.
 
 ```sh
-bazelisk build --repo_env=MLX_PREFIX //:nxrt-ep-mlx-plugin
+bazelisk build --repo_env=MLX_PREFIX //:nxrt-ep-mlx
 ```
 
 Bazel tracks the SDK prefix, headers and dylibs. Keep the SDK installed at

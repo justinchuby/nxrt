@@ -44,6 +44,7 @@ cargo_build_script(
     crate_root = "crates/nxrt-cpuinfo/build.rs",
     data = ["@cmake_tool//:cmake"] + glob(
         ["crates/nxrt-cpuinfo/vendor/cpuinfo/**"],
+        allow_empty = True,  # build.rs diagnoses an uninitialized submodule.
         exclude = [
             "**/.git",
             "**/test/**",
@@ -61,27 +62,27 @@ cargo_build_script(
 cargo_build_script(
     name = "mlx-build",
     srcs = [
-        "crates/nxrt-ep-mlx-plugin/build.rs",
-        "crates/nxrt-ep-mlx-plugin/build_metal.rs",
+        "crates/nxrt-ep-mlx/build.rs",
+        "crates/nxrt-ep-mlx/build_metal.rs",
     ],
     build_script_env = {
         "MACOSX_DEPLOYMENT_TARGET": "14.0",
         "CXXFLAGS_aarch64_apple_darwin": "-std=c++20",
     },
     build_script_env_files = ["@mlx_sdk//:prefix.env"],
-    crate_root = "crates/nxrt-ep-mlx-plugin/build.rs",
+    crate_root = "crates/nxrt-ep-mlx/build.rs",
     data = ["@mlx_sdk//:sdk"] + glob([
-        "crates/nxrt-ep-mlx-plugin/src/**",
-        "crates/nxrt-ep-mlx-plugin/native/**",
-        "crates/nxrt-ep-mlx-plugin/*.h",
+        "crates/nxrt-ep-mlx/src/**",
+        "crates/nxrt-ep-mlx/native/**",
+        "crates/nxrt-ep-mlx/*.h",
         "crates/nxrt-ep-api/include/**",
     ]),
     edition = "2024",
-    rundir = "crates/nxrt-ep-mlx-plugin",
+    rundir = "crates/nxrt-ep-mlx",
     tags = ["manual"],
     use_default_shell_env = True,
     deps = all_crate_deps(
-        package_name = "crates/nxrt-ep-mlx-plugin",
+        package_name = "crates/nxrt-ep-mlx",
         build = True,
     ),
 )

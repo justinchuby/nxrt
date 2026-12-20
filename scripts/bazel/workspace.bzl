@@ -27,14 +27,20 @@ def _declare(name, spec):
         "nxrt-ir": [":onnx-proto"],
         "nxrt-cpuinfo": [":cpuinfo-build"],
         "nxrt-server": [":server-assets"],
-        "nxrt-ep-mlx-plugin": [":mlx-build"],
+        "nxrt-ep-mlx": [":mlx-build"],
     }
     deps += scripts.get(name, [])
     external = all_crate_deps(package_name = path, normal = True)
+
+    # xtask launches Cargo at runtime from the checkout. Never bake in
+    # the temporary execution root of the compiler action.
+    env = {"CARGO_MANIFEST_DIR": "$${pwd}/" + path, "CARGO": "cargo"}
+    if name == "xtask":
+        env["CARGO_MANIFEST_DIR"] = "./" + path
     attrs = dict(
         rustc_flags = _flags(name),
-        rustc_env = {"CARGO_MANIFEST_DIR": "$${pwd}/" + path, "CARGO": "cargo"},
-        tags = ["manual"] if name == "nxrt-ep-mlx-plugin" else [],
+        rustc_env = env,
+        tags = ["manual"] if name == "nxrt-ep-mlx" else [],
         crate_features = spec["features"],
         proc_macro_deps = all_crate_deps(package_name = path, proc_macro = True),
         aliases = {":nxrt-ane-bindings": "ane"} if name == "nxrt-ep-ane" else aliases(package_name = path),
