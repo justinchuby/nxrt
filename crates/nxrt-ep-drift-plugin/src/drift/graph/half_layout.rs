@@ -145,6 +145,72 @@ pub(super) fn concat(
         .map(|s| s.as_c_str())
         .zip(inputs)
         .collect::<Vec<_>>();
+    repack(
+        builder,
+        &ports,
+        output,
+        count,
+        &format!("int row = index / {width}; int col = index % {width}; {branches}"),
+    )
+}
+
+pub(super) fn slice(
+    builder: &mut Builder,
+    input: &Value,
+    shape: &[usize],
+    expected: &[usize],
+    plan: &[nxrt_ep_api::slice::SliceAxisPlan],
+    output: Tensor,
+) -> Result<Value> {
+    let src = row_major_strides(shape)?;
+    let dst = row_major_strides(expected)?;
+    let count = expected.iter().product::<usize>();
+    let fail = || {
+        invalid("packed Slice needs in-bounds coordinates and flat half pairs matching both shapes")
+    };
+    if shape.len() != plan.len()
+        || expected.len() != shape.len()
+        || count == 0
+        || input.shape() != [1, 1, 1, shape.iter().product::<usize>().div_ceil(2) as i32]
+        || output.shape() != [1, 1, 1, count.div_ceil(2) as i32]
+    {
+        return Err(fail());
+    }
+    let mut code = String::from("int src = 0;");
+    let mut identity = true;
+    for (i, a) in plan.iter().enumerate() {
+        let start = a.start;
+        let step = if expected[i] == 1 { 0 } else { a.step };
+        let last = start
+            .checked_add(step.checked_mul(expected[i] as i64 - 1).ok_or_else(fail)?)
+            .ok_or_else(fail)?;
+        let range = 0..shape[i] as i64;
+        if !range.contains(&start) || !range.contains(&last) {
+            return Err(fail());
+        }
+        identity &= start == 0 && expected[i] == shape[i] && (expected[i] == 1 || step == 1);
+        code.push_str(&format!(
+            "src += ({start} + ((index / {}) % {}) * ({step})) * {};",
+            dst[i], expected[i], src[i]
+        ));
+    }
+    if identity {
+        return Ok(input.clone());
+    }
+    let raw = crate::region::word_cast_shader::half_bits("data", "src");
+    code.push_str(&format!(
+        "uint bits = {raw}; pair |= bits << ucl::Convert<uint>(16 * part);"
+    ));
+    repack(builder, &[(c"data", input)], output, count, &code)
+}
+
+fn repack(
+    builder: &mut Builder,
+    ports: &[(&std::ffi::CStr, &Value)],
+    output: Tensor,
+    count: usize,
+    branches: &str,
+) -> Result<Value> {
     let grid = crate::region::builder::word_grid(count.div_ceil(2));
     let source = crate::packed_codecs::flat_program(
         grid,
@@ -156,8 +222,6 @@ pub(super) fn concat(
     for (int part=0; part<2; ++part) {{
       int index = slice * 8 + lane * 2 + part;
       if (index >= {count}) continue;
-      int row = index / {width};
-      int col = index % {width};
       {branches}
     }}
     out_data[lane] = ucl::Reinterpret<uint, int>(pair);
@@ -167,12 +231,12 @@ pub(super) fn concat(
 "#
         )],
     );
-    // SAFETY: output_shape checked every non-axis extent. Each thread owns
-    // one packed slice and reads the same outer row of each selected input.
+    // SAFETY: Both callers validate source bounds and packed output size.
+    // Each thread writes one distinct four-word slice, skipping padding.
     let results = unsafe {
         builder.shader(
             &source,
-            &ports,
+            ports,
             &[(c"output", output)],
             Some(grid.map(|n| n as u32)),
             None,
@@ -266,6 +330,38 @@ mod tests {
     use super::*;
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};
     use nxrt_ir::{Attribute, DeviceId, static_shape};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn packed_slice_handles_negative_steps_and_odd_tails() -> anyhow::Result<()> {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let x = g.create_value(dtype, static_shape([3, 5]));
+            let y = g.create_value(dtype, static_shape([3, 3]));
+            g.set_inputs(vec![x]);
+            g.set_outputs(vec![y]);
+            let mut inputs = vec![Some(x)];
+            for v in [4i64, -6, 1, -2] {
+                let id = g.create_value(DataType::Int64, static_shape([1]));
+                g.set_initializer(
+                    id,
+                    WeightRef::Inline(
+                        nxrt_ir::TensorData::from_raw(
+                            DataType::Int64,
+                            vec![1],
+                            v.to_le_bytes().to_vec(),
+                        )
+                        .into(),
+                    ),
+                );
+                inputs.push(Some(id));
+            }
+            g.insert_node(Node::new(NodeId(0), "Slice", inputs, vec![y]));
+            crate::drift::tests::assert_single_shader(&g)?;
+        }
+        Ok(())
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

@@ -26216,3 +26216,40 @@ fn strict_multi_row_attention_append() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_packed_slice_reverse_odd_rows() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_named_value("x", dtype, static_shape([3, 5]));
+        let y = g.create_named_value("y", dtype, static_shape([3, 3]));
+        g.set_inputs(vec![x]);
+        g.set_outputs(vec![y]);
+        let mut inputs = vec![Some(x)];
+        for v in [4i64, -6, 1, -2] {
+            let id = g.create_value(DataType::Int64, static_shape([1]));
+            g.set_initializer(
+                id,
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Int64, vec![1], v.to_le_bytes().to_vec()).into(),
+                ),
+            );
+            inputs.push(Some(id));
+        }
+        g.insert_node(Node::new(NodeId(0), "Slice", inputs, vec![y]));
+        let mut session = build(g)?;
+        let x = elementary_contrib_tensor(
+            dtype,
+            &[3, 5],
+            &std::array::from_fn::<_, 15, _>(|i| i as f32),
+        )?;
+        let result = session.run(&[("x", &x)])?;
+        let expected =
+            elementary_contrib_tensor(dtype, &[3, 3], &[4., 2., 0., 9., 7., 5., 14., 12., 10.])?;
+        assert_eq!(result[0].as_bytes(), expected.as_bytes());
+    }
+    Ok(())
+}
