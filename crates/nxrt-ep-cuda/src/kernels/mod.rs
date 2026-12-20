@@ -3199,7 +3199,7 @@ mod tests {
         let q8 = super::describe_capture_error(super::Q8_CAPTURE_ERROR_ARITHMETIC).unwrap();
         assert!(
             q8.contains("activation_arithmetic")
-                && q8.contains("NXRT_PACKED_ACTIVATION_ARITHMETIC")
+                && q8.contains(nxrt_ir::packed_arithmetic::MODEL_METADATA_KEY)
                 && q8.contains("ONNX_GENAI_DEFER_EAGER_SYNC=0"),
             "{q8}"
         );
@@ -3357,7 +3357,7 @@ pub(crate) fn describe_capture_error(flags: u32) -> Option<String> {
         ),
         (
             Q8_CAPTURE_ERROR_ARITHMETIC,
-            "BlockQuantizedMatMul integer activation_arithmetic (q8_k/q8_0) saw a non-finite activation, an activation block scale not representable as finite nonzero f16, or a non-finite q8_0 weight scale; use activation_arithmetic='float32' (unset NXRT_PACKED_ACTIVATION_ARITHMETIC) for such inputs",
+            "BlockQuantizedMatMul integer activation_arithmetic (q8_k/q8_0) saw a non-finite activation, an activation block scale not representable as finite nonzero f16, or a non-finite q8_0 weight scale; use activation_arithmetic='float32' (import the model with pkg.nxrt.packed_activation_arithmetic=float32) for such inputs",
         ),
     ];
     let mut causes = Vec::new();

@@ -24,6 +24,10 @@ pub struct GgufImportPolicy {
     /// Request a fixed-capacity unpadded dense attention graph.
     pub fixed_attention: bool,
     pub kv_storage: ImportedKvStorage,
+    /// Activation arithmetic of packed projections, recorded in the imported
+    /// graph's `pkg.nxrt.packed_activation_arithmetic` metadata. The default
+    /// uses Q8_K/Q8_0 integer activation dots like llama.cpp.
+    pub packed_activation_arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference,
     /// Opt in to a Native CPU windowed-image worker with this combined Host KV
     /// payload ceiling. The ordinary GGUF workflows do not select this mode.
     pub windowed_image_max_peak_kv_bytes: Option<NonZeroUsize>,
@@ -44,6 +48,7 @@ impl Default for GgufImportPolicy {
             auxiliary_configs: Default::default(),
             fixed_attention: false,
             kv_storage: ImportedKvStorage::Float16,
+            packed_activation_arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference::Q8,
             windowed_image_max_peak_kv_bytes: None,
             windowed_cuda_image_max_peak_kv_bytes: None,
             graph_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),

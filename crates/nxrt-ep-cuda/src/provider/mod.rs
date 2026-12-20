@@ -346,6 +346,7 @@ pub use allocation_settlement::{
 pub(crate) use allocation_settlement::{
     CudaAllocationDomain, CudaMappedAttribution, CudaSealedAllocation,
 };
+pub(crate) use execution_provider::specialize_cuda_gguf_op;
 
 /// CUDA execution provider.
 ///
@@ -402,13 +403,6 @@ pub struct CudaExecutionProvider {
     /// producer instances instead of a controllable test double. Empty until a
     /// model with `QMoE` nodes is compiled; drained at teardown.
     route_telemetry_registry: Arc<crate::kernels::qmoe::RouteTelemetrySourceRegistry>,
-    /// Shared `NXRT_PACKED_ACTIVATION_ARITHMETIC` policy read once at
-    /// construction, restricted to arithmetics CUDA kernels implement. An
-    /// invalid value is kept as its error so graph optimization fails closed.
-    packed_arithmetic: std::result::Result<
-        Option<nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy>,
-        String,
-    >,
     /// Set for plugin-constructed providers, whose hosts have no request-level
     /// latch read: each owned graph replay then runs inside its own validation
     /// generation and reports violations from the replay call itself.
@@ -917,9 +911,6 @@ impl CudaExecutionProvider {
             route_prepare_commit_interlock: Mutex::new(None),
             route_diag: Arc::new(RouteResidencyDiagnostics::default()),
             route_telemetry_registry,
-            packed_arithmetic: nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy::from_env(
-                crate::kernels::implements_packed_arithmetic,
-            ),
             owned_replay_validation: None,
         };
         if let Some(residency) = provider.residency.as_ref() {

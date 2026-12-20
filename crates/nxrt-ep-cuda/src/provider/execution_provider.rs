@@ -8,7 +8,9 @@ fn specialized_opset(node: &Node) -> u64 {
     if node.domain().is_empty() { 29 } else { 1 }
 }
 
-fn specialize_cuda_gguf_op(
+/// The CUDA private node for a verified GGUF call. `packed_arithmetic` stamps
+/// the arithmetic the model selects for packed projections.
+pub(crate) fn specialize_cuda_gguf_op(
     op: &Node,
     spec: nxrt_ir::gguf_functions::VerifiedGgufOp,
     packed_arithmetic: Option<&nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy>,
@@ -87,19 +89,9 @@ impl CudaExecutionProvider {
         }
     }
 
-    /// The valid shared packed-arithmetic policy, if one was selected.
-    fn packed_arithmetic_policy(
-        &self,
-    ) -> Option<&nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy> {
-        self.packed_arithmetic
-            .as_ref()
-            .ok()
-            .and_then(Option::as_ref)
-    }
-
     fn specialized_gguf_node(&self, op: &Node) -> Option<(Node, u64)> {
         let spec = nxrt_ir::gguf_functions::parse_verified(op)?;
-        let specialized = specialize_cuda_gguf_op(op, spec, self.packed_arithmetic_policy());
+        let specialized = specialize_cuda_gguf_op(op, spec, None);
         let opset = specialized_opset(&specialized);
         Some((specialized, opset))
     }
@@ -434,7 +426,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         _has_local_calls: bool,
     ) -> bool {
         if let Some(spec) = nxrt_ir::gguf_functions::parse_for_function(node, function) {
-            let specialized = specialize_cuda_gguf_op(node, spec, self.packed_arithmetic_policy());
+            let specialized = specialize_cuda_gguf_op(node, spec, None);
             let spec_opset = specialized_opset(&specialized);
             return self
                 .supports_op(&specialized, spec_opset, &[], dtypes, &[])
@@ -1076,18 +1068,7 @@ impl ExecutionProvider for CudaExecutionProvider {
             ConvTransposeContract::Standalone => CudaRewriteTarget::Standalone,
             ConvTransposeContract::OrtPlugin => CudaRewriteTarget::OrtPlugin,
         };
-        let mut passes =
-            cuda_optimization_passes(Some(caps), self.packed_arithmetic_policy().cloned(), target);
-        if let Err(message) = &self.packed_arithmetic {
-            passes.insert(
-                0,
-                Box::new(
-                    nxrt_optimizer::quantized_matmul::InvalidPackedArithmeticPolicy(
-                        message.clone(),
-                    ),
-                ),
-            );
-        }
+        let mut passes = cuda_optimization_passes(Some(caps), target);
         if self.registry.supports(
             nxrt_ir::routed_moe::softmax_first::OP,
             nxrt_ir::RUNTIME_DOMAIN,
