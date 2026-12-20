@@ -81,6 +81,13 @@ fn configured_cuda_standard_attention_preserves_mask_semantics()
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
 
     const SHAPE: [usize; 4] = [1, 1, 2, 2];
+    let mask_boundary = |dtype| {
+        if dtype == DataType::Bool {
+            DataType::Int64
+        } else {
+            dtype
+        }
+    };
     let graph = |mask: Option<DataType>, value_dtype| {
         let mut graph = Graph::new();
         graph.set_opset_import("", 29);
@@ -104,8 +111,20 @@ fn configured_cuda_standard_attention_preserves_mask_semantics()
         );
         let mut inputs = vec![Some(q), Some(k), Some(v)];
         if let Some(dtype) = mask {
-            let mask = graph.create_named_value("mask", dtype, static_shape(SHAPE));
+            let mask = graph.create_named_value("mask", mask_boundary(dtype), static_shape(SHAPE));
             graph.add_input(mask);
+            let mask = if dtype == DataType::Bool {
+                // The imported decoder casts a numeric mask inside the
+                // partition. Bool itself is not a strict Device boundary type.
+                let boolean = graph.create_named_value("mask_bool", dtype, static_shape(SHAPE));
+                let mut cast = Node::new(NodeId(0), "Cast", vec![Some(mask)], vec![boolean]);
+                cast.attributes
+                    .insert("to".into(), nxrt_ir::Attribute::Int(DataType::Bool as i64));
+                graph.insert_node(cast);
+                boolean
+            } else {
+                mask
+            };
             inputs.push(Some(mask));
         }
         graph.insert_node(Node::new(NodeId(0), "Attention", inputs, vec![y]));
@@ -164,12 +183,27 @@ fn configured_cuda_standard_attention_preserves_mask_semantics()
             .runtime_artifact::<PluginPartitionArtifact>()
             .expect("configured CUDA must compile Attention on the selected device");
         assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-        assert_eq!(artifact.shape_graph().num_nodes(), 1);
+        let partition = artifact.shape_graph();
         assert_eq!(
-            artifact.shape_graph().inputs().len(),
+            partition.num_nodes(),
+            1 + usize::from(dtype == Some(DataType::Bool))
+        );
+        assert_eq!(
+            partition.inputs().len(),
             2 + usize::from(dtype.is_some()),
             "K must stay Compile-owned, not become a runtime input"
         );
+        if let Some(dtype) = dtype {
+            let attention = partition
+                .nodes()
+                .values()
+                .find(|node| node.op_type == "Attention")
+                .expect("the configured partition must preserve authored Attention");
+            assert_eq!(
+                partition.value(attention.inputs()[3].unwrap()).dtype(),
+                dtype
+            );
+        }
         let mut host = InferenceSession::builder()
             .model_graph(graph(dtype, DataType::Float32), Default::default())
             .execution_provider(cpu.clone())
@@ -183,7 +217,10 @@ fn configured_cuda_standard_attention_preserves_mask_semantics()
             let mask;
             let expected = if let Some(dtype) = dtype {
                 let raw = match dtype {
-                    DataType::Bool => keep.into_iter().map(u8::from).collect::<Vec<_>>(),
+                    DataType::Bool => keep
+                        .into_iter()
+                        .flat_map(|keep| i64::from(keep).to_le_bytes())
+                        .collect::<Vec<_>>(),
                     DataType::Float32 => keep
                         .into_iter()
                         .flat_map(|keep| if keep { 0_f32 } else { f32::NEG_INFINITY }.to_le_bytes())
@@ -200,7 +237,7 @@ fn configured_cuda_standard_attention_preserves_mask_semantics()
                     }
                     _ => unreachable!(),
                 };
-                mask = Tensor::from_raw(dtype, SHAPE.to_vec(), &raw)?;
+                mask = Tensor::from_raw(mask_boundary(dtype), SHAPE.to_vec(), &raw)?;
                 inputs.push(("mask", &mask));
                 expected
             } else {
@@ -217,13 +254,13 @@ fn configured_cuda_standard_attention_preserves_mask_semantics()
             );
         }
         if dtype == Some(DataType::Bool) {
-            let integers = Tensor::from_i64(&SHAPE, &[1, 0, 0, 1])?;
+            let floats = Tensor::from_f32(&SHAPE, &[1., 0., 0., 1.])?;
             let error = device
-                .run(&[("q", &q), ("v", &v), ("mask", &integers)])
-                .expect_err("the compiled Bool port must reject an Int64 binding");
+                .run(&[("q", &q), ("v", &v), ("mask", &floats)])
+                .expect_err("the compiled Int64 mask ingress must reject a Float32 binding");
             let reason = format!("{error:#}");
             assert!(
-                reason.contains("mask") && reason.contains("Bool"),
+                reason.contains("mask") && reason.contains("Int64"),
                 "{reason}"
             );
         }
@@ -238,7 +275,6 @@ fn configured_cuda_standard_attention_preserves_mask_semantics()
     );
     for (mask, value_dtype) in [
         (DataType::Int64, DataType::Float32),
-        (DataType::Undefined, DataType::Float32),
         (DataType::Bool, DataType::Float16),
     ] {
         let Err(error) = configured(Some(mask), value_dtype, 0) else {
@@ -250,11 +286,18 @@ fn configured_cuda_standard_attention_preserves_mask_semantics()
             "unsupported types must be refused before Compile tries to fund K: {reason}"
         );
         assert!(
-            reason.contains("one complete claim")
-                || mask == DataType::Undefined && reason.contains("Undefined"),
-            "expected an admission refusal for mask={mask:?}, V={value_dtype:?}: {reason}"
+            reason.contains("one complete claim"),
+            "expected a complete-claim refusal for mask={mask:?}, V={value_dtype:?}: {reason}"
         );
     }
+    let Err(unknown) = configured(Some(DataType::Undefined), DataType::Float32, 0) else {
+        panic!("an unknown mask dtype must be refused before Capability");
+    };
+    let reason = format!("{unknown:#}");
+    assert!(
+        reason.contains("mask") && reason.contains("byte-aligned numeric dtype"),
+        "{reason}"
+    );
     Ok(())
 }
 
