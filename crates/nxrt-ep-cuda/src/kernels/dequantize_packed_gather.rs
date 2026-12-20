@@ -7,7 +7,8 @@ use std::sync::{Arc, OnceLock};
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 use nxrt_ep_api::{
     CaptureSupport, DeviceGraphResource, DevicePtr, EpError, ExecutionProvider, Kernel,
-    KernelConstantInput, KernelFactory, Result, TensorMut, TensorView,
+    KernelConstantInput, KernelFactory, Result, SealedDeviceAllocation, TensorBacking, TensorMut,
+    TensorView,
 };
 use nxrt_ir::dequantize_packed::Metadata;
 use nxrt_ir::{DataType, DeviceId, DeviceType, Node, dequantize_packed_gather};
@@ -154,10 +155,18 @@ pub(crate) fn host_resident_table(node: &Node, input_idx: usize) -> bool {
     )
 }
 
-/// A packed table in mapped host memory, shared by every shape
-/// specialization of one node.
+/// Where a prepared constant table lives.
+enum TableStorage {
+    /// Page-locked host memory that kernels read through its mapped address.
+    Host(MappedHostTable),
+    /// Device fallback when host memory cannot be page-locked.
+    Device(Arc<dyn SealedDeviceAllocation>),
+}
+
+/// A prepared constant packed table, shared by every shape specialization of
+/// one node.
 struct HostTable {
-    table: MappedHostTable,
+    table: TableStorage,
     dtype: DataType,
     shape: Vec<usize>,
     strides: Vec<i64>,
@@ -199,7 +208,42 @@ impl KernelFactory for Factory {
     }
 }
 
+/// Grid of the row-staged kernel.
+struct StagedLaunch {
+    selected: u32,
+    chunks: u32,
+    chunk_blocks: u32,
+    shared_mem_bytes: u32,
+}
+
 impl PackedGatherKernel {
+    /// The row-staged launch for a non-batched gather whose grid fits one
+    /// launch; larger gathers use the grid-stride lane kernel.
+    fn staged_launch(
+        &self,
+        layout: &dequantize_packed_gather::Layout,
+        width: i32,
+        bytes: i32,
+    ) -> Option<StagedLaunch> {
+        if self.batch_dims != 0 {
+            return None;
+        }
+        let block_bytes = usize::try_from(bytes).ok().filter(|&bytes| bytes > 0)?;
+        let block_width = usize::try_from(width).ok().filter(|&width| width > 0)?;
+        let row_blocks = layout.row_elements / block_width;
+        let chunk_blocks = (ROW_CHUNK_BYTES / block_bytes).clamp(1, row_blocks.max(1));
+        Some(StagedLaunch {
+            selected: u32::try_from(layout.indices)
+                .ok()
+                .filter(|&selected| selected <= i32::MAX as u32)?,
+            chunks: u32::try_from(row_blocks.div_ceil(chunk_blocks))
+                .ok()
+                .filter(|&chunks| chunks <= 65_535)?,
+            chunk_blocks: u32::try_from(chunk_blocks).ok()?,
+            shared_mem_bytes: u32::try_from(chunk_blocks * block_bytes).ok()?,
+        })
+    }
+
     fn validate_empty_rows(
         &self,
         indices: &TensorView,
@@ -308,8 +352,23 @@ impl Kernel for PackedGatherKernel {
         for axis in (0..table.shape.len().saturating_sub(1)).rev() {
             strides[axis] = strides[axis + 1] * table.shape[axis + 1] as i64;
         }
+        let storage = match self.runtime.alloc_mapped_host_copy(table.bytes) {
+            Ok(host) => TableStorage::Host(host),
+            Err(host_error) => {
+                TableStorage::Device(provider.upload_sealed_constant(table.bytes, 256).map_err(
+                    |device_error| {
+                        invalid(format!(
+                            "cannot place the {}-byte packed table in mapped host memory \
+                             ({host_error}) or device memory ({device_error}); free host or \
+                             device memory and reload the model",
+                            table.bytes.len()
+                        ))
+                    },
+                )?)
+            }
+        };
         self.host_table = Some(Arc::new(HostTable {
-            table: self.runtime.alloc_mapped_host_copy(table.bytes)?,
+            table: storage,
             dtype: table.dtype,
             shape: table.shape.to_vec(),
             strides,
@@ -343,13 +402,24 @@ impl Kernel for PackedGatherKernel {
             return None;
         }
         let table = self.host_table.as_ref()?;
-        Some(TensorView::new(
-            DevicePtr(table.table.device_ptr() as *const c_void),
-            table.dtype,
-            &table.shape,
-            &table.strides,
-            table.device,
-        ))
+        let view = |data| {
+            TensorView::new(
+                data,
+                table.dtype,
+                &table.shape,
+                &table.strides,
+                table.device,
+            )
+        };
+        Some(match &table.table {
+            TableStorage::Host(host) => view(DevicePtr(host.device_ptr() as *const c_void)),
+            TableStorage::Device(allocation) => {
+                view(allocation.ptr()).with_backing(TensorBacking::Sealed {
+                    provider_context: allocation.provider_context(),
+                    allocation: allocation.allocation_identity(),
+                })
+            }
+        })
     }
 
     fn device_graph_resources(&self) -> Vec<DeviceGraphResource> {
@@ -435,29 +505,24 @@ impl Kernel for PackedGatherKernel {
         } else {
             0
         };
+        if capturing && let Some(table) = self.host_table.as_ref() {
+            self.runtime.require_captured_address_owner(
+                Arc::as_ptr(table) as usize,
+                "DequantizePackedGather prepared table",
+            )?;
+        }
         let packed = cuptr(packed.data_ptr::<u8>().cast::<c_void>());
         let indices = cuptr(indices.data_ptr::<u8>().cast::<c_void>());
         let output = cuptr(output.data_ptr_mut::<u8>().cast::<c_void>());
         let stream = self.runtime.stream();
-        if self.batch_dims == 0 {
+        if let Some(staged) = self.staged_launch(&layout, width, bytes) {
+            let StagedLaunch {
+                selected,
+                chunks,
+                chunk_blocks,
+                shared_mem_bytes,
+            } = staged;
             let function = self.runtime.nvrtc_function(ENTRY, source(), ROWS_ENTRY)?;
-            let block_bytes =
-                usize::try_from(bytes).map_err(|_| invalid("negative block bytes"))?;
-            let block_width =
-                usize::try_from(width).map_err(|_| invalid("negative block width"))?;
-            let row_blocks = layout.row_elements / block_width;
-            let chunk_blocks = (ROW_CHUNK_BYTES / block_bytes).clamp(1, row_blocks.max(1));
-            let chunks = u32::try_from(row_blocks.div_ceil(chunk_blocks))
-                .ok()
-                .filter(|&chunks| chunks <= 65_535)
-                .ok_or_else(|| invalid("decoded row has too many packed chunks for one launch"))?;
-            let selected = u32::try_from(layout.indices)
-                .ok()
-                .filter(|&selected| selected <= i32::MAX as u32)
-                .ok_or_else(|| invalid("too many selected rows for one launch"))?;
-            let shared_mem_bytes = u32::try_from(chunk_blocks * block_bytes)
-                .map_err(|_| invalid("staged chunk exceeds u32"))?;
-            let chunk_blocks = chunk_blocks as u32;
             let mut args = stream.launch_builder(&function);
             args.arg(&packed)
                 .arg(&indices)
