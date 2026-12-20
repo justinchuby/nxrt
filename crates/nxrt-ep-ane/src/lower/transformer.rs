@@ -237,6 +237,28 @@ mod tests {
     }
 
     #[test]
+    fn packed_attention_checks_head_geometry_and_restores_value_width() {
+        let b = Builder::new();
+        let q = b.placeholder([2, 16, 128], Float16).unwrap();
+        let k = b.placeholder([2, 32, 64], Float16).unwrap();
+        let v = b.placeholder([2, 32, 32], Float16).unwrap();
+        let mut a = Node::new(NodeId(0), "Attention", vec![], vec![]);
+        a.attributes.insert("q_num_heads".into(), Attribute::Int(4));
+        assert!(op(&b, &a, 29, &[q, k, v], false).is_err());
+        for heads in [0, 3, 4] {
+            a.attributes
+                .insert("kv_num_heads".into(), Attribute::Int(heads));
+            assert!(op(&b, &a, 29, &[q, k, v], false).is_err());
+        }
+        a.attributes
+            .insert("kv_num_heads".into(), Attribute::Int(2));
+        assert_eq!(
+            op(&b, &a, 29, &[q, k, v], false).unwrap().shape(),
+            &[2, 16, 64]
+        );
+    }
+
+    #[test]
     fn decline_invalid_attention_and_gelu_signatures() {
         let b = Builder::new();
         let q = b.placeholder([1, 4, 16, 32], Float16).unwrap();

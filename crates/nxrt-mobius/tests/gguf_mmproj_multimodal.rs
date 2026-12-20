@@ -138,6 +138,27 @@ impl MmprojBuilder {
     }
 }
 
+fn check_attention_graph(name: &str, graph: &nxrt_ir::Graph) {
+    let nodes = graph.nodes();
+    assert!(
+        !nodes.values().any(|n| n.op_type == "Softmax"),
+        "{name} expanded attention"
+    );
+    let attention = nodes
+        .values()
+        .filter(|n| n.op_type == "Attention")
+        .collect::<Vec<_>>();
+    assert!(!attention.is_empty(), "{name} lost attention");
+    if matches!(name, "gemma3" | "ultravox" | "minicpmv_resampler") {
+        assert!(
+            attention
+                .iter()
+                .any(|n| n.attr("q_num_heads").is_some() && n.attr("kv_num_heads").is_some()),
+            "{name} should preserve packed heads"
+        );
+    }
+}
+
 fn run_vision_case(
     name: &str,
     b: &MmprojBuilder,
@@ -161,6 +182,7 @@ fn run_vision_case(
         "{name} projected width"
     );
 
+    check_attention_graph(name, &built.model.artifact.graph);
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
             built.model.artifact.graph,
@@ -1385,6 +1407,7 @@ fn run_audio_case_for(
         .unwrap_or_else(|e| panic!("build audio {name} failed: {e}"));
     assert_eq!(built.model.projected_width, proj_dim, "{name} proj dim");
 
+    check_attention_graph(name, &built.model.artifact.graph);
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
             built.model.artifact.graph,
