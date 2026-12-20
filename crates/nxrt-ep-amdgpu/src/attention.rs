@@ -494,9 +494,25 @@ pub(crate) struct MaskedGraph {
     pub(crate) api: GraphApi,
     pub(crate) binding: MaskBinding,
     pub(crate) aggregate: bool,
+    pub(crate) context_width: Option<usize>,
 }
 
 impl Attention {
+    fn check_retained_context(&self, query: &[usize], g: &Geometry) -> Result<()> {
+        if let Some(width) = self
+            .masked_graph
+            .as_ref()
+            .and_then(|graph| graph.context_width)
+            && (query != g.y || g.y[2] != width)
+        {
+            return Err(unavailable(format!(
+                "retained context {:?} must preserve live query {query:?} and compiled width {width}",
+                g.y
+            )));
+        }
+        Ok(())
+    }
+
     fn check_mask(
         &self,
         present: bool,
@@ -547,6 +563,7 @@ impl Kernel for Attention {
             return Err(unavailable("bind FP32 current Q/K/V and FP16 past K/V"));
         }
         let geometry = self.spec.geometry(source.map(|view| view.shape))?;
+        self.check_retained_context(q.shape, &geometry)?;
         self.check_mask(mask.present, mask.dtype, mask.shape, &geometry)?;
         Ok(Some(vec![
             geometry.y.to_vec(),
@@ -613,6 +630,7 @@ impl Attention {
         };
         let source = [q, k, v, pk, pv];
         let geometry = self.spec.geometry(source.map(|view| view.shape))?;
+        self.check_retained_context(q.shape, &geometry)?;
         self.check_mask(!mask.is_absent(), mask.dtype, mask.shape, &geometry)?;
         let flash = self
             .masked_graph

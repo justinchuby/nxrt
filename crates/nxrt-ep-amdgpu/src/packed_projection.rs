@@ -214,6 +214,7 @@ pub(crate) struct Projection {
     four_rows: Option<Arc<HipKernel>>,
     device: DeviceId,
     graph_api: Option<GraphApi>,
+    terminal_flash_host: bool,
 }
 
 fn unavailable(reason: impl std::fmt::Display) -> EpError {
@@ -225,7 +226,12 @@ pub(crate) fn replay_family(node: &Node) -> bool {
         if Encoding::from_format(spec.format).is_some_and(Encoding::supports_retained))
 }
 
-pub(crate) fn replay_geometry(graph: &Graph, node: &Node, opset: u64) -> Result<Geometry> {
+pub(crate) fn replay_q5_family(node: &Node) -> bool {
+    matches!(gguf_functions::parse_verified(node), Some(VerifiedGgufOp::PackedMulMat(spec))
+        if spec.format == Format::Q5_0)
+}
+
+pub(crate) fn replay_geometry(graph: &Graph, node: &Node, opset: u64) -> Result<(Geometry, bool)> {
     let geometry = Geometry::from_spec(node, opset, gguf_functions::parse_verified(node))?;
     if !geometry.encoding.supports_retained() {
         return Err(unavailable("use a verified Q5_0 or Q8_0 MulMat call"));
@@ -237,14 +243,39 @@ pub(crate) fn replay_geometry(graph: &Graph, node: &Node, opset: u64) -> Result<
         || graph.value(*x).producer().is_none()
         || graph.inputs().contains(x)
         || graph.outputs().contains(x)
-        || graph.outputs().contains(y)
         || graph.inputs().contains(weight)
         || graph.value(*weight).producer().is_some()
         || graph.initializer(*weight).is_none()
     {
         return Err(unavailable(
-            "bind internal activation and result scratch with immutable Compile-owned packed weight",
+            "bind internal activation scratch with immutable Compile-owned packed weight",
         ));
+    }
+    let terminal_flash_host = graph.outputs().contains(y);
+    if terminal_flash_host {
+        let producer = graph.node(
+            graph
+                .value(*x)
+                .producer()
+                .expect("checked activation producer"),
+        );
+        let opset = graph.effective_opset(producer).unwrap_or(0);
+        if !matches!(geometry.encoding, Encoding::Q5)
+            || !graph.uses(*y).is_empty()
+            || crate::cache_attention::mask_binding(producer)
+                != Some(crate::attention::MaskBinding::Converted)
+        {
+            return Err(unavailable(
+                "a retained public Q5_0 projection must terminate a proved shared-mask Flash context route",
+            ));
+        }
+        crate::cache_attention::check_node(graph, producer, opset)?;
+        if crate::cache_attention::retained_context_width(graph, producer)? != Some(geometry.depth)
+        {
+            return Err(unavailable(
+                "bind the verified internal Flash context at the compiled projection depth",
+            ));
+        }
     }
     let [x, weight, y] = [x, weight, y].map(|id| graph.value(*id));
     geometry.check_inputs(
@@ -264,7 +295,7 @@ pub(crate) fn replay_geometry(graph: &Graph, node: &Node, opset: u64) -> Result<
             geometry.width
         )));
     }
-    Ok(geometry)
+    Ok((geometry, terminal_flash_host))
 }
 
 impl Projection {
@@ -296,6 +327,7 @@ impl Projection {
             four_rows,
             device,
             graph_api: None,
+            terminal_flash_host: false,
         })
     }
 
@@ -303,6 +335,7 @@ impl Projection {
         geometry: Geometry,
         module: Arc<HipKernel>,
         device: DeviceId,
+        terminal_flash_host: bool,
     ) -> Result<Self> {
         if !geometry.encoding.supports_retained() {
             return Err(unavailable(
@@ -315,12 +348,18 @@ impl Projection {
             module,
             four_rows: None,
             device,
+            terminal_flash_host,
         })
     }
 
     pub(crate) fn retained_widths(&self) -> Option<(usize, usize)> {
-        (self.graph_api.is_some() && self.module.replay_supported())
+        (!self.terminal_flash_host && self.graph_api.is_some() && self.module.replay_supported())
             .then_some((self.geometry.depth, self.geometry.width))
+    }
+
+    pub(crate) fn retained_flash_host_depth(&self) -> Option<usize> {
+        (self.terminal_flash_host && self.graph_api.is_some() && self.module.replay_supported())
+            .then_some(self.geometry.depth)
     }
 }
 
@@ -542,8 +581,9 @@ mod tests {
         assert!(replay_geometry(&graph, graph.node(id), 1).is_err());
         let tag = gguf_functions::verify_tag(&fun).and_then(std::num::NonZeroU8::new);
         graph.node_mut(id).set_verified_function_specialization(tag);
-        let geometry = replay_geometry(&graph, graph.node(id), 1).unwrap();
+        let (geometry, terminal) = replay_geometry(&graph, graph.node(id), 1).unwrap();
         assert_eq!((geometry.depth, geometry.width), (32, 64));
+        assert!(!terminal);
         let mut mutable_weight = graph.clone();
         mutable_weight.add_input(w);
         assert!(replay_geometry(&mutable_weight, mutable_weight.node(id), 1).is_err());

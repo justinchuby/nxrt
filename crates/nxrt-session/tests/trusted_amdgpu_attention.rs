@@ -208,6 +208,7 @@ enum FlashKey {
     PackedRmsProjectionBias,
     PackedRmsQ8ProjectionBias,
     PackedRmsQ8ProjectionRotary,
+    PackedFlashContextProjection,
 }
 
 #[test]
@@ -238,6 +239,13 @@ fn symbolic_rocm_retained_rotary_phase_and_embedding_feed_masked_flash()
     run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedRmsQ8ProjectionRotary)
 }
 
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_flash_context_feeds_host_packed_projection()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedFlashContextProjection)
+}
+
 fn rotary_frequency(pair: usize) -> f32 {
     ((pair * 5 % 17) as i32 - 8) as f32 * (1.0 / 128.0)
 }
@@ -247,6 +255,7 @@ fn add_rotary_key_phase(
     x: ValueId,
     y: ValueId,
     seq: SymbolId,
+    heads: i64,
 ) -> (ValueId, ValueId, ValueId, NodeId) {
     let b = Dim::Static(1);
     let s = Dim::Symbolic(seq);
@@ -296,7 +305,7 @@ fn add_rotary_key_phase(
     );
     apply
         .attributes
-        .insert("num_heads".into(), Attribute::Int(1));
+        .insert("num_heads".into(), Attribute::Int(heads));
     (frequency, cosine, sine, g.insert_node(apply))
 }
 
@@ -311,6 +320,67 @@ fn append_fixture_q5(bytes: &mut Vec<u8>, scale: u16, signed_code: impl Fn(usize
     bytes.extend(scale.to_le_bytes());
     bytes.extend(high.to_le_bytes());
     bytes.extend(low);
+}
+
+fn context_lanes(col: usize) -> [usize; 2] {
+    [col, 64 + (col + 13) % 64]
+}
+
+fn project_flash_context(
+    g: &mut Graph,
+    seq: SymbolId,
+) -> Result<ValueId, Box<dyn std::error::Error>> {
+    use nxrt_ir::{dequantize_packed::Format, gguf_functions};
+    let context = g.outputs()[0];
+    let mut bytes = Vec::new();
+    for col in 0..64 {
+        let [a, b] = context_lanes(col);
+        for block in 0..4 {
+            append_fixture_q5(&mut bytes, 0x3800, |lane| match block * 32 + lane {
+                index if index == a => 2,
+                index if index == b => 1,
+                _ => 0,
+            });
+        }
+    }
+    let weight = g.create_named_value(
+        "context_output_weight",
+        DataType::Uint8,
+        vec![bytes.len().into()],
+    );
+    g.set_initializer(
+        weight,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Uint8,
+            vec![bytes.len()],
+            bytes,
+        ))),
+    );
+    let y = g.create_named_value(
+        "projected_context",
+        DataType::Float32,
+        vec![1.into(), Dim::Symbolic(seq), 64.into()],
+    );
+    let fun = gguf_functions::packed_mul_mat(Format::Q5_0, 64, 128)
+        .ok_or("invalid Flash output projection fixture geometry")?;
+    let mut call = Node::new(
+        NodeId(0),
+        &fun.name,
+        vec![Some(context), Some(weight)],
+        vec![y],
+    );
+    call.set_domain(&fun.domain);
+    call.overload = fun.overload.clone();
+    call.version = Some(gguf_functions::VERSION);
+    g.insert_node(call);
+    g.model_functions.insert(
+        nxrt_ir::ModelFunctionKey::from_function(&fun),
+        nxrt_loader::build_model_function(&fun, Some(12), Arc::from([]))?,
+    );
+    let mut outputs = g.outputs().to_vec();
+    outputs[0] = y;
+    g.set_outputs(outputs);
+    Ok(context)
 }
 
 #[test]
@@ -581,12 +651,14 @@ fn run_masked_flash_with_growing_cache(
     key_source: FlashKey,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let packed = key_source != FlashKey::Host;
-    let rotate = key_source == FlashKey::PackedRmsQ8ProjectionRotary;
+    let flash_context = key_source == FlashKey::PackedFlashContextProjection;
+    let rotate = flash_context || key_source == FlashKey::PackedRmsQ8ProjectionRotary;
     let q8 = rotate || key_source == FlashKey::PackedRmsQ8ProjectionBias;
     let add_bias = q8 || key_source == FlashKey::PackedRmsProjectionBias;
     let project = add_bias || key_source == FlashKey::PackedRmsProjection;
     let normalize = project || key_source == FlashKey::PackedRmsNorm;
     let depth = if project { 96 } else { 64 };
+    let projected_width = if flash_context { 128 } else { 64 };
     let projection_terms = |col: usize| {
         [
             (col % 32, if col < 32 { 2 } else { -2 }),
@@ -763,7 +835,7 @@ fn run_masked_flash_with_growing_cache(
                 vec![1.into(), Dim::Symbolic(seq)],
             );
             let mut inputs = graph.inputs().to_vec();
-            let k = std::mem::replace(&mut inputs[1], ids);
+            let k = std::mem::replace(&mut inputs[usize::from(!flash_context)], ids);
             graph.set_inputs(inputs);
             let fun = PackedGetRows {
                 format,
@@ -830,7 +902,7 @@ fn run_masked_flash_with_growing_cache(
                 graph.insert_node(rms);
                 if project {
                     let mut bytes = Vec::new();
-                    for col in 0..64 {
+                    for col in 0..projected_width {
                         let [a, b] = projection_terms(col);
                         for block in 0..depth / 32 {
                             let code = |lane| {
@@ -876,8 +948,12 @@ fn run_masked_flash_with_growing_cache(
                     } else {
                         format
                     };
-                    let fun = gguf_functions::packed_mul_mat(projection_format, 64, depth as i64)
-                        .ok_or("invalid packed projection fixture geometry")?;
+                    let fun = gguf_functions::packed_mul_mat(
+                        projection_format,
+                        projected_width as i64,
+                        depth as i64,
+                    )
+                    .ok_or("invalid packed projection fixture geometry")?;
                     let projected = if add_bias {
                         graph.create_named_value(
                             "projected_rows",
@@ -905,14 +981,16 @@ fn run_masked_flash_with_growing_cache(
                         let bias = graph.create_named_value(
                             "projection_bias",
                             DataType::Float32,
-                            vec![64.into()],
+                            vec![projected_width.into()],
                         );
                         graph.set_initializer(
                             bias,
                             WeightRef::Inline(Arc::new(TensorData::from_raw(
                                 DataType::Float32,
-                                vec![64],
-                                (0..64).flat_map(|col| bias_at(col).to_le_bytes()).collect(),
+                                vec![projected_width],
+                                (0..projected_width)
+                                    .flat_map(|col| bias_at(col).to_le_bytes())
+                                    .collect(),
                             ))),
                         );
                         let biased = if rotate {
@@ -927,11 +1005,22 @@ fn run_masked_flash_with_growing_cache(
                             vec![biased],
                         ));
                         if rotate {
-                            rotary = Some(add_rotary_key_phase(&mut graph, biased, k, seq));
+                            rotary = Some(add_rotary_key_phase(
+                                &mut graph,
+                                biased,
+                                k,
+                                seq,
+                                if flash_context { 2 } else { 1 },
+                            ));
                         }
                     }
                 }
             }
+        }
+        let internal_context = flash_context
+            .then(|| project_flash_context(&mut graph, seq))
+            .transpose()?;
+        if packed {
             graph.refresh_model_function_specializations();
         }
         let build = |g| {
@@ -940,6 +1029,42 @@ fn run_masked_flash_with_growing_cache(
                 .option("optimization", "none")
                 .option("opset_conversion", "none")
         };
+        if let Some(context) = internal_context {
+            let mut observed = graph.clone();
+            observed.add_output(context);
+            assert!(
+                build(observed)
+                    .execution_provider(provider.clone())
+                    .build()
+                    .is_err(),
+                "Flash context shared with the Host boundary must not be reclassified as internal scratch"
+            );
+            let mut wrong_extent = graph.clone();
+            let projected = wrong_extent.outputs()[0];
+            wrong_extent.value_mut(context).set_dim(1, past.into());
+            wrong_extent.value_mut(projected).set_dim(1, past.into());
+            assert!(
+                build(wrong_extent)
+                    .execution_provider(provider.clone())
+                    .build()
+                    .is_err(),
+                "Flash context must use the exact projected query geometry"
+            );
+            let mut foreign = graph.clone();
+            let flash = foreign.value(context).producer().unwrap();
+            let query = foreign.node(flash).inputs()[0].unwrap();
+            let terminal = foreign.value(foreign.outputs()[0]).producer().unwrap();
+            assert_eq!(foreign.value(query).shape(), foreign.value(context).shape());
+            foreign.replace_input(terminal, 0, Some(query));
+            foreign.add_output(context);
+            assert!(
+                build(foreign)
+                    .execution_provider(provider.clone())
+                    .build()
+                    .is_err(),
+                "a same-width rotary scratch query cannot substitute for certified Flash context"
+            );
+        }
         if let Some((frequency, cosine, sine, apply)) = rotary {
             let mut replaceable = graph.clone();
             replaceable.add_input(frequency);
@@ -970,7 +1095,7 @@ fn run_masked_flash_with_growing_cache(
                 .find(|node| node.op_type == nxrt_ir::gguf_functions::PACKED_GET_ROWS)
                 .unwrap()
                 .id();
-            let ids = derived.inputs()[1];
+            let ids = derived.inputs()[usize::from(!flash_context)];
             let produced =
                 derived.create_value(DataType::Int64, derived.value(ids).shape().to_vec());
             derived.insert_node(Node::new(
@@ -1134,6 +1259,29 @@ fn run_masked_flash_with_growing_cache(
         let mut replay = if retained {
             let ceilings =
                 HashMap::from([(seq, s), (past, (steps - 1) * s), (present, steps * s + 1)]);
+            if flash_context {
+                let mut outputs = vec![PluginOutputDisposition::Host; branches * 3];
+                outputs[0] = PluginOutputDisposition::Resident;
+                let resident = provider.prepare_resident_invocation(&gpu, &outputs)?;
+                let error = resident
+                    .prepare_replay(&ceilings, &[(3, 1), (4, 2), (8, 4), (9, 5)])
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(
+                    error.contains("Host disposition for every unpaired output"),
+                    "{error}"
+                );
+                let error = invoke
+                    .prepare_replay(&ceilings, &[(3, 0), (4, 2), (8, 4), (9, 5)])
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(
+                    error.contains("exact compiled past/present ports"),
+                    "{error}"
+                );
+            }
             for wrong in [
                 &[(3, 2), (4, 1), (8, 4), (9, 5)][..],
                 &[(3, 4), (4, 5), (8, 1), (9, 2)],
@@ -1157,7 +1305,6 @@ fn run_masked_flash_with_growing_cache(
         let empty = Tensor::zeros(DataType::Float16, vec![1, 1, 0, 64])?;
         let mut state = vec![[empty.clone(), empty]; branches];
         for p in (0..steps).map(|step| step * s) {
-            let q = data([1, s, 128], 7);
             let input = |salt| {
                 let mut values = data([1, s, 64], salt).to_vec_f32();
                 for value in &mut values {
@@ -1176,7 +1323,12 @@ fn run_masked_flash_with_growing_cache(
             if project {
                 assert_ne!(ids[0].rem_euclid(7), ids[1].rem_euclid(7));
             }
-            let k = if packed {
+            let q = if flash_context {
+                Tensor::from_i64(&[1, s], &ids)?
+            } else {
+                data([1, s, 128], 7)
+            };
+            let k = if packed && !flash_context {
                 Tensor::from_i64(&[1, s], &ids)?
             } else {
                 input(2 + p)?
@@ -1186,8 +1338,16 @@ fn run_masked_flash_with_growing_cache(
             let k_second = input(12 + p)?;
             let v_second = input(16 + p)?;
             let all_false = p == 2 * s;
+            let context_mixed = flash_context && p == 3 * s;
             let bits: Vec<i64> = (0..p + s)
-                .map(|i| if all_false || i % 3 == 1 { 0 } else { -3 })
+                .map(|i| {
+                    let enabled = if flash_context {
+                        i == p + s - 1 || context_mixed && i == p
+                    } else {
+                        i % 3 != 1
+                    };
+                    if all_false || !enabled { 0 } else { -3 }
+                })
                 .collect();
             let mask = Tensor::from_i64(&[1, p + s], &bits)?;
             let positions = (0..s)
@@ -1197,8 +1357,8 @@ fn run_masked_flash_with_growing_cache(
                 .then(|| Tensor::from_i64(&[1, s], &positions))
                 .transpose()?;
             let mut binding = vec![
-                ("q", &q),
-                (if packed { "ids" } else { "k" }, &k),
+                (if flash_context { "ids" } else { "q" }, &q),
+                (if packed && !flash_context { "ids" } else { "k" }, &k),
                 ("v", &v),
                 ("half_past_k", &state[0][0]),
                 ("half_past_v", &state[0][1]),
@@ -1246,7 +1406,7 @@ fn run_masked_flash_with_growing_cache(
                         .flat_map(i64::to_ne_bytes)
                         .collect::<Vec<_>>();
                     let mut bad = original.clone();
-                    bad[1] = Some(&bytes);
+                    bad[usize::from(!flash_context)] = Some(&bytes);
                     let err = replay
                         .as_mut()
                         .unwrap()
@@ -1335,7 +1495,41 @@ fn run_masked_flash_with_growing_cache(
                 }
                 assert_eq!(key, expected[1].as_bytes());
                 assert_eq!(value, expected[2].as_bytes());
-                if packed && branch == 0 {
+                if flash_context && branch == 0 {
+                    let values = v.to_vec_f32();
+                    let read =
+                        |row, lane| half::f16::from_f32(values[row * 64 + lane % 64]).to_f32();
+                    if context_mixed {
+                        assert!(
+                            expected[0].to_vec_f32()[64..].iter().enumerate().any(
+                                |(col, reference)| {
+                                    let [a, b] = context_lanes(col);
+                                    let uniform = 0.5 * (read(0, a) + read(1, a))
+                                        + 0.25 * (read(0, b) + read(1, b));
+                                    (reference - uniform).abs() > 1e-3
+                                }
+                            ),
+                            "the two-visible-token control must distinguish live query scores from uniform attention"
+                        );
+                    } else {
+                        assert_eq!(y, expected[0].as_bytes());
+                        for (i, observed) in as_f32(y).enumerate() {
+                            let [a, b] = context_lanes(i % 64);
+                            // Only the last query can attend the single enabled
+                            // current token, so Flash returns its exact widened V.
+                            let scalar = if i / 64 == s - 1 && !all_false {
+                                read(s - 1, a) + 0.5 * read(s - 1, b)
+                            } else {
+                                0.0
+                            };
+                            assert_eq!(
+                                observed.to_bits(),
+                                scalar.to_bits(),
+                                "projected context lane {i}, P={p}"
+                            );
+                        }
+                    }
+                } else if packed && branch == 0 {
                     for ((selected_id, position), appended) in ids
                         .iter()
                         .copied()

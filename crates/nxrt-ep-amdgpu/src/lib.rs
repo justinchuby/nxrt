@@ -74,6 +74,15 @@ pub fn retained_projection_widths(kernel: &dyn nxrt_ep_api::Kernel) -> Option<(u
 
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
+pub fn retained_flash_host_projection_depth(kernel: &dyn nxrt_ep_api::Kernel) -> Option<usize> {
+    kernel
+        .as_any()
+        .downcast_ref::<packed_projection::Projection>()?
+        .retained_flash_host_depth()
+}
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
 pub fn retained_bias_add_width(kernel: &dyn nxrt_ep_api::Kernel) -> Option<usize> {
     kernel
         .as_any()
@@ -132,14 +141,25 @@ pub fn retained_mask_dtype(kernel: &dyn nxrt_ep_api::Kernel) -> Option<nxrt_ir::
         .map(|_| nxrt_ir::DataType::Bool)
 }
 
-/// (Original compiled kernel input, output) in K then V order.
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
-pub fn retained_flash_state_pairs(kernel: &dyn nxrt_ep_api::Kernel) -> Option<[(usize, usize); 2]> {
+pub struct RetainedFlashPorts {
+    /// Original compiled (input, output) in K then V order.
+    pub carry_pairs: [(usize, usize); 2],
+    pub context_width: Option<usize>,
+}
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn retained_flash_ports(kernel: &dyn nxrt_ep_api::Kernel) -> Option<RetainedFlashPorts> {
     let attention = kernel.as_any().downcast_ref::<attention::Attention>()?;
     let binding = attention.masked_graph.as_ref()?;
-    (binding.aggregate && binding.binding == attention::MaskBinding::Converted)
-        .then_some([(4, 1), (5, 2)])
+    (binding.aggregate && binding.binding == attention::MaskBinding::Converted).then_some(
+        RetainedFlashPorts {
+            carry_pairs: [(4, 1), (5, 2)],
+            context_width: binding.context_width,
+        },
+    )
 }
 
 /// Whether this exact compiled kernel has no portable semantic state.
