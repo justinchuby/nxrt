@@ -750,6 +750,28 @@ impl<'g> IrBuilder<'g> {
         self.emit1("Slice", inputs, dt, Vec::new())
     }
 
+    /// All opset 29 Gather and Scatter variants accept both signed index widths.
+    pub fn index_tensor(&mut self, id: ValueId) -> ValueId {
+        match self.dtype(id) {
+            DataType::Int32 | DataType::Int64 => id,
+            _ => self.cast(id, DataType::Int64),
+        }
+    }
+
+    pub fn covers_broadcast(&self, a: ValueId, b: ValueId) -> bool {
+        if a == b {
+            return true;
+        }
+        let (Some(a), Some(b)) = (self.known_shape(a), self.known_shape(b)) else {
+            return false;
+        };
+        a.len() >= b.len()
+            && a.iter()
+                .rev()
+                .zip(b.iter().rev())
+                .all(|(x, y)| x == y || y.as_static() == Some(1))
+    }
+
     pub fn gather(&mut self, data: ValueId, indices: ValueId, axis: i64) -> ValueId {
         let dt = self.dtype(data);
         self.emit1(

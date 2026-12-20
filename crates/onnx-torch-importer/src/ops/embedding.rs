@@ -1,6 +1,6 @@
 //! Lowering for ATen embedding ops (ported from `torch-onnx/_torchlib/ops/embedding.py`).
 
-use nxrt_ir::{DataType, ValueId};
+use nxrt_ir::ValueId;
 
 use super::{DispatchOutcome, LoweringCtx};
 use crate::error::Result;
@@ -20,29 +20,21 @@ pub fn try_lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Option<Dispatch
 }
 
 fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<ValueId> {
+    // Gather and opset 29 ScatterND both accept the source index width.
+    let indices = ctx.tensor_arg("indices", 1)?;
+    let indices = ctx.builder.index_tensor(indices);
     match target {
         "aten.embedding.default" => {
             let weight = ctx.tensor_arg("weight", 0)?;
-            let indices = ctx.tensor_arg("indices", 1)?;
-            let indices = if ctx.builder.dtype(indices) == DataType::Int64
-                || ctx.builder.dtype(indices) == DataType::Int32
-            {
-                indices
-            } else {
-                ctx.builder.cast(indices, DataType::Int64)
-            };
             Ok(ctx.builder.gather(weight, indices, 0))
         }
         "aten.embedding_renorm.default" => {
             let weight = ctx.tensor_arg("self", 0)?;
-            let indices = ctx.tensor_arg("indices", 1)?;
             let max_norm = ctx.float_arg("max_norm", 2, None)?;
             let norm_type = ctx.float_arg("norm_type", 3, Some(2.0))?;
-            let indices_i64 = ctx.builder.cast(indices, DataType::Int64);
-            let flat = ctx.builder.const_i64_vec(&[-1]);
-            let flat_idx = ctx.builder.reshape(indices_i64, flat, false);
-            let gathered = ctx.builder.gather(weight, flat_idx, 0);
-            let axes = ctx.builder.const_i64_vec(&[1]);
+            // Preserve the index prefix. Each tuple updates one embedding row.
+            let gathered = ctx.builder.gather(weight, indices, 0);
+            let axes = ctx.builder.const_i64_vec(&[-1]);
             let norm = if (norm_type - 1.0).abs() < 1e-6 {
                 ctx.builder
                     .reduce("ReduceL1", gathered, Some(axes), true, false)
@@ -69,7 +61,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<ValueId> {
             let scaled = ctx.builder.mul(gathered, scale);
             let gt = ctx.builder.greater(norm, max_n);
             let renormed = ctx.builder.where_op(gt, scaled, gathered);
-            let unsqueezed_idx = ctx.builder.unsqueeze(flat_idx, &[1]);
+            let unsqueezed_idx = ctx.builder.unsqueeze(indices, &[-1]);
             Ok(ctx
                 .builder
                 .scatter_nd(weight, unsqueezed_idx, renormed, None))
