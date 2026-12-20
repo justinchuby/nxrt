@@ -1,4 +1,6 @@
 #include "nxrt_native_arena.h"
+#include "nxrt_input_backing.h"
+#include <onnxruntime_c_api.h>
 #ifdef __cplusplus
 #define CHECK static_assert
 #else

@@ -1,6 +1,7 @@
 //! Host vertical slice: registered factory -> provider-bound compiled kernels ->
 //! CreateState -> repeated Compute -> ReleaseState, with real governed backing.
 //! The ORT host is mocked; this does not validate CUDA ordering or capture.
+use nxrt_api as ort;
 use nxrt_ep_api::kernel::{
     OutputMetadata, TensorMetadata, WorkspaceLifetime, WorkspaceRequirement, WorkspaceView,
 };
@@ -14,7 +15,6 @@ use nxrt_ep_plugin::{
 };
 use nxrt_memory_api::{MemoryRole, Tier};
 use nxrt_memory_governor::{HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
-use nxrt_ort_sys as ort;
 use std::{
     ptr,
     sync::{

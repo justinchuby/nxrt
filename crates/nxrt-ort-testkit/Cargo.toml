@@ -13,4 +13,4 @@ workspace = true
 [dependencies]
 nxrt-ir = { workspace = true }
 libloading = { workspace = true }
-nxrt-ort-sys = { workspace = true }
+nxrt-api = { workspace = true }

@@ -1,7 +1,7 @@
 use std::ffi::CString;
 
+use nxrt_api as ort;
 use nxrt_ir::NodeId;
-use nxrt_ort_sys as ort;
 
 use super::host::{
     HostGraph, HostNode, HostOpAttr, HostOrtValue, HostSupportInfo, HostTensorTypeAndShapeInfo,

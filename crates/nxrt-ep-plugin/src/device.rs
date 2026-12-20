@@ -26,9 +26,9 @@ use std::collections::HashMap;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
+use nxrt_api as ort;
 use nxrt_ep_api::provider::{DeviceBuffer, ExecutionProvider};
 use nxrt_ir::DeviceType;
-use nxrt_ort_sys as ort;
 
 use crate::status::fail_status;
 

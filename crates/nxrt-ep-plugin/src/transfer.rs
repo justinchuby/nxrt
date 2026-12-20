@@ -54,8 +54,8 @@
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
+use nxrt_api as ort;
 use nxrt_ep_api::provider::ExecutionProvider;
-use nxrt_ort_sys as ort;
 
 use crate::device::{DeviceSupport, EpRef};
 use crate::status::fail_status;

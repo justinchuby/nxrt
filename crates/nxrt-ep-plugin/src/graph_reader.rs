@@ -9,8 +9,8 @@ use std::ffi::CStr;
 use std::ptr;
 use std::sync::Arc;
 
+use nxrt_api as ort;
 use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, Shape, ValueId};
-use nxrt_ort_sys as ort;
 
 pub(crate) struct BorrowedWeight<'a> {
     pub id: ValueId,

@@ -2,7 +2,12 @@
 #define NXRT_RESOURCES_H
 #include <stddef.h>
 #include <stdint.h>
-#include <onnxruntime_c_api.h>
+
+/* These handles are opaque. Consumers calling through OrtApi include their ABI header explicitly. */
+typedef struct OrtGraph OrtGraph;
+typedef struct OrtKernelContext OrtKernelContext;
+typedef struct OrtMemoryInfo OrtMemoryInfo;
+typedef struct OrtStatus OrtStatus;
 #ifdef __cplusplus
 extern "C" {
 #endif

@@ -1,19 +1,10 @@
-# ONNX Runtime bindings and explicit reference runtime
+# ONNX Runtime reference loader
 
-Workspace dependencies use the ABI declarations alone. Only nxrt-ort
-enables the reference-runtime feature for dynamic discovery and loading.
-Standalone nxrt-ort-sys tests enable that feature by default.
-
-Builds generate bindings from repository-owned ONNX Runtime 1.32.0 C API 32
-headers. Their provenance, hashes and upstream license are in
-[`third_party/onnxruntime`](third_party/onnxruntime/README.md). Binding generation
-requires libclang; it does not need, locate, download, patch or link an ORT shared
-library. This applies to Native and reference-feature builds alike.
-
-`ORT_ROOT`, `ORT_LIB_DIR`, pkg-config and Metal plugin dependency inspection no
-longer select build headers or provision a runtime. All builds use the same
-pinned headers. No runtime library search path or rpath is embedded. The old
-Cargo `target/**/ort-prebuilt` runtime cache discovery is removed.
+Production hosts and plugins use [nxrt-api](../nxrt-api) directly.
+This reference crate loads the runtime for explicit differential and plugin
+tests. Its official headers are fixtures for C compatibility tests and the
+[ABI comparison](../nxrt-api/README.md). Cargo builds consume checked-in Rust
+declarations. They never generate the ABI or provision a reference runtime.
 
 Native execution needs no ORT binary. Reference execution retains explicit
 `NXRT_ORT_LIB` (full library path), `NXRT_ORT_LIB_DIR`, conda/virtualenv

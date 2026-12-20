@@ -11,7 +11,7 @@
 use std::ffi::{c_char, c_void};
 use std::path::Path;
 
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 
 use super::shared_tensor::SharedTensorApi;
 use super::{CreateGovernedFactoryV1, CudaLegacyStreamFenceV1, RetainModelFunction};

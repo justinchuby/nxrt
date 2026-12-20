@@ -9,8 +9,8 @@ use std::panic::AssertUnwindSafe;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
+use nxrt_api as ort;
 use nxrt_ep_api::provider::ExecutionProvider;
-use nxrt_ort_sys as ort;
 
 use crate::device::{DeviceAllocator, DeviceSupport, DeviceSyncStream};
 use crate::ep::ExportedEp;

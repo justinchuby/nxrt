@@ -689,12 +689,12 @@ pub fn kernel_registry_entries() -> Vec<KernelRegistryEntry> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn CreateEpFactories(
     registration_name: *const std::ffi::c_char,
-    api_base: *const nxrt_ep_plugin::nxrt_ort_sys::OrtApiBase,
-    _logger: *const nxrt_ep_plugin::nxrt_ort_sys::OrtLogger,
-    out_factories: *mut *mut nxrt_ep_plugin::nxrt_ort_sys::OrtEpFactory,
+    api_base: *const nxrt_ep_plugin::nxrt_api::OrtApiBase,
+    _logger: *const nxrt_ep_plugin::nxrt_api::OrtLogger,
+    out_factories: *mut *mut nxrt_ep_plugin::nxrt_api::OrtEpFactory,
     max_factories: usize,
     out_num: *mut usize,
-) -> *mut nxrt_ep_plugin::nxrt_ort_sys::OrtStatus {
+) -> *mut nxrt_ep_plugin::nxrt_api::OrtStatus {
     let out_factories_raw = out_factories;
     let out_num_raw = out_num;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -769,8 +769,8 @@ pub unsafe extern "C" fn CreateEpFactories(
 /// and must not be used afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ReleaseEpFactory(
-    factory: *mut nxrt_ep_plugin::nxrt_ort_sys::OrtEpFactory,
-) -> *mut nxrt_ep_plugin::nxrt_ort_sys::OrtStatus {
+    factory: *mut nxrt_ep_plugin::nxrt_api::OrtEpFactory,
+) -> *mut nxrt_ep_plugin::nxrt_api::OrtStatus {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: caller guarantees provenance per the ABI contract.
         unsafe { nxrt_ep_plugin::factory::release_ep_factory(factory) }

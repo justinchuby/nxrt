@@ -4,7 +4,7 @@ use std::ffi::{CStr, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 
 /// The `OrtApi` pointer obtained from the host's `OrtApiBase::GetApi`.
 ///

@@ -2,7 +2,7 @@
 
 use std::{ffi::c_void, num::NonZeroUsize, ptr};
 
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 
 use super::host::{HostKernelContext, status_error};
 use crate::device_recording::ReplaySubmission;

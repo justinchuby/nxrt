@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 
 /// Returns true if `path` is an ONNX TextFormat fixture (`*.textproto`).
 pub fn is_textproto_path(path: &Path) -> bool {

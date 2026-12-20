@@ -3,7 +3,7 @@ use std::ffi::c_char;
 use nxrt_ep_api::abi::extensions::write_c_error;
 use nxrt_ep_api::abi::semantic_state::{STATE_UNKNOWN, STATELESS, SemanticStateApiV1};
 use nxrt_ep_api::device_recording::{ReplayScratchSpec, ReplayStatePair};
-use nxrt_ep_plugin::{compute::ExportedComputeInfo, nxrt_ort_sys::OrtNodeComputeInfo};
+use nxrt_ep_plugin::{compute::ExportedComputeInfo, nxrt_api::OrtNodeComputeInfo};
 
 static API: SemanticStateApiV1 = SemanticStateApiV1::new(query);
 

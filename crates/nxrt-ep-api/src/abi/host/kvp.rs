@@ -3,7 +3,7 @@
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
-use nxrt_ort_sys as ort;
+use nxrt_api as ort;
 
 use super::status_error;
 

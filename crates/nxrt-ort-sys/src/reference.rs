@@ -50,6 +50,7 @@ struct Candidate {
 /// The returned pointer is owned by ONNX Runtime and has process lifetime when
 /// non-null, matching the upstream C API contract.
 #[must_use]
+#[allow(non_snake_case)]
 pub unsafe fn OrtGetApiBase() -> *const OrtApiBase {
     match load_state() {
         LoadState::Loaded(loaded) => unsafe { (loaded.get_api_base)() },
@@ -422,18 +423,19 @@ fn default_library_names() -> Vec<&'static str> {
 }
 
 fn library_names_for_dir() -> Vec<&'static str> {
+    static VERSIONED_NAME: OnceLock<String> = OnceLock::new();
     if cfg!(windows) {
         vec!["onnxruntime.dll"]
     } else if cfg!(target_os = "macos") {
         vec![
             "libonnxruntime.1.dylib",
-            concat!("libonnxruntime.", env!("NXRT_ORT_VERSION"), ".dylib"),
+            VERSIONED_NAME.get_or_init(|| format!("libonnxruntime.{ORT_VERSION}.dylib")),
             "libonnxruntime.dylib",
         ]
     } else {
         vec![
             "libonnxruntime.so.1",
-            concat!("libonnxruntime.so.", env!("NXRT_ORT_VERSION")),
+            VERSIONED_NAME.get_or_init(|| format!("libonnxruntime.so.{ORT_VERSION}")),
             "libonnxruntime.so",
         ]
     }
