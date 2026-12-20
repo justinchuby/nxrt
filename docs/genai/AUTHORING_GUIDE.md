@@ -371,6 +371,15 @@ files using `external_data` location, offset and length. Share only identical
 dtype, layout and contents. Keep references inside the package. Separate
 per-request KV, recurrent state, noise, cursor and output buffers.
 
+For Native Host plugins with a host-accessible shared allocator, declare
+output dimensions using the same symbols as the inputs when their extents
+are guaranteed equal. For example, an input and its replacement state may
+both use `[batch, heads, width]`. The runtime can then lend a fresh shared
+output allocation to the plugin and retain its owner with the result.
+A failed call discards the new allocation. An earlier result can remain
+live across calls. Use a distinct symbol for a growing sequence or any
+other data-dependent extent. The session sizes those outputs at runtime.
+
 The root manifest can list `resident_programs` by name. Each such program
 borrows the worker's original Native component sessions during its turn.
 The named `streaming_program` also borrows those sessions and must accept the
