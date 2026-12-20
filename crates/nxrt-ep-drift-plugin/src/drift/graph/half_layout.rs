@@ -1,0 +1,357 @@
+//! Packed floating-point layouts. Preserve each payload bit across permutations.
+use super::*;
+
+pub(super) fn permutation(g: &Graph, n: &Node) -> Option<Vec<usize>> {
+    let ([Some(x)], [Some(y)]) = (n.inputs(), n.outputs()) else {
+        return None;
+    };
+    let (x, y) = (g.value(*x), g.value(*y));
+    let (a, b) = (x.tensor_shape()?, y.tensor_shape()?);
+    if !n.is_default_domain()
+        || n.op_type != "Transpose"
+        || !n.overload.is_empty()
+        || n.has_runtime_artifact()
+        || !is_flat_packed_float(x.dtype())
+        || x.dtype() != y.dtype()
+        || a.len() != b.len()
+        || n.attributes.keys().any(|k| k != "perm")
+    {
+        return None;
+    }
+    let perm = match n.attr("perm") {
+        Some(p) => p
+            .as_ints()?
+            .iter()
+            .map(|&v| usize::try_from(v).ok())
+            .collect::<Option<Vec<_>>>()?,
+        None => (0..a.len()).rev().collect(),
+    };
+    let mut seen = vec![false; a.len()];
+    if perm.len() != a.len()
+        || !perm.iter().zip(b).all(|(&axis, d)| {
+            a.get(axis).is_some_and(
+                |src| !matches!((src.as_static(), d.as_static()), (Some(m), Some(n)) if m != n),
+            ) && !std::mem::replace(&mut seen[axis], true)
+        })
+    {
+        return None;
+    }
+    Some(perm)
+}
+
+pub(super) fn indexed_rotary(g: &Graph, n: &Node) -> bool {
+    if n.op_type != "RotaryEmbedding"
+        || !n.is_default_domain()
+        || n.has_runtime_artifact()
+        || !n.overload.is_empty()
+        || g.effective_opset(n).unwrap_or(0) < 23
+        || !cfg!(target_endian = "little")
+    {
+        return false;
+    }
+    let ([Some(x), Some(c), Some(s), Some(p)], [Some(y)]) = (n.inputs(), n.outputs()) else {
+        return false;
+    };
+    let ports = [x, c, s, p].map(|&id| g.value(id));
+    let dtype = ports[0].dtype();
+    if !matches!(dtype, DataType::Float16 | DataType::BFloat16) || g.value(*y).dtype() != dtype {
+        return false;
+    }
+    let [Some(x), Some(c), Some(s), Some(p)] = ports.map(|v| v.tensor_shape()) else {
+        return false;
+    };
+    crate::rotary::admit_dynamic(
+        n,
+        g.effective_opset(n).unwrap_or(0),
+        &[x.clone(), c.clone(), s.clone(), p.clone()],
+        &ports.map(|v| v.dtype()),
+    )
+    .is_ok()
+}
+
+pub(super) fn rotary_view(g: &Graph, n: &Node) -> Option<(ValueId, ValueId)> {
+    if n.op_type != "Transpose" || n.attr("perm")?.as_ints()? != [0, 2, 1, 3] {
+        return None;
+    }
+    let [Some(y)] = n.outputs() else {
+        return None;
+    };
+    let [(consumer, 0)] = g.uses(*y)[..] else {
+        return None;
+    };
+    if g.outputs().contains(y) || !indexed_rotary(g, g.node(consumer)) {
+        return None;
+    }
+    permutation(g, n)?;
+    Some((n.inputs()[0]?, *y))
+}
+
+pub(super) fn transpose(
+    g: &Graph,
+    n: &Node,
+    builder: &mut Builder,
+    inputs: &[Value],
+    output: ValueId,
+) -> Result<Value> {
+    let fail = || {
+        unsupported(
+            n,
+            "expected a bijective packed Transpose with matching shapes and 32-bit element offsets",
+        )
+    };
+    let [x] = inputs else {
+        return Err(fail());
+    };
+    let perm = permutation(g, n).ok_or_else(fail)?;
+    let a = logical_shape(g, n.inputs()[0].ok_or_else(fail)?)?;
+    let b = logical_shape(g, output)?;
+    if perm
+        .iter()
+        .copied()
+        .filter(|&axis| a[axis] != 1)
+        .is_sorted()
+    {
+        return Ok(x.clone());
+    }
+    let count = nxrt_ir::checked_numel(&a)
+        .filter(|&v| v > 0 && v <= i32::MAX as usize)
+        .ok_or_else(fail)?;
+    let elem = if g.value(output).dtype() == DataType::Float8E4M3FN {
+        "uchar"
+    } else {
+        "ushort"
+    };
+    let expected = tensor(g, output)?;
+    if x.shape() != expected.shape() {
+        return Err(fail());
+    }
+    let strides = row_major_strides(&a)?;
+    let mut map = String::new();
+    for (axis, step) in perm.into_iter().zip(row_major_strides(&b)?) {
+        let stride = strides[axis];
+        map.push_str(&format!(
+            "  src += (rem / {step}u) * {stride}u; rem %= {step}u;\n"
+        ));
+    }
+    let pad = if elem == "ushort" && count % 2 == 1 {
+        format!("if (i==0) dst[{count}]=0;")
+    } else {
+        String::new()
+    };
+    let code = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  uint i = ucl::GetGlobalId<0>();
+  if (i >= {count}u) return;
+  device const {elem}* data = reinterpret_cast<device const {elem}*>(args.input.GetHandle());
+  device {elem}* dst = reinterpret_cast<device {elem}*>(args.output.GetHandle());
+  uint rem=i, src=0;
+{map}
+  dst[i]=data[src];
+  {pad}
+}}
+"#
+    );
+    // SAFETY: Validated permutation and strides map every logical lane to one
+    // input lane. The final odd half shares its allocated word with padding.
+    let values = unsafe {
+        builder.shader(
+            &code,
+            &[(c"input", x)],
+            &[(c"output", expected)],
+            Some([count as u32, 1, 1]),
+            None,
+        )
+    }?;
+    Ok(values[0].clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::{Attribute, DeviceId, static_shape};
+
+    fn graph(dtype: DataType, interleaved: bool, visible: bool) -> Graph {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(dtype, static_shape([1, 3, 3, 7]));
+        let t = g.create_value(dtype, static_shape([1, 3, 3, 7]));
+        let y = g.create_value(dtype, static_shape([1, 3, 3, 7]));
+        let c = g.create_value(dtype, static_shape([4, 3]));
+        let s = g.create_value(dtype, static_shape([4, 3]));
+        let p = g.create_value(DataType::Int64, static_shape([1, 3]));
+        g.set_inputs(vec![x, c, s, p]);
+        let mut perm = Node::new(NodeId(0), "Transpose", vec![Some(x)], vec![t]);
+        perm.attributes
+            .insert("perm".into(), Attribute::Ints(vec![0, 2, 1, 3]));
+        g.insert_node(perm);
+        let mut rope = Node::new(
+            NodeId(1),
+            "RotaryEmbedding",
+            vec![Some(t), Some(c), Some(s), Some(p)],
+            vec![y],
+        );
+        rope.attributes
+            .insert("rotary_embedding_dim".into(), Attribute::Int(6));
+        rope.attributes
+            .insert("interleaved".into(), Attribute::Int(i64::from(interleaved)));
+        g.insert_node(rope);
+        g.set_outputs(if visible { vec![y, t] } else { vec![y] });
+        g
+    }
+
+    #[test]
+    fn indexed_rotary_only_folds_private_layouts() {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            for visible in [true, false] {
+                let mut g = graph(dtype, false, visible);
+                assert!(admits_source(&g));
+                assert_eq!(rotary_view(&g, g.node(NodeId(0))).is_some(), !visible);
+                g.node_mut(NodeId(0))
+                    .attributes_mut()
+                    .insert("perm".into(), Attribute::Ints(vec![0, 1, 1, 3]));
+                assert!(!admits_source(&g));
+            }
+            let mut g = graph(dtype, true, false);
+            let p = g.inputs()[3];
+            g.value_mut(p).set_dtype(DataType::Int32);
+            assert!(!admits_source(&g));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn packed_layout_uses_one_shader_for_reshape_and_permutation() -> anyhow::Result<()> {
+        for dtype in [
+            DataType::Float16,
+            DataType::BFloat16,
+            DataType::Float8E4M3FN,
+        ] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let x = g.create_value(dtype, static_shape([2, 3, 4]));
+            let t = g.create_value(dtype, static_shape([2, 12]));
+            let y = g.create_value(dtype, static_shape([12, 2]));
+            g.set_inputs(vec![x]);
+            g.set_outputs(vec![y]);
+            g.insert_node(Node::new(NodeId(0), "Flatten", vec![Some(x)], vec![t]));
+            g.insert_node(Node::new(NodeId(1), "Transpose", vec![Some(t)], vec![y]));
+            assert!(admits_source(&g));
+            crate::drift::tests::assert_single_shader(&g)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the Metal backend"]
+    fn metal_direct_half_rotary_layout() -> anyhow::Result<()> {
+        let path = std::env::var_os(crate::BACKEND_PATH)
+            .ok_or_else(|| anyhow::anyhow!("select a Metal backend"))?;
+        let backend = crate::Backend::load(std::path::Path::new(&path))?;
+        let cpu = DeviceId::cpu();
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let encode = |v| {
+                if dtype == DataType::Float16 {
+                    half::f16::from_f32(v).to_bits()
+                } else {
+                    half::bf16::from_f32(v).to_bits()
+                }
+            };
+            let x: [u16; 63] = std::array::from_fn(|i| {
+                if i % 7 == 6 {
+                    0x7f81
+                } else {
+                    encode((i + 1) as f32)
+                }
+            });
+            let cos = [encode(0.); 12];
+            let sin: [u16; 12] = std::array::from_fn(|i| encode((i + 1) as f32 / 8.));
+            for visible in [false, true] {
+                for interleaved in [false, true] {
+                    let g = graph(dtype, interleaved, visible);
+                    let kernel = prepare(backend.primitive_api.clone(), &g)?;
+                    for pos in [3_i64, -1, 4, 1_i64 << 32] {
+                        let ids = [1_i64, pos, 0];
+                        let mut y = [0xdead_u16; 64];
+                        let mut t = [0xdead_u16; 64];
+                        let mut outs = [&mut y, &mut t].map(|buf| {
+                            TensorMut::new(
+                                DevicePtrMut(buf.as_mut_ptr().cast()),
+                                dtype,
+                                &[1, 3, 3, 7],
+                                &[63, 21, 7, 1],
+                                cpu,
+                            )
+                        });
+                        let result = kernel.execute(
+                            &[
+                                TensorView::new(
+                                    DevicePtr(x.as_ptr().cast()),
+                                    dtype,
+                                    &[1, 3, 3, 7],
+                                    &[63, 21, 7, 1],
+                                    cpu,
+                                ),
+                                TensorView::new(
+                                    DevicePtr(cos.as_ptr().cast()),
+                                    dtype,
+                                    &[4, 3],
+                                    &[3, 1],
+                                    cpu,
+                                ),
+                                TensorView::new(
+                                    DevicePtr(sin.as_ptr().cast()),
+                                    dtype,
+                                    &[4, 3],
+                                    &[3, 1],
+                                    cpu,
+                                ),
+                                TensorView::new(
+                                    DevicePtr(ids.as_ptr().cast()),
+                                    DataType::Int64,
+                                    &[1, 3],
+                                    &[3, 1],
+                                    cpu,
+                                ),
+                            ],
+                            &mut outs[..1 + usize::from(visible)],
+                        );
+                        if pos != 3 {
+                            assert!(result.unwrap_err().to_string().contains("rotary cache"));
+                            continue;
+                        }
+                        result?;
+                        assert_eq!(y[63], 0xdead);
+                        assert_eq!(t[63], 0xdead);
+                        for i in 0..63 {
+                            let (head, seq, d) = (i / 21, (i / 7) % 3, i % 7);
+                            let base = (seq * 3 + head) * 7;
+                            if visible {
+                                assert_eq!(t[i], x[base + d]);
+                            }
+                            if d == 6 {
+                                assert_eq!(y[i], x[base + d]);
+                                continue;
+                            }
+                            let (other, high, pair) = if interleaved {
+                                (d ^ 1, d % 2 == 1, d / 2)
+                            } else {
+                                ((d + 3) % 6, d >= 3, d % 3)
+                            };
+                            let value = (base + other + 1) as f32
+                                * (ids[seq] as usize * 3 + pair + 1) as f32
+                                / 8.;
+                            assert_eq!(
+                                y[i],
+                                encode(if high { value } else { -value }),
+                                "{dtype:?} {i} {visible} {interleaved}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -36,6 +36,7 @@ use super::{
 mod append;
 mod flat_swiglu;
 mod half_attention;
+mod half_layout;
 mod half_projection;
 mod half_rms;
 mod math29;
@@ -566,46 +567,6 @@ fn is_flat_packed_float(dtype: DataType) -> bool {
     )
 }
 
-fn packed_transpose_keeps_element_order(graph: &Graph, node: &Node) -> bool {
-    let ([Some(input)], [Some(output)]) = (node.inputs(), node.outputs()) else {
-        return false;
-    };
-    let (input, output) = (graph.value(*input), graph.value(*output));
-    let (Some(shape), Some(result)) = (input.tensor_shape(), output.tensor_shape()) else {
-        return false;
-    };
-    if input.dtype() != output.dtype()
-        || shape.len() != result.len()
-        || node.attributes.keys().any(|key| key != "perm")
-    {
-        return false;
-    }
-    let perm = match node.attr("perm") {
-        Some(attr) => {
-            let Some(perm) = attr.as_ints().filter(|perm| perm.len() == shape.len()) else {
-                return false;
-            };
-            let Some(perm) = perm
-                .iter()
-                .map(|&axis| usize::try_from(axis).ok())
-                .collect::<Option<Vec<_>>>()
-            else {
-                return false;
-            };
-            perm
-        }
-        None => (0..shape.len()).rev().collect(),
-    };
-    let mut seen = vec![false; shape.len()];
-    perm.iter().zip(result).all(|(&axis, dim)| {
-        shape.get(axis) == Some(dim) && !std::mem::replace(&mut seen[axis], true)
-    }) && perm
-        .iter()
-        .copied()
-        .filter(|&axis| shape[axis].as_static() != Some(1))
-        .is_sorted()
-}
-
 fn matmul_result_is_shape_only(graph: &Graph, node: &Node) -> bool {
     let [Some(output)] = node.outputs() else {
         return false;
@@ -690,6 +651,9 @@ fn admits_source_node<'g>(
     if effective.op_type == "Pad" {
         return matches!(effective.outputs(), [Some(output)] if constant_pad_schema(graph,effective,*output,version));
     }
+    if half_layout::indexed_rotary(graph, effective) {
+        return true;
+    }
     if half_attention::is_half(graph, effective) {
         return half_attention::admits(graph, effective);
     }
@@ -706,7 +670,7 @@ fn admits_source_node<'g>(
             .input_values()
             .any(|id| is_flat_packed_float(graph.value(id).dtype()))
     {
-        return packed_transpose_keeps_element_order(graph, effective);
+        return half_layout::permutation(graph, effective).is_some();
     }
     if effective.op_type == "RMSNormalization" {
         return half_rms::epsilon(graph, effective).is_some()
@@ -1014,6 +978,7 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
             || crate::linear_attention::matches(effective, version)
             || math29::parse(graph, effective, version).is_some()
             || nxrt_ir::standard_math::gated(effective, version).is_some()
+            || half_layout::indexed_rotary(graph, effective)
             || half_projection::Projection::parse(graph, effective).is_some()
             || direct_gemm(graph, effective)
             || nxrt_ir::packed_matmul::is_transposed_gemm(graph, effective)
@@ -5395,6 +5360,7 @@ fn compile_graph(
             eprintln!("drift-flat-swiglu count={}", flat_pairs.len());
         }
     }
+    let mut rotary_views = BTreeSet::new();
     for id in order {
         let node = graph.node(id);
         if fused_visibility_bound
@@ -7313,6 +7279,12 @@ MAIN_FUNCTION($0) {{
             values.insert(output, result);
             continue;
         }
+        if let Some((src, view)) = half_layout::rotary_view(graph, node) {
+            let value = bind_value(graph, &mut builder, &mut values, src)?;
+            values.insert(view, value);
+            rotary_views.insert(view);
+            continue;
+        }
         let runtime_gather = node.is_default_domain()
             && node.op_type == "Gather"
             && node.overload.is_empty()
@@ -7419,7 +7391,31 @@ MAIN_FUNCTION($0) {{
             None => tensor(graph, *output)?,
         };
         let version = graph.effective_opset(node).unwrap_or(0);
-        let checked = if crate::packed_codecs::is_dequantize_gather(node, version) {
+        let checked = if half_layout::indexed_rotary(graph, node) {
+            let ids = node.input_values().collect::<Vec<_>>();
+            let shapes = ids
+                .iter()
+                .map(|&id| logical_shape(graph, id))
+                .collect::<Result<Vec<_>>>()?;
+            if shapes[0] != logical_shape(graph, *output)? {
+                return Err(unsupported(
+                    node,
+                    "RotaryEmbedding output shape must match the activation",
+                ));
+            }
+            Some(
+                crate::rotary::emit_packed_indexed(
+                    &mut builder,
+                    node,
+                    version,
+                    &inputs,
+                    &shapes,
+                    graph.value(*output).dtype(),
+                    rotary_views.contains(&ids[0]),
+                )
+                .map_err(|e| unsupported(node, e))?,
+            )
+        } else if crate::packed_codecs::is_dequantize_gather(node, version) {
             let [Some(bank), Some(indices)] = node.inputs() else {
                 return Err(unsupported(
                     node,
@@ -8645,11 +8641,13 @@ fn emit_view(
     let expected = logical_shape(graph, output)?;
     let dtype = graph.value(input_id).dtype();
     if dtype != graph.value(output).dtype()
-        || !matches!(dtype, DataType::Float32 | DataType::Bool | DataType::Int64)
+        || !(matches!(dtype, DataType::Float32 | DataType::Bool | DataType::Int64)
+            || (is_flat_packed_float(dtype)
+                && crate::word_layout::WordLayout::for_node(node, opset).is_some()))
     {
         return Err(unsupported(
             node,
-            "view input and output must have matching FP32, BOOL, or INT64 storage",
+            "view requires matching FP32, BOOL or INT64 storage, or a shape-only packed float layout",
         ));
     }
     if node.op_type == "Pad" {
@@ -11009,15 +11007,7 @@ fn emit(
             .input_values()
             .any(|id| is_flat_packed_float(graph.value(id).dtype()))
     {
-        if let [input] = inputs
-            && packed_transpose_keeps_element_order(graph, node)
-        {
-            return Ok(input.clone());
-        }
-        return Err(unsupported(
-            node,
-            "packed float Transpose must preserve logical element order",
-        ));
+        return half_layout::transpose(graph, node, builder, inputs, output);
     }
     let first = logical_shape(
         graph,
@@ -11744,6 +11734,7 @@ pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
     let supported = match node.op_type.as_str() {
         "Gemm" => half_projection::Projection::parse(graph, node).is_some(),
         "Attention" => half_attention::admits(graph, node),
+        "RotaryEmbedding" => half_layout::indexed_rotary(graph, node),
         "RMSNormalization" => half_rms::epsilon(graph, node).is_some(),
         _ => math29::standalone(graph, node),
     };
@@ -14481,7 +14472,9 @@ fn prune_empty_branches(graph: &Graph, output_bytes: &[usize]) -> Option<(Graph,
     // runtime index even when the data/output tensor has zero elements).
     for &id in &dead {
         let node = pruned.node(id);
-        let index_slot = if node.op_type == "TensorScatter" {
+        let index_slot = if node.op_type == "RotaryEmbedding" {
+            Some(3usize)
+        } else if node.op_type == "TensorScatter" {
             Some(2usize)
         } else if matches!(
             node.op_type.as_str(),
@@ -15362,7 +15355,7 @@ impl Kernel for GraphKernel {
                     bounds.validate(&inputs[slot])?;
                 }
                 return Err(invalid(
-                    "whole graph index is outside the selected axis, packed row table, or packed expert bank, or Range limits disagree with its output shape",
+                    "whole graph index is outside the selected axis, rotary cache, packed row table, or packed expert bank, or Range limits disagree with its output shape",
                 ));
             }
         }
