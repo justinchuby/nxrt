@@ -82,15 +82,20 @@ fn run_song(
     engine: &mut Engine,
     max_tokens: usize,
 ) -> anyhow::Result<(Vec<i64>, Vec<i64>, Vec<f32>)> {
+    run_conditioned_song(engine, max_tokens, [2, 4, 6, 8])
+}
+
+fn run_conditioned_song(
+    engine: &mut Engine,
+    max_tokens: usize,
+    ids: [i64; 4],
+) -> anyhow::Result<(Vec<i64>, Vec<i64>, Vec<f32>)> {
     let mut gen_req = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1, 5, 9]));
     gen_req.options.max_new_tokens = max_tokens;
     gen_req.options.stop_on_eos = false;
     gen_req.options.greedy = true;
     let request = PipelineGenerateRequest::new(gen_req)
-        .with_input(
-            "text_cond_ids",
-            Value::from_slice_i64(&[2, 4, 6, 8], &[1, 4])?,
-        )
+        .with_input("text_cond_ids", Value::from_slice_i64(&ids, &[1, 4])?)
         .with_input(
             "request.max_iterations",
             Value::from_slice_i64(&[max_tokens as i64], &[1])?,
@@ -111,15 +116,54 @@ fn run_song(
     ))
 }
 
-#[test]
-fn prefill_cache_replays_only_empty_history_across_workers() -> anyhow::Result<()> {
+fn song_fixture() -> anyhow::Result<(tempfile::TempDir, PathBuf, serde_json::Value)> {
     let dir = tempfile::tempdir()?;
     for file in std::fs::read_dir(fixture("ace_music_streaming"))? {
         let file = file?;
         std::fs::copy(file.path(), dir.path().join(file.file_name()))?;
     }
     let path = dir.path().join("inference_metadata.yaml");
-    let mut doc: serde_json::Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
+    let doc: serde_json::Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
+    Ok((dir, path, doc))
+}
+
+#[test]
+fn exact_cache_reuses_nonempty_encoder_inputs_across_workers() -> anyhow::Result<()> {
+    let (dir, path, mut doc) = song_fixture()?;
+    for manifest in [
+        serde_json::json!({"exact_cache_components": ["unknown"]}),
+        serde_json::json!({"exact_cache_components": ["text_tower"], "prefill_cache_components": ["text_tower"]}),
+    ] {
+        doc["pipeline"]["workflow"]["manifest"] = manifest;
+        std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+        let error = Engine::from_dir(dir.path(), native_cpu_config())
+            .err()
+            .expect("invalid policy");
+        assert!(
+            format!("{error:#}").contains("exact_cache_components"),
+            "{error:#}"
+        );
+    }
+    doc["pipeline"]["workflow"]["manifest"] =
+        serde_json::json!({"exact_cache_components": ["text_tower"]});
+    std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+    let mut engine = Engine::from_dir(dir.path(), native_cpu_config())?;
+    let expected = run_song(&mut engine, 8)?;
+    let cold = engine.native_component_run_count().unwrap();
+    let mut worker = engine.invocation_worker_factory()?.build_worker()?;
+    assert_eq!(run_song(&mut worker, 8)?, expected);
+    let warm = worker.native_component_run_count().unwrap();
+    assert_eq!(cold - warm, 1);
+    let changed = run_conditioned_song(&mut worker, 8, [2, 4, 6, 7])?;
+    assert_eq!(worker.native_component_run_count().unwrap() - warm, cold);
+    assert_eq!(run_conditioned_song(&mut engine, 8, [2, 4, 6, 7])?, changed);
+    assert_eq!(engine.native_component_run_count().unwrap() - cold, warm);
+    Ok(())
+}
+
+#[test]
+fn prefill_cache_replays_only_empty_history_across_workers() -> anyhow::Result<()> {
+    let (dir, path, mut doc) = song_fixture()?;
     let mut declare = |names: &[&str]| -> anyhow::Result<()> {
         doc["pipeline"]["workflow"]["manifest"] =
             serde_json::json!({"prefill_cache_components": names});

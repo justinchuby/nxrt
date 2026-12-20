@@ -1528,15 +1528,13 @@ impl WorkflowRuntime {
                         },
                     )
                 };
+                let manifest = &self.plan.workflow.manifest;
                 if !private_host_workspace
                     && component == selected_component
-                    && self
-                        .plan
-                        .workflow
-                        .manifest
-                        .prefill_cache_components
-                        .contains(component)
-                    && let Some(cache) = { set.borrow().prefill_for(component) }
+                    && (manifest.exact_cache_components.contains(component)
+                        || (manifest.prefill_cache_components.contains(component)
+                            && resolved.iter().any(|(_, value)| value.shape().contains(&0))))
+                    && let Some(cache) = { set.borrow().cache_for(component) }
                 {
                     return cache.run(component, resolved, execute);
                 }

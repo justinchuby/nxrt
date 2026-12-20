@@ -359,7 +359,7 @@ pub(super) enum NativeHostInvocationStorage {
 /// for the life of the [`WorkflowRuntime`], so a component invoked once per loop
 /// iteration reuses one session.
 pub(crate) struct NativeComponentSet {
-    pub(super) prefill_cache: Option<Arc<super::prefill::PrefillCache>>,
+    pub(super) component_cache: Option<Arc<super::component_cache::ComponentCache>>,
     reload: crate::native_model_source::NativeExecutorContext,
     execution_state_origin: Arc<()>,
     pub(super) portable_identity: Option<[u8; 32]>,
@@ -429,7 +429,7 @@ impl NativeComponentSet {
             reload: self.reload.clone(),
             execution_state_origin: self.execution_state_origin.clone(),
             portable_identity: self.portable_identity,
-            prefill_cache: self.prefill_cache.clone(),
+            component_cache: self.component_cache.clone(),
             semantic_owners: state::ComponentSemanticOwners::new(false),
             semantic_payload_scope: self.semantic_payload_scope.clone(),
             components: names
@@ -647,7 +647,7 @@ impl NativeComponentSet {
             },
             execution_state_origin: Arc::new(()),
             portable_identity: None,
-            prefill_cache: None,
+            component_cache: None,
             semantic_owners: state::ComponentSemanticOwners::new(matches!(
                 device,
                 NativeDecodeDevice::Cpu
@@ -776,8 +776,11 @@ impl NativeComponentSet {
         Ok(())
     }
 
-    pub(super) fn prefill_for(&self, component: &str) -> Option<Arc<super::prefill::PrefillCache>> {
-        let cache = self.prefill_cache.as_ref()?;
+    pub(super) fn cache_for(
+        &self,
+        component: &str,
+    ) -> Option<Arc<super::component_cache::ComponentCache>> {
+        let cache = self.component_cache.as_ref()?;
         self.components
             .get(component)?
             .in_place_kv_pairs
@@ -3500,7 +3503,7 @@ mod kv_policy_tests {
             },
             execution_state_origin: Arc::new(()),
             portable_identity: None,
-            prefill_cache: None,
+            component_cache: None,
             semantic_owners: state::ComponentSemanticOwners::new(false),
             components: HashMap::new(),
             semantic_payload_scope: None,

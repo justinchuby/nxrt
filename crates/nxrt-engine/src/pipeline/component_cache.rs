@@ -1,4 +1,4 @@
-//! Exact prefill replay for deterministic, invocation-local Host components.
+//! Exact input replay for deterministic, invocation-local Host components.
 //! One loaded graph inventory owns the cache. Workers share only detached
 //! snapshots, never provider buffers or writable request values.
 use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorExternalAdmission};
@@ -132,14 +132,14 @@ impl Pending {
     }
 }
 
-pub(super) struct PrefillCache {
+pub(super) struct ComponentCache {
     pending: Pending,
     budget: u64,
     scope: ProcessorAllocationScope,
     entries: Mutex<VecDeque<Arc<Entry>>>,
 }
 
-impl PrefillCache {
+impl ComponentCache {
     pub(super) fn new(budget: u64, scope: ProcessorAllocationScope) -> Self {
         Self {
             budget,
@@ -155,7 +155,7 @@ impl PrefillCache {
         inputs: &[(&str, &Value)],
         execute: impl FnOnce() -> anyhow::Result<Outputs>,
     ) -> anyhow::Result<Outputs> {
-        if self.budget == 0 || !inputs.iter().any(|(_, v)| v.shape().contains(&0)) {
+        if self.budget == 0 {
             return execute();
         }
         let Some(key) = self.pending.fingerprint(component, inputs) else {
@@ -291,7 +291,7 @@ mod tests {
         use std::sync::Barrier;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let cache = PrefillCache::new(4096, ProcessorAllocationScope::standalone(8192));
+        let cache = ComponentCache::new(4096, ProcessorAllocationScope::standalone(8192));
         let calls = AtomicUsize::new(0);
         let ready = Barrier::new(4);
         std::thread::scope(|scope| {
@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn timeout_cannot_release_another_claim_or_publish() -> anyhow::Result<()> {
-        let cache = PrefillCache::new(4096, ProcessorAllocationScope::standalone(8192));
+        let cache = ComponentCache::new(4096, ProcessorAllocationScope::standalone(8192));
         let empty = Value::from_slice_i64(&[], &[0])?;
         let inputs = [("past", &empty)];
         let owner = cache
@@ -347,7 +347,7 @@ mod tests {
     #[test]
     fn exact_inputs_and_private_outputs_survive_eviction() -> anyhow::Result<()> {
         // An empty history plus one scalar in and one scalar out per entry.
-        let cache = PrefillCache::new(32, ProcessorAllocationScope::standalone(4096));
+        let cache = ComponentCache::new(32, ProcessorAllocationScope::standalone(4096));
         let empty = Value::from_slice_i64(&[], &[1, 0])?;
         let live = Value::from_slice_i64(&[3], &[1, 1])?;
         let calls = Cell::new(0);
@@ -388,14 +388,18 @@ mod tests {
         )?;
         run("a", &live, "x", &a)?;
         run("a", &live, "x", &a)?;
-        assert_eq!(calls.get(), 9);
+        assert_eq!(
+            calls.get(),
+            8,
+            "nonempty inputs also require exact equality"
+        );
         assert_eq!(hit[0].1.to_vec_i64()?, [1]);
         Ok(())
     }
 
     #[test]
     fn fingerprint_collision_still_requires_exact_inputs() -> anyhow::Result<()> {
-        let cache = PrefillCache::new(128, ProcessorAllocationScope::standalone(256));
+        let cache = ComponentCache::new(128, ProcessorAllocationScope::standalone(256));
         let empty = Value::from_slice_i64(&[], &[0])?;
         let x = Value::from_slice_i64(&[1], &[1])?;
         let y = Value::from_slice_i64(&[2], &[1])?;
@@ -425,7 +429,7 @@ mod tests {
     fn full_host_scope_can_replace_a_cold_entry() -> anyhow::Result<()> {
         // Two 16-byte snapshots plus room for an 8-byte replay, but not
         // enough for a third snapshot until an old grant is returned.
-        let cache = PrefillCache::new(32, ProcessorAllocationScope::standalone(40));
+        let cache = ComponentCache::new(32, ProcessorAllocationScope::standalone(40));
         let empty = Value::from_slice_i64(&[], &[0])?;
         let calls = Cell::new(0);
         let run = |n: i64| -> anyhow::Result<()> {
@@ -449,7 +453,7 @@ mod tests {
     #[test]
     fn replay_denial_releases_entry_before_retry() -> anyhow::Result<()> {
         let scope = ProcessorAllocationScope::standalone(8);
-        let cache = PrefillCache::new(8, scope.clone());
+        let cache = ComponentCache::new(8, scope.clone());
         let history = Value::from_slice_i64(&[], &[0])?;
         let inputs = [("empty", &history)];
         cache.run("c", &inputs, || {
@@ -468,7 +472,8 @@ mod tests {
     fn failed_execution_and_unfunded_results_do_not_publish() -> anyhow::Result<()> {
         let history = Value::from_slice_i64(&[], &[0])?;
         for (budget, authority) in [(7, 4096), (4096, 7)] {
-            let cache = PrefillCache::new(budget, ProcessorAllocationScope::standalone(authority));
+            let cache =
+                ComponentCache::new(budget, ProcessorAllocationScope::standalone(authority));
             let inputs = [("empty", &history)];
             assert!(cache.run("c", &inputs, || anyhow::bail!("failed")).is_err());
             for n in [3, 4] {

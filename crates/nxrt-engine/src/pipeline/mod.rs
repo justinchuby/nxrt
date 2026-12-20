@@ -20,8 +20,8 @@ use nxrt_model_io::DataType;
 use nxrt_model_io::PipelineModelDirectory;
 use nxrt_model_io::Tokenizer;
 use nxrt_model_io::Value;
+mod component_cache;
 mod models;
-mod prefill;
 use crate::engine::LoadOptions;
 pub(crate) use models::WorkflowModels;
 use std::cell::RefCell;
@@ -1716,14 +1716,15 @@ impl WorkflowRuntime {
             )?;
             components.bind_semantic_payload_scope(session_allocation_scope.clone())?;
             if config.pipeline_cache_bytes > 0
-                && !workflow.manifest.prefill_cache_components.is_empty()
+                && (!workflow.manifest.prefill_cache_components.is_empty()
+                    || !workflow.manifest.exact_cache_components.is_empty())
                 && invocation_local(&workflow)
                 && speculative.is_none()
                 && directory.adapters.is_none()
                 && matches!(device, crate::NativeDecodeDevice::Cpu)
                 && !components.has_semantic_execution_state()?
             {
-                components.prefill_cache = Some(Arc::new(prefill::PrefillCache::new(
+                components.component_cache = Some(Arc::new(component_cache::ComponentCache::new(
                     config.pipeline_cache_bytes,
                     session_allocation_scope.clone(),
                 )));
@@ -3363,7 +3364,7 @@ pub(crate) struct InvocationSources {
     plan: Arc<runtime_state::WorkflowPlan>,
     models: WorkflowModels,
     components: NativeProgramSources,
-    prefill_cache: Option<Arc<prefill::PrefillCache>>,
+    component_cache: Option<Arc<component_cache::ComponentCache>>,
     scope: crate::ProcessorAllocationScope,
 }
 
@@ -3374,7 +3375,7 @@ impl InvocationSources {
             !components.has_semantic_execution_state()?,
             "parallel workflow placement introduced persistent kernel state. Use --parallel 1"
         );
-        components.prefill_cache = self.prefill_cache.clone();
+        components.component_cache = self.component_cache.clone();
         let runtime = WorkflowRuntime {
             plan: Arc::clone(&self.plan),
             worker: runtime_state::WorkerRuntimeState::new(self.scope.clone()),
@@ -3419,7 +3420,7 @@ impl WorkflowRuntime {
                 self.backend.models.assets.directory.clone(),
                 &Default::default(),
             ),
-            prefill_cache: components.prefill_cache.clone(),
+            component_cache: components.component_cache.clone(),
             components: components.invocation_sources()?,
             scope: self.worker.session_allocation_scope.clone(),
         })

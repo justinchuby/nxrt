@@ -207,6 +207,7 @@ def write_package(
     seed=42,
     steps=16,
     stream_first_frames=None,
+    cache_encoders=False,
 ):
     if not 0 <= seed < 2**64:
         raise ValueError("use an unsigned 64-bit seed for music sampling")
@@ -312,7 +313,14 @@ def write_package(
         loop,
         *program["steps"],
     ]
-    _publish_variants(out_dir, package, program, decoder, stream_first_frames)
+    _publish_variants(
+        out_dir,
+        package,
+        program,
+        decoder,
+        stream_first_frames,
+        cache_encoders=cache_encoders,
+    )
 
 
 def _continuation(out_dir, codes):
@@ -420,7 +428,15 @@ def _continuation(out_dir, codes):
     return program
 
 
-def _publish_variants(out_dir, package, program, decoder, stream_first_frames=None):
+def _publish_variants(
+    out_dir,
+    package,
+    program,
+    decoder,
+    stream_first_frames=None,
+    *,
+    cache_encoders=False,
+):
     """Keep one copy of every model graph and vary only the orchestration."""
     root = package["pipeline"]["workflow"]
     condition, loop, *_ = root["steps"]
@@ -605,17 +621,32 @@ def _publish_variants(out_dir, package, program, decoder, stream_first_frames=No
                     "streaming_program": "stream_audio",
                     "resident_programs": ["codes", "render", "render_audio"],
                 }
-        if name in ("generate", "stream", "codes"):
-            entries = [workflow]
-            if name == "generate":
-                named = doc["pipeline"]["additional_workflows"]
-                entries.extend([named["stream_audio"], named["codes"]])
-            for program_spec in entries:
-                program_spec.setdefault("manifest", {})["prefill_cache_components"] = [
+        # Each program certifies only the components it actually runs.
+        # A shared registry can contain graphs unused by a resident program.
+        programs = {name: workflow}
+        if name == "generate":
+            programs.update(doc["pipeline"]["additional_workflows"])
+        for mode, spec in programs.items():
+            manifest = dict(spec.get("manifest", {}))
+            if mode in ("generate", "stream", "stream_audio", "codes"):
+                manifest["prefill_cache_components"] = [
                     "lm_prelude",
                     "lm_recurrent_block",
                     "lm_coda",
                 ]
+            if cache_encoders and mode in (
+                "generate",
+                "stream",
+                "stream_audio",
+                "render",
+                "render_audio",
+            ):
+                manifest["exact_cache_components"] = [
+                    "prompt_encoder",
+                    "lyrics_encoder",
+                ]
+            if manifest:
+                spec["manifest"] = manifest
         weights = {shards[key] for key in learned.intersection(workflow["components"])}
         hardware = dict(package["hardware_requirements"])
         if all(path.is_file() for path in weights):

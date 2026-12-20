@@ -828,6 +828,11 @@ pub struct WorkflowManifest {
     /// Every observable dependency must be an input or immutable weight.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub prefill_cache_components: std::collections::BTreeSet<String>,
+    /// Deterministic graph components eligible for exact reuse on every call,
+    /// including nonempty inputs. All dependencies must be explicit inputs
+    /// or immutable weights. Prefer prefill_cache_components for decoders.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub exact_cache_components: std::collections::BTreeSet<String>,
     /// Semantic session carries that must equal their original request inputs
     /// on every turn. Each carry stores its unchanged initializer.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -865,6 +870,7 @@ impl WorkflowManifest {
     pub fn is_empty(&self) -> bool {
         self.adapter_abis.is_empty()
             && self.prefill_cache_components.is_empty()
+            && self.exact_cache_components.is_empty()
             && self.session_input_cells.is_empty()
             && self.window_edges.is_empty()
             && self.streaming_program.is_none()

@@ -911,11 +911,11 @@ pub struct EngineConfig {
     pub allow_runtime_override: bool,
     /// Static device/host weight placement policy.
     pub device_policy: DevicePolicy,
-    /// Byte budget for a pipeline's memoized prompt-phase outputs and their
+    /// Byte budget for a pipeline's memoized component outputs and their
     /// exact input snapshots, shared by resident programs and invocation workers.
     ///
-    /// Only declared deterministic prefill components with an empty input
-    /// are eligible. `0` disables reuse and every turn recomputes.
+    /// Only declared deterministic components are eligible. The prefill
+    /// policy additionally requires an empty input. `0` disables both policies.
     pub pipeline_cache_bytes: u64,
     /// Maximum number of native session token histories to retain before the
     /// least-recently-used one is dropped. Defaults to 8. `0` disables the
