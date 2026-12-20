@@ -2012,16 +2012,13 @@ impl Engine {
     /// The logit-processor chain (temperature, top-k, top-p, min-p, penalties,
     /// constraints, …) still runs; only the terminal greedy/categorical pick is
     /// replaced by `sampler`. This is the public extension seam that the C ABI
-    /// ([`crate::capi`]) exposes to foreign samplers. Not supported on the
-    /// native single-session backend.
+    /// ([`crate::capi`]) exposes to foreign samplers. Runs on host logits and bypasses
+    /// device token selection and speculative verification.
     pub fn generate_with_sampler(
         &mut self,
         request: GenerateRequest,
         sampler: Box<dyn Sampler>,
     ) -> anyhow::Result<GenerateResult> {
-        if self.decode_backend == EngineDecodeBackend::Native {
-            anyhow::bail!("custom samplers are not supported on the native single-session backend");
-        }
         let session_id = self.create_session()?;
         let mut result = self.generate_in_session_with_sampler(session_id, request, sampler);
         if let (Ok(result), Some(state)) = (&mut result, self.sessions.get(&session_id)) {
@@ -2573,6 +2570,7 @@ impl Engine {
             return self.generate_native_in_session_with_callbacks(
                 NativeSessionTarget::CachedRequest(session_id),
                 request,
+                None,
                 tool_call_policy,
                 control.as_ref(),
                 admission_callback,
@@ -2799,12 +2797,10 @@ impl Engine {
             if priority != Priority::Normal {
                 anyhow::bail!("native backend does not support prioritized session generation");
             }
-            if custom_sampler.is_some() {
-                anyhow::bail!("custom samplers are not supported on the native backend");
-            }
             return self.generate_native_in_session_with_callbacks(
                 NativeSessionTarget::Conversation(session_id),
                 request,
+                custom_sampler,
                 tool_call_policy,
                 control.as_ref(),
                 admission_callback,

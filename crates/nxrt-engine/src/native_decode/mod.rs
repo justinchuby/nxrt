@@ -3943,6 +3943,7 @@ impl NativeDecodeSession {
             staged_output_observer,
             callback,
             pipeline_request,
+            None,
             true,
         )
     }
@@ -3970,6 +3971,7 @@ impl NativeDecodeSession {
             staged_output_observer,
             callback,
             pipeline_request,
+            None,
             false,
         )
     }
@@ -3986,6 +3988,7 @@ impl NativeDecodeSession {
         staged_output_observer: Option<&mut crate::pipeline::ToolCallStagedOutputObserver>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
         pipeline_request: Option<crate::pipeline::PipelineGenerateRequest>,
+        custom_sampler: Option<Box<dyn crate::Sampler>>,
         reset_owner: bool,
     ) -> anyhow::Result<GenerateResult> {
         if prompt_tokens.is_empty()
@@ -4010,7 +4013,7 @@ impl NativeDecodeSession {
             }
             self.cpu_step_cache.clear();
         }
-        let device_loop_k = if chain.has_dynamic_passthrough() {
+        let device_loop_k = if custom_sampler.is_some() || chain.has_dynamic_passthrough() {
             0
         } else {
             self.device_token_loop_k()
@@ -4032,6 +4035,7 @@ impl NativeDecodeSession {
             options.top_logprobs,
             chain.allocation_scope().clone(),
         );
+        state.custom_sampler = custom_sampler;
         crate::pipeline::generation::generate_with_decode_core_and_staged_observer(
             runtime,
             &mut backend,
@@ -4138,6 +4142,7 @@ impl NativeDecodeSession {
         prefix: PreparedPrompt,
         options: &GenerateOptions,
         chain: &ProcessorChain,
+        custom_sampler: Option<Box<dyn crate::Sampler>>,
         tokenizer: &Tokenizer,
         runtime: &crate::pipeline::WorkflowRuntime,
         control: Option<&crate::pipeline::GenerationControl>,
@@ -4166,7 +4171,7 @@ impl NativeDecodeSession {
         } else {
             let resume_from = prefix.tokens().min(prompt_tokens.len());
             if resume_from == 0 || resume_from > self.current_len {
-                return self.generate_bound_with_callback_and_staged_observer(
+                return self.generate_from_zero_with_callback_and_staged_observer(
                     prompt_tokens,
                     options,
                     chain,
@@ -4176,6 +4181,8 @@ impl NativeDecodeSession {
                     staged_output_observer,
                     callback,
                     None,
+                    custom_sampler,
+                    false,
                 );
             }
             if self.current_len > resume_from {
@@ -4191,7 +4198,7 @@ impl NativeDecodeSession {
                 "incremental generation requires at least one new token beyond the cached prefix"
             );
         }
-        let device_loop_k = if chain.has_dynamic_passthrough() {
+        let device_loop_k = if custom_sampler.is_some() || chain.has_dynamic_passthrough() {
             0
         } else {
             self.device_token_loop_k()
@@ -4213,6 +4220,7 @@ impl NativeDecodeSession {
             options.top_logprobs,
             chain.allocation_scope().clone(),
         );
+        state.custom_sampler = custom_sampler;
         state.clock.prepare_prompt(prefix);
         crate::pipeline::generation::generate_with_decode_core_and_staged_observer(
             runtime,

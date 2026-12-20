@@ -799,3 +799,69 @@ fn a_regrown_cpu_kv_cache_is_still_appended_in_place() -> anyhow::Result<()> {
     assert_eq!(roomy_tokens, vec![1, 1, 1, 1]);
     Ok(())
 }
+
+#[test]
+fn native_custom_sampler_failure_preserves_committed_session_and_retry() -> anyhow::Result<()> {
+    struct Select {
+        fail_second: bool,
+    }
+    impl nxrt_engine::Sampler for Select {
+        fn sample(
+            &mut self,
+            logits: &[f32],
+            ctx: &nxrt_engine::ProcessorContext,
+            _: &nxrt_engine::ProcessorAllocationScope,
+        ) -> u32 {
+            assert_eq!(ctx.generated_tokens.len(), ctx.step);
+            if self.fail_second && ctx.step == 1 {
+                return logits.len() as u32;
+            }
+            17
+        }
+        fn name(&self) -> &str {
+            "test-select"
+        }
+    }
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+    let mut engine = Engine::from_dir(
+        &fixture,
+        EngineConfig {
+            native_device: Some(NativeDecodeDevice::Cpu),
+            ..Default::default()
+        },
+    )?;
+    let id = engine.create_session()?;
+    let request = || {
+        let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![4]));
+        request.options.max_new_tokens = 2;
+        request.options.stop_on_eos = false;
+        request.options.session_prompt_mode = nxrt_engine::SessionPromptMode::Append;
+        request
+    };
+    let good = || Box::new(Select { fail_second: false });
+    let first = engine.generate_in_session_with_sampler(id, request(), good())?;
+    assert_eq!(first.token_ids, [17, 17]);
+    let before = engine.session_token_count(id)?;
+    let error = engine
+        .generate_in_session_with_sampler(id, request(), Box::new(Select { fail_second: true }))
+        .expect_err("invalid id must fail");
+    assert!(
+        format!("{error:#}").contains("outside vocabulary"),
+        "{error:#}"
+    );
+    assert_eq!(engine.session_token_count(id)?, before);
+    let mut conflict = request();
+    conflict.options.speculative_mode = Some(SpeculativeMode::PromptLookup {
+        ngram: 2,
+        max_tokens: 2,
+    });
+    let error = engine
+        .generate_in_session_with_sampler(id, conflict, good())
+        .expect_err("proposals must never consume callback state");
+    assert!(format!("{error:#}").contains("custom sampler"), "{error:#}");
+    assert_eq!(engine.session_token_count(id)?, before);
+    let retry = engine.generate_in_session_with_sampler(id, request(), good())?;
+    assert_eq!(retry.token_ids, [17, 17]);
+    assert_eq!(engine.session_token_count(id)?, before + 3);
+    engine.close_session(id)
+}

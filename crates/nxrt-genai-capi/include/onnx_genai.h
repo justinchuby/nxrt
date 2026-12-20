@@ -43,6 +43,7 @@ typedef struct OgeSampler OgeSampler;
  *  step           0-based decode step index
  *
  * Returns the chosen token id, which must satisfy 0 <= token < logits_len.
+ * An invalid index fails the turn. User callback side effects cannot be undone.
  */
 typedef uint32_t (*OgeSampleFn)(void *user_data,
                                 const float *logits,

@@ -111,8 +111,7 @@ fn guard<T>(context: &str, on_panic: T, body: impl FnOnce() -> T) -> T {
 /// * `step` — 0-based decode step index.
 ///
 /// Returns the chosen token id. It must be a valid index into `logits`
-/// (`0 <= token < logits_len`); out-of-range values select nothing useful and
-/// are the caller's responsibility.
+/// (`0 <= token < logits_len`); an invalid index fails generation before token publication.
 pub type OgeSampleFn = unsafe extern "C" fn(
     user_data: *mut c_void,
     logits: *const f32,
@@ -541,6 +540,78 @@ mod tests {
             oge_sampler_free(ptr::null_mut());
             oge_engine_free(ptr::null_mut());
             oge_string_free(ptr::null_mut());
+        }
+    }
+    #[test]
+    fn native_generation_consumes_foreign_sampler_on_success_and_failure() {
+        fn last_error() -> String {
+            let error = oge_last_error();
+            assert!(!error.is_null());
+            // SAFETY: The thread owns this error until the next ABI call.
+            unsafe { CStr::from_ptr(error).to_string_lossy().into_owned() }
+        }
+        #[derive(Default)]
+        struct Probe {
+            calls: Vec<(usize, usize, usize)>,
+            frees: usize,
+            invalid: bool,
+        }
+        unsafe extern "C" fn choose(
+            context: *mut c_void,
+            _logits: *const f32,
+            vocab: usize,
+            _generated: *const u32,
+            len: usize,
+            step: usize,
+        ) -> u32 {
+            // SAFETY: The synchronous test holds the probe until destruction.
+            let probe = unsafe { &mut *context.cast::<Probe>() };
+            probe.calls.push((vocab, len, step));
+            if probe.invalid && step == 1 {
+                u32::MAX
+            } else {
+                17
+            }
+        }
+        unsafe extern "C" fn release(context: *mut c_void) {
+            // SAFETY: The probe outlives the consumed sampler.
+            unsafe { (*context.cast::<Probe>()).frees += 1 };
+        }
+        let path = CString::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/tiny-llm"
+        ))
+        .unwrap();
+        // SAFETY: The engine and prompt remain live through each call. Every
+        // call takes a fresh sampler, and only non-null strings are read.
+        unsafe {
+            let engine = oge_engine_load(path.as_ptr());
+            assert!(!engine.is_null(), "{}", last_error());
+            for invalid in [false, true, false] {
+                let mut probe = Probe {
+                    invalid,
+                    ..Default::default()
+                };
+                let sampler = oge_sampler_new(OgeSamplerVTable {
+                    user_data: std::ptr::from_mut(&mut probe).cast(),
+                    sample: choose,
+                    name: c"probe".as_ptr(),
+                    free: Some(release),
+                });
+                let text = oge_engine_generate_with_sampler(engine, c"hi".as_ptr(), 2, sampler);
+                assert_eq!(probe.frees, 1);
+                if invalid {
+                    assert!(text.is_null());
+                    assert!(last_error().contains("vocabulary"));
+                } else {
+                    assert!(!text.is_null(), "{}", last_error());
+                    let output = CStr::from_ptr(text).to_string_lossy().into_owned();
+                    oge_string_free(text);
+                    assert_eq!(output.matches("tok17").count(), 2, "{output}");
+                }
+                assert_eq!(probe.calls, [(32, 0, 0), (32, 1, 1)]);
+            }
+            oge_engine_free(engine);
         }
     }
 }
