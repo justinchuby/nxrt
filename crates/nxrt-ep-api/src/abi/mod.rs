@@ -24,9 +24,7 @@ use nxrt_ort_sys as ort;
 use crate::error::{EpError, Result};
 use crate::kernel::{Kernel, KernelMatch};
 use crate::provider::{DeviceBuffer, EpConfig, EpId, ExecutionProvider, Fence};
-pub mod amdgpu_plugin;
 mod code;
-pub mod cuda_plugin;
 mod device;
 #[doc(hidden)]
 pub mod device_submission;
@@ -76,9 +74,35 @@ pub mod shared_tensor;
 mod weights;
 
 pub use device::{
-    PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor, PluginOutputDisposition,
+    PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor, PluginHardwareDevice,
+    PluginOutputDisposition,
 };
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
+
+/// The Native host ABI used when a caller explicitly manages a plugin factory.
+pub fn host_ort_api_base() -> *const ort::OrtApiBase {
+    host::ort_api_base()
+}
+
+/// Consume a status from a plugin called with the Native host ABI.
+///
+/// # Safety
+/// A non-null status must be a live, owned result allocated by this host.
+pub unsafe fn check_host_status(
+    path: &Path,
+    action: &str,
+    status: ort::OrtStatusPtr,
+) -> Result<()> {
+    check_status(path, action, status)
+}
+
+/// Release a status allocated by the Native host ABI.
+///
+/// # Safety
+/// A non-null status must be a live, owned result allocated by this host.
+pub unsafe fn release_host_status(status: ort::OrtStatusPtr) {
+    host::release_status(status);
+}
 pub use partition_artifact::{
     PLUGIN_FUSED_DOMAIN, PLUGIN_FUSED_OP, PluginGraphCompilation, PluginPartitionArtifact,
     is_plugin_fused_node, plugin_host_kv_tail_rows, plugin_host_retained_kv_tail_rows,
@@ -447,7 +471,7 @@ pub struct PluginLibrary {
     image: Arc<code::NativeCodeImage>,
     session_options: PluginSessionOptions,
     execution: PluginExecution,
-    empty_device_enumeration: bool,
+    device_candidate: Option<PluginHardwareDevice>,
     governed_device: Option<GovernedDeviceMemory>,
     native_compile_only: bool,
 }
@@ -512,7 +536,7 @@ impl PluginLibrary {
             image: code::NativeCodeImage::with_extensions(library, extensions),
             session_options: PluginSessionOptions::default(),
             execution: PluginExecution::Host,
-            empty_device_enumeration: false,
+            device_candidate: None,
             governed_device: None,
             native_compile_only: false,
         })
@@ -580,10 +604,16 @@ impl PluginLibrary {
     }
 
     /// In the Device profile, let the plugin register hardware from an empty
-    /// candidate list using ORT's hardware creation callbacks. Host execution
-    /// and the default platform discovery path are unchanged.
+    /// candidate list using ORT's hardware creation callbacks. This is the default.
     pub fn with_empty_device_enumeration(mut self) -> Self {
-        self.empty_device_enumeration = true;
+        self.device_candidate = None;
+        self
+    }
+
+    /// Supply an explicitly selected hardware candidate for Device execution.
+    /// Governed factories instead enumerate the device bound to their authority.
+    pub fn with_device_candidate(mut self, candidate: PluginHardwareDevice) -> Self {
+        self.device_candidate = Some(candidate);
         self
     }
 

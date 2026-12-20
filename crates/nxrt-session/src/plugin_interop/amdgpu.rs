@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{EpError, Result};
+use nxrt_ep_api::{EpError, Result};
 
 pub const AMDGPU_PROVIDER_NAME: &str = "amdgpu_ep";
 pub const AMDGPU_ORDINAL_OPTION: &str = "amdgpu.device_ordinal";

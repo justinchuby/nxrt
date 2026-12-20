@@ -1468,13 +1468,12 @@ fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn s
 #[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn strict_rocm_rejects_bad_k_quant_projection_and_unimplemented_embeddings()
 -> Result<(), Box<dyn std::error::Error>> {
-    use nxrt_ep_api::abi::{
-        OrtGraphView, PluginLibrary, amdgpu_plugin::discover_amdgpu_plugin_library,
-    };
+    use nxrt_ep_api::abi::{OrtGraphView, PluginLibrary};
     use nxrt_ir::{
         GraphView, GraphViewCache, WeightRef, dequantize_packed::Format, gguf_functions,
         graph_rewrite::InitializerResolver, onnx::*,
     };
+    use nxrt_session::plugin_interop::amdgpu::discover_amdgpu_plugin_library;
 
     struct Weights<'a>(&'a nxrt_loader::WeightStore);
     impl InitializerResolver for Weights<'_> {
@@ -1943,10 +1942,10 @@ fn strict_symbolic_rocm_routes_rms_norm_with_resident_initializers()
 
     use nxrt_ep_api::abi::{
         PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
-        amdgpu_plugin::discover_amdgpu_plugin_library,
     };
     use nxrt_ir::{Attribute, Dim, TensorData, WeightRef};
     use nxrt_session::PluginExecutionProvider;
+    use nxrt_session::plugin_interop::amdgpu::discover_amdgpu_plugin_library;
 
     let width = 576;
     let mut graph = Graph::new();
@@ -2617,9 +2616,9 @@ fn verified_packed_get_rows(
 
     use nxrt_ep_api::abi::{
         PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
-        amdgpu_plugin::discover_amdgpu_plugin_library,
     };
     use nxrt_session::PluginExecutionProvider;
+    use nxrt_session::plugin_interop::amdgpu::discover_amdgpu_plugin_library;
     use std::{collections::HashMap, sync::Arc};
 
     let library = discover_amdgpu_plugin_library()?;

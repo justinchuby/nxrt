@@ -42,7 +42,7 @@ updated: 2026-12-19
 ```mermaid
 flowchart TB
     HOST[Host crates<br/>nxrt-python · nxrt-session · nxrt-engine]
-    API[nxrt-ep-api<br/>offload 纯数据类型 + abi::extensions + abi::cuda_plugin]
+    API[nxrt-ep-api<br/>offload 纯数据类型 + abi::extensions]
     PLUGIN[nxrt-ep-cuda-plugin cdylib<br/>CreateEpFactories · ReleaseEpFactory · nxrt_ep_query_extensions_v1]
     ADAPTER[nxrt-ep-plugin<br/>ORT C ABI 导出与 ExportedFactory 生命周期]
     CUDA[nxrt-ep-cuda<br/>CudaRuntime · kernels · weight_paging · CudaGraphLifecycle]
@@ -55,7 +55,7 @@ flowchart TB
 
 ## 二、发现策略与 Fail-Closed 语义
 
-宿主通过 `nxrt_ep_api::abi::cuda_plugin::discover_cuda_plugin_library` 定位插件，
+宿主通过 `nxrt_session::plugin_interop::cuda::discover_cuda_plugin_library` 定位插件，
 优先级严格固定：
 
 1. **显式绝对路径覆盖（`NXRT_CUDA_EP_LIB`）**：一旦设置，它具有唯一裁决权。
@@ -194,7 +194,7 @@ C 调用方完全可能把 `malloc` 出来的未初始化内存传给 `rt_copy_t
 路径可以经主机缓冲区中转；能加载动态库，不代表解码状态可以一直留在设备上。
 
 对于兼容的自定义原生解码器，Rust 调用方可以显式选择
-`StrictDevicePluginSpec::configured_cuda`。插件工厂使用调用方提供的显存管理对象来
+`nxrt_session::plugin_interop::cuda::configured_device_spec`。插件工厂使用调用方提供的显存管理对象来
 分配设备缓冲区。解码图需要
 以 token 为输入、有明确的状态声明和固定的单行 logits 输出。成功的缓冲式推理轮次之间，
 状态留在 GPU 上。若插件不支持带配置的工厂，或解码器不满足约定，此路径会报错，而不
@@ -210,7 +210,7 @@ C 调用方完全可能把 `malloc` 出来的未初始化内存传给 `rt_copy_t
 - [`EP_PLUGIN_ABI.md`](../../docs/architecture/EP_PLUGIN_ABI.md)
 - [`nxrt_ep_extensions.h`](../../crates/nxrt-ep-api/include/nxrt_ep_extensions.h)
 - [`nxrt-ep-api::abi::extensions`](../../crates/nxrt-ep-api/src/abi/extensions.rs)
-- [`nxrt-ep-api::abi::cuda_plugin`](../../crates/nxrt-ep-api/src/abi/cuda_plugin.rs)
+- [`nxrt_session::plugin_interop::cuda`](../../crates/nxrt-session/src/plugin_interop/cuda.rs)
 - [`nxrt-ep-cuda-plugin`](../../crates/nxrt-ep-cuda-plugin/src/lib.rs)
 
 ## 相关笔记

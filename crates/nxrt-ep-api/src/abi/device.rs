@@ -40,35 +40,31 @@ pub(super) fn cpu_hardware_device() -> *const ort::OrtHardwareDevice {
     ptr::from_ref(&CPU).cast()
 }
 
-// Platform discovery, not plugin selection. This profile currently enumerates
-// only the system default GPU on Apple Silicon, where its vendor is Apple.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn discover() -> Option<Hardware> {
-    #[link(name = "Metal", kind = "framework")]
-    unsafe extern "C" {
-        fn MTLCreateSystemDefaultDevice() -> *mut c_void;
-    }
-    #[link(name = "objc")]
-    unsafe extern "C" {
-        fn objc_release(object: *mut c_void);
-    }
-    // SAFETY: the Metal Create function returns a retained object or null.
-    let device = unsafe { MTLCreateSystemDefaultDevice() };
-    if device.is_null() {
-        return None;
-    }
-    unsafe { objc_release(device) };
-    Some(Hardware {
-        kind: ort::OrtHardwareDeviceType_GPU,
-        vendor: 0x106b,
-        id: 0,
-        metadata: None,
-    })
+/// Hardware facts supplied by the caller rather than probed by the ABI host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PluginHardwareDevice {
+    kind: ort::OrtHardwareDeviceType,
+    vendor: u32,
+    id: u32,
 }
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-fn discover() -> Option<Hardware> {
-    None
+impl PluginHardwareDevice {
+    pub const fn new(kind: ort::OrtHardwareDeviceType, vendor_id: u32, ordinal: u32) -> Self {
+        Self {
+            kind,
+            vendor: vendor_id,
+            id: ordinal,
+        }
+    }
+
+    fn hardware(self) -> Hardware {
+        Hardware {
+            kind: self.kind,
+            vendor: self.vendor,
+            id: self.id,
+            metadata: None,
+        }
+    }
 }
 
 pub(super) unsafe extern "C" fn hardware_type(
@@ -268,14 +264,11 @@ pub(super) struct RegisteredDevice {
 }
 
 impl RegisteredDevice {
-    pub(super) fn open(runtime: &super::runtime::PluginRuntime, empty: bool) -> Result<Self> {
-        let hardware = if empty {
-            None
-        } else {
-            Some(Arc::new(discover().ok_or_else(|| runtime.load_error(
-            "Native device execution needs a detected system default Metal GPU on Apple Silicon; use the Host profile on this system",
-        ))?))
-        };
+    pub(super) fn open(
+        runtime: &super::runtime::PluginRuntime,
+        candidate: Option<PluginHardwareDevice>,
+    ) -> Result<Self> {
+        let hardware = candidate.map(|candidate| Arc::new(candidate.hardware()));
         let hardware_ptr: *const ort::OrtHardwareDevice = hardware
             .as_ref()
             .map_or(ptr::null(), |h| Arc::as_ptr(h).cast());
@@ -288,7 +281,7 @@ impl RegisteredDevice {
             if slot.is_some() {
                 return Err(runtime.load_error("nested device discovery is unsupported; register plugins without re-entering discovery"));
             }
-            *slot = Some(Discovery { factory, hardware: hardware_ptr, virtual_hardware: empty.then(HashMap::new), devices: HashMap::new() });
+            *slot = Some(Discovery { factory, hardware: hardware_ptr, virtual_hardware: candidate.is_none().then(HashMap::new), devices: HashMap::new() });
             Ok(())
         })?;
         let mut out = ptr::null_mut();
@@ -316,7 +309,7 @@ impl RegisteredDevice {
                 }).ok_or_else(|| runtime.load_error("GetSupportedDevices returned an EP device without owned hardware"))?;
                 Ok(Self { hardware, device })
             }
-            _ => Err(runtime.load_error("GetSupportedDevices did not register exactly one EP device for the discovered GPU; select a plugin supporting this device")),
+            _ => Err(runtime.load_error("GetSupportedDevices did not register exactly one EP device; select a compatible hardware candidate or a plugin that enumerates its own device")),
         }
     }
 
@@ -2761,35 +2754,45 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
-    fn empty_enumeration_adopts_plugin_hardware_until_runtime_teardown() {
+    fn enumeration_retains_explicit_or_plugin_hardware_until_runtime_teardown() {
         unsafe extern "C" fn discover_fake(
             factory: *mut ort::OrtEpFactory,
-            _: *const *const ort::OrtHardwareDevice,
+            candidates: *const *const ort::OrtHardwareDevice,
             num: usize,
             out: *mut *mut ort::OrtEpDevice,
             _: usize,
             count: *mut usize,
         ) -> ort::OrtStatusPtr {
-            if num != 0 {
-                return status_error("fake factory expected no candidates");
+            if num > 1 {
+                return status_error("fake factory expected at most one candidate");
             }
             let mut hw = ptr::null_mut();
             let api = unsafe { &*(*host::ort_api()).GetEpApi.unwrap()() };
             unsafe {
-                let status = api.CreateHardwareDevice.unwrap()(
-                    ort::OrtHardwareDeviceType_GPU,
-                    4321,
-                    7,
-                    c"Fake".as_ptr(),
-                    ptr::null(),
-                    &mut hw,
-                );
-                if !status.is_null() {
-                    return status;
+                if num == 0 {
+                    let status = api.CreateHardwareDevice.unwrap()(
+                        ort::OrtHardwareDeviceType_GPU,
+                        4321,
+                        7,
+                        c"Fake".as_ptr(),
+                        ptr::null(),
+                        &mut hw,
+                    );
+                    if !status.is_null() {
+                        return status;
+                    }
+                } else {
+                    hw = (*candidates).cast_mut();
                 }
+                let (vendor, ordinal) = (hardware_vendor(hw), hardware_id(hw));
+                let Ok(ordinal) = i32::try_from(ordinal) else {
+                    return status_error("fake factory expected a signed allocator ordinal");
+                };
                 let status =
                     api.CreateEpDevice.unwrap()(factory, hw, ptr::null(), ptr::null(), out);
-                api.ReleaseHardwareDevice.unwrap()(hw);
+                if num == 0 {
+                    api.ReleaseHardwareDevice.unwrap()(hw);
+                }
                 if !status.is_null() {
                     return status;
                 }
@@ -2797,8 +2800,8 @@ mod tests {
                 let status = memory_info::create(
                     c"Fake".as_ptr(),
                     ort::OrtMemoryInfoDeviceType_GPU,
-                    4321,
-                    7,
+                    vendor,
+                    ordinal,
                     ort::OrtDeviceMemoryType_DEFAULT,
                     64,
                     ort::OrtDeviceAllocator,
@@ -2832,16 +2835,29 @@ mod tests {
             registered_device: None,
             device: None,
         };
-        let registered = RegisteredDevice::open(&runtime, true).unwrap();
-        assert_eq!(registered.hardware(), registered.device.hardware);
-        assert_eq!(registered.ordinal(), 7);
-        assert_eq!(unsafe { hardware_vendor(registered.hardware()) }, 4321);
-        let info = registered.resolve(None).unwrap();
-        let mut wrong = memory_info::identity(info).unwrap().0;
-        wrong.id += 1;
-        assert!(registered.resolve(Some(wrong)).is_none());
-        drop(registered);
-        assert!(memory_info::identity(info).is_none());
+        for (candidate, vendor, ordinal) in [
+            (None, 4321, 7),
+            (
+                Some(PluginHardwareDevice::new(
+                    ort::OrtHardwareDeviceType_GPU,
+                    1234,
+                    19,
+                )),
+                1234,
+                19,
+            ),
+        ] {
+            let registered = RegisteredDevice::open(&runtime, candidate).unwrap();
+            assert_eq!(registered.hardware(), registered.device.hardware);
+            assert_eq!(registered.ordinal(), ordinal);
+            assert_eq!(unsafe { hardware_vendor(registered.hardware()) }, vendor);
+            let info = registered.resolve(None).unwrap();
+            let mut wrong = memory_info::identity(info).unwrap().0;
+            wrong.id += 1;
+            assert!(registered.resolve(Some(wrong)).is_none());
+            drop(registered);
+            assert!(memory_info::identity(info).is_none());
+        }
     }
 
     #[cfg(unix)]

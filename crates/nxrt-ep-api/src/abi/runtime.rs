@@ -58,7 +58,11 @@ impl PluginRuntime {
             }
             let registration = super::device::RegisteredDevice::open(
                 &runtime,
-                library.empty_device_enumeration || library.governed_device.is_some(),
+                if library.governed_device.is_some() {
+                    None
+                } else {
+                    library.device_candidate
+                },
             )?;
             if let Some(memory) = &library.governed_device
                 && registration.ordinal() != memory.ordinal()

@@ -29,7 +29,7 @@ pub fn provider_offload_stats() -> Option<ProviderOffloadStats> {
     #[cfg(feature = "native-cuda")]
     let stats = nxrt_ep_cuda::global_offload_stats();
     #[cfg(not(feature = "native-cuda"))]
-    let stats = nxrt_ep_api::abi::cuda_plugin::loaded_cuda_offload_stats()?;
+    let stats = nxrt_session::plugin_interop::cuda::loaded_cuda_offload_stats()?;
     Some(ProviderOffloadStats {
         provider: "cuda",
         stats,

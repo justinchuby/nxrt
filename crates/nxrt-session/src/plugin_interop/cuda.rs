@@ -13,16 +13,32 @@ use std::sync::{Arc, Mutex, OnceLock};
 use nxrt_ir::{DataType, DeviceId};
 use nxrt_ort_sys as ort;
 
-use super::extensions::{
+use nxrt_ep_api::abi::extensions::EP_EXTENSIONS_VERSION;
+use nxrt_ep_api::abi::extensions::{
     DeviceArgmaxV1, NxrtDeviceGraphApiV1, NxrtDeviceRuntimeApiV1, NxrtOffloadTelemetryV1,
     ResolvedPluginExtensions,
 };
-use super::governed::GovernedDeviceMemory;
-use super::host::{check_status, ort_api_base, release_status};
-use crate::offload::{
+use nxrt_ep_api::abi::{
+    GovernedDeviceMemory, PluginDeviceGeometry, PluginSessionOptions, StrictDevicePluginSpec,
+    check_host_status, host_ort_api_base, release_host_status,
+};
+use nxrt_ep_api::offload::{
     DeviceOffloadPolicy, GlobalOffloadStats, WeightKeyTrace, WeightPagingTraceEntry,
 };
-use crate::{ArgmaxTieBreak, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken, EpError, Result};
+use nxrt_ep_api::{
+    ArgmaxTieBreak, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken, EpError, Result,
+};
+use nxrt_ir::DeviceType;
+
+fn check_status(path: &Path, action: &str, status: ort::OrtStatusPtr) -> Result<()> {
+    // SAFETY: all statuses here come from our trusted plugin and host table.
+    unsafe { check_host_status(path, action, status) }
+}
+
+fn release_status(status: ort::OrtStatusPtr) {
+    // SAFETY: all statuses here come from our trusted plugin and host table.
+    unsafe { release_host_status(status) }
+}
 
 /// Explicit path override pointing directly to the CUDA plugin `cdylib`.
 pub const CUDA_EP_LIB_ENV: &str = "NXRT_CUDA_EP_LIB";
@@ -78,6 +94,39 @@ pub fn cuda_plugin_pre_factory_pairs(
 ) -> Result<Vec<(String, String)>> {
     let roots = cuda_plugin_search_paths();
     cuda_plugin_pre_factory_pairs_with(&roots, ordinal, offload_policy)
+}
+
+/// Configure a strict Native CUDA plugin with the supplied device authority.
+///
+/// # Safety
+/// The library and dependencies must be trusted and implement the configured
+/// factory, device registration, and synchronous completion contracts.
+pub unsafe fn configured_device_spec(
+    library: PathBuf,
+    memory: GovernedDeviceMemory,
+    geometry: PluginDeviceGeometry,
+) -> Result<StrictDevicePluginSpec> {
+    let resident_weights = DeviceOffloadPolicy {
+        dynamic_kv_weight_lending: false,
+        ..Default::default()
+    };
+    let options = PluginSessionOptions::new(
+        cuda_plugin_pre_factory_pairs(memory.ordinal(), Some(resident_weights))?
+            .into_iter()
+            .map(|(key, value)| (format!("nxrt.pre_factory.{key}"), value)),
+    )?;
+    // SAFETY: the caller chooses and trusts this plugin image.
+    unsafe {
+        StrictDevicePluginSpec::new_configured(
+            library,
+            None,
+            "cuda_ep",
+            DeviceType::Cuda,
+            options,
+            memory,
+            geometry,
+        )
+    }
 }
 
 fn cuda_plugin_pre_factory_pairs_with(
@@ -493,7 +542,7 @@ impl Drop for CudaPluginBuffer {
 }
 
 /// Live, host-owned handle to a dynamically loaded CUDA plugin factory created
-/// via [`super::extensions::CAP_CREATE_CONFIGURED_FACTORY_V1`], pairing its
+/// via [`nxrt_ep_api::abi::extensions::CAP_CREATE_CONFIGURED_FACTORY_V1`], pairing its
 /// [`NxrtDeviceRuntimeApiV1`], optional [`NxrtDeviceGraphApiV1`], and optional
 /// [`DeviceArgmaxV1`] callbacks with guaranteed factory teardown before library
 /// unload.
@@ -504,7 +553,7 @@ pub struct CudaPluginFactoryHandle {
 
 fn validate_runtime_api_table(path: &Path, api: &NxrtDeviceRuntimeApiV1) -> Result<()> {
     let expected_size = std::mem::size_of::<NxrtDeviceRuntimeApiV1>() as u32;
-    if api.version != super::extensions::EP_EXTENSIONS_VERSION
+    if api.version != EP_EXTENSIONS_VERSION
         || api.struct_size < expected_size
         || api.allocate.is_none()
         || api.deallocate.is_none()
@@ -519,9 +568,7 @@ fn validate_runtime_api_table(path: &Path, api: &NxrtDeviceRuntimeApiV1) -> Resu
             reason: format!(
                 "CUDA plugin returned an incompatible or incomplete NxrtDeviceRuntimeApiV1 \
                  (version={}, struct_size={}, expected_version={}, min_size={expected_size})",
-                api.version,
-                api.struct_size,
-                super::extensions::EP_EXTENSIONS_VERSION,
+                api.version, api.struct_size, EP_EXTENSIONS_VERSION,
             ),
         });
     }
@@ -530,7 +577,7 @@ fn validate_runtime_api_table(path: &Path, api: &NxrtDeviceRuntimeApiV1) -> Resu
 
 fn validate_graph_api_table(api: &NxrtDeviceGraphApiV1) -> bool {
     let expected_size = std::mem::size_of::<NxrtDeviceGraphApiV1>() as u32;
-    api.version == super::extensions::EP_EXTENSIONS_VERSION
+    api.version == EP_EXTENSIONS_VERSION
         && api.struct_size >= expected_size
         && api.begin_capture.is_some()
         && api.end_capture.is_some()
@@ -625,7 +672,7 @@ impl CudaPluginFactoryHandle {
             create(
                 governed_ptr,
                 std::ptr::null(),
-                ort_api_base(),
+                host_ort_api_base(),
                 keys.as_ptr(),
                 vals.as_ptr(),
                 keys.len(),
@@ -1155,12 +1202,12 @@ mod tests {
         assert!(validate_runtime_api_table(p, &empty).is_err());
 
         let mut bad_ver = NxrtDeviceRuntimeApiV1 {
-            version: super::super::extensions::EP_EXTENSIONS_VERSION + 1,
+            version: EP_EXTENSIONS_VERSION + 1,
             ..Default::default()
         };
         assert!(validate_runtime_api_table(p, &bad_ver).is_err());
 
-        bad_ver.version = super::super::extensions::EP_EXTENSIONS_VERSION;
+        bad_ver.version = EP_EXTENSIONS_VERSION;
         bad_ver.struct_size = 8;
         assert!(validate_runtime_api_table(p, &bad_ver).is_err());
 

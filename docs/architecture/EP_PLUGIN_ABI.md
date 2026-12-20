@@ -25,9 +25,15 @@ Design invariants (fail-closed):
 
 Legacy plugins and C test fixtures that do not export `nxrt_ep_query_extensions_v1` fall back to individual legacy symbol probing; new plugins MUST export `nxrt_ep_query_extensions_v1`.
 
+The shared ABI transports hardware descriptors and factory options. It does not
+probe vendor runtimes or choose a provider, library path, or configuration.
+Device plugins either register their own hardware or receive an explicit
+`PluginHardwareDevice` selected by the caller. Versioned C wire slots retain
+their names and layout, including optional vendor interoperability callbacks.
+
 ### Runtime Discovery for First-Party CUDA Plugin (`NXRT_CUDA_EP_LIB`)
 
-`nxrt-ep-api::abi::cuda_plugin::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda_plugin.so` / `nxrt_ep_cuda_plugin.dll` in deterministic order:
+`nxrt_session::plugin_interop::cuda::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda_plugin.so` / `nxrt_ep_cuda_plugin.dll` in deterministic order:
 1. `NXRT_CUDA_EP_LIB` (explicit full path override; fails closed if missing).
 2. Registered search roots (`set_cuda_plugin_search_paths`, e.g. installed Python wheel roots).
 3. Sibling of `current_exe()` (covers `target/{debug,release}` and colocated binary distributions).
@@ -36,7 +42,7 @@ Legacy plugins and C test fixtures that do not export `nxrt_ep_query_extensions_
 
 Rust callers can build `nxrt-ep-cuda-plugin` with `--features cuda`, create a
 `GovernedDeviceMemory` for the intended CUDA ordinal, and pass their trusted
-library path and authored geometry to `StrictDevicePluginSpec::configured_cuda`.
+library path and authored geometry to `nxrt_session::plugin_interop::cuda::configured_device_spec`.
 Select that spec through the existing `EngineConfig.native_device =
 Some(NativeDecodeDevice::TrustedDevicePlugin(spec))`. The selected image must
 advertise `CAP_CREATE_CONFIGURED_FACTORY_V1`; neither a legacy factory nor

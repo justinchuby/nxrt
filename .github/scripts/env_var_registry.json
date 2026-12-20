@@ -37,7 +37,6 @@
       "NXRT_WEIGHT_OFFLOAD_SCAN_RESISTANT"
     ],
     "nxrt-ep-api": [
-      "NXRT_CUDA_EP_LIB",
       "NXRT_WEIGHT_OFFLOAD",
       "NXRT_WEIGHT_OFFLOAD_ASYNC_PAGEIN",
       "NXRT_WEIGHT_OFFLOAD_BYTE_AWARE",
@@ -199,6 +198,7 @@
       "NXRT_VRAM_LIMIT"
     ],
     "nxrt-session": [
+      "NXRT_CUDA_EP_LIB",
       "NXRT_HETERO"
     ],
     "nxrt-tracer": [

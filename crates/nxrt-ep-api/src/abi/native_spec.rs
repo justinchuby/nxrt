@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use nxrt_ir::DeviceType;
 
-use super::{GovernedDeviceMemory, PluginLibrary, PluginSessionOptions};
+use super::{GovernedDeviceMemory, PluginHardwareDevice, PluginLibrary, PluginSessionOptions};
 use crate::{EpError, Result};
 
 /// Placement of a Host-boundary plugin's claims.
@@ -16,7 +16,9 @@ pub enum HostPluginPlacement {
 /// Where a standard Device factory gets its hardware candidate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PluginDeviceEnumeration {
-    Platform,
+    /// The caller has already selected a hardware candidate.
+    Explicit(PluginHardwareDevice),
+    /// Let the plugin register hardware with no host-supplied candidates.
     Plugin,
 }
 
@@ -251,39 +253,30 @@ impl NativePluginSpec {
 pub struct StrictDevicePluginSpec(NativePluginSpec);
 
 impl StrictDevicePluginSpec {
-    /// Select a separately built CUDA plugin for strict Native Device execution
-    /// under the caller's Device memory authority. This does not change ordinary
-    /// Native CUDA selection or the Session's built-in CUDA buffer bindings.
+    /// Require the configured-factory ABI for a governed strict Device plugin.
+    /// The caller supplies provider-specific options; the host selects Native
+    /// compile-only dispatch rather than building an ORT dispatcher.
     ///
     /// # Safety
     /// `library` and its dependencies must be trusted and must implement the
     /// Native strict Device and configured factory contracts described in
     /// [`Self::new`].
-    pub unsafe fn configured_cuda(
+    pub unsafe fn new_configured(
         library: PathBuf,
+        registration: Option<String>,
+        provider_name: impl Into<String>,
+        device_type: DeviceType,
+        options: PluginSessionOptions,
         memory: GovernedDeviceMemory,
         geometry: PluginDeviceGeometry,
     ) -> Result<Self> {
-        let resident_weights = crate::offload::DeviceOffloadPolicy {
-            dynamic_kv_weight_lending: false,
-            ..Default::default()
-        };
-        let pairs = super::cuda_plugin::cuda_plugin_pre_factory_pairs(
-            memory.ordinal(),
-            Some(resident_weights),
-        )?;
-        let options = PluginSessionOptions::new(
-            pairs
-                .into_iter()
-                .map(|(key, value)| (format!("nxrt.pre_factory.{key}"), value)),
-        )?;
         // SAFETY: this constructor inherits the image and ABI trust contract.
         let mut spec = unsafe {
             Self::new(
                 library,
-                None,
-                "cuda_ep",
-                DeviceType::Cuda,
+                registration,
+                provider_name,
+                device_type,
                 options,
                 PluginDeviceFactory::Governed(memory),
                 geometry,
@@ -355,7 +348,10 @@ impl PluginLibrary {
         {
             return Err(EpError::EpLoadFailed {
                 path: spec.library.clone(),
-                reason: "strict CUDA plugin selection requires CAP_CREATE_CONFIGURED_FACTORY_V1; use the current nxrt-ep-cuda-plugin built with its `cuda` feature".into(),
+                reason: format!(
+                    "strict Device plugin '{}' requires CAP_CREATE_CONFIGURED_FACTORY_V1; install a compatible plugin build that advertises this capability",
+                    spec.provider_name(),
+                ),
             });
         }
         library.native_compile_only = spec.require_configured_factory;
@@ -369,7 +365,9 @@ impl PluginLibrary {
             }
         };
         Ok(match factory {
-            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Platform) => library,
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Explicit(candidate)) => {
+                library.with_device_candidate(*candidate)
+            }
             PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin) => {
                 library.with_empty_device_enumeration()
             }

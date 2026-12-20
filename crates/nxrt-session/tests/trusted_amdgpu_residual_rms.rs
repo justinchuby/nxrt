@@ -5,9 +5,10 @@ use std::{collections::HashMap, sync::Arc};
 use nxrt_ep_api::abi::{
     PLUGIN_FUSED_OP, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
     PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition, PluginPartitionArtifact,
-    StrictDevicePluginSpec, amdgpu_plugin::discover_amdgpu_plugin_library,
+    StrictDevicePluginSpec,
 };
 use nxrt_ir::{Attribute, DataType, DeviceType, Dim, Graph, Node, NodeId, TensorData, WeightRef};
+use nxrt_session::plugin_interop::amdgpu::discover_amdgpu_plugin_library;
 use nxrt_session::{DevicePreference, InferenceSession, PluginExecutionProvider, Tensor};
 
 #[test]

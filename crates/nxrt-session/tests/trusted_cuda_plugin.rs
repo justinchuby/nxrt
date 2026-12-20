@@ -93,7 +93,11 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
     )?;
     // SAFETY: the test runner supplies the CUDA plugin built from this checkout.
     let spec = unsafe {
-        StrictDevicePluginSpec::configured_cuda(path, memory, PluginDeviceGeometry::Static)
+        nxrt_session::plugin_interop::cuda::configured_device_spec(
+            path,
+            memory,
+            PluginDeviceGeometry::Static,
+        )
     }?;
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
         Default::default(),

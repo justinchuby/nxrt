@@ -1,4 +1,4 @@
-#include "../../include/nxrt_ep_extensions.h"
+#include "nxrt_ep_extensions.h"
 #include <string.h>
 
 static int32_t probe(uint32_t ordinal) { return ordinal == 0; }

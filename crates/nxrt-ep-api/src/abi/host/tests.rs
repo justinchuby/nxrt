@@ -2379,7 +2379,12 @@ fn mlx_native_device_add_readback_and_quarantine() {
         crate::abi::PluginLibrary::open(Path::new(&path))
             .unwrap()
             .with_device_execution()
-    };
+    }
+    .with_device_candidate(crate::abi::PluginHardwareDevice::new(
+        ort::OrtHardwareDeviceType_GPU,
+        0x106b,
+        0,
+    ));
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 18);
     let shape = [2, 3];
