@@ -255,8 +255,12 @@ class CheckpointPrecisionTest(unittest.TestCase):
                         self.assertEqual(int(head["length"]), 24 * 32 * 2)
                     types = {t.name: t.data_type for t in graph.initializer}
                     self.assertIn("SwiGLU", {node.op_type for node in graph.node})
+                    norms = {n.output[0] for n in graph.node if n.op_type == "RMSNormalization"}
+                    self.assertTrue(norms)
                     matrices = []
                     for node in graph.node:
+                        if node.op_type == "CastLike":
+                            self.assertNotIn(node.input[0], norms, "redundant FP32 norm boundary")
                         if node.op_type == "Transpose" and node.input[0] in external:
                             self.fail(f"unexpected weight transpose: {node.input[0]}")
                         self.assertNotEqual(node.op_type, "MatMul")

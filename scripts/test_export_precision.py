@@ -11,7 +11,7 @@ import onnx
 import onnx_ir as ir
 
 import export_precision as precision
-from onnx_projections import use_gated_activations, use_linear_gemm, use_optional_state_inputs
+from onnx_projections import remove_identity_casts, use_gated_activations, use_linear_gemm, use_optional_state_inputs
 
 
 def model_with_weight(dtype):
@@ -22,6 +22,39 @@ def model_with_weight(dtype):
 
 
 class ProjectionTest(unittest.TestCase):
+    def test_identity_casts_follow_schema_types_and_keep_rounding(self):
+        for dtype in (ir.DataType.FLOAT16, ir.DataType.BFLOAT16):
+            with self.subTest(dtype=dtype):
+                x = ir.val("x", ir.DataType.FLOAT, shape=(1, 4))
+                scale = ir.val("scale", dtype, shape=(4,))
+                norm = ir.node("RMSNormalization", [x, scale])
+                # RMS output follows scale, even if a stale annotation says FP32.
+                norm.outputs[0].dtype = ir.DataType.FLOAT
+                same = ir.node("CastLike", [norm.outputs[0], scale])
+                widen = ir.node("Cast", [same.outputs[0]], {"to": int(ir.DataType.FLOAT)})
+                redundant = ir.node("Cast", [widen.outputs[0]], {"to": int(ir.DataType.FLOAT)})
+                narrow = ir.node("CastLike", [redundant.outputs[0], scale])
+                public = ir.node("CastLike", [narrow.outputs[0], scale])
+                public.outputs[0].name = "output"
+                graph = ir.Graph([x, scale], [public.outputs[0]],
+                                 nodes=[norm, same, widen, redundant, narrow, public],
+                                 opset_imports={"": 29}, name="typed")
+                remove_identity_casts(graph)
+                self.assertEqual(list(graph), [norm, widen, narrow, public])
+                self.assertIs(widen.inputs[0], norm.outputs[0])
+                self.assertIs(narrow.inputs[0], widen.outputs[0])
+                self.assertEqual(graph.outputs[0].name, "output")
+
+    def test_identity_casts_do_not_guess_custom_output_types(self):
+        x = ir.val("x", ir.DataType.FLOAT)
+        custom = ir.node("Add", [x, x], domain="test")
+        cast = ir.node("CastLike", [custom.outputs[0], x])
+        consume = ir.node("Relu", [cast.outputs[0]])
+        graph = ir.Graph([x], [consume.outputs[0]], nodes=[custom, cast, consume],
+                         opset_imports={"": 29, "test": 1}, name="unknown")
+        remove_identity_casts(graph)
+        self.assertIs(consume.inputs[0], cast.outputs[0])
+
     def test_decomposed_silu_product_requires_same_gate(self):
         for same in (False, True):
             x, up = [ir.val(name, ir.DataType.FLOAT, shape=(2, 3)) for name in ("x", "up")]

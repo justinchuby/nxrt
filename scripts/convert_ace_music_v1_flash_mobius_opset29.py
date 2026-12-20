@@ -48,12 +48,12 @@ from mobius.models.qwen35 import Qwen35DecoderLayer
 
 if __package__:
     from . import ace_music_dspark, ace_music_generation, export_precision, safetensor_export
-    from .onnx_projections import OPSET, use_gated_activations, use_linear_gemm, use_optional_state_inputs
+    from .onnx_projections import OPSET, remove_identity_casts, use_gated_activations, use_linear_gemm, use_optional_state_inputs
     from .onnx_verify import prefix_commit
     from .safetensor_export import map_safetensors
 else:
     import ace_music_dspark, ace_music_generation, export_precision, safetensor_export
-    from onnx_projections import OPSET, use_gated_activations, use_linear_gemm, use_optional_state_inputs
+    from onnx_projections import OPSET, remove_identity_casts, use_gated_activations, use_linear_gemm, use_optional_state_inputs
     from onnx_verify import prefix_commit
     from safetensor_export import map_safetensors
 
@@ -209,6 +209,7 @@ def _save_model_external(model: ir.Model, path: Path, *, check: bool = True, ver
     """Keep checkpoint references and inline only the generated constants."""
     _normalize_to_standard_opset29(model)
     _match_weight_operands(model.graph)
+    remove_identity_casts(model.graph)
     if verify_states is not None:
         # Operand matching can replace state outputs with precision-boundary casts.
         by_name = {value.name: value for value in model.graph.outputs}
