@@ -2456,7 +2456,32 @@ pub(super) fn validate_symbolic_cuda_indexed_logits(
             .map(|port| port.shape.as_slice())
             .with_context(|| format!("indexed CUDA prefill requires port '{name}'; correct its decoder role or export the missing port"))
     };
-    let fixed_axes = [shape(tokens)?.first(), shape(indices)?.first()];
+    let fixed_axes = [
+        (tokens, shape(tokens)?.first()),
+        (indices, shape(indices)?.first()),
+    ];
+    let position_axes = io.position_ids_input.iter().map(|name| (name.as_str(), 1));
+    let state_axes = io.state_groups.iter().flat_map(|group| {
+        group.sequence_axis.into_iter().flat_map(move |axis| {
+            group
+                .ports
+                .iter()
+                .flat_map(move |port| [(port.input.as_str(), axis), (port.output.as_str(), axis)])
+        })
+    });
+    for (port, axis) in [(tokens, 1)]
+        .into_iter()
+        .chain(position_axes)
+        .chain(state_axes)
+    {
+        if let Some(dim @ Symbol(symbol)) = shape(port)?.get(axis)
+            && let Some((unit_port, _)) = fixed_axes.iter().find(|(_, unit)| *unit == Some(dim))
+        {
+            anyhow::bail!(
+                "indexed CUDA prefill requires varying axis {axis} of '{port}', but its declared symbol '{symbol}' is shared with unit axis 0 of '{unit_port}'; export separate symbols for query, state and unit axes"
+            );
+        }
+    }
     let shape = shape(logits)?;
     anyhow::ensure!(
         matches!(shape.len(), 2 | 3),
@@ -2465,7 +2490,8 @@ pub(super) fn validate_symbolic_cuda_indexed_logits(
     for (axis, dim) in shape[..shape.len() - 1].iter().enumerate() {
         anyhow::ensure!(
             matches!(dim, Fixed(1) | Any)
-                || matches!(dim, Symbol(_)) && fixed_axes.contains(&Some(dim)),
+                || matches!(dim, Symbol(_))
+                    && fixed_axes.iter().any(|(_, unit)| *unit == Some(dim)),
             "indexed CUDA logits '{logits}' axis {axis} is declared as {dim:?}; declare extent 1 or share the unit axis of '{tokens}' or '{indices}', not a query or state axis"
         );
     }

@@ -699,9 +699,6 @@ fn authored_symbolic_resident_package(indexed: bool) -> anyhow::Result<tempfile:
           node { input: "past_value" input: "rows" output: "next_value" op_type: "Concat" attribute { name: "axis" type: INT i: 2 } }
           node { input: "next_key" output: "total" op_type: "ReduceSum" attribute { name: "axes" type: INTS ints: 1 ints: 2 ints: 3 } attribute { name: "keepdims" type: INT i: 0 } }
           node { input: "total" output: "total_column" op_type: "Unsqueeze" attribute { name: "axes" type: INTS ints: 1 } }
-          node { input: "total_column" input: "threshold" output: "yes" op_type: "Sub" }
-          node { input: "yes" output: "no" op_type: "Neg" }
-          node { input: "yes" input: "no" output: "scores" op_type: "Concat" attribute { name: "axis" type: INT i: 1 } }
           LOGITS_NODES
           input { name: "ids" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "query" } } } } }
           INDEXED_INPUTS
@@ -724,17 +721,24 @@ fn authored_symbolic_resident_package(indexed: bool) -> anyhow::Result<tempfile:
           input { name: "logits_indices" type { tensor_type { elem_type: 7 shape { dim { dim_param: "logit_rows" } } } } }
         "#)
             .replace("LOGITS_NODES", r#"
-          node { input: "scores" output: "opposite" op_type: "Neg" }
-          node { input: "opposite" output: "first_row" op_type: "Unsqueeze" attribute { name: "axes" type: INTS ints: 1 } }
-          node { input: "scores" output: "last_row" op_type: "Unsqueeze" attribute { name: "axes" type: INTS ints: 1 } }
-          node { input: "first_row" input: "last_row" output: "all_scores" op_type: "Concat" attribute { name: "axis" type: INT i: 1 } }
+          node { input: "total_column" input: "q" output: "per_query" op_type: "Add" }
+          node { input: "per_query" input: "threshold" output: "yes" op_type: "Sub" }
+          node { input: "yes" output: "no" op_type: "Neg" }
+          node { input: "yes" output: "yes_rows" op_type: "Unsqueeze" attribute { name: "axes" type: INTS ints: 2 } }
+          node { input: "no" output: "no_rows" op_type: "Unsqueeze" attribute { name: "axes" type: INTS ints: 2 } }
+          node { input: "yes_rows" input: "no_rows" output: "all_scores" op_type: "Concat" attribute { name: "axis" type: INT i: 2 } }
           node { input: "all_scores" input: "logits_indices" output: "logits" op_type: "Gather" attribute { name: "axis" type: INT i: 1 } }
         "#)
+            .replace("float_data: 10", "float_data: 23")
             .replace("LOGIT_ROWS", r#"dim { dim_param: "logit_rows" }"#)
     } else {
         graph
             .replace("TOKEN_NODES", r#"node { input: "ids" output: "q" op_type: "Cast" attribute { name: "to" type: INT i: 1 } }"#)
-            .replace("LOGITS_NODES", r#"node { input: "scores" output: "logits" op_type: "Identity" }"#)
+            .replace("LOGITS_NODES", r#"
+          node { input: "total_column" input: "threshold" output: "yes" op_type: "Sub" }
+          node { input: "yes" output: "no" op_type: "Neg" }
+          node { input: "yes" input: "no" output: "logits" op_type: "Concat" attribute { name: "axis" type: INT i: 1 } }
+        "#)
             .replace("INDEXED_INPUTS", "")
             .replace("LOGIT_ROWS", "")
             .replace(r#"dim_param: "batch""#, "dim_value: 1")
@@ -880,8 +884,8 @@ fn check_cuda_symbolic_prefill(indexed: bool) -> anyhow::Result<()> {
     let actual = cuda.generate_in_session(id, first)?;
     assert_eq!(actual.token_ids, expected.token_ids);
     if indexed {
-        // Position IDs add 0+1+2+3+4 to the token sum 9. Only the last
-        // logits row favors token 0 when the sum exceeds the threshold 10.
+        // Position IDs bring the cache sum to 19. The first row scores
+        // 19+2-23<0 and the last scores 19+6-23>0.
         assert_eq!(actual.token_ids, [0]);
     }
     assert_eq!(actual.logprobs, expected.logprobs);
@@ -942,6 +946,32 @@ fn check_cuda_symbolic_prefill(indexed: bool) -> anyhow::Result<()> {
         .context("expected committed continuation state")?;
     cuda.close_session(id)?;
     assert!(last());
+    if indexed {
+        drop(cuda);
+        drop(host);
+        let model = package.path().join("model.onnx.textproto");
+        let graph = std::fs::read_to_string(&model)?;
+        std::fs::write(
+            &model,
+            graph
+                .replace(r#"dim_param: "logit_rows" } } }"#, "dim_value: 1 } } }")
+                .replace(
+                    r#"dim_param: "logit_rows" } dim { dim_value: 2"#,
+                    "dim_value: 2 } dim { dim_value: 2",
+                ),
+        )?;
+        let result = Engine::from_dir(
+            package.path(),
+            config(crate::NativeDecodeDevice::Cuda { index: Some(0) }),
+        );
+        let Err(error) = result else {
+            anyhow::bail!("indexed CUDA prefill admitted a two-row declared logits output");
+        };
+        assert!(
+            format!("{error:#}").contains("logits 'logits' axis 1"),
+            "{error:#}"
+        );
+    }
     Ok(())
 }
 
@@ -997,6 +1027,18 @@ fn indexed_cuda_prefill_rejects_conflicting_declared_logits_axis() -> anyhow::Re
             .to_string();
         assert!(error.contains("logits 'logits' axis 1"), "{error}");
     }
+    std::fs::write(
+        &model,
+        source.replace(r#"dim_param: "present""#, r#"dim_param: "logit_rows""#),
+    )?;
+    let error = validate_symbolic_cuda_indexed_logits(&model, &Default::default(), io)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("varying axis 2 of 'next_key'")
+            && error.contains("unit axis 0 of 'logits_indices'"),
+        "{error}"
+    );
     Ok(())
 }
 
