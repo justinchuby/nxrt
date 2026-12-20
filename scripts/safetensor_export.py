@@ -74,7 +74,7 @@ def map_safetensors(path: Path, *, destination: Path | None = None):
     dtypes = {
         "BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "F64": torch.float64,
         "I64": torch.int64, "I32": torch.int32, "I16": torch.int16, "I8": torch.int8,
-        "U8": torch.uint8, "BOOL": torch.bool,
+        "U32": torch.uint32, "U8": torch.uint8, "BOOL": torch.bool,
     }
     tensors = {}
     for name, entry in header.items():

@@ -899,6 +899,7 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
     let grouped_matcher = OnceCell::new();
     for node in graph.nodes().values() {
         if !affine.skip.contains(&node.id())
+            && !affine.embeddings.contains_key(&node.id())
             && !admits_source_node(graph, node, &grouped_matcher, &|| true)
         {
             bad.push(format!(
@@ -1077,6 +1078,7 @@ pub(crate) fn admits_source_on_backend(
             .all(|&id| admits_source_port(graph, id) || affine.accepts_words(graph, id))
         && graph.nodes().values().all(|node| {
             affine.skip.contains(&node.id())
+                || affine.embeddings.contains_key(&node.id())
                 || admits_source_node(graph, node, &grouped_matcher, &supports_whole_graph)
         })
 }
@@ -5421,6 +5423,13 @@ fn compile_graph(
             continue;
         }
         let node = graph.node(id);
+        if let Some(&plan) = affine.embeddings.get(&id) {
+            let (value, status) =
+                affine_projection::emit_embedding(graph, node, plan, &mut builder, &mut values)?;
+            failed.push(status);
+            values.insert(plan.output, value);
+            continue;
+        }
         if let Some(&plan) = affine.products.get(&id) {
             let value =
                 affine_projection::emit(graph, node, plan, &mut builder, &mut values, subgroup)?;
@@ -15070,7 +15079,7 @@ impl Kernel for GraphKernel {
             *flag = constants.get(slot) == Some(&true)
                 && matches!(
                     self.input_shapes[slot].0,
-                    DataType::Float32 | DataType::Float16 | DataType::BFloat16
+                    DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Uint32
                 )
                 && !self.is_compact_bank[slot];
         }
@@ -15281,7 +15290,7 @@ impl Kernel for GraphKernel {
                 slot.0 = remap[slot.0];
             }
         }
-        // A safetensors half tensor can start between two packed words.
+        // SafeTensors payloads, including UINT32, may start between GPU words.
         // Keep the exact bytes in resident staging if any port for this slot
         // cannot bind its subrange directly. Never shift a weight boundary.
         for ((slot, part), port) in self.bindings.iter().zip(&executable.inputs) {

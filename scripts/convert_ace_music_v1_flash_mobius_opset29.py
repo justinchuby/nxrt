@@ -49,11 +49,13 @@ from mobius.models.qwen35 import Qwen35DecoderLayer
 if __package__:
     from . import ace_music_dspark, ace_music_generation, export_precision, safetensor_export
     from .onnx_projections import OPSET, remove_identity_casts, use_gated_activations, use_linear_gemm, use_optional_state_inputs
+    from .onnx_affine import AffineMatrix, lower_affine_matrices
     from .onnx_verify import prefix_commit
     from .safetensor_export import map_safetensors
 else:
     import ace_music_dspark, ace_music_generation, export_precision, safetensor_export
     from onnx_projections import OPSET, remove_identity_casts, use_gated_activations, use_linear_gemm, use_optional_state_inputs
+    from onnx_affine import AffineMatrix, lower_affine_matrices
     from onnx_verify import prefix_commit
     from safetensor_export import map_safetensors
 
@@ -98,25 +100,29 @@ def _normalize_to_standard_opset29(model: ir.Model) -> ir.Model:
     return model
 
 
-def _source_tensor(name: str, source: torch.Tensor):
+def _source_tensor(name: str, source: torch.Tensor | AffineMatrix):
+    if isinstance(source, AffineMatrix):
+        return source.logical_tensor(name)
     if source.is_meta:
         return safetensor_export.external_tensor(name, source)
     return tensor_adapters.TorchTensor(source.detach().cpu().contiguous(), name=name)
 
 
-def _initializer(gb: GraphBuilder, name: str, source: torch.Tensor) -> ir.Value:
-    source, perm = safetensor_export.contiguous_view(source)
+def _initializer(gb: GraphBuilder, name: str, source: torch.Tensor | AffineMatrix) -> ir.Value:
+    source, perm = (source, None) if isinstance(source, AffineMatrix) else safetensor_export.contiguous_view(source)
     tensor = _source_tensor(name, source)
     value = ir.val(name, const_value=tensor)
     export_precision.record_source(value, tensor_adapters.from_torch_dtype(source.dtype))
+    if isinstance(source, AffineMatrix):
+        value.meta["affine_matrix"] = source
     gb.graph.register_initializer(value)
     return gb.op.Transpose(value, perm=perm) if perm else value
 
 
-def _linear(gb: GraphBuilder, x: ir.Value, name: str, weight: torch.Tensor, bias: torch.Tensor | None = None) -> ir.Value:
+def _linear(gb: GraphBuilder, x: ir.Value, name: str, weight: torch.Tensor | AffineMatrix, bias: torch.Tensor | None = None) -> ir.Value:
     """Project through logical [N,K] weights using their original file order."""
-    stored, perm = safetensor_export.contiguous_view(weight)
-    if stored.ndim != 2:
+    stored, perm = (weight, None) if isinstance(weight, AffineMatrix) else safetensor_export.contiguous_view(weight)
+    if len(stored.shape) != 2:
         raise ValueError(f"{name}.weight has shape {tuple(weight.shape)}, expected a rank-two Linear weight [N,K]")
     w = _initializer(gb, f"{name}.weight", stored)
     trans_b = int(perm is None)
@@ -213,6 +219,7 @@ def _save_model_external(model: ir.Model, path: Path, *, check: bool = True, ver
     _normalize_to_standard_opset29(model)
     _match_weight_operands(model.graph)
     remove_identity_casts(model.graph)
+    lower_affine_matrices(model.graph)
     if verify_states is not None:
         # Operand matching can replace state outputs with precision-boundary casts.
         by_name = {value.name: value for value in model.graph.outputs}
@@ -228,7 +235,7 @@ def _save_model_external(model: ir.Model, path: Path, *, check: bool = True, ver
 
 def _bind_module_weights(
     module: nn.Module,
-    state: dict[str, torch.Tensor],
+    state: dict[str, torch.Tensor | AffineMatrix],
     *,
     prefix: str = "",
 ) -> None:
@@ -242,6 +249,10 @@ def _bind_module_weights(
             missing.append(full_key)
             continue
         tensor = _source_tensor(full_key, state[full_key])
+        if isinstance(state[full_key], AffineMatrix):
+            if tuple(param.shape) != state[full_key].shape:
+                raise ValueError(f"{full_key}: expected {param.shape}, got {state[full_key].shape}")
+            param.meta["affine_matrix"] = state[full_key]
         param.name = full_key
         param.type = ir.TensorType(tensor.dtype)
         param.shape = tensor.shape
@@ -940,11 +951,43 @@ def export_dit_step(dit_tensors: dict[str, torch.Tensor], dit_cfg: dict, out_dir
 # ---------------------------------------------------------------------------
 
 
+class _EffectiveRMSNorm(OffsetRMSNorm):
+    """The affine release already stores the effective scale, including +1."""
+
+    def forward(self, op, hidden_states):
+        weight = op.Cast(self.weight, to=ir.DataType.FLOAT)
+        return op.RMSNormalization(hidden_states, weight, epsilon=self.variance_epsilon, axis=-1)
+
+
+def _affine_lm_weights(directory: Path, destination: Path):
+    config = json.loads((directory / "config.json").read_text())["quantization"]
+    if config.get("mode") != "affine":
+        raise ValueError(f"{directory}: expected an affine LM checkpoint")
+    raw = map_safetensors(directory / "model.safetensors", destination=destination)
+    state = {}
+    for key, tensor in raw.items():
+        if not key.startswith("language_model.model.") or key.endswith((".scales", ".biases")):
+            continue
+        name = "model.language_model." + key.removeprefix("language_model.model.")
+        if tensor.dtype == torch.uint32:
+            prefix = key.removesuffix(".weight")
+            tensor = AffineMatrix(tensor, raw[prefix + ".scales"], raw[prefix + ".biases"],
+                                  config["bits"], config["group_size"])
+        elif key.endswith(".conv1d.weight"):
+            if tensor.ndim != 3 or tensor.shape[-1] != 1:
+                raise ValueError(f"{key}: expected depthwise [channels, kernel, 1] storage")
+            tensor = tensor.transpose(1, 2)
+        state[name] = tensor
+    if not isinstance(state.get("model.language_model.embed_tokens.weight"), AffineMatrix):
+        raise ValueError(f"{directory}: missing affine language_model.model.embed_tokens.weight")
+    return state
+
+
 def _build_lm_stage(
     name: str,
     arch: ArchitectureConfig,
     layer_range: range,
-    lm_tensors: dict[str, torch.Tensor],
+    lm_tensors: dict[str, torch.Tensor | AffineMatrix],
     loop_tensors: dict[str, torch.Tensor],
     ortho_eps: float,
     out_path: Path,
@@ -958,7 +1001,14 @@ def _build_lm_stage(
     print(f"  Exporting {out_path.name} (layers {layer_range.start}..{layer_range.stop}, stage={stage}, opset 29)...")
     with override_flags(experimental_opset29=True), build_context(STANDARD_OPSET29_CAPS, ir.DataType.FLOAT):
         layers = [Qwen35DecoderLayer(arch, layer_idx=i) for i in layer_range]
+        affine = isinstance(lm_tensors["model.language_model.embed_tokens.weight"], AffineMatrix)
         for layer, phys_idx in zip(layers, layer_range):
+            if affine:
+                layer.input_layernorm = _EffectiveRMSNorm(arch.hidden_size, eps=arch.rms_norm_eps)
+                layer.post_attention_layernorm = _EffectiveRMSNorm(arch.hidden_size, eps=arch.rms_norm_eps)
+                if layer.layer_type == "full_attention":
+                    layer.self_attn.q_norm = _EffectiveRMSNorm(arch.head_dim, eps=arch.rms_norm_eps)
+                    layer.self_attn.k_norm = _EffectiveRMSNorm(arch.head_dim, eps=arch.rms_norm_eps)
             _bind_module_weights(layer, lm_tensors, prefix=f"model.language_model.layers.{phys_idx}.")
 
         gb, op = _start_builder(f"ace_music_{name}")
@@ -1078,7 +1128,7 @@ def _build_lm_stage(
             h.shape = ir.Shape(["batch", "sequence", hidden_dim])
             primary_outputs = [h]
         else:  # coda: norm + slice last token + tied music-code projection
-            final_norm = OffsetRMSNorm(hidden_dim, eps=arch.rms_norm_eps)
+            final_norm = (_EffectiveRMSNorm if affine else OffsetRMSNorm)(hidden_dim, eps=arch.rms_norm_eps)
             _bind_module_weights(final_norm, lm_tensors, prefix="model.language_model.norm.")
             _register_module_params(gb, final_norm)
             h_last = h if verify else op.Slice(
@@ -1108,6 +1158,7 @@ def export_lm(
     snapshot: Path,
     out_dir: Path,
     *,
+    affine_lm: Path | None = None,
     drafter: Path | None = None,
     draft_width: int | None = None,
     max_pos: int = ace_music_generation.LM_POSITIONS,
@@ -1127,7 +1178,14 @@ def export_lm(
     ortho_eps = float(loop_cfg.get("ortho_eps", 1e-6))
     arch = _qwen35_arch_config(text_cfg, max_pos=max_pos)
 
-    lm_tensors = map_safetensors(lm_dir / "model.safetensors", destination=out_dir / "lm.safetensors")
+    lm_tensors = (
+        _affine_lm_weights(affine_lm, out_dir / "lm.safetensors") if affine_lm is not None
+        else map_safetensors(lm_dir / "model.safetensors", destination=out_dir / "lm.safetensors")
+    )
+    if affine_lm is not None:
+        embedding = lm_tensors["model.language_model.embed_tokens.weight"]
+        if embedding.shape != (text_cfg["vocab_size"], arch.hidden_size):
+            raise ValueError(f"{affine_lm}: affine embedding shape {embedding.shape} does not match the target LM")
     loop_tensors = map_safetensors(lm_dir / "loop" / "weights.safetensors", destination=out_dir / "loop.safetensors")
 
     layout = loop_cfg["layout"]
@@ -1145,7 +1203,7 @@ def export_lm(
         # Compare once per candidate before building the proposal and block graphs.
         embedding = lm_tensors["model.language_model.embed_tokens.weight"]
         for key in ("embed_tokens.weight", "lm_head.weight"):
-            if key in table:
+            if key in table and not isinstance(embedding, AffineMatrix):
                 table[key] = safetensor_export.share_identical_view(table[key], embedding)
 
         def tensor(name, rows):
@@ -1453,6 +1511,7 @@ def _convert_all(
     *,
     only: set[str] | None = None,
     lm_positions: int = ace_music_generation.LM_POSITIONS,
+    affine_lm: Path | None = None,
     drafter: Path | None = None,
     draft_width: int | None = None,
     **plan,
@@ -1479,7 +1538,7 @@ def _convert_all(
         gc.collect()
     if want("lm"):
         export_lm(
-            snapshot, out_dir, max_pos=lm_positions, drafter=drafter,
+            snapshot, out_dir, max_pos=lm_positions, drafter=drafter, affine_lm=affine_lm,
             draft_width=draft_width, seed=plan.get("seed", 42), planning=plan.get("planning", False),
         )
     if want("metadata"):
@@ -1493,6 +1552,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path, required=True, help="Local Hugging Face model snapshot")
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--affine-lm", type=Path, help="Directory of the official lm-mlx-4bit checkpoint for portable Unpack and Gemm export")
     parser.add_argument(
         "--only",
         nargs="+",
@@ -1560,6 +1620,8 @@ def main() -> None:
             parser.error(f"Cannot plan streaming windows from {config}: {exc}")
     if not 1 <= args.lm_positions <= ace_music_generation.INITIAL_STATE_ROWS:
         parser.error(f"--lm-positions must fit the initial-state table (1..{ace_music_generation.INITIAL_STATE_ROWS})")
+    if args.affine_lm and args.only and "lm" not in args.only:
+        parser.error("--affine-lm requires LM export")
     if args.draft_width is not None and not args.drafter:
         parser.error("--draft-width requires --drafter")
     if args.planning and args.only and not {"lm", "metadata"}.intersection(args.only):
@@ -1582,6 +1644,7 @@ def main() -> None:
         allow_fp32=args.allow_fp32,
         only=set(args.only) if args.only else None,
         lm_positions=args.lm_positions,
+        affine_lm=args.affine_lm,
         drafter=args.drafter,
         draft_width=args.draft_width,
         bpm=args.bpm,
