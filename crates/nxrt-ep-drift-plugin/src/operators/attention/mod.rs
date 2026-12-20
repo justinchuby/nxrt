@@ -8,6 +8,7 @@ use nxrt_ir::{DataType, Node, Shape};
 
 use super::{Backend, DeviceGraph, bhwc, checked_dims, diagnostic};
 
+mod append;
 pub(super) mod lowering;
 
 pub(super) struct Attention<'a> {
@@ -154,6 +155,7 @@ impl AttentionSpec {
             spec: self,
             backend,
             graph: Mutex::new(None),
+            append: Mutex::new(None),
         })
     }
 
@@ -783,6 +785,7 @@ struct DynamicAttention {
     spec: AttentionSpec,
     backend: Arc<Backend>,
     graph: Mutex<Option<AttentionKernel>>,
+    append: Mutex<Option<append::Bucket>>,
 }
 
 impl Kernel for DynamicAttention {
@@ -808,6 +811,13 @@ impl Kernel for DynamicAttention {
                 "ML Drift Attention cannot bind {shapes:?}; check batch, head, sequence and mask dimensions"
             ))
         })?;
+        if let Some(capacity) = append::capacity(&geometry) {
+            drop(graph);
+            let mut slot = self.append.lock().map_err(|_| {
+                EpError::KernelFailed("ML Drift Attention append lock is poisoned".into())
+            })?;
+            return append::Bucket::run(&mut slot, self, &geometry, capacity, inputs, outputs);
+        }
         let new_past = geometry.geometry[5] as usize;
         if let Some(prev) = graph.as_ref()
             && self.spec.has_past
