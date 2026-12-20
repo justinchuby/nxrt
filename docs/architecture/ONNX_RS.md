@@ -1388,7 +1388,7 @@ The EP tests exercise conversion within each backend's supported subset:
 | Backend | Regression |
 |---|---|
 | CPU | `cargo test -p nxrt-mobius --test opset29_gguf_e2e` checks Qwen prefill and decode against a scalar reference, including KV, hidden states, logits, and rewritten `Softmax@12` and `ReduceSum@12`. |
-| Drift Metal | The same test with `NXRT_ML_DRIFT_TEST_PLUGIN` and `NXRT_ML_DRIFT_BACKEND_LIBRARY` checks that Metal owns the rewritten nodes in dense Qwen prefill and runs fixed-QSA Qwen4 prefill/decode. Growing dynamic KV in dense Qwen is outside this coverage. |
+| Drift Metal | The same test with `NXRT_ML_DRIFT_TEST_PLUGIN` pointing at the bundled plugin checks that Metal owns the rewritten nodes in dense Qwen prefill and runs fixed-QSA Qwen4 prefill/decode. Growing dynamic KV in dense Qwen is outside this coverage. |
 | CUDA | The GGUF test with `--features opset-e2e-cuda` and `NXRT_OPSET_E2E_CUDA=1` checks prefill with the rewrites and requires a CUDA session without CPU fallback. |
 | QNN HTP and GPU | `cargo test -p nxrt-ep-qnn --lib legacy_add_converts_and_executes_on_exclusive_qnn_backends` runs both mock backends without Host fallback. Set `QNN_TEST_LIB_DIR` and run `cargo test -p nxrt-ep-qnn --test qnn_hardware legacy_add_converts_and_runs_without_host_fallback -- --ignored` on hardware. |
 | AMD ROCm | On Linux with the first-party plugin installed, `cargo test -p nxrt-session --test trusted_amdgpu_plugin standard_opset_conversion_routes_legacy_matmul_to_the_rocm_plugin -- --ignored` checks that the plugin owns and executes the upgraded `MatMul`. |

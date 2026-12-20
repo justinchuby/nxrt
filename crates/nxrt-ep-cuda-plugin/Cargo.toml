@@ -12,6 +12,7 @@ categories = ["science", "hardware-support"]
 crate-type = ["cdylib", "lib"]
 
 [features]
+bundle-runtime = ["cuda"]
 # The `cuda` feature gates anything that requires a CUDA toolkit on the build
 # host. Without it the crate compiles (for workspace-check CI) but the cdylib
 # is a no-op stub returning zero factories.

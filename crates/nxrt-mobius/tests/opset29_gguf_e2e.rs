@@ -329,10 +329,6 @@ fn source(path: &Path) -> (nxrt_loader::AdmittedWeightSource, Arc<Mapping>) {
 
 fn drift_provider() -> Option<Arc<dyn nxrt_ep_api::ExecutionProvider>> {
     let path = std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN")?;
-    assert!(
-        std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY").is_some(),
-        "set NXRT_ML_DRIFT_BACKEND_LIBRARY for the selected Drift plugin"
-    );
     let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
     Some(Arc::new(
         nxrt_session::PluginExecutionProvider::new(
@@ -435,7 +431,7 @@ fn gguf_opset29_optional_accelerator_end_to_end() {
         near(&actual, &expected, "CUDA vs scalar CPU");
     }
     let Some(provider) = drift_provider() else {
-        eprintln!("Metal E2E: set NXRT_ML_DRIFT_TEST_PLUGIN and NXRT_ML_DRIFT_BACKEND_LIBRARY");
+        eprintln!("Metal E2E: set NXRT_ML_DRIFT_TEST_PLUGIN to the bundled plugin");
         return;
     };
     let chunks = [6];
@@ -467,9 +463,7 @@ fn gguf_opset29_optional_accelerator_end_to_end() {
 #[test]
 fn gguf_opset29_fixed_qsa_metal_decode_and_prefill() {
     let Some(provider) = drift_provider() else {
-        eprintln!(
-            "fixed-QSA Metal E2E: set NXRT_ML_DRIFT_TEST_PLUGIN and NXRT_ML_DRIFT_BACKEND_LIBRARY"
-        );
+        eprintln!("fixed-QSA Metal E2E: set NXRT_ML_DRIFT_TEST_PLUGIN to the bundled plugin");
         return;
     };
     let fixture = plain::SyntheticQwen4Fixture::new();
