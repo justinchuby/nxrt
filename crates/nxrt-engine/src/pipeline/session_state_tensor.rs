@@ -4,8 +4,8 @@ use crate::{
 };
 use anyhow::Context;
 use nxrt_model_io::DataType;
+use nxrt_model_io::MemoryPlacement;
 use nxrt_model_io::Value;
-use nxrt_ort::MemoryInfo;
 use std::io::Read;
 
 /// Owns initialized numeric bytes and their exact allocation authority. The
@@ -187,7 +187,7 @@ impl SessionStateTensor {
         temporary.shrink_to(actual);
         let dtype = self.dtype;
         let bytes = self.bytes;
-        let memory = MemoryInfo::cpu()?;
+        let memory = MemoryPlacement::cpu();
         // SAFETY: the carrier is aligned for all supported scalar dtypes and
         // remains allocated by the complete owning capsule retained in Value.
         // Payload length/shape and canonical Bool bits were validated above.
@@ -288,7 +288,7 @@ impl WorkflowStateValue {
             SessionStateTensor::read_with_publication(reader, shape, dtype, scope, publication)?;
         let pointer = tensor.words.as_mut_slice().as_mut_ptr().cast();
         let bytes = tensor.bytes;
-        let memory = MemoryInfo::cpu()?;
+        let memory = MemoryPlacement::cpu();
         let capsule_credit = tensor
             ._descriptors
             .take()

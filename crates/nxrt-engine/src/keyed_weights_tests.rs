@@ -199,7 +199,7 @@ fn request(tokens: Vec<u32>, count: usize) -> GenerateRequest {
 fn keyed_containers_execute_native_and_bind_portable_state_to_their_content() -> Result<()> {
     // The stock session reads the embedded initializer, independently of
     // the Native loader that binds the two external container formats.
-    let model = nxrt_model_io::ModelDirectory::load(&fixture())?;
+    let model = nxrt_model_io::ModelDirectory::load(fixture())?;
     let metadata = model
         .metadata_path
         .as_deref()
