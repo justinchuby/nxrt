@@ -61,6 +61,16 @@ EP 负责能力判断、内核编译和设备工作提交。原生 Session 可�
 放置约束和已标定的成本模型。比如，一个加速器能运行矩阵乘但不能运行某个形状算子；
 如果配置允许混合放置，Session 可以把剩余工作交给 CPU，并安排跨分区的数据传输。
 
+### 在 Linux 上使用 AMD GPU
+
+原生 Session 可以加载 AMD GPU 插件，并在严格设备模式下执行受支持的图，不回退到 CPU。
+在 `gfx942` 上，可以另行启用针对带掩码的 Flash Attention 的 HIP Graph 路径。它要求
+掩码转换和使用 FP16 KV 缓存的注意力能交给同一个封闭分区，不支持该分区时直接报错。
+
+每次执行该分区时，掩码转换和注意力由同一张 HIP Graph 提交，完成后才返回。它不在调用
+之间复用图，也不捕获整个模型；普通 ROCm 设备选择的默认行为不变。参见
+[AMD GPU 插件加载和 HIP Graph 配置](../../docs/architecture/EP_PLUGIN_ABI.md#runtime-discovery-for-the-amd-gpu-plugin)。
+
 ### 在 Apple Silicon 上使用 ANE
 
 ANE 是独立于 Drift Metal 的设备后端，需要显式启用。ANE 插件接收静态形状的
