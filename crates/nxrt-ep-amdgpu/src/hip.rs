@@ -69,6 +69,10 @@ struct ReplayRecording {
 unsafe impl Send for InvocationGraph {}
 
 impl InvocationGraph {
+    pub(crate) fn is_retained(&self) -> bool {
+        self.replay.is_some()
+    }
+
     fn new(
         kernel: &Arc<HipKernel>,
         graph_api: GraphApi,
@@ -768,13 +772,28 @@ impl HipKernel {
         threads: u32,
         args: &mut [Handle],
     ) -> Result<()> {
+        unsafe { self.record_graph_node_with_shared(invocation, stage, blocks, threads, 0, args) }
+    }
+
+    /// # Safety
+    /// The argument ABI and dynamic shared memory must match the function.
+    /// The invocation must retain all backing through completion or quarantine.
+    pub(crate) unsafe fn record_graph_node_with_shared(
+        self: &Arc<Self>,
+        invocation: &mut InvocationGraph,
+        stage: &str,
+        blocks: u32,
+        threads: u32,
+        shared_bytes: u32,
+        args: &mut [Handle],
+    ) -> Result<()> {
         let params = GraphKernelParams {
             block_dim: [threads, 1, 1],
             extra: ptr::null_mut(),
             function: self.function.as_ptr(),
             grid_dim: [blocks, 1, 1],
             args: args.as_mut_ptr(),
-            shared_bytes: 0,
+            shared_bytes,
         };
         unsafe { invocation.add(self, &params, stage) }
     }

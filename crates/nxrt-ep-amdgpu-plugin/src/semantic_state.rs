@@ -81,6 +81,14 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 scratch_specs.push(spec);
                 continue;
             }
+            if nxrt_ep_amdgpu::is_retained_rms_norm(entry.kernel.as_ref()) {
+                let Some(spec) = compiled.replay_shape_preserving_scratch(index, &scratch_specs)
+                else {
+                    return 0;
+                };
+                scratch_specs.push(spec);
+                continue;
+            }
             let Some(ports) = nxrt_ep_amdgpu::retained_flash_state_pairs(entry.kernel.as_ref())
             else {
                 return 0;

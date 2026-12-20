@@ -587,6 +587,37 @@ impl ExportedComputeInfo {
         }
     }
 
+    /// Inherit only shape geometry from a previously certified scratch slot.
+    /// The provider must have proved exact shape preservation for this entry.
+    #[doc(hidden)]
+    pub fn replay_shape_preserving_scratch(
+        &self,
+        entry: usize,
+        prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
+    ) -> Option<nxrt_ep_api::device_recording::ReplayScratchSpec> {
+        let routing = self.routing.as_ref()?;
+        let (
+            [NodeInputSource::Buffer(input), NodeInputSource::Weight(_)],
+            [NodeOutputSink::Buffer(slot)],
+            [dtype],
+        ) = (
+            routing.input_sources.get(entry)?.as_slice(),
+            routing.output_sinks.get(entry)?.as_slice(),
+            self.entries.get(entry)?.output_dtypes.as_slice(),
+        )
+        else {
+            return None;
+        };
+        let source = prior.get(*input)?;
+        if source.slot != *input || *slot != prior.len() || source.onnx_dtype != dtype.to_onnx() {
+            return None;
+        }
+        Some(nxrt_ep_api::device_recording::ReplayScratchSpec {
+            slot: *slot,
+            ..*source
+        })
+    }
+
     /// Resolve this kernel's required sealed index to the original boundary.
     /// Packed rows also require the exact Compile-owned immutable weight slot.
     #[doc(hidden)]
