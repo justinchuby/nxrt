@@ -13279,16 +13279,16 @@ impl SymbolicGraph {
 // executable for every KV length encountered during a long decode.
 const MAX_CACHED_DECODE_SHAPES: usize = 4;
 const MAX_CACHED_PREFILL_SHAPES: usize = 16;
-// Per symbolic graph, limit inactive prefill executables by the estimated
-// bytes of their private channel-packed constants as well as shape count.
+// Per symbolic graph, bound inactive prefill and alternate append profiles
+// by estimated private packed constants and retained padded KV scratch.
 // Scratch and driver allocations are opaque, so this is not an RSS limit.
-const MAX_CACHED_PREFILL_REPACK_BYTES: usize = 2 << 30;
+const MAX_INACTIVE_PROFILE_BYTES: usize = 2 << 30;
 
 fn prefill_suffix_to_keep(
     incoming: usize,
     newest_first: impl Iterator<Item = usize>,
 ) -> Option<usize> {
-    let mut remaining = MAX_CACHED_PREFILL_REPACK_BYTES.checked_sub(incoming)?;
+    let mut remaining = MAX_INACTIVE_PROFILE_BYTES.checked_sub(incoming)?;
     Some(
         newest_first
             .take(MAX_CACHED_PREFILL_SHAPES - 1)
@@ -13303,6 +13303,7 @@ fn prefill_suffix_to_keep(
 #[derive(Default)]
 struct Specializations {
     bucket: Option<append::Bucket>,
+    alternate: Option<append::Bucket>,
     current: Option<Specialization>,
     prefill: Vec<Specialization>,
     decode: Vec<Specialization>,
@@ -13356,6 +13357,27 @@ impl Specializations {
             .clone())
     }
 
+    fn fits_alternate(&self, bucket: &append::Bucket) -> bool {
+        self.prefill
+            .iter()
+            .fold(bucket.retained_bytes(), |bytes, profile| {
+                bytes.saturating_add(profile.kernel.repack_bytes)
+            })
+            <= MAX_INACTIVE_PROFILE_BYTES
+    }
+
+    fn activate_bucket(&mut self, mut next: append::Bucket) -> Result<()> {
+        if let Some(previous) = &mut self.bucket {
+            next.kernel.take_resident_constants(&mut previous.kernel)?;
+            previous.kernel.release_staging()?;
+        }
+        self.alternate = self
+            .bucket
+            .replace(next)
+            .filter(|old| self.fits_alternate(old));
+        Ok(())
+    }
+
     // Only the active profile keeps staging. A bucket can remain compiled
     // while a prefill uses its weights, and reclaim them on the next token.
     fn run_bucket(
@@ -13394,18 +13416,7 @@ impl Specializations {
     }
 
     fn park(&mut self, mut profile: Specialization) -> Result<()> {
-        // Retain only the compiled geometry. Drop unmatched ports and
-        // invalidate their contents together before this profile can return.
-        let exec = profile
-            .kernel
-            .execution
-            .get_mut()
-            .map_err(|_| invalid("whole graph execution lock is poisoned"))?;
-        exec.inputs.iter_mut().for_each(|slot| *slot = None);
-        exec.outputs.iter_mut().for_each(|slot| *slot = None);
-        exec.resident.fill(false);
-        exec.recurrent.clear();
-        exec.mappings.clear();
+        profile.kernel.release_staging()?;
         self.retain(profile);
         Ok(())
     }
@@ -13420,6 +13431,13 @@ impl Specializations {
             };
             self.prefill.drain(..self.prefill.len() - keep);
             self.prefill.push(profile);
+            if self
+                .alternate
+                .as_ref()
+                .is_some_and(|b| !self.fits_alternate(b))
+            {
+                self.alternate = None;
+            }
             return;
         };
         if self.decode.len() < MAX_CACHED_DECODE_SHAPES {
@@ -13584,11 +13602,11 @@ impl Kernel for SymbolicGraph {
             .specializations
             .lock()
             .map_err(|_| invalid("whole graph specialization lock is poisoned"))?;
-        if let Some(b) = &cache.bucket
-            && let Some(p) = b.matches(inputs)
-        {
-            self.bindings(inputs)?;
-            return Ok(Some(b.shapes(p)));
+        for bucket in cache.bucket.iter().chain(&cache.alternate) {
+            if let Some(past) = bucket.matches(inputs) {
+                self.bindings(inputs)?;
+                return Ok(Some(bucket.shapes(past)));
+            }
         }
         let matches_profile = |profile: &Specialization| {
             inputs.len() == profile.kernel.input_shapes.len()
@@ -13725,6 +13743,16 @@ impl Kernel for SymbolicGraph {
                 self.bindings(&md)?;
                 return cache.run_bucket(inputs, outputs, p);
             }
+            if let Some(past) = cache
+                .alternate
+                .as_ref()
+                .and_then(|other| other.matches(&md))
+            {
+                self.bindings(&md)?;
+                let alternate = cache.alternate.take().expect("matched alternate bucket");
+                cache.activate_bucket(alternate)?;
+                return cache.run_bucket(inputs, outputs, past);
+            }
         }
         if let Some(current) = cache.current.as_ref()
             && current.matches(inputs.iter().map(|input| input.shape), &aliased_outputs)
@@ -13772,12 +13800,9 @@ impl Kernel for SymbolicGraph {
             let decode_past = single_query_past(&graph);
             if let Some(p) = decode_past
                 && p > 0
-                && let Some(mut b) = append::Bucket::build(self, &graph, p, &cache)?
+                && let Some(b) = append::Bucket::build(self, &graph, p, &cache)?
             {
-                if let Some(previous) = &mut cache.bucket {
-                    b.kernel.take_resident_constants(&mut previous.kernel)?;
-                }
-                cache.bucket = Some(b);
+                cache.activate_bucket(b)?;
                 return cache.run_bucket(inputs, outputs, p);
             }
             if let Some(new_past) = decode_past
@@ -14353,6 +14378,22 @@ fn direct_weight_layout([batch, height, width, channels]: [i32; 4]) -> bool {
 }
 
 impl GraphKernel {
+    // Only the active profile may own staging or imported mappings. An
+    // append bucket keeps its bounded scratch, overwritten from the supplied
+    // past (including clearing the masked tail) on every invocation.
+    fn release_staging(&mut self) -> Result<()> {
+        let exec = self
+            .execution
+            .get_mut()
+            .map_err(|_| invalid("whole graph execution lock is poisoned"))?;
+        exec.inputs.iter_mut().for_each(|slot| *slot = None);
+        exec.outputs.iter_mut().for_each(|slot| *slot = None);
+        exec.resident.fill(false);
+        exec.recurrent.clear();
+        exec.mappings.clear();
+        Ok(())
+    }
+
     fn set_profile_constants(&mut self, constants: &[bool]) -> Result<()> {
         self.set_constant_inputs(constants);
         let exec = self
@@ -14898,7 +14939,7 @@ impl Kernel for GraphKernel {
 #[cfg(test)]
 #[test]
 fn prefill_cache_bounds_repacked_weights_and_preserves_recent_shapes() {
-    let limit = MAX_CACHED_PREFILL_REPACK_BYTES;
+    let limit = MAX_INACTIVE_PROFILE_BYTES;
     assert_eq!(prefill_suffix_to_keep(limit + 1, [].into_iter()), None);
     assert_eq!(prefill_suffix_to_keep(limit, [1].into_iter()), Some(0));
     assert_eq!(
