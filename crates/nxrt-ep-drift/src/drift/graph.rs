@@ -33,6 +33,7 @@ use super::{
     row_binding::{RowBinding, RowIndexCompiler},
 };
 
+mod affine_projection;
 mod append;
 mod flat_swiglu;
 mod half_attention;
@@ -882,9 +883,10 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
     if all_outputs_statically_empty(graph) {
         return "all output tensors are empty; use standalone shape-checked dispatch".into();
     }
+    let affine = affine_projection::Plan::find(graph);
     let mut bad = Vec::new();
     for &id in graph.inputs().iter().chain(graph.outputs()) {
-        if !admits_source_port(graph, id) {
+        if !admits_source_port(graph, id) && !affine.accepts_words(graph, id) {
             let v = graph.value(id);
             bad.push(format!(
                 "port {:?} {:?} {:?}",
@@ -896,7 +898,9 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
     }
     let grouped_matcher = OnceCell::new();
     for node in graph.nodes().values() {
-        if !admits_source_node(graph, node, &grouped_matcher, &|| true) {
+        if !affine.skip.contains(&node.id())
+            && !admits_source_node(graph, node, &grouped_matcher, &|| true)
+        {
             bad.push(format!(
                 "node({}::{} v{} name={} ports={:?})",
                 node.domain(),
@@ -1059,19 +1063,22 @@ pub(crate) fn admits_source_on_backend(
     graph: &Graph,
     supports_whole_graph: impl Fn() -> bool,
 ) -> bool {
+    if graph.validate().is_err() {
+        return false;
+    }
+    let affine = affine_projection::Plan::find(graph);
     let grouped_matcher = OnceCell::new();
-    graph.validate().is_ok()
-        && !all_outputs_statically_empty(graph)
+    !all_outputs_statically_empty(graph)
         && !has_unspecialized_model_function_call(graph)
         && graph
             .inputs()
             .iter()
             .chain(graph.outputs())
-            .all(|&id| admits_source_port(graph, id))
-        && graph
-            .nodes()
-            .values()
-            .all(|node| admits_source_node(graph, node, &grouped_matcher, &supports_whole_graph))
+            .all(|&id| admits_source_port(graph, id) || affine.accepts_words(graph, id))
+        && graph.nodes().values().all(|node| {
+            affine.skip.contains(&node.id())
+                || admits_source_node(graph, node, &grouped_matcher, &supports_whole_graph)
+        })
 }
 
 fn graph_timer() -> Option<std::time::Instant> {
@@ -5408,8 +5415,18 @@ fn compile_graph(
         }
     }
     let mut rotary_views = BTreeSet::new();
+    let affine = affine_projection::Plan::find(graph);
     for id in order {
+        if affine.skip.contains(&id) {
+            continue;
+        }
         let node = graph.node(id);
+        if let Some(&plan) = affine.products.get(&id) {
+            let value =
+                affine_projection::emit(graph, node, plan, &mut builder, &mut values, subgroup)?;
+            values.insert(plan.output, value);
+            continue;
+        }
         if fused_visibility_bound
             && !skipped_views.contains(&id)
             && is_drift_op(node, super::visibility::OP)
@@ -8140,6 +8157,12 @@ pub(super) fn tensor(graph: &Graph, id: ValueId) -> Result<Tensor> {
                         "FP8 value {id:?} requires 4-byte word-aligned GPU storage"
                     ))
                 })?;
+            Tensor::new(words, Scalar::I32)
+        }
+        DataType::Uint32 if cfg!(target_endian = "little") => {
+            let words = nxrt_ir::checked_numel(&shape)
+                .and_then(|n| crate::bhwc(&[n]))
+                .ok_or_else(|| invalid(format!("UINT32 value {id:?} exceeds GPU word capacity")))?;
             Tensor::new(words, Scalar::I32)
         }
         DataType::Uint8
@@ -13681,6 +13704,7 @@ fn mapped_weight_slots(graph: &Graph) -> Vec<usize> {
                 || matches!(
                     graph.value(id).dtype(),
                     DataType::Uint8
+                        | DataType::Uint32
                         | DataType::BFloat16
                         | DataType::Float16
                         | DataType::Float8E4M3FN
