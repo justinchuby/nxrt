@@ -153,8 +153,10 @@ def historical_setting(name: str, path: Path, in_code: dict[str, set[str]]) -> b
     if name in {"NXRT_EXEC_PHASE_PROFILE", "ONNX_GENAI_PROFILE_OPS",
                 "ONNX_GENAI_PROFILE_CUDA_DECODE_STEPS", "ONNX_GENAI_CPU_DECODE_WORKER_PROFILE"}:
         return "NXRT_PROFILE" in in_code
-    if name == "ONNX_GENAI_DOWN_COLS":
-        return True  # The recorded CUDA grid sweep predates automatic column selection.
+    # Historical CUDA sweeps recorded explicit launch and fusion overrides.
+    if name in {"ONNX_GENAI_DOWN_COLS", "ONNX_GENAI_CUDA_DISABLE_RMSNORM_FUSION",
+                "ONNX_GENAI_DECODE_GEMV_LOOP_MAX_M", "ONNX_GENAI_RMSNORM_MIN_HIDDEN"}:
+        return True
     if not name.startswith("ONNX_GENAI_"):
         return False
     return name in RETIRED_CPU_CONTROLS or "NXRT_" + name.removeprefix("ONNX_GENAI_") in in_code

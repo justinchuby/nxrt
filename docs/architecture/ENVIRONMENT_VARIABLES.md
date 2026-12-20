@@ -9,8 +9,8 @@ An earlier revision may have used a control that has since been removed.
 
 ## Namespace audit
 
-After profiling and CUDA cleanup, the registry covers 174 distinct runtime
-settings and 29 CUDA experiments. Eleven names have multiple package owners. The registry
+After profiling and CUDA cleanup, the registry covers 171 distinct runtime
+settings and 17 CUDA experiments. Eleven names have multiple package owners. The registry
 counts each owner separately and excludes test fixtures and benchmark drivers.
 Its `legacy` section freezes existing readers, including ones still in use.
 New settings go in `registered` with an owner, purpose and default.
@@ -19,7 +19,7 @@ New settings go in `registered` with an owner, purpose and default.
 | --- | --- | --- |
 | Keep one spelling | `NXRT_PLUGIN_PARTIAL_GPU_CLAIM` | The former `PLUGIN_CLAIM_MS_DOMAIN` alias enabled exactly the same mixed GPU/CPU partition policy. The gate stays off by default. |
 | Share one value | `NXRT_ORT_LIB_DIR`, `NXRT_REQUIRE_CUDA` | Reference runtime discovery and the testkit use the same directory. The CUDA canary and runtime now accept the same truthy values. |
-| Drop obsolete controls | CUDA VMM opt-in, decode memo enable, CPU GEBP/GEMV switches, work-stealing tile count and fixed CPU thresholds | The corresponding routes no longer read an override. Old measurement records retain the values they ran with. |
+| Drop obsolete controls | CUDA VMM opt-in, decode memo enable, CPU GEBP/GEMV and ARM64 direct kernel switches, work-stealing tile count and fixed CPU thresholds | The corresponding routes no longer read an override. Old measurement records retain the values they ran with. |
 | Keep separate | `NXRT_CPU_PREFILL_CHUNK_SIZE`, `NXRT_PREFILL_CHUNK_SIZE` | CPU loading and Metal warmup use different chunking policies. |
 | Keep shared | `NXRT_KV_CACHE_DIR`, `NXRT_WEIGHT_OFFLOAD`, `NXRT_QMOE_ROUTE_DUMP` | Multiple consumers need the same cache location, offload policy or routing diagnostics. |
 
@@ -52,17 +52,16 @@ profiling no longer triggers the extra planning pass.
 
 The automatic policies now own accuracy-4 GEMV warp counts, down-projection
 width, attention row threads and split geometry, GQA split counts, FP16 GQA
-warp counts and direct output for single splits. These paths use the same
-decisions as the previous unset configuration.
+warp counts and direct output for single splits. RMSNorm fusion uses the device SM
+count. Dense FP16 decode tries cuBLASLt and falls back to GEMV if planning fails.
+The looped GEMV ceiling and dequantized GEMM floor both remain at eight rows.
 
 The following overrides are confined to tests and `bench-tuning` builds.
 
 * `NXRT_GATEUP_VEC`, `NXRT_GATEUP_OCC` and `NXRT_QMOE_OCC` select projection
   variants for paired kernel checks.
-* `NXRT_GENERAL_SPLITK`, `NXRT_SCALES_F16_ZP_SPLITK` and
-  `NXRT_ZP_SPLITK_PREFETCH` isolate split-K and prefetch variants.
-* `NXRT_DECODE_GEMV_LOOP_MAX_M` and `NXRT_DEQUANT_F16_GEMM_MIN_M` let benchmarks
-  sweep the small-batch GEMV and dequantized GEMM crossover.
+* `NXRT_GENERAL_SPLITK` and `NXRT_ZP_SPLITK_PREFETCH` isolate split-K and
+  prefetch variants.
 
 Keep memory and placement controls separate. For example,
 `NXRT_INTERLEAVE_DEQUANT` can require another resident weight copy and

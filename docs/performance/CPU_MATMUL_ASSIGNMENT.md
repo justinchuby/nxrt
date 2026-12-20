@@ -918,9 +918,8 @@ Not measurable on this host, and therefore **not claimed anywhere**:
   forced-dispatch unit test that runs on every lane, and unrunnable requests are clamped rather than
   faulting (this was a reproducible `SIGILL`). Their *speed* is unverified.
 - **Real ARM64 silicon.** QEMU gives correctness only, never performance. The aarch64 policy
-  branches are exercised on the CI ARM64 lanes for correctness and by
-  `ONNX_GENAI_CPU_ARM64_INT4_DIRECT=0`, which reproduces the macOS/iOS dispatch policy on Linux
-  aarch64.
+  branches are exercised on the CI ARM64 lanes for correctness. macOS and iOS
+  use the fallback path. Other ARM64 targets use KAI for eligible dot products.
 - **Cold / first-call cost.** Every ratio above is steady state with weights prepacked. Packing is
   measured separately and is never folded into a steady-state number.
 

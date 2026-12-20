@@ -325,10 +325,8 @@ const GEMM_F16_TILE: usize = 16;
 /// M=2..16. So `M x 2.55 ms < 28.6 ms` holds up to `M ~ 11`. The default is set
 /// conservatively below that measured crossover; the ratio is a kernel-efficiency
 /// property (both paths are weight-bandwidth bound on the same weights) so it is
-/// approximately model-independent, but it IS hardware-dependent — retune per
-/// #1261 via `NXRT_DECODE_GEMV_LOOP_MAX_M` rather than trusting this number
-/// on a different GPU.
-const DECODE_GEMV_LOOP_MAX_M_DEFAULT: usize = 8;
+/// approximately model-independent. The crossover varies by GPU.
+const DECODE_GEMV_LOOP_MAX_M: usize = 8;
 /// The decode GEMVs load activation chunks as `uint4` (8 fp16 values). The base
 /// allocation is aligned, so every per-row sub-view remains 16-byte aligned only
 /// when the row stride `K * sizeof(fp16)` is a multiple of 16 bytes.
@@ -727,20 +725,6 @@ fn marlin_weight_inputs_are_constant(constant_inputs: &[bool], gate_up_swiglu: b
     } else {
         constant_inputs.get(1) == Some(&true)
     }
-}
-
-/// Resolve the looped-decode-GEMV batch bound. Bench builds support the
-/// `NXRT_DECODE_GEMV_LOOP_MAX_M` override (read once per process). Setting
-/// it to `1` disables the loop (all `M>1` go to the tiled GEMM), which is the
-/// byte-identical A/B baseline for measuring the change.
-fn decode_gemv_loop_max_m() -> usize {
-    static CACHE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CACHE.get_or_init(|| {
-        crate::bench_tuning::var("NXRT_DECODE_GEMV_LOOP_MAX_M")
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .filter(|&value| value >= 1)
-            .unwrap_or(DECODE_GEMV_LOOP_MAX_M_DEFAULT)
-    })
 }
 
 const GEMV_F16_SMALL_THREADS: u32 = 64;
@@ -6479,23 +6463,6 @@ fn use_gemv_wide_multicol() -> bool {
     )
 }
 
-/// Whether the block!=32 general_bs split-K wide GEMV should take the multicol x
-/// split-K hybrid entry ([`GEMV_F16_GENERAL_BS_SPLITK_WIDE_MULTICOL_ENTRY`])
-/// instead of the single-column split-K wide entry
-/// ([`GEMV_F16_GENERAL_BS_SPLITK_WIDE_ENTRY`]). Only consulted once the split-K
-/// wide path is already selected (`use_general_splitk && use_gemv_wideload`). The
-/// hybrid register-blocks [`GEMV_F16_WIDE_MULTICOL_NC`] columns/warp to restore
-/// the memory-level parallelism the single-column split-K kernel lacks, while
-/// keeping K_SPLIT grid-fill; it is byte-identical to the single-column split-K
-/// wide entry. Default-on; `NXRT_GEMV_SPLITK_MULTICOL=0` forces the
-/// single-column split-K wide entry for A/B measurement.
-fn use_gemv_splitk_multicol() -> bool {
-    !matches!(
-        crate::bench_tuning::var("NXRT_GEMV_SPLITK_MULTICOL").as_deref(),
-        Some("0") | Some("false") | Some("off")
-    )
-}
-
 /// Grid-fill override for the split-K wide path on GRID-STARVED narrow-N
 /// projections (e.g. a GQA k/v projection: N = kv_heads * head_dim, ~256).
 ///
@@ -6572,19 +6539,13 @@ fn dequant_f16_gemm_enabled() -> bool {
     )
 }
 
-/// Smallest M that takes the dequantize + fp16 cuBLASLt GEMM
-/// (8 rows, tunable via `NXRT_DEQUANT_F16_GEMM_MIN_M` in bench builds).
+/// Smallest M that takes the dequantize + fp16 cuBLASLt GEMM.
 ///
 /// The dequantize pass costs a fixed K*N of bandwidth regardless of M, so it
 /// only pays for itself once the GEMM has enough rows to amortize it. Below the
 /// threshold the existing kernels, which read the weights in their packed form,
 /// stay ahead.
-fn dequant_f16_gemm_min_m() -> usize {
-    crate::bench_tuning::var("NXRT_DEQUANT_F16_GEMM_MIN_M")
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|min_m| *min_m > 1)
-        .unwrap_or(8)
-}
+const DEQUANT_F16_GEMM_MIN_M: usize = 8;
 
 /// Largest dequantized fp16 weight this path will materialize, in bytes
 /// (`NXRT_DEQUANT_F16_GEMM_MAX_SCRATCH`, default 1 GiB).
@@ -6609,7 +6570,7 @@ struct Bf16DirectOut {
     dst: CUdeviceptr,
     /// Elements the caller's output holds. A launch may only accept the offer
     /// if it writes all of them: `run_f16` loops one single-row GEMV per row
-    /// for `1 < m <= decode_gemv_loop_max_m()`, and row 0 of that loop starts
+    /// for `1 < m <= DECODE_GEMV_LOOP_MAX_M`, and row 0 of that loop starts
     /// at the staging pointer, so a pointer match alone would let row 0 claim
     /// the whole output and leave rows 1.. unwritten.
     elements: usize,
@@ -6820,13 +6781,7 @@ fn use_f16_symmetric_splitk(
 /// and was checked end to end: 96 greedy tokens of the 26B model are unchanged.
 ///
 /// Keys only on K, N and the live SM count -- no model constants.
-/// `NXRT_SCALES_F16_ZP_SPLITK=0|1` forces off/on for A/B measurement.
 fn use_scales_f16_zp_splitk_gate(k: usize, n: usize, multiprocessor_count: u32) -> bool {
-    match crate::bench_tuning::var("NXRT_SCALES_F16_ZP_SPLITK").as_deref() {
-        Some("1") | Some("true") | Some("on") => return true,
-        Some("0") | Some("false") | Some("off") => return false,
-        _ => {}
-    }
     let grid_starved = n
         < (multiprocessor_count.max(1) as usize)
             .saturating_mul(F16_SYMMETRIC_SPLITK_TARGET_WARPS_PER_SM);
@@ -6921,23 +6876,6 @@ fn scales_f16_pipeline_enabled() -> bool {
     )
 }
 
-/// Opt-out for the SYMMETRIC (no zero-point) int8 decode GEMV split-K grid-fill.
-/// The asymmetric int8 GEMV already routes grid-starved shapes to the split-K
-/// entry; the symmetric path was historically pinned to its single-warp kernel
-/// purely to stay BYTE-IDENTICAL (split-K reassociates the per-column fp32
-/// partial sums). Now that decode correctness is validated on the GREEDY
-/// TOKEN-ID lock (not a byte-exact lock) — and fp32 accumulation is preserved,
-/// so the reassociation is a ULP-level shift that leaves the argmax stable, the
-/// same trade already shipped for the symmetric int4 split-K
-/// ([`use_f16_symmetric_splitk`]) — the symmetric int8 path may take the same
-/// grid-fill split-K on the grid-starved projections. Default-on; set
-/// `NXRT_CUDA_DISABLE_INT8_SYMMETRIC_SPLITK=1` (or `true`/`on`) to force
-/// the byte-identical single-warp entry for A/B measurement or de-risking.
-fn int8_symmetric_splitk_enabled() -> bool {
-    !crate::bench_tuning::var_os("NXRT_CUDA_DISABLE_INT8_SYMMETRIC_SPLITK")
-        .is_some_and(|value| value != "0" && !value.is_empty())
-}
-
 /// Whether a single-warp block-32 scales-fp16 int4 GEMV launch is WELL-OCCUPIED
 /// enough that it should take the lower-register plain entry
 /// ([`GEMV_F16_SCALES_F16_ENTRY`]) instead of the prefetch-pipelined entry
@@ -6951,18 +6889,12 @@ fn int8_symmetric_splitk_enabled() -> bool {
 /// loss and the plain entry wins. Keys only on `N`, the launch width and the
 /// live SM count (no per-model magic); returns a launch-time constant stable
 /// across CUDA-graph replays. `NXRT_GEMV_PIPELINE=0` still forces the
-/// plain entry everywhere for A/B; `NXRT_GEMV_PIPE_WELLOCC=0` forces the
-/// pipe entry even on well-occupied launches (restores the pre-gate behavior).
+/// plain entry everywhere for A/B.
 fn scales_f16_pipe_well_occupied(
     n: usize,
     columns_per_block: usize,
     multiprocessor_count: u32,
 ) -> bool {
-    match crate::bench_tuning::var("NXRT_GEMV_PIPE_WELLOCC").as_deref() {
-        Some("0") | Some("false") | Some("off") => return false,
-        Some("1") | Some("true") | Some("on") => return true,
-        _ => {}
-    }
     let ctas = n.div_ceil(columns_per_block.max(1));
     let threshold = (multiprocessor_count.max(1) as usize)
         .saturating_mul(GEMV_F16_PIPE_WELL_OCCUPIED_CTAS_PER_SM);
@@ -7881,7 +7813,7 @@ impl MatMulNBitsKernel {
             self.gate_up_swiglu,
             self.rmsnorm_prologue,
             self.decomposed_silu,
-            decode_gemv_loop_max_m(),
+            DECODE_GEMV_LOOP_MAX_M,
         ) {
             return false;
         }
@@ -7891,7 +7823,7 @@ impl MatMulNBitsKernel {
         // launch — after the dequantize has already run — and silently fall back.
         m > 1
             && dequant_f16_gemm_enabled()
-            && m >= dequant_f16_gemm_min_m()
+            && m >= DEQUANT_F16_GEMM_MIN_M
             && self.k.saturating_mul(self.n).saturating_mul(2)
                 <= dequant_f16_gemm_max_scratch_bytes()
     }
@@ -7930,7 +7862,7 @@ impl MatMulNBitsKernel {
                 self.gate_up_swiglu,
                 self.rmsnorm_prologue,
                 self.decomposed_silu,
-                decode_gemv_loop_max_m(),
+                DECODE_GEMV_LOOP_MAX_M,
             );
         if !reachable {
             return accelerator_regions(0, 0, 0, 1, false);
@@ -7979,7 +7911,7 @@ impl MatMulNBitsKernel {
             decomposed_silu: self.decomposed_silu,
         }
         .regions(
-            decode_gemv_loop_max_m(),
+            DECODE_GEMV_LOOP_MAX_M,
             usize::try_from(blas.capacity.minimum())
                 .map_err(|_| error("BLAS workspace exceeds usize; reduce prefill dimensions"))?,
         )?;
@@ -8049,7 +7981,7 @@ impl MatMulNBitsKernel {
                 self.gate_up_swiglu,
                 self.rmsnorm_prologue,
                 self.decomposed_silu,
-                decode_gemv_loop_max_m(),
+                DECODE_GEMV_LOOP_MAX_M,
             )
         {
             return Ok(MatMulNBitsWorkspaceParts::EMPTY);
@@ -8494,7 +8426,7 @@ impl MatMulNBitsKernel {
                 self.gate_up_swiglu,
                 self.rmsnorm_prologue,
                 self.decomposed_silu,
-                decode_gemv_loop_max_m(),
+                DECODE_GEMV_LOOP_MAX_M,
             ) {
                 nxrt_ep_api::record_kernel_variant!(
                     "gemv_f16_batched_loop",
@@ -8582,7 +8514,7 @@ impl MatMulNBitsKernel {
             // Ineligibility and launch errors fall through to Marlin and then
             // the tiled GEMM (Rule 11 fallback contract).
             if dequant_f16_gemm_enabled()
-                && m >= dequant_f16_gemm_min_m()
+                && m >= DEQUANT_F16_GEMM_MIN_M
                 && !self.gate_up_swiglu
                 && !self.decomposed_silu
                 && !self.rmsnorm_prologue
@@ -9488,23 +9420,18 @@ impl MatMulNBitsKernel {
         // already-occupied wide projections keep the byte-identical single-warp
         // entry and small consumer GPUs are unaffected. The symmetric split-K
         // reassociates the per-column fp32 partials (near-equal, not
-        // byte-identical) — greedy-token-stable under fp32 accumulation — and is
-        // opt-out via `int8_symmetric_splitk_enabled`.
+        // byte-identical).
         let large_path_eligible = self.k.is_multiple_of(256)
             && !(self.n <= GEMV_F16_SMALL_N_MAX && self.k <= GEMV_F16_SMALL_N_MAX);
         let capabilities = self.runtime.capabilities();
         let use_splitk = large_path_eligible
-            && if zero_points.is_some() {
-                true
-            } else {
-                int8_symmetric_splitk_enabled()
-                    && use_f16_symmetric_splitk(
-                        self.k,
-                        self.n,
-                        capabilities.multiprocessor_count(),
-                        capabilities.max_threads_per_block(),
-                    )
-            };
+            && (zero_points.is_some()
+                || use_f16_symmetric_splitk(
+                    self.k,
+                    self.n,
+                    capabilities.multiprocessor_count(),
+                    capabilities.max_threads_per_block(),
+                ));
         let entry = if use_splitk {
             GEMV_INT8_F16_SPLITK_ENTRY
         } else {
@@ -9851,7 +9778,7 @@ impl MatMulNBitsKernel {
                 self.gate_up_swiglu,
                 self.rmsnorm_prologue,
                 self.decomposed_silu,
-                decode_gemv_loop_max_m(),
+                DECODE_GEMV_LOOP_MAX_M,
             ) && let Some(gamma) = gamma
             {
                 nxrt_ep_api::record_kernel_variant!(
@@ -9910,7 +9837,7 @@ impl MatMulNBitsKernel {
             // unfused M>1 site: Marlin re-reads its whole A panel from global
             // memory per warp on these shapes. These are the widest projections
             // in the decoder, so leaving them behind would cap the win.
-            if dequant_f16_gemm_enabled() && m >= dequant_f16_gemm_min_m() {
+            if dequant_f16_gemm_enabled() && m >= DEQUANT_F16_GEMM_MIN_M {
                 match self.try_dequant_f16_gate_up_prefill(
                     &inputs[0],
                     &inputs[1],
@@ -10590,12 +10517,10 @@ impl MatMulNBitsKernel {
                     // (grid-starved) projection. For those, fall back to the
                     // byte-identical single-column split-K wide entry, whose 4x
                     // larger grid fills the otherwise-idle SMs.
-                    if use_gemv_splitk_multicol()
-                        && !splitk_smalln_prefers_single_column(
-                            self.n,
-                            self.runtime.capabilities().multiprocessor_count(),
-                        )
-                    {
+                    if !splitk_smalln_prefers_single_column(
+                        self.n,
+                        self.runtime.capabilities().multiprocessor_count(),
+                    ) {
                         GEMV_F16_GENERAL_BS_SPLITK_WIDE_MULTICOL_ENTRY
                     } else {
                         GEMV_F16_GENERAL_BS_SPLITK_WIDE_ENTRY
@@ -17041,13 +16966,6 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
         assert!(!use_f16_symmetric_splitk(256, 512, mp, max_threads));
         // Device-derived, not a fixed N: the same width flips with the SM count.
         assert!(use_f16_symmetric_splitk(1024, 3584, 256, max_threads));
-
-        // The opt-out flag is default-on (enabled) when unset.
-        // (Env-driven; asserted here only for the unset default to avoid racing
-        // other tests that may set process-wide env.)
-        if std::env::var_os("NXRT_CUDA_DISABLE_INT8_SYMMETRIC_SPLITK").is_none() {
-            assert!(int8_symmetric_splitk_enabled());
-        }
     }
 
     #[test]
@@ -17270,7 +17188,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
     }
 
     /// Multi-request batch decode byte-identity guard for the looped fp16 decode
-    /// GEMV (limiter B fix). For `1 < m <= decode_gemv_loop_max_m()`, `run_f16`
+    /// GEMV (limiter B fix). For `1 < m <= DECODE_GEMV_LOOP_MAX_M`, `run_f16`
     /// runs the specialized single-row decode GEMV once per row instead of the
     /// portable tiled prefill GEMM. Because each row is dispatched through the
     /// *identical* `dispatch_f16_decode_gemv_row` path the M==1 decode step uses,
@@ -17504,7 +17422,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
     /// Multi-request batch decode byte-identity guard for the **fused gate/up
     /// SwiGLU with an RMS-norm prologue** — the node whose small-batch decode is
     /// routed through the per-row capture-safe loop by this fix. For
-    /// `1 < m <= decode_gemv_loop_max_m()` and a present gamma, the production
+    /// `1 < m <= DECODE_GEMV_LOOP_MAX_M` and a present gamma, the production
     /// path (`run_f16_gate_up_swiglu`) dispatches `launch_gate_up_swiglu_rmsnorm`
     /// once per row over a 1×K sub-view, which is the *identical* kernel an M==1
     /// rmsnorm decode step runs. Therefore row `r` of the batched output must be
@@ -20761,16 +20679,16 @@ extern "C" __global__ void ref_silu_mul_f16(
             // fused gate/up-SwiGLU with an RMS-norm prologue reached
             // `launch_gate_up_swiglu_rmsnorm_prefill`, which normalizes into
             // freshly `alloc_raw`'d scratch and so cannot be graph-recorded.
-            // The small-M loop now dispatches `1 < m <= decode_gemv_loop_max_m()`
+            // The small-M loop now dispatches `1 < m <= DECODE_GEMV_LOOP_MAX_M`
             // as per-row capture-safe M==1 fused kernels (each byte-identical
             // to M==1), making those M genuinely capture-safe; only
-            // `m > decode_gemv_loop_max_m()` still reaches the scratch prefill
+            // `m > DECODE_GEMV_LOOP_MAX_M` still reaches the scratch prefill
             // path. Narrowed to exactly that range, not deleted.
             assert_eq!(
                 fused_swiglu.last_call_capture_safe.load(Ordering::Relaxed),
-                (1..=decode_gemv_loop_max_m()).contains(&m),
+                (1..=DECODE_GEMV_LOOP_MAX_M).contains(&m),
                 "capture-safe iff the decode-GEMV routing is per-row M==1 \
-                 launches: M==1 or small-batch M<=decode_gemv_loop_max_m(); \
+                 launches: M==1 or small-batch M<=DECODE_GEMV_LOOP_MAX_M; \
                  M>window still reaches the uncapturable prefill GEMM"
             );
             runtime.synchronize().unwrap();
@@ -21985,7 +21903,7 @@ extern "C" __global__ void ref_silu_mul_f16(
     }
 
     /// Regression guard for the small-batch loop. For
-    /// `1 < m <= decode_gemv_loop_max_m()`, `run_f16` launches one single-row
+    /// `1 < m <= DECODE_GEMV_LOOP_MAX_M`, `run_f16` launches one single-row
     /// GEMV per row, and row 0 starts exactly at the staging pointer. An offer
     /// keyed on the pointer alone therefore let row 0 claim the whole bf16
     /// output, wrote only row 0's columns, and skipped the narrowing cast --
@@ -22004,13 +21922,6 @@ extern "C" __global__ void ref_silu_mul_f16(
             );
             return;
         };
-        // The loop this guards only exists when more than one row routes to the
-        // per-row GEMV; with the loop disabled there is nothing to decline.
-        if decode_gemv_loop_max_m() < 2 {
-            eprintln!("skipping MatMulNBits bf16 small-batch direct-store test: row loop disabled");
-            return;
-        }
-
         let m = 2usize;
         let k = 2048usize;
         let n = 2048usize;
