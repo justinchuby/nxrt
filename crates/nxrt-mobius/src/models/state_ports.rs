@@ -33,6 +33,11 @@ pub(crate) enum PortMode {
         name: &'static str,
         max: usize,
     },
+    /// Sliding attention replaces a bounded window but still owns K/V roles.
+    LocalKv {
+        max: usize,
+        role: StatePortRole,
+    },
     Append {
         max: usize,
         role: StatePortRole,
@@ -54,6 +59,9 @@ pub(crate) fn port(
     let (variable, seed, append, kind) = match mode {
         PortMode::Fixed(seed) => (None, seed, false, None),
         PortMode::Bounded { axis, name, max } => (Some((axis, name, max)), 0, false, None),
+        PortMode::LocalKv { max, role } => {
+            (Some((2, "local_past_tokens", max)), 0, false, Some(role))
+        }
         PortMode::Append { max, role } => (Some((2, "past_tokens", max)), 0, true, Some(role)),
     };
     let input = if append {

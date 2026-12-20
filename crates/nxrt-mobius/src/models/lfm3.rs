@@ -287,14 +287,13 @@ impl Lfm3 {
                 Mixer::Attention(m) => {
                     let shape = [1, m.kv_heads as i64, 0, m.head_width as i64];
                     let mode = |role| match &m.window {
-                        Some(window) => PortMode::Bounded {
-                            axis: 2,
-                            name: "local_past_tokens",
+                        Some(window) => PortMode::LocalKv {
+                            role,
                             max: window.width().min(context),
                         },
                         None => PortMode::Append { max: context, role },
                     };
-                    let (key, mut k) = port(
+                    let (key, k) = port(
                         &mut graph,
                         i,
                         "key",
@@ -302,7 +301,7 @@ impl Lfm3 {
                         DataType::Float32,
                         mode(StatePortRole::Key),
                     )?;
-                    let (value, mut v) = port(
+                    let (value, v) = port(
                         &mut graph,
                         i,
                         "value",
@@ -310,8 +309,6 @@ impl Lfm3 {
                         DataType::Float32,
                         mode(StatePortRole::Value),
                     )?;
-                    k.role = Some(StatePortRole::Key);
-                    v.role = Some(StatePortRole::Value);
                     (
                         BoundMixer::Attention(m, KvValues { key, value }),
                         group(format!("lfm3.{i}.kv"), vec![k, v], m.window.is_none()),

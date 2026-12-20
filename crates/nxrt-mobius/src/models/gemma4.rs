@@ -287,9 +287,8 @@ impl Gemma4 {
                     ];
                     let use_append = fixed_capacity_kv || layer.attn.window.is_none();
                     let mode = |role| match (&layer.attn.window, use_append) {
-                        (Some(window), false) => PortMode::Bounded {
-                            axis: 2,
-                            name: "local_past_tokens",
+                        (Some(window), false) => PortMode::LocalKv {
+                            role,
                             max: window.width().min(context),
                         },
                         _ => PortMode::Append { max: context, role },
