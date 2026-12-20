@@ -27,6 +27,72 @@ pub(crate) fn packed(width: i32, format: WordFormat, unpack: bool) -> ([i32; 3],
     (grid, header + &code)
 }
 
+/// Read both broadcast operands directly from their original word buffers.
+/// The only rounding boundary is the store to the declared Add result type.
+pub(crate) fn packed_add(
+    shape: &crate::BroadcastShape,
+    format: WordFormat,
+) -> crate::Result<([i32; 3], String)> {
+    let (unpack, pack) = match format {
+        WordFormat::Float16 => (UNPACK_F16, PACK_F16),
+        WordFormat::BFloat16 => (UNPACK_BF16, PACK_BF16),
+        WordFormat::Float8E4M3Fn => {
+            return Err(nxrt_ep_api::EpError::KernelFailed(
+                "packed Add requires FP16 or BF16 storage".into(),
+            ));
+        }
+    };
+    let count = shape.output_bhwc.iter().product::<i32>();
+    let grid = super::builder::word_grid((count as usize).div_ceil(2));
+    let load = |name: &str, dims: [i32; 4]| {
+        let offset = if dims == shape.output_bhwc {
+            "index".to_owned()
+        } else {
+            let mut stride = 1;
+            let mut output_stride = 1;
+            let mut expr = String::from("0");
+            for (&input, output) in dims.iter().zip(shape.output_bhwc).rev() {
+                if input != 1 {
+                    expr.push_str(&format!(
+                        " + ((index / {output_stride}) % {input}) * {stride}"
+                    ));
+                }
+                stride *= input;
+                output_stride *= output;
+            }
+            expr
+        };
+        format!(
+            r#"
+      float {name}_value;
+      {{
+        int i = {offset};
+        int src_word = i / 2;
+        uint raw = ucl::Reinterpret<int, uint>(args.{name}.Read(0, 0, src_word / 4)[src_word % 4]);
+        uint bits = (raw >> ucl::Convert<uint>(16 * (i % 2))) & 0xffffu;
+        {unpack}
+        {name}_value = ucl::Reinterpret<uint, float>(widened);
+      }}
+"#
+        )
+    };
+    let source = crate::packed_codecs::flat_program(
+        grid,
+        &[
+            &PACK.replace("args.src.Channels()", &count.to_string()),
+            &load("left", shape.left),
+            &load("right", shape.right),
+            &PACK_VALUE.replace(
+                "args.src.Read(0, 0, index / 4)[index % 4]",
+                "left_value + right_value",
+            ),
+            pack,
+            PACK_END,
+        ],
+    );
+    Ok((grid, source))
+}
+
 // Produce one packed vector at an already-validated aligned slice. The
 // same integer rounding routine is used by the standalone FP16 Cast.
 pub(crate) fn pack_f16_scatter_slice() -> String {

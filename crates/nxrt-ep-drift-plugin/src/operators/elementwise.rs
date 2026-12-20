@@ -10,7 +10,6 @@ use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, Shape};
 use nxrt_optimizer::RecognitionRule;
 use nxrt_optimizer::recognition::{capture_node, capture_value};
 
-use super::lowering_binary::{ElementwiseOperation, Operation};
 use super::region::builder::{Builder, WordFormat};
 use super::word_buffer::{WordInput, with_word_output};
 use super::{
@@ -477,20 +476,17 @@ impl NarrowAdd {
         geometry: BroadcastShape,
     ) -> Result<Self> {
         let mut builder = Builder::new(&backend.builder_api)?;
-        let left = builder.flat_float_input(geometry.left.iter().product(), Some(format))?;
-        let left = builder.reshape(left, geometry.left)?;
-        let right = builder.flat_float_input(geometry.right.iter().product(), Some(format))?;
-        let right = builder.reshape(right, geometry.right)?;
-        let result = builder.broadcast_binary(
-            Operation::Elementwise(ElementwiseOperation::Add),
-            left,
-            right,
-            geometry.output_bhwc,
+        let words = |dims: [i32; 4]| [1, 1, 1, (dims.iter().product::<i32>() + 1) / 2];
+        let left = builder.word_input(words(geometry.left))?;
+        let right = builder.word_input(words(geometry.right))?;
+        let (grid, code) = region::word_cast_shader::packed_add(&geometry, format)?;
+        let result = builder.named_word_shader(
+            [(c"left", left), (c"right", right)],
+            words(geometry.output_bhwc),
+            Some(grid),
+            &code,
         )?;
-        let count = geometry.output_bhwc.iter().product();
-        let result = builder.reshape(result, [1, 1, 1, count])?;
-        // Store the rounded result at each ONNX Add boundary.
-        let handle = builder.finish_flat_float(result, count, Some(format))?;
+        let handle = builder.finish(&[result])?;
         Ok(Self {
             graph: DeviceGraph {
                 handle,
