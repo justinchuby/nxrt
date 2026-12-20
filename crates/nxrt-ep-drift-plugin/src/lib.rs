@@ -1146,6 +1146,9 @@ impl ExecutionProvider for DriftProvider {
         // Match the authored GGUF and projection topology first. Region
         // lowering can rely on literal ONNX defaults, but Drift still uses
         // physical arity to select kernels. Keep optional ports untouched.
+        if whole_partition_enabled() && self.backend.supports_whole_graph() {
+            passes.push(Box::new(drift::graph::prefix::Fuse));
+        }
         passes.push(Box::new(region_defaults()));
         passes.push(Box::new(region::FuseRegions));
         passes.push(Box::new(elementwise::FuseSigmoidMul));
@@ -1157,7 +1160,8 @@ impl ExecutionProvider for DriftProvider {
             .nodes()
             .values()
             .filter(|node| {
-                region::is_region(node)
+                drift::graph::prefix::body(graph, node).is_some()
+                    || region::is_region(node)
                     || region::is_cast_view(node)
                     || elementwise::claims_sigmoid_mul(node, graph)
                     || elementwise::claims_narrow_add(
@@ -1285,6 +1289,9 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if let Some(body) = drift::graph::prefix::body(request.graph, request.node) {
+            return self.prepare_graph(body, request.execution_resources, request.scope);
+        }
         if is_control_flow(request.node) {
             let compiler = self.graph_compiler.as_ref().ok_or_else(|| {
                 EpError::KernelFailed(format!(

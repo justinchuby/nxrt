@@ -41,6 +41,7 @@ mod half_layout;
 mod half_projection;
 mod half_rms;
 mod math29;
+pub(crate) mod prefix;
 mod snake;
 mod transfer;
 
@@ -241,6 +242,18 @@ fn has_static_int64_param(graph: &Graph, node: &Node, slot: usize) -> bool {
     is_shape_or_const_derived(graph, id, &mut visited)
 }
 
+fn runtime_parameter(graph: &Graph, node: &Node) -> Option<usize> {
+    if !node.is_default_domain() {
+        return None;
+    }
+    let end = match node.op_type.as_str() {
+        "Slice" => node.inputs().len().min(5),
+        "Reshape" | "Expand" | "Tile" | "Pad" | "Split" => 2,
+        _ => return None,
+    };
+    (1..end).find(|&s| !has_static_int64_param(graph, node, s))
+}
+
 /// Non-strict default whole-partition gate: requires GPU compute and rejects
 /// symbolic graphs whose `Slice`/`Reshape`/`Expand`/`Tile`/`Pad` parameters
 /// depend on runtime inputs that whole-graph lowering cannot specialize.
@@ -250,23 +263,8 @@ pub(crate) fn diagnose_default_rejection(graph: &Graph) -> String {
     }
     let mut bad = Vec::new();
     for node in graph.nodes().values() {
-        if !node.is_default_domain() {
-            continue;
-        }
-        match node.op_type.as_str() {
-            "Slice" => {
-                if let Some(s) = (1..node.inputs().len().min(5))
-                    .find(|&s| !has_static_int64_param(graph, node, s))
-                {
-                    bad.push(format!("Slice {} slot {s}", node.name));
-                }
-            }
-            "Reshape" | "Expand" | "Tile" | "Pad" | "Split"
-                if !has_static_int64_param(graph, node, 1) =>
-            {
-                bad.push(format!("{} {} slot 1", node.op_type, node.name));
-            }
-            _ => {}
+        if let Some(slot) = runtime_parameter(graph, node) {
+            bad.push(format!("{} {} slot {slot}", node.op_type, node.name));
         }
         if bad.len() >= 8 {
             break;
@@ -979,27 +977,10 @@ pub(crate) fn admits_default_whole_partition(graph: &Graph) -> bool {
             return false;
         }
     }
-    for node in graph.nodes().values() {
-        if !node.is_default_domain() {
-            continue;
-        }
-        match node.op_type.as_str() {
-            "Slice" => {
-                // starts (1), ends (2), axes (3), steps (4) must be constant/shape-derived.
-                if (1..node.inputs().len().min(5)).any(|s| !has_static_int64_param(graph, node, s))
-                {
-                    return false;
-                }
-            }
-            "Reshape" | "Expand" | "Tile" | "Pad" | "Split"
-                if !has_static_int64_param(graph, node, 1) =>
-            {
-                return false;
-            }
-            _ => {}
-        }
-    }
-    true
+    graph
+        .nodes()
+        .values()
+        .all(|n| runtime_parameter(graph, n).is_none())
 }
 
 pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
@@ -8717,12 +8698,14 @@ fn emit_view(
     let dtype = graph.value(input_id).dtype();
     if dtype != graph.value(output).dtype()
         || !(matches!(dtype, DataType::Float32 | DataType::Bool | DataType::Int64)
+            || (matches!(dtype, DataType::Float16 | DataType::BFloat16)
+                && crate::slice::is_slice(node, opset))
             || (is_flat_packed_float(dtype)
                 && crate::word_layout::WordLayout::for_node(node, opset).is_some()))
     {
         return Err(unsupported(
             node,
-            "view requires matching FP32, BOOL or INT64 storage, or a shape-only packed float layout",
+            "view requires matching FP32, BOOL or INT64 storage, a packed half Slice, or a shape-only packed float layout",
         ));
     }
     if node.op_type == "Pad" {
@@ -8900,6 +8883,16 @@ fn emit_view(
             node,
             "Slice needs a nonempty result matching its declared output",
         ));
+    }
+    if matches!(dtype, DataType::Float16 | DataType::BFloat16) {
+        return half_layout::slice(
+            builder,
+            input,
+            &shape,
+            &expected,
+            &plan,
+            tensor(graph, output)?,
+        );
     }
     let paired = dtype == DataType::Int64;
     let axes = if dtype == DataType::Float32 {
