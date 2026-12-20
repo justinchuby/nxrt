@@ -22,7 +22,6 @@ use nxrt_ep_api::RawDeviceAllocationSiteStats;
 use nxrt_model_io::DataType;
 use nxrt_model_io::Tokenizer;
 use nxrt_model_io::Value;
-use nxrt_ort::available_execution_providers;
 use nxrt_session::InferenceSession;
 use nxrt_tracer::profile;
 
@@ -49,30 +48,6 @@ fn apply_vram_limit_env(config: &mut EngineConfig) -> Result<()> {
 enum ExecutionProvider {
     Cpu,
     Cuda,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum DecodeBackend {
-    Native,
-    Ort,
-}
-
-impl DecodeBackend {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Native => "native",
-            Self::Ort => "ort",
-        }
-    }
-}
-
-impl From<DecodeBackend> for EngineDecodeBackend {
-    fn from(backend: DecodeBackend) -> Self {
-        match backend {
-            DecodeBackend::Native => Self::Native,
-            DecodeBackend::Ort => Self::Ort,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -134,10 +109,6 @@ struct Args {
     decode_skip: usize,
     #[arg(long, value_enum, default_value_t = ExecutionProvider::Cpu)]
     ep: ExecutionProvider,
-    /// Decoder backend used by the engine timing path. ORT requires
-    /// --features bench-native,bench-ort (plus cuda for --ep cuda).
-    #[arg(long, value_enum, default_value_t = DecodeBackend::Native)]
-    backend: DecodeBackend,
     /// Decoder numeric precision. Fp16 is opt-in; model preserves authored precision.
     #[arg(long, value_enum, default_value_t = DecodePrecisionArg::Model)]
     decode_precision: DecodePrecisionArg,
@@ -741,28 +712,6 @@ fn median(values: &mut [f64]) -> f64 {
     values[values.len() / 2]
 }
 
-fn validate_backend(args: &Args) -> Result<()> {
-    #[cfg(not(feature = "bench-ort"))]
-    if matches!(args.backend, DecodeBackend::Ort) {
-        bail!(
-            "ORT backend requires building profile_native with \
-             `--features bench-native,bench-ort,cuda` for CUDA \
-             (omit `,cuda` for CPU)"
-        );
-    }
-
-    if !args.steady && !args.pipeline && args.backend != DecodeBackend::Native {
-        bail!("--backend {} requires --steady", args.backend.as_str());
-    }
-    Ok(())
-}
-
-fn print_backend_label(backend: DecodeBackend) {
-    if backend != DecodeBackend::Native {
-        println!("profile_native: backend={}", backend.as_str());
-    }
-}
-
 fn print_memory_observability(engine: &Engine) {
     let plan = engine.memory_strategy_plan();
     let application = plan.runtime_application();
@@ -1168,34 +1117,6 @@ fn print_vmm_observability(engine: &Engine) {
             stats.unaccounted_committed_bytes
         );
     }
-}
-
-fn configure_ort_provider(args: &Args) -> Result<()> {
-    let requested_provider = match args.ep {
-        ExecutionProvider::Cpu => "cpu",
-        ExecutionProvider::Cuda => "cuda",
-    };
-    // This single-threaded CLI sets provider selection before the process-wide
-    // runtime configuration is first read while constructing ORT sessions.
-    unsafe {
-        std::env::set_var("ONNX_GENAI_EP", requested_provider);
-    }
-    let available_providers =
-        available_execution_providers().context("query linked ONNX Runtime providers")?;
-    println!("ort_available_execution_providers: {available_providers:?}");
-    if matches!(args.ep, ExecutionProvider::Cuda)
-        && !available_providers
-            .iter()
-            .any(|provider| provider.eq_ignore_ascii_case("CUDAExecutionProvider"))
-    {
-        bail!(
-            "--backend {} --ep cuda requested, but the linked ONNX Runtime does not expose \
-             CUDAExecutionProvider (available: {available_providers:?}); put the CUDA-enabled \
-             ONNX Runtime library directory first in LD_LIBRARY_PATH",
-            args.backend.as_str()
-        );
-    }
-    Ok(())
 }
 
 /// Stage 2a (#750): measure weight-streaming amortization of the batch-N
@@ -3081,54 +3002,21 @@ fn run_steady(args: &Args, model_dir: &Path, device: NativeDecodeDevice) -> Resu
     if args.tokens <= args.decode_skip {
         bail!("--tokens must be greater than --decode-skip");
     }
-    print_backend_label(args.backend);
     println!("profile_native: {}", describe_sampling(args));
     println!("profile_native: {}", describe_speculative(args));
-    if matches!(args.backend, DecodeBackend::Ort) {
-        configure_ort_provider(args)?;
-    }
-
-    if !matches!(args.backend, DecodeBackend::Native) {
-        let requested_provider = match args.ep {
-            ExecutionProvider::Cpu => "cpu",
-            ExecutionProvider::Cuda => "cuda",
-        };
-        // This single-threaded CLI sets provider selection before the process-wide
-        // runtime configuration is first read while constructing the ORT session.
-        unsafe {
-            std::env::set_var("ONNX_GENAI_EP", requested_provider);
-        }
-    }
     let mut config = EngineConfig {
-        decode_backend: args.backend.into(),
         decode_precision: args.decode_precision.into(),
         ..EngineConfig::default()
     };
     config.native_device = Some(device);
     apply_vram_limit_env(&mut config)?;
-    let mut engine = Engine::from_dir(model_dir, config).with_context(|| {
-        format!(
-            "load {} engine {}",
-            args.backend.as_str(),
-            model_dir.display()
-        )
-    })?;
+    let mut engine = Engine::from_dir(model_dir, config)
+        .with_context(|| format!("load native engine {}", model_dir.display()))?;
     println!(
-        "profile_native: model={} ep={:?} backend={}",
+        "profile_native: model={} ep={:?} backend=native",
         model_dir.display(),
-        args.ep,
-        args.backend.as_str()
+        args.ep
     );
-    if args.backend != DecodeBackend::Native {
-        println!(
-            "profile_native: resolved_backend={}",
-            match engine.decode_backend() {
-                EngineDecodeBackend::Native => "native",
-                EngineDecodeBackend::Ort => "ort",
-                _ => "other",
-            }
-        );
-    }
     print_memory_observability(&engine);
     if let Some(want) = args.prompt_tokens {
         if PROMPT_IDS.get().is_some() {
@@ -3191,10 +3079,7 @@ fn run_steady(args: &Args, model_dir: &Path, device: NativeDecodeDevice) -> Resu
         }
         if let Some(reference) = &reference_tokens {
             if reference != &result.token_ids {
-                bail!(
-                    "{} decode was not deterministic across measured runs",
-                    args.backend.as_str()
-                );
+                bail!("native decode was not deterministic across measured runs");
             }
         } else {
             reference_tokens = Some(result.token_ids.clone());
@@ -3218,9 +3103,8 @@ fn run_steady(args: &Args, model_dir: &Path, device: NativeDecodeDevice) -> Resu
     }
 
     println!(
-        "steady_median: backend={} prefill={:.3} ms decode={:.3} ms/token throughput={:.2} tok/s \
+        "steady_median: backend=native prefill={:.3} ms decode={:.3} ms/token throughput={:.2} tok/s \
          (runs={} warmups={} decode_skip={})",
-        args.backend.as_str(),
         median(&mut prefills_ms),
         median(&mut decode_ms_per_token),
         median(&mut throughputs),
@@ -3388,13 +3272,7 @@ fn run_pipeline(args: &Args, model_dir: &Path) -> Result<()> {
         args.warmups,
         args.runs
     );
-    print_backend_label(args.backend);
-    if matches!(args.backend, DecodeBackend::Ort) {
-        configure_ort_provider(args)?;
-    }
-
     let mut config = EngineConfig {
-        decode_backend: args.backend.into(),
         decode_precision: args.decode_precision.into(),
         ..EngineConfig::default()
     };
@@ -3646,7 +3524,6 @@ fn main() -> Result<()> {
         args.prompt = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read --prompt-file {}", path.display()))?;
     }
-    validate_backend(&args)?;
     init_prompt_ids(&args)?;
     eprintln!(
         "profile_native: WEIGHT_OFFLOAD_BYTE_AWARE={:?} WEIGHT_OFFLOAD_EVICT_ORDER={:?} \
@@ -4001,22 +3878,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_backend_values_and_preserves_native_default() {
-        let default = Args::try_parse_from(["profile_native", "--synthetic"]).unwrap();
-        assert_eq!(default.backend, DecodeBackend::Native);
-        assert_eq!(default.decode_precision, DecodePrecisionArg::Model);
-
-        for (value, expected) in [
-            ("native", DecodeBackend::Native),
-            ("ort", DecodeBackend::Ort),
-        ] {
-            let args = Args::try_parse_from(["profile_native", "--synthetic", "--backend", value])
-                .unwrap();
-            assert_eq!(args.backend, expected);
-        }
-    }
-
-    #[test]
     fn weight_offload_hit_rate_counts_hits_and_misses() {
         let stats = CudaOffloadSnapshot {
             page_ins: 7,
@@ -4060,26 +3921,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_backend_value() {
-        let error = Args::try_parse_from(["profile_native", "--synthetic", "--backend", "bogus"])
+    fn rejects_retired_backend_flag() {
+        let error = Args::try_parse_from(["profile_native", "--synthetic", "--backend", "ort"])
             .unwrap_err();
-        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
-    }
-
-    #[cfg(not(feature = "bench-ort"))]
-    #[test]
-    fn rejects_ort_without_bench_ort_feature() {
-        let args = Args::try_parse_from([
-            "profile_native",
-            "--model",
-            "unused",
-            "--steady",
-            "--backend",
-            "ort",
-        ])
-        .unwrap();
-        let error = validate_backend(&args).unwrap_err().to_string();
-        assert!(error.contains("bench-native,bench-ort,cuda"), "{error}");
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[test]

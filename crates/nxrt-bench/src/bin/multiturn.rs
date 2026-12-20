@@ -180,7 +180,7 @@ fn run_multiturn(args: &Args) -> Result<()> {
         let native = run_native_session(args, model_dir, &template)?;
         native_results.push(native);
 
-        // ORT: uses create_session + generate_in_session (KV reuse)
+        // ORT: reuse the matching prefix through the reference decoder
         eprintln!("  ORT: running {}-turn session...", args.turns);
         let ort = run_ort_session(args, model_dir, &template)?;
         ort_results.push(ort);
@@ -382,25 +382,10 @@ fn run_ort_session(
         bail!("ORT CPU EP unavailable (available: {available:?})");
     }
 
-    let config = EngineConfig {
-        decode_backend: EngineDecodeBackend::Ort,
-        ..EngineConfig::default()
-    };
-
     let load_start = Instant::now();
-    let mut engine = Engine::from_dir(model_dir, config)
-        .with_context(|| format!("load ORT from {}", model_dir.display()))?;
+    let mut engine = nxrt_bench::ort_reference::ReferenceDecoder::open(model_dir, None)?;
     let model_load = load_start.elapsed();
-
-    if engine.decode_backend() != EngineDecodeBackend::Ort {
-        bail!(
-            "requested ORT but engine resolved {:?}",
-            engine.decode_backend()
-        );
-    }
-
     let session_start = Instant::now();
-    let session_id = engine.create_session()?;
     let mut conversation: Vec<ChatMessage> = Vec::new();
     let mut turns = Vec::with_capacity(args.turns);
 
@@ -408,29 +393,9 @@ fn run_ort_session(
         let prompt_text = TURN_PROMPTS[turn_idx % TURN_PROMPTS.len()];
         conversation.push(ChatMessage::new("user", prompt_text.to_string()));
 
-        // For ORT with persistent session, pass only the incremental content.
-        // The session already has KV for previous turns. We render:
-        // - Turn 1: full conversation (system + user1 + gen prompt)
-        // - Turn N>1: just the new assistant response marker + user message + gen prompt
-        // The engine appends new tokens to the session's existing context.
-        let turn_prompt = if turn_idx == 0 {
-            template
-                .render(&conversation, None, true)
-                .with_context(|| format!("render template for turn {turn_idx}"))?
-        } else {
-            // Build incremental: previous assistant response + new user turn + generation prompt
-            // This matches how a server would use the session API
-            let prev_assistant = &conversation[conversation.len() - 2]; // prior assistant msg
-            let new_user = &conversation[conversation.len() - 1]; // current user msg
-            format!(
-                "{}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
-                prev_assistant.content.plain_text()?,
-                new_user.content.plain_text()?
-            )
-        };
-
-        let prompt_tokens = turn_prompt.len() / 4; // approximate
-
+        let turn_prompt = template
+            .render(&conversation, None, true)
+            .with_context(|| format!("render template for turn {turn_idx}"))?;
         let mut request = GenerateRequest::new(turn_prompt);
         request.options.max_new_tokens = args.tokens_per_turn;
         request.options.temperature = 0.0;
@@ -441,12 +406,8 @@ fn run_ort_session(
 
         let turn_start = Instant::now();
         let mut token_times = Vec::with_capacity(args.tokens_per_turn);
-        let mut callback = |_| {
-            token_times.push(turn_start.elapsed());
-            Ok(())
-        };
         let result = engine
-            .generate_in_session_with_callback(session_id, request, Some(&mut callback))
+            .generate(&request, true, || token_times.push(turn_start.elapsed()))
             .with_context(|| format!("ORT generate turn {turn_idx}"))?;
         let total_turn = turn_start.elapsed();
 
@@ -462,11 +423,9 @@ fn run_ort_session(
             decode_duration,
             total_turn_duration: total_turn,
             generated_tokens: result.token_ids.len(),
-            prompt_tokens,
+            prompt_tokens: result.prompt_tokens,
         });
     }
-
-    engine.close_session(session_id)?;
 
     Ok(SessionResult {
         backend: "ort",
