@@ -19,7 +19,7 @@ fn every_catalogue_example_parses_and_validates() {
 
     assert_eq!(
         examples.len(),
-        26,
+        27,
         "catalogue must cover all requested cases"
     );
     for path in examples {
@@ -35,10 +35,8 @@ fn every_catalogue_example_parses_and_validates() {
             )
         });
 
-        let workflow = &metadata
-            .pipeline
-            .expect("catalogue example has a workflow")
-            .workflow;
+        let pipeline = metadata.pipeline.expect("catalogue example has a workflow");
+        let workflow = &pipeline.workflow;
         if path
             .file_name()
             .is_some_and(|name| name == std::ffi::OsStr::new("01-gemma4-text-decoder.yaml"))
@@ -160,11 +158,40 @@ fn every_catalogue_example_parses_and_validates() {
                 "optional DSpark speculative extension must be declared"
             );
         }
+        let graph_suffix = if path.file_name().is_some_and(|name| {
+            name == std::ffi::OsStr::new("27-ace-music-v1-flash-caption-to-audio.yaml")
+        }) {
+            // The exported package owns conditioning and sampling, with a
+            // separate entry point for callers that already have music codes.
+            assert!(pipeline.additional_workflows.contains_key("render_audio"));
+            for name in ["condition", "token_policy"] {
+                assert!(matches!(
+                    &workflow.components[name].implementation,
+                    ComponentImplementation::Onnx { artifact } if artifact == &format!("{name}.onnx")
+                ));
+            }
+            assert!(workflow.outputs.contains_key("tokens"));
+            let media = workflow.outputs["audio"]
+                .media
+                .as_ref()
+                .expect("audio contract");
+            assert_eq!(media.delivery, nxrt_metadata::MediaDelivery::Buffered);
+            assert_eq!(media.container, nxrt_metadata::MediaContainer::Wav);
+            assert_eq!(media.encoding, nxrt_metadata::MediaEncoding::PcmS16Le);
+            assert_eq!(
+                (media.sample_rate_hz, media.channels),
+                (Some(48_000), Some(2))
+            );
+            assert!(media.prevent_clipping);
+            ".onnx"
+        } else {
+            ".onnx.textproto"
+        };
         for (name, component) in &workflow.components {
             if let ComponentImplementation::Onnx { artifact } = &component.implementation {
                 assert!(
-                    artifact.ends_with(".onnx.textproto"),
-                    "{} component '{name}' must reference a textproto graph, got '{artifact}'",
+                    artifact.ends_with(graph_suffix),
+                    "{} component '{name}' must reference a {graph_suffix} graph, got '{artifact}'",
                     path.display()
                 );
             }

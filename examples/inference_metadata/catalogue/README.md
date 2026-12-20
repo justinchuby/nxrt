@@ -1,9 +1,10 @@
 # Inference-metadata model catalogue
 
-These are **C/design-level, config-only examples** of the canonical serialized ABI:
-`pipeline.workflow`. They parse and pass `nxrt_metadata::validate_metadata`, but
-their referenced `*.onnx.textproto` graphs are illustrative and are not checked in.
-Accordingly, the catalogue is not numerical, performance, or end-to-end proof.
+These **config-only examples** of `pipeline.workflow` parse and pass
+`nxrt_metadata::validate_metadata`. Examples 1–26 reference illustrative
+`*.onnx.textproto` graphs. Example 27 preserves the binary `*.onnx` paths
+from an exported package. The catalogue omits graph files, tokenizers and
+weights. See the [execution evidence](../evidence/README.md) for runtime checks.
 
 The schema has no generic model-name or model-source field. Identity and intended
 provenance are therefore stated here and in YAML comments rather than invented as
@@ -44,7 +45,16 @@ to dispatch or proof that the runtime implements it.
 | 23 | [Gemma 4 E2B decoder](23-gemma4-e2b-decoder.yaml) | Dense hybrid full/sliding KV with heterogeneous global/local head widths and shared owners |
 | 24 | [Gemma 4 E2B assistant](24-gemma4-e2b-assistant-speculative.yaml) | Cacheless read-only merged shared-KV drafter with a folded chained carry and graph-internal centroid pruning |
 | 25 | [Gemma 4 26B-A4B MoE decoder](25-gemma4-26b-a4b-moe-decoder.yaml) | Sparse MoE (128 routed + 1 shared) with hybrid attention and heterogeneous global/local KV head count and width |
-| 26 | [ACE-Music V1 Flash](26-ace-music-v1-flash.yaml) | Looped Qwen3.5 transformer (shared recurrent block × 2 passes with per-pass hybrid full KV / GatedDeltaNet SSM / causal conv), `depth_1` variant, optional DSpark block extension, nested 16-step DiT flow loop → streaming 48 kHz stereo audio |
+| 26 | [ACE-Music V1 Flash streaming design](26-ace-music-v1-flash.yaml) | Looped Qwen3.5 transformer (shared recurrent block × 2 passes with per-pass hybrid full KV / GatedDeltaNet SSM / causal conv), `depth_1` variant, optional DSpark block extension, nested 16-step DiT flow loop → streaming 48 kHz stereo audio |
+| 27 | [ACE-Music V1 Flash caption to audio](27-ace-music-v1-flash-caption-to-audio.yaml) | Packaged tokenizer → instrumental conditioning → graph-owned sampling over 32,768 codes → 8-step DiT → buffered 48 kHz stereo WAV |
+
+## ACE-Music V1 Flash
+
+[Example 27](27-ace-music-v1-flash-caption-to-audio.yaml) is the metadata
+produced by the export command below, formatted as YAML. The root workflow
+takes a text request. The `token_policy.onnx` graph applies repetition penalties,
+TopK and TopP and feeds the selected token back into the LM. The named
+`render_audio` workflow accepts previously generated codes.
 
 Run the ACE-Music Native CPU tests against the checked-in
 [TextFormat fixtures](../../../tests/fixtures/onnx_genai_workflows/README.md#ace-music-fixtures):
@@ -57,7 +67,7 @@ The tests use weight-free graphs. To build and run a full package with a
 local ACE-Music V1 Flash snapshot and Mobius installed, use
 
 ```shell
-python scripts/convert_ace_music_v1_flash_mobius_opset29.py --snapshot "$SNAPSHOT" --output-dir "$MODEL" --steps 8
+python scripts/convert_ace_music_v1_flash_mobius_opset29.py --snapshot "$SNAPSHOT" --output-dir "$MODEL" --steps 8 --seed 42 --bpm 104 --key "C major"
 cargo run --release -p nxrt-engine --no-default-features --example ace_music_v1_flash_render -- "$MODEL" "Warm jazzy piano and brushed drums" 64 out.wav
 NXRT_ACE_PACKAGE="$MODEL" cargo test --release -p nxrt-engine --no-default-features --test ace_music_v1_flash_e2e instrumental_caption -- --ignored
 ```
