@@ -175,18 +175,54 @@ class PackageTest(unittest.TestCase):
             )
             manifest = json.loads((root / "manifest.json").read_text())
             variants = manifest["components"]["model"]["variants"]
-            self.assertEqual(list(variants), ["generate", "codes", "render", "stream"])
+            self.assertEqual(
+                list(variants),
+                ["generate", "codes", "render", "stream", "continue_codes"],
+            )
             workflows = {}
             for name, spec in variants.items():
                 self.assertEqual(spec["ep"], "CPUExecutionProvider")
                 self.assertEqual(spec["variant_directory"], ".")
                 info = spec["executor_info"]["nxrt"]
                 doc = json.loads((root / info["inference_metadata"]).read_text())
-                count = {"generate": 8, "stream": 8, "codes": 3, "render": 5}[name]
+                count = {
+                    "generate": 8,
+                    "stream": 8,
+                    "codes": 3,
+                    "render": 5,
+                    "continue_codes": 3,
+                }[name]
                 self.assertEqual(
                     doc["hardware_requirements"]["weight_memory_mb"], count / 1024
                 )
                 workflows[name] = doc["pipeline"]["workflow"]
+            continuation = workflows["continue_codes"]
+            for group in continuation["serving"]["state_service"]["groups"].values():
+                for templates in group["port_templates"].values():
+                    for port in templates:
+                        self.assertEqual(port["scope"], "session")
+                        self.assertEqual(port["release_boundary"], "session")
+            for key in ("lm_prelude", "lm_recurrent_block", "lm_coda", "token_policy"):
+                self.assertEqual(
+                    continuation["components"][key],
+                    workflows["codes"]["components"][key],
+                )
+            draws = np.arange(7, dtype=np.float32) / 7
+            rotate = ReferenceEvaluator(str(root / "select_draws.onnx"))
+            for offset in (0, 2, -1, 15):
+                (selected,) = rotate.run(
+                    None, {"draws": draws, "offset": np.array([offset], np.int64)}
+                )
+                np.testing.assert_array_equal(selected, np.roll(draws, -offset))
+            prefix = ReferenceEvaluator(str(root / "score_prefix.onnx"))
+            (row,) = prefix.run(
+                None,
+                {
+                    "codes": np.array([1, 0, 3, 0, 0], np.int64),
+                    "index": np.array([3], np.int64),
+                },
+            )
+            np.testing.assert_array_equal(row, [[1, 0, 3]])
             full = workflows["generate"]
             stream = workflows["stream"]
             for key, component in stream["components"].items():

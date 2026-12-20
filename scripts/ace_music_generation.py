@@ -1,5 +1,6 @@
 """Author the instrumental caption -> codes -> stereo workflow for ACE-Music."""
 
+import copy
 import json
 import shutil
 
@@ -306,6 +307,111 @@ def write_package(
     _publish_variants(out_dir, package, program, decoder)
 
 
+def _continuation(out_dir, codes):
+    """Keep a fixed score plan while each named turn advances its own budget."""
+    program = copy.deepcopy(codes)
+    condition, loop, pack, _ = program["steps"]
+    inputs = program["inputs"]
+    components = program["components"]
+    state = program["state"]
+    inputs["request.frames"] = {
+        "role": {"kind": "opaque"},
+        "source": {"kind": "application", "name": "total_frames"},
+        "contract": audio._contract(audio.COUNT),
+    }
+    inputs["request.offset"] = {
+        **inputs["request.frames"],
+        "source": {"kind": "application", "name": "draw_offset"},
+        "required": False,
+        "default": 0,
+    }
+    inputs["package.zero"] = {
+        **inputs["request.offset"],
+        "source": {"kind": "literal"},
+    }
+    condition["inputs"]["frames"] = "request.frames"
+    for group in program["serving"]["state_service"]["groups"].values():
+        for templates in group["port_templates"].values():
+            for port in templates:
+                port.update(scope="session", release_boundary="session")
+
+    # The next LM input, cache groups and index refer to one committed step.
+    # Keep the original caption and planned frame count with the checkpoint.
+    keys = {"caption_key": "request.input_ids", "frames_key": "request.frames"}
+    program.setdefault("manifest", {})["session_input_cells"] = list(keys)
+    for cell, name in keys.items():
+        state[cell] = {
+            **audio._state(audio.COUNT, name),
+            "contract": inputs[name]["contract"],
+        }
+        loop["carried"].append({"cell": cell, "next": name})
+    # Keep the private full-size carry distinct from the published prefix row.
+    state["score"] = state.pop("music_codes")
+    for carry in loop["carried"]:
+        if carry["cell"] == "music_codes":
+            carry["cell"] = "score"
+    state["cursor"] = audio._state(audio.COUNT, "package.zero")
+    loop["carried"].append({"cell": "cursor", "next": "next.cursor"})
+    for cell in state.values():
+        cell["scope"] = "session"
+    loop.pop("iteration")
+    policy = next(
+        step for step in loop["steps"] if step.get("component") == "token_policy"
+    )
+    policy["inputs"].update(codes="score", index="cursor", draws="segment.draws")
+
+    def helper(name, build, ports, results):
+        audio._save_helper(out_dir, name, build, ports, results)
+        components[name] = audio._component(name, ports, results)
+
+    def rotate(op, draws, offset):
+        size = op.Shape(draws)
+        indices = op.Range(0, op.Squeeze(size, [0]), 1)
+        return (op.Gather(draws, op.Mod(op.Add(indices, op.Mod(offset, size)), size)),)
+
+    draws = (audio.F, ["frames"])
+    helper(
+        "select_draws",
+        rotate,
+        {"draws": draws, "offset": audio.COUNT},
+        {"selected": draws},
+    )
+    program["steps"].insert(
+        1,
+        audio._invoke(
+            "select_draws",
+            {"draws": "draws", "offset": "request.offset"},
+            {"selected": "segment.draws"},
+        ),
+    )
+    helper(
+        "advance_cursor",
+        lambda op, index: (op.Add(index, [1]),),
+        {"index": audio.COUNT},
+        {"next_index": audio.COUNT},
+    )
+    loop["steps"].insert(
+        -1,
+        audio._invoke(
+            "advance_cursor", {"index": "cursor"}, {"next_index": "next.cursor"}
+        ),
+    )
+
+    # Never expose the unfilled suffix of the preallocated score.
+    helper(
+        "score_prefix",
+        lambda op, codes, index: (op.Unsqueeze(op.Slice(codes, [0], index, [0]), [0]),),
+        {"codes": audio.IDS, "index": audio.COUNT},
+        {"row": (audio.I, [1, "generated"])},
+    )
+    pack.update(component="score_prefix", inputs={"codes": "score", "index": "cursor"})
+    del components["code_row"]
+    contract = program["outputs"]["music_codes"]["contract"]
+    contract["shape"] = [1, "generated"]
+    components["score_prefix"]["ports"]["outputs"]["row"] = contract
+    return program
+
+
 def _publish_variants(out_dir, package, program, decoder):
     """Keep one copy of every model graph and vary only the orchestration."""
     root = package["pipeline"]["workflow"]
@@ -432,6 +538,7 @@ def _publish_variants(out_dir, package, program, decoder):
         ("codes", codes, "lm_prelude"),
         ("render", render, "dit_step"),
         ("stream", stream, "lm_prelude"),
+        ("continue_codes", _continuation(out_dir, codes), "lm_prelude"),
     ):
         filename = "inference_metadata.yaml" if name == "generate" else f"{name}.yaml"
         doc = (

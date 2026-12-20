@@ -7588,6 +7588,14 @@
           "type": "array",
           "uniqueItems": true
         },
+        "session_input_cells": {
+          "description": "Semantic session carries that must equal their original request inputs\non every turn. Each carry stores its unchanged initializer.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
         "streaming_program": {
           "description": "Additional workflow for incremental delivery of the same request.",
           "type": [

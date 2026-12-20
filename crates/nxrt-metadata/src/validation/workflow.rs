@@ -19,6 +19,28 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
             return;
         }
     };
+    for name in &workflow.manifest.session_input_cells {
+        let valid = workflow.state.get(name).is_some_and(|state| {
+            let mut carries = workflow
+                .steps
+                .iter()
+                .flat_map(|step| match step {
+                    crate::WorkflowStep::Loop { carried, .. } => carried.as_slice(),
+                    _ => &[],
+                })
+                .filter(|carry| carry.cell == *name);
+            state.scope == crate::WorkflowStateScope::Session
+                && state.class == crate::WorkflowStateClass::Semantic
+                && workflow.inputs.contains_key(&state.initializer)
+                && carries
+                    .next()
+                    .is_some_and(|carry| carry.next == state.initializer && carry.initial.is_none())
+                && carries.next().is_none()
+        });
+        if !valid {
+            errors.push(format!("pipeline.workflow.manifest.session_input_cells '{name}' requires one semantic session carry of an unchanged workflow input"));
+        }
+    }
     if !workflow.manifest.window_edges.is_empty() {
         validate_window_edges(workflow, compiled.graph(), errors);
     }

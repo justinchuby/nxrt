@@ -310,6 +310,7 @@ external weight file.
 | --- | --- | --- | --- |
 | `generate` (default) | Caption and frame count | Token IDs and stereo PCM for WAV encoding | LM, sampler and renderer |
 | `codes` | Caption and frame count | Token IDs and a zero-based int64 `music_codes` row of shape `[1, frames]` | LM, sampler and row packing |
+| `continue_codes` | Caption, planned frame count, session ID and turn budget | Committed `music_codes` of shape `[1, generated]` | LM, sampler and cursor helpers |
 | `render` | Caption and `music_codes` | Stereo PCM for WAV encoding | Row unpacking and renderer |
 | `stream` | Caption and frame count | Token IDs and raw float PCM chunks | Same learned graphs with shorter overlapping windows |
 
@@ -318,6 +319,41 @@ the seeded random draws and initial noise for the requested length. The
 sampling graph consumes LM logits and recent codes at each step. Its output
 feeds the next LM invocation. The seed and the solver schedule are export
 settings. Durations vary per request within the exported position budget.
+
+To branch a score, load the standalone `continue_codes` variant. Set
+`total_frames` once for the whole song and supply the same value and
+caption on each turn. The prompt includes the duration. Each turn advances
+by up to `max_new_tokens` frames and returns the entire committed prefix.
+Stop when the row reaches the planned length.
+
+```rust
+let turn = |session: &str, budget: usize, offset: i64| -> anyhow::Result<_> {
+    let mut req = GenerateRequest::new(GeneratePrompt::Text("Warm piano trio".into()));
+    req.options.max_new_tokens = budget;
+    Ok(PipelineGenerateRequest::new(req)
+        .with_session_id(session)
+        .with_input("total_frames", Value::from_slice_i64(&[32], &[1])?)
+        .with_input("draw_offset", Value::from_slice_i64(&[offset], &[1])?))
+};
+engine.run_generation_outputs(turn("take", 12, 0)?)?;
+let prefix = engine.checkpoint_workflow_session("take")?;
+let original = engine.run_generation_outputs(turn("take", 20, 0)?)?;
+engine.restore_workflow_session_checkpoint("alternate", &prefix)?;
+let alternate = engine.run_generation_outputs(turn("alternate", 20, 7)?)?;
+```
+
+The optional `draw_offset` rotates the exported random draws for this turn.
+It defaults to zero. Reuse the offset on later turns to keep that rotation.
+Checkpoints include the next token, cursor, score and hybrid LM state.
+Restore on the same engine. The caller owns checkpoint lifetime and lookup.
+This workflow caches music codes and LM state only. Render a completed row
+separately to obtain audio.
+
+For other workflows, list fixed input keys in `manifest.session_input_cells`.
+Each entry names a semantic session cell with a workflow input as its
+initializer and the same input as its next value in one top-level loop.
+The engine compares dtype, shape and bytes before resuming. Use small,
+host-readable keys. Keep mutable controls outside this set.
 
 For a single render, keep all stages in one workflow. For repeated renders,
 move the `music_codes` tensor from `PipelineOutputs::into_tensors()` into
