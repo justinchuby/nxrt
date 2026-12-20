@@ -42,6 +42,7 @@ mod cuda_impl {
     use nxrt_ep_plugin::device::DeviceSupport;
     use nxrt_ep_plugin::ep::KernelRegistryEntry;
     use nxrt_ep_plugin::nxrt_api as ort;
+    use nxrt_ir::DataType;
 
     /// NVIDIA vendor ID (PCI).
     const NVIDIA_VENDOR_ID: u32 = 0x10DE;
@@ -221,6 +222,7 @@ mod cuda_impl {
     /// because executing an interspersed CPU/GPU partition currently hits #982).
     pub(crate) fn build_kernel_registry_entries(
         ep: &CudaExecutionProvider,
+        configured_native: bool,
     ) -> Vec<KernelRegistryEntry> {
         let descriptors = crate::build_cuda_registry_descriptors(ep.registry());
         descriptors
@@ -233,13 +235,11 @@ mod cuda_impl {
                     .expect("registered CUDA opset must fit ORT's i32 version ABI"),
                 end_version: schema_end_version(&descriptors, index),
                 supported_dtypes: d.supported_dtypes,
-                input_dtype_constraints: if d.domain.is_empty() && d.op_type == "DequantizePacked" {
-                    nxrt_ir::dequantize_packed::INPUT_DTYPES
-                } else if d.domain.is_empty() && d.op_type == "CumProd" {
-                    nxrt_ir::opset26::CUM_PROD_INPUT_TYPES
-                } else {
-                    &[]
-                },
+                input_dtype_constraints: input_dtype_constraints(
+                    &d.domain,
+                    &d.op_type,
+                    configured_native,
+                ),
                 output_dtype_constraints: if d.domain.is_empty() && d.op_type == "DequantizePacked"
                 {
                     nxrt_ir::dequantize_packed::OUTPUT_DTYPES
@@ -248,6 +248,27 @@ mod cuda_impl {
                 },
             })
             .collect()
+    }
+
+    fn input_dtype_constraints(
+        domain: &str,
+        op_type: &str,
+        configured_native: bool,
+    ) -> &'static [(usize, &'static [DataType])] {
+        match (domain, op_type) {
+            ("", "DequantizePacked") => nxrt_ir::dequantize_packed::INPUT_DTYPES,
+            ("", "CumProd") => nxrt_ir::opset26::CUM_PROD_INPUT_TYPES,
+            ("", "Attention") if configured_native => &[(
+                3,
+                &[
+                    DataType::Bool,
+                    DataType::Float32,
+                    DataType::Float16,
+                    DataType::BFloat16,
+                ],
+            )],
+            _ => &[],
+        }
     }
 
     fn schema_end_version(descriptors: &[crate::CudaOpDescriptor], index: usize) -> i32 {
@@ -297,6 +318,9 @@ mod cuda_impl {
         governed: Option<nxrt_ep_api::abi::ForeignDeviceGovernor>,
         per_factory_config: Option<super::PluginPreFactoryConfig>,
     ) -> Result<ConstructedEp, String> {
+        // Only the configured, Host-governed Native factory gets Native-only
+        // claim constraints; the external ORT registry stays unchanged.
+        let configured_native = governed.is_some() && per_factory_config.is_some();
         super::WHEEL_SEARCH
             .lock()
             .map_err(|_| "CUDA wheel configuration panicked; restart with a fresh plugin image")?
@@ -330,7 +354,7 @@ mod cuda_impl {
             }),
         }?;
         let stream_handle = ep.runtime().stream_ptr() as *mut std::os::raw::c_void;
-        let entries = build_kernel_registry_entries(&ep);
+        let entries = build_kernel_registry_entries(&ep, configured_native);
         let runtime = ep.runtime().clone();
         let owned_capture_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let owned_capture_for_preflight = std::sync::Arc::clone(&owned_capture_active);
@@ -357,6 +381,18 @@ mod cuda_impl {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn attention_mask_constraint_is_scoped_to_native_standard_slot() {
+            let [(slot, masks)] = input_dtype_constraints("", "Attention", true) else {
+                panic!("configured Native standard Attention must constrain exactly its mask slot");
+            };
+            assert_eq!(*slot, 3);
+            assert!(masks.contains(&DataType::Bool));
+            assert!(!masks.contains(&DataType::Int64));
+            assert!(input_dtype_constraints("", "Attention", false).is_empty());
+            assert!(input_dtype_constraints("com.microsoft", "Attention", true).is_empty());
+        }
 
         #[cfg_attr(
             not(feature = "gpu-tests"),
