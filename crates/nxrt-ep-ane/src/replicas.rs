@@ -10,8 +10,8 @@ pub struct AneProgramCache {
     entry: Option<(Arc<Graph>, NonZeroUsize, AneReplicas)>,
 }
 
-/// Each lane has an independent native model and IOSurfaces. A cloned
-/// executable alone would share the native dispatch lock.
+/// Lanes share immutable compiled weights and use separate output surfaces.
+/// Asynchronous submission releases the model lock before completion.
 pub struct AneReplicas {
     lanes: Vec<Partition>,
 }
@@ -37,9 +37,16 @@ impl AneProgramCache {
         {
             let count = requested.min(engine_count()?).get();
             let plan = specialize::plan(graph)?;
-            let lanes = (0..count)
-                .map(|_| compile(graph, &plan, DataType::Float32))
-                .collect::<Result<_>>()?;
+            let first = compile(graph, &plan, DataType::Float32)?;
+            let mut lanes = vec![first];
+            for _ in 1..count {
+                lanes.push(bind_partition(
+                    graph,
+                    &plan,
+                    DataType::Float32,
+                    lanes[0].program.clone(),
+                )?);
+            }
             self.entry = Some((graph.clone(), requested, AneReplicas { lanes }));
         }
         Ok(&mut self.entry.as_mut().expect("prepared entry").2)
@@ -52,7 +59,7 @@ impl AneReplicas {
     }
 
     /// Run independent branches in bounded waves. All caller pointers stay
-    /// on this thread. Workers access only staged native resources.
+    /// on this thread. The device accesses only staged native resources.
     pub fn execute(&mut self, jobs: &mut [Invocation<'_, '_>]) -> Result<()> {
         self.execute_staggered(jobs, Duration::ZERO)
     }
@@ -77,24 +84,21 @@ impl AneReplicas {
                     .zip(&wave[1..])
                     .map(|(lane, job)| lane.stage(job.inputs, job.outputs, shared))
                     .collect::<Result<Vec<_>>>()?;
-                std::thread::scope(|scope| -> Result<()> {
-                    let workers = rest
-                        .into_iter()
-                        .map(|dispatch| {
-                            let worker = scope.spawn(move || dispatch.run());
-                            if !interval.is_zero() {
+                let submissions =
+                    std::iter::once(first)
+                        .chain(rest)
+                        .enumerate()
+                        .map(|(index, dispatch)| {
+                            if index != 0 && !interval.is_zero() {
                                 std::thread::sleep(interval);
                             }
-                            worker
-                        })
-                        .collect::<Vec<_>>();
-                    let result = first.run();
-                    for worker in workers {
-                        worker
-                            .join()
-                            .map_err(|_| error("ANE dispatch worker panicked"))??;
-                    }
-                    result
+                            dispatch.submit()
+                        });
+                run_wave(submissions, |request| {
+                    request
+                        .wait()
+                        .map(|_| ())
+                        .map_err(|e| error(format!("waiting for ANE partition: {e}")))
                 })?;
             }
             for (lane, job) in lanes.iter().zip(wave.iter_mut()) {
@@ -102,5 +106,60 @@ impl AneReplicas {
             }
         }
         Ok(())
+    }
+}
+
+// Stop submitting on error, but drain all accepted requests before reusing surfaces.
+fn run_wave<T>(
+    submissions: impl Iterator<Item = Result<T>>,
+    mut wait: impl FnMut(T) -> Result<()>,
+) -> Result<()> {
+    let mut pending = Vec::with_capacity(submissions.size_hint().0);
+    let mut result = Ok(());
+    for submission in submissions {
+        match submission {
+            Ok(request) => pending.push(request),
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    for request in pending {
+        result = result.and(wait(request));
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_wave_drains_every_accepted_request() {
+        for failure in [Some(2), None] {
+            let mut submitted = Vec::new();
+            let mut completed = Vec::new();
+            let submissions = (0..4).map(|i| {
+                submitted.push(i);
+                if Some(i) == failure {
+                    Err(error("submit"))
+                } else {
+                    Ok(i)
+                }
+            });
+            let result = run_wave(submissions, |i| {
+                completed.push(i);
+                if i == 0 { Err(error("wait")) } else { Ok(()) }
+            });
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains(if failure.is_some() { "submit" } else { "wait" })
+            );
+            assert_eq!(submitted.len(), failure.map_or(4, |i| i + 1));
+            assert_eq!(completed, (0..failure.unwrap_or(4)).collect::<Vec<_>>());
+        }
     }
 }

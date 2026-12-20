@@ -162,7 +162,9 @@ FP16 compute, keep one `AneProgramCache` per component. Call
 `cache.prepare(&graph, requested)?` with the same `Arc<Graph>` and nonzero
 lane count to reuse compiled handles and IOSurfaces within the process.
 A different graph allocation or lane request replaces that single entry
-after successful compilation. Each lane needs its own native model.
+after successful compilation. All lanes share one compiled model and its
+weights. Each lane binds independent output surfaces. A wave submits
+asynchronous requests and waits for every accepted request before returning.
 
 For classifier-free guidance, pass two ordered `Invocation` values to
 `AneReplicas::execute`. Borrow the same dense latent and timestep views
