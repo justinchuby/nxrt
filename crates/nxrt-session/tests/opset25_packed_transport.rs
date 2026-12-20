@@ -39,7 +39,7 @@ fn session(graph: &Graph, device: DevicePreference) -> InferenceSession {
     let bytes = encode_model(&Model::new(graph)).expect("encode transport model");
     InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .device(device)
+        .kernel_device(device)
         .build()
         .expect("build native transport session")
 }
@@ -215,3 +215,7 @@ fn check_identity_shape_and_size(device: DevicePreference, device_type: DeviceTy
         assert_eq!(outputs[2].as_bytes(), 5i64.to_le_bytes());
     }
 }
+
+#[path = "support/kernel_device.rs"]
+mod kernel_device;
+use kernel_device::KernelFixture;

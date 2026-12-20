@@ -605,7 +605,7 @@ fn native_cuda_loader_materializes_all_governed_state_once() {
         .unwrap_or_else(|error| error.into_inner());
     nxrt_cuda_memory::vmm_allocator::reset_global_vmm_stats();
     let constructions = native_cuda_provider_construction_attempts();
-    let mut session = NativeDecodeSession::load_builtin_cuda_fixture(
+    let mut session = NativeDecodeSession::load_staged_cuda_fixture(
         fixture_dir().join("model.onnx.textproto"),
         Default::default(),
     )
@@ -835,7 +835,7 @@ fn malformed_state_metadata_refuses_before_cuda_provider_and_vmm_construction() 
     {
         let absent = scratch_fixture("absent-legacy-control", None);
         let constructions = native_cuda_provider_construction_attempts();
-        let _ = NativeDecodeSession::load_builtin_cuda_fixture(absent.model(), Default::default());
+        let _ = NativeDecodeSession::load_staged_cuda_fixture(absent.model(), Default::default());
         assert!(
             native_cuda_provider_construction_attempts() > constructions,
             "truly absent legacy metadata must cross into built-in provider construction"

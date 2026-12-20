@@ -39,9 +39,9 @@ Two model geometries:
 
 Typical use on the H200::
 
-    cargo build --release -p nxrt-ep-cuda-plugin --features cuda
+    cargo build --release -p nxrt-ep-cuda --features cuda
     python scripts/validate_ep_workspace_h200.py \
-        --lib target/release/libnxrt_ep_cuda_plugin.so --nsys
+        --lib target/release/libnxrt_ep_cuda.so --nsys
 
 Self-test on any host (no GPU required)::
 
@@ -942,7 +942,7 @@ def print_checks(title: str, record: dict) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--lib", default="target/release/libnxrt_ep_cuda_plugin.so")
+    parser.add_argument("--lib", default="target/release/libnxrt_ep_cuda.so")
     parser.add_argument("--ep-name", default="cuda_ep")
     parser.add_argument("--registration-name", default="nxrt_ep_under_test")
     parser.add_argument("--model", choices=["attention", "addmul"], default="attention")
@@ -1001,7 +1001,7 @@ def main() -> int:
     lib_path = Path(args.lib)
     if not lib_path.exists():
         print(f"UNVALIDATED: plugin library not found: {lib_path}")
-        print("  build it first, e.g. cargo build --release -p nxrt-ep-cuda-plugin --features cuda")
+        print("  build it first, e.g. cargo build --release -p nxrt-ep-cuda --features cuda")
         return UNVALIDATED
 
     devices, detail = cuda_device_count()

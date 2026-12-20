@@ -8,7 +8,7 @@ Every EP plugin `cdylib` speaks the **standard ONNX Runtime Plugin EP C ABI** as
 
 - Required base symbols: `CreateEpFactories` (and `ReleaseEpFactory` for factory teardown), returning standard `OrtEpFactory` / `OrtEp` / `OrtNodeComputeInfo` vtables.
 - **Third-party compatibility**: Any standard ORT EP plugin loads into `nxrt` with zero nxrt-specific exports.
-- **Upstream compatibility**: First-party plugins (`nxrt-ep-cpu-plugin`, `nxrt-ep-cuda-plugin`, `nxrt-ep-drift`) remain standard ORT EP plugins usable inside upstream ONNX Runtime.
+- **Upstream compatibility**: First-party plugins (`nxrt-ep-cpu-plugin`, `nxrt-ep-cuda`, `nxrt-ep-drift`) remain standard ORT EP plugins usable inside upstream ONNX Runtime.
 
 The Rust wire declarations live in [`nxrt-api`](../../crates/nxrt-api/README.md)
 and are shared by the Native host and plugin exports. They retain the ORT wire
@@ -42,14 +42,14 @@ their names and layout, including optional vendor interoperability callbacks.
 
 ### Runtime Discovery for First-Party CUDA Plugin (`NXRT_CUDA_EP_LIB`)
 
-`nxrt_session::plugin_interop::cuda::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda_plugin.so` / `nxrt_ep_cuda_plugin.dll` in deterministic order:
+`nxrt_session::plugin_interop::cuda::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda.so` / `nxrt_ep_cuda.dll` in deterministic order:
 1. `NXRT_CUDA_EP_LIB` (explicit full path override; fails closed if missing).
 2. Registered search roots (`set_cuda_plugin_search_paths`, e.g. installed Python wheel roots).
 3. Sibling of `current_exe()` (covers `target/{debug,release}` and colocated binary distributions).
 
 ### Explicit configured CUDA for authored Native decoders
 
-Rust callers can build `nxrt-ep-cuda-plugin` with `--features cuda`, create a
+Rust callers can build `nxrt-ep-cuda` with `--features cuda`, create a
 `GovernedDeviceMemory` for the intended CUDA ordinal, and pass their trusted
 library path and authored geometry to `nxrt_session::plugin_interop::cuda::configured_device_spec`.
 Select that spec through the existing `EngineConfig.native_device =
@@ -85,11 +85,11 @@ streaming, and legacy per-token streaming callbacks remain unsupported.
 Explicit Native `--device cuda[:N]`, `EngineConfig.native_device =
 Some(NativeDecodeDevice::Cuda { .. })`, and Session
 `DevicePreference::Explicit { device_type: DeviceType::Cuda, .. }` use the strict plugin without
-CPU, built-in CUDA, or ORT fallback. Engine auto-detection and model-declared
-CUDA placement still use the built-in provider. Session's generic GPU
-preference keeps its existing placement and Session's default remains CPU.
-Applications that supply a concrete execution provider directly keep that
-provider's selection and binding contract.
+fallback. Session's generic GPU preference uses the same strict CUDA
+plugin. Session's default remains CPU. Engine auto-detection probes the CUDA
+plugin. Engine partition placement, including model-declared CUDA, uses the
+staged plugin with the selected ordinal and any governed device budget.
+Only explicit direct kernel tests link the Rust implementation.
 
 The configured CUDA route retains canonical FP32 `pkg.gguf::MulMat`
 projections and unbatched `pkg.gguf::GetRows` embeddings over owned immutable
@@ -101,8 +101,8 @@ GGUF support or a change to external ORT admission.
 
 ### Runtime discovery for the AMD GPU plugin
 
-On Linux, build `nxrt-ep-amdgpu-plugin` and install
-`libnxrt_ep_amdgpu_plugin.so` beside the application. Explicit `Rocm` device
+On Linux, build `nxrt-ep-amdgpu` and install
+`libnxrt_ep_amdgpu.so` beside the application. Explicit `Rocm` device
 selection in `SessionBuilder` opens this image through the standard dynamic
 plugin loader. The factory binds the selected HIP ordinal and uses the same
 HIP stream for the shared device allocator, copies, and MIGraphX execution.

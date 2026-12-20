@@ -2159,18 +2159,14 @@ fn load_native_component(
         #[cfg(feature = "native-cuda")]
         NativeDecodeDevice::Cuda { index } => {
             let ordinal = index.unwrap_or(0);
-            let ep =
-                nxrt_ep_cuda::CudaExecutionProvider::initialized(ordinal).with_context(|| {
-                    format!(
-                        "initialize native CUDA execution provider (device {ordinal}) for \
-                         workflow component '{component}'"
-                    )
-                })?;
+            let ep = nxrt_session::load_cuda_plugin_provider(
+                ordinal, None, None, Arc::clone(&cpu),
+            ).with_context(|| format!("initialize CUDA plugin on device {ordinal} for workflow component '{component}'"))?;
             builder = builder
                 .device(DevicePreference::Gpu {
                     index: Some(ordinal),
                 })
-                .execution_provider(Arc::new(ep));
+                .execution_provider(ep);
         }
         #[cfg(not(feature = "native-cuda"))]
         NativeDecodeDevice::Cuda { .. } => {

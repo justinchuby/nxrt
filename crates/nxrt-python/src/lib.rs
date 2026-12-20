@@ -444,9 +444,9 @@ fn trusted_cuda_provider(
         return Ok(None);
     };
     let binary = if cfg!(target_os = "linux") {
-        Some("libnxrt_ep_cuda_plugin.so")
+        Some("libnxrt_ep_cuda.so")
     } else if cfg!(windows) {
-        Some("nxrt_ep_cuda_plugin.dll")
+        Some("nxrt_ep_cuda.dll")
     } else {
         None
     };
@@ -559,7 +559,7 @@ fn installed_cuda_plugin_requires_the_exact_adjacent_wheel_layout() {
             .extract()
             .unwrap();
         assert_eq!(explicit, (Some(PathBuf::from("my-plugin.so")), 2));
-        for binary in ["libnxrt_ep_cuda_plugin.so", "nxrt_ep_cuda_plugin.dll"] {
+        for binary in ["libnxrt_ep_cuda.so", "nxrt_ep_cuda.dll"] {
             // A similarly named image inside the package must never be selected.
             fs::write(package.join(binary), "decoy").unwrap();
             let error = installed_cuda_plugin(&package_file, binary)
@@ -576,7 +576,7 @@ fn installed_cuda_plugin_requires_the_exact_adjacent_wheel_layout() {
         }
         #[cfg(unix)]
         {
-            let binary = "libnxrt_ep_cuda_plugin.so";
+            let binary = "libnxrt_ep_cuda.so";
             let candidate = plugins.join(binary);
             fs::remove_file(&candidate).unwrap();
             std::os::unix::fs::symlink(package.join(binary), candidate).unwrap();

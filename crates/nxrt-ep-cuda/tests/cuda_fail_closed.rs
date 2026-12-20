@@ -15,7 +15,7 @@ fn call_create() -> (*mut ort::OrtStatus, usize) {
     let mut factories: [*mut ort::OrtEpFactory; 1] = [ptr::null_mut()];
     let mut num_factories: usize = 99; // sentinel — must be overwritten
     let status = unsafe {
-        nxrt_ep_cuda_plugin::CreateEpFactories(
+        nxrt_ep_cuda::plugin::CreateEpFactories(
             ptr::null(),
             ptr::null(),
             ptr::null(),
@@ -51,7 +51,7 @@ fn cuda_plugin_returns_zero_factories_without_gpu() {
 fn cuda_plugin_always_zeros_out_num_on_failure() {
     let mut num: usize = 42; // sentinel
     let _status = unsafe {
-        nxrt_ep_cuda_plugin::CreateEpFactories(
+        nxrt_ep_cuda::plugin::CreateEpFactories(
             ptr::null(),
             ptr::null(),
             ptr::null(),
@@ -86,7 +86,7 @@ fn cuda_plugin_diagnostic_message_is_actionable() {
     // `None`. Skip explicitly in that case rather than failing — a test that is
     // red purely because the host has a GPU trains everyone to ignore the suite.
     // (The no-cuda build always fails closed, so it never hits this skip.)
-    let diagnostic = match nxrt_ep_cuda_plugin::fail_closed_diagnostic() {
+    let diagnostic = match nxrt_ep_cuda::plugin::fail_closed_diagnostic() {
         Some(d) => d,
         None => {
             eprintln!(
@@ -100,7 +100,7 @@ fn cuda_plugin_diagnostic_message_is_actionable() {
     // Common actionability requirement: the diagnostic must name the EP crate
     // so an operator can trace where zero factories came from.
     assert!(
-        diagnostic.contains("nxrt-ep-cuda-plugin"),
+        diagnostic.contains("nxrt-ep-cuda"),
         "diagnostic must name the plugin crate; got: {diagnostic}"
     );
 
@@ -142,7 +142,7 @@ fn cuda_plugin_exports_create_and_release_symbols() {
     let mut factories: [*mut ort::OrtEpFactory; 1] = [ptr::null_mut()];
     let mut num: usize = 0;
     let _status = unsafe {
-        nxrt_ep_cuda_plugin::CreateEpFactories(
+        nxrt_ep_cuda::plugin::CreateEpFactories(
             ptr::null(),
             ptr::null(),
             ptr::null(),
@@ -152,7 +152,7 @@ fn cuda_plugin_exports_create_and_release_symbols() {
         )
     };
     // ReleaseEpFactory with null is a no-op (safe).
-    let _status = unsafe { nxrt_ep_cuda_plugin::ReleaseEpFactory(ptr::null_mut()) };
+    let _status = unsafe { nxrt_ep_cuda::plugin::ReleaseEpFactory(ptr::null_mut()) };
     eprintln!("✓ cuda_plugin_exports_create_and_release_symbols: both ABI symbols present");
 }
 

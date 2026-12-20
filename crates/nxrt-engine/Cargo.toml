@@ -73,7 +73,6 @@ gpu-tests = [
 native-cuda = [
     "cuda-workflow",
     "nxrt-session/cuda",
-    "dep:nxrt-ep-cuda",
     "nxrt-cuda-memory/cuda",
 ]
 # Dynamic transfer and logits kernels used by CUDA workflow tensors.
@@ -83,25 +82,25 @@ cuda-workflow = ["nxrt-cuda-memory/cudart", "dep:nxrt-cuda-sampling"]
 cuda-12060 = [
     "nxrt-cuda-sampling?/cuda-12060",
     "nxrt-session/cuda-12060",
-    "nxrt-ep-cuda?/cuda-12060",
+    "nxrt-ep-cuda/cuda-12060",
     "nxrt-cuda-memory?/cuda-12060",
 ]
 cuda-12080 = [
     "nxrt-cuda-sampling?/cuda-12080",
     "nxrt-session/cuda-12080",
-    "nxrt-ep-cuda?/cuda-12080",
+    "nxrt-ep-cuda/cuda-12080",
     "nxrt-cuda-memory?/cuda-12080",
 ]
 cuda-12090 = [
     "nxrt-cuda-sampling?/cuda-12090",
     "nxrt-session/cuda-12090",
-    "nxrt-ep-cuda?/cuda-12090",
+    "nxrt-ep-cuda/cuda-12090",
     "nxrt-cuda-memory?/cuda-12090",
 ]
 cuda-13000 = [
     "nxrt-cuda-sampling?/cuda-13000",
     "nxrt-session/cuda-13000",
-    "nxrt-ep-cuda?/cuda-13000",
+    "nxrt-ep-cuda/cuda-13000",
     "nxrt-cuda-memory?/cuda-13000",
 ]
 
@@ -118,7 +117,6 @@ nxrt-memory-governor = { workspace = true }
 nxrt-scheduler = { workspace = true }
 nxrt-runtime-config = { workspace = true }
 nxrt-ep-cpu = { workspace = true, features = ["tracing"] }
-nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.9", optional = true, default-features = false }
 nxrt-cuda-memory = { workspace = true, optional = true, default-features = false }
 nxrt-ep-api = { workspace = true }
 nxrt-ir = { workspace = true }
@@ -156,6 +154,8 @@ tempfile = "3"
 libc = "0.2"
 
 [dev-dependencies]
+# Direct kernel fixtures only. Hosts discover the provider at runtime.
+nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.9", default-features = false }
 nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.9", default-features = false }
 nxrt-virtual-memory = { workspace = true }
 upstream-tokenizers = { package = "tokenizers", version = "=0.23.2", default-features = false, features = ["fancy-regex"] }

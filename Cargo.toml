@@ -85,11 +85,9 @@ members = [
     # ── Outbound ORT plugin-EP export (not in default-members — requires ort-sys) ──
     "crates/nxrt-ep-plugin",
     "crates/nxrt-ep-cpu-plugin",
-    "crates/nxrt-ep-cuda-plugin",
     # Test-only: CPU-backed shared-EP plugin used for real-ORT conformance of
     # the shared-EP (CUDA-shaped) ownership path on GPU-less hosts.
     "crates/nxrt-ep-shared-mock-plugin",
-    "crates/nxrt-ep-amdgpu-plugin",
     "crates/nxrt-ep-drift",
     "crates/nxrt-ep-mlx",
     "crates/nxrt-ep-ane",
@@ -285,7 +283,6 @@ onnx-std = { path = "crates/onnx-std", version = "=0.1.0-dev.9" }
 
 nxrt-ep-plugin = { path = "crates/nxrt-ep-plugin", version = "=0.1.0-dev.9" }
 nxrt-ep-cpu-plugin = { path = "crates/nxrt-ep-cpu-plugin", version = "=0.1.0-dev.9" }
-nxrt-ep-cuda-plugin = { path = "crates/nxrt-ep-cuda-plugin", version = "=0.1.0-dev.9" }
 
 # Dynamic memory-plugin ABI (nxmem)
 nxrt-memory-abi = { path = "crates/nxrt-memory-abi", version = "=0.1.0-dev.9" }

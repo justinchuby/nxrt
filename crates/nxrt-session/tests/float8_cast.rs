@@ -90,7 +90,7 @@ fn check(
     let context = format!("{op}-{opset} {:?} -> {dst:?}", input.dtype);
     let mut session = InferenceSession::builder()
         .model_bytes(model.encode_to_vec())
-        .device(device.clone())
+        .kernel_device(device.clone())
         .build()
         .unwrap_or_else(|e| panic!("{context}: {e:#}"));
     let expected_device = if matches!(device, DevicePreference::Cpu) {
@@ -368,3 +368,7 @@ fn float8_cast_native_cpu() {
 fn float8_cast_native_cuda() {
     check_float8_casts(DevicePreference::Gpu { index: Some(0) });
 }
+
+#[path = "support/kernel_device.rs"]
+mod kernel_device;
+use kernel_device::KernelFixture;

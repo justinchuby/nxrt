@@ -22,13 +22,10 @@ pub struct ProviderOffloadStats {
     pub stats: GlobalOffloadStats,
 }
 
-/// Prefer the linked provider when present. Never add counters from different
-/// implementations or trigger plugin discovery during observation.
+/// Report only an already loaded CUDA plugin. Metric collection must not
+/// trigger library discovery or initialize a GPU.
 #[must_use]
 pub fn provider_offload_stats() -> Option<ProviderOffloadStats> {
-    #[cfg(feature = "native-cuda")]
-    let stats = nxrt_ep_cuda::global_offload_stats();
-    #[cfg(not(feature = "native-cuda"))]
     let stats = nxrt_session::plugin_interop::cuda::loaded_cuda_offload_stats()?;
     Some(ProviderOffloadStats {
         provider: "cuda",
@@ -78,7 +75,8 @@ pub struct CudaOffloadSnapshot {
 pub fn cuda_offload_stats() -> CudaOffloadSnapshot {
     #[cfg(feature = "native-cuda")]
     {
-        let stats = nxrt_ep_cuda::global_offload_stats();
+        let stats =
+            nxrt_session::plugin_interop::cuda::loaded_cuda_offload_stats().unwrap_or_default();
         CudaOffloadSnapshot {
             page_ins: stats.page_ins,
             hits: stats.hits,
@@ -124,7 +122,7 @@ pub fn cuda_offload_stats() -> CudaOffloadSnapshot {
 /// No-op when built without `native-cuda`.
 pub fn reset_cuda_offload_stats() {
     #[cfg(feature = "native-cuda")]
-    nxrt_ep_cuda::reset_global_offload_stats();
+    nxrt_session::plugin_interop::cuda::reset_cuda_offload_stats();
 }
 
 /// Return the number of pinned weight keys and their total bytes.
@@ -133,7 +131,7 @@ pub fn reset_cuda_offload_stats() {
 pub fn cuda_pinned_hot_set() -> (u64, u64) {
     #[cfg(feature = "native-cuda")]
     {
-        nxrt_ep_cuda::pinned_hot_set()
+        nxrt_session::plugin_interop::cuda::query_cuda_pinned_hot_set()
     }
     #[cfg(not(feature = "native-cuda"))]
     {
@@ -157,7 +155,7 @@ pub struct CudaWeightPagingKeySnapshot {
 pub fn cuda_weight_paging_key_trace() -> Vec<CudaWeightPagingKeySnapshot> {
     #[cfg(feature = "native-cuda")]
     {
-        nxrt_ep_cuda::weight_paging_key_trace()
+        nxrt_session::plugin_interop::cuda::query_cuda_weight_paging_key_trace()
             .into_iter()
             .map(|(key, row)| CudaWeightPagingKeySnapshot {
                 key,

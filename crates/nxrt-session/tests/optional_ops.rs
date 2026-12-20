@@ -315,7 +315,7 @@ fn cuda_optional_preserves_sequence_payload_residency() {
     let model = encode_model(&Model::new(&g)).unwrap();
     let mut session = InferenceSession::builder()
         .model_bytes(model.to_vec())
-        .device(DevicePreference::Gpu { index: Some(0) })
+        .kernel_device(DevicePreference::Gpu { index: Some(0) })
         .build()
         .unwrap();
     assert_eq!(session.device_id().device_type, DeviceType::Cuda);
@@ -326,3 +326,9 @@ fn cuda_optional_preserves_sequence_payload_residency() {
     assert_eq!(elem.dtype(), DataType::Int64);
     assert_eq!(elem.contiguous_bytes().unwrap(), bytes);
 }
+
+#[cfg(feature = "cuda")]
+#[path = "support/kernel_device.rs"]
+mod kernel_device;
+#[cfg(feature = "cuda")]
+use kernel_device::KernelFixture;

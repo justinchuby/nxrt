@@ -40,7 +40,7 @@ Batty (Engine — PR #830 revision 4), Gaff (Review — evidence harness, revisi
 | Claim | Evidence class | Where |
 |---|---|---|
 | Native CUDA EP runs a 52-layer bf16 int4 decoder with zero CPU fallback | **H200-validated** (#832) | §1 |
-| ORT loads `libnxrt_ep_cuda_plugin.so` and discovers 8× `cuda_ep` H200 devices | **H200-validated** (#832) | §1 |
+| ORT loads `libnxrt_ep_cuda.so` and discovers 8× `cuda_ep` H200 devices | **H200-validated** (#832) | §1 |
 | `CreateEp` succeeds for a shared EP and reuses the factory's EP instance | **H200-validated** (#832) — session executed on-device | §2 |
 | Fused multi-node subgraph intermediates are device memory via `KernelContext_GetScratchBuffer` | **H200-validated** (#832) — single- and multi-node models produced correct on-device results | §2 |
 | `CreateEp` hands back the *same* shared instance (not a name match) | **Host-tested** falsifier for the above | §6.1 |
@@ -628,9 +628,9 @@ Everything in this list is about the PR #830 delta or was never in #832's scope:
 covers all of it in one command:
 
 ```sh
-cargo build --release -p nxrt-ep-cuda-plugin --features cuda
+cargo build --release -p nxrt-ep-cuda --features cuda
 python scripts/validate_ep_workspace_h200.py \
-    --lib target/release/libnxrt_ep_cuda_plugin.so \
+    --lib target/release/libnxrt_ep_cuda.so \
     --nsys --cuda-profiler-range
 ```
 
@@ -638,7 +638,7 @@ For a separate Native Session smoke test on Linux with an NVIDIA GPU, build
 the release cdylib as above, then run:
 
 ```sh
-NXRT_CUDA_PLUGIN_PATH="$PWD/target/release/libnxrt_ep_cuda_plugin.so" \
+NXRT_CUDA_PLUGIN_PATH="$PWD/target/release/libnxrt_ep_cuda.so" \
     cargo test --locked -p nxrt-session --test trusted_cuda_plugin -- --ignored
 ```
 
@@ -650,12 +650,10 @@ The companion ABI test seeds one resident tensor from Host and borrows that
 same allocation in two completed invocations of one compiled runtime.
 Resident outputs remain opaque; the Session test checks numerics separately.
 
-Native Device plugin support is not yet a replacement for the built-in CUDA
-provider. Session can explicitly select a trusted Device plugin, and Engine
-supports that selection for static, stateless workflow components. Before
-removing the built-in provider, the plugin path needs funded, retained weights
-and decoder state, plus a completion and ownership contract for zero-copy
-CUDA DLPack handoffs.
+The CUDA implementation and ABI exports live together in `nxrt-ep-cuda`.
+The [plugin guide](../architecture/EP_PLUGIN_ABI.md) describes strict resident
+decoders and staged partitions. Staged execution does not imply zero-copy
+CUDA DLPack handoffs or whole-decoder graph replay.
 
 The H200 workspace harness exits `0` VALIDATED, `1` FAILED, `2` UNVALIDATED (preconditions absent —
 never a pass), and covers, in order: a served `StepScoped` consumer at prefill

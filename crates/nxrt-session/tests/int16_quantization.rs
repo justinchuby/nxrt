@@ -141,7 +141,7 @@ impl Case<'_> {
     fn check(&self, device: DevicePreference, expected_device: DeviceType) {
         let mut session = InferenceSession::builder()
             .model_bytes(self.model(self.opset))
-            .device(device)
+            .kernel_device(device)
             .build()
             .unwrap();
         assert_eq!(session.device_id().device_type, expected_device);
@@ -348,3 +348,7 @@ fn int16_quantization_cuda_no_fallback() {
         case.check(DevicePreference::Gpu { index: Some(0) }, DeviceType::Cuda);
     }
 }
+
+#[path = "support/kernel_device.rs"]
+mod kernel_device;
+use kernel_device::KernelFixture;

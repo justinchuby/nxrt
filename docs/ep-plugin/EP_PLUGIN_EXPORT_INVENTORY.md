@@ -64,7 +64,7 @@ Results (non-test, non-mock):
 | **Op coverage** | **109 entries** registered in `src/kernels/mod.rs` (verified with `grep -c "reg.register"` → 109). Covers MatMul, GEMM, custom attention, fused ops, quantized matmul, MoE, activation, norm, element-wise, rotary embedding, etc. — subset of CPU EP coverage. |
 | **Device / memory model** | Device buffers (CUDA device-virtual pointers, not host-dereferenceable). Separate compute stream + transfer stream for async weight paging. CUDA events as `Fence`. Optional VMM arena (physical granule mapping). Memory governor integration. cuBLASLt for GEMM. cuDNN for attention. |
 | **Build deps** | CUDA toolkit ≥ 12.6, cuBLAS, cuDNN, `cudarc`. Does **not** build without CUDA toolkit. Cannot use `--no-default-features` and still compile this crate. |
-| **Readiness for outbound ORT plugin export** | **HARDWARE-VALIDATED (core path)** — PR #832 registered `nxrt-ep-cuda-plugin` with ORT on an NVIDIA H200, discovered 8× `cuda_ep` devices, and executed single- and multi-node graphs on-device with correct results. The four implementation defects (B1–B4) are resolved. It still fails closed by design (zero factories when no GPU is available). Issue #768 now tracks only the residual items in `docs/execution/CUDA_EP_STATUS.md` §7. |
+| **Readiness for outbound ORT plugin export** | **HARDWARE-VALIDATED (core path)** — PR #832 registered `nxrt-ep-cuda` with ORT on an NVIDIA H200, discovered 8× `cuda_ep` devices, and executed single- and multi-node graphs on-device with correct results. The four implementation defects (B1–B4) are resolved. It still fails closed by design (zero factories when no GPU is available). Issue #768 now tracks only the residual items in `docs/execution/CUDA_EP_STATUS.md` §7. |
 
 ---
 
@@ -161,7 +161,7 @@ Evidence:
 |---|---|---|---|
 | `provider.rs:309–313` (`OrtPluginExport`) | A named struct suggesting "this EP exports as an ORT plugin" | A marker with only a `register_symbol: String` field. No C function pointers. No factory wiring. | ✅ Not the export path. CPU EP uses `export_ep_factories!` macro in plugin cdylib. CUDA EP still has no working export. |
 | `crates/nxrt-ep-cuda/src/provider.rs:564–573` (`prefetch_lazy_weight`) | A method on the CUDA EP trait impl | Body is `let _ = (self, key, weight, source); Ok(false)`. Returns "no prefetch enqueued" unconditionally. Disables double-buffer prefetch for CUDA weight paging even when offload is enabled. Deckard decision: deferred to post-Phase-2a. | 🔴 Still a stub. No change. |
-| `as_ort_plugin()` default in both real EPs | Trait method exists, EPs appear to have a path to export | Default returns `None`; neither EP overrides it. | ✅ CPU EP export is done via plugin cdylib. CUDA EP export is incomplete — `nxrt-ep-cuda-plugin` exists as scaffold only. |
+| `as_ort_plugin()` default in both real EPs | Trait method exists, EPs appear to have a path to export | Default returns `None`; neither EP overrides it. | ✅ CPU EP export is done via plugin cdylib. CUDA EP export is incomplete — `nxrt-ep-cuda` exists as scaffold only. |
 
 **Nothing found that claims op support it does not have.** Both `supports_op` implementations guard unsupported paths with actionable `deny!()` calls. The `registry.supports(...)` check in both EPs is the single authoritative gate. No silent fallback, no fake `Supported` return.
 
@@ -172,7 +172,7 @@ Evidence:
 | EP | Crate | `impl EP`? | `todo!`/stubs | Op registrations | Memory model | Build deps | ORT export readiness |
 |---|---|---|---|---|---|---|---|
 | **CpuExecutionProvider** | `nxrt-ep-cpu` | Yes (`provider.rs:118`) | None | **166** | Host-only, `malloc`/`free` | Rust + native C support (no MLAS) | ✅ **DONE (M1+M2)** — `nxrt-ep-cpu-plugin` is a working ORT plugin EP; 23 conformance tests pass including f16/bf16; dtype-aware capability claiming via `GetKernelRegistry` |
-| **CudaExecutionProvider** | `nxrt-ep-cuda` | Yes (`provider.rs:513`) | `prefetch_lazy_weight` stub | **109** | Device pointers, streams, VMM | CUDA ≥ 12.6 at runtime (dynamic-loading build, no build-time dep) | 🟢 **H200-VALIDATED (#832)** — `nxrt-ep-cuda-plugin` loads in ORT on an H200 and executes graphs on-device; it still fails closed (zero factories) without a GPU. All four implementation defects (B1–B4) are resolved. #768 tracks the residual items in `docs/execution/CUDA_EP_STATUS.md` §7. |
+| **CudaExecutionProvider** | `nxrt-ep-cuda` | Yes (`provider.rs:513`) | `prefetch_lazy_weight` stub | **109** | Device pointers, streams, VMM | CUDA ≥ 12.6 at runtime (dynamic-loading build, no build-time dep) | 🟢 **H200-VALIDATED (#832)** — `nxrt-ep-cuda` loads in ORT on an H200 and executes graphs on-device; it still fails closed (zero factories) without a GPU. All four implementation defects (B1–B4) are resolved. #768 tracks the residual items in `docs/execution/CUDA_EP_STATUS.md` §7. |
 | LegacyOrtEp | `nxrt-ep-api` | Yes (inbound only) | — | — | Inbound adapter | — | Not a candidate |
 | PluginExecutionProvider | `nxrt-session` | Yes (inbound bridge) | — | — | Inbound bridge | — | Not a candidate |
 | nxrt-eager | `nxrt-eager` | No (orchestrator) | — | — | — | — | Not a candidate |

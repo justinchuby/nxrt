@@ -39,7 +39,7 @@ fn model_with_dtypes(
 fn load(bytes: &[u8], device: DeviceId) -> Result<InferenceSession, Box<SessionError>> {
     InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .device(if device.device_type == nxrt_ir::DeviceType::Cuda {
+        .kernel_device(if device.device_type == nxrt_ir::DeviceType::Cuda {
             DevicePreference::Gpu {
                 index: Some(device.index),
             }
@@ -149,3 +149,7 @@ fn compress_28_rejects_float8() {
 fn compress_28_bf16_cuda() {
     check_bf16_outputs(DeviceId::cuda(0));
 }
+
+#[path = "support/kernel_device.rs"]
+mod kernel_device;
+use kernel_device::KernelFixture;

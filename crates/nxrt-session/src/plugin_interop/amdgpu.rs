@@ -6,7 +6,7 @@ use nxrt_ep_api::{EpError, Result};
 
 pub const AMDGPU_PROVIDER_NAME: &str = "amdgpu_ep";
 pub const AMDGPU_ORDINAL_OPTION: &str = "amdgpu.device_ordinal";
-const LIBRARY_NAME: &str = "libnxrt_ep_amdgpu_plugin.so";
+const LIBRARY_NAME: &str = "libnxrt_ep_amdgpu.so";
 
 /// Locate the AMD GPU plugin beside the executable (or in the Cargo profile
 /// directory for a test executable under `deps`).
@@ -41,7 +41,7 @@ fn discover_next_to(exe: &Path) -> Result<PathBuf> {
     Err(EpError::EpLoadFailed {
         path: exe.with_file_name(LIBRARY_NAME),
         reason: format!(
-            "AMD GPU plugin {LIBRARY_NAME} was not found; build `cargo build -p nxrt-ep-amdgpu-plugin` on Linux and install the library beside the executable"
+            "AMD GPU plugin {LIBRARY_NAME} was not found; build `cargo build -p nxrt-ep-amdgpu` on Linux and install the library beside the executable"
         ),
     })
 }

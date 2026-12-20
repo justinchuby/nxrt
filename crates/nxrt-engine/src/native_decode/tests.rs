@@ -3341,7 +3341,7 @@ fn native_cuda_compressed_state_group_restore_is_atomic_first_middle_last() -> a
     fn build() -> anyhow::Result<NativeDecodeSession> {
         let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/tiny-deepseek-v4-csa/model.onnx.textproto");
-        NativeDecodeSession::load_builtin_cuda_fixture(
+        NativeDecodeSession::load_staged_cuda_fixture(
             model,
             NativeDecodeCudaOptions {
                 decode_batch: None,
@@ -4576,7 +4576,7 @@ fn native_cuda_qwen_decode_matches_cpu_tokens() -> anyhow::Result<()> {
     drop(cpu);
     assert_eq!(compressed_state_map_lookups(), compressed_lookups);
 
-    let mut eager = NativeDecodeSession::load_builtin_cuda_fixture(
+    let mut eager = NativeDecodeSession::load_staged_cuda_fixture(
         model_dir.join("model.onnx"),
         NativeDecodeCudaOptions {
             decode_batch: None,
@@ -4602,7 +4602,7 @@ fn native_cuda_qwen_decode_matches_cpu_tokens() -> anyhow::Result<()> {
     drop(eager);
     assert_eq!(compressed_state_map_lookups(), compressed_lookups);
 
-    let mut captured = NativeDecodeSession::load_builtin_cuda_fixture(
+    let mut captured = NativeDecodeSession::load_staged_cuda_fixture(
         model_dir.join("model.onnx"),
         NativeDecodeCudaOptions {
             decode_batch: None,
@@ -4700,7 +4700,7 @@ fn native_cuda_vmm_kv_grows_in_place_and_commits_more_granules() -> anyhow::Resu
     let _kv_max = EnvVarGuard::set("NXRT_CUDA_KV_MAX_LEN", "32768");
     nxrt_cuda_memory::vmm_allocator::reset_global_vmm_stats();
 
-    let mut session = NativeDecodeSession::load_builtin_cuda_fixture(
+    let mut session = NativeDecodeSession::load_staged_cuda_fixture(
         model_dir.join("model.onnx"),
         Default::default(),
     )?;
@@ -4801,7 +4801,7 @@ fn native_cuda_verify_rewind_no_kv_corruption() -> anyhow::Result<()> {
             .expect("logits row must not be empty")
     };
     let make = |graph: bool| -> anyhow::Result<NativeDecodeSession> {
-        NativeDecodeSession::load_builtin_cuda_fixture(
+        NativeDecodeSession::load_staged_cuda_fixture(
             model_dir.join("model.onnx"),
             NativeDecodeCudaOptions {
                 decode_batch: None,
