@@ -537,7 +537,7 @@ fn private_fp32_producer<'a>(
     Ok(producer)
 }
 
-/// A bias-free projection with the right matrix supplied in [N,K] order.
+/// A bias-free projection with the right matrix supplied in `[N,K]` order.
 pub fn is_transposed_gemm(graph: &Graph, node: &Node) -> bool {
     node.is_default_domain()
         && node.op_type == "Gemm"
@@ -662,7 +662,7 @@ pub fn recognize_half(
     Ok((removed, replacement))
 }
 
-/// The private half projection carries its original [N,K] geometry and dtype.
+/// The private half projection carries its original `[N,K]` geometry and dtype.
 pub fn half_metadata(node: &Node) -> Result<([usize; 2], DataType), &'static str> {
     let Some([n, k]) = node.attr("shape").and_then(Attribute::as_ints) else {
         return Err("expected half projection shape [N,K]");

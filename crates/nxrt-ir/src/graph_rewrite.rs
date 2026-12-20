@@ -12,7 +12,7 @@ pub enum OptimizerError {
     #[error("IR pattern recognition failed: {0}")]
     Pattern(#[from] crate::pattern::PatternError),
     /// A pass left the graph in a structurally invalid state. Raised by the
-    /// default [`OptimizationPass::postconditions`](OptimizationPass::postconditions)
+    /// default [`OptimizationPass::postconditions`]
     /// check (debug builds).
     #[error("graph invariant violated after pass '{pass}': {errors:?}")]
     PostconditionFailed {
@@ -63,16 +63,9 @@ enum RewriteLimit {
 
 /// Shared, read-only context threaded through every pass.
 ///
-/// **Phase-1 minimalism.** The design in `docs/architecture/ORT2.md` §18.1 gives this struct
-/// `cost_model`, `ep_registry`, and `target_devices` fields. Those depend on
-/// crates or analyses that do not exist yet, and none of the device-independent
-/// Phase-1 passes
-/// (dead-node elimination, constant folding and operator fusion)
-/// need them. EP-scoped passes can resolve initializers and honor whether the
-/// rewritten graph must remain serializable.
-///
-/// It is `#[non_exhaustive]` so the Phase-2b cost-model / EP-registry /
-/// placement fields can be added without breaking downstream construction.
+/// Passes can resolve initializers and inspect the model path. Providers
+/// choose rewrites within the caller's limits on folding, opset changes
+/// and serialization. The context carries no provider selection policy.
 #[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct PassContext {

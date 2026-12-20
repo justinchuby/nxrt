@@ -84,6 +84,31 @@ fn cdist_cpu_session_preserves_double_and_handles_empty_and_ieee_values() {
 }
 
 #[test]
+fn inverse_lowering_respects_pinned_imports() {
+    for (policy, domain, op) in [
+        ("none", "com.microsoft", "Inverse"),
+        ("auto", "pkg.torch.aten", "linalg_inv"),
+    ] {
+        let session = InferenceSession::builder()
+            .model_graph(matrix_graph("Inverse", None), Default::default())
+            .option("opset_conversion", policy)
+            .build()
+            .unwrap();
+        let graph = session.graph();
+        assert_eq!(
+            graph.opset_import("pkg.torch.aten"),
+            (policy == "auto").then_some(1)
+        );
+        assert!(
+            graph
+                .nodes()
+                .values()
+                .any(|n| n.domain() == domain && n.op_type == op)
+        );
+    }
+}
+
+#[test]
 fn inverse_cpu_session_handles_pivots_precision_batches_and_empty_shapes() {
     let mut session = InferenceSession::from_graph(matrix_graph("Inverse", None)).unwrap();
     let fine = 1.0 + 2f64.powi(-35);

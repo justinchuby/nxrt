@@ -2261,56 +2261,23 @@ nxrt validate model.onnx --inputs input.npz --reference-output ort_output.npz --
 
 ### 18.1 Pass Pipeline
 
-Before handing a graph to Execution Providers, the device-independent
-optimization stage runs `MicrosoftDomainLowering` followed by
-`StandardOpFusion` (bracketed by `ConstantFolding` and `DeadNodeElimination`).
-`com.microsoft` is treated as an ingress-only legacy compatibility domain
-(except `com.microsoft::EPContext` as the ORT precompiled-context interchange
-container): eligible `com.microsoft` nodes are lowered to standard `ai.onnx`
-(opset 17–29) or `pkg.torch.aten` equivalents before EP claim/compile. Each EP
-then matches and fuses standard ONNX subgraphs inside its own claim/compile
-passes (`nxrt-ir::pattern` / `RecognitionRule` into standard fused ops
-or private `pkg.nxrt._private` kernels) so lowering never causes performance
-regressions. See
-[`MICROSOFT_DOMAIN_LOWERING.md`](MICROSOFT_DOMAIN_LOWERING.md).
+The session validates the source graph. With `optimization=all` it handles
+explicit strict conversion and [eligible contrib lowering](MICROSOFT_DOMAIN_LOWERING.md)
+before placement. Each ordered provider gets its own candidate. Mixed placement
+assigns source nodes first and prepares private partitions afterward.
 
-```rust
-pub trait OptimizationPass: Send + Sync {
-    fn name(&self) -> &str;
-    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> Result<()>;
-    /// Invariants that must hold after this pass (checked in debug builds).
-    fn postconditions(&self, graph: &Graph) -> Result<()> { graph.validate().map(|_| ()) }
-}
-
-pub struct PassContext {
-    pub cost_model: Arc<PlacementCostModel>,
-    pub ep_registry: Arc<EpRegistry>,
-    pub target_devices: Vec<DeviceId>,
-}
-
-/// Device-independent pre-EP pipeline (OptimizationLevel::All).
-pub fn standard_fusion_passes() -> Vec<Box<dyn OptimizationPass>> {
-    vec![
-        // Graph normalization & legacy contrib lowering
-        Box::new(GroupedMatMulTransposeFusion),
-        Box::new(ConstantFolding),
-        Box::new(DeadNodeElimination),
-        Box::new(MicrosoftDomainLowering::new()),
-        // Portable standard-ONNX fusion (opset 17–29)
-        Box::new(StandardOpFusion::new()),
-        Box::new(ConstantFolding),
-        Box::new(DeadNodeElimination),
-    ]
-}
-```
+Rust providers choose portable passes through `ExecutionProvider::optimize_graph`.
+The default hook leaves the candidate unchanged. `PassContext` supplies
+initializer access and constraints on folding, version changes and serialization.
+CPU, CUDA and AMD GPU call `nxrt_ep_ops::optimize::standard`. See the
+[session options and Rust example](EP_GRAPH_PREPARATION.md) for the level
+matrix and fallback rules.
 
 ### 18.2 Fusion Pattern Matching
 
 Provider-private fusion (`OpFusion` and EP-specific passes) runs in an EP's
 custom-pass registry, so private fused operators are introduced only by a
-provider that implements them. Generic session passes remain
-provider-independent and emit only standard `ai.onnx` (or `pkg.torch.aten` for
-linear algebra with no standard ONNX op). EPs must match standard ONNX
+provider that implements them. EPs must match standard ONNX
 subgraphs rather than depending on `com.microsoft` op inputs for performance.
 Recognition and rewriting use the IR pattern engine; the pass scans eligible
 regions to a fixpoint and refreshes affected matches after each rewrite.
@@ -2716,7 +2683,7 @@ All options are namespaced with dot notation:
 
 | ORT Option | Our Decision |
 |------------|-------------|
-| `graph_optimization_level` | Always optimize. Not configurable. |
+| `graph_optimization_level` | Use the NXRT `optimization` option (`none`, `basic`, `all`). |
 | `inter_op_num_threads` | No inter-op parallelism. Deleted. |
 | `enable_mem_pattern` | Always on. |
 | `enable_cpu_mem_arena` | Always on. |
@@ -3392,7 +3359,7 @@ pub fn conformance_test(model_path: &Path, inputs: &[Tensor], tolerance: f64) ->
 | Decision | Resolution | Rationale |
 |----------|-----------|----------|
 | Training support | **No** | Out of scope. Inference-only runtime. |
-| Graph optimization levels | **No** | Always optimize. Single default pass pipeline. No user-facing knob. |
+| Graph optimization levels | **Yes** | `optimization` limits provider-selected portable passes. The default is `all`. |
 | Parallel execution (inter-op) | **No** | ORT proved it doesn't help in practice; adds complexity for no gain. |
 | Shape inference | **Port from Python** | Justin has a working Python impl; port to Rust when ready. |
 | ONNX external data | **Yes, required** | All large models use it. Mandatory from Phase 1. |

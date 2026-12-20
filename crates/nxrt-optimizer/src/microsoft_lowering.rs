@@ -10,7 +10,7 @@
 //!
 //! Every rewrite preserves closed semantics, output value identities, exact
 //! attributes, optional outputs, and legacy opset-version pinning via
-//! [`crate::standard_fusion::apply_default_opset_bump`].
+//! `crate::standard_fusion::apply_default_opset_bump`.
 
 use std::collections::{HashMap, HashSet};
 

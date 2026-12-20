@@ -369,7 +369,7 @@ impl<'a> TensorView<'a> {
     }
 
     /// Check invariants and return the logical element count. See
-    /// [`validate_view`]; call this on any view imported from DLPack before use.
+    /// `validate_view`; call this on any view imported from DLPack before use.
     pub fn validate(&self) -> Result<usize> {
         validate_view(
             self.data.is_null(),

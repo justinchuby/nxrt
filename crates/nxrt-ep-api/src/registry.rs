@@ -476,7 +476,7 @@ impl EpRegistry {
     ///
     /// The loaded provider remains in this registry (and keeps its dynamic
     /// library handle alive). Legacy EPs negotiate graph-level subgraphs through
-    /// [`crate::PluginExecutionPlan`], rather than claiming individual nodes.
+    /// [`crate::abi::PluginExecutionPlan`], rather than claiming individual nodes.
     #[cfg(feature = "ort-bridge")]
     pub fn load_legacy(&mut self, path: &Path, config: &EpConfig) -> Result<EpId> {
         Ok(self.register(Box::new(LegacyOrtEp::load(path, config)?)))

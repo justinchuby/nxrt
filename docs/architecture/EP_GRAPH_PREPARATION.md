@@ -1,10 +1,34 @@
 # EP-owned graph preparation
 
-## Goal
+## Session options
 
-A provider should be able to compile a single modern operator representation without requiring any other provider to accept its rewrites. The runtime loads and validates the graph, provides type and shape facts, coordinates placement and transfers, and manages execution, control flow, state and resources. Preserve ingress obligations such as lowering eligible Microsoft-domain nodes and restoring EPContext. Keep the resulting source graph available to providers that want it.
+Use `SessionBuilder::option` to limit portable graph rewrites. The defaults
+are `optimization=all` and `opset_conversion=auto`. Each Rust EP chooses its
+passes in `ExecutionProvider::optimize_graph`. The default implementation
+leaves the graph as received after ingress. External plugins need no ABI change.
 
-The source graph is the contract for partitioning and diagnostics. A provider may match source patterns first, prepare a private graph, then match more patterns. A provider with no preparation policy receives the source form. An explicit caller request for strict conversion remains a separate contract. Disabling conversion must preserve authored versions, and disabling optimization must skip optional rewrites.
+| `optimization` | Before placement | Shared native helper on a private candidate |
+| --- | --- | --- |
+| `all` | Apply explicit strict conversion if requested, then [lower eligible Microsoft operators](MICROSOFT_DOMAIN_LOWERING.md). | Try permitted upgrades, fold constants and eliminate dead nodes before and after portable fusion. |
+| `basic` | Skip ingress lowering. | Fold constants and eliminate dead nodes. Preserve opsets and skip portable fusion. |
+| `none` | Skip ingress lowering. | The host skips the hook entirely. |
+
+- `opset_conversion=auto` lets the shared helper try `ai.onnx` 29 and
+  `ai.onnx.ml` 5 independently under `all`. A declined upgrade preserves that
+  domain on the candidate. Export suppresses automatic upgrades.
+- `opset_conversion=none` pins authored versions. For example, use it with
+  `optimization=basic` to keep bounded folding on CPU without upgrading.
+- `opset_conversion=strict` requires `optimization=all`. The session checks
+  conversion against the configured providers before placement and fails
+  the build if it cannot complete the upgrade. Subsequent passes keep those
+  imports. See [conversion semantics](ONNX_RS.md).
+
+All levels retain structural validation, required partition handling and
+provider-specific compilation. Ahead-of-time folding remains compatible with
+the existing bounded folding in the native helper. The runtime never runs
+that helper globally on behalf of a provider.
+
+## Migration plan
 
 ## P0 — Establish ownership
 
@@ -74,8 +98,10 @@ P0 [#4049](https://github.com/justinchuby/nxrt/pull/4049), P1
 [#4051](https://github.com/justinchuby/nxrt/pull/4051) and P2
 [#4054](https://github.com/justinchuby/nxrt/pull/4054) established the
 ownership rules, generated schema facts and private graph pipeline.
-P3–P6 in [#4056](https://github.com/justinchuby/nxrt/pull/4056) share one placement change so no intermediate build runs both a
-global and a provider-selected optimization pipeline.
+P3–P6 in [#4056](https://github.com/justinchuby/nxrt/pull/4056) moved preparation
+into placement. [#4059](https://github.com/justinchuby/nxrt/pull/4059) replaced
+the policy query with the Rust hook. [#4063](https://github.com/justinchuby/nxrt/pull/4063)
+moved basic folding into the same hook.
 
 | Entry point | Default behavior |
 | --- | --- |
@@ -93,15 +119,22 @@ An EP that wants only version conversion can call
 compose their own `GraphPipeline` stages. The optional `onnx-passes`
 feature in `nxrt-ep-ops` supplies the shared native helpers.
 
-`optimization=all` invokes the provider hook. The shared standard helper
-retains bounded folding and dead-node elimination before and after fusion.
-With `optimization=basic`, the same provider hook receives a folding-only
-limit. The shared helper folds constants and removes dead nodes on the
-private candidate without changing operator versions. The default hook
-leaves the source intact at both levels. `optimization=none` skips the hook. The separate
-accelerator weight precomputation still requires host and provider permission.
-Strict conversion pins the resulting imports for subsequent automatic passes.
-Disabled conversion and export also pin imports.
+For example, implement this method on a concrete Rust EP to use the same
+pipeline as native CPU under both enabled levels.
+
+```rust
+fn optimize_graph(
+    &self,
+    graph: &mut nxrt_ir::Graph,
+    ctx: &nxrt_ir::graph_rewrite::PassContext,
+) -> nxrt_ir::graph_rewrite::Result<()> {
+    nxrt_ep_ops::optimize::standard(graph, ctx, self)
+}
+```
+
+Custom pipelines must respect `ctx.folding_only()`, `ctx.preserves_opsets()`
+and `ctx.requires_serializable_graph()`. Accelerator weight precomputation
+separately requires host and provider permission.
 
 `Canonicalization` also implements the IR
 `OptimizationPass` interface for existing provider pass lists. Apply it to a
@@ -125,7 +158,8 @@ conversion can report changes across the configured provider order.
 Prepared siblings and the mixed coordinator skip repeat portable preparation.
 No graph conversion runs in token execution.
 
-The ignored `graph_preparation_cost` release test builds a 64-node opset-11
+The following measurements cover the #4056 implementation, before #4059
+and #4063. The ignored `graph_preparation_cost` release test builds a 64-node opset-11
 Relu/Softmax chain and checks its outputs against the legacy flattening
 semantics. The reference was 3b06eb036 with the identical test. The candidate
 was rebuilt from 508dc6d8a after the export and accelerator policy checks. The machine reported Apple M5 Ultra (Virtual). ORT was unavailable.

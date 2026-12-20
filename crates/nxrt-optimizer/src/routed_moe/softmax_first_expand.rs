@@ -1,6 +1,6 @@
 //! Restore the source occurrence axis before independently placing projections.
 //! The router input already contains probabilities: no Softmax or rerouting is
-//! introduced, and Exp sees the complete [T,k,I] tensor.
+//! introduced, and Exp sees the complete `[T,k,I]` tensor.
 use crate::{OptimizationPass, OptimizerError, PassContext, Result};
 use nxrt_ir::routed_moe::{
     BankEncoding,

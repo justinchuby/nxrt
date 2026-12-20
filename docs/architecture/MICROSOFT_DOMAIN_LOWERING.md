@@ -18,16 +18,15 @@ Execution Providers (see [`RULES.md`](../../RULES.md) §2 and
      `nxrt-mobius`) or device-independent optimization passes.
 
 2. **Pre-EP lowering to standard ONNX.**
-   Before handing a graph to Execution Providers, the device-independent
-   optimization stage runs `nxrt_optimizer::MicrosoftDomainLowering` to
+   With `optimization=all`, session ingress runs
+   `nxrt_optimizer::MicrosoftDomainLowering` before provider selection to
    rewrite eligible `com.microsoft` operators into exact standard `ai.onnx`
    (opset 17–29) operators—or `pkg.torch.aten` (opset 1, with a portable
    model-local `FunctionProto` when exported) when no standard ONNX operator
    exists (such as linear algebra decompositions and matrix inversion).
 
-   Setting session option `"optimization" = "none"` remains a strict no-op
-   escape hatch for differential testing, diagnostics, and legacy kernel
-   conformance.
+   Both `basic` and `none` skip this ingress step. Provider-specific
+   compilation and required partition handling still apply.
 
 3. **EP-side fusion of standard ONNX for zero performance regressions.**
    Execution Providers must not depend on `com.microsoft` operators being
@@ -56,8 +55,9 @@ Execution Providers (see [`RULES.md`](../../RULES.md) §2 and
 
 ## 2. Pre-EP Lowering Table (`MicrosoftDomainLowering`)
 
-`MicrosoftDomainLowering` runs inside `OptimizationLevel::All` before
-`StandardOpFusion` and before EP claim/compile:
+Ingress runs the lowering pass alone. Providers using the
+[shared native helper](EP_GRAPH_PREPARATION.md) at `optimization=all`
+also run it on their private candidate in the following sequence.
 
 ```text
 GroupedMatMulTransposeFusion

@@ -39,7 +39,7 @@ pub fn normalize_domain(domain: &str) -> &str {
 /// Accepts *both* spellings (`""` and `"ai.onnx"`). Use this on paths that see
 /// raw proto or external input before normalization (loader validation, encoder
 /// write-back, display). On already-loaded IR, prefer [`str::is_empty`] or
-/// [`Node::is_default_domain`], which rely on the post-load invariant.
+/// [`crate::Node::is_default_domain`], which rely on the post-load invariant.
 #[inline]
 #[must_use]
 pub fn is_default_domain(domain: &str) -> bool {

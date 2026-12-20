@@ -2,8 +2,8 @@
 //! [`nxrt_optimizer::MicrosoftDomainLowering`].
 //!
 //! Covers all 17 lowered `com.microsoft` operators across BOTH:
-//! * pre-EP optimization (`nxrt_optimizer::standard_fusion_passes()` —
-//!   asserting ZERO `com.microsoft` nodes remain before EP handoff)
+//! * the standalone portable pipeline (`nxrt_optimizer::standard_fusion_passes()`,
+//!   asserting ZERO `com.microsoft` nodes remain in the candidate)
 //! * full `InferenceSession` execution (`optimization="all"` vs
 //!   `optimization="none"` running legacy `com.microsoft` CPU kernels, or exact
 //!   mathematical references for `com.microsoft` ops without a CPU legacy kernel
@@ -143,7 +143,7 @@ fn assert_close(label: &str, actual: &[Tensor], expected: &[Tensor], atol: f64) 
     }
 }
 
-/// Verify pre-EP `standard_fusion_passes()` eliminates all `com.microsoft`
+/// Verify standalone `standard_fusion_passes()` eliminates all `com.microsoft`
 /// nodes, then run both `optimization="none"` (legacy `com.microsoft` CPU
 /// kernel) and default `optimization="all"` via `model_bytes` and `from_graph`
 /// and assert numerical parity within `atol`.
@@ -154,14 +154,14 @@ fn assert_lowering_parity(
     expect_zero_msft_in_session: bool,
     atol: f64,
 ) {
-    // 1. Pre-EP pipeline must leave ZERO com.microsoft nodes.
+    // 1. Standalone pipeline must leave ZERO com.microsoft nodes.
     let mut pre_ep = graph.clone();
     run_passes(&mut pre_ep, &standard_fusion_passes(), &PassContext::new())
-        .unwrap_or_else(|e| panic!("{label}: pre-EP passes failed: {e}"));
+        .unwrap_or_else(|e| panic!("{label}: portable passes failed: {e}"));
     assert_eq!(
         count_msft(&pre_ep),
         0,
-        "{label}: expected 0 com.microsoft nodes after pre-EP lowering, got {}",
+        "{label}: expected 0 com.microsoft nodes after portable lowering, got {}",
         count_msft(&pre_ep)
     );
 
