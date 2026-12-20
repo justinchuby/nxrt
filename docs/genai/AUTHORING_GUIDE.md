@@ -320,6 +320,35 @@ sampling graph consumes LM logits and recent codes at each step. Its output
 feeds the next LM invocation. The seed and the solver schedule are export
 settings. Durations vary per request within the exported position budget.
 
+### Reusing deterministic prefill results
+
+The exporter declares which components have reusable initial outputs in
+`generate`, `stream` and `codes`. For example, these names refer to the
+component registry of the same package.
+
+```yaml
+manifest:
+  prefill_cache_components: [lm_prelude, lm_recurrent_block, lm_coda]
+```
+
+Listing a component asserts that its outputs depend only on immutable weights
+and its explicit input tensors. Omit sampling, random operators and components
+that read external or mutable state. At least one input must be empty, such as
+the initial KV history. All named inputs must match in dtype, shape and bytes,
+including any recurrent state. Changing the caption or the encoded duration
+changes the prefix. The sampler and subsequent decoding still run.
+
+The Native Host interpreter shares detached prefill snapshots within one
+loaded model across its resident programs and invocation workers. The cache
+requires an effect-free invocation-local root without adapters, speculative
+execution or persistent kernel state. Private workspaces and components with
+in-place KV bindings bypass it. The engine retains at most 32 entries under
+`EngineConfig::pipeline_cache_bytes` (512 MiB by default). Set it to zero
+to disable reuse, including when requests must be isolated. A cache miss or
+insufficient cache space leaves the ordinary execution path available.
+
+### Branching a score
+
 To branch a score, load the standalone `continue_codes` variant. Set
 `total_frames` once for the whole song and supply the same value and
 caption on each turn. The prompt includes the duration. Each turn advances

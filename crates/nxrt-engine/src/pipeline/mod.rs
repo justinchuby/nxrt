@@ -21,6 +21,7 @@ use nxrt_model_io::PipelineModelDirectory;
 use nxrt_model_io::Tokenizer;
 use nxrt_model_io::Value;
 mod models;
+mod prefill;
 use crate::engine::LoadOptions;
 pub(crate) use models::WorkflowModels;
 use std::cell::RefCell;
@@ -1714,6 +1715,19 @@ impl WorkflowRuntime {
                 &config.onnx_load_limits,
             )?;
             components.bind_semantic_payload_scope(session_allocation_scope.clone())?;
+            if config.pipeline_cache_bytes > 0
+                && !workflow.manifest.prefill_cache_components.is_empty()
+                && invocation_local(&workflow)
+                && speculative.is_none()
+                && directory.adapters.is_none()
+                && matches!(device, crate::NativeDecodeDevice::Cpu)
+                && !components.has_semantic_execution_state()?
+            {
+                components.prefill_cache = Some(Arc::new(prefill::PrefillCache::new(
+                    config.pipeline_cache_bytes,
+                    session_allocation_scope.clone(),
+                )));
+            }
             if config.native_state_files != crate::NativeStateFilePolicy::Disabled {
                 let support = (|| -> anyhow::Result<_> {
                     state_file::require_supported_platform()?;
@@ -3349,6 +3363,7 @@ pub(crate) struct InvocationSources {
     plan: Arc<runtime_state::WorkflowPlan>,
     models: WorkflowModels,
     components: NativeProgramSources,
+    prefill_cache: Option<Arc<prefill::PrefillCache>>,
     scope: crate::ProcessorAllocationScope,
 }
 
@@ -3359,6 +3374,7 @@ impl InvocationSources {
             !components.has_semantic_execution_state()?,
             "parallel workflow placement introduced persistent kernel state. Use --parallel 1"
         );
+        components.prefill_cache = self.prefill_cache.clone();
         let runtime = WorkflowRuntime {
             plan: Arc::clone(&self.plan),
             worker: runtime_state::WorkerRuntimeState::new(self.scope.clone()),
@@ -3390,21 +3406,21 @@ impl WorkflowRuntime {
                     .all(|p| invocation_local(&p.plan.workflow)),
             "parallel invocation workers require independent Native workflows with invocation-local state, no effects, adapters or hosted decoding. Use --parallel 1"
         );
-        let components = self
+        let mut components = self
             .backend
             .native_components
             .as_ref()
             .context("parallel workflow requires Native graph sessions. Use --parallel 1")?
             .try_borrow_mut()
-            .context("workflow components are busy. Create workers before serving requests")?
-            .invocation_sources()?;
+            .context("workflow components are busy. Create workers before serving requests")?;
         Ok(InvocationSources {
             plan: Arc::clone(&self.plan),
             models: self.backend.models.sibling(
                 self.backend.models.assets.directory.clone(),
                 &Default::default(),
             ),
-            components,
+            prefill_cache: components.prefill_cache.clone(),
+            components: components.invocation_sources()?,
             scope: self.worker.session_allocation_scope.clone(),
         })
     }

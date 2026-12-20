@@ -597,6 +597,17 @@ def _publish_variants(out_dir, package, program, decoder):
                     "streaming_program": "stream_audio",
                     "resident_programs": ["codes", "render", "render_audio"],
                 }
+        if name in ("generate", "stream", "codes"):
+            entries = [workflow]
+            if name == "generate":
+                named = doc["pipeline"]["additional_workflows"]
+                entries.extend([named["stream_audio"], named["codes"]])
+            for program_spec in entries:
+                program_spec.setdefault("manifest", {})["prefill_cache_components"] = [
+                    "lm_prelude",
+                    "lm_recurrent_block",
+                    "lm_coda",
+                ]
         weights = {shards[key] for key in learned.intersection(workflow["components"])}
         hardware = dict(package["hardware_requirements"])
         if all(path.is_file() for path in weights):

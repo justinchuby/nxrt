@@ -227,6 +227,11 @@ class PackageTest(unittest.TestCase):
             stream = workflows["stream"]
             for key, component in stream["components"].items():
                 self.assertEqual(full["components"][key], component)
+            for name in ("generate", "stream", "codes"):
+                self.assertEqual(
+                    workflows[name]["manifest"]["prefill_cache_components"],
+                    ["lm_prelude", "lm_recurrent_block", "lm_coda"],
+                )
             entry = full["manifest"]["streaming_program"]
             programs = json.loads((root / "inference_metadata.yaml").read_text())[
                 "pipeline"
@@ -239,6 +244,13 @@ class PackageTest(unittest.TestCase):
                 self.assertNotIn("components", programs[name])
                 if name in ("codes", "render"):
                     self.assertEqual(programs[name]["steps"], workflows[name]["steps"])
+            for name in ("codes", entry):
+                self.assertEqual(
+                    programs[name]["manifest"]["prefill_cache_components"],
+                    full["manifest"]["prefill_cache_components"],
+                )
+            for name in ("render", "render_audio"):
+                self.assertNotIn("prefill_cache_components", programs[name]["manifest"])
             self.assertNotIn("components", programs[entry])
             self.assertEqual(programs[entry]["steps"], stream["steps"])
             self.assertEqual(

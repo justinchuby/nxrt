@@ -911,11 +911,11 @@ pub struct EngineConfig {
     pub allow_runtime_override: bool,
     /// Static device/host weight placement policy.
     pub device_policy: DevicePolicy,
-    /// Byte budget for a pipeline's memoized prompt-phase (encoder) outputs.
+    /// Byte budget for a pipeline's memoized prompt-phase outputs and their
+    /// exact input snapshots, shared by resident programs and invocation workers.
     ///
-    /// Re-asking about the same picture should not re-run the vision encoder,
-    /// so its outputs are kept, keyed by the exact bytes that produced them.
-    /// `0` disables the cache and every turn recomputes.
+    /// Only declared deterministic prefill components with an empty input
+    /// are eligible. `0` disables reuse and every turn recomputes.
     pub pipeline_cache_bytes: u64,
     /// Maximum number of native session token histories to retain before the
     /// least-recently-used one is dropped. Defaults to 8. `0` disables the

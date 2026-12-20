@@ -19,6 +19,19 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
             return;
         }
     };
+    for name in &workflow.manifest.prefill_cache_components {
+        if !workflow.components.get(name).is_some_and(|c| {
+            matches!(
+                c.implementation,
+                crate::ComponentImplementation::Onnx { .. } | crate::ComponentImplementation::Graph
+            ) && c.effects.is_empty()
+                && c.cache_affects_state.is_empty()
+                && !c.application_overridable
+                && c.row_scope.is_none()
+        }) {
+            errors.push(format!("pipeline.workflow.manifest.prefill_cache_components '{name}' requires a deterministic, non-overridable graph component without effects, row scope or external state dependencies. Remove it from the cache declaration"));
+        }
+    }
     for name in &workflow.manifest.session_input_cells {
         let valid = workflow.state.get(name).is_some_and(|state| {
             let mut carries = workflow

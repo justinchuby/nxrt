@@ -7580,6 +7580,14 @@
           },
           "type": "object"
         },
+        "prefill_cache_components": {
+          "description": "Deterministic graph components eligible for exact input reuse when\nan input tensor is empty (for example, an initial attention history).\nEvery observable dependency must be an input or immutable weight.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
         "resident_programs": {
           "description": "Invocation-local programs borrowing the root worker's component\nsessions. They cannot execute concurrently with the root.",
           "items": {
