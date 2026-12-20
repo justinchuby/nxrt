@@ -5,11 +5,17 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import export_precision
 from ace_music_generation import CODE_COUNT, _write_policy
 from onnx.reference import ReferenceEvaluator
 
 
-class CodePolicyTest(unittest.TestCase):
+class FloatWorkflowTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(export_precision.export_scope("FP32 workflow fixture"))
+
+
+class CodePolicyTest(FloatWorkflowTest):
     def test_full_and_restricted_projections(self):
         first = 7
         for width in (CODE_COUNT, CODE_COUNT + first):
@@ -49,7 +55,7 @@ class CodePolicyTest(unittest.TestCase):
                 self.assertEqual(run(2, 0.99)[0].item(), first + 1)
 
 
-class PackageTest(unittest.TestCase):
+class PackageTest(FloatWorkflowTest):
     def test_partial_reexport_rejects_inconsistent_position_tables(self):
         import onnx
         from ace_music_generation import _lm_capacity

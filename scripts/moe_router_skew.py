@@ -39,6 +39,7 @@ def patch_outputs():
             vi = g.output.add()
             vi.name = name
             vi.type.tensor_type.elem_type = onnx.TensorProto.INT64
+    # export-precision: diagnostic copy exposing router scores
     onnx.save(m, PATCHED)
     return topk_sel
 

@@ -11,6 +11,12 @@ from collections import Counter
 from pathlib import Path
 
 
+if __package__:
+    from . import export_precision
+else:
+    import export_precision
+
+
 REPO_ID = "bartowski/Qwen2.5-0.5B-Instruct-GGUF"
 GGUF_FILENAME = "Qwen2.5-0.5B-Instruct-IQ4_XS.gguf"
 TOKENIZER_ID = "Qwen/Qwen2.5-0.5B-Instruct"
@@ -21,6 +27,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mobius-root", type=Path, required=True)
     parser.add_argument("--artifact-root", type=Path, required=True)
+    export_precision.add_precision_argument(parser)
     return parser.parse_args()
 
 
@@ -73,7 +80,8 @@ def main() -> None:
         keep_quantized=True,
         execution_provider="cpu",
     )
-    package.save(str(model_dir), external_data="onnx")
+    with export_precision.export_scope(args.allow_fp32):
+        export_precision.save_package(package, str(model_dir), external_data="onnx")
     write_inference_metadata(package, str(model_dir), max_sequence_length=512)
     AutoTokenizer.from_pretrained(TOKENIZER_ID).save_pretrained(model_dir)
 
@@ -83,6 +91,7 @@ def main() -> None:
     # PR #406 emits the custom-domain nodes but omits the required opset import.
     if not any(item.domain == CUSTOM_DOMAIN for item in model.opset_import):
         model.opset_import.append(onnx.helper.make_opsetid(CUSTOM_DOMAIN, 1))
+        # export-precision: opset import repair on the already checked package
         onnx.save_model(model, model_path)
 
     formats: Counter[str] = Counter()

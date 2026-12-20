@@ -53,6 +53,7 @@ def rewrite_accuracy_level_1(source_dir: Path, output_dir: Path) -> int:
         else:
             accuracy.i = 1
         changed += 1
+    # export-precision: explicit FP32 numerical reference
     onnx.save(graph, output_dir / "model.onnx")
     return changed
 

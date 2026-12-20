@@ -55,6 +55,7 @@ def _save(model: onnx.ModelProto, path: Path) -> None:
     model.ir_version = IR_VERSION
     onnx.checker.check_model(model, full_check=True)
     path.parent.mkdir(parents=True, exist_ok=True)
+    # export-precision: synthetic static KV conformance fixture
     onnx.save(model, str(path))
     print(f"wrote {path.relative_to(Path.cwd())} ({path.stat().st_size} bytes)")
 
