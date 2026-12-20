@@ -748,16 +748,29 @@ impl WorkflowRuntime {
                         .as_ref()
                         .map(|set| set.borrow().loop_locality.clone())
                 });
-                let _lease = if let (Some(group), Some(locality)) = (group, locality.as_ref())
+                let mut lease = if let (Some(group), Some(locality)) = (group, locality.as_ref())
                     && limit > 1
                 {
-                    locality.enter(group, || {
+                    use nxrt_scheduler::locality::LoopPriority;
+                    let priority = if host.as_deref().is_some_and(WorkflowNodeHost::first_window) {
+                        LoopPriority::FirstWindow
+                    } else {
+                        LoopPriority::Regular
+                    };
+                    locality.enter(group, priority, || {
                         host.as_deref().map_or(Ok(()), WorkflowNodeHost::check_wait)
                     })?
                 } else {
                     None
                 };
                 for index in 0..limit {
+                    if index > 0
+                        && let Some(active) = lease.take()
+                    {
+                        lease = active.between_iterations(|| {
+                            host.as_deref().map_or(Ok(()), WorkflowNodeHost::check_wait)
+                        })?;
+                    }
                     if !self.advance_workflow_loop(
                         &plan,
                         workflow,

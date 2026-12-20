@@ -1701,6 +1701,11 @@ pub(crate) trait WorkflowNodeHost {
         Ok(())
     }
 
+    /// Whether this stage is producing its first stable window.
+    fn first_window(&self) -> bool {
+        false
+    }
+
     /// Poll cancellation while waiting without invoking user checkpoints.
     fn check_wait(&self) -> anyhow::Result<()> {
         Ok(())

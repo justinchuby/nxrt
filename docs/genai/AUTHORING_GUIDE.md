@@ -580,7 +580,13 @@ The interpreter acquires the group after setup and releases it when the
 loop exits, including on error. Loops limited to one iteration skip the
 wait. Different names and independent model loads do not compete for
 the same group. Waiting workers poll cancellation and can proceed
-independently after three seconds. The hint cannot enforce synchronization
+independently after three seconds per acquisition.
+
+A stage producing its first window has priority within its group. Between
+iterations, a regular loop can release its turn once for a waiting first
+window, then wait up to another three seconds to resume. A first window
+or resumed loop keeps its turn until it exits. This applies to window
+stages regardless of transport. The hint cannot enforce synchronization
 or protect mutable state. Do not rely on it for correctness.
 
 The ACE Music export option `--group-denoising` applies this hint to each
@@ -588,8 +594,8 @@ window's solver across the buffered, streaming and render programs. It
 can reduce recompilation when workers repeatedly switch between input
 shapes that cannot stay compiled together. It leaves code generation
 and audio decoding outside the group. Measure both submission orders.
-A short stream arriving behind a longer solver can wait longer for first
-audio even when the pair finishes sooner.
+Giving a late stream an earlier first window can delay buffered output
+and add graph switches. Measure first audio and total time together.
 
 #### Batching
 
