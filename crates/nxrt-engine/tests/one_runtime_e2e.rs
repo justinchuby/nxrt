@@ -130,8 +130,7 @@ fn session_lifecycle_is_one_api() -> anyhow::Result<()> {
 #[test]
 fn shape_specific_diagnostics_are_uniform() -> anyhow::Result<()> {
     let decoder = Engine::from_dir(&decoder_package(), EngineConfig::default())?;
-    // A decoder package has no islands and no adapters; asking is legal.
-    assert!(decoder.execution_island_diagnostics().is_empty());
+    // A decoder package has no adapters; asking is legal.
     assert_eq!(
         decoder.adapter_lifecycle_diagnostic(),
         Default::default(),

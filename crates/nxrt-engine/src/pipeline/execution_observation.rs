@@ -247,11 +247,6 @@ impl WorkflowExecutionObservation {
         }
     }
 
-    pub(crate) fn clear_provenance(&mut self) {
-        self.receipts.clear();
-        self.contexts.clear();
-    }
-
     pub(crate) fn invalidate<'a>(&mut self, outputs: impl IntoIterator<Item = &'a str>) {
         for output in outputs {
             self.receipts.remove(output);

@@ -1308,9 +1308,7 @@ pub(crate) fn for_each_workflow_emit<'a>(
             }
         }
         WorkflowNode::Emit { .. } => visit(node),
-        WorkflowNode::Invoke { .. }
-        | WorkflowNode::Transfer { .. }
-        | WorkflowNode::ExecutionIsland { .. } => {}
+        WorkflowNode::Invoke { .. } | WorkflowNode::Transfer { .. } => {}
     }
 }
 
@@ -1418,7 +1416,6 @@ pub(super) fn collect_workflow_value_uses(node: &WorkflowNode, uses: &mut HashMa
             }
         }
         WorkflowNode::Transfer { input, .. } => used(input),
-        WorkflowNode::ExecutionIsland { .. } => {}
     }
 }
 
@@ -1456,8 +1453,7 @@ pub(crate) fn compile_movable_emit_values(
             }
             WorkflowNode::Invoke { .. }
             | WorkflowNode::Emit { .. }
-            | WorkflowNode::Transfer { .. }
-            | WorkflowNode::ExecutionIsland { .. } => {}
+            | WorkflowNode::Transfer { .. } => {}
         }
     }
 
@@ -1467,47 +1463,6 @@ pub(crate) fn compile_movable_emit_values(
     collect_emits(node, &mut emits);
     emits.retain(|value| uses.get(value) == Some(&1) && !workflow.inputs.contains_key(value));
     emits
-}
-
-pub(crate) fn compile_aliasable_output_values(
-    node: &WorkflowNode,
-) -> std::collections::HashSet<String> {
-    fn collect_single_run_outputs(
-        node: &WorkflowNode,
-        repeated: bool,
-        outputs: &mut std::collections::HashSet<String>,
-    ) {
-        match node {
-            WorkflowNode::Sequence { nodes } => {
-                for node in nodes {
-                    collect_single_run_outputs(node, repeated, outputs);
-                }
-            }
-            WorkflowNode::Invoke {
-                outputs: produced, ..
-            } if !repeated => outputs.extend(produced.values().cloned()),
-            WorkflowNode::Loop { setup, body, .. } => {
-                collect_single_run_outputs(setup, repeated, outputs);
-                collect_single_run_outputs(body, true, outputs);
-            }
-            WorkflowNode::Branch { cases, default, .. } => {
-                for case in cases.values() {
-                    collect_single_run_outputs(case, repeated, outputs);
-                }
-                if let Some(default) = default {
-                    collect_single_run_outputs(default, repeated, outputs);
-                }
-            }
-            WorkflowNode::Invoke { .. }
-            | WorkflowNode::Emit { .. }
-            | WorkflowNode::Transfer { .. }
-            | WorkflowNode::ExecutionIsland { .. } => {}
-        }
-    }
-
-    let mut outputs = std::collections::HashSet::new();
-    collect_single_run_outputs(node, false, &mut outputs);
-    outputs
 }
 
 // A cold-proven delivery-only output keeps one current chunk in its VM slot.
@@ -2145,21 +2100,6 @@ pub(super) fn workflow_row_selection_name(workflow: &nxrt_metadata::WorkflowSpec
             )
         })
         .map(|(name, _)| name.as_str())
-}
-
-/// Component invocations reachable from a node, in order.
-///
-/// An execution island keeps its pre-fusion node as a fallback, which is the
-/// only place the original per-component port bindings survive; fusion rewrites
-/// them into one flat session signature.
-pub(super) fn invoke_bindings(node: &WorkflowNode) -> Vec<(&str, &BTreeMap<String, String>)> {
-    match node {
-        WorkflowNode::Invoke {
-            component, inputs, ..
-        } => vec![(component.as_str(), inputs)],
-        WorkflowNode::Sequence { nodes } => nodes.iter().flat_map(invoke_bindings).collect(),
-        _ => Vec::new(),
-    }
 }
 
 pub(super) fn workflow_scalar_usize(values: &PipelineTensors, name: &str) -> anyhow::Result<usize> {

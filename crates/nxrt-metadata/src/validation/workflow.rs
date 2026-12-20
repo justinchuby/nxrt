@@ -873,9 +873,7 @@ pub(super) fn validate_emit_batch_layout_consistency(
                 ));
             }
         }
-        WorkflowNode::Invoke { .. }
-        | WorkflowNode::Transfer { .. }
-        | WorkflowNode::ExecutionIsland { .. } => {}
+        WorkflowNode::Invoke { .. } | WorkflowNode::Transfer { .. } => {}
     }
 }
 
@@ -1056,9 +1054,7 @@ pub(super) fn validate_compaction_derivability(
                 }
             }
         }
-        WorkflowNode::Invoke { .. }
-        | WorkflowNode::Transfer { .. }
-        | WorkflowNode::ExecutionIsland { .. } => {}
+        WorkflowNode::Invoke { .. } | WorkflowNode::Transfer { .. } => {}
     }
 }
 
@@ -2077,7 +2073,6 @@ pub(super) fn validate_workflow_node(
                 value_contracts.insert(output.clone(), contract);
             }
         }
-        WorkflowNode::ExecutionIsland { .. } => {}
     }
 }
 
@@ -2896,7 +2891,6 @@ pub(super) fn validate_optional_input_guards(
             input: transfer_input,
             ..
         } => check(transfer_input, &format!("{path}.input"), errors),
-        WorkflowNode::ExecutionIsland { .. } => {}
     }
 }
 

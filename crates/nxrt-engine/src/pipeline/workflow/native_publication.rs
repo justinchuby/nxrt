@@ -839,11 +839,6 @@ impl WorkflowGenerationCursor {
                 "adapter selection is prepared once for a complete pass",
             ));
         }
-        if !runtime.backend.execution_islands.is_empty() {
-            return Err(PerTokenCursorIneligible::new(
-                "fused execution islands establish whole-pass bindings",
-            ));
-        }
         if runtime
             .plan
             .workflow
@@ -1302,8 +1297,7 @@ pub(super) fn validate_per_token_suspend_boundaries(
             WorkflowNode::Emit { .. } | WorkflowNode::Transfer { .. } => {}
             WorkflowNode::Sequence { .. }
             | WorkflowNode::Loop { .. }
-            | WorkflowNode::Branch { .. }
-            | WorkflowNode::ExecutionIsland { .. } => {
+            | WorkflowNode::Branch { .. } => {
                 return Err(PerTokenCursorIneligible::new(
                     "the generation-loop body has nested control flow between scheduler boundaries",
                 ));
@@ -1349,9 +1343,7 @@ pub(super) fn contains_decode_core_contract(
                     .as_deref()
                     .is_some_and(|node| contains_decode_core_contract(node, workflow))
         }
-        WorkflowNode::Emit { .. }
-        | WorkflowNode::Transfer { .. }
-        | WorkflowNode::ExecutionIsland { .. } => false,
+        WorkflowNode::Emit { .. } | WorkflowNode::Transfer { .. } => false,
     }
 }
 

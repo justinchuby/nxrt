@@ -10,7 +10,7 @@
 //! while the real weights are unavailable, and to surface native CUDA
 //! graph-capture/replay/fallback counters and a coarse VRAM delta. Ignored by
 //! default (hardware/timing-sensitive, like the existing
-//! `workflow_islands_are_competitive_with_native_composites` convention); run
+//! `native_workflows_are_competitive_with_direct_composites` convention); run
 //! explicitly:
 //!
 //! ```bash

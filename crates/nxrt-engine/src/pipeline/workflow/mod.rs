@@ -1,17 +1,13 @@
 //! Universal typed workflow interpreter.
-use nxrt_ort::OrtValueExt as _;
 
 use std::collections::BTreeMap;
 
 use super::output::OutputPublicationJournal;
-use super::runtime_state::{GraphCaptureId, PassId};
 use super::turn_transaction::{
     TurnAbortReason, TurnPublicationMode, TurnStateBaseline, TurnTransaction,
 };
 use super::*;
 use crate::decode::clone_value;
-use nxrt_metadata::{StateAliasing, StatePortAccess};
-use nxrt_ort::{IoBinding, Session};
 #[path = "../streaming_audio.rs"]
 mod streaming_audio;
 
@@ -54,8 +50,7 @@ mod execution;
 mod fast_index;
 use device_bridge::*;
 pub(crate) use device_bridge::{
-    ComponentBindingKey, ComponentOutputKey, SessionLeaseGuard, StableComponentBinding,
-    WorkflowPerformanceCounters, WorkflowRunTelemetry, compile_device_bridge_components,
+    SessionLeaseGuard, WorkflowPerformanceCounters, WorkflowRunTelemetry,
     supports_workflow_adapter, workflow_prompt_continuation,
 };
 pub use device_bridge::{
@@ -86,16 +81,6 @@ impl WorkflowRuntime {
                 .saturating_add(1),
         );
         let device_id = value.device_id()?;
-        if let Some(island) = self
-            .backend
-            .execution_islands
-            .iter()
-            .find(|island| island.cuda_device_id() == Some(device_id))
-        {
-            return island.materialize_host(value);
-        }
-        // Native backend: no execution islands exist, but a native component may
-        // still hand back a device-resident value. Materialize it to host with a
         // standalone device→host copy (the interpreter's host-policy boundaries
         // — branch predicates, adapters, emit — need host bytes).
         // SAFETY: the value is a completed output on the resolved device.
@@ -115,15 +100,7 @@ impl WorkflowRuntime {
             return Ok(());
         }
         let device_id = value.device_id()?;
-        let host = if let Some(island) = self
-            .backend
-            .execution_islands
-            .iter()
-            .find(|island| island.cuda_device_id() == Some(device_id))
-        {
-            island.materialize_host(value)?
-        } else {
-            // Native backend: no islands; standalone device→host copy.
+        let host = {
             // SAFETY: the native component has published this output on its
             // owning device. The owner remains live through the download.
             unsafe { super::device_transfer::materialize_cuda_on_host(value, device_id) }
@@ -215,7 +192,6 @@ impl WorkflowRuntime {
             } else {
                 0.0
             },
-            islands: self.execution_island_diagnostics(),
         }
     }
 
@@ -973,8 +949,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
         let engine = self.engine;
         engine.worker.last_output_publications.borrow_mut().clear();
-        // One named owner for everything this pass alone holds (§3.3): its id
-        // and the telemetry it accumulates. Both end with the pass.
+        // Telemetry belongs to this pass, including its nested calls.
         let mut pass = engine.begin_pass(self.max_iterations_only);
         pass.telemetry.private_host_workspace = self.private_host_workspace;
         #[cfg(feature = "workflow-test-support")]
@@ -987,9 +962,6 @@ impl<'a> WorkflowExecutionPlan<'a> {
             pass.telemetry.execution.require_generation_chain();
         }
         pass.telemetry.generation_output = self.generation_output.clone();
-        for island in &engine.backend.execution_islands {
-            island.begin_execution(pass.id);
-        }
         let workflow = &engine.plan.workflow;
         if matches!(
             workflow.publication_mode,
@@ -1808,9 +1780,9 @@ pub(crate) use native_publication::{
 };
 use values::*;
 pub(crate) use values::{
-    compile_aliasable_output_values, compile_movable_emit_values, for_each_workflow_emit,
-    literal_element_bytes, validate_workflow_value, workflow_dynamic_symbols,
-    workflow_literal_value_with_shape, workflow_row_wise_outputs, workflow_value_dtype,
+    compile_movable_emit_values, for_each_workflow_emit, literal_element_bytes,
+    validate_workflow_value, workflow_dynamic_symbols, workflow_literal_value_with_shape,
+    workflow_row_wise_outputs, workflow_value_dtype,
 };
 pub(crate) use values::{emit_chunk_contract_for_shape, validate_workflow_tensor_layout};
 

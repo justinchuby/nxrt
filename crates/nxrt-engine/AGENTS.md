@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Invoke declared workflow components directly and reserve source weights once. Leave graph fusion to EPs and ahead-of-time tooling.
 - Keep one Native decoder owner per engine. Use complete committed boundaries for named forks and checkpoint restore. Keep ORT page mirroring and reference state under cfg(test).
 - Bind indexed static-cache writes to the committed cursor and pass the valid post-write length separately. Never count these complete replacement tensors as paged KV.
 - Compare model outputs through tests/common/reference.rs with a real nxrt-ort reference session. Keep sampling and benchmark loops out of the ORT adapter.

@@ -1033,12 +1033,11 @@ fn a_carrier_decides_what_is_attended_and_what_is_recomputed() -> anyhow::Result
     );
     assert_eq!(interpreted.session_token_count(session)?, conversation);
 
-    // An ORT decode core attends its retained sequence from KV.
+    // A Native decoder retains its own cache but does not prepend a rendered conversation.
     let tiny = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
     let mut decode_core = Engine::from_dir(
         &tiny,
         EngineConfig {
-            decode_backend: EngineDecodeBackend::Ort,
             ..EngineConfig::default()
         },
     )?;
@@ -1052,10 +1051,10 @@ fn a_carrier_decides_what_is_attended_and_what_is_recomputed() -> anyhow::Result
     assert_eq!(
         decode_core.session_prefill_carry(session)?,
         nxrt_engine::SessionPrefillCarry {
-            attended: 3 + first.token_ids.len(),
+            attended: 0,
             reprefilled: 0,
         },
-        "the retained sequence is attended without being re-prefilled"
+        "the private cache contributes no extra prompt rows"
     );
     assert_eq!(decode_core.session_conversation(session)?, None);
 
@@ -1867,12 +1866,12 @@ fn workflow_file_corrupt_inventory_checksum_eof_and_quota_refuse_without_mutatio
     engine.generate_in_session(owner, tokens(&[2, 4, 3], 1))?;
     let original = workflow_file(&engine, owner)?;
     let mut bad_version = original.clone();
-    bad_version[7] = b'2';
+    bad_version[7] = 0xff;
     let mut reader = std::io::Cursor::new(&bad_version);
     let error = engine
         .restore_workflow_session_state(owner, &mut reader, Default::default())
         .expect_err("unknown format version must not publish");
-    assert!(format!("{error:#}").contains("unsupported workflow state magic/version"));
+    assert!(format!("{error:#}").contains("unsupported workflow state format"));
     assert_eq!(reader.position(), 8, "reject before reading identity");
     assert_eq!(workflow_file(&engine, owner)?, original);
     let mut bad_checksum = original.clone();

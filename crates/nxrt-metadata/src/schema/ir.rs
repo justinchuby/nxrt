@@ -1416,10 +1416,6 @@ pub enum WorkflowNode {
         output: String,
         device: DeviceKind,
     },
-    /// Planner-lowered optimizer/capture unit. Never serialized.
-    ExecutionIsland {
-        id: usize,
-    },
 }
 
 fn default_true() -> bool {

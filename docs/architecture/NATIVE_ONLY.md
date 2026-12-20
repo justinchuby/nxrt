@@ -287,3 +287,16 @@ sessions, and speculative participants travel with the target.
 Run paged eviction, failed KV publication and missing-logits comparisons
 against raw reference sessions in the Engine unit tests. Those tests own
 their graph inputs and page tables. They cannot select a product decoder.
+
+### Workflow components
+
+The interpreter invokes the components declared by the package. Native
+sessions own the executable graphs and provider memory. The workflow
+governor reserves the source weights once. It no longer estimates duplicate
+initializers for a linked ORT graph. CUDA transfers still complete through
+the Native transfer layer.
+
+The prerelease execution island diagnostics and the internal, unserialized
+workflow node have been removed. Use component invocations, publication
+timings and host staging counters from the running workflow. ORT reference
+tests execute the same component boundaries with independent sessions.

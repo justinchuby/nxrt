@@ -8,7 +8,6 @@ use nxrt_engine::{
 };
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
-use nxrt_ort::SessionOptions;
 
 fn package(name: &str, metadata: &str, models: &[(&str, &str)]) -> anyhow::Result<PathBuf> {
     let root =
@@ -818,6 +817,7 @@ pipeline:
           shape: [batch, 3, 2, 2]
           batch_layout: { kind: request_aligned, axis: 0 }
         role: video
+        value_range: zero_to_one
         stage: post_adapter
     components:
       preprocess:
@@ -1215,7 +1215,7 @@ pipeline:
 }
 
 #[test]
-fn pure_policy_chain_lowers_to_one_execution_island() -> anyhow::Result<()> {
+fn native_policy_chain_reports_component_execution() -> anyhow::Result<()> {
     let metadata = r#"
 pipeline:
   workflow:
@@ -1307,7 +1307,6 @@ pipeline:
     let mut engine = Engine::from_dir(
         &root,
         EngineConfig {
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
             ..Default::default()
         },
     )?;
@@ -1329,27 +1328,6 @@ pipeline:
     let second = run(&mut engine, 0.1)?;
     assert_eq!(second["token"].to_vec_i64()?, [0]);
 
-    let diagnostics = engine.execution_island_diagnostics();
-    assert_eq!(diagnostics.len(), 1);
-    assert_eq!(
-        diagnostics[0].components,
-        ["min_p_filter", "sampler", "termination"]
-    );
-    assert_eq!(diagnostics[0].runs, 2);
-    assert_eq!(diagnostics[0].session_runs, 2);
-    assert_eq!(diagnostics[0].eager_runs, 1);
-    assert_eq!(diagnostics[0].stable_binding_runs, 1);
-    assert_eq!(diagnostics[0].component_boundaries_elided, 2);
-    assert_eq!(diagnostics[0].linked_node_count, 7);
-    assert_eq!(diagnostics[0].host_to_device_copies, 0);
-    assert_eq!(diagnostics[0].device_to_host_copies, 0);
-    assert!(diagnostics[0].host_to_host_copies > 0);
-    assert!(diagnostics[0].stable_binding_bytes > 0);
-    assert!(diagnostics[0].total_run_ns > 0);
-    assert_eq!(
-        diagnostics[0].fallback_reason.as_deref(),
-        Some("island is not placed on CUDA")
-    );
     let performance = engine.workflow_performance_diagnostic();
     assert_eq!(performance.runs, 2);
     assert_eq!(performance.last_component_invocations, 3);
@@ -1376,16 +1354,11 @@ pipeline:
             .with_component_override("sampler", "alternate_sampler"),
     )?;
     assert_eq!(output["token"].to_vec_i64()?, [0]);
-    assert_eq!(
-        engine.execution_island_diagnostics()[0].runs,
-        2,
-        "a selected replacement must execute the preserved unfused sequence"
-    );
     Ok(())
 }
 
 #[test]
-fn execution_island_references_external_weights_without_inlining() -> anyhow::Result<()> {
+fn native_workflow_references_external_weights_without_inlining() -> anyhow::Result<()> {
     let metadata = r#"
 pipeline:
   workflow:
@@ -1460,24 +1433,11 @@ pipeline:
             vec![2; usize::try_from(batch)?]
         );
     }
-    let options = SessionOptions::default();
-    let capture_expected = options.selects_cuda() && options.graph_capture;
-    assert_eq!(
-        engine.execution_island_diagnostics().len(),
-        usize::from(capture_expected)
-    );
-    if capture_expected {
-        let diagnostics = &engine.execution_island_diagnostics()[0];
-        assert!(diagnostics.device.starts_with("cuda:"));
-        assert!(diagnostics.capture_eligible);
-        assert_eq!(diagnostics.captures, 3);
-        assert_eq!(diagnostics.replays, 3);
-    }
     Ok(())
 }
 
 #[test]
-fn execution_island_disambiguates_sanitized_value_names() -> anyhow::Result<()> {
+fn native_workflow_disambiguates_sanitized_value_names() -> anyhow::Result<()> {
     let metadata = r#"
 pipeline:
   workflow:
@@ -1531,7 +1491,6 @@ pipeline:
     let mut engine = Engine::from_dir(
         &root,
         EngineConfig {
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
             ..Default::default()
         },
     )?;
@@ -1547,7 +1506,6 @@ pipeline:
             ),
     )?;
     assert_eq!(output["token"].to_vec_i64()?, [0]);
-    assert_eq!(engine.execution_island_diagnostics().len(), 1);
     Ok(())
 }
 
@@ -2848,28 +2806,6 @@ pipeline:
             output["final_grammar_state"].to_vec_i64()?
         );
     }
-    // Semantic outputs above apply to both backends. These counters describe
-    // the ORT component-session island optimization specifically.
-    if backend != nxrt_engine::EngineDecodeBackend::Ort {
-        return Ok(());
-    }
-    let islands = engine.execution_island_diagnostics();
-    assert!(
-        islands.iter().any(|island| {
-            island.components == ["verifier", "min_length"]
-                && island.component_boundaries_elided == 1
-        }),
-        "{islands:?}"
-    );
-    assert!(islands.iter().any(|island| {
-        island.components == ["adaptive", "guided_sampler"]
-            && island.component_boundaries_elided == 1
-    }));
-    for island in islands.iter().filter(|island| island.capture_eligible) {
-        assert_eq!(island.captures, 1);
-        assert!(island.replays >= 1);
-        assert_eq!(island.fallback_reason, None);
-    }
     Ok(())
 }
 
@@ -3242,7 +3178,7 @@ pipeline:
       advisory_count: { contract: { dtype: int64, shape: [] },
                         role: tensor, stage: pre_adapter }
       actions: { contract: { dtype: bool, shape: [] },
-                 role: event, stage: pre_adapter }
+                 role: event, family: { kind: events }, stage: pre_adapter }
     components:
       bind_state:
         implementation: { kind: binding }
@@ -3482,6 +3418,7 @@ pipeline:
       event:
         contract: { dtype: int64, shape: [batch] }
         role: event
+        family: { kind: events }
         stage: pre_adapter
       final:
         contract: { dtype: int64, shape: [batch] }
