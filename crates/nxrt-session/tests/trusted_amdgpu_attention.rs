@@ -206,6 +206,7 @@ enum FlashKey {
     PackedRmsNorm,
     PackedRmsProjection,
     PackedRmsProjectionBias,
+    PackedRmsQ8ProjectionBias,
 }
 
 #[test]
@@ -220,6 +221,13 @@ fn symbolic_rocm_retained_q5_projection_between_rms_norm_and_flash()
 fn symbolic_rocm_retained_q5_projection_bias_feeds_masked_flash()
 -> Result<(), Box<dyn std::error::Error>> {
     run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedRmsProjectionBias)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_q8_projection_bias_feeds_masked_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedRmsQ8ProjectionBias)
 }
 
 fn append_fixture_q5(bytes: &mut Vec<u8>, scale: u16, signed_code: impl Fn(usize) -> i8) {
@@ -503,7 +511,8 @@ fn run_masked_flash_with_growing_cache(
     key_source: FlashKey,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let packed = key_source != FlashKey::Host;
-    let add_bias = key_source == FlashKey::PackedRmsProjectionBias;
+    let q8 = key_source == FlashKey::PackedRmsQ8ProjectionBias;
+    let add_bias = q8 || key_source == FlashKey::PackedRmsProjectionBias;
     let project = add_bias || key_source == FlashKey::PackedRmsProjection;
     let normalize = project || key_source == FlashKey::PackedRmsNorm;
     let depth = if project { 96 } else { 64 };
@@ -752,7 +761,7 @@ fn run_masked_flash_with_growing_cache(
                     for col in 0..64 {
                         let [a, b] = projection_terms(col);
                         for block in 0..depth / 32 {
-                            append_fixture_q5(&mut bytes, 0x3800, |lane| {
+                            let code = |lane| {
                                 let position = block * 32 + lane;
                                 if position == a.0 {
                                     a.1
@@ -761,7 +770,20 @@ fn run_masked_flash_with_growing_cache(
                                 } else {
                                     0
                                 }
-                            });
+                            };
+                            if q8 {
+                                // Preserve the scalar coefficients with distinct
+                                // per-block scales and signed codes beyond Q5_0.
+                                let (scale, factor) = if block == 2 {
+                                    (0x2000_u16, 64)
+                                } else {
+                                    (0x2800_u16, 16)
+                                };
+                                bytes.extend(scale.to_le_bytes());
+                                bytes.extend((0..32).map(|lane| (code(lane) * factor) as u8));
+                            } else {
+                                append_fixture_q5(&mut bytes, 0x3800, code);
+                            }
                         }
                     }
                     let weight = graph.create_named_value(
@@ -777,8 +799,13 @@ fn run_masked_flash_with_growing_cache(
                             bytes,
                         ))),
                     );
-                    let fun = gguf_functions::packed_mul_mat(format, 64, depth as i64)
-                        .ok_or("invalid Q5_0 projection fixture geometry")?;
+                    let projection_format = if q8 {
+                        nxrt_ir::dequantize_packed::Format::Q8_0
+                    } else {
+                        format
+                    };
+                    let fun = gguf_functions::packed_mul_mat(projection_format, 64, depth as i64)
+                        .ok_or("invalid packed projection fixture geometry")?;
                     let projected = if add_bias {
                         graph.create_named_value(
                             "projected_rows",
@@ -909,6 +936,29 @@ fn run_masked_flash_with_growing_cache(
                     .is_err(),
                 "retained projection must reject replaceable packed weights"
             );
+            if q8 {
+                let mut short = graph.clone();
+                let Some(WeightRef::Inline(original)) = graph.initializer(weight) else {
+                    return Err("Q8_0 fixture requires immutable inline packed weights".into());
+                };
+                let len = original.data.len() - 1;
+                short.value_mut(weight).set_dim(0, len.into());
+                short.set_initializer(
+                    weight,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        DataType::Uint8,
+                        vec![len],
+                        original.data[..len].to_vec(),
+                    ))),
+                );
+                assert!(
+                    build(short)
+                        .execution_provider(provider.clone())
+                        .build()
+                        .is_err(),
+                    "retained Q8_0 projection must reject a short immutable weight span"
+                );
+            }
         }
         if add_bias {
             let add = graph
