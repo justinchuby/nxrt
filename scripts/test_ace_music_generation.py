@@ -191,7 +191,16 @@ class PackageTest(unittest.TestCase):
             self.assertEqual(full["steps"], workflows["stream"]["steps"])
             self.assertNotIn("lm_coda", workflows["render"]["components"])
             self.assertNotIn("audio_decoder", workflows["codes"]["components"])
+            adapter = full["components"]["speech_text_assembly"]
+            processor = json.loads(
+                (root / adapter["implementation"]["artifact"]).read_text()
+            )
+            self.assertEqual(processor["segments"], [{"field": "input"}])
             for name, component in full["components"].items():
+                if name == "speech_text_assembly":
+                    for variant in ("codes", "render"):
+                        self.assertNotIn(name, workflows[variant]["components"])
+                    continue
                 consumers = [
                     w["components"][name]
                     for w in (workflows["render"], workflows["codes"])

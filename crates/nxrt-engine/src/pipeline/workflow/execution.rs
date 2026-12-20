@@ -11,6 +11,11 @@ pub(super) struct ControlledWorkflowHost<'a, 'b> {
 }
 
 impl WorkflowNodeHost for ControlledWorkflowHost<'_, '_> {
+    fn deliver_append(&mut self, name: &str, value: &Value) -> anyhow::Result<bool> {
+        self.inner
+            .as_deref_mut()
+            .map_or(Ok(false), |inner| inner.deliver_append(name, value))
+    }
     fn logprobs(&self) -> Option<Vec<crate::TokenLogprob>> {
         self.inner.as_deref().and_then(WorkflowNodeHost::logprobs)
     }
@@ -1146,13 +1151,17 @@ impl WorkflowRuntime {
                         values.insert(output.clone(), emitted);
                     }
                     WorkflowEmitMode::Append => {
+                        let delivered = host
+                            .as_deref_mut()
+                            .map_or(Ok(false), |h| h.deliver_append(output, &emitted))?;
                         let appended = retain_append_value(
                             values.get(output),
                             emitted,
                             *axis,
-                            publication_journal
-                                .as_ref()
-                                .is_some_and(|journal| journal.is_partition_output(output)),
+                            delivered
+                                || publication_journal
+                                    .as_ref()
+                                    .is_some_and(|journal| journal.is_partition_output(output)),
                         )?;
                         values.insert(output.clone(), appended);
                     }

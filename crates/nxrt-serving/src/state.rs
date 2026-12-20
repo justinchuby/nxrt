@@ -1325,7 +1325,10 @@ fn build_pipeline_handle(
     let multimodal = nxrt_engine::multimodal::build(&directory)?;
     // Bind one original output across both supported delivery contracts.
     // A buffered WAV contract alone never grants raw streaming capability.
-    let speech = match crate::speech::load_speech_prompt_processor(model_dir)? {
+    let speech = match crate::speech::load_speech_prompt_processor(
+        &directory.root,
+        &directory.spec.workflow,
+    )? {
         None => None,
         Some(processor) => {
             let mut candidates: Vec<_> =

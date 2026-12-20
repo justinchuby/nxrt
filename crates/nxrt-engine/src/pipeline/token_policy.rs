@@ -1684,6 +1684,7 @@ impl GenerationCore for HostedTokenPolicy<'_> {
 /// outputs. Selection and output validation stay inside the interpreter turn.
 pub(crate) fn run_structured_generation(
     runtime: &super::WorkflowRuntime,
+    mut graph_host: Option<&mut dyn WorkflowNodeHost>,
     request: PipelineGenerateRequest,
     scope: ProcessorAllocationScope,
 ) -> anyhow::Result<super::PipelineOutputs> {
@@ -1796,8 +1797,19 @@ pub(crate) fn run_structured_generation(
         {
             request.request.prompt = crate::GeneratePrompt::TokenIds(runtime.tokenize(text)?);
         }
+        if graph_host.is_some() {
+            let mut plan = super::workflow::WorkflowExecutionPlan::new(runtime, request)?;
+            let (values, rows) = plan.execute_retained_with_host(&mut graph_host)?;
+            let publications =
+                std::mem::take(&mut *runtime.worker.last_output_publications.borrow_mut());
+            return Ok(runtime.package_outputs(values, rows, publications));
+        }
         return runtime.run_workflow_outputs(request);
     }
+    anyhow::ensure!(
+        graph_host.is_none(),
+        "interpreted PCM streaming requires graph-owned sampling"
+    );
     validate_structured_selection_edges(runtime.workflow_spec(), &policies)
         .map_err(crate::ProcessorConfigurationError::classify)?;
     let PreparedInterpretedGeneration {

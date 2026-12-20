@@ -1647,6 +1647,12 @@ pub(crate) enum GenerationExecutionCoverage {
 /// host that owned the loop instead would be a second runtime, which is exactly
 /// what this replaces.
 pub(crate) trait WorkflowNodeHost {
+    /// Return true only when an independent sink owns this append and the
+    /// workflow has no readers of the accumulated output.
+    fn deliver_append(&mut self, _name: &str, _value: &Value) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     /// Read the actual selection records while its semantic turn is still open.
     fn logprobs(&self) -> Option<Vec<crate::TokenLogprob>> {
         None
@@ -1769,6 +1775,95 @@ pub(crate) trait WorkflowNodeHost {
 }
 
 mod native_publication;
+/// Only an invocation-local, append-only terminal loop can release PCM before
+/// the structured result is complete. No durable state or external effects may
+/// depend on a later iteration. Each delivered chunk owns its own commit race.
+pub(crate) struct GraphPcmHost<'a> {
+    pub(crate) output: super::StreamingPcmOutput,
+    pub(crate) authority: &'a super::StreamingGenerationControl,
+    pub(crate) sink: &'a mut dyn super::PcmBatchSink,
+}
+
+impl WorkflowNodeHost for GraphPcmHost<'_> {
+    fn hosted_contracts(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn execute_contract_node(&mut self, _: WorkflowNodeRequest<'_>) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    fn deliver_append(&mut self, name: &str, value: &Value) -> anyhow::Result<bool> {
+        if name != self.output.name {
+            return Ok(false);
+        }
+        let quantum = self.authority.begin_quantum()?;
+        let chunk = self.output.encode(value)?;
+        let batch = super::CommittedPcmBatch::new(vec![chunk]);
+        let permit = self.sink.reserve()?;
+        let _committed = quantum.begin_commit()?.finish();
+        permit.publish(batch);
+        Ok(true)
+    }
+}
+
+pub(crate) fn validate_graph_pcm(
+    runtime: &WorkflowRuntime,
+    output: &super::StreamingPcmOutput,
+) -> anyhow::Result<()> {
+    let workflow = &runtime.plan.workflow;
+    anyhow::ensure!(
+        workflow.effects.is_empty()
+            && workflow
+                .components
+                .values()
+                .all(|component| component.effects.is_empty())
+            && super::token_policy::declared_policies(workflow)?.is_empty()
+            && workflow
+                .state
+                .values()
+                .all(|s| s.scope == nxrt_metadata::WorkflowStateScope::Invocation)
+            && !runtime.plan.row_wise_outputs.contains(&output.name),
+        "graph PCM streaming requires invocation-local state, dense output and no external effects"
+    );
+    WorkflowGenerationCursor::validate_pcm_slot(runtime, output)?;
+    let graph = runtime.plan.compiled_workflow.graph();
+    let WorkflowNode::Sequence { nodes } = graph else {
+        anyhow::bail!("streaming PCM requires a terminal loop")
+    };
+    let Some((WorkflowNode::Loop { setup, body, .. }, prefix)) = nodes.split_last() else {
+        anyhow::bail!("streaming PCM requires a terminal loop")
+    };
+    let WorkflowNode::Sequence { nodes } = body.as_ref() else {
+        anyhow::bail!("streaming PCM requires a loop body")
+    };
+    let Some((
+        WorkflowNode::Emit {
+            output: name,
+            mode: WorkflowEmitMode::Append,
+            axis,
+            stream,
+            ..
+        },
+        previous,
+    )) = nodes.split_last()
+    else {
+        anyhow::bail!("streaming PCM requires an append at the end of the loop body")
+    };
+    anyhow::ensure!(
+        name == &output.name
+            && axis.is_none_or(|a| a == 2)
+            && stream.as_ref().is_none_or(|s| s == name)
+            && prefix
+                .iter()
+                .chain([setup.as_ref()])
+                .chain(previous)
+                .all(|n| !workflow_emitted_outputs(n).contains(name)),
+        "streaming PCM output '{}' must have a single terminal sample-axis append",
+        output.name
+    );
+    Ok(())
+}
+
 mod values;
 #[cfg(test)]
 use native_publication::NativePublicationDestination;

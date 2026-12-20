@@ -1124,6 +1124,7 @@ mod admission_tests {
             realtime: None,
             runtime_sampling: false,
             has_native_decode_session: false,
+            graph_pcm_output: None,
             speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: crate::driver::WorkflowFacts {
                 components: 0,
@@ -1628,6 +1629,7 @@ mod admission_tests {
             realtime: None,
             runtime_sampling: false,
             has_native_decode_session: false,
+            graph_pcm_output: None,
             speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: WorkflowFacts {
                 components: 0,
@@ -1695,6 +1697,7 @@ mod admission_tests {
             realtime: None,
             runtime_sampling: false,
             has_native_decode_session: false,
+            graph_pcm_output: None,
             speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: WorkflowFacts {
                 components: 0,

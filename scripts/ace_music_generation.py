@@ -413,6 +413,19 @@ def _publish_variants(out_dir, package, program):
         key: out_dir / (components[key]["implementation"]["artifact"] + ".data")
         for key in learned
     }
+    # Text-only HTTP requests have no application tensor for the render entry.
+    abi = "onnx-genai.text-assembly"
+    artifact = "speech_processor.json"
+    capacity = inputs["package.sequence_capacity"]["default"]
+    prompt_limit = min(1024, capacity // 4)
+    processor = {
+        "max_input_tokens": max(1, prompt_limit),
+        "max_output_units": max(
+            1, min(MAX_PLAN_SECONDS * FPS, capacity - prompt_limit - 256)
+        ),
+        "segments": [{"field": "input"}],
+    }
+    (out_dir / artifact).write_text(json.dumps(processor, indent=2), encoding="utf-8")
     variants = {}
     for name, workflow, entry in (
         ("generate", root, "lm_prelude"),
@@ -426,6 +439,34 @@ def _publish_variants(out_dir, package, program):
             if name == "generate"
             else {**package, "pipeline": {"workflow": workflow}}
         )
+        if name in ("generate", "stream"):
+            adapter = {
+                "implementation": {
+                    "kind": "adapter",
+                    "abi": abi,
+                    "version": "1",
+                    "artifact": artifact,
+                },
+                "contract": {"id": abi, "version": "1"},
+            }
+            manifest = workflow.get("manifest", {})
+            workflow = {
+                **workflow,
+                "manifest": {
+                    **manifest,
+                    "adapter_abis": {**manifest.get("adapter_abis", {}), abi: "1"},
+                },
+                "components": {
+                    **workflow["components"],
+                    "speech_text_assembly": adapter,
+                },
+            }
+            doc = {**doc, "pipeline": {**doc["pipeline"], "workflow": workflow}}
+            if name == "generate":
+                # Named workflows inherit the component table.
+                doc["pipeline"]["additional_workflows"] = {
+                    "render_audio": {**program, "manifest": workflow["manifest"]}
+                }
         weights = {shards[key] for key in learned.intersection(workflow["components"])}
         hardware = dict(package["hardware_requirements"])
         if all(path.is_file() for path in weights):

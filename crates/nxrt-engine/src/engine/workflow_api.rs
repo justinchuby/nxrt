@@ -330,6 +330,80 @@ impl Engine {
         &mut self,
         request: PipelineGenerateRequest,
     ) -> anyhow::Result<PipelineOutputs> {
+        self.run_generation_with_host(request, None)
+    }
+
+    /// Resolve a graph-owned delivery slot before queuing a streaming request.
+    pub fn graph_pcm_output(&self) -> Option<String> {
+        let spec = self.package_workflow()?;
+        let names = crate::pipeline::streaming_pcm_output_names(spec).ok()?;
+        let [name] = names.as_slice() else {
+            return None;
+        };
+        let output = crate::pipeline::StreamingPcmOutput::resolve(
+            spec,
+            name,
+            crate::pipeline::AudioOutputFormat::PcmF32Le,
+        )
+        .ok()?;
+        crate::pipeline::validate_graph_pcm(self.workflow_runtime(), &output).ok()?;
+        Some(output.name)
+    }
+
+    /// Stream a Native decoder or an independent graph-owned PCM append loop.
+    pub fn stream_pcm(
+        &mut self,
+        request: crate::GenerateRequest,
+        output_name: &str,
+        format: crate::pipeline::AudioOutputFormat,
+        authority: crate::pipeline::StreamingGenerationControl,
+        admission: Option<&mut dyn FnMut(&crate::pipeline::AudioStreamFormat)>,
+        sink: &mut dyn crate::pipeline::PcmBatchSink,
+    ) -> anyhow::Result<()> {
+        use crate::pipeline::{
+            GenerationControl, GraphPcmHost, StreamingPcmOutput, validate_graph_pcm,
+        };
+        if self.has_native_decode_session() {
+            return self
+                .generate_committed_pcm_stream(
+                    request,
+                    output_name,
+                    format,
+                    authority,
+                    admission,
+                    sink,
+                )
+                .map(drop);
+        }
+        let runtime = self.workflow_runtime();
+        let output = StreamingPcmOutput::resolve(runtime.workflow_spec(), output_name, format)
+            .map_err(crate::ProcessorConfigurationError::classify)?;
+        validate_graph_pcm(runtime, &output)
+            .map_err(crate::ProcessorConfigurationError::classify)?;
+        let cancellation = authority.clone();
+        let control =
+            GenerationControl::from_cancellation_probe(move || cancellation.is_cancelled());
+        if let Some(admit) = admission {
+            admit(&output.format_info());
+        }
+        let mut host = GraphPcmHost {
+            output,
+            authority: &authority,
+            sink,
+        };
+        self.run_generation_with_host(
+            PipelineGenerateRequest::new(request).with_generation_control(control),
+            Some(&mut host),
+        )?;
+        authority.finish_response()?;
+        Ok(())
+    }
+
+    fn run_generation_with_host(
+        &mut self,
+        request: PipelineGenerateRequest,
+        host: Option<&mut dyn crate::pipeline::WorkflowNodeHost>,
+    ) -> anyhow::Result<PipelineOutputs> {
         self.reject_candidate_tree_raw_workflow_api("Engine::run_generation_outputs")?;
         self.reject_dflash_raw_workflow_api("Engine::run_generation_outputs")?;
         let request = self.apply_pipeline_request_defaults(request)?;
@@ -337,6 +411,7 @@ impl Engine {
         let scope = self.processor_allocation_scope()?;
         crate::pipeline::token_policy::run_structured_generation(
             self.workflow_runtime(),
+            host,
             request,
             scope,
         )

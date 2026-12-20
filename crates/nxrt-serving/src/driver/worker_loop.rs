@@ -1206,7 +1206,7 @@ pub(super) fn handle_driver_command(
                 events: events.clone(),
             };
             let cancellation = authority.clone();
-            let result = engine.generate_committed_pcm_stream(
+            let result = engine.stream_pcm(
                 *request,
                 &audio_output,
                 format,
