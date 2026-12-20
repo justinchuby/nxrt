@@ -56,7 +56,7 @@ fn resolves_cpu_to_host_defaults() {
     );
     assert!(!resolved.is_strict());
     assert!(matches!(
-        resolved.strategy,
+        resolved.binding(),
         ep_compat::AppendStrategy::HostDefault
     ));
 }
@@ -74,7 +74,7 @@ fn resolves_qnn_to_conservative_plugin_npu() {
     assert!(!resolved.caps.has(capability::DEVICE_KV));
     assert!(!resolved.caps.has(capability::GRAPH_CAPTURE));
     assert!(resolved.is_strict());
-    match &resolved.strategy {
+    match resolved.binding() {
         ep_compat::AppendStrategy::PluginLibrary {
             lib,
             registration_name,
@@ -142,15 +142,9 @@ fn resolves_cuda_to_nvidia_gpu_capabilities() {
     ] {
         assert!(resolved.caps.has(flag), "cuda should advertise {flag}");
     }
-    #[cfg(feature = "cuda")]
     assert!(matches!(
-        resolved.strategy,
+        resolved.binding(),
         ep_compat::AppendStrategy::CudaTyped { .. }
-    ));
-    #[cfg(not(feature = "cuda"))]
-    assert!(matches!(
-        resolved.strategy,
-        ep_compat::AppendStrategy::CudaUnavailable
     ));
 }
 
@@ -166,7 +160,7 @@ fn cuda_selection_device_id_option_overrides_environment_default() {
     assert_eq!(resolved.caps.device_id(), Some(3));
     #[cfg(feature = "cuda")]
     assert!(matches!(
-        resolved.strategy,
+        resolved.binding(),
         ep_compat::AppendStrategy::CudaTyped { device_id: 3 }
     ));
 }
@@ -194,7 +188,7 @@ fn rejects_unrecognized_ep_names_without_conservative_append() {
             .has(capability::FIXED_CAPACITY_PRESENT_BINDING)
     );
     assert!(!resolved.is_strict());
-    match &resolved.strategy {
+    match resolved.binding() {
         ep_compat::AppendStrategy::UnsupportedName { name } => {
             assert_eq!(name, "openvino");
         }
@@ -298,7 +292,7 @@ fn resolves_webgpu_and_coreml_separator_aliases() {
         );
         assert_eq!(resolved.caps.name, "coreml");
         assert!(matches!(
-            resolved.strategy,
+            resolved.binding(),
             ep_compat::AppendStrategy::NamedGeneric { .. }
         ));
     }

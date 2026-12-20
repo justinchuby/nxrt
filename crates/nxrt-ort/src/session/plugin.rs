@@ -1,83 +1,8 @@
 use std::ffi::{CStr, CString};
 
-use nxrt_runtime_config::{EpSelection, PluginSpec};
-
 use crate::{Environment, OrtError, Result};
 
-use super::ep_compat::{self, EpCapabilities, HardwareKind, ResolvedEp};
 use super::providers::parse_hardware_device_type;
-
-pub(super) fn invalid_plugin_configuration(
-    selection: EpSelection,
-    message: impl Into<String>,
-) -> ResolvedEp {
-    ResolvedEp {
-        caps: EpCapabilities::new(selection.name.clone(), HardwareKind::Other, None, None, &[]),
-        selection,
-        strategy: ep_compat::AppendStrategy::InvalidConfiguration {
-            message: message.into(),
-        },
-        graph_capture_env: false,
-        transitional_webgpu: false,
-    }
-}
-
-pub(super) fn resolve_inline_plugin(spec: &PluginSpec) -> ResolvedEp {
-    if spec.library.as_os_str().is_empty() {
-        return invalid_plugin_configuration(
-            EpSelection::new("plugin"),
-            "Invalid NXRT_EP inline plugin entry: plugin:<library> requires a non-empty library path",
-        );
-    }
-    resolve_plugin_selection(
-        EpSelection::new("plugin"),
-        spec.library.clone(),
-        spec.registration_name
-            .clone()
-            .unwrap_or_else(|| plugin_registration_name_from_path(&spec.library)),
-        spec.options.clone(),
-        spec.device.clone(),
-    )
-}
-
-pub(super) fn resolve_plugin_selection(
-    selection: EpSelection,
-    library: std::path::PathBuf,
-    registration_name: String,
-    options: Vec<(String, String)>,
-    device: Option<String>,
-) -> ResolvedEp {
-    let hardware = match device.as_deref().map(str::to_ascii_uppercase).as_deref() {
-        Some("CPU") => HardwareKind::Cpu,
-        Some("GPU") => HardwareKind::Gpu,
-        Some("NPU") => HardwareKind::Npu,
-        _ => HardwareKind::Other,
-    };
-    ResolvedEp {
-        caps: EpCapabilities::new(selection.name.clone(), hardware, None, None, &[]),
-        selection,
-        strategy: ep_compat::AppendStrategy::PluginLibrary {
-            lib: library,
-            registration_name,
-            options,
-            device,
-        },
-        graph_capture_env: false,
-        transitional_webgpu: false,
-    }
-}
-
-/// Derive a stable registration handle for a plugin library from its file name.
-///
-/// This is only an opaque handle passed to ORT's
-/// `RegisterExecutionProviderLibrary`; it does not need to match (and must not
-/// be confused with) the provider's internal EP name.
-pub(super) fn plugin_registration_name_from_path(path: &std::path::Path) -> String {
-    path.file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .filter(|stem| !stem.is_empty())
-        .unwrap_or_else(|| "onnx_genai_ep_plugin".to_string())
-}
 
 /// Register an ORT execution-provider plugin shared library and append every
 /// device it contributes to `session_options`.
