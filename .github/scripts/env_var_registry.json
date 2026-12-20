@@ -197,7 +197,6 @@
       "NXRT_VRAM_LIMIT"
     ],
     "nxrt-session": [
-      "NXRT_CUDA_EP_LIB",
       "NXRT_HETERO"
     ],
     "nxrt-tracer": [
@@ -206,6 +205,13 @@
     ]
   },
   "registered": [
+    {
+      "name": "NXRT_CUDA_EP_LIB",
+      "owner": "nxrt-session",
+      "scope": "runtime",
+      "purpose": "Override first-party CUDA plugin discovery with a trusted absolute library path.",
+      "default": "Unset; discover the plugin in registered search roots and beside the executable."
+    },
     {
       "name": "NXRT_ACTIVATION_MEMORY_PLAN",
       "owner": "nxrt-executor",
