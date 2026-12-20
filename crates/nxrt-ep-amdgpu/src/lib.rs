@@ -63,6 +63,27 @@ pub use provider::AmdGpuExecutionProvider;
 /// ONNX opset supported by the native AMD GPU path.
 pub const ONNX_OPSET: u64 = 29;
 
+/// Typed scope of the first retained profile: one shared BOOL scratch value
+/// produced by the aggregate INT64 mask converter.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn retained_mask_scratch_divisor(kernel: &dyn nxrt_ep_api::Kernel) -> Option<usize> {
+    let converter = kernel
+        .as_any()
+        .downcast_ref::<cache_attention::MaskConversion>()?;
+    (converter.aggregate && converter.kernel.replay_supported()).then_some(size_of::<i64>())
+}
+
+/// (Original compiled kernel input, output) in K then V order.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn retained_flash_state_pairs(kernel: &dyn nxrt_ep_api::Kernel) -> Option<[(usize, usize); 2]> {
+    let attention = kernel.as_any().downcast_ref::<attention::Attention>()?;
+    let binding = attention.masked_graph.as_ref()?;
+    (binding.aggregate && binding.binding == attention::MaskBinding::Converted)
+        .then_some([(4, 1), (5, 2)])
+}
+
 /// Whether this exact compiled kernel has no portable semantic state.
 #[cfg(target_os = "linux")]
 #[doc(hidden)]

@@ -540,6 +540,43 @@ fn attach_mapped_inputs<'a>(
 }
 
 impl ExportedComputeInfo {
+    /// The initial retained Device profile has one scratch value, whose size
+    /// the first compiled entry can bound from its single boundary operand.
+    #[doc(hidden)]
+    pub fn replay_scratch_source(&self) -> Option<usize> {
+        let routing = self.routing.as_ref()?;
+        if !self.device_recording || routing.num_intermediate_buffers != 1 {
+            return None;
+        }
+
+        match (
+            routing.input_sources.first()?.as_slice(),
+            routing.output_sinks.first()?.as_slice(),
+        ) {
+            ([NodeInputSource::Ort(input)], [NodeOutputSink::Buffer(0)]) => Some(*input),
+            _ => None,
+        }
+    }
+
+    /// Resolve provider-certified recurrent operand/result positions to
+    /// original compiled boundary ports without interpreting operator names.
+    #[doc(hidden)]
+    pub fn replay_boundary_pair(
+        &self,
+        entry: usize,
+        input: usize,
+        output: usize,
+    ) -> Option<(usize, usize)> {
+        let routing = self.routing.as_ref()?;
+        match (
+            routing.input_sources.get(entry)?.get(input)?,
+            routing.output_sinks.get(entry)?.get(output)?,
+        ) {
+            (NodeInputSource::Ort(past), NodeOutputSink::Ort(present)) => Some((*past, *present)),
+            _ => None,
+        }
+    }
+
     pub fn new(entries: Vec<CompiledKernelEntry>, provider: Option<crate::ep::EpHandle>) -> Self {
         let uses_state_scratch = entries.iter().any(|entry| {
             entry.num_inputs > SCRATCH_MAX_CAPACITY || entry.num_outputs > SCRATCH_MAX_CAPACITY
@@ -1843,9 +1880,9 @@ unsafe extern "C" fn compute_execute(
         }
         let api_ref = unsafe { &*api };
         if exported.device_recording {
-            if device_recording.is_some() || exported.routing.is_none() {
+            if exported.routing.is_none() {
                 return fail_status(
-                    "Compute: aggregate Device recording needs fresh invocation state and a checked routing table; recreate the strict Device plan",
+                    "Compute: aggregate Device recording needs a checked routing table; recreate the strict Device plan",
                 );
             }
             // SAFETY: api and context belong to the current Compute callback.
@@ -1855,14 +1892,38 @@ unsafe extern "C" fn compute_execute(
                 Ok(stream) => stream,
                 Err(error) => return fail_status(&error),
             };
+            // SAFETY: The same live Native context issues both capabilities.
+            let replay = match unsafe {
+                nxrt_ep_api::abi::device_submission::certified_replay(api_ref, kernel_context)
+            } {
+                Ok(binding) => binding,
+                Err(error) => return fail_status(&error),
+            };
+            if replay.is_some_and(|binding| {
+                binding.plan != info.addr() || binding.stream != stream.get()
+            }) || replay.is_none() && device_recording.is_some()
+            {
+                return fail_status(
+                    "Compute: a retained recorder requires the exact active Native plan and stream before each replay; recreate the Device plan",
+                );
+            }
             let Some(entry) = exported.entries[0].kernel.device_recording() else {
                 return fail_status(
                     "Compute: compiled Device recording entry lost its capability; recompile the strict Device plan",
                 );
             };
-            match entry.begin_recording(stream) {
-                Ok(recording) => *device_recording = Some(recording),
-                Err(error) => return fail_status(&error.to_string()),
+            if device_recording.is_none() {
+                match entry.begin_recording(stream) {
+                    Ok(recording) => *device_recording = Some(recording),
+                    Err(error) => return fail_status(&error.to_string()),
+                }
+            }
+            if let (Some(binding), Some(recording)) = (replay, device_recording.as_mut()) {
+                // SAFETY: Native owns this state, graph and all backing. It
+                // does not issue a new attempt until the prior one is fenced.
+                if let Err(error) = unsafe { recording.begin_replay(binding) } {
+                    return fail_status(&format!("Compute: retained Device recording: {error}"));
+                }
             }
         }
 

@@ -516,6 +516,25 @@ pub struct PreparedDeviceInvocation {
 }
 
 impl PreparedDeviceInvocation {
+    /// Prepare a private two-bank replay for this exact compiled partition.
+    /// `maximum_extents` are ceilings on logical ONNX symbols, not physical
+    /// shapes. Each `(past_input, present_output)` pair is in compiled port order.
+    /// The initial past is empty; subsequent past is taken only from the last
+    /// completed call. No device buffers escape this handle.
+    #[doc(hidden)]
+    pub fn prepare_replay(
+        &self,
+        maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
+        state_pairs: &[(usize, usize)],
+    ) -> Result<super::PreparedDeviceReplay> {
+        super::device::prepare_replay(
+            &self.kernel.shared,
+            &self.host_slots,
+            maximum_extents,
+            state_pairs,
+        )
+    }
+
     /// Upload one nonempty input once and retain it on this invocation's
     /// Device allocator. Rebind the returned tensor with
     /// [`super::PluginDeviceInput::Resident`] to avoid uploading it on each run.

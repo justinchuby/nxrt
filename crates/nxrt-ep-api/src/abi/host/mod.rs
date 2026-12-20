@@ -219,6 +219,11 @@ pub(super) enum HostOrtValueStorage {
     Staging(super::device::HostStaging),
     Device(super::device::DeviceBuffer),
     Resident(std::rc::Rc<super::device::DeviceBuffer>),
+    Replay {
+        buffer: std::rc::Rc<super::device::DeviceBuffer>,
+        len: usize,
+        writable: bool,
+    },
     ExternalDevice {
         ptr: *const c_void,
         len: usize,
@@ -231,6 +236,7 @@ impl HostOrtValue {
         match &self.storage {
             HostOrtValueStorage::Device(buffer) => buffer.info,
             HostOrtValueStorage::Resident(buffer) => buffer.info,
+            HostOrtValueStorage::Replay { buffer, .. } => buffer.info,
             HostOrtValueStorage::ExternalDevice { info, .. } => *info,
             _ => host_cpu_memory_info(),
         }
@@ -245,6 +251,7 @@ impl HostOrtValue {
             HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
             HostOrtValueStorage::Device(buffer) => buffer.token.cast_const(),
             HostOrtValueStorage::Resident(buffer) => buffer.token.cast_const(),
+            HostOrtValueStorage::Replay { buffer, .. } => buffer.token.cast_const(),
             HostOrtValueStorage::ExternalDevice { ptr, .. } => *ptr,
         }
     }
@@ -263,6 +270,12 @@ impl HostOrtValue {
             | HostOrtValueStorage::ExternalDevice { .. } => ptr::null_mut(),
             HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
             HostOrtValueStorage::Device(buffer) => buffer.token,
+            HostOrtValueStorage::Replay {
+                buffer,
+                writable: true,
+                ..
+            } => buffer.token,
+            HostOrtValueStorage::Replay { .. } => ptr::null_mut(),
         }
     }
 
@@ -275,6 +288,7 @@ impl HostOrtValue {
             HostOrtValueStorage::Staging(bytes) => bytes.len(),
             HostOrtValueStorage::Device(buffer) => buffer.len,
             HostOrtValueStorage::Resident(buffer) => buffer.len,
+            HostOrtValueStorage::Replay { len, .. } => *len,
             HostOrtValueStorage::ExternalDevice { len, .. } => *len,
         }
     }
@@ -745,6 +759,7 @@ pub(super) struct HostKernelContext<'a> {
     pub(super) device_scratch: Option<std::cell::RefCell<super::device::DeviceScratch>>,
     pub(super) stream: Option<super::device::InvocationStream>,
     pub(super) device_submission_active: bool,
+    pub(super) device_replay: Option<crate::device_recording::ReplaySubmission>,
 }
 
 pub(super) unsafe extern "C" fn bound_output_extent(
@@ -818,6 +833,7 @@ impl<'a> HostKernelContext<'a> {
             scratch: None,
             device_scratch: None,
             device_submission_active: false,
+            device_replay: None,
             resources: None,
             native_code: None,
             stream: None,
@@ -1015,6 +1031,7 @@ impl<'a> HostKernelContext<'a> {
             scratch: None,
             device_scratch: None,
             device_submission_active: false,
+            device_replay: None,
             stream: None,
             resources: None,
             native_code: None,
