@@ -20360,6 +20360,32 @@ fn strict_arg_reduction_dynamic_rows_and_wide_ties() -> anyhow::Result<()> {
             }
         }
     }
+    // Preserve odd, padded rows and the high word of graph-local indices.
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2, 3, 5]));
+    let indices = graph.create_named_value("indices", DataType::Int64, static_shape([2, 2, 1, 5]));
+    let y = graph.create_named_value("y", DataType::Int64, static_shape([2, 2, 1]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    for (id, name, source, destination, axis, keep) in [
+        (0, "ArgMax", x, indices, 2, 1),
+        (1, "ArgMin", indices, y, -1, 0),
+    ] {
+        let mut node = Node::new(NodeId(id), name, vec![Some(source)], vec![destination]);
+        for (key, n) in [("axis", axis), ("keepdims", keep), ("select_last_index", 1)] {
+            node.attributes.insert(key.into(), Attribute::Int(n));
+        }
+        graph.insert_node(node);
+    }
+    let mut session = build(graph)?;
+    assert_eq!(session.graph().nodes().len(), 1);
+    let data: Vec<f32> = (0..60)
+        .map(|i| f32::from((i / 5) % 3 == (i / 15 + i % 5) % 3))
+        .collect();
+    let input = Tensor::from_f32(&[2, 2, 3, 5], &data)?;
+    let result = session.run(&[("x", &input)])?;
+    assert_eq!(result[0].to_vec_i64(), [3, 2, 4, 3]);
     Ok(())
 }
 

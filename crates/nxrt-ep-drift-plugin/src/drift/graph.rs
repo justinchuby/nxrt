@@ -672,6 +672,21 @@ fn admits_source_node<'g>(
     {
         return half_layout::permutation(graph, effective).is_some();
     }
+    if matches!(effective.op_type.as_str(), "ArgMax" | "ArgMin") {
+        let ([Some(x)], [Some(y)]) = (effective.inputs(), effective.outputs()) else {
+            return false;
+        };
+        let (x, y) = (graph.value(*x), graph.value(*y));
+        return y.dtype() == DataType::Int64
+            && x.tensor_shape().is_some_and(|shape| {
+                crate::arg_reduce::supports(
+                    effective,
+                    version,
+                    std::slice::from_ref(shape),
+                    &[x.dtype()],
+                )
+            });
+    }
     if effective.op_type == "RMSNormalization" {
         return half_rms::epsilon(graph, effective).is_some()
             || crate::layer_normalization::admits_graph_rms_fp32(effective, graph, version);
@@ -7186,6 +7201,37 @@ MAIN_FUNCTION($0) {{
             .map_err(|error| unsupported(node, error))?;
             values.insert(*output, value);
             failed.push(status);
+            continue;
+        }
+        if node.is_default_domain()
+            && matches!(node.op_type.as_str(), "ArgMax" | "ArgMin")
+            && node.overload.is_empty()
+            && !node.has_runtime_artifact()
+        {
+            let ([Some(x)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+                return Err(unsupported(node, "expected one input and one index output"));
+            };
+            let shape = logical_shape(graph, *x)?;
+            let spec = crate::arg_reduce::ArgReduction::parse(node, opset, &[shape])
+                .filter(|_| {
+                    cfg!(target_endian = "little") && graph.value(*y).dtype() == DataType::Int64
+                })
+                .ok_or_else(|| {
+                    unsupported(
+                        node,
+                        "expected a valid reduction axis, positive rank 1–4 input and INT64 output",
+                    )
+                })?;
+            let input = bind_value(graph, &mut builder, &mut values, *x)?;
+            let indices = spec
+                .emit_graph(
+                    &mut builder,
+                    &input,
+                    graph.value(*x).dtype(),
+                    &logical_shape(graph, *y)?,
+                )
+                .map_err(|error| unsupported(node, error))?;
+            values.insert(*y, indices);
             continue;
         }
         if node.is_default_domain()
@@ -16137,6 +16183,34 @@ fn metal_symbolic_graph_stages_half_word_tails_without_writing_past_output() -> 
 }
 
 #[cfg(test)]
+#[test]
+fn whole_graph_index_reductions_check_axes_and_storage() {
+    for (input, output, axis, accepted) in [
+        (DataType::Float32, DataType::Int64, -1, true),
+        (DataType::Int64, DataType::Int64, 1, true),
+        (DataType::Float32, DataType::Int64, 2, false),
+        (DataType::Float32, DataType::Int32, 1, false),
+        (DataType::Float16, DataType::Int64, 1, false),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let rows = nxrt_ir::Dim::Symbolic(graph.intern_symbol("rows"));
+        let x = graph.create_value(input, vec![rows, nxrt_ir::Dim::Static(5)]);
+        let y = graph.create_value(output, vec![rows, nxrt_ir::Dim::Static(1)]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "ArgMax", vec![Some(x)], vec![y]);
+        node.attributes
+            .insert("axis".into(), nxrt_ir::Attribute::Int(axis));
+        graph.insert_node(node);
+        assert_eq!(
+            admits_source(&graph),
+            accepted,
+            "{input:?}->{output:?} axis {axis}"
+        );
+    }
+}
+
 #[test]
 fn whole_graph_rms_admission_proves_scale_broadcast_and_storage() {
     for (dtype, channels, accepted) in [
