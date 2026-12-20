@@ -13243,6 +13243,26 @@ impl SymbolicGraph {
 // executable for every KV length encountered during a long decode.
 const MAX_CACHED_DECODE_SHAPES: usize = 4;
 const MAX_CACHED_PREFILL_SHAPES: usize = 16;
+// Per symbolic graph, limit inactive prefill executables by the estimated
+// bytes of their private channel-packed constants as well as shape count.
+// Scratch and driver allocations are opaque, so this is not an RSS limit.
+const MAX_CACHED_PREFILL_REPACK_BYTES: usize = 2 << 30;
+
+fn prefill_suffix_to_keep(
+    incoming: usize,
+    newest_first: impl Iterator<Item = usize>,
+) -> Option<usize> {
+    let mut remaining = MAX_CACHED_PREFILL_REPACK_BYTES.checked_sub(incoming)?;
+    Some(
+        newest_first
+            .take(MAX_CACHED_PREFILL_SHAPES - 1)
+            .map_while(|bytes| {
+                remaining = remaining.checked_sub(bytes)?;
+                Some(())
+            })
+            .count(),
+    )
+}
 
 #[derive(Default)]
 struct Specializations {
@@ -13356,9 +13376,13 @@ impl Specializations {
 
     fn retain(&mut self, profile: Specialization) {
         let Some(past) = profile.decode_past else {
-            if self.prefill.len() == MAX_CACHED_PREFILL_SHAPES {
-                self.prefill.remove(0);
-            }
+            let Some(keep) = prefill_suffix_to_keep(
+                profile.kernel.repack_bytes,
+                self.prefill.iter().rev().map(|p| p.kernel.repack_bytes),
+            ) else {
+                return;
+            };
+            self.prefill.drain(..self.prefill.len() - keep);
             self.prefill.push(profile);
             return;
         };
@@ -13751,7 +13775,7 @@ impl Kernel for SymbolicGraph {
                         &aliased_outputs,
                         self.row_compiler.as_ref(),
                     )?;
-                    kernel.set_constant_inputs(&self.constants);
+                    kernel.set_profile_constants(&self.constants)?;
                     kernel
                 },
                 aliased_outputs,
@@ -13770,9 +13794,8 @@ impl Kernel for SymbolicGraph {
                 .get_mut()
                 .map_err(|_| invalid("whole graph execution lock is poisoned"))?;
             // A cached profile carries only its executable. Transfer the sole
-            // live request state, imported weights and compatible staging.
+            // live request state and compatible staging.
             dest.recurrent = std::mem::take(&mut prior.recurrent);
-            dest.mappings = std::mem::take(&mut prior.mappings);
             // Unmatched staging may be reused as storage only.
             reuse_staging(&mut prior.inputs, &mut dest.inputs, &dest.executable.inputs);
             reuse_staging(
@@ -14141,6 +14164,7 @@ fn prepare_graph_kernel(
         }
     }
     Ok(GraphKernel {
+        repack_bytes: 0,
         constants: vec![false; input_shapes.len()],
         input_shapes,
         input_bytes,
@@ -14200,6 +14224,7 @@ enum StateKind {
 }
 
 struct GraphKernel {
+    repack_bytes: usize,
     constants: Vec<bool>,
     input_shapes: Vec<(DataType, Vec<usize>)>,
     input_bytes: Vec<usize>,
@@ -14285,7 +14310,33 @@ fn immutable_port_reuse_requires_exact_source_and_byte_interval() {
     assert_eq!(matching_port(&previous, 4, &(3, 0..32)), None);
 }
 
+// Channel slices in a BHWC buffer preserve the dense host order for a
+// single vector or a single spatial position with no channel padding.
+fn direct_weight_layout([batch, height, width, channels]: [i32; 4]) -> bool {
+    batch == 1 && (channels == 4 || (height == 1 && width == 1 && channels % 4 == 0))
+}
+
 impl GraphKernel {
+    fn set_profile_constants(&mut self, constants: &[bool]) -> Result<()> {
+        self.set_constant_inputs(constants);
+        let exec = self
+            .execution
+            .get_mut()
+            .map_err(|_| invalid("whole graph execution lock is poisoned"))?;
+        // An imported non-flat weight can leave a private packed copy in
+        // every cached executable. Keep one transferable resident buffer for
+        // immutable FP32 ports instead. A split input must fit on every port.
+        for ((slot, _), port) in self.bindings.iter().zip(&exec.executable.inputs) {
+            if self.constants[*slot] && !direct_weight_layout(port.shape()) {
+                self.is_mapped_slot[*slot] = false;
+                let channels = port.shape()[3] as usize;
+                let packed = (port.bytes / channels).saturating_mul(channels.next_multiple_of(4));
+                self.repack_bytes = self.repack_bytes.saturating_add(packed);
+            }
+        }
+        Ok(())
+    }
+
     /// Called only between specializations of the same symbolic graph under
     /// its lock. A byte count alone does not identify immutable contents.
     fn take_resident_constants(&mut self, prior: &mut Self) -> Result<()> {
@@ -14300,6 +14351,10 @@ impl GraphKernel {
         if !std::rc::Rc::ptr_eq(&old.device.0, &next.device.0) {
             return Ok(());
         }
+        // Keep the imported handle and source lease together across prefill,
+        // append and resize. Execution revalidates the identity, address and
+        // range of each live input and releases mappings that are no longer used.
+        next.mappings = std::mem::take(&mut old.mappings);
         for (j, binding @ (slot, _)) in self.bindings.iter().enumerate() {
             if !self.constants[*slot]
                 || prior.constants.get(*slot) != Some(&true)
@@ -14313,6 +14368,10 @@ impl GraphKernel {
                     .as_ref()
                     .is_some_and(|v| v.bytes == next.executable.inputs[j].bytes)
             {
+                // A flat decode port can also accept the resident buffer.
+                // Importing here would discard it and force another upload
+                // when the next prefill needs the non-flat layout again.
+                self.is_mapped_slot[*slot] = false;
                 next.inputs[j] = old.inputs[i].take();
                 next.resident[j] = true;
                 old.resident[i] = false;
@@ -14794,6 +14853,32 @@ impl Kernel for GraphKernel {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn prefill_cache_bounds_repacked_weights_and_preserves_recent_shapes() {
+    let limit = MAX_CACHED_PREFILL_REPACK_BYTES;
+    assert_eq!(prefill_suffix_to_keep(limit + 1, [].into_iter()), None);
+    assert_eq!(prefill_suffix_to_keep(limit, [1].into_iter()), Some(0));
+    assert_eq!(
+        prefill_suffix_to_keep(1, [limit - 1, 1, 0].into_iter()),
+        Some(1)
+    );
+    assert_eq!(
+        prefill_suffix_to_keep(0, std::iter::repeat(0)),
+        Some(MAX_CACHED_PREFILL_SHAPES - 1)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn direct_weight_layout_rejects_channel_reordering_and_padding() {
+    assert!(direct_weight_layout([1, 1, 1, 4096]));
+    assert!(direct_weight_layout([1, 16, 8, 4]));
+    assert!(!direct_weight_layout([1, 1, 2048, 4096]));
+    assert!(!direct_weight_layout([1, 1, 1, 7]));
+    assert!(!direct_weight_layout([2, 1, 1, 1024]));
 }
 
 #[cfg(test)]
