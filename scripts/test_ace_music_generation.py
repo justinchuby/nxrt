@@ -878,6 +878,26 @@ class DraftGraphTest(FloatWorkflowTest):
                 for old, accepted, actual in zip((k, v), delta, extended, strict=True):
                     np.testing.assert_allclose(actual, np.concatenate([old[:1], accepted], axis=2), atol=2e-6)
 
+            for width in (1, 2):
+                draft.export_graphs(
+                    directory, cfg, taps, slice(4, 9), 16, tensor, sample=greedy,
+                    draft_width=width,
+                )
+                short, = run("block", anchor=ids[:, :1], positions=positions[:, :width],
+                             **{"key.0": k, "value.0": v})
+                np.testing.assert_allclose(short, base[:, :width], atol=2e-6)
+                proposed, verify, support, probs = run(
+                    "propose", **history, anchor=ids[:1, :1], index=np.array([1], np.int64),
+                    codes=np.zeros(5, np.int64), draws=np.zeros(5, np.float32),
+                )
+                np.testing.assert_array_equal(proposed, sequence[1:width + 1])
+                np.testing.assert_array_equal(verify, [sequence[:width + 1]])
+                np.testing.assert_array_equal(support[:-1, 0], proposed - 4)
+                np.testing.assert_array_equal(probs[:, 0], [1] * width + [0])
+            for invalid in (0, -1, 4, True):
+                with self.assertRaisesRegex(ValueError, "draft width"):
+                    draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor, draft_width=invalid)
+
 
 class PrefixCommitTest(FloatWorkflowTest):
     def test_commit_keeps_exact_rows_in_every_cache(self):
