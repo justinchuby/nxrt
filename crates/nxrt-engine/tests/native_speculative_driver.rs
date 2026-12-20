@@ -9,8 +9,6 @@
 //!     `ONNX_GENAI_RUN_CUDA_SMOKE=1` exactly like
 //!     `native_decode::tests::native_cuda_verify_rewind_no_kv_corruption`.
 
-#![cfg(feature = "native-backend")]
-
 use nxrt_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest, NativeDecodeDevice,
     SpeculativeMode,

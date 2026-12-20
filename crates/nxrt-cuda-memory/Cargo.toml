@@ -29,7 +29,7 @@ nxrt-memory-governor = { workspace = true }
 nxrt-virtual-memory = { workspace = true }
 thiserror = { workspace = true }
 libloading = { workspace = true, optional = true }
-nxrt-cuda-version-guard = { path = "../nxrt-cuda-version-guard", version = "=0.1.0-dev.8", optional = true }
+nxrt-cuda-version-guard = { path = "../nxrt-cuda-version-guard", version = "=0.1.0-dev.9", optional = true }
 # Off by default: an arena commit is on the allocation path, and a caller that
 # does not subscribe should pay nothing for an event nobody reads. `--profile`
 # reads the counters instead, which are always on.

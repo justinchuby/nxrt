@@ -41,6 +41,7 @@ pub mod decode_contract;
 pub mod io_roles;
 pub mod model_assets;
 pub mod pipeline_admission;
+mod pipeline_assets;
 pub use model_assets::{
     DiscoveredModelDirectory, ModelDirectory, ModelPackageMetadata, PipelineModelDirectory,
     PipelineTokenizerAssets, discover_model_directories, graph_io_from_ir,
@@ -48,6 +49,7 @@ pub use model_assets::{
     graph_io_from_model_path_for_names, model_weight_bytes,
 };
 pub use pipeline_admission::validate_prepared_graph_admission;
+pub use pipeline_assets::PipelineAssets;
 
 mod decoder_abi;
 pub mod interop;

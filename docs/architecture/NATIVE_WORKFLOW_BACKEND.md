@@ -216,7 +216,7 @@ workflow outputs. Durable state capture still copies mutable payloads.
   * Add `WorkflowComponentBackend` seam + `invoke_onnx_component`; route the
     interpreter's ONNX-component case through it (ORT path unchanged — proven by
     existing conformance).
-  * Add the native executor (feature `native-backend`), the `Value ⇄ Tensor`
+  * Add the native executor, the `Value ⇄ Tensor`
     bridge, and the run counter.
   * Accept `EngineDecodeBackend::Native` for workflow packages; fail closed for
     unsupported constructs.
@@ -227,8 +227,7 @@ workflow outputs. Durable state capture still copies mutable payloads.
     `DataType ⇔ ir::DataType` mapping is retained where the native bridge needs
     it.
   * **Rubber-duck fix 1 — no ORT sessions under Native.** `PipelineEngine::build`
-    now loads component graphs with `PipelineModels::load_with_ort_session_filter(
-    …, |_| false)` under Native, so **zero** ORT `Session`s are constructed — the
+    now loads component graphs with `nxrt_model_io::PipelineAssets::load_resolved` under Native, so **zero** ORT `Session`s are constructed — the
     package's I/O contract stays available as backend-neutral `graph_io_metadata`
     (read from the ONNX graph without instantiating ORT). This removes the ORT
     dependency / double load / misreported EP, and lets a package whose component

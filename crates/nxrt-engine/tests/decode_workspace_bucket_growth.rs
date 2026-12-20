@@ -19,7 +19,7 @@
 //! DEEPSEEK_V2_LITE_CUDA_DIR=/path/to/deepseek-v2-lite-real-int4-post434 \
 //! ONNX_GENAI_QWEN05B_CUDA_DIR=/path/to/qwen2.5-0.5b-int4 \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
-//!   --features native-backend,cuda --test decode_workspace_bucket_growth \
+//!   --features native-cuda --test decode_workspace_bucket_growth \
 //!   -- --ignored --test-threads=1 --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

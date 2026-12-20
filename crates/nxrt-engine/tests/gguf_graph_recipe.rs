@@ -1,6 +1,5 @@
 //! Execute the authored GGUF topology against an independent scalar decoder.
 //! Direct recipe sessions are separate from the Engine/HTTP front-door acceptance.
-#![cfg(feature = "native-backend")]
 use nxrt_ir::DataType;
 use nxrt_loader::KeyedWeightFile;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};

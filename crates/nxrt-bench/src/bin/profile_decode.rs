@@ -21,9 +21,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use nxrt_decode::profile;
 use nxrt_engine::{Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest};
 use nxrt_model_io::{ChatMessage, ChatTemplate, Tokenizer};
-use nxrt_ort::{SessionOptions, profile};
+use nxrt_ort::SessionOptions;
 
 #[derive(Debug, Clone, Copy)]
 struct RunTiming {

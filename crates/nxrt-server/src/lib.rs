@@ -110,7 +110,6 @@ pub mod cli_support {
         CpuArgs, DeviceChoice, EngineArgs, decode_backend_name, parse_decode_backend, parse_device,
     };
     pub use crate::startup_source::normalize_server_args;
-    #[cfg(feature = "native-backend")]
     pub use nxrt_engine::native_decode_device::parse_native_device;
 }
 
@@ -400,7 +399,7 @@ where
     .await
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 #[path = "../../../tests/fixtures/build_preset_native_decoder.rs"]
 pub(crate) mod preset_native_decoder;
 

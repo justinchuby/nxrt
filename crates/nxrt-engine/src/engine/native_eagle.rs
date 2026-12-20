@@ -12,7 +12,9 @@ use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, T
 use anyhow::Context;
 mod artifact;
 mod portable;
-use nxrt_ort::{Eagle3DecodeOptions, Eagle3DecodeSession, Eagle3PastSnapshot};
+use nxrt_decode::feature_draft::Eagle3DecodeSession;
+use nxrt_decode::feature_draft::Eagle3PastSnapshot;
+use nxrt_mobius::proposal::eagle3::Eagle3DecodeOptions;
 use portable::EaglePortableMetadata;
 pub(crate) use portable::{NativeEaglePortableLayout, ValidatedNativeEaglePortableLayout};
 use std::cell::{RefCell, RefMut};
@@ -210,8 +212,8 @@ impl EaglePhysical {
         let steps = state.0.history.len() - state.0.anchor.len();
         let active = !state.0.anchor.is_empty();
         let cache_steps = match self.session.mode() {
-            nxrt_ort::Eagle3DraftKvMode::GrowCache => steps,
-            nxrt_ort::Eagle3DraftKvMode::HiddenThreaded => 0,
+            nxrt_metadata::ProposalCacheMode::GrowCache => steps,
+            nxrt_metadata::ProposalCacheMode::HiddenThreaded => 0,
         };
         anyhow::ensure!(
             state.0.cache.len() == cache_steps

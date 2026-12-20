@@ -46,11 +46,12 @@ cuda-13000 = [
 ]
 
 [dependencies]
+nxrt-ir = { workspace = true }
 nxrt-model-io = { workspace = true }
 nxrt-memory-api = { workspace = true }
 half = { workspace = true, features = ["use-intrinsics"] }
 nxrt-memory-governor = { workspace = true }
-nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.8", optional = true, default-features = false }
+nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.9", optional = true, default-features = false }
 libloading = { workspace = true, optional = true }
 # Only compiled under the `cuda` feature. `dynamic-loading` dlopen's the driver
 # (nvcuda) and NVRTC at runtime, so `cargo build` needs no CUDA toolkit. We use
@@ -61,12 +62,11 @@ cudarc = { version = "0.19", default-features = false, features = ["std", "drive
 nxrt-kv = { workspace = true }
 # The shared absolute trace time base, so these spans land on the same timeline
 # as the ones the runtime and its execution providers record.
-nxrt-tracer = { workspace = true }
+nxrt-decode = { workspace = true }
 nxrt-metadata = { workspace = true }
 nxrt-runtime-config = { workspace = true }
 nxrt-ort-sys = { workspace = true }
 nxrt-loader = { workspace = true }
-onnx-model-package = { workspace = true }
 onnx-std = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -74,6 +74,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+nxrt-mobius.workspace = true
 prost = { workspace = true }
 tempfile = "3"
 serde_yaml = { workspace = true }

@@ -177,7 +177,7 @@ invariants before editing kernels:
    off cross-platform dispatch entrypoints (`rows16_dot() -> Option<...>`) and gate
    x86-only constants/locals so `aarch64` builds cleanly under `-D warnings`.
 3. Run `cargo clippy --no-deps --all-targets -- -D warnings` on every touched crate
-   (plus `--features native-backend` for `nxrt-engine`) and all 3 repo policy
+   and all 3 repo policy
    scripts (`verify_cuda_test_honesty.py --source-scan`, `verify_documented_env_vars.py`,
    `workspace_test_packages.py verify-workflow-integrity`).
 4. Run a `gpt-6.2-sol` code review before pushing, and verify zero leftover local

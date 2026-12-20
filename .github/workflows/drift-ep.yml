@@ -130,7 +130,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cargo check --locked --release -p nxrt-engine \
-            --no-default-features --features native-backend --lib
+            --no-default-features --lib
       - name: Check macOS Metal and plugin exports
         if: runner.os == 'macOS'
         shell: bash

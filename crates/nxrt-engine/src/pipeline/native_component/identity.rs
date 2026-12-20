@@ -2,7 +2,7 @@
 use super::NativeComponentSet;
 use crate::state_identity::hash_loaded_tokenizer;
 use anyhow::Context;
-use nxrt_ort::PipelineModels;
+use nxrt_model_io::PipelineAssets;
 use sha2::{Digest, Sha256};
 
 impl NativeComponentSet {
@@ -11,7 +11,7 @@ impl NativeComponentSet {
     /// files which may no longer describe this worker's loaded state.
     pub(crate) fn portable_content_identity(
         &self,
-        models: &PipelineModels,
+        models: &PipelineAssets,
         keyed: &crate::keyed_weights::GraphWeightFiles,
     ) -> anyhow::Result<[u8; 32]> {
         let mut hash = Sha256::new();
@@ -48,7 +48,7 @@ impl NativeComponentSet {
                 &models.directory.root,
                 component.session.graph(),
                 keyed,
-                &models.session_options().onnx_load_limits,
+                &models.onnx_load_limits,
             )?;
         }
         crate::state_identity::part(&mut hash, b"shared-tokenizer");

@@ -277,7 +277,7 @@ impl WorkflowRuntime {
                 ..
             } => {
                 let stage_started = std::time::Instant::now();
-                let mut component_span = nxrt_ort::profile::Span::new("workflow.component");
+                let mut component_span = nxrt_decode::profile::Span::new("workflow.component");
                 if component_span.is_tracing() {
                     component_span.set_arg("component", component.clone());
                 }
@@ -1546,52 +1546,29 @@ impl WorkflowRuntime {
         observation: Option<&super::execution_observation::ProviderObservation>,
         private_host_workspace: bool,
     ) -> anyhow::Result<Vec<(String, Value)>> {
-        #[cfg(not(feature = "native-backend"))]
-        let _ = private_host_workspace;
         match self.plan.decode_backend {
             EngineDecodeBackend::Native => {
-                #[cfg(feature = "native-backend")]
-                {
-                    let _ = (workflow, component, selected_declaration, component_symbols);
-                    let set = self.backend.native_components.as_ref().with_context(|| {
-                        format!(
-                            "native workflow backend selected but ONNX component \
+                let _ = (workflow, component, selected_declaration, component_symbols);
+                let set = self.backend.native_components.as_ref().with_context(|| {
+                    format!(
+                        "native workflow backend selected but ONNX component \
                              '{selected_component}' has no native session"
-                        )
-                    })?;
-                    set.borrow_mut().run_component(
-                        selected_component,
-                        resolved,
-                        selected_outputs,
-                        output_shapes,
-                        observation,
-                        if private_host_workspace {
-                            super::native_component::NativeHostInvocationStorage::PrivateScratch
-                        } else {
-                            super::native_component::NativeHostInvocationStorage::CompletedReusable
-                        },
                     )
-                }
-                #[cfg(not(feature = "native-backend"))]
-                {
-                    let _ = (
-                        workflow,
-                        component,
-                        selected_component,
-                        selected_declaration,
-                        component_symbols,
-                        resolved,
-                        selected_outputs,
-                        output_shapes,
-                        observation,
-                    );
-                    unreachable!(
-                        "validate_pipeline_backend_request rejects Native without the \
-                         native-backend feature"
-                    )
-                }
+                })?;
+                set.borrow_mut().run_component(
+                    selected_component,
+                    resolved,
+                    selected_outputs,
+                    output_shapes,
+                    observation,
+                    if private_host_workspace {
+                        super::native_component::NativeHostInvocationStorage::PrivateScratch
+                    } else {
+                        super::native_component::NativeHostInvocationStorage::CompletedReusable
+                    },
+                )
             }
-            EngineDecodeBackend::Ort | EngineDecodeBackend::Auto => {
+            EngineDecodeBackend::Ort => {
                 let _ = output_shapes;
                 let session = self.backend.models.sessions.get(selected_component).with_context(|| {
                     format!(

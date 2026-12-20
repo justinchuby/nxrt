@@ -1132,20 +1132,17 @@ steps:
         .expect("test runtime")
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn hosted_encoder_source_survives_decoder_rewind_and_refuses_source_switches()
     -> anyhow::Result<()> {
         exercise_hosted_encoder_source(false)
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn hosted_encoder_source_from_native_graph_is_checked_before_decoder() -> anyhow::Result<()> {
         exercise_hosted_encoder_source(true)
     }
 
-    #[cfg(feature = "native-backend")]
     fn exercise_hosted_encoder_source(internal: bool) -> anyhow::Result<()> {
         let spec = r#"
 manifest: {}
@@ -3125,7 +3122,7 @@ mod loop_stop_cause_tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod native_publication_destination_tests {
     use super::*;
     #[test]

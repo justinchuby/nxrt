@@ -23,7 +23,7 @@
 //! export CUDA_VISIBLE_DEVICES=4
 //! export ONNX_GENAI_ORT_LIB=$ORT_ROOT/lib/libonnxruntime.so.1.27.0
 //! GEMMA3N_DIR=/home/justinchu/mobius/.scratch/gemma4-e2b-native \
-//! cargo test -p nxrt-engine --features cuda,native-backend \
+//! cargo test -p nxrt-engine --features native-cuda \
 //!   --test gemma3n_native_cuda_capture_realmodel -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

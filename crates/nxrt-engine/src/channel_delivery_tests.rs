@@ -64,7 +64,6 @@ fn fixture(output: Output) -> anyhow::Result<tempfile::TempDir> {
 fn engine(root: &Path, backend: EngineDecodeBackend) -> anyhow::Result<Engine> {
     let mut config = crate::fixture_engine_config();
     config.decode_backend = backend;
-    #[cfg(feature = "native-backend")]
     {
         config.native_device = Some(crate::NativeDecodeDevice::Cpu);
     }
@@ -277,19 +276,16 @@ fn ort_atomic_channels_scalar_unicode_empty_and_plain_use_actual_transition_head
 fn ort_precommit_channel_cancel_has_no_callbacks_and_same_session_retries() -> anyhow::Result<()> {
     cancelled_then_retry(EngineDecodeBackend::Ort)
 }
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_atomic_channels_scalar_unicode_empty_and_plain_use_actual_transition_head()
 -> anyhow::Result<()> {
     atomic_cases(EngineDecodeBackend::Native)
 }
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_precommit_channel_cancel_has_no_callbacks_and_same_session_retries() -> anyhow::Result<()>
 {
     cancelled_then_retry(EngineDecodeBackend::Native)
 }
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_live_quantum_keeps_published_prefix_and_refuses_scalar_retraction() -> anyhow::Result<()>
 {

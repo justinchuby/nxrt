@@ -7,7 +7,7 @@ pub(super) fn fixed_identity(
     embedder: &LinearEmbedder,
     token_map: Option<&[TokenId]>,
     features: &[String],
-    mode: nxrt_ort::Eagle3DraftKvMode,
+    mode: nxrt_metadata::ProposalCacheMode,
     scope: &ProcessorAllocationScope,
 ) -> anyhow::Result<Option<[u8; 32]>> {
     let Some(graph) = head.portable_artifact_identity() else {
@@ -49,8 +49,8 @@ pub(super) fn fixed_identity(
     crate::state_identity::part(
         &mut hash,
         match mode {
-            nxrt_ort::Eagle3DraftKvMode::GrowCache => b"grow-cache",
-            nxrt_ort::Eagle3DraftKvMode::HiddenThreaded => b"hidden-threaded",
+            nxrt_metadata::ProposalCacheMode::GrowCache => b"grow-cache",
+            nxrt_metadata::ProposalCacheMode::HiddenThreaded => b"hidden-threaded",
         },
     );
     Ok(Some(hash.finalize().into()))

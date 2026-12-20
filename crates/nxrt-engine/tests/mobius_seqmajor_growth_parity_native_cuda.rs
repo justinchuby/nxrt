@@ -58,7 +58,7 @@
 //! MOBIUS_SEQMAJOR_HEAD_DIR=/models/qwen2.5-0.5b-q4_0-mobius \
 //! MOBIUS_SEQMAJOR_SEQ_DIR=/models/qwen2.5-0.5b-q4_0-mobius-seqmajor \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
-//!   --features cuda,native-backend \
+//!   --features native-cuda \
 //!   --test mobius_seqmajor_growth_parity_native_cuda \
 //!   -- --ignored --nocapture --test-threads=1
 //! ```

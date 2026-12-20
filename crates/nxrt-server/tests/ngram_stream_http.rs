@@ -1,5 +1,4 @@
 //! Native ngram strategies selected by actual flags, props and existing HTTP wire.
-#![cfg(feature = "native-backend")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},

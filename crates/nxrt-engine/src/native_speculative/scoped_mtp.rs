@@ -29,7 +29,7 @@ struct NativeMtpPhysical<E = MtpEmbedder, L = MtpLmHead> {
     inner: MtpProposer<'static, E, L>,
     head: std::sync::Arc<crate::pipeline::NativeProposerGraph>,
     initial: crate::pipeline::NativeGraphExecutionState,
-    lifetime: nxrt_metadata::MtpKernelStateLifetime,
+    lifetime: nxrt_metadata::ProposalKernelStateLifetime,
     private_scope: crate::MtpCacheScope,
     cache: CacheOwner,
     cells: Option<fixed_cells::FixedCells>,
@@ -241,7 +241,7 @@ impl<E: crate::speculative::TokenEmbedder, L: crate::speculative::LmHead> Native
     }
     fn requires_alignment(&self) -> bool {
         self.private_scope == crate::MtpCacheScope::AcceptedPrefix
-            || self.lifetime == nxrt_metadata::MtpKernelStateLifetime::AcceptedPrefix
+            || self.lifetime == nxrt_metadata::ProposalKernelStateLifetime::AcceptedPrefix
     }
     fn close_private(&mut self, history: &[TokenId]) -> anyhow::Result<()> {
         self.inner.rewind(history)?;
@@ -308,7 +308,7 @@ impl<E: crate::speculative::TokenEmbedder, L: crate::speculative::LmHead> Specul
         context: &SpeculativeProposerContext<'_>,
     ) -> anyhow::Result<SpeculativeProposal> {
         let saved = self.capture_boundary()?;
-        let local = self.lifetime == nxrt_metadata::MtpKernelStateLifetime::ProposalLocal;
+        let local = self.lifetime == nxrt_metadata::ProposalKernelStateLifetime::ProposalLocal;
         let mut result = (|| {
             if local {
                 kernel_replay::ReplayKernelFinish::prepare(
@@ -364,7 +364,7 @@ impl<E: crate::speculative::TokenEmbedder, L: crate::speculative::LmHead> Specul
     fn rewind(&mut self, tokens: &[TokenId]) -> anyhow::Result<()> {
         self.close_private(tokens)?;
         self.attempt = None;
-        if self.lifetime == nxrt_metadata::MtpKernelStateLifetime::ProposalLocal {
+        if self.lifetime == nxrt_metadata::ProposalKernelStateLifetime::ProposalLocal {
             self.head.restore_execution_state(&self.initial)?;
         }
         Ok(())

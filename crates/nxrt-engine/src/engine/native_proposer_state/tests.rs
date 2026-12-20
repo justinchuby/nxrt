@@ -142,16 +142,19 @@ fn peek_head(engine: &Engine) -> anyhow::Result<Vec<u32>> {
         .context("test requires its actual Native MTP variant")?;
     let saved = NativeProposerState::capture(Some(owner))?;
     let result = (|| -> anyhow::Result<_> {
-        let mut decoder = model.session.decode(nxrt_ort::MtpDecodeOptions {
-            kv_mode: model.kv_mode,
-            batch_size: 1,
-            hc_mult: model.runtime_config.hc_mult,
-            hidden_state_rank4: model.runtime_config.target_hidden_layout == MtpHiddenLayout::Bshc,
-            embedding_input: model.runtime_config.mtp_embedding_input.clone(),
-            hidden_input: model.runtime_config.mtp_hidden_input.clone(),
-            hidden_output: model.runtime_config.mtp_hidden_output.clone(),
-            state_output: model.runtime_config.mtp_state_output.clone(),
-        })?;
+        let mut decoder = model
+            .session
+            .decode(nxrt_mobius::proposal::mtp::MtpDecodeOptions {
+                kv_mode: model.kv_mode,
+                batch_size: 1,
+                hc_mult: model.runtime_config.hc_mult,
+                hidden_state_rank4: model.runtime_config.target_hidden_layout
+                    == MtpHiddenLayout::Bshc,
+                embedding_input: model.runtime_config.mtp_embedding_input.clone(),
+                hidden_input: model.runtime_config.mtp_hidden_input.clone(),
+                hidden_output: model.runtime_config.mtp_hidden_output.clone(),
+                state_output: model.runtime_config.mtp_state_output.clone(),
+            })?;
         let embeddings = vec![1.0; model.config.hidden_size];
         let hidden = vec![1.0; model.hidden_width()?];
         Ok(decoder
@@ -829,7 +832,7 @@ fn assert_mtp_stream_abort_after_second_verifier(root: &Path) -> anyhow::Result<
         "the committed first quantum must execute a real head"
     );
     if reference_model.runtime_config.kernel_state_lifetime
-        == nxrt_metadata::MtpKernelStateLifetime::ProposalLocal
+        == nxrt_metadata::ProposalKernelStateLifetime::ProposalLocal
     {
         assert_eq!(peek_head(&reference)?, before_head);
     } else {
@@ -1722,7 +1725,7 @@ fn assert_accepted_mtp_metadata_none_and_fork(
         if kernel.is_none() {
             assert_eq!(
                 resolved.kernel_state_lifetime,
-                nxrt_metadata::MtpKernelStateLifetime::AcceptedPrefix,
+                nxrt_metadata::ProposalKernelStateLifetime::AcceptedPrefix,
                 "omitted kernel metadata must retain its authored AcceptedPrefix meaning"
             );
         }

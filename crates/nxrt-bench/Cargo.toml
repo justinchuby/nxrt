@@ -13,7 +13,7 @@ required-features = ["checkpoint"]
 
 [features]
 checkpoint = [
-    "nxrt-engine/native-backend", "dep:nxrt-session", "dep:nxrt-ir",
+    "dep:nxrt-session", "dep:nxrt-ir",
     "dep:nxrt-ep-api", "dep:nxrt-ep-qnn", "dep:nxrt-ep-ane",
     "dep:nxrt-apple-placement", "dep:nxrt-scheduler", "dep:nxrt-memory-governor",
     "dep:libc", "dep:serde", "dep:thiserror",
@@ -21,9 +21,8 @@ checkpoint = [
 ane = ["checkpoint"]
 staged-kv-tail-test-probe = ["checkpoint", "nxrt-engine/staged-kv-tail-test-probe"]
 default = ["cuda-13000"]
-bench-ort = ["dep:nxrt-ort"]
+bench-ort = ["dep:nxrt-ort", "dep:nxrt-decode"]
 bench-native = [
-    "nxrt-engine/native-backend",
     "dep:nxrt-ort",
     "dep:nxrt-ep-api",
     "dep:nxrt-ep-cpu",
@@ -32,6 +31,7 @@ bench-native = [
     "dep:nxrt-ir",
     "dep:nxrt-session",
     "dep:nxrt-tracer",
+    "dep:nxrt-decode",
 ]
 gqa_phase_profile = ["nxrt-ep-cpu/gqa_phase_profile"]
 native-cuda = ["bench-native", "nxrt-engine/native-cuda", "nxrt-session/cuda", "dep:nxrt-ep-api"]
@@ -113,18 +113,19 @@ cudarc = { version = "0.19", default-features = false, features = [
     "driver",
     "dynamic-loading",
 ], optional = true }
-nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false }
+nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.9", default-features = false }
 nxrt-kv = { workspace = true }
 nxrt-metadata = { workspace = true }
-nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.8", default-features = false, optional = true }
+nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.9", default-features = false, optional = true }
 nxrt-runtime-config = { workspace = true }
 nxrt-ep-cpu = { workspace = true, optional = true }
 nxrt-ep-api = { workspace = true, optional = true }
 nxrt-ir = { workspace = true, optional = true }
 nxrt-loader = { workspace = true }
 prost = { workspace = true }
-nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.8", optional = true, default-features = false }
+nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.9", optional = true, default-features = false }
 nxrt-tracer = { workspace = true, optional = true }
+nxrt-decode = { workspace = true, optional = true }
 serde_json = { workspace = true }
 tokenizers = { workspace = true }
 tokio = { workspace = true }

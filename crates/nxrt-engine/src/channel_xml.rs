@@ -130,7 +130,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     mod native {
         use super::*;
         mod fixture {

@@ -1,5 +1,3 @@
-#![cfg(feature = "native-backend")]
-
 use nxrt_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
     NATIVE_SESSION_INCREMENTAL_PREFILL_TEST_HITS, NativeDecodeDevice, RewindTokenCount,

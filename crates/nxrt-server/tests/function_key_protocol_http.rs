@@ -1,6 +1,5 @@
 //! Authored Native CPU frontdoor acceptance for the exact function-key dialect.
 //! Source only until discovered and actually executed on the frozen revision.
-#![cfg(feature = "native-backend")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},

@@ -36,13 +36,11 @@ impl std::fmt::Debug for F32Weights {
     }
 }
 
-#[cfg(feature = "native-backend")]
 #[derive(Debug)]
 struct ManagedF32Weights {
     backing: nxrt_ep_cpu::CpuOwnedBytes,
     elements: usize,
 }
-#[cfg(feature = "native-backend")]
 impl ManagedF32Weights {
     fn new(backing: nxrt_ep_cpu::CpuOwnedBytes, path: &Path) -> anyhow::Result<Self> {
         let bytes = backing.as_slice();
@@ -67,7 +65,6 @@ impl ManagedF32Weights {
         }
     }
 }
-#[cfg(feature = "native-backend")]
 impl FloatWeightStorage for ManagedF32Weights {
     fn values(&self) -> &[f32] {
         // SAFETY: the constructor's checked span/alignment remains immutable.
@@ -108,19 +105,14 @@ enum WeightFileError {
 
 #[derive(Clone)]
 pub(crate) struct F32WeightAllocator {
-    #[cfg(feature = "native-backend")]
     domain: Option<nxrt_ep_cpu::CpuBufferMemory>,
 }
 impl F32WeightAllocator {
     pub(crate) fn standalone() -> Self {
-        Self {
-            #[cfg(feature = "native-backend")]
-            domain: None,
-        }
+        Self { domain: None }
     }
     /// Inherit the actual optional buffer capability; explicitly ungoverned
     /// resources preserve standalone construction rather than inventing books.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn from_cpu_resources(resources: &nxrt_ep_cpu::CpuMemoryResources) -> Self {
         Self {
             domain: resources.buffer_memory().cloned(),
@@ -145,7 +137,6 @@ impl F32WeightAllocator {
         let expected = u64::try_from(bytes).map_err(|_| geometry())?;
         let metadata=std::fs::metadata(path).with_context(||format!("inspect dense f32 weight file '{}' before allocating its [{rows}, {columns}] target",path.display()))?;
         validate_length(path, metadata.len(), expected)?;
-        #[cfg(feature = "native-backend")]
         if let Some(domain) = &self.domain {
             let backing=domain.owned_bytes(bytes,nxrt_memory_api::MemoryRole::Weights).with_context(||format!("admit {bytes} Host/process weight bytes before opening dense f32 payload '{}'; release retained weights or increase Host/process headroom",path.display()))?;
             let mut storage = ManagedF32Weights::new(backing, path)?;
@@ -332,7 +323,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn managed_dense_file_admits_before_open_and_retains_shared_typed_consumers()
     -> anyhow::Result<()> {

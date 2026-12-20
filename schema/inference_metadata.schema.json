@@ -1434,355 +1434,6 @@
       ],
       "type": "object"
     },
-    "DFlashBlockLayout": {
-      "additionalProperties": false,
-      "description": "Flat anchor-plus-mask block presented to one DFlash invocation.",
-      "properties": {
-        "anchor_position": {
-          "description": "Position holding the verifier-produced anchor token.",
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "attention_mask_input": {
-          "description": "Proposer input receiving validity for target context followed by the\nflat block.",
-          "minLength": 1,
-          "type": "string"
-        },
-        "first_candidate_position": {
-          "description": "First position predicted in parallel. Validation requires this to be\nexactly one past `anchor_position`.",
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "mask_token_id": {
-          "description": "Token whose shared target embedding initializes masked positions.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "masked_positions_input": {
-          "description": "Proposer input receiving a boolean tensor with `true` exactly at masked\ncandidate positions and `false` at the anchor.",
-          "minLength": 1,
-          "type": "string"
-        },
-        "noise_embeddings_input": {
-          "description": "Proposer input receiving target-embedding rows for the anchor followed\nby the masked candidate positions.",
-          "minLength": 1,
-          "type": "string"
-        },
-        "position_ids_input": {
-          "description": "Proposer input receiving absolute positions for target context followed\nby the flat block.",
-          "minLength": 1,
-          "type": "string"
-        }
-      },
-      "required": [
-        "noise_embeddings_input",
-        "masked_positions_input",
-        "position_ids_input",
-        "attention_mask_input",
-        "anchor_position",
-        "first_candidate_position",
-        "mask_token_id"
-      ],
-      "type": "object"
-    },
-    "DFlashConditioning": {
-      "additionalProperties": false,
-      "description": "Explicit target-feature conditioning for a DFlash proposer.",
-      "properties": {
-        "combination": {
-          "$ref": "#/$defs/DFlashFeatureCombination",
-          "description": "Structural operation used to combine multiple sources."
-        },
-        "proposer_input": {
-          "description": "Proposer input receiving the fused target features.",
-          "minLength": 1,
-          "type": "string"
-        },
-        "sources": {
-          "description": "Target component outputs, in concatenation order.\n\nA source must be a floating rank-3 `[batch, sequence, hidden]` output\nwith semantic role `hidden_states`. Layer selection is therefore\nproducer-authored provenance, not a runtime model-family lookup.",
-          "items": {
-            "$ref": "#/$defs/SpeculativeValueRef"
-          },
-          "minItems": 1,
-          "type": "array"
-        }
-      },
-      "required": [
-        "sources",
-        "proposer_input",
-        "combination"
-      ],
-      "type": "object"
-    },
-    "DFlashConvolutionContract": {
-      "additionalProperties": false,
-      "description": "DFlash 2 block-local grouped dynamic convolution ABI.",
-      "properties": {
-        "first_position_reads_anchor": {
-          "description": "The first candidate reads the anchor representation as its predecessor.",
-          "type": "boolean"
-        },
-        "group_size": {
-          "format": "uint",
-          "minimum": 1,
-          "type": "integer"
-        },
-        "kernel_size": {
-          "format": "uint",
-          "minimum": 2,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "kernel_size",
-        "group_size",
-        "first_position_reads_anchor"
-      ],
-      "type": "object"
-    },
-    "DFlashFeatureCombination": {
-      "description": "How target hidden features are fused before DFlash consumes them.",
-      "oneOf": [
-        {
-          "additionalProperties": false,
-          "description": "Concatenate sources in declaration order along `axis`.",
-          "properties": {
-            "axis": {
-              "format": "uint",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "kind": {
-              "const": "concatenate",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "axis"
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "DFlashOutputProjection": {
-      "additionalProperties": false,
-      "description": "Target LM-head initializer and the proposer input that borrows it.",
-      "properties": {
-        "component": {
-          "description": "Component owning the immutable initializer.",
-          "minLength": 1,
-          "type": "string"
-        },
-        "initializer": {
-          "description": "Exact initializer name.",
-          "minLength": 1,
-          "type": "string"
-        },
-        "layout": {
-          "$ref": "#/$defs/DFlashProjectionLayout",
-          "description": "Matrix layout required by the proposer graph."
-        },
-        "proposer_input": {
-          "description": "Proposer input receiving the initializer as a read-only tensor.",
-          "minLength": 1,
-          "type": "string"
-        }
-      },
-      "required": [
-        "component",
-        "initializer",
-        "proposer_input",
-        "layout"
-      ],
-      "type": "object"
-    },
-    "DFlashOutputs": {
-      "additionalProperties": false,
-      "description": "Typed outputs of DFlash proposal and verification.",
-      "properties": {
-        "candidate_tokens": {
-          "description": "Proposer output containing selected candidate token ids\n`[batch, proposal]`.",
-          "minLength": 1,
-          "type": "string"
-        },
-        "proposal_probabilities": {
-          "description": "Full-vocabulary proposal probabilities `[batch, proposal, vocabulary]`.\n\nAbsence is valid for greedy-only execution. A sampling request must be\nrejected before invoking the proposer when this field is absent.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "verifier_logits": {
-          "$ref": "#/$defs/SpeculativeValueRef",
-          "description": "Target output containing exact verification logits\n`[batch, proposal_plus_bonus, vocabulary]`."
-        }
-      },
-      "required": [
-        "candidate_tokens",
-        "verifier_logits"
-      ],
-      "type": "object"
-    },
-    "DFlashProjectionLayout": {
-      "description": "Layout of the shared output projection.",
-      "enum": [
-        "hidden_vocabulary",
-        "vocabulary_hidden"
-      ],
-      "type": "string"
-    },
-    "DFlashSelectorContract": {
-      "additionalProperties": false,
-      "description": "DFlash 2 adjacent-candidate selector ABI.",
-      "properties": {
-        "candidate_ids_output": {
-          "description": "Proposer output containing top-k candidate ids\n`[batch, proposal, candidates]`.",
-          "minLength": 1,
-          "type": "string"
-        },
-        "conditional_probabilities_output": {
-          "description": "Proposer output containing the selected conditional distribution over\n`candidate_ids_output`, required for sampling.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "rank": {
-          "format": "uint",
-          "minimum": 1,
-          "type": "integer"
-        },
-        "selected_tokens_output": {
-          "description": "Proposer output containing the selected path `[batch, proposal]`.",
-          "minLength": 1,
-          "type": "string"
-        },
-        "top_k": {
-          "format": "uint",
-          "minimum": 1,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "selected_tokens_output",
-        "candidate_ids_output",
-        "top_k",
-        "rank"
-      ],
-      "type": "object"
-    },
-    "DFlashSharedWeights": {
-      "additionalProperties": false,
-      "description": "Immutable target weights DFlash reuses.",
-      "properties": {
-        "input_embedding": {
-          "$ref": "#/$defs/TokenEmbeddingSource",
-          "description": "Target token embedding table used for anchor and mask rows."
-        },
-        "output_projection": {
-          "$ref": "#/$defs/DFlashOutputProjection",
-          "description": "Target output projection passed read-only to the proposer."
-        }
-      },
-      "required": [
-        "input_embedding",
-        "output_projection"
-      ],
-      "type": "object"
-    },
-    "DFlashStateCommit": {
-      "description": "How one speculative state cell is reduced to the accepted prefix.",
-      "oneOf": [
-        {
-          "additionalProperties": false,
-          "description": "The component's ordinary state output grows on its declared sequence\naxis and is truncated to `baseline + accepted`.",
-          "properties": {
-            "kind": {
-              "const": "sequence",
-              "type": "string"
-            },
-            "source": {
-              "$ref": "#/$defs/SpeculativeValueRef"
-            }
-          },
-          "required": [
-            "kind",
-            "source"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "The component emits one complete fixed-state snapshot for each possible\naccepted length, including prefix zero.",
-          "properties": {
-            "axis": {
-              "description": "Axis enumerating prefix lengths `0..=proposal`.",
-              "format": "uint",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "kind": {
-              "const": "prefix_snapshots",
-              "type": "string"
-            },
-            "source": {
-              "$ref": "#/$defs/SpeculativeValueRef"
-            }
-          },
-          "required": [
-            "kind",
-            "source",
-            "axis"
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "DFlashStructure": {
-      "description": "Exact DFlash structural family.",
-      "oneOf": [
-        {
-          "additionalProperties": false,
-          "description": "Base DFlash: parallel masked-block prediction with target KV injection.",
-          "properties": {
-            "kind": {
-              "const": "base",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "DFlash 2: base DFlash plus an explicit adjacent-candidate selector and\nblock-local dynamic convolution.",
-          "properties": {
-            "convolution": {
-              "$ref": "#/$defs/DFlashConvolutionContract"
-            },
-            "kind": {
-              "const": "selector_convolution_v1",
-              "type": "string"
-            },
-            "selector": {
-              "$ref": "#/$defs/DFlashSelectorContract"
-            }
-          },
-          "required": [
-            "kind",
-            "selector",
-            "convolution"
-          ],
-          "type": "object"
-        }
-      ]
-    },
     "DType": {
       "description": "Canonical ONNX scalar dtype vocabulary.",
       "oneOf": [
@@ -3313,6 +2964,355 @@
       ],
       "type": "object"
     },
+    "MaskedBlockConditioning": {
+      "additionalProperties": false,
+      "description": "Explicit target-feature conditioning for a masked block proposer.",
+      "properties": {
+        "combination": {
+          "$ref": "#/$defs/MaskedBlockFeatureCombination",
+          "description": "Structural operation used to combine multiple sources."
+        },
+        "proposer_input": {
+          "description": "Proposer input receiving the fused target features.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "sources": {
+          "description": "Target component outputs, in concatenation order.\n\nA source must be a floating rank-3 `[batch, sequence, hidden]` output\nwith semantic role `hidden_states`. Layer selection is therefore\nproducer-authored provenance, not a runtime model-family lookup.",
+          "items": {
+            "$ref": "#/$defs/SpeculativeValueRef"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "sources",
+        "proposer_input",
+        "combination"
+      ],
+      "type": "object"
+    },
+    "MaskedBlockConvolutionContract": {
+      "additionalProperties": false,
+      "description": "Masked block v2 block-local grouped dynamic convolution ABI.",
+      "properties": {
+        "first_position_reads_anchor": {
+          "description": "The first candidate reads the anchor representation as its predecessor.",
+          "type": "boolean"
+        },
+        "group_size": {
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "kernel_size": {
+          "format": "uint",
+          "minimum": 2,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kernel_size",
+        "group_size",
+        "first_position_reads_anchor"
+      ],
+      "type": "object"
+    },
+    "MaskedBlockFeatureCombination": {
+      "description": "How target hidden features are fused before the proposer consumes them.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Concatenate sources in declaration order along `axis`.",
+          "properties": {
+            "axis": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "concatenate",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "axis"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "MaskedBlockLayout": {
+      "additionalProperties": false,
+      "description": "Anchor and masked positions presented to one proposer invocation.",
+      "properties": {
+        "anchor_position": {
+          "description": "Position holding the verifier-produced anchor token.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "attention_mask_input": {
+          "description": "Proposer input receiving validity for target context followed by the\nflat block.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "first_candidate_position": {
+          "description": "First position predicted in parallel. Validation requires this to be\nexactly one past `anchor_position`.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mask_token_id": {
+          "description": "Token whose shared target embedding initializes masked positions.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "masked_positions_input": {
+          "description": "Proposer input receiving a boolean tensor with `true` exactly at masked\ncandidate positions and `false` at the anchor.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "noise_embeddings_input": {
+          "description": "Proposer input receiving target-embedding rows for the anchor followed\nby the masked candidate positions.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "position_ids_input": {
+          "description": "Proposer input receiving absolute positions for target context followed\nby the flat block.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "noise_embeddings_input",
+        "masked_positions_input",
+        "position_ids_input",
+        "attention_mask_input",
+        "anchor_position",
+        "first_candidate_position",
+        "mask_token_id"
+      ],
+      "type": "object"
+    },
+    "MaskedBlockOutputProjection": {
+      "additionalProperties": false,
+      "description": "Target LM-head initializer and the proposer input that borrows it.",
+      "properties": {
+        "component": {
+          "description": "Component owning the immutable initializer.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "initializer": {
+          "description": "Exact initializer name.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "layout": {
+          "$ref": "#/$defs/MaskedBlockProjectionLayout",
+          "description": "Matrix layout required by the proposer graph."
+        },
+        "proposer_input": {
+          "description": "Proposer input receiving the initializer as a read-only tensor.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "component",
+        "initializer",
+        "proposer_input",
+        "layout"
+      ],
+      "type": "object"
+    },
+    "MaskedBlockOutputs": {
+      "additionalProperties": false,
+      "description": "Typed outputs of masked block proposal and verification.",
+      "properties": {
+        "candidate_tokens": {
+          "description": "Proposer output containing selected candidate token ids\n`[batch, proposal]`.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "proposal_probabilities": {
+          "description": "Full-vocabulary proposal probabilities `[batch, proposal, vocabulary]`.\n\nAbsence is valid for greedy-only execution. A sampling request must be\nrejected before invoking the proposer when this field is absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verifier_logits": {
+          "$ref": "#/$defs/SpeculativeValueRef",
+          "description": "Target output containing exact verification logits\n`[batch, proposal_plus_bonus, vocabulary]`."
+        }
+      },
+      "required": [
+        "candidate_tokens",
+        "verifier_logits"
+      ],
+      "type": "object"
+    },
+    "MaskedBlockProjectionLayout": {
+      "description": "Layout of the shared output projection.",
+      "enum": [
+        "hidden_vocabulary",
+        "vocabulary_hidden"
+      ],
+      "type": "string"
+    },
+    "MaskedBlockSelectorContract": {
+      "additionalProperties": false,
+      "description": "Masked block v2 adjacent-candidate selector ABI.",
+      "properties": {
+        "candidate_ids_output": {
+          "description": "Proposer output containing top-k candidate ids\n`[batch, proposal, candidates]`.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "conditional_probabilities_output": {
+          "description": "Proposer output containing the selected conditional distribution over\n`candidate_ids_output`, required for sampling.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rank": {
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "selected_tokens_output": {
+          "description": "Proposer output containing the selected path `[batch, proposal]`.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "top_k": {
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "selected_tokens_output",
+        "candidate_ids_output",
+        "top_k",
+        "rank"
+      ],
+      "type": "object"
+    },
+    "MaskedBlockSharedWeights": {
+      "additionalProperties": false,
+      "description": "Immutable target weights reused by a masked block.",
+      "properties": {
+        "input_embedding": {
+          "$ref": "#/$defs/TokenEmbeddingSource",
+          "description": "Target token embedding table used for anchor and mask rows."
+        },
+        "output_projection": {
+          "$ref": "#/$defs/MaskedBlockOutputProjection",
+          "description": "Target output projection passed read-only to the proposer."
+        }
+      },
+      "required": [
+        "input_embedding",
+        "output_projection"
+      ],
+      "type": "object"
+    },
+    "MaskedBlockStateCommit": {
+      "description": "How one speculative state cell is reduced to the accepted prefix.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The component's ordinary state output grows on its declared sequence\naxis and is truncated to `baseline + accepted`.",
+          "properties": {
+            "kind": {
+              "const": "sequence",
+              "type": "string"
+            },
+            "source": {
+              "$ref": "#/$defs/SpeculativeValueRef"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The component emits one complete fixed-state snapshot for each possible\naccepted length, including prefix zero.",
+          "properties": {
+            "axis": {
+              "description": "Axis enumerating prefix lengths `0..=proposal`.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "prefix_snapshots",
+              "type": "string"
+            },
+            "source": {
+              "$ref": "#/$defs/SpeculativeValueRef"
+            }
+          },
+          "required": [
+            "kind",
+            "source",
+            "axis"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "MaskedBlockStructure": {
+      "description": "Exact masked block structural family.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The base layout uses parallel masked-block prediction with target KV injection.",
+          "properties": {
+            "kind": {
+              "const": "base",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Version 2 adds an explicit adjacent-candidate selector and\nblock-local dynamic convolution.",
+          "properties": {
+            "convolution": {
+              "$ref": "#/$defs/MaskedBlockConvolutionContract"
+            },
+            "kind": {
+              "const": "selector_convolution_v1",
+              "type": "string"
+            },
+            "selector": {
+              "$ref": "#/$defs/MaskedBlockSelectorContract"
+            }
+          },
+          "required": [
+            "kind",
+            "selector",
+            "convolution"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "MediaContainer": {
       "enum": [
         "raw",
@@ -3707,134 +3707,6 @@
       },
       "type": "object"
     },
-    "MtpConditioningInitialization": {
-      "description": "The workflow initializer materializes cold/reset backing. The first actual\nhead input after that event adopts the matching-position target hidden seed;\nlater aligned inputs consume the cell's real output, never a second feed.",
-      "enum": [
-        "target_hidden_on_cold_or_reset"
-      ],
-      "type": "string"
-    },
-    "MtpConditioningState": {
-      "additionalProperties": false,
-      "description": "One declared owner for an MTP conditioning port that is also recurrent.",
-      "properties": {
-        "initialization": {
-          "$ref": "#/$defs/MtpConditioningInitialization"
-        },
-        "state": {
-          "description": "The same workflow cell named by exactly one recurrent input binding.",
-          "minLength": 1,
-          "type": "string"
-        }
-      },
-      "required": [
-        "state",
-        "initialization"
-      ],
-      "type": "object"
-    },
-    "MtpHiddenStateLayout": {
-      "description": "Layout of the target activation consumed by an MTP head.",
-      "oneOf": [
-        {
-          "const": "bsh",
-          "description": "`[batch, sequence, hidden]`.",
-          "type": "string"
-        },
-        {
-          "const": "bshc",
-          "description": "`[batch, sequence, hc_mult, hidden]`.",
-          "type": "string"
-        }
-      ]
-    },
-    "MtpKernelStateLifetime": {
-      "description": "Declared lifetime of opaque MTP kernel state, separate from tensor recurrence.",
-      "oneOf": [
-        {
-          "const": "proposal_local",
-          "description": "Restore the declared initial kernel boundary on every proposal outcome.",
-          "type": "string"
-        },
-        {
-          "const": "accepted_prefix",
-          "description": "Keep only state aligned to the accepted prefix through an explicit participant.",
-          "type": "string"
-        },
-        {
-          "const": "session_retained",
-          "description": "Preserve the successful attempt stream across this logical session.",
-          "type": "string"
-        }
-      ]
-    },
-    "MtpProposalState": {
-      "description": "Whether MTP private state is reset or retained after a proposal.",
-      "oneOf": [
-        {
-          "additionalProperties": false,
-          "description": "Private tensors reset on every outcome. Without an explicit independent\nkernel lifetime, the entire head also resets on every outcome and cannot\nbecome a hidden transaction participant.",
-          "properties": {
-            "kind": {
-              "const": "proposal_local",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "The head state is retained only through the accepted prefix. Every\nnamed cell must be a rollback participant.",
-          "properties": {
-            "conditioning": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/MtpConditioningState"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Required exactly when a recurrent cell owns target_hidden_input.\nIts explicit cold/reset event replaces the workflow literal seed;\naligned subsequent steps use this one cell's actual carried output."
-            },
-            "kind": {
-              "const": "accepted_prefix",
-              "type": "string"
-            },
-            "recurrent": {
-              "items": {
-                "$ref": "#/$defs/SpeculativeRecurrenceBinding"
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "MtpSharedWeights": {
-      "additionalProperties": false,
-      "description": "Exact immutable weight sharing used by an MTP head.",
-      "properties": {
-        "embedding": {
-          "$ref": "#/$defs/SpeculativeInitializerRef"
-        },
-        "lm_head": {
-          "$ref": "#/$defs/SpeculativeInitializerRef"
-        }
-      },
-      "required": [
-        "embedding",
-        "lm_head"
-      ],
-      "type": "object"
-    },
     "OutputStage": {
       "enum": [
         "pre_adapter",
@@ -4209,6 +4081,134 @@
           "const": "ignorable",
           "description": "A reader that does not understand this profile may skip it.",
           "type": "string"
+        }
+      ]
+    },
+    "ProposalConditioningInitialization": {
+      "description": "The workflow initializer materializes cold/reset backing. The first actual\nhead input after that event adopts the matching-position target hidden seed;\nlater aligned inputs consume the cell's real output, never a second feed.",
+      "enum": [
+        "target_hidden_on_cold_or_reset"
+      ],
+      "type": "string"
+    },
+    "ProposalConditioningState": {
+      "additionalProperties": false,
+      "description": "One declared owner for a proposal conditioning port that is also recurrent.",
+      "properties": {
+        "initialization": {
+          "$ref": "#/$defs/ProposalConditioningInitialization"
+        },
+        "state": {
+          "description": "The same workflow cell named by exactly one recurrent input binding.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "initialization"
+      ],
+      "type": "object"
+    },
+    "ProposalHiddenLayout": {
+      "description": "Layout of the target activation consumed by a proposal head.",
+      "oneOf": [
+        {
+          "const": "bsh",
+          "description": "`[batch, sequence, hidden]`.",
+          "type": "string"
+        },
+        {
+          "const": "bshc",
+          "description": "`[batch, sequence, hc_mult, hidden]`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProposalKernelStateLifetime": {
+      "description": "Declared lifetime of opaque proposal kernel state, separate from tensor recurrence.",
+      "oneOf": [
+        {
+          "const": "proposal_local",
+          "description": "Restore the declared initial kernel boundary on every proposal outcome.",
+          "type": "string"
+        },
+        {
+          "const": "accepted_prefix",
+          "description": "Keep only state aligned to the accepted prefix through an explicit participant.",
+          "type": "string"
+        },
+        {
+          "const": "session_retained",
+          "description": "Preserve the successful attempt stream across this logical session.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProposalSharedWeights": {
+      "additionalProperties": false,
+      "description": "Exact immutable weight sharing used by a proposal head.",
+      "properties": {
+        "embedding": {
+          "$ref": "#/$defs/SpeculativeInitializerRef"
+        },
+        "lm_head": {
+          "$ref": "#/$defs/SpeculativeInitializerRef"
+        }
+      },
+      "required": [
+        "embedding",
+        "lm_head"
+      ],
+      "type": "object"
+    },
+    "ProposalState": {
+      "description": "Whether proposal private state is reset or retained after a proposal.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Private tensors reset on every outcome. Without an explicit independent\nkernel lifetime, the entire head also resets on every outcome and cannot\nbecome a hidden transaction participant.",
+          "properties": {
+            "kind": {
+              "const": "proposal_local",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The head state is retained only through the accepted prefix. Every\nnamed cell must be a rollback participant.",
+          "properties": {
+            "conditioning": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProposalConditioningState"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Required exactly when a recurrent cell owns target_hidden_input.\nIts explicit cold/reset event replaces the workflow literal seed;\naligned subsequent steps use this one cell's actual carried output."
+            },
+            "kind": {
+              "const": "accepted_prefix",
+              "type": "string"
+            },
+            "recurrent": {
+              "items": {
+                "$ref": "#/$defs/SpeculativeRecurrenceBinding"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -5144,21 +5144,21 @@
         },
         {
           "additionalProperties": false,
-          "description": "One DFlash invocation predicts every masked position of a flat block in\nparallel from explicitly bound target hidden features.\n\nVersion 1 is the base DFlash architecture. Version 2 adds the DFlash 2\nselector and block-local convolution through [`DFlashStructure`];\nneither version is inferred from optional ports or tensor names.",
+          "description": "One proposer invocation predicts every masked position in\nparallel from explicitly bound target hidden features.\n\nVersion 1 is the base layout. Version 2 requires a\nselector and block-local convolution through [`MaskedBlockStructure`].\nNeither version is inferred from optional ports or tensor names.",
           "properties": {
             "accepted_prefix_state": {
               "additionalProperties": {
-                "$ref": "#/$defs/DFlashStateCommit"
+                "$ref": "#/$defs/MaskedBlockStateCommit"
               },
               "description": "How every rollback participant commits exactly one accepted prefix.\n\nThe keys must equal the enclosing contract's `rollback_state`.\nSequence state is truncated on its declared state-group sequence\naxis. Fixed recurrent state selects an explicitly emitted\nper-prefix snapshot; a runtime never guesses from a port name.",
               "type": "object"
             },
             "block": {
-              "$ref": "#/$defs/DFlashBlockLayout",
+              "$ref": "#/$defs/MaskedBlockLayout",
               "description": "Anchor/masked-position layout and the proposer inputs carrying it."
             },
             "conditioning": {
-              "$ref": "#/$defs/DFlashConditioning",
+              "$ref": "#/$defs/MaskedBlockConditioning",
               "description": "Target hidden features and how they become one proposer input."
             },
             "draft_private_state": {
@@ -5174,16 +5174,16 @@
               "type": "string"
             },
             "outputs": {
-              "$ref": "#/$defs/DFlashOutputs",
+              "$ref": "#/$defs/MaskedBlockOutputs",
               "description": "Proposer and verifier outputs consumed by the generic runtime."
             },
             "shared_weights": {
-              "$ref": "#/$defs/DFlashSharedWeights",
+              "$ref": "#/$defs/MaskedBlockSharedWeights",
               "description": "Immutable target initializers reused by the proposer."
             },
             "structure": {
-              "$ref": "#/$defs/DFlashStructure",
-              "description": "Base DFlash or an exact versioned structural extension."
+              "$ref": "#/$defs/MaskedBlockStructure",
+              "description": "Base layout or an exact versioned structural extension."
             },
             "version": {
               "description": "Exact structural ABI version implemented by the reader.",
@@ -5268,7 +5268,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "A multi-token-prediction head conditioned on an explicitly named target\nhidden-state output. Its head inputs, outputs, shared weights, and\nprivate-state lifetime are all declared here; it is not selected by a\nmodel family or a legacy sidecar.",
+          "description": "A recurrent proposal head conditioned on an explicitly named target\nhidden-state output. Its head inputs, outputs, shared weights, and\nprivate-state lifetime are all declared here; it is not selected by a\nmodel family or a legacy sidecar.",
           "properties": {
             "hc_mult": {
               "default": 1,
@@ -5278,12 +5278,12 @@
               "type": "integer"
             },
             "hidden_layout": {
-              "$ref": "#/$defs/MtpHiddenStateLayout",
+              "$ref": "#/$defs/ProposalHiddenLayout",
               "default": "bsh",
-              "description": "Shape of the target hidden state and MTP-head hidden-state input.\n`bsh` is `[batch, sequence, hidden]`; `bshc` additionally carries\n`hc_mult` before the feature axis."
+              "description": "Shape of the target hidden state and proposal head hidden-state input.\n`bsh` is `[batch, sequence, hidden]`; `bshc` additionally carries\n`hc_mult` before the feature axis."
             },
             "hidden_output": {
-              "description": "MTP-head output projected through the declared shared LM head.",
+              "description": "Proposal head output projected through the declared shared LM head.",
               "minLength": 1,
               "type": "string"
             },
@@ -5296,7 +5296,7 @@
             "kernel_state_lifetime": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/MtpKernelStateLifetime"
+                  "$ref": "#/$defs/ProposalKernelStateLifetime"
                 },
                 {
                   "type": "null"
@@ -5309,14 +5309,14 @@
               "type": "string"
             },
             "state": {
-              "$ref": "#/$defs/MtpProposalState",
+              "$ref": "#/$defs/ProposalState",
               "default": {
                 "kind": "proposal_local"
               },
-              "description": "MTP private-state behavior between proposal blocks."
+              "description": "Private state behavior between proposal blocks."
             },
             "state_output": {
-              "description": "Optional MTP-head replacement-state output.",
+              "description": "Optional proposal head replacement-state output.",
               "type": [
                 "string",
                 "null"
@@ -5324,21 +5324,21 @@
             },
             "target_hidden": {
               "$ref": "#/$defs/SpeculativeValueRef",
-              "description": "Target output that seeds the first MTP step of each proposal unless\na recurrent conditioning owner is explicitly declared. Such an owner\nadopts this seed only on its typed cold/reset event, then carries its\nactual aligned state output across proposal boundaries."
+              "description": "Target output that seeds the first step of each proposal unless\na recurrent conditioning owner is explicitly declared. Such an owner\nadopts this seed only on its typed cold/reset event, then carries its\nactual aligned state output across proposal boundaries."
             },
             "target_hidden_input": {
-              "description": "MTP-head input receiving `target_hidden`.",
+              "description": "Proposal head input receiving `target_hidden`.",
               "minLength": 1,
               "type": "string"
             },
             "token_embedding_input": {
-              "description": "MTP-head input receiving the selected token embedding.",
+              "description": "Proposal head input receiving the selected token embedding.",
               "minLength": 1,
               "type": "string"
             },
             "weights": {
-              "$ref": "#/$defs/MtpSharedWeights",
-              "description": "The target embedding and LM-head initializers MTP shares. Their\ncomponent ownership is explicit so no loader searches artifacts."
+              "$ref": "#/$defs/ProposalSharedWeights",
+              "description": "The target embedding and LM-head initializers the head shares. Their\ncomponent ownership is explicit so no loader searches artifacts."
             }
           },
           "required": [

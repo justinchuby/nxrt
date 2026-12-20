@@ -12,7 +12,6 @@ use std::io::Read;
 /// u64 carrier provides the alignment required by every workflow Value dtype.
 pub(super) struct SessionStateTensor {
     words: ProcessorArray<u64>,
-    #[cfg(feature = "native-backend")]
     publication: Option<crate::native_file_publication::NativeFileReadLease>,
     bytes: usize,
     shape: Vec<i64>,
@@ -21,7 +20,6 @@ pub(super) struct SessionStateTensor {
     // Owned shape and boxed capsule backing drop before this admission.
     _descriptors: Option<ProcessorExternalAdmission>,
 }
-#[cfg(feature = "native-backend")]
 impl Drop for SessionStateTensor {
     fn drop(&mut self) {
         if self
@@ -87,25 +85,15 @@ impl SessionStateTensor {
         dtype: DataType,
         scope: &ProcessorAllocationScope,
     ) -> anyhow::Result<Self> {
-        Self::read_with_publication(
-            reader,
-            shape,
-            dtype,
-            scope,
-            #[cfg(feature = "native-backend")]
-            None,
-        )
+        Self::read_with_publication(reader, shape, dtype, scope, None)
     }
     fn read_with_publication(
         reader: &mut impl Read,
         shape: &[i64],
         dtype: DataType,
         scope: &ProcessorAllocationScope,
-        #[cfg(feature = "native-backend")] publication: Option<
-            crate::native_file_publication::NativeFileReadLease,
-        >,
+        publication: Option<crate::native_file_publication::NativeFileReadLease>,
     ) -> anyhow::Result<Self> {
-        #[cfg(feature = "native-backend")]
         if let Some(lease) = &publication {
             lease.verify_scope(scope)?;
         }
@@ -133,7 +121,6 @@ impl SessionStateTensor {
             .context("admit aligned workflow state payload before copying; release retained session state or increase Host headroom")?;
         let mut owner = Self {
             words: storage,
-            #[cfg(feature = "native-backend")]
             publication,
             bytes,
             shape: owned_shape,
@@ -263,7 +250,6 @@ impl WorkflowStateValue {
 
     /// Decode directly into a numeric carrier whose owner is Send + Sync;
     /// never claim those traits for Value/ORT handles themselves.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn read_ort_host_with_publication(
         reader: &mut impl Read,
         shape: &[i64],
@@ -325,7 +311,6 @@ impl WorkflowStateValue {
         .with_owner(std::sync::Arc::new((capsule_credit, envelope)))
         .context("retain imported numeric capsule and view credits until actual external backing is destroyed")
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn retained_bytes(&self) -> anyhow::Result<u64> {
         anyhow::ensure!(
             self.value.is_host_accessible(),
@@ -366,7 +351,6 @@ impl WorkflowStateValue {
     }
     /// Decode an immutable Host tensor view directly into its original scoped
     /// numeric owner; callers never need Value's mutable copy/alias surface.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn read_host(
         reader: &mut impl Read,
         shape: &[i64],
@@ -375,7 +359,6 @@ impl WorkflowStateValue {
     ) -> anyhow::Result<Self> {
         SessionStateTensor::read_from(reader, shape, dtype, scope)?.into_state_value()
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn read_host_with_publication(
         reader: &mut impl Read,
         shape: &[i64],

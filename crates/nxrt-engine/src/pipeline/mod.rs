@@ -1,13 +1,11 @@
 //! Universal metadata-declared workflow runtime.
 
 use crate::decode::clone_value;
-#[cfg(not(feature = "native-backend"))]
-use crate::engine::analyze_model_memory;
 use crate::engine::{
     EngineConfig, EngineResourceGovernor, Holder, MemoryStrategyPlanInput, WorkflowPackageConfig,
     admit_keyed_weight_backend, build_memory_strategy_plan, combine_graph_memory,
-    component_governor, log_memory_strategy_plan, requested_decode_backend,
-    resolve_memory_strategy_hot_tier_bytes, resolve_vram_limit_bytes,
+    component_governor, log_memory_strategy_plan, resolve_memory_strategy_hot_tier_bytes,
+    resolve_vram_limit_bytes,
 };
 use crate::memory_authority::{MemoryAuthorityProvider, SharedMemoryAuthorityProvider};
 use crate::{EngineDecodeBackend, GeneratePrompt, GenerateRequest, MemoryStrategyPlan, TokenId};
@@ -31,13 +29,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 mod adapters;
-#[cfg(feature = "native-backend")]
 pub(crate) use adapters::DEFAULT_ADAPTER_CACHE_ENTRIES;
-#[cfg(feature = "native-backend")]
 pub(crate) use adapters::startup::{
     declaration as startup_lora_declaration, register as register_startup_lora,
 };
-#[cfg(feature = "native-backend")]
 pub(crate) use adapters::{NativeAdapterPlan, NativeAdapterRuntime};
 mod arg_reduce;
 mod audio;
@@ -49,15 +44,11 @@ mod execution_admission;
 mod execution_observation;
 pub(crate) mod generation;
 mod islands;
-#[cfg(feature = "native-backend")]
 mod native_component;
-#[cfg(feature = "native-backend")]
 pub(crate) use native_component::native_tensor_to_value;
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 pub(crate) use native_component::observe_host_allocations;
-#[cfg(feature = "native-backend")]
 pub(crate) use native_component::value_to_native_tensor;
-#[cfg(feature = "native-backend")]
 pub(crate) use native_component::{NativeComponentGraph, NativeProgramSources};
 mod encoder_source;
 mod output;
@@ -67,9 +58,7 @@ mod session_snapshot;
 mod session_state_tensor;
 pub use session_state_tensor::WorkflowStateValue;
 mod session_tables;
-#[cfg(feature = "native-backend")]
 mod state_file;
-#[cfg(feature = "native-backend")]
 pub use state_file::{WorkflowStateFileLimits, WorkflowStateFileSummary};
 pub mod speculative;
 mod stream_control;
@@ -96,9 +85,7 @@ pub use batching::{
 pub(crate) use execution_admission::WorkflowExecutionAdmission;
 pub(crate) use generation::validate_generation_workflow;
 pub use islands::ExecutionIslandDiagnostic;
-#[cfg(feature = "native-backend")]
 pub(crate) use native_component::NativeGraphExecutionState;
-#[cfg(feature = "native-backend")]
 pub(crate) use native_component::{
     NativeGraphPortableLayout, NativeProposerGraph, NativeProposerGraphLoad,
 };
@@ -835,33 +822,6 @@ impl WorkflowRuntime {
     }
 }
 
-/// Immutable construction plan for another hosted single-decoder worker.
-///
-/// It contains only the frozen workflow plan and the session-free hosted model
-/// directory. Calling [`Self::build`] creates fresh worker state and backend
-/// holders on the calling thread.
-pub(crate) struct HostedWorkflowWorkerFactory {
-    plan: Arc<runtime_state::WorkflowPlan>,
-    directory: PipelineModelDirectory,
-    session_allocation_scope: crate::ProcessorAllocationScope,
-}
-
-impl HostedWorkflowWorkerFactory {
-    pub(crate) fn build(&self) -> WorkflowRuntime {
-        WorkflowRuntime {
-            plan: Arc::clone(&self.plan),
-            worker: runtime_state::WorkerRuntimeState::new(self.session_allocation_scope.clone()),
-            backend: runtime_state::WorkerBackend::new(
-                PipelineModels::hosted(self.directory.clone(), SessionOptions::default(), None),
-                Vec::new(),
-                #[cfg(feature = "native-backend")]
-                None,
-            ),
-            _ort_environment: None,
-        }
-    }
-}
-
 /// Release ORT state that outranks its owner's field order.
 ///
 /// Bindings and session-derived allocators now co-own their `Arc<Session>`, so
@@ -881,31 +841,6 @@ impl Drop for WorkflowRuntime {
         }
         self.worker.release_ort_state();
     }
-}
-
-/// Validate an explicit pipeline backend request without touching model files.
-///
-/// The universal workflow interpreter is backend-neutral: it drives every
-/// declared component through a seam that either an ORT `Session` or a native
-/// `InferenceSession` fulfills (see `docs/architecture/NATIVE_WORKFLOW_BACKEND.md`).
-/// `EngineDecodeBackend::Native` is therefore accepted whenever the native
-/// backend is compiled in. A build without the `native-backend` feature has no
-/// native sessions to run, so a native request fails closed here (Rule 4: no
-/// silent ORT fallback) rather than pretending to honor it.
-pub fn validate_pipeline_backend_request(
-    requested: EngineDecodeBackend,
-) -> anyhow::Result<EngineDecodeBackend> {
-    let backend = requested_decode_backend(requested)?;
-    #[cfg(not(feature = "native-backend"))]
-    if backend == EngineDecodeBackend::Native {
-        anyhow::bail!(
-            "pipeline.workflow native execution requires the `native-backend` feature, but this \
-             build was compiled without it. Rebuild with --features native-backend (or \
-             --features native-cuda for the native CUDA EP), or select the ORT backend \
-             (decode_backend = EngineDecodeBackend::Ort / ONNX_GENAI_BACKEND=ort)."
-        );
-    }
-    Ok(backend)
 }
 
 fn workflow_initializer_reservation_bytes(
@@ -975,25 +910,22 @@ fn shared_cuda_allocator_config(
 }
 
 /// Original package sources remain file-backed, unlike admitted keyed imports.
-#[cfg(feature = "native-backend")]
 pub(crate) struct PreparedFileWorkflow {
     pub(crate) directory: PipelineModelDirectory,
     pub(crate) weights: crate::keyed_weights::GraphWeightFiles,
     tokenizer: Tokenizer,
 }
-#[cfg(feature = "native-backend")]
 #[derive(Clone, Copy)]
 pub(crate) enum HostedWorkflowSource<'a> {
     Keyed(&'a PreparedWorkflow),
     Files(&'a PreparedFileWorkflow),
 }
-#[cfg(feature = "native-backend")]
 impl PreparedFileWorkflow {
     pub(crate) fn resolve(
         root: &Path,
         config: &EngineConfig,
         options: &SessionOptions,
-        selection: &nxrt_ort::ModelPackageSelection,
+        selection: &onnx_model_package::SelectionRequest,
     ) -> anyhow::Result<Option<Self>> {
         if !root.is_dir() {
             return Ok(None);
@@ -1008,7 +940,7 @@ impl PreparedFileWorkflow {
             root,
             selection,
             |metadata| {
-                WorkflowExecutionAdmission::from_metadata(metadata, EngineDecodeBackend::Native)
+                WorkflowExecutionAdmission::from_metadata(metadata)
                     .require_supported()
                     .map_err(|error| nxrt_model_io::ModelIoError::BackendExecution {
                         backend: "Native",
@@ -1076,7 +1008,6 @@ impl PreparedFileWorkflow {
         Ok(Some(product))
     }
 }
-#[cfg(feature = "native-backend")]
 impl HostedWorkflowSource<'_> {
     pub(crate) fn directory(&self) -> &PipelineModelDirectory {
         match self {
@@ -1131,7 +1062,6 @@ impl HostedWorkflowSource<'_> {
         }
     }
 }
-#[cfg(feature = "native-backend")]
 fn file_workflow_memory_profile(
     directory: &PipelineModelDirectory,
     weights: &crate::keyed_weights::GraphWeightFiles,
@@ -1162,7 +1092,6 @@ fn file_workflow_memory_profile(
     );
     Ok((bytes, graph))
 }
-#[cfg(feature = "native-backend")]
 fn resolve_hosted_decoder(
     directory: &PipelineModelDirectory,
     has_graph: impl Fn(&str) -> bool,
@@ -1205,7 +1134,6 @@ fn resolve_hosted_decoder(
     Ok(name)
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) struct PreparedWorkflow {
     pub(crate) directory: PipelineModelDirectory,
     pub(crate) graphs: BTreeMap<String, native_component::NativeComponentGraph>,
@@ -1215,7 +1143,6 @@ pub(crate) struct PreparedWorkflow {
     pub(crate) source_bytes: u64,
 }
 
-#[cfg(feature = "native-backend")]
 impl PreparedWorkflow {
     pub(crate) fn uses_hosted_decoder(&self) -> bool {
         self.directory
@@ -1325,7 +1252,6 @@ fn validate_workflow_adapter_support(workflow: &WorkflowSpec) -> anyhow::Result<
 }
 
 impl WorkflowRuntime {
-    #[cfg(feature = "native-backend")]
     pub(crate) fn hosted_prepared(
         prepared: HostedWorkflowSource<'_>,
         device: crate::NativeDecodeDevice,
@@ -1347,7 +1273,6 @@ impl WorkflowRuntime {
 
     /// The authored program invokes all keyed graphs itself; no hosted decoder
     /// core (or fabricated decoder ABI) owns any of these components.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn interpreted_prepared(
         product: &PreparedWorkflow,
         config: &EngineConfig,
@@ -1436,7 +1361,6 @@ impl WorkflowRuntime {
         Ok((runtime, governor))
     }
 
-    #[cfg(feature = "native-backend")]
     fn load_prepared_components(
         prepared: HostedWorkflowSource<'_>,
         hosted_decoder: Option<&str>,
@@ -1453,10 +1377,10 @@ impl WorkflowRuntime {
         )?;
         let mut models = PipelineModels::hosted(
             directory.clone(),
-            SessionOptions::default(),
+            crate::engine::session_options_with_load_limits(config.onnx_load_limits),
             Some(prepared.tokenizer().clone()),
         );
-        models.graph_io_metadata = match prepared {
+        models.assets.graph_io_metadata = match prepared {
             HostedWorkflowSource::Keyed(product) => product
                 .graphs
                 .iter()
@@ -1605,11 +1529,8 @@ impl WorkflowRuntime {
         speculative: Option<nxrt_metadata::SpeculativeContract>,
         session_allocation_scope: crate::ProcessorAllocationScope,
     ) -> anyhow::Result<Self> {
-        let execution_admission = WorkflowExecutionAdmission::from_speculative(
-            speculative.as_ref(),
-            Some(&workflow),
-            decode_backend,
-        );
+        let execution_admission =
+            WorkflowExecutionAdmission::from_speculative(speculative.as_ref(), Some(&workflow));
         execution_admission.require_supported()?;
         let compiled_workflow = nxrt_metadata::lowering::compile_workflow(workflow.view())
             .map_err(|error| anyhow::anyhow!("Failed to lower workflow metadata: {error}"))?;
@@ -1640,26 +1561,9 @@ impl WorkflowRuntime {
                 speculative,
             }),
             worker: runtime_state::WorkerRuntimeState::new(session_allocation_scope),
-            backend: runtime_state::WorkerBackend::new(
-                models,
-                Vec::new(),
-                #[cfg(feature = "native-backend")]
-                None,
-            ),
+            backend: runtime_state::WorkerBackend::new(models, Vec::new(), None),
             _ort_environment: None,
         })
-    }
-
-    /// Capture the immutable pieces needed to construct another hosted worker.
-    pub(crate) fn hosted_worker_factory(
-        &self,
-        directory: PipelineModelDirectory,
-    ) -> HostedWorkflowWorkerFactory {
-        HostedWorkflowWorkerFactory {
-            plan: Arc::clone(&self.plan),
-            directory,
-            session_allocation_scope: self.worker.session_allocation_scope.clone(),
-        }
     }
 
     fn build(
@@ -1670,12 +1574,12 @@ impl WorkflowRuntime {
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
         let config = config.into_inner();
         session_options.onnx_load_limits = config.onnx_load_limits;
-        let mut decode_backend = validate_pipeline_backend_request(config.decode_backend)?;
+        let mut decode_backend = config.decode_backend;
         let mut capability_error = None;
         let mut admitted_execution = None;
         let directory = match PipelineModelDirectory::load_with_metadata_preflight_and_selection(
             pipeline_dir,
-            &nxrt_ort::ModelPackageSelection {
+            &onnx_model_package::SelectionRequest {
                 variant: config.package_variant.clone(),
                 ..Default::default()
             },
@@ -1690,7 +1594,7 @@ impl WorkflowRuntime {
                         .map_err(|error| {
                             nxrt_model_io::ModelIoError::InvalidArgument(format!("{error:#}"))
                         })?;
-                let admission = WorkflowExecutionAdmission::from_metadata(metadata, decode_backend);
+                let admission = WorkflowExecutionAdmission::from_metadata(metadata);
                 admission.require_supported().map_err(|error| {
                     capability_error = Some(error.clone());
                     nxrt_model_io::ModelIoError::InvalidArgument(error.to_string())
@@ -1724,7 +1628,6 @@ impl WorkflowRuntime {
         )?;
         validate_workflow_adapter_support(&directory.spec.workflow)?;
 
-        #[cfg(feature = "native-backend")]
         let graph_weights = directory
             .metadata
             .as_ref()
@@ -1733,47 +1636,8 @@ impl WorkflowRuntime {
             })
             .transpose()?
             .unwrap_or_default();
-        #[cfg(feature = "native-backend")]
         let (model_weights_bytes, graph_memory) =
             file_workflow_memory_profile(&directory, &graph_weights, &config.onnx_load_limits)?;
-        #[cfg(not(feature = "native-backend"))]
-        let (model_weights_bytes, graph_memory) = {
-            let model_weights_bytes =
-                directory
-                    .model_paths
-                    .values()
-                    .try_fold(0_u64, |total, path| {
-                        total
-                            .checked_add(nxrt_model_io::model_weight_bytes(
-                                path,
-                                &config.onnx_load_limits,
-                            )?)
-                            .context("workflow component weight size overflow")
-                    })?;
-            let graph_memory = combine_graph_memory(
-                directory
-                    .model_paths
-                    .values()
-                    .map(|path| {
-                        #[cfg(feature = "native-backend")]
-                        {
-                            let files = graph_weights.for_graph(path)?;
-                            crate::engine::analyze_model_memory_with_keyed_weights(
-                                path,
-                                files.map_or(&[][..], |files| files.containers.as_slice()),
-                                &config.onnx_load_limits,
-                            )
-                        }
-                        #[cfg(not(feature = "native-backend"))]
-                        {
-                            analyze_model_memory(path, &config.onnx_load_limits)
-                        }
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()?,
-                false,
-            );
-            (model_weights_bytes, graph_memory)
-        };
         let minimum_useful_weight_budget_bytes = graph_memory
             .per_layer_weight_bytes
             .iter()
@@ -1889,9 +1753,8 @@ impl WorkflowRuntime {
         // weights, and misreports the execution provider — and a native-only
         // operator would make ORT reject the graph at load. Build ORT sessions
         // only for the ORT backend; under Native, load backend-neutral graph I/O
-        // only (`PipelineModels::graph_io_metadata`) so the package's I/O
+        // only (`PipelineAssets::graph_io_metadata`) so the package's I/O
         // contract stays available without an ORT session.
-        #[cfg(feature = "native-backend")]
         let native_device = if decode_backend == EngineDecodeBackend::Native {
             Some(crate::engine::resolve_native_decode_device(
                 config.native_device.clone(),
@@ -1901,17 +1764,19 @@ impl WorkflowRuntime {
             None
         };
         let models = if decode_backend == EngineDecodeBackend::Native {
-            PipelineModels::load_resolved_with_ort_session_filter(
+            nxrt_model_io::PipelineAssets::load_resolved(
                 directory.clone(),
-                component_session_options,
-                |_| false,
+                component_session_options.onnx_load_limits,
             )
+            .map(|assets| PipelineModels::from_assets(assets, component_session_options))
+            .map_err(anyhow::Error::from)
         } else {
             PipelineModels::load_resolved_with_component_options(
                 directory.clone(),
                 component_session_options,
                 session_options,
             )
+            .map_err(anyhow::Error::from)
         }
         .map_err(|error| anyhow::anyhow!("Failed to load workflow components: {error}"))?;
 
@@ -1920,7 +1785,6 @@ impl WorkflowRuntime {
             .as_ref()
             .and_then(|metadata| metadata.speculative.clone());
         let workflow = directory.spec.workflow;
-        #[cfg(feature = "native-backend")]
         if let Some(device @ crate::NativeDecodeDevice::TrustedDevicePlugin(_)) = &native_device {
             for program in
                 std::iter::once(&workflow).chain(directory.spec.additional_workflows.values())
@@ -2063,7 +1927,6 @@ impl WorkflowRuntime {
             &resource_governor.process_memory_manager(),
         )
         .context("bind workflow state tables to the actual Engine Host authority")?;
-        #[cfg(feature = "native-backend")]
         let native_components = if decode_backend == EngineDecodeBackend::Native {
             let device = native_device
                 .as_ref()
@@ -2128,7 +1991,7 @@ impl WorkflowRuntime {
                         )?;
                     }
                     components.require_portable_provider()?;
-                    components.portable_content_identity(&models, &graph_weights)
+                    components.portable_content_identity(&models.assets, &graph_weights)
                 })();
                 match support {
                     Ok(identity) => components.portable_identity = Some(identity),
@@ -2146,7 +2009,6 @@ impl WorkflowRuntime {
         } else {
             None
         };
-        #[cfg(feature = "native-backend")]
         anyhow::ensure!(
             config.native_state_files != crate::NativeStateFilePolicy::Required
                 || native_components
@@ -2192,7 +2054,6 @@ impl WorkflowRuntime {
             backend: runtime_state::WorkerBackend::new(
                 models,
                 execution_islands,
-                #[cfg(feature = "native-backend")]
                 native_components,
             ),
             _ort_environment: ort_environment,
@@ -2227,7 +2088,7 @@ impl WorkflowRuntime {
                 .speculative
                 .as_ref()
                 .map(|contract| &contract.proposal_execution),
-            Some(nxrt_metadata::SpeculativeProposalExecution::DflashFlatBlock { .. })
+            Some(nxrt_metadata::SpeculativeProposalExecution::MaskedBlock { .. })
         )
     }
 
@@ -2269,7 +2130,6 @@ impl WorkflowRuntime {
         self.worker.begin_pass(max_iterations_only)
     }
 
-    #[cfg(feature = "native-backend")]
     pub(crate) fn processor_host_tensor_allocator(
         &self,
         authority: nxrt_memory_governor::MemoryAuthorityId,
@@ -2283,7 +2143,6 @@ impl WorkflowRuntime {
     /// Number of native component invocations performed by this engine so far,
     /// or `None` when it is not running the native backend. Lets tests prove the
     /// native sessions — not an ORT fallback — executed a workflow.
-    #[cfg(feature = "native-backend")]
     #[cfg(test)]
     pub(crate) fn inspect_native_component_sessions(
         &self,
@@ -2294,7 +2153,6 @@ impl WorkflowRuntime {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     pub fn native_component_run_count(&self) -> Option<u64> {
         self.backend
             .native_components
@@ -2308,7 +2166,6 @@ impl WorkflowRuntime {
     /// entered a component still device-resident (bound zero-copy, no host
     /// round-trip); both are always zero on the CPU native device. Lets a CUDA
     /// test prove end-to-end device residency rather than a host round-trip.
-    #[cfg(feature = "native-backend")]
     pub fn native_device_residency_counts(&self) -> Option<(u64, u64)> {
         self.backend
             .native_components
@@ -2332,7 +2189,6 @@ impl WorkflowRuntime {
     /// publish device-resident outputs, and a construct meeting one adopts it
     /// explicitly rather than assuming.
     pub(crate) fn component_execution_residency(&self) -> anyhow::Result<device_ops::Residency> {
-        #[cfg(feature = "native-backend")]
         if let Some(components) = self.backend.native_components.as_ref()
             && let Some(ordinal) = components.borrow().cuda_ordinal()
         {
@@ -2579,7 +2435,6 @@ impl WorkflowRuntime {
         scope: &crate::ProcessorAllocationScope,
     ) -> anyhow::Result<WorkflowSessionSnapshot> {
         let maps = self.capture_committed_maps(session_id, scope)?;
-        #[cfg(feature = "native-backend")]
         let native_components = self
             .backend
             .native_components
@@ -2589,7 +2444,6 @@ impl WorkflowRuntime {
             .flatten();
         Ok(WorkflowSessionSnapshot {
             maps,
-            #[cfg(feature = "native-backend")]
             native_components,
         })
     }
@@ -2627,7 +2481,6 @@ impl WorkflowRuntime {
             session_id,
             snapshot.maps.turn_version,
         )?;
-        #[cfg(feature = "native-backend")]
         let component_publication = if let Some(state) = snapshot.native_components {
             let set = self.backend.native_components.as_ref()
                 .context("workflow fork has Native component state but destination backend has no Native components; reload the original package")?;
@@ -2639,7 +2492,6 @@ impl WorkflowRuntime {
         snapshot
             .maps
             .install(&self.worker, session_id, replacement)?;
-        #[cfg(feature = "native-backend")]
         if let Some((set, prepared)) = component_publication {
             set.borrow_mut().publish_fork_snapshot(prepared);
         }
@@ -2767,7 +2619,13 @@ impl WorkflowRuntime {
             variant,
             self.plan.decode_backend,
             self.plan.memory_strategy_plan.clone(),
-            PipelineModels::hosted(directory, SessionOptions::default(), None),
+            PipelineModels::hosted(
+                directory,
+                crate::engine::session_options_with_load_limits(
+                    self.backend.models.assets.onnx_load_limits,
+                ),
+                None,
+            ),
             self.plan.speculative.clone(),
             self.worker.session_allocation_scope.clone(),
         )?);
@@ -2797,7 +2655,6 @@ impl WorkflowRuntime {
         Ok(())
     }
     fn clear_committed_session_data(&self, session_id: &str) -> anyhow::Result<()> {
-        #[cfg(feature = "native-backend")]
         if let Some(components) = self.backend.native_components.as_ref() {
             components.borrow_mut().forget_semantic_owner(session_id)?;
         }
@@ -2889,7 +2746,7 @@ impl WorkflowRuntime {
     /// spelled in the test, so a fixture that declares no continuation fails
     /// loudly instead of writing an entry nothing will ever read -- which would
     /// leave a test asserting a carry against a silently absent one.
-    #[cfg(all(test, feature = "native-backend"))]
+    #[cfg(test)]
     pub(crate) fn seed_session_conversation(
         &self,
         session_id: &str,
@@ -2984,7 +2841,6 @@ impl WorkflowRuntime {
         // Under the native backend no ORT sessions exist; report the native
         // device the components actually run on instead of an empty/"native"
         // placeholder derived from an absent ORT session set.
-        #[cfg(feature = "native-backend")]
         if let Some(native) = self.backend.native_components.as_ref() {
             return native.borrow().device_label().to_string();
         }
@@ -3065,12 +2921,13 @@ impl WorkflowRuntime {
     /// encode, and inventing an empty tokenizer for it would turn a load-time
     /// fact into a runtime surprise.
     pub(crate) fn package_tokenizer(&self) -> Option<&Tokenizer> {
-        self.backend.models.tokenizer_for("")
+        self.backend.models.assets.tokenizer_for("")
     }
 
     fn tokenizer(&self) -> anyhow::Result<&Tokenizer> {
         self.backend
             .models
+            .assets
             .tokenizer_for("")
             .context("no tokenizer available for this workflow package")
     }
@@ -4226,7 +4083,6 @@ mod state_split_contracts {
     /// its worker state. This reads one back through the public accessors a
     /// continuing turn uses, so the move is a change of owner and not of
     /// behaviour.
-    #[cfg(feature = "native-backend")]
     #[test]
     fn a_session_continues_from_the_workers_own_cells() -> anyhow::Result<()> {
         let runtime = generation::test_conversation_decoder_runtime()?;
@@ -4384,12 +4240,10 @@ mod state_split_contracts {
     }
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) use workflow::{
     NativePcmPublicationState, PreparedNativePcm, PreparedNativePublications,
 };
 
-#[cfg(feature = "native-backend")]
 pub(crate) use workflow::workflow_literal_value_with_shape;
 
 impl WorkflowRuntime {
@@ -4421,15 +4275,8 @@ impl WorkflowRuntime {
         runtime.reject_dflash_raw_execution("WorkflowRuntime::run_named_program_outputs")?;
         runtime.run_workflow_outputs(request)
     }
-    #[cfg(not(feature = "native-backend"))]
     fn prepare_named_program(&self, name: &str) -> anyhow::Result<Self> {
-        anyhow::bail!(
-            "named workflow '{name}' requires an admitted independent executor over original graph/weight owners; this build has no program-sibling capability"
-        )
-    }
-    #[cfg(feature = "native-backend")]
-    fn prepare_named_program(&self, name: &str) -> anyhow::Result<Self> {
-        let mut directory = self.backend.models.directory.clone();
+        let mut directory = self.backend.models.assets.directory.clone();
         let workflow = directory
             .spec
             .selected_workflow(Some(name))
@@ -4442,15 +4289,11 @@ impl WorkflowRuntime {
             workflow::compile_movable_emit_values(compiled_workflow.graph(), &workflow);
         let device_bridge_components =
             workflow::compile_device_bridge_components(compiled_workflow.graph(), &HashSet::new());
-        let execution_admission = WorkflowExecutionAdmission::from_speculative(
-            None,
-            Some(&workflow),
-            self.plan.decode_backend,
-        );
+        let execution_admission =
+            WorkflowExecutionAdmission::from_speculative(None, Some(&workflow));
         execution_admission.require_supported()?;
         let mut names = std::collections::BTreeSet::new();
         collect_program_components(&workflow.steps, &mut names);
-        #[cfg(feature = "native-backend")]
         let (native_components, share_ort_sessions) = {
             if let Some(source) = self.worker.hosted_program_sources.borrow().as_ref() {
                 let prepared = source.subset(&names);
@@ -4488,7 +4331,6 @@ impl WorkflowRuntime {
                 );
             }
         };
-        #[cfg(feature = "native-backend")]
         {
             directory.spec.workflow = workflow.clone();
             let mut models = if share_ort_sessions {
@@ -4500,10 +4342,12 @@ impl WorkflowRuntime {
             };
             if let Some(set) = &native_components {
                 models
+                    .assets
                     .graph_io_metadata
                     .extend(set.borrow().loaded_graph_io()?);
             }
             let adapter_service = models
+                .assets
                 .directory
                 .adapters
                 .clone()
@@ -4539,7 +4383,6 @@ impl WorkflowRuntime {
         }
     }
 }
-#[cfg(feature = "native-backend")]
 fn collect_program_components(
     steps: &[nxrt_metadata::WorkflowStep],
     names: &mut std::collections::BTreeSet<String>,
@@ -4565,11 +4408,11 @@ fn collect_program_components(
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod named_program_tests;
 
 impl WorkflowRuntime {
-    #[cfg(all(test, feature = "native-backend"))]
+    #[cfg(test)]
     pub(crate) fn structured_decoder_shares_loaded_weights(
         &self,
         native: &crate::native_decode::NativeDecodeSession,
@@ -4588,7 +4431,6 @@ impl WorkflowRuntime {
     /// Buffered structured requests retain their original batch-capable decoder
     /// component. Its mutable executor is independent, but the loaded immutable
     /// initializer store and real CPU load authority come from the physical core.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn install_structured_decoder_sibling(
         &self,
         native: &crate::native_decode::NativeDecodeSession,
@@ -4606,7 +4448,6 @@ impl WorkflowRuntime {
         components.borrow_mut().include_owned(sibling)?;
         Ok(())
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn install_hosted_program_sources(
         &self,
         native: &crate::native_decode::NativeDecodeSession,
@@ -4614,6 +4455,7 @@ impl WorkflowRuntime {
         if self
             .backend
             .models
+            .assets
             .directory
             .spec
             .additional_workflows
@@ -4652,6 +4494,7 @@ impl WorkflowRuntime {
         for name in self
             .backend
             .models
+            .assets
             .directory
             .spec
             .additional_workflows
@@ -4667,5 +4510,4 @@ impl WorkflowRuntime {
     }
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) use audio::StreamingPcmOutput;

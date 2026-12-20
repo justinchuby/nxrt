@@ -1,6 +1,5 @@
 //! End-to-end Native HTTP tests for the generic world-model, video (+ audio),
 //! image, action policy, NIM unified `/v1/infer`, and `/v1/chat/completions` routes.
-#![cfg(feature = "native-backend")]
 
 use axum::{
     body::{Body, to_bytes},

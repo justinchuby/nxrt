@@ -8,12 +8,12 @@ repository.workspace = true
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 anyhow.workspace = true
-nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false, features = ["native-backend"] }
-nxrt-ep-ane = { path = "../nxrt-ep-ane", version = "=0.1.0-dev.8" }
+nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.9", default-features = false }
+nxrt-ep-ane = { path = "../nxrt-ep-ane", version = "=0.1.0-dev.9" }
 nxrt-ep-api.workspace = true
 nxrt-ir.workspace = true
 nxrt-scheduler.workspace = true
-nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.8", default-features = false }
+nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.9", default-features = false }
 serde = { workspace = true, features = ["derive"] }
 tracing.workspace = true
 

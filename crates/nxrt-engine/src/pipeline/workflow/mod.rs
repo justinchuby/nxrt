@@ -235,8 +235,7 @@ impl WorkflowRuntime {
 
     pub(crate) fn validate_private_workflow_capability(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            cfg!(feature = "native-backend")
-                && self.plan.decode_backend == EngineDecodeBackend::Native,
+            self.plan.decode_backend == EngineDecodeBackend::Native,
             "pipeline.workflow.storage_policy private_host requires the Native synchronous Host backend in this build; select --backend native --device cpu or use a reusable workflow on an explicitly supported backend (ORT private storage is not implemented)"
         );
         anyhow::ensure!(
@@ -247,7 +246,6 @@ impl WorkflowRuntime {
             self.plan.workflow.state.is_empty() && self.plan.workflow.effects.is_empty(),
             "private tensor workflow execution requires no state cells or external effects; author a stateless head workflow"
         );
-        #[cfg(feature = "native-backend")]
         if self.plan.decode_backend == EngineDecodeBackend::Native {
             fn collect(
                 steps: &[nxrt_metadata::WorkflowStep],
@@ -649,7 +647,6 @@ impl<'a> WorkflowExecutionPlan<'a> {
         hosted: &[&str],
     ) -> anyhow::Result<Self> {
         engine.require_execution_admitted()?;
-        #[cfg(feature = "native-backend")]
         if let Some(native) = &engine.backend.native_components {
             native
                 .borrow()
@@ -946,12 +943,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             Option<&dyn WorkflowNodeHost>,
         ) -> anyhow::Result<()>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
-        let _pass_span = nxrt_ort::profile::Span::new("workflow.pass");
-        #[cfg(not(feature = "native-backend"))]
-        {
-            self.execute_controlled_pass_inner(host, before_commit)
-        }
-        #[cfg(feature = "native-backend")]
+        let _pass_span = nxrt_decode::profile::Span::new("workflow.pass");
         {
             let mut component_turn = None;
             let result =
@@ -977,9 +969,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             bool,
             Option<&dyn WorkflowNodeHost>,
         ) -> anyhow::Result<()>,
-        #[cfg(feature = "native-backend")] component_turn: &mut Option<
-            super::native_component::ComponentTurn<'a>,
-        >,
+        component_turn: &mut Option<super::native_component::ComponentTurn<'a>>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
         let engine = self.engine;
         engine.worker.last_output_publications.borrow_mut().clear();
@@ -1221,7 +1211,6 @@ impl<'a> WorkflowExecutionPlan<'a> {
         if encoder_producer.is_none() {
             values.extend(std::mem::take(&mut carried_values));
         }
-        #[cfg(feature = "native-backend")]
         if let Some(set) = engine.backend.native_components.as_ref() {
             *component_turn =
                 super::native_component::ComponentTurn::begin(set, self.session_id.as_deref())?;
@@ -1555,7 +1544,6 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 &mut session_outputs,
                 advisory_updates,
             )?;
-            #[cfg(feature = "native-backend")]
             if let Some(turn) = component_turn.as_mut() {
                 turn.commit();
             }
@@ -1810,9 +1798,8 @@ pub(crate) trait WorkflowNodeHost {
 
 mod native_publication;
 mod values;
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 use native_publication::NativePublicationDestination;
-#[cfg(feature = "native-backend")]
 pub(crate) use native_publication::{
     NativePcmPublicationState, PreparedNativePcm, PreparedNativePublications,
 };
@@ -1825,7 +1812,6 @@ pub(crate) use values::{
     literal_element_bytes, validate_workflow_value, workflow_dynamic_symbols,
     workflow_literal_value_with_shape, workflow_row_wise_outputs, workflow_value_dtype,
 };
-#[cfg(feature = "native-backend")]
 pub(crate) use values::{emit_chunk_contract_for_shape, validate_workflow_tensor_layout};
 
 #[cfg(test)]

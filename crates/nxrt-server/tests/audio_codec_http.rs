@@ -1,5 +1,4 @@
 //! Real encoded audio and independent PCM references through Native chat HTTP.
-#![cfg(feature = "native-backend")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},

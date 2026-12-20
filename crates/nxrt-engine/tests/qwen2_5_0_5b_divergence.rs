@@ -6,7 +6,7 @@
 //! ```bash
 //! ONNX_GENAI_QWEN05B_CUDA_DIR=/path/to/model \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
-//!   --features native-backend,cuda --test qwen2_5_0_5b_divergence \
+//!   --features native-cuda --test qwen2_5_0_5b_divergence \
 //!   -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

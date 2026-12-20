@@ -7,8 +7,13 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Captured ORT input updates and transfer ordering; raw CUDA operations come from `nxrt-cuda-memory`.
 
 ## Does not own
+- Workflow assets. Reference sessions supply port contracts to nxrt-model-io and retain their own execution resources.
+- Batch protocols, proposal port defaults or draft state. Adapt reference sessions to the shared execution traits.
+- Proposal head graph recognition. Use Mobius port contracts for reference runs.
+- Package selection or discovery. Ingress clients use `onnx-model-package` directly.
+- Stage timing and trace storage. Use the shared `nxrt-decode` registry so reference and Native instrumentation have identical semantics.
 - New GenAI product logic that duplicates `nxrt-engine` (sampling, speculative policies, memory governance should converge in shared crates rather than forking here).
 - Native nxrt execution or graph optimization logic.
 
 ## Dependency boundary
-- GenAI backend adapter; depends on `nxrt-ort-sys`, `nxrt-metadata`, `nxrt-model-io`, and memory APIs. Must not depend on `nxrt-engine`.
+- GenAI backend adapter; depends on `nxrt-ort-sys`, `nxrt-decode`, `nxrt-mobius`, `nxrt-metadata`, `nxrt-model-io`, and memory APIs. Must not depend on `nxrt-engine`.

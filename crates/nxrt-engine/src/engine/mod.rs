@@ -8,7 +8,6 @@ pub(crate) use crate::decode::{
     next_session_token_logits, next_session_token_sampled,
 };
 pub(crate) use crate::decode_loop::{DecodeLoopBackend, DecodeLoopState, exceeded_context_limit};
-#[cfg(any(feature = "native-backend", test))]
 pub(crate) use crate::kv_bridge::common_prefix_len;
 pub(crate) use crate::kv_bridge::{
     KvModelInfo, PlacedPayload, RewindRequest, RewindRunnerPolicy, attach_pages_to_sequence,
@@ -32,7 +31,9 @@ pub(crate) use nxrt_metadata::InferenceMetadata;
 use nxrt_model_io::DataType;
 use nxrt_model_io::ModelDirectory;
 use nxrt_model_io::Tokenizer;
-pub(crate) use nxrt_ort::{Eagle3DecodeSession, Environment, Session, SessionOptions};
+pub(crate) use nxrt_ort::Environment;
+pub(crate) use nxrt_ort::Session;
+pub(crate) use nxrt_ort::SessionOptions;
 pub(crate) use nxrt_scheduler::{
     CapacityProvider, CapacityProviders, FixedCapacity, GovernorReconfigureOutcome,
     GovernorSnapshot, ModelKvConfig, Priority, ResourceError, ResourceGovernor, ResourceLimit,
@@ -69,7 +70,6 @@ pub(crate) use crate::speculative::{
 };
 mod decode_backend;
 mod execution_error;
-#[cfg(feature = "native-backend")]
 pub(crate) mod fixed_weights;
 mod governor;
 mod ids;
@@ -77,49 +77,30 @@ mod import_policy;
 mod load;
 pub(crate) use import_policy::WorkflowPackageConfig;
 pub use import_policy::{GgufImportPolicy, ImportedKvStorage};
-#[cfg(feature = "native-backend")]
 mod gguf_adapters;
-#[cfg(feature = "native-backend")]
 pub(crate) mod gguf_sources;
-#[cfg(feature = "native-backend")]
 mod prepared_audio;
-#[cfg(feature = "native-backend")]
 mod prepared_audio_workflow;
-#[cfg(feature = "native-backend")]
 mod prepared_decision;
-#[cfg(feature = "native-backend")]
 mod prepared_embedding;
-#[cfg(feature = "native-backend")]
 mod prepared_image;
 pub(crate) mod prepared_import;
 pub use prepared_import::{ImageInputContract, PreparedModel};
-#[cfg(feature = "native-backend")]
 pub(crate) mod fixed_stage;
-#[cfg(feature = "native-backend")]
 pub use fixed_stage::{FixedPipeline, FixedPipelineStage, FixedResidual, PipelineScope};
 pub(crate) mod memory_plan;
 mod memory_strategy;
 mod metadata;
 mod model;
-#[cfg(feature = "native-backend")]
 pub(crate) mod native_eagle;
-#[cfg(feature = "native-backend")]
 mod native_portable;
-#[cfg(feature = "native-backend")]
 pub(crate) mod native_proposer;
-#[cfg(feature = "native-backend")]
 mod native_proposer_state;
-#[cfg(feature = "native-backend")]
 mod native_session_snapshot;
-#[cfg(feature = "native-backend")]
 mod token_history;
-#[cfg(feature = "native-backend")]
 pub(crate) use crate::TokenIds;
-#[cfg(feature = "native-backend")]
 mod native_slot;
-#[cfg(feature = "native-backend")]
 pub use native_slot::NativeSlotState;
-#[cfg(feature = "native-backend")]
 mod placement;
 mod runtime;
 pub(crate) mod turn_lifecycle;
@@ -128,7 +109,6 @@ mod session_fork;
 pub(crate) mod session_state;
 mod speculative_load;
 mod workflow_api;
-#[cfg(feature = "native-backend")]
 mod workflow_state_file;
 pub use execution_error::{
     PackageExecutionError, RuntimeSamplingUnavailableReason, SessionPrefillCarry,
@@ -140,21 +120,20 @@ pub(crate) use decode_backend::*;
 pub(crate) use governor::*;
 pub use governor::{EngineGovernorError, EngineResourceGovernor, resolve_device_vram_limit_bytes};
 pub(crate) use ids::{SessionForkOrigin, SharedSessionIds};
-pub use load::{NativeCpuEngineWorkerFactory, OrtEngineWorkerFactory, OrtSessionWorkerLoadError};
+pub use load::NativeCpuEngineWorkerFactory;
 pub(crate) use load::{
-    force_managed_weight_streaming_enabled, session_device_domain, validate_shared_authority_limit,
+    force_managed_weight_streaming_enabled, session_device_domain,
+    session_options_with_load_limits, validate_shared_authority_limit,
 };
 pub(crate) use memory_plan::Holder;
 pub(crate) use memory_strategy::*;
 pub(crate) use metadata::*;
 pub use model::Engine;
 pub(crate) use model::*;
-#[cfg(feature = "native-backend")]
 pub use native_session_snapshot::{
     NativeSessionCheckpoint, NativeSessionSnapshot, NativeStateFileReadError,
     NativeStateFileSummary,
 };
-#[cfg(feature = "native-backend")]
 pub(crate) use placement::plan_static_weight_placement;
 pub use session_fork::{
     SessionForkError, SessionForkParticipant, SessionForkParticipantKind, SessionForkPlan,
@@ -171,12 +150,9 @@ mod tests {
         finish_reason_after_token, select_next_token, select_next_token_with_sampler,
     };
     use crate::sampling::Sampler;
-    #[cfg(feature = "native-backend")]
     use nxrt_ir::{Attribute, DataType as IrDataType, Graph, Node, NodeId, Shape};
-    #[cfg(feature = "native-backend")]
     use nxrt_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
     use proptest::prelude::*;
-    #[cfg(feature = "native-backend")]
     use std::collections::BTreeMap;
     use std::collections::HashMap;
 
@@ -282,7 +258,7 @@ mod tests {
 
         Ok(Engine {
             context_limit: None,
-            #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+            #[cfg(any(test, feature = "test-output-staging"))]
             native_stream_test_gate: None,
             #[cfg(feature = "workflow-test-support")]
             workflow_selection_test_gate: None,
@@ -301,41 +277,26 @@ mod tests {
             workflow_sessions: HashMap::new(),
             workflow_session_ids: SharedSessionIds::new(),
             session: None,
-            #[cfg(feature = "native-backend")]
             native_session: None,
-            #[cfg(feature = "native-backend")]
             resident_decoder_state: Default::default(),
-            #[cfg(feature = "native-backend")]
             native_adapters: None,
-            #[cfg(feature = "native-backend")]
             weight_placement: None,
             memory_strategy_plan: MemoryStrategyPlan::unknown(0, None, "test engine fixture"),
-            #[cfg(feature = "native-backend")]
             native_sessions: HashMap::new(),
-            #[cfg(feature = "native-backend")]
             native_active_session: None,
-            #[cfg(feature = "native-backend")]
             native_session_ids: SharedSessionIds::new(),
-            #[cfg(feature = "native-backend")]
             native_access_counter: 0,
-            #[cfg(feature = "native-backend")]
             native_default_session: None,
-            #[cfg(feature = "native-backend")]
             native_max_sessions: 8,
-            #[cfg(feature = "native-backend")]
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
-            #[cfg(feature = "native-backend")]
             tiered_prefix_store: None,
-            #[cfg(feature = "native-backend")]
             tiered_prefix_model_hint: Vec::new(),
             draft: None,
             ort_mtp: None,
-            #[cfg(feature = "native-backend")]
             native_proposer: None,
             proposer_pool: Arc::new(std::sync::Mutex::new(
                 crate::speculative::pool::ProposerPool::new(),
             )),
-            #[cfg(feature = "native-backend")]
             sidecar_load_context: None,
             eagle3: None,
             tokenizer: Some(Arc::new(tokenizer)),
@@ -344,15 +305,12 @@ mod tests {
             speculative_mode: SpeculativeMode::None,
             last_speculative_stats: SpeculativeStats::default(),
             connector: ConnectorBridge::null(),
-            _shared_memory_plan: None,
-            #[cfg(feature = "native-backend")]
             external_kv_request: None,
             _prepared_model: None,
             _environment: None,
         })
     }
 
-    #[cfg(feature = "native-backend")]
     fn insert_test_op(
         graph: &mut Graph,
         op_type: &str,
@@ -372,7 +330,6 @@ mod tests {
         graph.insert_node(node);
     }
 
-    #[cfg(feature = "native-backend")]
     fn tiny_hybrid_native_decoder() -> nxrt_session::InferenceSession {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 11);
@@ -575,7 +532,6 @@ mod tests {
         nxrt_session::InferenceSession::from_graph(graph).expect("tiny hybrid")
     }
 
-    #[cfg(feature = "native-backend")]
     pub(super) fn tiny_dense_native_decoder() -> nxrt_session::InferenceSession {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 11);
@@ -692,7 +648,6 @@ mod tests {
         nxrt_session::InferenceSession::from_graph(graph).expect("tiny dense")
     }
 
-    #[cfg(feature = "native-backend")]
     pub(super) fn tiny_dense_decoder_io() -> DecoderAbi {
         DecoderAbi {
             sequence_source: Some(SequenceInputKind::TokenIds),
@@ -724,7 +679,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     pub(super) fn native_prefix_snapshot_test_engine() -> anyhow::Result<Engine> {
         let mut engine = model_free_rewind_test_engine(PagedKvCache::new(1, 1), HashMap::new())?;
         engine.decode_backend = EngineDecodeBackend::Native;
@@ -740,7 +694,6 @@ mod tests {
         Ok(engine)
     }
 
-    #[cfg(feature = "native-backend")]
     fn native_dense_test_engine() -> anyhow::Result<Engine> {
         let mut engine = model_free_rewind_test_engine(PagedKvCache::new(1, 1), HashMap::new())?;
         engine.decode_backend = EngineDecodeBackend::Native;
@@ -760,7 +713,6 @@ mod tests {
         Ok(engine)
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_recurrent_prefix_hit_matches_cold_output() -> anyhow::Result<()> {
         let prompt = vec![1, 2, 3, 4, 5];
@@ -817,7 +769,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_semantic_prefix_on_dense_session_generates_without_snapshot_support()
     -> anyhow::Result<()> {
@@ -1274,107 +1225,32 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
-    fn backend_and_control_flow_scans_parse_textproto_fixture() -> anyhow::Result<()> {
+    fn control_flow_scan_parses_textproto_fixture() -> anyhow::Result<()> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm/model.onnx.textproto");
 
-        assert!(!model_requires_native_backend(
-            &path,
-            &nxrt_loader::OnnxLoadLimits::default()
-        )?);
         assert!(
             !model_has_control_flow_nodes(&path, &nxrt_loader::OnnxLoadLimits::default()).unwrap()
         );
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
-    fn auto_backend_detection_reads_onnx_node_types_not_incidental_strings() {
-        use nxrt_loader::proto::{
-            ModelProto,
-            onnx::{GraphProto, NodeProto, OperatorSetIdProto},
-        };
-
-        let mut model = ModelProto {
-            producer_name: "BlockQuantizedMatMul appears only in metadata".to_string(),
-            graph: Some(GraphProto::default()),
-            ..ModelProto::default()
-        };
-        assert!(!model_proto_requires_native_backend(&model));
-
-        model.graph.as_mut().unwrap().node.push(NodeProto {
-            domain: "pkg.nxrt._private".to_string(),
-            op_type: "BlockQuantizedMatMul".to_string(),
-            ..NodeProto::default()
-        });
-        model.opset_import.push(OperatorSetIdProto {
-            domain: "pkg.nxrt._private".to_string(),
-            version: 1,
-        });
-        assert!(model_proto_requires_native_backend(&model));
-
-        model.graph.as_mut().unwrap().node[0].domain = "example.wrong.domain".to_string();
-        assert!(!model_proto_requires_native_backend(&model));
-
-        model.graph.as_mut().unwrap().node[0].domain = "pkg.nxrt._private".to_string();
-        model.opset_import[0].version = 2;
-        assert!(!model_proto_requires_native_backend(&model));
-    }
-
-    #[test]
-    fn backend_env_values_are_case_insensitive_and_reject_unknown_values() {
+    fn backend_choice_is_explicit_and_defaults_to_native() {
         assert_eq!(
-            parse_backend_env("AuTo").unwrap(),
-            EngineDecodeBackend::Auto
-        );
-        assert_eq!(parse_backend_env("ORT").unwrap(), EngineDecodeBackend::Ort);
-        assert_eq!(
-            parse_backend_env("native").unwrap(),
+            EngineConfig::default().decode_backend,
             EngineDecodeBackend::Native
         );
-        assert_eq!(
-            requested_decode_backend_with_env(EngineDecodeBackend::Auto, || {
-                Ok(Some("nAtIvE".to_owned()))
-            })
-            .unwrap(),
-            EngineDecodeBackend::Native
-        );
-
-        let error = parse_backend_env("cuda").unwrap_err().to_string();
-        assert!(error.contains("ONNX_GENAI_BACKEND"), "{error}");
-        assert!(error.contains("auto, ort, native"), "{error}");
-    }
-
-    #[test]
-    fn explicit_backend_ignores_env_and_auto_honors_it() {
-        assert_eq!(
-            requested_decode_backend_with_env(EngineDecodeBackend::Ort, || {
-                Err(anyhow::anyhow!("unreadable environment value"))
-            })
-            .unwrap(),
-            EngineDecodeBackend::Ort
-        );
-        assert_eq!(
-            requested_decode_backend_with_env(EngineDecodeBackend::Native, || {
-                panic!("explicit backend must not read ONNX_GENAI_BACKEND")
-            })
-            .unwrap(),
-            EngineDecodeBackend::Native
-        );
-        assert_eq!(
-            requested_decode_backend_with_env(EngineDecodeBackend::Auto, || {
-                Ok(Some("ort".to_owned()))
-            })
-            .unwrap(),
-            EngineDecodeBackend::Ort
-        );
-        assert_eq!(
-            requested_decode_backend_with_env(EngineDecodeBackend::Auto, || Ok(None)).unwrap(),
-            EngineDecodeBackend::Auto
-        );
+        assert_eq!("ORT".parse(), Ok(EngineDecodeBackend::Ort));
+        assert_eq!("nAtIvE".parse(), Ok(EngineDecodeBackend::Native));
+        for value in ["auto", "cuda"] {
+            let error = value.parse::<EngineDecodeBackend>().unwrap_err();
+            assert!(
+                error.contains(value) && error.contains("native, ort"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -1389,80 +1265,30 @@ mod tests {
         assert!(error.contains("ONNX_GENAI_BACKEND=native"), "{error}");
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
-    fn forced_native_load_or_run_failure_includes_ort_switch_hint() {
+    fn native_failure_preserves_cause_without_recommending_ort() {
         let error = augment_backend_error::<()>(
-            Err(anyhow::anyhow!("simulated native decoder load/run failure")),
+            Err(anyhow::anyhow!("missing kernel")),
             EngineDecodeBackend::Native,
         )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("EngineDecodeBackend::Ort"), "{error}");
-        assert!(error.contains("ONNX_GENAI_BACKEND=ort"), "{error}");
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("missing kernel") && message.contains("Native"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("ORT") && !message.contains("=ort"),
+            "{message}"
+        );
     }
 
     #[test]
-    fn ort_worker_factory_shares_only_immutable_runtime_resources() {
-        let model_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
-        let directory =
-            nxrt_model_io::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
-        let config = EngineConfig {
-            decode_backend: EngineDecodeBackend::Ort,
-            ..EngineConfig::default()
-        };
-        let primary = Engine::from_dir(&model_dir, config.clone()).expect("load primary engine");
-        let fixed_weight_bytes = primary
-            .governor
-            .leased_breakdown()
-            .into_iter()
-            .find_map(|(name, _, bytes)| (name == "fixed device reservation").then_some(bytes))
-            .expect("tiny fixture has one fixed weight reservation");
-        let authority = primary.governor.device_authority();
+    fn native_worker_factory_is_shareable_without_moving_engine_state() {
         fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<OrtEngineWorkerFactory>();
-        let mut speculative = config.clone();
-        speculative.draft_model = Some(model_dir.clone());
-        assert!(matches!(
-            primary.ort_worker_factory(directory.clone(), speculative),
-            Err(OrtSessionWorkerLoadError::Speculative)
-        ));
-        let worker = primary
-            .ort_worker_factory(directory, config)
-            .expect("CPU ORT supports concurrent Run")
-            .build_worker()
-            .expect("build worker-local engine");
-
-        assert!(Arc::ptr_eq(
-            primary.session.as_ref().unwrap(),
-            worker.session.as_ref().unwrap()
-        ));
-        assert!(
-            !Arc::ptr_eq(&primary.governor, &worker.governor),
-            "governor policy, scheduler counters, and diagnostics are worker-local"
-        );
-        assert_eq!(
-            primary.governor.device_authority().authority_id(),
-            worker.governor.device_authority().authority_id(),
-            "only the process-wide device accounting authority is shared"
-        );
-        assert!(worker.sessions.is_empty());
-        assert!(worker.workflow_sessions.is_empty());
-
-        drop(primary);
-        assert!(
-            authority.used_bytes() >= fixed_weight_bytes,
-            "shared ORT weights remain accounted after the primary worker exits"
-        );
-        drop(worker);
-        assert_eq!(
-            authority.used_bytes(),
-            0,
-            "the shared fixed reservation drops after the final worker"
-        );
+        assert_send_sync::<NativeCpuEngineWorkerFactory>();
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn device_policy_reaches_native_load_and_profiles_placement() {
         let model_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1491,21 +1317,6 @@ mod tests {
             report.host_bytes > 0,
             "CPU load has no governed device residency budget, so the plan should visibly keep bytes on host: {report:?}"
         );
-    }
-
-    #[cfg(not(feature = "native-backend"))]
-    #[test]
-    fn forced_native_without_feature_reports_how_to_switch() {
-        let error = resolve_decode_backend(
-            Path::new("unused.onnx"),
-            EngineDecodeBackend::Native,
-            false,
-            &nxrt_loader::OnnxLoadLimits::default(),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("ONNX_GENAI_BACKEND=ort"), "{error}");
-        assert!(error.contains("EngineDecodeBackend::Ort"), "{error}");
     }
 
     fn test_capacities() -> CapacityProviders {
@@ -1554,7 +1365,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn engine_governors_keep_disabled_host_cache_budgets_governed() {
         use nxrt_memory_api::Tier;
@@ -2983,11 +2793,10 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod owned_logits_tests;
 
-#[cfg(feature = "native-backend")]
 pub(crate) use runtime::{NativeCommittedTurn, NativeTurnOutputAuthority, native_state_boundary};
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 pub(crate) use runtime::NativeDecoderTurnParticipant;

@@ -1859,7 +1859,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod exit_witness_tests {
     use super::*;
     struct HeldCapture {

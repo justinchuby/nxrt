@@ -15,7 +15,7 @@ fn config(path: std::path::PathBuf) -> anyhow::Result<ResolvedMtpConfig> {
         lm_head_weights: "unused.head".into(),
         vocab_size: 7,
         hidden_size: 7,
-        kv_mode: MtpDraftKvMode::GrowCache,
+        kv_mode: ProposalCacheMode::GrowCache,
         num_speculative_tokens: 2,
     });
     let mut cells = Vec::new();
@@ -88,7 +88,7 @@ fn load(
     let session = MtpDecodeSession::from_executor_with_state_bindings(
         head.executor(),
         MtpDecodeOptions {
-            kv_mode: MtpDraftKvMode::GrowCache,
+            kv_mode: ProposalCacheMode::GrowCache,
             ..Default::default()
         },
         &config.indexed_state_bindings(),

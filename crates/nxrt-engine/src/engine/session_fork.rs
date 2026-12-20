@@ -4,7 +4,6 @@ use super::*;
 use nxrt_metadata::{StateManagement, state_plan::StateSemanticRole};
 use std::collections::BTreeSet;
 
-#[cfg(feature = "native-backend")]
 mod native;
 
 /// Semantic participant reproduced by a session fork.
@@ -180,7 +179,6 @@ pub enum SessionForkError {
 }
 
 enum PreparedSessionFork {
-    #[cfg(feature = "native-backend")]
     Native(native::PreparedNativeFork),
     Workflow(PreparedWorkflowFork),
     Ort(Box<PreparedOrtFork>),
@@ -189,7 +187,6 @@ enum PreparedSessionFork {
 impl PreparedSessionFork {
     fn origin(&self) -> SessionForkOrigin {
         match self {
-            #[cfg(feature = "native-backend")]
             Self::Native(prepared) => prepared.origin,
             Self::Workflow(prepared) => prepared.origin,
             Self::Ort(prepared) => prepared.origin,
@@ -229,7 +226,6 @@ impl Engine {
         if !self.holds_decode_core() {
             return self.prepare_workflow_session_fork(source, position);
         }
-        #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
             return self.prepare_native_session_fork(source, position);
         }
@@ -246,7 +242,6 @@ impl Engine {
             ..
         } = plan;
         match prepared {
-            #[cfg(feature = "native-backend")]
             PreparedSessionFork::Native(prepared) => {
                 self.publish_native_session_fork(source, position, prepared)
             }
@@ -355,7 +350,6 @@ impl Engine {
         }
 
         let participants = workflow_fork_participants(&self.workflow)?;
-        #[cfg(feature = "native-backend")]
         let mut participants = participants;
         let source_version = self
             .workflow
@@ -379,7 +373,6 @@ impl Engine {
             backend: "workflow-interpreter".to_string(),
             reason: format!("{error:#}"),
         })?;
-        #[cfg(feature = "native-backend")]
         if snapshot.has_native_component_state() {
             participants
                 .try_reserve(1)

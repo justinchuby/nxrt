@@ -1162,12 +1162,8 @@ fn install_tool_protocol_tokenizer(root: &Path, token_texts: &[(u64, &str)]) -> 
 
 fn fixture_config() -> EngineConfig {
     EngineConfig {
-        #[cfg(feature = "native-backend")]
         decode_backend: EngineDecodeBackend::Native,
-        #[cfg(feature = "native-backend")]
         native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
-        #[cfg(not(feature = "native-backend"))]
-        decode_backend: EngineDecodeBackend::Ort,
         ..EngineConfig::default()
     }
 }

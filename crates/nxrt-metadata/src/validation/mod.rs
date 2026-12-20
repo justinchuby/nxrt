@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use crate::extensions::{
     ADAPTERS_GGUF_V1, ADAPTERS_HF_PEFT_V1, ADAPTERS_JSON_V1, ADAPTERS_SAFETENSORS_V1, ADAPTERS_V1,
-    DFLASH_FLAT_BLOCK_V1, DFLASH_FLAT_BLOCK_V2, ExtensionConsumerSupport, ExtensionSurface,
-    GRAMMAR_GUIDANCE_V1, ORT_LORA_ADAPTER_V1, PARAMETER_OVERLAY_V1, SPECULATIVE_V1, TELEMETRY_V1,
+    ExtensionConsumerSupport, ExtensionSurface, GRAMMAR_GUIDANCE_V1, MASKED_BLOCK_V1,
+    MASKED_BLOCK_V2, ORT_LORA_ADAPTER_V1, PARAMETER_OVERLAY_V1, SPECULATIVE_V1, TELEMETRY_V1,
     TOKEN_CONTEXT_V1, admit_exact,
 };
 use crate::schema::{InferenceMetadata, PipelineSpec, WorkflowSpec, WorkflowStep};
@@ -13,7 +13,7 @@ use crate::schema::{InferenceMetadata, PipelineSpec, WorkflowSpec, WorkflowStep}
 mod batch_layout;
 mod preprocessing_and_adapters;
 mod provenance;
-mod speculative_and_dflash;
+mod speculative;
 mod workflow;
 
 pub(crate) use batch_layout::validate_valid_lengths_shape;
@@ -21,7 +21,7 @@ use batch_layout::*;
 use preprocessing_and_adapters::*;
 pub use preprocessing_and_adapters::{PipelineValidationError, validate_pipeline_spec};
 use provenance::*;
-use speculative_and_dflash::*;
+use speculative::*;
 use workflow::*;
 
 struct ContractObligation {

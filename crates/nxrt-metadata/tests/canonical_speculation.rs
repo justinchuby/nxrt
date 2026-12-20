@@ -61,7 +61,7 @@ fn mtp_uses_declared_target_ports_and_immutable_weight_owners() {
     validate_metadata(&metadata).expect("reduced MTP fixture validates");
 
     let speculative = metadata.speculative.as_mut().expect("MTP contract");
-    let SpeculativeProposalExecution::Mtp { target_hidden, .. } =
+    let SpeculativeProposalExecution::RecurrentHead { target_hidden, .. } =
         &mut speculative.proposal_execution
     else {
         panic!("fixture must use the generic MTP proposal form");
@@ -78,18 +78,18 @@ fn mtp_uses_declared_target_ports_and_immutable_weight_owners() {
 
 #[test]
 fn mtp_kernel_lifetime_omission_preserves_each_original_state_contract() {
-    use nxrt_metadata::{MtpKernelStateLifetime, MtpProposalState};
+    use nxrt_metadata::{ProposalKernelStateLifetime, ProposalState};
     assert_eq!(
-        MtpProposalState::ProposalLocal.default_kernel_state_lifetime(),
-        MtpKernelStateLifetime::ProposalLocal
+        ProposalState::ProposalLocal.default_kernel_state_lifetime(),
+        ProposalKernelStateLifetime::ProposalLocal
     );
     assert_eq!(
-        MtpProposalState::AcceptedPrefix {
+        ProposalState::AcceptedPrefix {
             recurrent: Vec::new(),
             conditioning: None,
         }
         .default_kernel_state_lifetime(),
-        MtpKernelStateLifetime::AcceptedPrefix
+        ProposalKernelStateLifetime::AcceptedPrefix
     );
     let metadata: InferenceMetadata = serde_yaml::from_str(
         &std::fs::read_to_string("../../tests/fixtures/tiny-mtp-full/inference_metadata.yaml")
@@ -108,7 +108,7 @@ fn mtp_kernel_lifetime_omission_preserves_each_original_state_contract() {
     explicit["kernel_state_lifetime"] = serde_json::json!("session_retained");
     let decoded: SpeculativeProposalExecution =
         serde_json::from_value(explicit).expect("explicit independent kernel lifetime parses");
-    let SpeculativeProposalExecution::Mtp {
+    let SpeculativeProposalExecution::RecurrentHead {
         state,
         kernel_state_lifetime,
         ..
@@ -116,15 +116,15 @@ fn mtp_kernel_lifetime_omission_preserves_each_original_state_contract() {
     else {
         panic!("MTP fixture must remain MTP")
     };
-    assert_eq!(state, MtpProposalState::ProposalLocal);
+    assert_eq!(state, ProposalState::ProposalLocal);
     assert_eq!(
         kernel_state_lifetime,
-        Some(MtpKernelStateLifetime::SessionRetained)
+        Some(ProposalKernelStateLifetime::SessionRetained)
     );
 }
 
 fn accepted_mtp_contract() -> InferenceMetadata {
-    use nxrt_metadata::{MtpProposalState, SpeculativeRecurrenceBinding};
+    use nxrt_metadata::{ProposalState, SpeculativeRecurrenceBinding};
     let mut metadata: InferenceMetadata = serde_yaml::from_str(
         &std::fs::read_to_string("../../tests/fixtures/tiny-mtp-full/inference_metadata.yaml")
             .expect("read actual MTP metadata"),
@@ -159,11 +159,12 @@ fn accepted_mtp_contract() -> InferenceMetadata {
     speculative
         .rollback_state
         .extend(["mtp_cache.key".into(), "mtp_cache.value".into()]);
-    let SpeculativeProposalExecution::Mtp { state, .. } = &mut speculative.proposal_execution
+    let SpeculativeProposalExecution::RecurrentHead { state, .. } =
+        &mut speculative.proposal_execution
     else {
         panic!("actual fixture declares MTP");
     };
-    *state = MtpProposalState::AcceptedPrefix {
+    *state = ProposalState::AcceptedPrefix {
         conditioning: None,
         recurrent: vec![
             SpeculativeRecurrenceBinding {
@@ -209,7 +210,7 @@ fn mtp_accepted_prefix_requires_real_read_write_state_alias() {
     assert!(
         errors
             .iter()
-            .any(|e| e.contains("MTP accepted-prefix") && e.contains("read_only")),
+            .any(|e| e.contains("proposal accepted-prefix") && e.contains("read_only")),
         "{errors:#?}"
     );
 }
@@ -235,12 +236,12 @@ fn mtp_accepted_prefix_rejects_missing_and_mismatched_alias_before_execution() {
     assert!(
         errors
             .iter()
-            .any(|e| e.contains("MTP accepted-prefix") && e.contains("no state-service alias")),
+            .any(|e| e.contains("proposal accepted-prefix") && e.contains("no state-service alias")),
         "{errors:#?}"
     );
     let mut mismatch = accepted_mtp_contract();
-    let SpeculativeProposalExecution::Mtp {
-        state: nxrt_metadata::MtpProposalState::AcceptedPrefix { recurrent, .. },
+    let SpeculativeProposalExecution::RecurrentHead {
+        state: nxrt_metadata::ProposalState::AcceptedPrefix { recurrent, .. },
         ..
     } = &mut mismatch.speculative.as_mut().unwrap().proposal_execution
     else {
@@ -252,7 +253,7 @@ fn mtp_accepted_prefix_rejects_missing_and_mismatched_alias_before_execution() {
     assert!(
         errors
             .iter()
-            .any(|e| e.contains("MTP accepted-prefix") && e.contains("alias names input")),
+            .any(|e| e.contains("proposal accepted-prefix") && e.contains("alias names input")),
         "{errors:#?}"
     );
 }
@@ -261,8 +262,8 @@ fn mtp_accepted_prefix_rejects_missing_and_mismatched_alias_before_execution() {
 fn mtp_accepted_prefix_rejects_unknown_and_duplicate_state_inventory() {
     for duplicate in [false, true] {
         let mut metadata = accepted_mtp_contract();
-        let SpeculativeProposalExecution::Mtp {
-            state: nxrt_metadata::MtpProposalState::AcceptedPrefix { recurrent, .. },
+        let SpeculativeProposalExecution::RecurrentHead {
+            state: nxrt_metadata::ProposalState::AcceptedPrefix { recurrent, .. },
             ..
         } = &mut metadata.speculative.as_mut().unwrap().proposal_execution
         else {
@@ -280,7 +281,7 @@ fn mtp_accepted_prefix_rejects_unknown_and_duplicate_state_inventory() {
         assert!(
             errors
                 .iter()
-                .any(|e| e.contains("MTP accepted-prefix") && e.contains(expected)),
+                .any(|e| e.contains("proposal accepted-prefix") && e.contains(expected)),
             "{errors:#?}"
         );
     }
@@ -288,7 +289,7 @@ fn mtp_accepted_prefix_rejects_unknown_and_duplicate_state_inventory() {
 
 fn accepted_conditioning_contract() -> InferenceMetadata {
     use nxrt_metadata::{
-        MtpProposalState, ShapeRecurrence, SpeculativeRecurrenceBinding, StateKind, StateUpdate,
+        ProposalState, ShapeRecurrence, SpeculativeRecurrenceBinding, StateKind, StateUpdate,
     };
     let mut metadata = accepted_mtp_contract();
     metadata.schema_version = Some("v1".into());
@@ -330,9 +331,9 @@ fn accepted_conditioning_contract() -> InferenceMetadata {
         .insert("mtp_conditioning".into(), group);
     let speculative = metadata.speculative.as_mut().unwrap();
     speculative.rollback_state.insert("mtp.conditioning".into());
-    let SpeculativeProposalExecution::Mtp {
+    let SpeculativeProposalExecution::RecurrentHead {
         state:
-            MtpProposalState::AcceptedPrefix {
+            ProposalState::AcceptedPrefix {
                 recurrent,
                 conditioning,
             },
@@ -352,13 +353,13 @@ fn accepted_conditioning_contract() -> InferenceMetadata {
 
 #[test]
 fn mtp_conditioning_requires_one_explicit_cold_reset_seed_owner() {
-    use nxrt_metadata::MtpProposalState;
+    use nxrt_metadata::ProposalState;
     let explicit = accepted_conditioning_contract();
     validate_metadata(&explicit).expect("one conditioning owner with explicit seed event is complete metadata; execution gate remains separate");
     let mut wrong_owner = explicit.clone();
-    let SpeculativeProposalExecution::Mtp {
+    let SpeculativeProposalExecution::RecurrentHead {
         state:
-            MtpProposalState::AcceptedPrefix {
+            ProposalState::AcceptedPrefix {
                 conditioning: Some(conditioning),
                 ..
             },
@@ -377,8 +378,8 @@ fn mtp_conditioning_requires_one_explicit_cold_reset_seed_owner() {
         "{errors:#?}"
     );
     let mut absent = explicit.clone();
-    let SpeculativeProposalExecution::Mtp {
-        state: MtpProposalState::AcceptedPrefix { conditioning, .. },
+    let SpeculativeProposalExecution::RecurrentHead {
+        state: ProposalState::AcceptedPrefix { conditioning, .. },
         ..
     } = &mut absent.speculative.as_mut().unwrap().proposal_execution
     else {
@@ -394,8 +395,8 @@ fn mtp_conditioning_requires_one_explicit_cold_reset_seed_owner() {
         "{errors:#?}"
     );
     let mut unrelated = accepted_mtp_contract();
-    let SpeculativeProposalExecution::Mtp {
-        state: MtpProposalState::AcceptedPrefix { conditioning, .. },
+    let SpeculativeProposalExecution::RecurrentHead {
+        state: ProposalState::AcceptedPrefix { conditioning, .. },
         ..
     } = &mut unrelated.speculative.as_mut().unwrap().proposal_execution
     else {
@@ -429,8 +430,8 @@ fn mtp_conditioning_round_trips_through_model_and_pipeline_loaders() {
     let parsed = parse_metadata_json(&document).expect("v1 understands explicit conditioning");
     assert!(matches!(
         &parsed.speculative.unwrap().proposal_execution,
-        SpeculativeProposalExecution::Mtp {
-            state: nxrt_metadata::MtpProposalState::AcceptedPrefix {
+        SpeculativeProposalExecution::RecurrentHead {
+            state: nxrt_metadata::ProposalState::AcceptedPrefix {
                 conditioning: Some(_),
                 ..
             },

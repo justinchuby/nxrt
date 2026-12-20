@@ -544,7 +544,6 @@ mod context_limit_tests {
             native_decode_batch: Some(4),
             ..Default::default()
         };
-        #[cfg(feature = "native-backend")]
         {
             config.native_shared_kv_axes = Some(vec![(
                 "past_key".to_owned(),
@@ -556,7 +555,6 @@ mod context_limit_tests {
         assert_eq!(config.decode_backend, super::EngineDecodeBackend::Ort);
         assert_eq!(config.native_device, None);
         assert_eq!(config.native_decode_batch, None);
-        #[cfg(feature = "native-backend")]
         assert!(config.native_shared_kv_axes.is_none());
 
         let err = GenerateOptions::default()

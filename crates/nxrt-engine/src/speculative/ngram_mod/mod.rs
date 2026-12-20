@@ -7,7 +7,6 @@ use crate::{
 use anyhow::Context as _;
 
 pub(crate) mod checkpoint;
-#[cfg(feature = "native-backend")]
 pub(crate) mod proposer;
 
 const TABLE_ENTRIES: usize = NgramModConfig::TABLE_ENTRIES;

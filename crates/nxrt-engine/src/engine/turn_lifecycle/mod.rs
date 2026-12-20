@@ -23,11 +23,9 @@ pub(crate) use ort_participant::DecoderTurnParticipant;
 #[cfg(test)]
 pub(crate) use ort_participant::restore_full_prompt_pages;
 
-#[cfg(feature = "native-backend")]
 mod native_participant;
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) use native_participant::CudaOwnerSwapUndo;
-#[cfg(feature = "native-backend")]
 pub(crate) use native_participant::{
     NativeBufferedExecution, NativeCommittedTurn, NativeDecoderTurnParticipant,
     NativePreparedSessionPrompt, NativeSessionTarget, NativeTurnBaseline,
@@ -443,7 +441,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_bare_decoder_turn_matrix_cancel_retry_and_post_commit_callback_failure()
     -> anyhow::Result<()> {

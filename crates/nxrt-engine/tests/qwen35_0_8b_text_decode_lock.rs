@@ -41,7 +41,7 @@
 //! ```bash
 //! QWEN35_0_8B_TEXT_DIR=/home/justinchu/qwen35-0.8b-text-cuda \
 //! CUDA_VISIBLE_DEVICES=1 cargo test -p nxrt-engine \
-//!   --features native-backend,cuda --test qwen35_0_8b_text_decode_lock \
+//!   --features native-cuda --test qwen35_0_8b_text_decode_lock \
 //!   -- --ignored --test-threads=1 --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

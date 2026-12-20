@@ -3,9 +3,10 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Public Rust leaf facade re-exporting high-level GenAI engine, optional serving runtime, KV, metadata, ORT, and preprocessing APIs for external Rust consumers.
+- Public Rust leaf facade re-exporting high-level GenAI engine, optional serving runtime, KV, metadata, and preprocessing APIs for external Rust consumers.
 
 ## Does not own
+- Reference execution adapters. Keep ORT out of the public facade.
 - Core inference logic, scheduling, HTTP/CLI parsing, or container/weight parsing.
 - Internal implementation details that belong in `nxrt-engine` or lower policy crates.
 

@@ -26,7 +26,6 @@ pub(crate) struct WorkingMap {
 }
 
 impl MapCheckpoint {
-    #[cfg(feature = "native-backend")]
     pub(crate) fn with_equivalent_history(self, history: crate::TokenIds) -> anyhow::Result<Self> {
         anyhow::ensure!(
             self.history == history,

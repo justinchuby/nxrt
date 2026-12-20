@@ -24,7 +24,7 @@ __all__ = [
     "__version__",
 ]
 
-__version__ = "0.1.0.dev8"
+__version__ = "0.1.0.dev9"
 
 #: Default registration name passed to ONNX Runtime.
 REGISTRATION_NAME = "nxrt_ep_cpu"

@@ -1,8 +1,8 @@
 use nxrt_metadata::{
     extensions::{
-        ATEM_XML_V1, BUILTIN_EXTENSIONS, CORE_CONFORMANCE, DFLASH_FLAT_BLOCK_V1,
-        ExtensionAdmissionError, ExtensionConsumerSupport, ExtensionSurface, FallbackClass,
-        KV_CHECKPOINT_V1, SPECULATIVE_V1, SupportStatus, TAGGED_JSON_V1, TOKEN_CONTEXT_V1,
+        ATEM_XML_V1, BUILTIN_EXTENSIONS, CORE_CONFORMANCE, ExtensionAdmissionError,
+        ExtensionConsumerSupport, ExtensionSurface, FallbackClass, KV_CHECKPOINT_V1,
+        MASKED_BLOCK_V1, SPECULATIVE_V1, SupportStatus, TAGGED_JSON_V1, TOKEN_CONTEXT_V1,
         admit_exact, extension_registry_markdown_bytes, find,
     },
     inference_metadata_schema_json, parse_metadata,
@@ -44,7 +44,7 @@ fn registry_lists_exact_current_optional_semantic_extensions() {
         ATEM_XML_V1,
         TOKEN_CONTEXT_V1,
         SPECULATIVE_V1,
-        DFLASH_FLAT_BLOCK_V1,
+        MASKED_BLOCK_V1,
     ] {
         assert_eq!(
             find(id.identity, id.version).map(|descriptor| descriptor.id),
@@ -57,7 +57,7 @@ fn registry_lists_exact_current_optional_semantic_extensions() {
     assert_eq!(
         BUILTIN_EXTENSIONS
             .iter()
-            .filter(|descriptor| descriptor.id == DFLASH_FLAT_BLOCK_V1)
+            .filter(|descriptor| descriptor.id == MASKED_BLOCK_V1)
             .count(),
         1,
         "an identity/version pair must be unambiguous"
@@ -85,7 +85,7 @@ fn registry_lists_exact_current_optional_semantic_extensions() {
         TAGGED_JSON_V1,
         TOKEN_CONTEXT_V1,
         SPECULATIVE_V1,
-        DFLASH_FLAT_BLOCK_V1,
+        MASKED_BLOCK_V1,
     ] {
         assert_eq!(
             find(id.identity, id.version)

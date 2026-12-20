@@ -34,11 +34,11 @@ class InventoryTests(unittest.TestCase):
         case = next(value for value in self.inventory["evidence"].values()
                     if value["kind"] == "rust" and value["package"] == "nxrt-engine")
         case = copy.deepcopy(case)
-        case["required_features"] = ["native-backend", "workflow-test-support"]
+        case["required_features"] = ["test-output-staging", "workflow-test-support"]
         audit.package_target(audit.ROOT, case, "feature_gate")
         self.assertEqual(audit.required_feature_args(case),
-                         ["--features", "native-backend,workflow-test-support"])
-        for invalid in ["workflow-test-support", ["--release"], ["native-backend", "native-backend"], [None]]:
+                         ["--features", "test-output-staging,workflow-test-support"])
+        for invalid in ["workflow-test-support", ["--release"], ["test-output-staging", "test-output-staging"], [None]]:
             case["required_features"] = invalid
             with self.assertRaisesRegex(ValueError, "required_features"):
                 audit.package_target(audit.ROOT, case, "feature_gate")

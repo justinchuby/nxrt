@@ -1,14 +1,11 @@
-#[cfg(feature = "native-backend")]
 use std::thread;
-#[cfg(feature = "native-backend")]
 use std::time::Instant;
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
 use nxrt_engine::{
     BatchingCapability, EmbeddingOptions, EncodedAudio, EngineGovernorError, FimConfig,
-    GenerationControl, GovernorSnapshot, OrtEngineWorkerFactory, ResourceLimit,
-    SchedulerAdmissionError, ToolCallPolicy,
+    GenerationControl, GovernorSnapshot, ResourceLimit, SchedulerAdmissionError, ToolCallPolicy,
 };
 use nxrt_engine::{
     Engine, GenerateOptions, GenerateRequest, GenerateResult, GenerateToken, SessionId, TokenId,
@@ -18,7 +15,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use crate::image_generation::{ImageExecutionRequest, ProducedImage};
 use crate::lease::SessionLeaseGuard;
 use crate::metrics::GenerationMetrics;
-#[cfg(feature = "native-backend")]
 use crate::worker::ModelInstanceId;
 use crate::worker::{
     SessionCloseAccounting, SessionPlacement, SessionPlacementReservation, WorkerId,
@@ -29,7 +25,6 @@ use crate::worker::{WorkerHandle, WorkerPool};
 use crate::world_model::{ProducedWorldOutput, WorldExecutionRequest};
 pub use nxrt_engine::GenerationMedia;
 
-#[cfg(feature = "native-backend")]
 use super::*;
 
 /// The wire request's publication mode, carried independently of callbacks.
@@ -57,14 +52,12 @@ pub(super) const MICROBATCH_SETTLE_WAIT: Duration = Duration::from_millis(1);
 pub(super) const MICROBATCH_POLL_WAIT: Duration = Duration::from_micros(250);
 
 pub(crate) enum OwnerEngineWorkerFactory {
-    Ort(Arc<OrtEngineWorkerFactory>),
     NativeCpu(Box<nxrt_engine::NativeCpuEngineWorkerFactory>),
     Serial { reason: String },
 }
 impl OwnerEngineWorkerFactory {
     pub(super) fn build_worker(&self) -> anyhow::Result<Engine> {
         match self {
-            Self::Ort(factory) => factory.build_worker(),
             Self::NativeCpu(factory) => factory.build_worker(),
             Self::Serial { reason } => {
                 anyhow::bail!("this profile admits one owner: {reason}; use --parallel 1")
@@ -95,7 +88,6 @@ impl WorkerPolicyResolution {
         factory: Option<&OwnerEngineWorkerFactory>,
     ) -> anyhow::Result<Self> {
         let (independent_owners, reason) = match factory {
-            Some(OwnerEngineWorkerFactory::Ort(_)) => (true, "ORT reference owners share admitted immutable sessions and own distinct mutable runtime state".to_owned()),
             Some(OwnerEngineWorkerFactory::NativeCpu(_)) => (true,"Native CPU owners load independent engines and charge each allocation to the canonical server quota; no shared KV or shared-weight claim".to_owned()),
             Some(OwnerEngineWorkerFactory::Serial { reason }) => (false,reason.clone()),
             None => (false,"one independently owned executor was explicitly requested".to_owned()),
@@ -274,13 +266,11 @@ pub enum DriverCommand {
         accounting: SessionCloseAccounting,
         response: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     },
-    #[cfg(feature = "native-backend")]
     ExportWorkflowSession {
         source: SessionLeaseGuard,
         limits: nxrt_engine::WorkflowStateFileLimits,
         response: oneshot::Sender<anyhow::Result<(SessionLeaseGuard, std::fs::File)>>,
     },
-    #[cfg(feature = "native-backend")]
     ImportWorkflowSession {
         source: SessionLeaseGuard,
         registry: crate::session::SessionRegistry,
@@ -323,7 +313,6 @@ pub enum DriverCommand {
         events: DriverEventSender,
         permit: WorkerPermit,
     },
-    #[cfg(feature = "native-backend")]
     StreamSpeech {
         request: Box<GenerateRequest>,
         audio_output: String,
@@ -456,7 +445,6 @@ pub struct DriverFailure {
 #[derive(Debug)]
 pub enum QueuedDriverEvent {
     Frame(DriverEvent),
-    #[cfg(feature = "native-backend")]
     Batch(nxrt_engine::CommittedTokenBatch),
 }
 impl From<DriverEvent> for QueuedDriverEvent {
@@ -519,7 +507,6 @@ impl DriverEventReceiver {
             }
             match self.receiver.recv().await? {
                 QueuedDriverEvent::Frame(frame) => return Some(frame),
-                #[cfg(feature = "native-backend")]
                 QueuedDriverEvent::Batch(batch) => self.pending = Some(batch.into_iter()),
             }
         }
@@ -531,7 +518,6 @@ impl DriverEventReceiver {
             }
             match self.receiver.blocking_recv()? {
                 QueuedDriverEvent::Frame(frame) => return Some(frame),
-                #[cfg(feature = "native-backend")]
                 QueuedDriverEvent::Batch(batch) => self.pending = Some(batch.into_iter()),
             }
         }
@@ -544,7 +530,6 @@ impl DriverEventReceiver {
             }
             match self.receiver.try_recv()? {
                 QueuedDriverEvent::Frame(frame) => return Ok(frame),
-                #[cfg(feature = "native-backend")]
                 QueuedDriverEvent::Batch(batch) => self.pending = Some(batch.into_iter()),
             }
         }
@@ -561,17 +546,14 @@ pub fn driver_event_channel(capacity: usize) -> (DriverEventSender, DriverEventR
     )
 }
 
-#[cfg(feature = "native-backend")]
 pub(super) struct NativeBatchSink {
     pub(super) events: DriverEventSender,
     pub(super) metrics: std::sync::Arc<std::sync::Mutex<GenerationMetrics>>,
 }
-#[cfg(feature = "native-backend")]
 pub(super) struct NativeBatchPermit {
     pub(super) permit: mpsc::OwnedPermit<QueuedDriverEvent>,
     pub(super) metrics: std::sync::Arc<std::sync::Mutex<GenerationMetrics>>,
 }
-#[cfg(feature = "native-backend")]
 impl nxrt_engine::TokenBatchPermit for NativeBatchPermit {
     fn publish(self: Box<Self>, batch: nxrt_engine::CommittedTokenBatch) {
         if !batch.is_empty() {
@@ -583,7 +565,6 @@ impl nxrt_engine::TokenBatchPermit for NativeBatchPermit {
         self.permit.send(QueuedDriverEvent::Batch(batch));
     }
 }
-#[cfg(feature = "native-backend")]
 impl nxrt_engine::TokenBatchSink for NativeBatchSink {
     fn reserve(&mut self) -> anyhow::Result<Box<dyn nxrt_engine::TokenBatchPermit>> {
         let deadline = Instant::now() + DELIVERY_GRACE;
@@ -607,7 +588,6 @@ impl nxrt_engine::TokenBatchSink for NativeBatchSink {
     }
 }
 
-#[cfg(feature = "native-backend")]
 pub enum SpeechEvent {
     Batch(nxrt_engine::pipeline::CommittedPcmBatch),
     Error(DriverFailure),
@@ -616,7 +596,6 @@ pub enum SpeechEvent {
 
 /// Owns cancellation and the driver until the raw response body is dropped.
 /// One pending batch iterator may coexist with the bounded channel.
-#[cfg(feature = "native-backend")]
 pub struct DriverSpeechStream {
     pub(super) receiver: mpsc::Receiver<SpeechEvent>,
     pub(super) pending:
@@ -627,7 +606,6 @@ pub struct DriverSpeechStream {
     pub(super) _driver: EngineDriver,
     pub(super) enqueue_pending: bool,
 }
-#[cfg(feature = "native-backend")]
 impl Drop for DriverSpeechStream {
     fn drop(&mut self) {
         self.authority.cancel();
@@ -636,7 +614,6 @@ impl Drop for DriverSpeechStream {
         }
     }
 }
-#[cfg(feature = "native-backend")]
 impl DriverSpeechStream {
     pub async fn admitted(
         &mut self,
@@ -675,21 +652,17 @@ impl DriverSpeechStream {
         }
     }
 }
-#[cfg(feature = "native-backend")]
 pub(super) struct NativePcmSink {
     pub(super) events: mpsc::Sender<SpeechEvent>,
 }
-#[cfg(feature = "native-backend")]
 pub(super) struct NativePcmPermit {
     pub(super) permit: mpsc::OwnedPermit<SpeechEvent>,
 }
-#[cfg(feature = "native-backend")]
 impl nxrt_engine::pipeline::PcmBatchPermit for NativePcmPermit {
     fn publish(self: Box<Self>, batch: nxrt_engine::pipeline::CommittedPcmBatch) {
         self.permit.send(SpeechEvent::Batch(batch));
     }
 }
-#[cfg(feature = "native-backend")]
 impl nxrt_engine::pipeline::PcmBatchSink for NativePcmSink {
     fn reserve(&mut self) -> anyhow::Result<Box<dyn nxrt_engine::pipeline::PcmBatchPermit>> {
         let deadline = Instant::now() + DELIVERY_GRACE;
@@ -707,7 +680,6 @@ impl nxrt_engine::pipeline::PcmBatchSink for NativePcmSink {
         }
     }
 }
-#[cfg(feature = "native-backend")]
 pub(super) fn deliver_speech_event(events: &mpsc::Sender<SpeechEvent>, mut event: SpeechEvent) {
     let deadline = Instant::now() + DELIVERY_GRACE;
     loop {
@@ -722,7 +694,6 @@ pub(super) fn deliver_speech_event(events: &mpsc::Sender<SpeechEvent>, mut event
     }
 }
 
-#[cfg(feature = "native-backend")]
 #[derive(Debug, thiserror::Error)]
 pub enum WorkflowMigrationError {
     #[error("migration refused before publication; no placement change was made: {0:#}")]
@@ -742,7 +713,6 @@ pub enum WorkflowMigrationError {
     Uncertain(#[source] anyhow::Error),
 }
 
-#[cfg(feature = "native-backend")]
 pub(super) fn migration_ack<T>(
     result: Result<anyhow::Result<T>, oneshot::error::RecvError>,
 ) -> Result<T, WorkflowMigrationError> {
@@ -799,7 +769,6 @@ impl DriverFailure {
                 kind: DriverFailureKind::InvalidRequest,
             };
         }
-        #[cfg(feature = "native-backend")]
         if error.chain().any(|source| {
             source.is::<nxrt_engine::multimodal::windowed_image::WindowedImageKvLimitExceeded>()
         }) {

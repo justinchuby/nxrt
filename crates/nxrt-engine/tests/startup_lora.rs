@@ -1,5 +1,4 @@
 //! Startup registration reaches real ordinary Native factors, never model-name routing.
-#![cfg(feature = "native-backend")]
 use nxrt_engine::{
     AdapterSelection, Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
     NativeDecodeDevice, StartupLoraAdapter,
@@ -530,14 +529,12 @@ fn startup_lora_worker_factory_rejects_changed_external_payload_and_retries_same
 }
 
 #[test]
-fn startup_lora_auto_uses_native_and_explicit_ort_or_device_requests_fail_without_fallback()
--> anyhow::Result<()> {
+fn startup_lora_runs_native_and_rejects_unsupported_backends_or_devices() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let external = tempfile::tempdir()?;
     let path = external.path().join("backend.gguf");
     let tokens = package(root.path(), &path, false, false)?;
-    let mut selected = config(path.clone(), 1.0, false);
-    selected.decode_backend = EngineDecodeBackend::Auto;
+    let selected = config(path.clone(), 1.0, false);
     let mut engine = Engine::from_dir(root.path(), selected)?;
     assert_eq!(engine.decode_backend(), EngineDecodeBackend::Native);
     assert_eq!(

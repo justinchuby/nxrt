@@ -1,6 +1,6 @@
 use crate::pipeline::{NativeGraphExecutionState, NativeProposerGraph};
 use anyhow::Context;
-use nxrt_metadata::MtpKernelStateLifetime;
+use nxrt_metadata::ProposalKernelStateLifetime;
 
 /// The one prepared finish state preserves the distinction between an accepted
 /// input stream and a successful proposal-attempt stream. No history parent
@@ -16,13 +16,13 @@ impl ReplayKernelFinish {
     /// pre-proposal target/private/kernel undo and before publication.
     pub(super) fn prepare(
         head: &NativeProposerGraph,
-        lifetime: MtpKernelStateLifetime,
+        lifetime: ProposalKernelStateLifetime,
         initial: &NativeGraphExecutionState,
     ) -> anyhow::Result<Self> {
         Ok(match lifetime {
-            MtpKernelStateLifetime::AcceptedPrefix => Self::AcceptedPrefix,
-            MtpKernelStateLifetime::ProposalLocal => Self::RestoreInitial(initial.clone()),
-            MtpKernelStateLifetime::SessionRetained => Self::RestoreAttempt(
+            ProposalKernelStateLifetime::AcceptedPrefix => Self::AcceptedPrefix,
+            ProposalKernelStateLifetime::ProposalLocal => Self::RestoreInitial(initial.clone()),
+            ProposalKernelStateLifetime::SessionRetained => Self::RestoreAttempt(
                 head.capture_execution_state().context(
                     "retain the actual full-attempt MTP kernel stream before replaying accepted private inputs; abort the complete prepared proposal if admission fails",
                 )?,

@@ -5,7 +5,7 @@
 //! - `generate` — one-shot text generation; image and speech generation use the server APIs
 //! - `show`     — inspect a model's resolved files and metadata
 //! - `list`     — list model directories under a models directory
-//! - `version`  — print version and available execution providers
+//! - `version`  — print version and built-in Native execution providers
 //!
 //! `generate` and `show` accept either a model directory or a config
 //! file inside it (a non-GGUF file resolves to its parent directory). A bare
@@ -96,7 +96,7 @@ enum Commands {
     List(ListArgs),
     /// Transcribe speech to text, from files or a live stream.
     Transcribe(Box<TranscribeArgs>),
-    /// Print version and available execution providers.
+    /// Print version and built-in Native execution providers.
     Version,
 }
 
@@ -268,7 +268,7 @@ impl ProfileArgs {
     /// startup. The timeline does not: a session can pick a destination later
     /// with `/profile trace`, and having asked for one *is* the request.
     fn emit_when(&self, show_text: bool, profile: &mut RunProfile) -> anyhow::Result<()> {
-        let trace = nxrt_ort::profile::trace_destination();
+        let trace = nxrt_decode::profile::trace_destination();
         if !self.requested() && !show_text && trace.is_none() {
             return Ok(());
         }
@@ -936,7 +936,7 @@ mod tests {
             .expect_err("cuda is an execution provider, not a decode backend")
             .to_string();
 
-        assert!(error.contains("auto, ort, or native"), "{error}");
+        assert!(error.contains("native or ort"), "{error}");
     }
 
     #[test]
@@ -981,7 +981,7 @@ mod tests {
             error.contains("What: \"cuda\" is not a decode backend"),
             "{error}"
         );
-        assert!(error.contains("How: use auto, ort, or native."), "{error}");
+        assert!(error.contains("How: use native or ort."), "{error}");
     }
 
     #[test]

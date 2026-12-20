@@ -8,7 +8,6 @@ fn engine(backend: EngineDecodeBackend) -> anyhow::Result<Engine> {
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm"),
         EngineConfig {
             decode_backend: backend,
-            #[cfg(feature = "native-backend")]
             native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
             ..EngineConfig::default()
         },
@@ -119,7 +118,6 @@ fn boundaries(backend: EngineDecodeBackend) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_session_prompt_boundaries_and_transactional_replacement() -> anyhow::Result<()> {
     boundaries(EngineDecodeBackend::Native)
@@ -156,7 +154,6 @@ fn context_capped_engine(
         root.path(),
         EngineConfig {
             decode_backend: backend,
-            #[cfg(feature = "native-backend")]
             native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
             context_limit: std::num::NonZeroUsize::new(16),
             ..Default::default()
@@ -293,7 +290,6 @@ fn explicit_global_context_admission(backend: EngineDecodeBackend) -> anyhow::Re
     assert_eq!(prefill.prompt_tokens, 16);
     Ok(())
 }
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_explicit_context_cap_refuses_cold_and_normalized_session_prefill_before_forward()
 -> anyhow::Result<()> {
@@ -305,7 +301,6 @@ fn ort_reference_explicit_context_cap_refuses_cold_and_normalized_session_prefil
 -> anyhow::Result<()> {
     explicit_global_context_admission(EngineDecodeBackend::Ort)
 }
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_stream_explicit_context_cap_refuses_before_forward_and_retries() -> anyhow::Result<()> {
     use std::sync::{

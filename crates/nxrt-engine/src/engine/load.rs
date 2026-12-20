@@ -3,8 +3,7 @@
 use super::*;
 use crate::engine::memory_plan::Holder;
 use crate::memory_authority::{
-    DeviceCompatibilityDomain, EngineMemoryGovernor, MemoryAuthorityProvider,
-    SharedMemoryAuthorityProvider,
+    DeviceCompatibilityDomain, MemoryAuthorityProvider, SharedMemoryAuthorityProvider,
 };
 use crate::model_f32_weights::F32WeightAllocator;
 
@@ -12,59 +11,19 @@ use crate::model_f32_weights::F32WeightAllocator;
     clippy::field_reassign_with_default,
     reason = "CUDA SessionOptions has private fields; initialize its defaults across feature sets"
 )]
-fn session_options_with_load_limits(limits: nxrt_loader::OnnxLoadLimits) -> SessionOptions {
+pub(crate) fn session_options_with_load_limits(
+    limits: nxrt_loader::OnnxLoadLimits,
+) -> SessionOptions {
     let mut options = SessionOptions::default();
     options.onnx_load_limits = limits;
     options
 }
 
-#[cfg(feature = "native-backend")]
 struct NativeLoadAuthority<'a> {
     provider: Option<&'a SharedMemoryAuthorityProvider>,
     domain: &'a DeviceCompatibilityDomain,
     shared_cpu_derived_weights: Option<&'a nxrt_ep_cpu::CpuMemoryResources>,
     shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
-}
-
-/// Typed refusal for an ORT session-worker configuration the loaded engine
-/// cannot execute safely.
-#[derive(Debug, thiserror::Error)]
-pub enum OrtSessionWorkerLoadError {
-    #[error(
-        "ORT session workers require the ORT decode backend, but this model resolved to \
-         {backend:?}; set --backend ort or use --parallel 1"
-    )]
-    Backend { backend: EngineDecodeBackend },
-    #[error(
-        "ORT session workers currently support only a contracted single-decoder workflow; \
-         this package requires interpreted composite execution. Use --parallel 1."
-    )]
-    CompositeWorkflow,
-    #[error(
-        "ORT session workers do not yet support speculative, draft, MTP, or EAGLE execution; \
-         remove the speculative configuration or use --parallel 1"
-    )]
-    Speculative,
-    #[error(
-        "ORT session workers do not yet support an external KV connector because connector \
-         runtime state is worker-local; use the null connector or --parallel 1"
-    )]
-    ExternalKvConnector,
-    #[error(
-        "ORT session workers cannot share the loaded decoder session safely: {reason} \
-         Re-launch with --parallel 1 or select a provider/configuration that \
-         reports concurrent Run support."
-    )]
-    ConcurrentRunUnsupported { reason: String },
-    #[error("ORT session workers require the loaded decoder session, but this ORT engine has none")]
-    MissingSession,
-    #[error("ORT session workers require the loaded model tokenizer, but this engine has none")]
-    MissingTokenizer,
-    #[error(
-        "ORT session workers require the ORT environment that owns the shared session, but this \
-         engine has none"
-    )]
-    MissingEnvironment,
 }
 
 /// An independently loaded Native executor. Each engine is constructed,
@@ -79,21 +38,15 @@ pub struct NativeCpuEngineWorkerFactory {
     path: std::path::PathBuf,
     config: EngineConfig,
     authorities: SharedMemoryAuthorityProvider,
-    #[cfg(feature = "native-backend")]
     shared_cpu_derived_weights: nxrt_ep_cpu::CpuMemoryResources,
-    #[cfg(feature = "native-backend")]
     shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
 }
 
 #[derive(PartialEq, Eq)]
 enum NativeCpuWorkerProfile {
-    #[cfg(feature = "native-backend")]
     Decoder,
-    #[cfg(feature = "native-backend")]
     PreparedPair([u8; 32]),
-    #[cfg(feature = "native-backend")]
     FixedPlugin([u8; 32]),
-    #[cfg(feature = "native-backend")]
     PortableWorkflow([u8; 32]),
 }
 
@@ -106,9 +59,7 @@ impl NativeCpuEngineWorkerFactory {
                 SessionOptions::default(),
                 false,
                 Some(Arc::clone(&self.authorities)),
-                #[cfg(feature = "native-backend")]
                 Some(&self.shared_cpu_derived_weights),
-                #[cfg(feature = "native-backend")]
                 self.shared_decoder_source.clone(),
             )
             .map(|engine| *engine),
@@ -137,7 +88,6 @@ impl NativeCpuEngineWorkerFactory {
 
 impl Engine {
     fn startup_source_fingerprint(&self) -> anyhow::Result<Option<[u8; 32]>> {
-        #[cfg(feature = "native-backend")]
         if let Some(adapters) = &self.native_adapters {
             return adapters.startup_fingerprint();
         }
@@ -148,7 +98,6 @@ impl Engine {
         &self,
         _allow_fixed_plugin: bool,
     ) -> anyhow::Result<NativeCpuWorkerProfile> {
-        #[cfg(feature = "native-backend")]
         if let Some((imported, workflow)) = self
             ._prepared_model
             .as_ref()
@@ -169,7 +118,6 @@ impl Engine {
             );
             return Ok(NativeCpuWorkerProfile::PreparedPair(imported.identity));
         }
-        #[cfg(feature = "native-backend")]
         if !self.holds_decode_core() {
             return self
                 .workflow_file_identity()
@@ -180,7 +128,6 @@ impl Engine {
             self.decode_backend == EngineDecodeBackend::Native && self.holds_decode_core(),
             "parallel Native workers require a contracted single-decoder Native engine; use --parallel 1 or a supported decoder package"
         );
-        #[cfg(feature = "native-backend")]
         {
             let native = self.native_session.as_ref().context(
                 "parallel Native workers require a loaded Native decoder; use --parallel 1",
@@ -205,8 +152,6 @@ impl Engine {
             );
             Ok(NativeCpuWorkerProfile::Decoder)
         }
-        #[cfg(not(feature = "native-backend"))]
-        anyhow::bail!("parallel Native workers require the native-backend build feature")
     }
 
     pub fn native_cpu_worker_factory(
@@ -236,7 +181,6 @@ impl Engine {
         // because an environment override changed during startup.
         config.decode_backend = EngineDecodeBackend::Native;
         config.native_device = Some(crate::NativeDecodeDevice::Cpu);
-        #[cfg(feature = "native-backend")]
         {
             if matches!(profile, NativeCpuWorkerProfile::FixedPlugin(_)) {
                 config.host_prefill = self
@@ -269,7 +213,6 @@ impl Engine {
         // external mapping grants, so inline-weight workers reuse immutable
         // initializer addresses and share derived `MatMulNBits` packs while
         // governed external-weight workers admit mappings under their own domain.
-        #[cfg(feature = "native-backend")]
         let shared_decoder_source = if config.startup_lora.is_empty()
             && self
                 ._prepared_model
@@ -290,178 +233,12 @@ impl Engine {
             path,
             config,
             authorities,
-            #[cfg(feature = "native-backend")]
             shared_cpu_derived_weights: self
                 .governor
                 .cpu_memory_resources(nxrt_ep_cpu::CpuCacheRetention::default())
                 .clone_derived_weight_caches(),
-            #[cfg(feature = "native-backend")]
             shared_decoder_source,
         })
-    }
-}
-
-struct SessionEnvironment<S, E> {
-    session: S,
-    // Rust drops fields in declaration order. The environment must therefore
-    // remain last so every session reference is released before its owner.
-    environment: E,
-}
-
-/// Immutable, `Send + Sync` construction plan for additional ORT engine
-/// workers. Every call to [`build_worker`](Self::build_worker) creates fresh
-/// mutable KV, scheduler, workflow, sampler, binding, and diagnostic state on
-/// the calling thread. It shares immutable `Arc`-owned runtime resources plus
-/// model-wide device/host/disk accounting authorities; no worker-local
-/// mutable execution state is reachable through the factory.
-pub struct OrtEngineWorkerFactory {
-    config: EngineConfig,
-    metadata: InferenceMetadata,
-    metadata_hints: MetadataHints,
-    kv_model: Option<KvModelInfo>,
-    decode_path: ModelDecodePath,
-    memory_strategy_plan: MemoryStrategyPlan,
-    workflow: crate::pipeline::HostedWorkflowWorkerFactory,
-    tokenizer: Arc<Tokenizer>,
-    memory_authority: EngineMemoryGovernor,
-    process_memory_manager: nxrt_memory_governor::ProcessMemoryManager,
-    #[cfg(feature = "native-backend")]
-    host_sources: super::fixed_weights::NativeHostSources,
-    shared_memory_plan: Arc<std::sync::Mutex<crate::engine::memory_plan::ModelMemoryPlan>>,
-    fim_config: Option<FimConfig>,
-    num_speculative_tokens: usize,
-    // Final resource field; its own final field is the environment.
-    session_environment: SessionEnvironment<Arc<Session>, Arc<Environment>>,
-}
-
-impl OrtEngineWorkerFactory {
-    /// Construct one worker-local engine on the calling thread.
-    pub fn build_worker(&self) -> anyhow::Result<Engine> {
-        let governor = Arc::new(build_worker_governor(
-            &self.config,
-            self.kv_model.as_ref(),
-            &self.decode_path,
-            self.memory_authority.clone(),
-            self.process_memory_manager.clone(),
-            #[cfg(feature = "native-backend")]
-            self.host_sources.clone(),
-        )?);
-        let kv_cache = allocate_kv_cache(&self.config, self.kv_model.as_ref(), &governor)?;
-        let scheduler = build_worker_scheduler(
-            &self.config,
-            self.kv_model.as_ref(),
-            &self.decode_path,
-            &governor,
-        )?;
-        Ok(Engine {
-            context_limit: self.config.context_limit,
-            session_fork_origin: SessionForkOrigin::new(),
-            workflow: Box::new(self.workflow.build()),
-            decode_backend: EngineDecodeBackend::Ort,
-            metadata: self.metadata.clone(),
-            metadata_hints: self.metadata_hints.clone(),
-            kv_cache,
-            prefix_cache: PrefixCache::new(),
-            kv_model: self.kv_model.clone(),
-            decode_path: self.decode_path.clone(),
-            scheduler,
-            governor,
-            sessions: HashMap::new(),
-            workflow_sessions: HashMap::new(),
-            // Local ids intentionally begin at one in every worker.
-            // SessionPlacement supplies the worker-qualified public identity.
-            workflow_session_ids: SharedSessionIds::new(),
-            session: Some(Arc::clone(&self.session_environment.session)),
-            #[cfg(feature = "native-backend")]
-            native_session: None,
-            #[cfg(feature = "native-backend")]
-            resident_decoder_state: Default::default(),
-            #[cfg(feature = "native-backend")]
-            native_adapters: None,
-            #[cfg(feature = "native-backend")]
-            weight_placement: None,
-            memory_strategy_plan: self.memory_strategy_plan.clone(),
-            #[cfg(feature = "native-backend")]
-            native_sessions: HashMap::new(),
-            #[cfg(feature = "native-backend")]
-            native_active_session: None,
-            #[cfg(feature = "native-backend")]
-            native_session_ids: SharedSessionIds::new(),
-            #[cfg(feature = "native-backend")]
-            native_access_counter: 0,
-            #[cfg(feature = "native-backend")]
-            native_default_session: None,
-            #[cfg(feature = "native-backend")]
-            native_max_sessions: 0,
-            #[cfg(feature = "native-backend")]
-            native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
-            #[cfg(feature = "native-backend")]
-            tiered_prefix_store: None,
-            #[cfg(feature = "native-backend")]
-            tiered_prefix_model_hint: Vec::new(),
-            draft: None,
-            ort_mtp: None,
-            #[cfg(feature = "native-backend")]
-            native_proposer: None,
-            proposer_pool: Arc::new(std::sync::Mutex::new(
-                crate::speculative::pool::ProposerPool::new(),
-            )),
-            #[cfg(feature = "native-backend")]
-            sidecar_load_context: None,
-            eagle3: None,
-            tokenizer: Some(Arc::clone(&self.tokenizer)),
-            fim_config: self.fim_config.clone(),
-            num_speculative_tokens: self.num_speculative_tokens,
-            speculative_mode: SpeculativeMode::None,
-            #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
-            native_stream_test_gate: None,
-            #[cfg(feature = "workflow-test-support")]
-            workflow_selection_test_gate: None,
-            last_speculative_stats: SpeculativeStats::default(),
-            connector: ConnectorBridge::null(),
-            _shared_memory_plan: Some(Arc::clone(&self.shared_memory_plan)),
-            #[cfg(feature = "native-backend")]
-            external_kv_request: None,
-            _prepared_model: None,
-            _environment: Some(Arc::clone(&self.session_environment.environment)),
-        })
-    }
-}
-
-#[cfg(test)]
-mod worker_factory_drop_order_tests {
-    use std::sync::{Arc, Mutex};
-
-    use super::SessionEnvironment;
-
-    struct DropProbe {
-        name: &'static str,
-        order: Arc<Mutex<Vec<&'static str>>>,
-    }
-
-    impl Drop for DropProbe {
-        fn drop(&mut self) {
-            self.order.lock().unwrap().push(self.name);
-        }
-    }
-
-    #[test]
-    fn session_environment_releases_session_before_environment() {
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let resources = SessionEnvironment {
-            session: DropProbe {
-                name: "session",
-                order: Arc::clone(&order),
-            },
-            environment: DropProbe {
-                name: "environment",
-                order: Arc::clone(&order),
-            },
-        };
-
-        drop(resources);
-
-        assert_eq!(*order.lock().unwrap(), ["session", "environment"]);
     }
 }
 
@@ -506,7 +283,7 @@ impl Engine {
         };
         if !matches!(
             speculative.proposal_execution,
-            nxrt_metadata::SpeculativeProposalExecution::Mtp { .. }
+            nxrt_metadata::SpeculativeProposalExecution::RecurrentHead { .. }
         ) {
             return false;
         }
@@ -523,108 +300,6 @@ impl Engine {
             == Some(speculative.target.as_str())
     }
 
-    /// Freeze the immutable resources needed by additional ORT workers.
-    ///
-    /// The engine remains on its owner thread. The returned factory contains
-    /// only `Arc`-owned immutable ORT resources plus cloned configuration and
-    /// metadata, and constructs all mutable state on the worker that will own it.
-    pub fn ort_worker_factory(
-        &self,
-        model_directory: ModelDirectory,
-        config: EngineConfig,
-    ) -> Result<OrtEngineWorkerFactory, OrtSessionWorkerLoadError> {
-        if self.decode_backend != EngineDecodeBackend::Ort {
-            return Err(OrtSessionWorkerLoadError::Backend {
-                backend: self.decode_backend,
-            });
-        }
-        if !self.holds_decode_core() {
-            return Err(OrtSessionWorkerLoadError::CompositeWorkflow);
-        }
-        if self.draft.is_some()
-            || self.ort_mtp.is_some()
-            || self.eagle3.is_some()
-            || !matches!(self.speculative_mode, SpeculativeMode::None)
-            || self.speculative_contract().is_some()
-            || config.draft_model.is_some()
-            || !matches!(config.speculative_mode, SpeculativeMode::None)
-        {
-            return Err(OrtSessionWorkerLoadError::Speculative);
-        }
-        if !matches!(&config.kv_connector.backend, KvConnectorBackend::Null) {
-            return Err(OrtSessionWorkerLoadError::ExternalKvConnector);
-        }
-        let session = self
-            .session
-            .as_ref()
-            .ok_or(OrtSessionWorkerLoadError::MissingSession)?;
-        if let Some(reason) = session.concurrent_run_support().reason() {
-            return Err(OrtSessionWorkerLoadError::ConcurrentRunUnsupported {
-                reason: reason.to_string(),
-            });
-        }
-        let tokenizer = self
-            .tokenizer
-            .as_ref()
-            .ok_or(OrtSessionWorkerLoadError::MissingTokenizer)?;
-        let environment = self
-            ._environment
-            .as_ref()
-            .ok_or(OrtSessionWorkerLoadError::MissingEnvironment)?;
-        let workflow = self
-            .metadata
-            .pipeline
-            .as_ref()
-            .map(|pipeline| pipeline.workflow.clone())
-            .expect("a loaded decode core has a declared workflow");
-        let hosted_directory = nxrt_model_io::PipelineModelDirectory {
-            root: model_directory.root.clone(),
-            metadata_path: model_directory.metadata_path.clone(),
-            spec: nxrt_metadata::PipelineSpec {
-                additional_workflows: self
-                    .metadata
-                    .pipeline
-                    .as_ref()
-                    .expect("declared pipeline")
-                    .additional_workflows
-                    .clone(),
-                workflow,
-            },
-            adapters: None,
-            metadata: Some(self.metadata.clone()),
-            preprocessing: None,
-            model_paths: std::collections::BTreeMap::from([(
-                nxrt_metadata::decoder_workflow::DECODER_COMPONENT.to_string(),
-                model_directory.model_path.clone(),
-            )]),
-            tokenizer_assets: nxrt_model_io::PipelineTokenizerAssets {
-                shared: Some(model_directory.tokenizer_asset),
-                per_component: std::collections::BTreeMap::new(),
-            },
-        };
-        Ok(OrtEngineWorkerFactory {
-            config,
-            metadata: self.metadata.clone(),
-            metadata_hints: self.metadata_hints.clone(),
-            kv_model: self.kv_model.clone(),
-            decode_path: self.decode_path.clone(),
-            memory_strategy_plan: self.memory_strategy_plan.clone(),
-            workflow: self.workflow.hosted_worker_factory(hosted_directory),
-            tokenizer: Arc::clone(tokenizer),
-            memory_authority: self.governor.memory().clone(),
-            process_memory_manager: self.governor.process_memory_manager(),
-            #[cfg(feature = "native-backend")]
-            host_sources: self.governor.host_sources(),
-            shared_memory_plan: self.governor.plan_keepalive(),
-            fim_config: self.fim_config.clone(),
-            num_speculative_tokens: self.num_speculative_tokens,
-            session_environment: SessionEnvironment {
-                session: Arc::clone(session),
-                environment: Arc::clone(environment),
-            },
-        })
-    }
-
     /// Whether the decode core covers the workflow the package declares.
     ///
     /// Nothing is synthesized: a package from before the workflow existed is
@@ -632,8 +307,7 @@ impl Engine {
     /// the package on disk says one thing and the runtime executes another.
     pub(crate) fn decode_core_covers_declared_workflow(
         model_dir: &Path,
-        backend: EngineDecodeBackend,
-        selection: &nxrt_ort::ModelPackageSelection,
+        selection: &onnx_model_package::SelectionRequest,
         limits: &nxrt_loader::OnnxLoadLimits,
     ) -> anyhow::Result<bool> {
         // File framing/recipe admission belongs to the shared preparation
@@ -656,7 +330,7 @@ impl Engine {
                     model_dir, selection,
                     |metadata| {
                         crate::pipeline::WorkflowExecutionAdmission::from_metadata(
-                            metadata, backend,
+                            metadata,
                         )
                         .require_supported()
                         .map_err(|error| {
@@ -802,7 +476,6 @@ impl Engine {
             &session_options,
             config.package_variant.as_deref(),
         );
-        #[cfg(feature = "native-backend")]
         if model_dir.is_dir()
             && let Some(product) = crate::pipeline::PreparedFileWorkflow::resolve(
                 model_dir,
@@ -823,16 +496,13 @@ impl Engine {
                 session_options,
                 programmatic,
                 provider,
-                #[cfg(feature = "native-backend")]
                 None,
-                #[cfg(feature = "native-backend")]
                 None,
             )
             .map(|engine| *engine);
         }
         if !Self::decode_core_covers_declared_workflow(
             model_dir,
-            config.decode_backend,
             &selection,
             &config.onnx_load_limits,
         )? {
@@ -851,12 +521,10 @@ impl Engine {
         session_options: SessionOptions,
         provider: Option<Arc<dyn MemoryAuthorityProvider>>,
     ) -> anyhow::Result<Box<Self>> {
-        #[cfg(feature = "native-backend")]
         anyhow::ensure!(
             config.native_shared_kv_axes.is_none(),
             "shared KV package load requires a workflow with a hosted native decoder step"
         );
-        #[cfg(feature = "native-backend")]
         anyhow::ensure!(
             config.host_placement.is_none()
                 && config.host_prefill.is_none()
@@ -944,9 +612,7 @@ impl Engine {
             SessionOptions::default(),
             false,
             None,
-            #[cfg(feature = "native-backend")]
             None,
-            #[cfg(feature = "native-backend")]
             None,
         )
         .map(|engine| *engine)
@@ -963,9 +629,7 @@ impl Engine {
             SessionOptions::default(),
             false,
             Some(provider),
-            #[cfg(feature = "native-backend")]
             None,
-            #[cfg(feature = "native-backend")]
             None,
         )
         .map(|engine| *engine)
@@ -996,9 +660,7 @@ impl Engine {
             session_options,
             session_options_are_programmatic,
             authority_provider,
-            #[cfg(feature = "native-backend")]
             None,
-            #[cfg(feature = "native-backend")]
             None,
         )
         .map(|engine| *engine)
@@ -1012,16 +674,11 @@ impl Engine {
         session_options: SessionOptions,
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
-        #[cfg(feature = "native-backend")] shared_cpu_derived_weights: Option<
-            &nxrt_ep_cpu::CpuMemoryResources,
-        >,
-        #[cfg(feature = "native-backend")] shared_decoder_source: Option<
-            crate::native_model_source::NativeModelSource,
-        >,
+        shared_cpu_derived_weights: Option<&nxrt_ep_cpu::CpuMemoryResources>,
+        shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
     ) -> anyhow::Result<Box<Self>> {
         let config = admit_native_only_device_backend(config)?;
         prepared.validate_authority(&config, authority_provider.as_ref())?;
-        #[cfg(feature = "native-backend")]
         let (config, shared_kv) = {
             let mut config = config;
             if let Some(imported) = prepared.import() {
@@ -1073,7 +730,6 @@ impl Engine {
             (config, shared_kv)
         };
         prepared.checkpoint(crate::ModelLoadPhase::LoadSession)?;
-        #[cfg(feature = "native-backend")]
         if let Some((imported, product)) = prepared.import().and_then(|imported| {
             imported
                 .paired_workflow
@@ -1102,7 +758,6 @@ impl Engine {
             &session_options,
             config.package_variant.as_deref(),
         );
-        #[cfg(feature = "native-backend")]
         if let Some(product) = prepared.hosted_workflow() {
             product.hosted_decoder()?;
             anyhow::ensure!(
@@ -1113,27 +768,16 @@ impl Engine {
                 "prepared hosted decoder has no resolved role-derived ABI; declare its sequence/logits/state ports before loading the Native executor"
             );
         }
-        let component_hosted = {
-            #[cfg(feature = "native-backend")]
-            {
-                prepared.hosted_workflow().is_some()
-            }
-            #[cfg(not(feature = "native-backend"))]
-            {
-                false
-            }
-        };
+        let component_hosted = prepared.hosted_workflow().is_some();
         let interpreted = if prepared.is_imported() || component_hosted {
             false
         } else {
             !Self::decode_core_covers_declared_workflow(
                 prepared.original_source(),
-                config.decode_backend,
                 &selection,
                 &config.onnx_load_limits,
             )?
         };
-        #[cfg(feature = "native-backend")]
         anyhow::ensure!(
             !interpreted || shared_kv.is_none(),
             "shared KV package load requires a workflow with a hosted native decoder step"
@@ -1155,16 +799,13 @@ impl Engine {
                 session_options,
                 session_options_are_programmatic,
                 authority_provider,
-                #[cfg(feature = "native-backend")]
                 shared_cpu_derived_weights,
-                #[cfg(feature = "native-backend")]
                 shared_decoder_source,
             )
         };
         match result {
             Ok(mut engine) => {
                 engine._prepared_model = Some(Arc::clone(&prepared));
-                #[cfg(feature = "native-backend")]
                 if let Some((device, axes, cache)) = shared_kv {
                     let abi = engine.metadata.decoder_io().cloned().context(
                         "shared KV package load needs the workflow's declared decoder ports and KV state roles",
@@ -1193,12 +834,8 @@ impl Engine {
         mut session_options: SessionOptions,
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
-        #[cfg(feature = "native-backend")] shared_cpu_derived_weights: Option<
-            &nxrt_ep_cpu::CpuMemoryResources,
-        >,
-        #[cfg(feature = "native-backend")] shared_decoder_source: Option<
-            crate::native_model_source::NativeModelSource,
-        >,
+        shared_cpu_derived_weights: Option<&nxrt_ep_cpu::CpuMemoryResources>,
+        shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
     ) -> anyhow::Result<Box<Self>> {
         session_options.onnx_load_limits = config.onnx_load_limits;
         let model_directory = prepared.model_directory().clone();
@@ -1224,27 +861,20 @@ impl Engine {
             session_options_are_programmatic,
         )?;
         let metadata = {
-            #[cfg(feature = "native-backend")]
             if let Some(metadata) = prepared.inference_metadata() {
                 metadata.clone()
             } else {
                 load_inference_metadata(&model_directory)?
             }
-            #[cfg(not(feature = "native-backend"))]
-            {
-                load_inference_metadata(&model_directory)?
-            }
         };
         let decode_backend = {
-            let _span = nxrt_ort::prof_span!("engine.resolve_decode_backend");
+            let _span = nxrt_decode::prof_span!("engine.resolve_decode_backend");
             if prepared.is_imported() {
                 EngineDecodeBackend::Native
             } else {
-                resolve_decode_backend(
-                    &model_directory.model_path,
+                admit_keyed_weight_backend(
                     config.decode_backend,
                     !metadata.graph_weights.is_empty(),
-                    &config.onnx_load_limits,
                 )?
             }
         };
@@ -1256,7 +886,6 @@ impl Engine {
             &config.speculative_mode,
             decode_backend == EngineDecodeBackend::Native,
         )?;
-        #[cfg(feature = "native-backend")]
         if config.host_placement.is_some()
             || config.host_prefill.is_some()
             || config.fixed_pipeline.is_some()
@@ -1286,7 +915,6 @@ impl Engine {
             "native_state_files=Required requires backend=native; disable state files for the ORT reference/testing backend"
         );
         if decode_backend == EngineDecodeBackend::Native {
-            #[cfg(feature = "native-backend")]
             {
                 let native_device =
                     resolve_native_decode_device(config.native_device.clone(), &session_options)?;
@@ -1326,18 +954,6 @@ impl Engine {
                 } else {
                     augment_backend_error(result, EngineDecodeBackend::Native)
                 };
-            }
-            #[cfg(not(feature = "native-backend"))]
-            {
-                return augment_backend_error(
-                    Self::from_native_model_directory(
-                        model_directory,
-                        config,
-                        metadata_hints,
-                        metadata,
-                    ),
-                    EngineDecodeBackend::Native,
-                );
             }
         }
         Self::from_ort_model_directory(
@@ -1466,12 +1082,12 @@ impl Engine {
         )?;
 
         let environment = Arc::new({
-            let _span = nxrt_ort::prof_span!("engine.ort_environment");
+            let _span = nxrt_decode::prof_span!("engine.ort_environment");
             Environment::new("nxrt-engine")
                 .map_err(|e| anyhow::anyhow!("Failed to create ORT environment: {e}"))?
         });
         let session = Arc::new({
-            let _span = nxrt_ort::prof_span!("engine.ort_session_load");
+            let _span = nxrt_decode::prof_span!("engine.ort_session_load");
             augment_backend_error(
                 Session::new(
                     &environment,
@@ -1496,7 +1112,7 @@ impl Engine {
         } = resolve_metadata_and_decode_path(metadata, shared_kv, session.graph_capture())?;
 
         let tokenizer = {
-            let _span = nxrt_ort::prof_span!("engine.tokenizer_load");
+            let _span = nxrt_decode::prof_span!("engine.tokenizer_load");
             model_directory
                 .tokenizer_asset
                 .load()
@@ -1526,7 +1142,7 @@ impl Engine {
         let canonical_mtp = metadata.speculative.as_ref().is_some_and(|contract| {
             matches!(
                 contract.proposal_execution,
-                nxrt_metadata::SpeculativeProposalExecution::Mtp { .. }
+                nxrt_metadata::SpeculativeProposalExecution::RecurrentHead { .. }
             )
         });
         let mtp_requested = matches!(&config.speculative_mode, SpeculativeMode::Mtp(_));
@@ -1579,7 +1195,7 @@ impl Engine {
             load_eagle3_model(&speculative_mode, &session, &environment, &session_options)?;
 
         let connector = {
-            let _span = nxrt_ort::prof_span!("engine.connector_bridge");
+            let _span = nxrt_decode::prof_span!("engine.connector_bridge");
             build_connector_bridge(&config.kv_connector, &model_directory, kv_model.as_ref())?
         };
 
@@ -1612,63 +1228,45 @@ impl Engine {
             sessions: HashMap::new(),
             workflow_sessions: HashMap::new(),
             workflow_session_ids: SharedSessionIds::new(),
-            #[cfg(feature = "native-backend")]
             external_kv_request: None,
             _prepared_model: None,
             _environment: Some(environment),
             session: Some(session),
-            #[cfg(feature = "native-backend")]
             native_session: None,
-            #[cfg(feature = "native-backend")]
             resident_decoder_state: Default::default(),
-            #[cfg(feature = "native-backend")]
             native_adapters: None,
-            #[cfg(feature = "native-backend")]
             weight_placement: None,
             memory_strategy_plan,
-            #[cfg(feature = "native-backend")]
             native_sessions: HashMap::new(),
-            #[cfg(feature = "native-backend")]
             native_active_session: None,
-            #[cfg(feature = "native-backend")]
             native_session_ids: SharedSessionIds::new(),
-            #[cfg(feature = "native-backend")]
             native_access_counter: 0,
-            #[cfg(feature = "native-backend")]
             native_default_session: None,
-            #[cfg(feature = "native-backend")]
             native_max_sessions: config.native_max_sessions,
-            #[cfg(feature = "native-backend")]
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
-            #[cfg(feature = "native-backend")]
             tiered_prefix_store: None,
-            #[cfg(feature = "native-backend")]
             tiered_prefix_model_hint: Vec::new(),
             draft,
             ort_mtp: mtp,
-            #[cfg(feature = "native-backend")]
             native_proposer: None,
             proposer_pool: Arc::new(std::sync::Mutex::new(
                 crate::speculative::pool::ProposerPool::new(),
             )),
-            #[cfg(feature = "native-backend")]
             sidecar_load_context: None,
             eagle3,
             tokenizer: Some(Arc::new(tokenizer)),
             fim_config,
             num_speculative_tokens: config.num_speculative_tokens.max(1),
             speculative_mode,
-            #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+            #[cfg(any(test, feature = "test-output-staging"))]
             native_stream_test_gate: config.__test_hooks.native_stream_test_gate.clone(),
             #[cfg(feature = "workflow-test-support")]
             workflow_selection_test_gate: config.__test_hooks.workflow_selection_test_gate.clone(),
             last_speculative_stats: SpeculativeStats::default(),
             connector,
-            _shared_memory_plan: None,
         }))
     }
 
-    #[cfg(feature = "native-backend")]
     #[inline(never)]
     fn from_native_model_directory(
         model_directory: ModelDirectory,
@@ -1778,7 +1376,7 @@ impl Engine {
             load_fim_config_from_model_dir(&model_directory.root, &metadata, &tokenizer)?
         };
         let kv_model = {
-            let _span = nxrt_ort::prof_span!("engine.native_kv_model_info");
+            let _span = nxrt_decode::prof_span!("engine.native_kv_model_info");
             let decoder_abi = metadata.decoder_io();
             let kv_inputs = decoder_abi
                 .and_then(|io| io.kv_inputs.clone())
@@ -2124,7 +1722,7 @@ impl Engine {
             governor_kv_config.page_size_bytes,
         );
         let governor = Arc::new({
-            let _span = nxrt_ort::prof_span!("engine.resource_governor");
+            let _span = nxrt_decode::prof_span!("engine.resource_governor");
             EngineResourceGovernor::new_with_shared_cpu_derived_weights(
                 config.limits.clone(),
                 config.allow_runtime_override,
@@ -2194,10 +1792,10 @@ impl Engine {
         let native_kv_pages = BOOKKEEPING_POOL_PAGES;
         populate_scheduler_bytes_per_token(&mut scheduler_config, governor_kv_config)?;
         let connector = {
-            let _span = nxrt_ort::prof_span!("engine.connector_bridge");
+            let _span = nxrt_decode::prof_span!("engine.connector_bridge");
             build_connector_bridge(&config.kv_connector, &model_directory, kv_model.as_ref())?
         };
-        let startup_trace = nxrt_ort::profile::tracing_enabled()
+        let startup_trace = nxrt_decode::profile::tracing_enabled()
             .then(crate::runtime_trace::context)
             .flatten();
         let resolved_native_proposer =
@@ -2245,7 +1843,7 @@ impl Engine {
             .windowed_cuda_image_max_peak_kv_bytes
             .is_some();
         let (native_session, prefill_session, pipeline) = {
-            let _span = nxrt_ort::prof_span!("engine.native_session_load");
+            let _span = nxrt_decode::prof_span!("engine.native_session_load");
             let decoder_source = shared_decoder_source.unwrap_or_else(|| prepared.native_source());
             let options = crate::native_decode::NativeDecodeLoadOptions {
                 onnx_load_limits: &config.onnx_load_limits,
@@ -2909,34 +2507,19 @@ impl Engine {
             fim_config,
             num_speculative_tokens: config.num_speculative_tokens.max(1),
             speculative_mode,
-            #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+            #[cfg(any(test, feature = "test-output-staging"))]
             native_stream_test_gate: config.__test_hooks.native_stream_test_gate.clone(),
             #[cfg(feature = "workflow-test-support")]
             workflow_selection_test_gate: config.__test_hooks.workflow_selection_test_gate.clone(),
             last_speculative_stats: SpeculativeStats::default(),
             connector,
-            _shared_memory_plan: None,
-            #[cfg(feature = "native-backend")]
             external_kv_request: None,
             _prepared_model: None,
             _environment: None,
         }))
     }
-
-    #[cfg(not(feature = "native-backend"))]
-    fn from_native_model_directory(
-        _model_directory: ModelDirectory,
-        _config: EngineConfig,
-        _metadata_hints: MetadataHints,
-        _metadata: InferenceMetadata,
-    ) -> anyhow::Result<Box<Self>> {
-        anyhow::bail!(
-            "native decoder backend requires building nxrt-engine with the 'native-backend' feature"
-        )
-    }
 }
 
-#[cfg(feature = "native-backend")]
 #[inline(never)]
 fn build_sidecar_proposer_pool(
     config: &EngineConfig,
@@ -3024,7 +2607,6 @@ fn build_sidecar_proposer_pool(
 /// head and tail 64 KiB) so replacing weights in place at the same filesystem
 /// path never collides with stale SSD checkpoints. Uses a heap-allocated 64 KiB
 /// read buffer to keep `Engine::from_native_model_directory`'s stack frame small.
-#[cfg(feature = "native-backend")]
 #[inline(never)]
 fn compute_model_artifact_fingerprint(model_path: &Path, vocab_size: u64) -> Vec<u8> {
     use sha2::Digest as _;
@@ -3080,7 +2662,6 @@ fn compute_model_artifact_fingerprint(model_path: &Path, vocab_size: u64) -> Vec
 /// decoders (no state pairs) are left untouched and keep their existing load
 /// path. The result is installed as a *derived* ABI rather than written into
 /// the deprecated serialized block, so it stays one representation.
-#[cfg(feature = "native-backend")]
 pub(super) fn maybe_fill_hybrid_io_from_graph(
     metadata: &mut InferenceMetadata,
     model_path: &Path,
@@ -3106,11 +2687,10 @@ pub(super) fn maybe_fill_hybrid_io_from_graph(
 /// `None` unless the package resolves an ABI that names no hidden output *and*
 /// the model directory declares an MTP sidecar that names one, so every other
 /// model keeps exactly the ABI it resolved.
-#[cfg(feature = "native-backend")]
 fn mtp_seeded_decoder_io(metadata: &InferenceMetadata) -> Option<nxrt_metadata::DecoderAbi> {
     let io = metadata.decoder_io()?;
     let speculative = metadata.speculative.as_ref()?;
-    let nxrt_metadata::SpeculativeProposalExecution::Mtp { target_hidden, .. } =
+    let nxrt_metadata::SpeculativeProposalExecution::RecurrentHead { target_hidden, .. } =
         &speculative.proposal_execution
     else {
         return None;
@@ -3124,7 +2704,6 @@ fn mtp_seeded_decoder_io(metadata: &InferenceMetadata) -> Option<nxrt_metadata::
 /// and a sidecar must not redirect the target's own contract -- and when the
 /// sidecar names nothing, which would otherwise install an empty port name that
 /// reads as "declared" everywhere downstream.
-#[cfg(feature = "native-backend")]
 fn decoder_io_seeded_with(
     io: &nxrt_metadata::DecoderAbi,
     target_hidden_output: &str,
@@ -3143,7 +2722,7 @@ fn decoder_io_seeded_with(
 fn package_selection_from_session_options(
     session_options: &SessionOptions,
     variant: Option<&str>,
-) -> nxrt_ort::ModelPackageSelection {
+) -> onnx_model_package::SelectionRequest {
     let execution_provider = session_options.execution_providers.first().map(|provider| {
         match provider.selection.name.as_str() {
             "cpu" => "CPUExecutionProvider".to_string(),
@@ -3155,7 +2734,7 @@ fn package_selection_from_session_options(
             name => format!("{name}ExecutionProvider"),
         }
     });
-    nxrt_ort::ModelPackageSelection {
+    onnx_model_package::SelectionRequest {
         variant: variant.map(str::to_owned),
         execution_provider,
         ..Default::default()
@@ -3172,7 +2751,7 @@ struct MetadataResolution {
 pub(super) fn load_inference_metadata(
     model_directory: &ModelDirectory,
 ) -> anyhow::Result<InferenceMetadata> {
-    let _span = nxrt_ort::prof_span!("engine.metadata_load");
+    let _span = nxrt_decode::prof_span!("engine.metadata_load");
     if let Some(metadata_path) = &model_directory.metadata_path {
         return nxrt_metadata::load_metadata(metadata_path)
             .map_err(|e| anyhow::anyhow!("Failed to load metadata: {e}"));
@@ -3190,7 +2769,6 @@ pub(super) fn load_inference_metadata(
 /// either would produce base-model output rather than the package semantics.
 /// The extension identity/version comes from the owning typed declaration, not
 /// from a second capability list.
-#[cfg(feature = "native-backend")]
 fn admit_native_adapter_discovery(
     metadata: &InferenceMetadata,
     device: &crate::native_decode::NativeDecodeDevice,
@@ -3281,7 +2859,7 @@ fn resolve_metadata_and_decode_path(
     let sliding_window = crate::decode::sliding_window_from_metadata(&metadata)?;
     let sink_tokens = crate::decode::sink_tokens_from_metadata(&metadata);
     let decode_path = {
-        let _span = nxrt_ort::prof_span!("engine.detect_decode_path");
+        let _span = nxrt_decode::prof_span!("engine.detect_decode_path");
         detect_model_decode_path(
             metadata.decoder_io(),
             sliding_window,
@@ -3387,7 +2965,7 @@ fn build_governor_and_scheduler(
         _ => governor_kv_config(kv_model, config)?,
     };
     let governor = Arc::new({
-        let _span = nxrt_ort::prof_span!("engine.resource_governor");
+        let _span = nxrt_decode::prof_span!("engine.resource_governor");
         EngineResourceGovernor::new_with_authority(
             config.limits.clone(),
             config.allow_runtime_override,
@@ -3401,33 +2979,6 @@ fn build_governor_and_scheduler(
     });
     let scheduler = build_worker_scheduler(config, kv_model, decode_path, &governor)?;
     Ok((governor, scheduler))
-}
-
-fn build_worker_governor(
-    config: &EngineConfig,
-    kv_model: Option<&KvModelInfo>,
-    decode_path: &ModelDecodePath,
-    memory_authority: EngineMemoryGovernor,
-    process_memory_manager: nxrt_memory_governor::ProcessMemoryManager,
-    #[cfg(feature = "native-backend")] host_sources: super::fixed_weights::NativeHostSources,
-) -> anyhow::Result<EngineResourceGovernor> {
-    let governor_kv_config = match (kv_model, decode_path) {
-        (None, ModelDecodePath::StaticCache { .. } | ModelDecodePath::Generic) => {
-            governor_no_paged_kv_config(config)?
-        }
-        _ => governor_kv_config(kv_model, config)?,
-    };
-    EngineResourceGovernor::new_worker_with_shared_memory(
-        config.limits.clone(),
-        config.allow_runtime_override,
-        governor_kv_config,
-        None,
-        memory_authority,
-        process_memory_manager,
-        #[cfg(feature = "native-backend")]
-        host_sources,
-    )
-    .map_err(|error| anyhow::anyhow!("Failed to initialize worker Resource Governor: {error}"))
 }
 
 fn build_worker_scheduler(
@@ -3497,7 +3048,6 @@ pub(crate) fn session_device_domain(
     }
 }
 
-#[cfg(feature = "native-backend")]
 fn native_device_domain(
     device: &crate::native_decode::NativeDecodeDevice,
 ) -> DeviceCompatibilityDomain {
@@ -3526,7 +3076,6 @@ fn native_device_domain(
     }
 }
 
-#[cfg(feature = "native-backend")]
 fn imported_native_device_domain(
     device: &crate::native_decode::NativeDecodeDevice,
 ) -> DeviceCompatibilityDomain {
@@ -3552,7 +3101,6 @@ fn required_bytes_per_token_from_kv_config(
     })
 }
 
-#[cfg(feature = "native-backend")]
 fn populate_scheduler_bytes_per_token(
     scheduler: &mut nxrt_scheduler::SchedulerConfig,
     kv_config: ModelKvConfig,
@@ -3730,7 +3278,6 @@ fn device_weight_package_bytes(
     Ok(nxrt_model_io::model_weight_bytes(model_path, limits)?)
 }
 
-#[cfg(feature = "native-backend")]
 fn native_kv_reservation_max_context(
     native_capacity: Option<(usize, String)>,
     metadata_max_len: Option<usize>,
@@ -3748,7 +3295,6 @@ fn native_kv_reservation_max_context(
 /// residency lease after session load. Leaving one KV page unreserved prevents
 /// the governor from taking the "reservation does not fit; drop it" warning path
 /// that hid #712 while preserving the later ledger-enforced admission point.
-#[cfg(any(feature = "native-backend", test))]
 fn device_weight_reservation_for(
     package_bytes: u64,
     offload_budget: Option<u64>,
@@ -4154,7 +3700,7 @@ fn allocate_kv_cache(
             kv_model.tensor_config.dtype,
             &kv_model.layer_configs,
         );
-        let mut span = nxrt_ort::prof_span!("engine.kv_cache_alloc");
+        let mut span = nxrt_decode::prof_span!("engine.kv_cache_alloc");
         span.set_arg("page_size", kv_model.tensor_config.page_size as u64);
         span.set_arg("num_gpu_pages", num_pages as u64);
         span.set_arg("kv_budget_bytes", budget.kv_bytes);
@@ -4182,7 +3728,7 @@ fn allocate_kv_cache(
             )
         })
     } else {
-        let mut span = nxrt_ort::prof_span!("engine.kv_cache_alloc");
+        let mut span = nxrt_decode::prof_span!("engine.kv_cache_alloc");
         span.set_arg("page_size", config.page_size as u64);
         span.set_arg("num_gpu_pages", BOOKKEEPING_POOL_PAGES as u64);
         Ok(PagedKvCache::new(config.page_size, BOOKKEEPING_POOL_PAGES))
@@ -4221,7 +3767,7 @@ fn load_mtp_model(
         validate_resolved_mtp_config(&mtp_config)?;
         if mtp_config.cache_scope() == MtpCacheScope::AcceptedPrefix
             || mtp_config.kernel_state_lifetime
-                == nxrt_metadata::MtpKernelStateLifetime::AcceptedPrefix
+                == nxrt_metadata::ProposalKernelStateLifetime::AcceptedPrefix
         {
             anyhow::bail!(
                 "MTP kv_mode accepted_prefix remains gated: this Engine backend has not admitted the complete target-history, KV/cursor, cancellation, correction-input replay and portable participant; preserve the declared contract and select a profile with complete validated alignment support"
@@ -4294,7 +3840,6 @@ fn load_mtp_model(
                 })
             },
             F32WeightAllocator::standalone(),
-            #[cfg(feature = "native-backend")]
             None,
         )?)
     } else {
@@ -4314,20 +3859,18 @@ fn build_mtp_model_from_resolved(
     draft_projection: Option<crate::speculative::DraftProjection>,
     target_initializers: impl FnOnce() -> anyhow::Result<Arc<nxrt_loader::WeightStore>>,
     weight_allocator: F32WeightAllocator,
-    #[cfg(feature = "native-backend")] native_target: Option<
-        &crate::native_decode::NativeDecodeSession,
-    >,
+    native_target: Option<&crate::native_decode::NativeDecodeSession>,
 ) -> anyhow::Result<MtpModel> {
     if (mtp_config.cache_scope() == MtpCacheScope::AcceptedPrefix
         || mtp_config.kernel_state_lifetime
-            == nxrt_metadata::MtpKernelStateLifetime::AcceptedPrefix)
+            == nxrt_metadata::ProposalKernelStateLifetime::AcceptedPrefix)
         && matches!(&head_session, MtpHeadModel::Ort(_))
     {
         anyhow::bail!(
             "Reference MTP kv_mode accepted_prefix remains gated: this backend has not admitted the complete target-history, KV/cursor, cancellation, correction-input replay and portable participant; preserve the declared contract and select a profile with complete validated alignment support"
         );
     }
-    let decode_options = nxrt_ort::MtpDecodeOptions {
+    let decode_options = nxrt_mobius::proposal::mtp::MtpDecodeOptions {
         kv_mode: mtp_config.public_config.kv_mode,
         batch_size: 1,
         hc_mult: mtp_config.hc_mult,
@@ -4399,13 +3942,11 @@ fn build_mtp_model_from_resolved(
             "MTP embedding_weights and lm_head_weights must both use files or both use target initializers"
         ),
     };
-    #[cfg(feature = "native-backend")]
     let native_portable_binding=match &head_session {
         MtpHeadModel::Native(head)=>head.portable_artifact_identity().map(|identity|crate::speculative::mtp_execution_identity(&embedder,&lm_head,&mtp_config,identity)).transpose()
             .context("fix complete Native MTP graph/projection/port/cell initialization identity from its actual immutable loaded owners")?,
         MtpHeadModel::Ort(_)=>None,
     };
-    #[cfg(feature = "native-backend")]
     let native_owner = MtpModel::prepare_native_owner(
         &head_session,
         &mtp_config,
@@ -4414,9 +3955,7 @@ fn build_mtp_model_from_resolved(
         native_target,
     )?;
     Ok(MtpModel {
-        #[cfg(feature = "native-backend")]
         native_portable_binding,
-        #[cfg(feature = "native-backend")]
         native_owner,
         config: mtp_config.public_config.clone(),
         runtime_config: mtp_config.clone(),
@@ -4431,7 +3970,6 @@ fn build_mtp_model_from_resolved(
 
 /// Resolve an enabled declared head on the selected Native executor, without
 /// creating an ORT environment or reference session.
-#[cfg(feature = "native-backend")]
 struct NativeMtpPackage<'a> {
     onnx_load_limits: &'a nxrt_loader::OnnxLoadLimits,
     target_initializers: Arc<nxrt_loader::WeightStore>,
@@ -4443,7 +3981,6 @@ struct NativeMtpPackage<'a> {
     target: &'a crate::native_decode::NativeDecodeSession,
 }
 
-#[cfg(feature = "native-backend")]
 fn resolve_native_mtp_proposer_config(
     metadata: &InferenceMetadata,
     directory: &ModelDirectory,
@@ -4464,7 +4001,7 @@ fn resolve_native_mtp_proposer_config(
     let contract = metadata.speculative.as_ref().filter(|contract| {
         matches!(
             contract.proposal_execution,
-            nxrt_metadata::SpeculativeProposalExecution::Mtp { .. }
+            nxrt_metadata::SpeculativeProposalExecution::RecurrentHead { .. }
         )
     });
     if contract.is_none() {
@@ -4485,7 +4022,6 @@ fn resolve_native_mtp_proposer_config(
     Ok(Some(resolved))
 }
 
-#[cfg(feature = "native-backend")]
 fn load_native_mtp_proposer(
     package: NativeMtpPackage<'_>,
     device: &crate::native_decode::NativeDecodeDevice,
@@ -4568,7 +4104,6 @@ fn load_native_mtp_proposer(
 /// ONNX graph for the native MTP path — the analogue of [`load_mtp_model`]'s
 /// ORT-`Session` validation, but reading only the declared hidden port from the
 /// graph so the 17GB target is never loaded into ORT just to be inspected.
-#[cfg(feature = "native-backend")]
 fn validate_native_mtp_hidden_output(
     model_path: &Path,
     mtp_config: &ResolvedMtpConfig,
@@ -4683,9 +4218,10 @@ fn load_eagle3_model(
             )
             .map_err(|error| anyhow::anyhow!("Failed to load EAGLE-3 head: {error}"))?,
         );
-        let head_signature = Eagle3DecodeSession::detect(head_session.as_ref())
-            .map_err(|error| anyhow::anyhow!("Failed to inspect EAGLE-3 head: {error}"))?
-            .context("configured EAGLE-3 head model does not expose EAGLE-3 head I/O")?;
+        let head_signature =
+            nxrt_mobius::proposal::eagle3::Eagle3HeadSignature::detect(head_session.as_ref())
+                .map_err(|error| anyhow::anyhow!("Failed to inspect EAGLE-3 head: {error}"))?
+                .context("configured EAGLE-3 head model does not expose EAGLE-3 head I/O")?;
         if head_signature.hidden_size != eagle_config.hidden_size {
             anyhow::bail!(
                 "EAGLE-3 head hidden size {} does not match configured target hidden size {}",
@@ -4948,7 +4484,7 @@ pipeline:
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod mtp_seed_tests {
     use super::*;
 
@@ -5053,14 +4589,12 @@ mod decode_core_coverage_tests {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     mod hosted_pcm_source {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/build_streaming_pcm.rs"
         ));
     }
-    #[cfg(feature = "native-backend")]
     fn hosted_pcm_config() -> EngineConfig {
         EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
@@ -5068,7 +4602,6 @@ mod decode_core_coverage_tests {
             ..Default::default()
         }
     }
-    #[cfg(feature = "native-backend")]
     fn hosted_pcm_request() -> crate::GenerateRequest {
         let mut request = crate::GenerateRequest::new(crate::GeneratePrompt::TokenIds(vec![0]));
         request.options.max_new_tokens = 2;
@@ -5077,7 +4610,6 @@ mod decode_core_coverage_tests {
         request.options.temperature = 0.;
         request
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn original_hosted_decoder_keeps_composite_and_loaded_weights_for_structured_execution()
     -> anyhow::Result<()> {
@@ -5178,7 +4710,6 @@ mod decode_core_coverage_tests {
         );
         Ok(())
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn original_hosted_source_preserves_interpreted_route_outside_serving_loop_coverage()
     -> anyhow::Result<()> {
@@ -5200,13 +4731,12 @@ mod decode_core_coverage_tests {
                 root.path(),
                 &hosted_pcm_config(),
                 &SessionOptions::default(),
-                &nxrt_ort::ModelPackageSelection::default()
+                &onnx_model_package::SelectionRequest::default()
             )?
             .is_none()
         );
         Ok(())
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn original_hosted_source_rejects_invalid_decoder_io_and_does_not_choose_two_decoders()
     -> anyhow::Result<()> {
@@ -5227,7 +4757,7 @@ mod decode_core_coverage_tests {
                 root.path(),
                 &hosted_pcm_config(),
                 &SessionOptions::default(),
-                &nxrt_ort::ModelPackageSelection::default()
+                &onnx_model_package::SelectionRequest::default()
             )?
             .is_none()
         );
@@ -5239,7 +4769,7 @@ mod decode_core_coverage_tests {
             root.path(),
             &hosted_pcm_config(),
             &SessionOptions::default(),
-            &nxrt_ort::ModelPackageSelection::default(),
+            &onnx_model_package::SelectionRequest::default(),
         ) {
             Err(error) => error,
             Ok(_) => anyhow::bail!("invalid original decoder roles were admitted"),
@@ -5254,7 +4784,7 @@ mod decode_core_coverage_tests {
                 root.path(),
                 &hosted_pcm_config(),
                 &SessionOptions::default(),
-                &nxrt_ort::ModelPackageSelection::default()
+                &onnx_model_package::SelectionRequest::default()
             )?
             .is_some()
         );
@@ -5714,7 +5244,6 @@ mod pool_sizing_tests {
         );
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_kv_reservation_uses_runtime_capacity_before_metadata() {
         let (max_len, source) = native_kv_reservation_max_context(
@@ -5727,7 +5256,6 @@ mod pool_sizing_tests {
         assert_eq!(source, "ONNX_GENAI_CUDA_KV_MAX_LEN");
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_kv_reservation_falls_back_to_metadata() {
         let (max_len, source) = native_kv_reservation_max_context(None, Some(131_072))
@@ -5737,7 +5265,6 @@ mod pool_sizing_tests {
         assert_eq!(source, "model.max_sequence_length");
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_kv_reservation_ignores_unbounded_runtime_capacity_without_metadata() {
         assert_eq!(
@@ -5746,7 +5273,6 @@ mod pool_sizing_tests {
         );
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_kv_reservation_uses_metadata_after_unbounded_runtime_capacity() {
         let (max_len, source) = native_kv_reservation_max_context(
@@ -5995,7 +5521,6 @@ mod pool_sizing_tests {
     }
 
     #[test]
-    #[cfg(feature = "native-backend")]
     fn native_state_only_scheduler_does_not_require_kv_geometry() {
         let mut scheduler = nxrt_scheduler::SchedulerConfig::default();
         let kv_config =
@@ -6009,7 +5534,7 @@ mod pool_sizing_tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 #[test]
 fn scoped_plugin_source_domain_is_host_and_unscoped_domain_is_accelerator() {
     let mut device = crate::NativeDecodeDevice::Plugin {

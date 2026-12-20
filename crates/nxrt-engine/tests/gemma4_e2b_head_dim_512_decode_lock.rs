@@ -47,7 +47,7 @@
 //! ```bash
 //! GEMMA4_E2B_512_DIR=/home/justinchu/gemma4-e2b-it-text-cuda \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
-//!   --features native-backend,cuda --test gemma4_e2b_head_dim_512_decode_lock \
+//!   --features native-cuda --test gemma4_e2b_head_dim_512_decode_lock \
 //!   -- --ignored --test-threads=1 --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

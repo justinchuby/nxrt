@@ -151,7 +151,7 @@ mod end_token_policy_tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod literal_rollback_tests {
     use super::*;
     mod fixture {
@@ -285,7 +285,7 @@ mod literal_rollback_tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod native_owner_pressure_tests {
     use super::*;
     fn engine(fixture: &str) -> anyhow::Result<Engine> {
@@ -706,7 +706,7 @@ mod native_owner_pressure_tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod channel_delivery_stager_tests {
     use super::*;
     fn text(

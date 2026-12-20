@@ -450,7 +450,7 @@ impl<'a> BatchedSharedBufferDecodeSession<'a> {
             None
         };
 
-        let bind_span = crate::prof_span!("ort.bind_inputs");
+        let bind_span = nxrt_decode::prof_span!("ort.bind_inputs");
         self.binding.clear()?;
         for input in self.session.inputs() {
             if input.name == self.token_input {
@@ -517,7 +517,7 @@ impl<'a> BatchedSharedBufferDecodeSession<'a> {
         drop(bind_span);
 
         {
-            let _run_span = crate::prof_span!("ort.session_run");
+            let _run_span = nxrt_decode::prof_span!("ort.session_run");
             // Batched shared-buffer decode feeds a per-step-varying attention-mask
             // width (`total_sequence_length` grows as rows advance), so the graph
             // shape is not stable and cannot be CUDA-graph captured. When the
@@ -538,7 +538,7 @@ impl<'a> BatchedSharedBufferDecodeSession<'a> {
             })?;
         }
 
-        let _extract_span = crate::prof_span!("ort.extract_outputs");
+        let _extract_span = nxrt_decode::prof_span!("ort.extract_outputs");
         let outputs = self
             .binding
             .output_values_or_borrowed(&borrowed_outputs)
@@ -582,32 +582,36 @@ impl<'a> BatchedDecodeSession<'a> for BatchedSharedBufferDecodeSession<'a> {
     fn max_len(&self) -> usize {
         BatchedSharedBufferDecodeSession::max_len(self)
     }
-    fn row_len(&self, row: usize) -> Result<usize> {
-        BatchedSharedBufferDecodeSession::row_len(self, row)
+    fn row_len(&self, row: usize) -> nxrt_model_io::Result<usize> {
+        BatchedSharedBufferDecodeSession::row_len(self, row).map_err(super::batch_error)
     }
     fn active_rows(&self) -> Vec<usize> {
         BatchedSharedBufferDecodeSession::active_rows(self)
     }
-    fn deactivate_row(&mut self, row: usize) -> Result<()> {
-        BatchedSharedBufferDecodeSession::deactivate_row(self, row)
+    fn deactivate_row(&mut self, row: usize) -> nxrt_model_io::Result<()> {
+        BatchedSharedBufferDecodeSession::deactivate_row(self, row).map_err(super::batch_error)
     }
-    fn assign_row(&mut self, row: usize) -> Result<()> {
-        BatchedSharedBufferDecodeSession::assign_row(self, row)
+    fn assign_row(&mut self, row: usize) -> nxrt_model_io::Result<()> {
+        BatchedSharedBufferDecodeSession::assign_row(self, row).map_err(super::batch_error)
     }
-    fn snapshot_row(&mut self, row: usize) -> Result<crate::decode::BatchedRowSnapshot> {
-        Ok(crate::decode::BatchedRowSnapshot::new(
+    fn snapshot_row(
+        &mut self,
+        row: usize,
+    ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchedRowSnapshot> {
+        Ok(nxrt_decode::batch::BatchedRowSnapshot::new(
             row,
-            self.row_len(row)?,
-            self.is_active(row)?,
+            self.row_len(row).map_err(super::batch_error)?,
+            self.is_active(row).map_err(super::batch_error)?,
         ))
     }
     fn restore_row(
         &mut self,
         row: usize,
-        snapshot: &crate::decode::BatchedRowSnapshot,
-    ) -> Result<()> {
+        snapshot: &nxrt_decode::batch::BatchedRowSnapshot,
+    ) -> nxrt_model_io::Result<()> {
         snapshot.validate_row(row)?;
-        self.rewind_row(row, snapshot.logical_len())?;
+        self.rewind_row(row, snapshot.logical_len())
+            .map_err(super::batch_error)?;
         self.active[row] = snapshot.active();
         Ok(())
     }
@@ -616,22 +620,24 @@ impl<'a> BatchedDecodeSession<'a> for BatchedSharedBufferDecodeSession<'a> {
         next_token_ids: &[i64],
         position_ids: &[i64],
         advance_rows: &[bool],
-    ) -> Result<crate::decode::BatchStepLogits> {
+    ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchStepLogits> {
         BatchedSharedBufferDecodeSession::step_select(
             self,
             next_token_ids,
             position_ids,
             advance_rows,
         )
-        .map(crate::decode::BatchStepLogits::Ort)
+        .map(nxrt_decode::batch::BatchStepLogits::HostTensor)
+        .map_err(super::batch_error)
     }
     fn step_active(
         &mut self,
         next_token_ids: &[i64],
         position_ids: &[i64],
-    ) -> Result<crate::decode::BatchStepLogits> {
+    ) -> nxrt_model_io::Result<nxrt_decode::batch::BatchStepLogits> {
         BatchedSharedBufferDecodeSession::step_active(self, next_token_ids, position_ids)
-            .map(crate::decode::BatchStepLogits::Ort)
+            .map(nxrt_decode::batch::BatchStepLogits::HostTensor)
+            .map_err(super::batch_error)
     }
 }
 

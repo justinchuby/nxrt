@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_zero_count_rewind_does_not_touch_materialized_state() {
     let mut tokens = (0..10).collect::<Vec<_>>();
@@ -19,7 +18,6 @@ fn native_zero_count_rewind_does_not_touch_materialized_state() {
     assert!(!physical_called);
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_logical_tail_can_shrink_without_rewinding_materialized_state() {
     let mut tokens = (0..10).collect::<Vec<_>>();
@@ -38,7 +36,6 @@ fn native_logical_tail_can_shrink_without_rewinding_materialized_state() {
     assert!(!physical_called);
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_failed_physical_rewind_is_retryable_without_logical_drift() {
     let mut tokens = (0..10).collect::<Vec<_>>();
@@ -71,18 +68,9 @@ fn native_failed_physical_rewind_is_retryable_without_logical_drift() {
     assert_eq!(tokens, (0..7).collect::<Vec<_>>());
 }
 
-#[cfg(feature = "native-backend")]
 use crate::ProcessorChain;
 use std::path::Path;
-#[cfg(feature = "native-backend")]
 use std::path::PathBuf;
-
-#[test]
-fn ort_and_native_generation_use_scheduler_admission() {
-    assert!(generate_uses_scheduler(EngineDecodeBackend::Ort));
-    assert!(generate_uses_scheduler(EngineDecodeBackend::Native));
-    assert!(generate_uses_scheduler(EngineDecodeBackend::Auto));
-}
 
 fn assert_decoder_cancellation_preserves_session(
     make_engine: impl Fn() -> anyhow::Result<Engine>,
@@ -98,7 +86,6 @@ fn assert_decoder_cancellation_preserves_session(
     request.options.stop_on_eos = false;
     engine.generate_in_session(session, request.clone())?;
     let baseline = engine.session_token_count(session)?;
-    #[cfg(feature = "native-backend")]
     let native_baseline = engine.native_sessions.get(&session).map(|state| {
         (
             state.tokens.clone(),
@@ -157,7 +144,6 @@ fn assert_decoder_cancellation_preserves_session(
         "aborted tokens must never reach the transport"
     );
     assert_eq!(engine.session_token_count(session)?, baseline);
-    #[cfg(feature = "native-backend")]
     assert_eq!(
         engine.native_sessions.get(&session).map(|state| (
             state.tokens.clone(),
@@ -198,7 +184,6 @@ fn request_cancellation_stops_ort_decoder_and_restores_session() -> anyhow::Resu
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn request_cancellation_stops_native_decoder_and_restores_session() -> anyhow::Result<()> {
     for cancel_before_commit in [false, true] {
@@ -210,7 +195,6 @@ fn request_cancellation_stops_native_decoder_and_restores_session() -> anyhow::R
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_fim_rejects_unknown_public_additional_stop_tokens() -> anyhow::Result<()> {
     let engine = tiny_native_cold_engine()?;
@@ -243,7 +227,6 @@ fn native_fim_rejects_unknown_public_additional_stop_tokens() -> anyhow::Result<
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 fn tiny_native_cold_engine() -> anyhow::Result<Engine> {
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
@@ -257,10 +240,7 @@ fn tiny_native_cold_engine() -> anyhow::Result<Engine> {
     )
 }
 
-#[cfg(all(
-    feature = "native-backend",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn resident_named_turn_uses_commit_and_abort_boundary() -> anyhow::Result<()> {
     for growing in [false, true] {
@@ -270,10 +250,7 @@ fn resident_named_turn_uses_commit_and_abort_boundary() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(all(
-    feature = "native-backend",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_resident_named_turn(growing: bool) -> anyhow::Result<()> {
     let mut engine = tiny_native_cold_engine()?;
     let (_directory, decoder) =
@@ -282,10 +259,7 @@ fn check_resident_named_turn(growing: bool) -> anyhow::Result<()> {
     exercise_resident_named_turn(&mut engine, growing)
 }
 
-#[cfg(all(
-    feature = "native-backend",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 #[ignore = "requires NVIDIA CUDA device 0 and a trusted CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
@@ -348,10 +322,7 @@ fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(all(
-    feature = "native-backend",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn exercise_resident_named_turn(engine: &mut Engine, growing: bool) -> anyhow::Result<()> {
     use crate::pipeline::{GenerationBoundary, GenerationControl, StreamingGenerationControl};
 
@@ -452,7 +423,6 @@ fn exercise_resident_named_turn(engine: &mut Engine, growing: bool) -> anyhow::R
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn cpu_hybrid_exact_checkpoint_restores_aborted_admitted_turn() -> anyhow::Result<()> {
     use crate::native_decode::{NativeDecodeSession, state_coupled_hybrid_decoder};
@@ -507,7 +477,6 @@ fn cpu_hybrid_exact_checkpoint_restores_aborted_admitted_turn() -> anyhow::Resul
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn indentation_stops_commit_real_native_and_reference_decoder_prefixes() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
@@ -611,7 +580,6 @@ fn indentation_stops_commit_real_native_and_reference_decoder_prefixes() -> anyh
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn prediction_time_limit_commits_real_decoder_output_and_preserves_retry_state()
 -> anyhow::Result<()> {
@@ -733,7 +701,6 @@ fn prediction_time_limit_commits_real_decoder_output_and_preserves_retry_state()
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn prediction_time_limit_stop_observers_trim_unpublished_speculative_kv_before_commit()
 -> anyhow::Result<()> {
@@ -799,7 +766,6 @@ fn prediction_time_limit_stop_observers_trim_unpublished_speculative_kv_before_c
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 fn content_dependent_kv_fixture(source: &str) -> anyhow::Result<String> {
     use nxrt_loader::proto::onnx::{AttributeProto, attribute_proto::AttributeType};
     let mut model = onnx_std::textproto::from_textproto(source)?.to_proto()?;
@@ -842,7 +808,6 @@ fn content_dependent_kv_fixture(source: &str) -> anyhow::Result<String> {
     )?)
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_content_dependent_kv_fixture_ignores_text_format_whitespace() -> anyhow::Result<()> {
     let source =
@@ -858,7 +823,6 @@ fn native_content_dependent_kv_fixture_ignores_text_format_whitespace() -> anyho
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_cancelled_prompt_replacement_restores_exact_kv_contents() -> anyhow::Result<()> {
     use crate::pipeline::{GenerationBoundary, GenerationCancelled, GenerationControl};
@@ -992,7 +956,6 @@ fn native_cancelled_prompt_replacement_restores_exact_kv_contents() -> anyhow::R
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 fn compressed_native_engine(directory: &Path, prefix_reusable: bool) -> anyhow::Result<Engine> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny-deepseek-v4-csa");
     for name in ["inference_metadata.yaml", "model.onnx.textproto"] {
@@ -1037,7 +1000,6 @@ fn compressed_native_engine(directory: &Path, prefix_reusable: bool) -> anyhow::
     )
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_compressed_prompt_replacement_cancellation_restores_complete_state() -> anyhow::Result<()>
 {
@@ -1114,7 +1076,6 @@ fn native_compressed_prompt_replacement_cancellation_restores_complete_state() -
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_inplace_prompt_replacement_restores_complete_snapshot() -> anyhow::Result<()> {
     let fixture =
@@ -1199,7 +1160,6 @@ fn native_inplace_prompt_replacement_restores_complete_snapshot() -> anyhow::Res
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 fn tiny_native_cold_request(speculative: bool) -> GenerateRequest {
     let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![0]));
     request.options.max_new_tokens = 3;
@@ -1215,7 +1175,6 @@ fn tiny_native_cold_request(speculative: bool) -> GenerateRequest {
     request
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn prompt_progress_failure_does_not_publish_a_provisional_semantic_snapshot() -> anyhow::Result<()>
 {
@@ -1276,7 +1235,6 @@ fn prompt_progress_failure_does_not_publish_a_provisional_semantic_snapshot() ->
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn prompt_progress_distinguishes_new_semantic_prefill_from_reused_snapshot() -> anyhow::Result<()> {
     use crate::pipeline::GenerationControl;
@@ -1344,7 +1302,6 @@ fn prompt_progress_distinguishes_new_semantic_prefill_from_reused_snapshot() -> 
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_semantic_prefix_rejects_foreign_state_and_requires_exact_boundary() -> anyhow::Result<()>
 {
@@ -1405,7 +1362,6 @@ fn native_semantic_prefix_rejects_foreign_state_and_requires_exact_boundary() ->
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn prompt_progress_observes_real_forwards_and_precedes_committed_output() -> anyhow::Result<()> {
     use crate::pipeline::{GenerationBoundary, GenerationControl};
@@ -1479,7 +1435,6 @@ fn prompt_progress_observes_real_forwards_and_precedes_committed_output() -> any
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn prompt_progress_observer_failures_abort_without_publishing_tokens_or_history()
 -> anyhow::Result<()> {
@@ -1541,7 +1496,6 @@ fn prompt_progress_observer_failures_abort_without_publishing_tokens_or_history(
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn generation_timings_survive_commit_only_native_and_ort_publication() -> anyhow::Result<()> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
@@ -1586,7 +1540,6 @@ fn generation_timings_survive_commit_only_native_and_ort_publication() -> anyhow
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn generation_cache_reports_materialized_retention_after_cold_and_warm_turns() -> anyhow::Result<()>
 {
@@ -1618,7 +1571,6 @@ fn generation_cache_reports_materialized_retention_after_cold_and_warm_turns() -
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn request_cancellation_stops_cold_native_and_prompt_lookup_without_publication()
 -> anyhow::Result<()> {
@@ -1668,7 +1620,6 @@ fn request_cancellation_stops_cold_native_and_prompt_lookup_without_publication(
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 fn native_speculative_per_position_fixture(directory: &Path) -> anyhow::Result<Engine> {
     use nxrt_loader::proto::onnx::{self, AttributeProto, NodeProto, TensorProto};
     let source =
@@ -1755,7 +1706,6 @@ fn native_speculative_per_position_fixture(directory: &Path) -> anyhow::Result<E
     )
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_speculative_reporting_supports_sequential_last_only_rows_and_rejects_false_batch_proof()
 -> anyhow::Result<()> {
@@ -1813,7 +1763,6 @@ fn native_speculative_reporting_supports_sequential_last_only_rows_and_rejects_f
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_speculative_reporting_preserves_multi_token_counts_and_commit_only_delivery()
 -> anyhow::Result<()> {
@@ -1901,7 +1850,6 @@ fn native_speculative_reporting_preserves_multi_token_counts_and_commit_only_del
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_speculative_reporting_failures_and_phase_cancellation_abort_without_output()
 -> anyhow::Result<()> {
@@ -2000,7 +1948,6 @@ fn native_speculative_reporting_failures_and_phase_cancellation_abort_without_ou
 /// The callback the server passes here emits `DriverEvent::Token`
 /// immediately. Both routes must therefore retain all callback payloads
 /// until their native turn has committed.
-#[cfg(feature = "native-backend")]
 #[test]
 fn cold_native_and_prompt_lookup_flush_staged_tokens_once_in_order() -> anyhow::Result<()> {
     for (route, speculative) in [("cold native", false), ("native prompt lookup", true)] {
@@ -2029,7 +1976,6 @@ fn cold_native_and_prompt_lookup_flush_staged_tokens_once_in_order() -> anyhow::
 /// A one-token staging limit injects an error only after the first native
 /// token has been selected and buffered. It exercises the same public cold
 /// route the server calls, whose callback directly publishes token events.
-#[cfg(feature = "native-backend")]
 #[test]
 fn cold_native_and_prompt_lookup_abort_after_staging_without_publishing_tokens()
 -> anyhow::Result<()> {
@@ -2089,7 +2035,6 @@ fn cold_native_and_prompt_lookup_abort_after_staging_without_publishing_tokens()
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_poison_is_generation_scoped_and_siblings_keep_dispatching() -> anyhow::Result<()> {
     let mut engine = tiny_native_cold_engine()?;
@@ -2178,7 +2123,6 @@ fn native_poison_is_generation_scoped_and_siblings_keep_dispatching() -> anyhow:
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn failed_active_turn_poisons_only_its_logical_generation() -> anyhow::Result<()> {
     let mut engine = tiny_native_cold_engine()?;
@@ -2243,7 +2187,6 @@ fn failed_active_turn_poisons_only_its_logical_generation() -> anyhow::Result<()
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_reset_and_close_publish_only_after_physical_retirement() -> anyhow::Result<()> {
     let mut engine = tiny_native_cold_engine()?;
@@ -2384,7 +2327,6 @@ fn generation_cache_prioritized_result_captures_committed_session_state() -> any
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn prompt_only_progress_reports_actual_work_without_observer_time_or_generated_tokens()
 -> anyhow::Result<()> {
@@ -2444,7 +2386,6 @@ fn prompt_only_progress_reports_actual_work_without_observer_time_or_generated_t
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn prompt_only_progress_observer_error_or_cancel_never_publishes_provisional_cache()
 -> anyhow::Result<()> {
@@ -2747,7 +2688,6 @@ fn cancelled_prompt_only_prefill_restores_ort_and_does_not_publish_prefix() -> a
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 fn native_prefill_content_engine(directory: &Path, reusable: bool) -> anyhow::Result<Engine> {
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
@@ -2781,7 +2721,6 @@ fn native_prefill_content_engine(directory: &Path, reusable: bool) -> anyhow::Re
         },
     )
 }
-#[cfg(feature = "native-backend")]
 #[test]
 fn prompt_only_prefill_native_cache_reuses_real_kv_and_recomputes_changed_suffixes()
 -> anyhow::Result<()> {
@@ -2840,7 +2779,6 @@ fn prompt_only_prefill_native_cache_reuses_real_kv_and_recomputes_changed_suffix
     }
     Ok(())
 }
-#[cfg(feature = "native-backend")]
 #[test]
 fn prompt_only_prefill_native_cache_honors_policy_and_does_not_reset_a_full_hit()
 -> anyhow::Result<()> {
@@ -2900,7 +2838,6 @@ fn prompt_only_prefill_native_cache_honors_policy_and_does_not_reset_a_full_hit(
     );
     Ok(())
 }
-#[cfg(feature = "native-backend")]
 #[test]
 fn prompt_only_prefill_retains_exact_native_prompt_and_cancellation_is_atomic() -> anyhow::Result<()>
 {
@@ -3074,7 +3011,6 @@ fn aborted_turn_restores_tier_journal_and_preserves_sibling_session() -> anyhow:
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn speculative_workspace_rows_follow_the_exact_runtime_plan() {
     let chain = ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
@@ -3115,7 +3051,7 @@ fn speculative_workspace_rows_follow_the_exact_runtime_plan() {
         lm_head_weights: PathBuf::from("lm_head.bin"),
         vocab_size: 1,
         hidden_size: 1,
-        kv_mode: nxrt_ort::MtpDraftKvMode::GrowCache,
+        kv_mode: nxrt_metadata::ProposalCacheMode::GrowCache,
         num_speculative_tokens: 3,
     }));
     let mtp = native_speculation_plan(&options, &chain).unwrap();
@@ -3135,7 +3071,6 @@ fn speculative_workspace_rows_follow_the_exact_runtime_plan() {
 /// This literal was written out three times across these tests before it
 /// was a helper; every field but the budget was identical in all three, and
 /// a fixture that is copied is a fixture that drifts.
-#[cfg(feature = "native-backend")]
 fn interpreted_engine_with_byte_budget(budget_bytes: u64) -> anyhow::Result<Engine> {
     interpreted_engine_inner(
         budget_bytes,
@@ -3150,7 +3085,6 @@ fn interpreted_engine_with_byte_budget(budget_bytes: u64) -> anyhow::Result<Engi
 /// as a separate constructor rather than a flag on every call site: the
 /// stateless fixture is the right one everywhere a session is not opened,
 /// and the two differ in exactly one declared property.
-#[cfg(feature = "native-backend")]
 fn interpreted_session_engine_with_byte_budget(budget_bytes: u64) -> anyhow::Result<Engine> {
     interpreted_engine_inner(
         budget_bytes,
@@ -3160,7 +3094,6 @@ fn interpreted_session_engine_with_byte_budget(budget_bytes: u64) -> anyhow::Res
 
 /// An engine whose package carries its conversation as a prompt prefix,
 /// which is the only shape whose turns cost more than the request states.
-#[cfg(feature = "native-backend")]
 fn interpreted_conversation_engine_with_byte_budget(budget_bytes: u64) -> anyhow::Result<Engine> {
     interpreted_engine_inner(
         budget_bytes,
@@ -3168,7 +3101,6 @@ fn interpreted_conversation_engine_with_byte_budget(budget_bytes: u64) -> anyhow
     )
 }
 
-#[cfg(feature = "native-backend")]
 fn interpreted_engine_inner(
     budget_bytes: u64,
     shape: crate::pipeline::generation::TestSessionShape,
@@ -3190,7 +3122,7 @@ fn interpreted_engine_inner(
     )?;
     let mut engine = Engine {
         context_limit: None,
-        #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+        #[cfg(any(test, feature = "test-output-staging"))]
         native_stream_test_gate: None,
         #[cfg(feature = "workflow-test-support")]
         workflow_selection_test_gate: None,
@@ -3224,7 +3156,6 @@ fn interpreted_engine_inner(
         session: None,
         native_session: None,
         resident_decoder_state: Default::default(),
-        #[cfg(feature = "native-backend")]
         native_adapters: None,
         weight_placement: None,
         memory_strategy_plan: MemoryStrategyPlan::unknown(0, None, "test engine fixture"),
@@ -3239,12 +3170,10 @@ fn interpreted_engine_inner(
         tiered_prefix_model_hint: Vec::new(),
         draft: None,
         ort_mtp: None,
-        #[cfg(feature = "native-backend")]
         native_proposer: None,
         proposer_pool: Arc::new(std::sync::Mutex::new(
             crate::speculative::pool::ProposerPool::new(),
         )),
-        #[cfg(feature = "native-backend")]
         sidecar_load_context: None,
         eagle3: None,
         tokenizer: Some(Arc::new(tokenizer)),
@@ -3253,8 +3182,6 @@ fn interpreted_engine_inner(
         speculative_mode: SpeculativeMode::None,
         last_speculative_stats: SpeculativeStats::default(),
         connector: ConnectorBridge::null(),
-        _shared_memory_plan: None,
-        #[cfg(feature = "native-backend")]
         external_kv_request: None,
         _prepared_model: None,
         _environment: None,
@@ -3273,7 +3200,6 @@ fn interpreted_engine_inner(
     Ok(engine)
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_generate_rejects_over_kv_byte_budget_before_backend_run() -> anyhow::Result<()> {
     let mut engine = interpreted_engine_with_byte_budget(10)?;
@@ -3314,7 +3240,6 @@ fn native_generate_rejects_over_kv_byte_budget_before_backend_run() -> anyhow::R
 /// It is also the only unit test of the refusal itself. #1892 added the
 /// gate; how it was discovered to be load-bearing is that it silently broke
 /// a test written for something else, which is a slower way to find out.
-#[cfg(feature = "native-backend")]
 #[test]
 fn create_session_refuses_a_package_that_declares_no_conversation() -> anyhow::Result<()> {
     let mut engine = interpreted_engine_with_byte_budget(10)?;
@@ -3339,7 +3264,6 @@ fn create_session_refuses_a_package_that_declares_no_conversation() -> anyhow::R
 /// path a server session-continuation route uses), and must be admitted
 /// through the identical scheduler mechanism rather than skip it because
 /// the request already names a session.
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_generate_in_workflow_session_rejects_over_kv_byte_budget() -> anyhow::Result<()> {
     let mut engine = interpreted_session_engine_with_byte_budget(10)?;
@@ -3400,7 +3324,6 @@ fn native_generate_in_workflow_session_rejects_over_kv_byte_budget() -> anyhow::
 /// blamed on the path rather than on the prefix. Holding the path fixed is
 /// what makes the carried conversation the sole explanation for the
 /// difference between them.
-#[cfg(feature = "native-backend")]
 #[test]
 fn a_continuing_turn_is_admitted_for_the_conversation_it_carries() -> anyhow::Result<()> {
     // 10 B/token, so this budget holds 3 tokens. A turn stating 1 prompt
@@ -3504,7 +3427,6 @@ fn a_continuing_turn_is_admitted_for_the_conversation_it_carries() -> anyhow::Re
 /// Each arm gets its own engine. Sharing one would let the admitted arm's
 /// reservation, which `admit_*` takes and only `complete()` returns, pay
 /// for the other arm's refusal and let this pass with the carry ignored.
-#[cfg(feature = "native-backend")]
 #[test]
 fn a_carried_conversation_is_charged_even_when_the_engine_map_forgot_the_session()
 -> anyhow::Result<()> {
@@ -3587,7 +3509,6 @@ fn a_carried_conversation_is_charged_even_when_the_engine_map_forgot_the_session
 /// That is exactly the case the release has to survive: `complete()` runs
 /// on the error path too, and a request that admits and then fails must not
 /// strand its bytes.
-#[cfg(feature = "native-backend")]
 #[test]
 fn an_admitted_interpreted_request_releases_its_reservation_for_the_next_one() -> anyhow::Result<()>
 {
@@ -3665,7 +3586,6 @@ fn an_admitted_interpreted_request_releases_its_reservation_for_the_next_one() -
 /// The signal is unconditional and precedes the work, so it is the same
 /// line either way -- but an end-to-end version needs a package the
 /// interpreter can finish, and that fixture does not exist yet.
-#[cfg(feature = "native-backend")]
 #[test]
 fn a_tensor_bound_request_signals_admission_exactly_once() -> anyhow::Result<()> {
     // Room for the request: after #1891 a tensor-bound request takes a real
@@ -3729,7 +3649,6 @@ fn a_tensor_bound_request_signals_admission_exactly_once() -> anyhow::Result<()>
 /// is on the other end of it -- for the server driver that callback is a
 /// oneshot that tells a waiting client "you are in", so it must not be sent
 /// by a path that made no such decision.
-#[cfg(feature = "native-backend")]
 #[test]
 fn a_bound_tensor_does_not_exempt_a_request_from_scheduler_admission() -> anyhow::Result<()> {
     // Same shape as `native_generate_rejects_over_kv_byte_budget_before_backend_run`:
@@ -3815,7 +3734,6 @@ fn a_bound_tensor_does_not_exempt_a_request_from_scheduler_admission() -> anyhow
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_backend_batching_capability_reports_single_sequence() -> anyhow::Result<()> {
     let tokenizer_path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3836,7 +3754,7 @@ fn native_backend_batching_capability_reports_single_sequence() -> anyhow::Resul
     // decode_path alone.
     let mut engine = Engine {
         context_limit: None,
-        #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+        #[cfg(any(test, feature = "test-output-staging"))]
         native_stream_test_gate: None,
         #[cfg(feature = "workflow-test-support")]
         workflow_selection_test_gate: None,
@@ -3860,7 +3778,6 @@ fn native_backend_batching_capability_reports_single_sequence() -> anyhow::Resul
         session: None,
         native_session: None,
         resident_decoder_state: Default::default(),
-        #[cfg(feature = "native-backend")]
         native_adapters: None,
         weight_placement: None,
         memory_strategy_plan: MemoryStrategyPlan::unknown(0, None, "test engine fixture"),
@@ -3875,12 +3792,10 @@ fn native_backend_batching_capability_reports_single_sequence() -> anyhow::Resul
         tiered_prefix_model_hint: Vec::new(),
         draft: None,
         ort_mtp: None,
-        #[cfg(feature = "native-backend")]
         native_proposer: None,
         proposer_pool: Arc::new(std::sync::Mutex::new(
             crate::speculative::pool::ProposerPool::new(),
         )),
-        #[cfg(feature = "native-backend")]
         sidecar_load_context: None,
         eagle3: None,
         tokenizer: Some(Arc::new(tokenizer)),
@@ -3889,8 +3804,6 @@ fn native_backend_batching_capability_reports_single_sequence() -> anyhow::Resul
         speculative_mode: SpeculativeMode::None,
         last_speculative_stats: SpeculativeStats::default(),
         connector: ConnectorBridge::null(),
-        _shared_memory_plan: None,
-        #[cfg(feature = "native-backend")]
         external_kv_request: None,
         _prepared_model: None,
         _environment: None,

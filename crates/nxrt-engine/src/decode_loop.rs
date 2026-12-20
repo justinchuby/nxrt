@@ -18,7 +18,6 @@ use nxrt_model_io::Tokenizer;
 #[derive(Clone, Copy)]
 // Only Native constructs prepared prefixes; the shared clock also builds in
 // reference-only ORT configurations.
-#[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
 pub(crate) enum PreparedPrompt {
     Reused {
         tokens: usize,
@@ -39,7 +38,6 @@ impl PreparedPrompt {
             }
         }
     }
-    #[cfg(any(feature = "native-backend", test))]
     pub(crate) fn cached_tokens(self) -> usize {
         match self {
             Self::Reused { tokens } | Self::Exact { tokens } => tokens,
@@ -65,7 +63,6 @@ pub(crate) struct GenerationClock {
     prompt_finished: bool,
 }
 impl GenerationClock {
-    #[cfg(any(feature = "native-backend", test))]
     pub(crate) fn prepare_prompt(&mut self, prefix: PreparedPrompt) {
         self.prepared = Some(prefix);
     }
@@ -287,7 +284,7 @@ pub(crate) trait DecodeLoopBackend {
     /// failure that should latch the fast path off.
     fn next_token_sampled(
         &mut self,
-        _params: &nxrt_ort::DeviceSampleParams,
+        _params: &nxrt_ir::sample_logits::DeviceSampleParams,
     ) -> anyhow::Result<Option<TokenId>> {
         anyhow::bail!("device sampled fast path is not supported by this decode backend")
     }
@@ -300,7 +297,6 @@ pub(crate) trait DecodeLoopBackend {
 /// Active prompt-prefill progress observer threaded into chunked prefill loops
 /// so clients with `return_progress: true` receive live per-chunk SSE updates
 /// and mid-prefill cancellation checks.
-#[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
 pub(crate) struct PrefillProgressScope {
     pub(crate) total: usize,
     pub(crate) cache: usize,
@@ -399,7 +395,7 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
         backend.sampled_fastpath_supported(),
     );
     if matches!(plan, crate::processors::DeviceSamplingPlan::Greedy) {
-        let _span = nxrt_ort::prof_span!("loop.next_logits");
+        let _span = nxrt_decode::prof_span!("loop.next_logits");
         return Ok(ForwardOutcome {
             rate: None,
             processor_preparation: None,
@@ -412,7 +408,7 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
     let mut preview_rng = state.rng.clone();
     let sampled_params =
         matches!(plan, crate::processors::DeviceSamplingPlan::Sampled).then(|| {
-            nxrt_ort::DeviceSampleParams {
+            nxrt_ir::sample_logits::DeviceSampleParams {
                 temperature: options.temperature,
                 top_k: options.top_k,
                 top_p: options.top_p,
@@ -425,7 +421,7 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
         });
     if let Some(params) = sampled_params.as_ref() {
         let result = {
-            let _span = nxrt_ort::prof_span!("loop.next_logits");
+            let _span = nxrt_decode::prof_span!("loop.next_logits");
             backend.next_token_sampled(params)
         };
         // Only a hard error latches the fast path off. `Ok(None)` means it did
@@ -448,7 +444,7 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
         }
     }
     let logits = {
-        let _span = nxrt_ort::prof_span!("loop.next_logits");
+        let _span = nxrt_decode::prof_span!("loop.next_logits");
         backend.next_logits()?
     };
     Ok(ForwardOutcome {
@@ -506,7 +502,7 @@ pub(crate) fn select_and_commit_step<B: DecodeLoopBackend + ?Sized>(
                 chain.defined_token_ids(),
             )?;
             let token_id = {
-                let _span = nxrt_ort::prof_span!("loop.sampling");
+                let _span = nxrt_decode::prof_span!("loop.sampling");
                 // Prepare every Host processor before committing the preview
                 // draw used by a failed/non-applicable device sampling attempt.
                 let mut prepared = match forward.processor_preparation.take() {
@@ -549,10 +545,10 @@ pub(crate) fn select_and_commit_step<B: DecodeLoopBackend + ?Sized>(
         }
     };
     {
-        let _span = nxrt_ort::prof_span!("loop.commit_token");
+        let _span = nxrt_decode::prof_span!("loop.commit_token");
         backend.commit_token(token_id)?;
     }
-    let _commit_span = nxrt_ort::prof_span!("loop.commit_selected");
+    let _commit_span = nxrt_decode::prof_span!("loop.commit_selected");
     let finish = commit_selected_token(
         crate::decode_loop::SelectionObservation::Immediate,
         state,
@@ -578,7 +574,6 @@ pub(crate) type SelectedTokenFinalizer<'a> =
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SelectionObservation {
     Immediate,
-    #[cfg(feature = "native-backend")]
     Deferred,
 }
 
@@ -643,7 +638,7 @@ pub(crate) fn commit_selected_token(
     // text being generated at the time. The text is whatever the loop already
     // decoded — tracing does not run the tokenizer itself, so a traced run
     // decodes exactly as often as an untraced one.
-    let mut commit_span = nxrt_ort::prof_span!("loop.commit_selected_token");
+    let mut commit_span = nxrt_decode::prof_span!("loop.commit_selected_token");
     commit_span.set_arg("token_id", token_id);
     let decode_text = callback.is_some()
         || state.logprobs.is_some()
@@ -664,7 +659,7 @@ pub(crate) fn commit_selected_token(
         None
     };
     let mut token_text = if decode_text {
-        let _span = nxrt_ort::prof_span!("loop.detokenize");
+        let _span = nxrt_decode::prof_span!("loop.detokenize");
         match probability_prefix.as_ref() {
             Some((_, accepted)) => state
                 .text_decoder
@@ -1021,7 +1016,6 @@ pub(crate) fn exceeded_context_limit(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "native-backend")]
     #[test]
     fn managed_probability_partial_admission_retires_candidates_and_preserves_old_owners()
     -> anyhow::Result<()> {
@@ -1429,7 +1423,6 @@ mod tests {
     use crate::processors::build_processor_chain;
     use std::path::Path;
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn model_snapshot_cow_refusal_preserves_working_rng_before_processor_or_sampler_mutation()
     -> anyhow::Result<()> {
@@ -1702,7 +1695,7 @@ mod tests {
 
         fn next_token_sampled(
             &mut self,
-            _params: &nxrt_ort::DeviceSampleParams,
+            _params: &nxrt_ir::sample_logits::DeviceSampleParams,
         ) -> anyhow::Result<Option<TokenId>> {
             self.sampled_attempts += 1;
             match self.sampled_outcome {

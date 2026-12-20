@@ -1,5 +1,4 @@
 //! Real Native GGUF decoder + original mmproj, standard image_url chat parts.
-#![cfg(feature = "native-backend")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},

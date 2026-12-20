@@ -1,6 +1,6 @@
 //! Actual Native CPU / explicit ORT requests. Each server owns an isolated
 //! observation authority; no process-static counter resets or mocked outputs.
-#![cfg(all(feature = "metrics", feature = "native-backend"))]
+#![cfg(feature = "metrics")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
@@ -283,7 +283,7 @@ async fn native_and_explicit_reference_expose_real_counter_types_and_first_token
                 assert!(metric(&after, "tokens_predicted_seconds_total") > 0.0);
                 (2.0, 3.0)
             }
-            EngineDecodeBackend::Auto | _ => {
+            _ => {
                 panic!("this execution oracle requires an explicit Native or ORT backend")
             }
         };

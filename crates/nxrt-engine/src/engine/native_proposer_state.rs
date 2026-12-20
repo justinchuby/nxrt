@@ -58,7 +58,7 @@ impl NativeProposerState {
                 Ok(kernels
                     || model.runtime_config.cache_scope() == crate::MtpCacheScope::AcceptedPrefix
                     || model.runtime_config.kernel_state_lifetime
-                        == nxrt_metadata::MtpKernelStateLifetime::AcceptedPrefix)
+                        == nxrt_metadata::ProposalKernelStateLifetime::AcceptedPrefix)
             }
             Some(NativeProposerModel::Eagle(model)) => {
                 model.has_semantic_execution_state().map(|_| true)

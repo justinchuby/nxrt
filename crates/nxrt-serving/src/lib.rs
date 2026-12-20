@@ -54,7 +54,7 @@ pub mod decision;
 pub mod embeddings;
 pub mod publication;
 pub mod ranking;
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod tests;
 pub mod timings;
 pub use client::{Chat, ChatResponse, ChatStream, Generation, RuntimeBuilder};

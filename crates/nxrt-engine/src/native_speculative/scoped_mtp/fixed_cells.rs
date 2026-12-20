@@ -2,16 +2,16 @@
 use crate::pipeline::WorkflowStateValue;
 use crate::{ProcessorAllocationRole, ProcessorAllocationScope};
 use anyhow::Context;
+use nxrt_decode::recurrent_head::MtpDecodeSession;
 use nxrt_metadata::{ShapeRecurrence, TensorDimension};
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
-use nxrt_ort::MtpDecodeSession;
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
 pub(super) enum CellRole {
     Auxiliary,
-    Conditioning(nxrt_metadata::MtpConditioningInitialization),
+    Conditioning(nxrt_metadata::ProposalConditioningInitialization),
 }
 #[derive(Clone, Copy)]
 pub(super) enum ConditioningPhase {
@@ -210,7 +210,7 @@ impl FixedCells {
             }
             let role = if cell.binding.input == config.mtp_hidden_input {
                 let policy = match &config.proposal_state {
-                    nxrt_metadata::MtpProposalState::AcceptedPrefix {
+                    nxrt_metadata::ProposalState::AcceptedPrefix {
                         conditioning: Some(policy),
                         ..
                     } if policy.state == cell.binding.state => policy,
@@ -523,7 +523,7 @@ impl FixedCells {
                 matches!(
                     spec.role,
                     CellRole::Conditioning(
-                        nxrt_metadata::MtpConditioningInitialization::TargetHiddenOnColdOrReset
+                        nxrt_metadata::ProposalConditioningInitialization::TargetHiddenOnColdOrReset
                     )
                 )
                 .then_some(&**value)
@@ -571,7 +571,7 @@ impl PendingCells {
     pub(super) fn capture_output(
         &mut self,
         name: &str,
-        value: nxrt_ort::MtpTensorView<'_>,
+        value: nxrt_decode::recurrent_head::MtpTensorView<'_>,
     ) -> anyhow::Result<()> {
         let Some(index) = self.schema.specs.iter().position(|s| s.output == name) else {
             return Ok(());

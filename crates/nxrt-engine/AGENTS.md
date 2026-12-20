@@ -3,6 +3,9 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Pass admitted directories and caller limits to nxrt-model-io for workflow inspection. Keep execution resources separate from package data.
+- Engine configuration is explicit. Never reopen a graph or read an environment variable to infer a decoder backend.
+- Every build provides Native CPU execution. Keep accelerator features independent of basic session availability.
 - Core GenAI orchestration: unified turn transactions, decode/prefill loops, sampling, speculative decoding, pipeline execution, and backend selection.
 - Text-level reasoning control resolution against the authored template and tokenizer; surfaces own wire aliases and request defaults.
 - Shared device memory authority and batch limit changes; surfaces select policy without managing device pools.
@@ -10,6 +13,8 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Decode hot-path buffer discipline: release `StepTransient` pooled outputs before acquiring the next step's buffers (checked by `.github/scripts/verify_hotpath_invariants.py`), mutate pooled UMA state in place, and preserve fixed-KV `Arc` exclusivity.
 
 ## Does not own
+- Proposal head port defaults or batch storage contracts. Bind the chosen graph executor to nxrt-decode using the Mobius signature.
+- Shared stage timing storage. Instrument generation directly through `nxrt-decode` independently of the execution backend.
 - Provider-specific fleet files, program sharing rules or backend composition. Client adapters supply placements through the execution interfaces.
 - Source-container parsing or GGUF role identity and header-scan defaults. Consume `nxrt-model-io` source roles; keep mapping admission and model construction in Engine ingress, not execution pipelines.
 - GGUF and PEFT LoRA source configuration, headers, and factor decoding: consume `nxrt-model-io` source facts and normalized factors. Keep target binding, admission, and cache ownership in the engine.

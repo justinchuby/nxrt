@@ -1,5 +1,4 @@
 //! Authored ASR serialization through the real Native workflow, no family detection.
-#![cfg(feature = "native-backend")]
 use nxrt_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GenerateOptions, GeneratePrompt, GenerateRequest,
     NativeDecodeDevice, PipelineGenerateRequest,

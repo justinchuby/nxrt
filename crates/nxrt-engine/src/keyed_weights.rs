@@ -87,7 +87,6 @@ impl GraphWeightFiles {
         })
     }
 
-    #[cfg(feature = "native-backend")]
     pub(crate) fn from_prepared(
         imported: &crate::engine::prepared_import::PreparedImport,
     ) -> Result<Self> {

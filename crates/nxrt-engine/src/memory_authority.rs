@@ -763,7 +763,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn shared_device_keeps_cpu_host_grants_on_separate_books() {
         let device = DeviceMemoryAuthority::new(DeviceCompatibilityDomain::Host, 100);
@@ -880,7 +879,6 @@ mod tests {
         assert_ne!(cuda0.authority_id(), cuda1.authority_id());
         assert_ne!(cuda0.authority_id(), other.authority_id());
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn engine_cpu_workspace_range_uses_existing_host_books_and_leaves_device_untouched() {
         use nxrt_ep_api::ExecutionProvider;

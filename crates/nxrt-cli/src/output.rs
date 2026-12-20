@@ -312,7 +312,7 @@ pub(super) fn load_chat_template(model_dir: &Path, raw: bool) -> Option<ChatTemp
 /// share a process and each thread keeps its own lane, so Perfetto nests the
 /// runtime's per-operator spans inside the engine's step spans on its own.
 pub(super) fn write_merged_trace(path: &Path) -> anyhow::Result<()> {
-    let mut document = nxrt_ort::profile::trace_document();
+    let mut document = nxrt_decode::profile::trace_document();
     let runtime_events = runtime_trace_events();
     if !runtime_events.is_empty()
         && let Some(events) = document
@@ -328,16 +328,11 @@ pub(super) fn write_merged_trace(path: &Path) -> anyhow::Result<()> {
 /// The native runtime's spans as Chrome trace events, or empty when the native
 /// backend is not compiled in.
 fn runtime_trace_events() -> Vec<serde_json::Value> {
-    #[cfg(feature = "native-backend")]
     {
         nxrt_engine::runtime_trace::collected_events()
             .into_iter()
             .filter_map(|event| serde_json::to_value(&event).ok())
             .collect()
-    }
-    #[cfg(not(feature = "native-backend"))]
-    {
-        Vec::new()
     }
 }
 

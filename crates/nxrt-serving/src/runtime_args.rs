@@ -47,21 +47,9 @@ pub fn parse_decode_backend(name: &str) -> Result<EngineDecodeBackend, String> {
         format!(
             "What: {name:?} is not a decode backend. \
              Why: the choices are fixed by the engine, not by the model. \
-             How: use auto, ort, or native."
+             How: use native or ort."
         )
     })
-}
-
-pub fn resolved_backend(
-    backend: EngineDecodeBackend,
-    device: Option<DeviceChoice>,
-) -> EngineDecodeBackend {
-    match (backend, device) {
-        (EngineDecodeBackend::Auto, Some(DeviceChoice::Cpu | DeviceChoice::Cuda(_))) => {
-            EngineDecodeBackend::Native
-        }
-        (backend, _) => backend,
-    }
 }
 
 pub fn preset_config(
@@ -76,10 +64,8 @@ pub fn preset_config(
         ..EngineConfig::default()
     };
     config.gguf_import.hf_config = hf_config;
-    #[cfg(feature = "native-backend")]
     {
         use nxrt_engine::NativeDecodeDevice;
-        config.decode_backend = resolved_backend(backend, device);
         match device {
             None | Some(DeviceChoice::Auto) => {}
             Some(DeviceChoice::Cpu) => config.native_device = Some(NativeDecodeDevice::Cpu),
@@ -88,7 +74,5 @@ pub fn preset_config(
             }
         }
     }
-    #[cfg(not(feature = "native-backend"))]
-    let _ = device;
     Ok(config)
 }

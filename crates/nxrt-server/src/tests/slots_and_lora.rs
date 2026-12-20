@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(feature = "native-backend")]
 mod native_slots_http {
     use super::*;
     async fn call(
@@ -277,7 +276,6 @@ mod native_slots_http {
     }
 }
 
-#[cfg(feature = "native-backend")]
 mod lora_http {
     #[tokio::test]
     async fn automatic_composite_adapter_profile_preserves_defaults_and_refuses_unproved_owners() {

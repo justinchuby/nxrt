@@ -780,12 +780,8 @@ async fn session_fork_endpoint_returns_an_independent_child() {
     let app = test_app_with_config(ServerConfig {
         parallel: nxrt_server::ParallelWorkerCount::ONE,
         engine_config: nxrt_engine::EngineConfig {
-            #[cfg(feature = "native-backend")]
             decode_backend: nxrt_engine::EngineDecodeBackend::Native,
-            #[cfg(feature = "native-backend")]
             native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
-            #[cfg(not(feature = "native-backend"))]
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
             ..Default::default()
         },
         ..Default::default()
@@ -830,12 +826,8 @@ async fn session_fork_endpoint_returns_an_independent_child() {
 async fn session_fork_routes_worker_local_id_collisions_without_leaking_failed_children() {
     let app = test_app_with_config(ServerConfig {
         engine_config: nxrt_engine::EngineConfig {
-            #[cfg(feature = "native-backend")]
             decode_backend: nxrt_engine::EngineDecodeBackend::Native,
-            #[cfg(feature = "native-backend")]
             native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
-            #[cfg(not(feature = "native-backend"))]
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
             ..Default::default()
         },
         parallel: ParallelWorkerCount::new(2).unwrap(),
@@ -1318,7 +1310,6 @@ async fn chat_completions_rejects_malformed_json_schema() {
     }
 }
 
-#[cfg(feature = "native-backend")]
 #[tokio::test]
 async fn native_required_tool_choice_skips_an_impossible_alternative() {
     let package = tempfile::tempdir().unwrap();
@@ -2409,7 +2400,6 @@ fn fixture_tokenizer() -> nxrt_model_io::Tokenizer {
     .unwrap()
 }
 
-#[cfg(feature = "native-backend")]
 #[tokio::test]
 async fn native_http_generation_does_not_load_ort() {
     const CHILD: &str = "NXRT_NATIVE_HTTP_NO_ORT_CHILD";
@@ -2475,7 +2465,6 @@ async fn native_http_generation_does_not_load_ort() {
     assert!(finished, "{stream}");
 }
 
-#[cfg(feature = "native-backend")]
 mod infill_extra_context {
     use super::*;
     const TEMPLATE: &str =
@@ -2832,7 +2821,6 @@ mod infill_extra_context {
     }
 }
 
-#[cfg(feature = "native-backend")]
 async fn native_core_fork_http_app(max_sessions: usize) -> axum::Router {
     let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/tiny-native-random-state");
@@ -2854,7 +2842,6 @@ async fn native_core_fork_http_app(max_sessions: usize) -> axum::Router {
     .unwrap())
 }
 
-#[cfg(feature = "native-backend")]
 async fn native_core_fork_http_live(app: axum::Router) -> Vec<u64> {
     let (status, body) = response_json(
         app.oneshot(
@@ -2876,7 +2863,6 @@ async fn native_core_fork_http_live(app: axum::Router) -> Vec<u64> {
         .collect()
 }
 
-#[cfg(feature = "native-backend")]
 #[tokio::test]
 async fn native_core_fork_http_preserves_actual_seeded_state_after_committed_tokens() {
     let app = native_core_fork_http_app(8).await;
@@ -2957,7 +2943,6 @@ async fn native_core_fork_http_preserves_actual_seeded_state_after_committed_tok
     assert_eq!(native_core_fork_http_live(app).await, vec![0]);
 }
 
-#[cfg(feature = "native-backend")]
 #[tokio::test]
 async fn native_core_fork_http_capacity_never_evicts_source_or_existing_sessions_and_retries() {
     for bound in [1, 2] {
@@ -3053,7 +3038,6 @@ async fn native_core_fork_http_capacity_never_evicts_source_or_existing_sessions
     }
 }
 
-#[cfg(feature = "native-backend")]
 #[tokio::test]
 async fn native_core_fork_http_engine_session_limit_is_retryable_without_source_eviction() {
     let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

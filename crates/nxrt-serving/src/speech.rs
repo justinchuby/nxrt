@@ -334,12 +334,6 @@ pub fn validate_delivery(
             "stream=true requires raw pcm (or Native pcm16); WAV streaming is not supported",
         ));
     }
-    #[cfg(not(feature = "native-backend"))]
-    if request.stream {
-        return Err(InputError::invalid_request(
-            "stream=true speech requires the native-backend feature; use a Native build or stream=false",
-        ));
-    }
     Ok(())
 }
 /// Resolve the workflow output and prepare guidance rows for the admitted speech model.
@@ -437,7 +431,6 @@ fn prepare_speech(
 )]
 pub enum Speech {
     Buffered(nxrt_engine::EncodedAudio),
-    #[cfg(feature = "native-backend")]
     Stream(crate::driver::DriverSpeechStream),
 }
 
@@ -450,7 +443,6 @@ pub async fn synthesize(
     sampling: SpeechSampling,
 ) -> Result<Speech, crate::media_input::TaskError> {
     let (generation, audio_output) = prepare_speech(handle, request, format, sampling)?;
-    #[cfg(feature = "native-backend")]
     if request.stream {
         return handle
             .engine

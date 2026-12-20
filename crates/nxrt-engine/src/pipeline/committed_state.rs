@@ -115,7 +115,6 @@ impl CommittedWorkflowSessionState {
             }),
         })
     }
-    #[cfg(feature = "native-backend")]
     pub(super) fn fund_imported(
         mut fresh: crate::ProcessorExternalAdmission,
         raw: Arc<crate::ProcessorExternalAdmission>,

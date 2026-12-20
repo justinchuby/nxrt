@@ -4,14 +4,12 @@
 
 use super::*;
 
-#[cfg(any(test, feature = "native-backend"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeySequenceLengthsPolicy {
     Canonical,
     UnitBatchScalar,
 }
 
-#[cfg(any(test, feature = "native-backend"))]
 /// Resolve the representation contract independently of an attention op name.
 pub(crate) fn key_sequence_lengths_policy(
     metadata: &InferenceMetadata,

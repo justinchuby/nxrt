@@ -1,19 +1,15 @@
-#[cfg(feature = "native-backend")]
 mod context_limit_errors {
     include!("../tests_context_limit_errors.rs");
 }
 
-#[cfg(feature = "native-backend")]
 mod systemone_sets {
     include!("../tests_systemone_sets.rs");
 }
 
-#[cfg(feature = "native-backend")]
 mod speech_sampling {
     include!("../tests_speech_sampling.rs");
 }
 
-#[cfg(feature = "native-backend")]
 mod speech_multipart {
     include!("../tests_speech_multipart.rs");
 }
@@ -37,7 +33,6 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
 };
-#[cfg(feature = "native-backend")]
 use nxrt_engine::EngineDecodeBackend;
 use nxrt_engine::{Engine, EngineConfig};
 use serde_json::{Value, json};
@@ -993,7 +988,6 @@ mod gbnf_wire {
         run(nxrt_engine::EngineDecodeBackend::Ort).await;
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn gbnf_wire_native_preserves_raw_framing_and_validates_before_sse() {
         run(nxrt_engine::EngineDecodeBackend::Native).await;
@@ -3238,21 +3232,21 @@ async fn status_reports_node_status_contract() {
 }
 
 #[tokio::test]
-async fn status_reports_each_configured_ort_worker() {
+async fn status_reports_each_configured_native_worker() {
     let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
     let state = AppState::load_with_config(
         &model_dir,
         Some("tiny-llm".to_string()),
         ServerConfig {
             engine_config: EngineConfig {
-                decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+                decode_backend: nxrt_engine::EngineDecodeBackend::Native,
                 ..Default::default()
             },
             parallel: ParallelWorkerCount::new(2).unwrap(),
             ..ServerConfig::default()
         },
     )
-    .expect("load fixture with two ORT workers");
+    .expect("load fixture with two Native workers");
 
     let response = app(state)
         .oneshot(
@@ -3280,14 +3274,14 @@ async fn resources_and_metrics_track_worker1_host_release_without_worker0_comman
         Some("tiny-llm".to_string()),
         ServerConfig {
             engine_config: EngineConfig {
-                decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+                decode_backend: nxrt_engine::EngineDecodeBackend::Native,
                 ..Default::default()
             },
             parallel: ParallelWorkerCount::new(2).unwrap(),
             ..ServerConfig::default()
         },
     )
-    .expect("load fixture with two ORT workers");
+    .expect("load fixture with two Native workers");
     let handle = state.registry.resolve("").unwrap().unwrap();
     let worker0_at_ready = handle
         .engine
@@ -3413,12 +3407,8 @@ async fn multiple_workers_still_refuse_a_second_turn_on_one_session() {
         Some("tiny-llm".to_string()),
         ServerConfig {
             engine_config: EngineConfig {
-                #[cfg(feature = "native-backend")]
                 decode_backend: nxrt_engine::EngineDecodeBackend::Native,
-                #[cfg(feature = "native-backend")]
                 native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
-                #[cfg(not(feature = "native-backend"))]
-                decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
                 ..Default::default()
             },
             parallel: ParallelWorkerCount::new(2).unwrap(),
@@ -3465,7 +3455,6 @@ fn multiple_ort_workers_fail_closed_for_composite_workflows() {
     assert!(message.contains("--parallel 1"), "{message}");
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn multiple_native_cpu_workers_have_distinct_physical_slots() {
     let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -3500,13 +3489,10 @@ fn multiple_native_cpu_workers_have_distinct_physical_slots() {
     handle.engine.shutdown();
 }
 
-#[cfg(feature = "native-backend")]
 #[path = "../../../../tests/fixtures/serving_mtp.rs"]
 mod serving_mtp;
-#[cfg(feature = "native-backend")]
 pub(crate) use serving_mtp::*;
 
-#[cfg(feature = "native-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_parallel_shared_host_quota_rolls_back_failed_model_and_same_load_retries() {
     use nxrt_engine::MemoryAuthorityProvider;
@@ -4260,7 +4246,6 @@ async fn explicit_max_batch_above_one_is_refused_on_non_batching_backend() {
         Some("tiny-llm".to_string()),
         ServerConfig {
             parallel: ParallelWorkerCount::ONE,
-            #[cfg(feature = "native-backend")]
             engine_config: EngineConfig {
                 native_decode_batch: Some(1),
                 ..Default::default()
@@ -4724,7 +4709,6 @@ async fn stalled_output_route_does_not_block_another_completion() {
     assert_eq!(fast_result.token_ids.len(), 2);
 }
 
-#[cfg(feature = "native-backend")]
 #[tokio::test]
 async fn native_driver_sessions_generate_through_server_path() {
     let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -8136,12 +8120,9 @@ mod slots_and_lora;
 mod systemone;
 mod transcription_and_metrics;
 
-#[cfg(feature = "native-backend")]
 mod tokenizer_source;
 
-#[cfg(feature = "native-backend")]
 pub(crate) mod prepared_gguf;
 
-#[cfg(feature = "native-backend")]
 #[path = "../tests_bare_gguf_lora_http.rs"]
 mod bare_gguf_lora_http;

@@ -48,14 +48,16 @@ section exceeds the compact unwind table's 16 MiB encoding limit. Tests ran and
 passed; no exception-handling performance claim is made.
 
 
-Strict lint passed for the changed crates and their tests:
+Strict lint passed for the changed crates and their tests. That run explicitly
+enabled `nxrt-engine/native-backend`. Native CPU is now built into the Engine;
+to repeat the check on the current tree, run:
 
 ```text
-cargo clippy --no-deps -p nxrt-ep-cpu -p nxrt-loader -p nxrt-engine --no-default-features --features nxrt-engine/native-backend --lib --tests --offline -- -D warnings
+cargo clippy --no-deps -p nxrt-ep-cpu -p nxrt-loader -p nxrt-engine --no-default-features --lib --tests --offline -- -D warnings
 ```
 
 An initial command without `--no-deps` failed on the maintained regex fork's
 upstream diagnostics. These fork baselines have their own exact-source CI gate
 (`check_maintained_upstream_lints.py`); no dependency source, baseline or lint gate
-was changed. The command above strictly checks the three selected crates.
+was changed. The lint check was limited to the three selected crates.
 Rustfmt and `git diff --check` passed.

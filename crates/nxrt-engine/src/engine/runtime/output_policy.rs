@@ -7,13 +7,11 @@ use super::*;
 /// makes an execution error after any selected token indistinguishable from a
 /// turn that produced no output at all. `flush` consumes the journal, so a
 /// successful turn cannot publish the same token twice through this authority.
-#[cfg(feature = "native-backend")]
 pub(crate) struct CommitOnlyTokenStager {
     limit: usize,
     pub(super) tokens: Vec<crate::config::GenerateToken>,
 }
 
-#[cfg(feature = "native-backend")]
 impl CommitOnlyTokenStager {
     pub(super) fn new(limit: usize) -> Self {
         Self {
@@ -89,20 +87,20 @@ impl CommitOnlyTokenStager {
     }
 }
 
-#[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+#[cfg(any(test, feature = "test-output-staging"))]
 thread_local! {
     pub(super) static TEST_NATIVE_OUTPUT_STAGE_LIMIT: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 type NativeOwnerAdmissionHook = Box<dyn FnOnce(u64) -> anyhow::Result<()>>;
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 thread_local! {
     pub(super) static TEST_NATIVE_OWNER_ADMISSION: std::cell::RefCell<Option<NativeOwnerAdmissionHook>> =
         const { std::cell::RefCell::new(None) };
 }
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 pub(crate) fn with_native_owner_admission_hook<T>(
     hook: impl FnOnce(u64) -> anyhow::Result<()> + 'static,
     operation: impl FnOnce() -> T,
@@ -121,7 +119,6 @@ pub(crate) fn with_native_owner_admission_hook<T>(
     operation()
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) fn native_output_stage_limit(admitted_limit: usize) -> usize {
     #[cfg(any(test, feature = "test-output-staging"))]
     if let Some(limit) = TEST_NATIVE_OUTPUT_STAGE_LIMIT.with(std::cell::Cell::get) {
@@ -130,7 +127,7 @@ pub(crate) fn native_output_stage_limit(admitted_limit: usize) -> usize {
     admitted_limit
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 pub(super) fn with_native_output_stage_limit_for_test<T>(
     limit: usize,
     operation: impl FnOnce() -> T,

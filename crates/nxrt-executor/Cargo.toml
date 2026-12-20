@@ -33,7 +33,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 nxrt-ep-cpu = { workspace = true }
-nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.8" }
+nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.9" }
 nxrt-hostmon = { workspace = true }
 nxrt-ort-testkit = { workspace = true }
 # Workspace integration tests only: Session itself depends on Executor.

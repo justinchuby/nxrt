@@ -45,10 +45,10 @@ gpu-tests = ["bench-tuning", "nxrt-cuda-memory/gpu-tests"]
 [dependencies]
 nxrt-memory-api = { workspace = true }
 nxrt-ir = { workspace = true }
-nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.8", default-features = false }
+nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.9", default-features = false }
 nxrt-ep-ops = { workspace = true, features = ["onnx-passes"] }
 nxrt-virtual-memory = { workspace = true }
-nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.8", default-features = false }
+nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.9", default-features = false }
 nxrt-memory-governor = { workspace = true }
 nxrt-optimizer = { workspace = true }
 nxrt-quantization = { workspace = true }
@@ -61,7 +61,7 @@ arc-swap = { workspace = true }
 # version guard live here, shared with `nxrt-ort` so the two loaders can
 # never drift (issue #1180). Enabling `cuda` enforces that exactly one `cuda-*`
 # feature is selected without needing a separate unused build-dependency.
-nxrt-cuda-version-guard = { path = "../nxrt-cuda-version-guard", version = "=0.1.0-dev.8", features = ["cuda"] }
+nxrt-cuda-version-guard = { path = "../nxrt-cuda-version-guard", version = "=0.1.0-dev.9", features = ["cuda"] }
 
 # cudarc: pure-Rust CUDA bindings (docs/architecture/ORT2.md §15.2). `dynamic-loading` means
 # `cargo build` needs NO CUDA toolkit — the driver and cuBLASLt are dlopen'd at
@@ -83,9 +83,9 @@ nxrt-loader = { workspace = true }
 nxrt-quantization = { workspace = true, features = ["test-conformance"] }
 nxrt-einsum-conformance = { workspace = true }
 nxrt-shape-inference = { workspace = true }
-nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.8", default-features = false }
+nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.9", default-features = false }
 nxrt-memory-governor = { workspace = true }
-nxrt-paged-attention-conformance = { path = "../nxrt-paged-attention-conformance", version = "=0.1.0-dev.8" }
+nxrt-paged-attention-conformance = { path = "../nxrt-paged-attention-conformance", version = "=0.1.0-dev.9" }
 
 [lints]
 workspace = true

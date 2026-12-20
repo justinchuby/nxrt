@@ -59,7 +59,6 @@ pub(crate) fn external_weight_mtp_worker_fixture() -> tempfile::TempDir {
     root
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) fn explicit_native_mtp_worker_config(path: &std::path::Path) -> EngineConfig {
     // Opt into the existing canonical MTP loader without altering the fixture's
     // false distribution-preserving declaration or the production defaults.
@@ -89,7 +88,7 @@ pub(crate) fn explicit_native_mtp_worker_config(path: &std::path::Path) -> Engin
             lm_head_weights: path.join("lm_head.f32"),
             vocab_size: usize::try_from(metadata["model"]["vocab_size"].as_u64().unwrap()).unwrap(),
             hidden_size: usize::try_from(execution["hidden_size"].as_u64().unwrap()).unwrap(),
-            kv_mode: nxrt_ort::MtpDraftKvMode::HiddenThreaded,
+            kv_mode: nxrt_metadata::ProposalCacheMode::HiddenThreaded,
             num_speculative_tokens: EngineConfig::default().num_speculative_tokens,
         }),
         ..Default::default()

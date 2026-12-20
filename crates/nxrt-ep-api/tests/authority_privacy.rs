@@ -258,9 +258,10 @@ fn public_api_contains_no_authority_or_finalization_proof_surface() {
     let provider =
         std::fs::read_to_string(manifest_dir.join("src/provider.rs")).expect("read provider API");
     let lib = std::fs::read_to_string(manifest_dir.join("src/lib.rs")).expect("read EP API root");
-    let session_executor =
-        std::fs::read_to_string(manifest_dir.join("../nxrt-session/src/executor/mod.rs"))
-            .expect("read session executor authority owner");
+    let executor_root = std::fs::read_to_string(manifest_dir.join("../nxrt-executor/src/lib.rs"))
+        .expect("read executor crate root");
+    let artifacts = std::fs::read_to_string(manifest_dir.join("../nxrt-executor/src/artifacts.rs"))
+        .expect("read executor artifact authority owner");
     let session_root = std::fs::read_to_string(manifest_dir.join("../nxrt-session/src/lib.rs"))
         .expect("read session crate root");
     let cuda_root = std::fs::read_to_string(manifest_dir.join("../nxrt-ep-cuda/src/lib.rs"))
@@ -272,6 +273,7 @@ fn public_api_contains_no_authority_or_finalization_proof_surface() {
         &provider,
         &lib,
         &session_root,
+        &executor_root,
         &cuda_root,
     ] {
         assert!(!source.contains("onnx-runtime-session-authority"));
@@ -284,10 +286,13 @@ fn public_api_contains_no_authority_or_finalization_proof_surface() {
     assert!(provider.contains("This constructs data, not authority"));
     assert!(provider.contains("This method supplies data only"));
     assert!(provider.contains("fn inspect_executor_artifacts("));
-    assert!(session_executor.contains("struct ExecutorArtifactConfig"));
-    assert!(!session_executor.contains("pub struct ExecutorArtifactConfig"));
-    assert!(session_executor.contains("fn issue("));
-    assert!(!session_executor.contains("pub fn issue("));
-    assert!(session_root.contains("mod executor;"));
+    assert!(artifacts.contains("struct ExecutorArtifactConfig"));
+    assert!(!artifacts.contains("pub struct ExecutorArtifactConfig"));
+    assert!(artifacts.contains("fn issue("));
+    assert!(!artifacts.contains("pub fn issue("));
+    assert!(executor_root.contains("mod artifacts;"));
+    assert!(!executor_root.contains("pub mod artifacts;"));
+    assert!(session_root.contains("use nxrt_executor::selected as executor;"));
+    assert!(!session_root.contains("pub use nxrt_executor::selected as executor;"));
     assert!(!session_root.contains("pub mod executor;"));
 }

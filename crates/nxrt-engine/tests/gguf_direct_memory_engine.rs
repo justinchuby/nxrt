@@ -1,6 +1,5 @@
 //! Direct raw-GGUF Engine acceptance: actual Native forward, no ONNX/cache export.
 //! Private mapping-identity observations are intentionally not fabricated here.
-#![cfg(feature = "native-backend")]
 use anyhow::Context;
 use nxrt_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest, ModelLoadControl,

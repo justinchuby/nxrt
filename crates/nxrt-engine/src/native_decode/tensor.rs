@@ -367,13 +367,13 @@ pub(crate) const MAX_FAST_SAMPLE_TOP_K: usize = 256;
 ///
 /// Supports greedy, bounded `top_k`, and full-vocab `top_k == 0` (via adaptive
 /// top-256 partial-sort / `min_p` threshold).
-pub(crate) fn supports_fast_sample(_params: &nxrt_ort::DeviceSampleParams) -> bool {
+pub(crate) fn supports_fast_sample(_params: &nxrt_ir::sample_logits::DeviceSampleParams) -> bool {
     true
 }
 
 pub(crate) fn sample_logits_tensor(
     tensor: &Tensor,
-    params: &nxrt_ort::DeviceSampleParams,
+    params: &nxrt_ir::sample_logits::DeviceSampleParams,
 ) -> anyhow::Result<TokenId> {
     if params.greedy
         || params.temperature <= 0.0
@@ -551,7 +551,7 @@ fn topk_min_heap_f32(row: &[f32], k: usize, scale: Option<f32>) -> Vec<(f32, usi
 fn sorted_candidate_survivors(
     candidates: &[(f32, usize)],
     full_exp_sum: Option<f32>,
-    params: &nxrt_ort::DeviceSampleParams,
+    params: &nxrt_ir::sample_logits::DeviceSampleParams,
 ) -> Vec<(TokenId, f32)> {
     if candidates.is_empty() {
         return Vec::new();
@@ -622,7 +622,7 @@ fn draw_from_weights(survivors: &[(TokenId, f32)], rng_value: f32) -> TokenId {
 fn finish_sorted_candidates(
     candidates: &[(f32, usize)],
     full_exp_sum: Option<f32>,
-    params: &nxrt_ort::DeviceSampleParams,
+    params: &nxrt_ir::sample_logits::DeviceSampleParams,
 ) -> TokenId {
     let survivors = sorted_candidate_survivors(candidates, full_exp_sum, params);
     draw_from_weights(&survivors, params.rng_value)
@@ -633,7 +633,7 @@ fn finish_sorted_candidates(
 /// zero-allocation by callers).
 fn filtered_survivors_f32(
     row: &[f32],
-    params: &nxrt_ort::DeviceSampleParams,
+    params: &nxrt_ir::sample_logits::DeviceSampleParams,
 ) -> Option<Vec<(TokenId, f32)>> {
     use std::cmp::Ordering;
     let vocab = row.len();
@@ -761,7 +761,7 @@ pub(crate) enum StochasticVerifyOutcome {
 pub(crate) fn verify_draft_stochastic_f32(
     row: &[f32],
     draft_token: TokenId,
-    params: &nxrt_ort::DeviceSampleParams,
+    params: &nxrt_ir::sample_logits::DeviceSampleParams,
     accept_draw: f32,
     resample_draw: f32,
 ) -> StochasticVerifyOutcome {
@@ -877,7 +877,10 @@ pub(crate) fn verify_draft_stochastic_f32(
 /// Zero-copy sampler over a finite `f32` logits row supporting both
 /// `llama.cpp` default (`temperature_last == true`) and `TemperatureFirst`
 /// orders, with bounded `top_k` or full-vocab `top_k == 0`.
-pub(crate) fn sample_slice_f32(row: &[f32], params: &nxrt_ort::DeviceSampleParams) -> TokenId {
+pub(crate) fn sample_slice_f32(
+    row: &[f32],
+    params: &nxrt_ir::sample_logits::DeviceSampleParams,
+) -> TokenId {
     use std::cmp::Ordering;
     let vocab = row.len();
     if vocab == 0 {
@@ -1066,7 +1069,7 @@ mod sample_logits_tests {
         let tensor = Tensor::from_f32(&[1, 1, vocab], &logits).unwrap();
 
         // 1. Greedy tie-break
-        let greedy_params = nxrt_ort::DeviceSampleParams {
+        let greedy_params = nxrt_ir::sample_logits::DeviceSampleParams {
             temperature: 0.0,
             top_k: 0,
             top_p: 1.0,
@@ -1112,7 +1115,7 @@ mod sample_logits_tests {
                 }));
             }
             for rng_value in [0.0_f32, 0.12, 0.37, 0.68, 0.99] {
-                let params = nxrt_ort::DeviceSampleParams {
+                let params = nxrt_ir::sample_logits::DeviceSampleParams {
                     temperature: 0.7,
                     top_k,
                     top_p,
@@ -1135,7 +1138,7 @@ mod sample_logits_tests {
         // 3. Non-finite rejection
         logits[1_024] = f32::NAN;
         let nan_tensor = Tensor::from_f32(&[1, 1, vocab], &logits).unwrap();
-        let params = nxrt_ort::DeviceSampleParams {
+        let params = nxrt_ir::sample_logits::DeviceSampleParams {
             temperature: 0.7,
             top_k: 40,
             top_p: 0.95,
@@ -1156,7 +1159,7 @@ mod sample_logits_tests {
             (0usize, 1.0_f32, 0.0_f32, false),
             (0usize, 0.9_f32, 0.0_f32, true),
         ] {
-            let params = nxrt_ort::DeviceSampleParams {
+            let params = nxrt_ir::sample_logits::DeviceSampleParams {
                 temperature: 0.8,
                 top_k,
                 top_p,
@@ -1205,7 +1208,7 @@ mod sample_logits_tests {
         // Tiny temperature (`1e-37`) must never overflow to NaN or emit a
         // token that `sample_slice_f32` never selects.
         let extreme_logits = vec![10.0_f32, 40.0, 50.0];
-        let extreme_params = nxrt_ort::DeviceSampleParams {
+        let extreme_params = nxrt_ir::sample_logits::DeviceSampleParams {
             temperature: 1e-37,
             top_k: 2,
             top_p: 1.0,

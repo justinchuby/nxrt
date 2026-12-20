@@ -1,5 +1,4 @@
 //! Public paired Native GGUF path, genuine encoded image and live generation.
-#![cfg(feature = "native-backend")]
 use nxrt_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GenerateOptions, ModelLoadControl,
     NativeDecodeDevice,

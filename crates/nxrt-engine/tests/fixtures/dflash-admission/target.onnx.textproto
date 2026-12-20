@@ -6,6 +6,7 @@ graph {
     op_type: "Gather"
     attribute: [{
       name: "axis"
+      i: 0
       type: INT
     }]
   }, {
@@ -52,6 +53,7 @@ graph {
     op_type: "Concat"
     attribute: [{
       name: "axis"
+      i: 0
       type: INT
     }]
   }, {

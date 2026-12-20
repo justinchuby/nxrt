@@ -12,19 +12,17 @@ categories = ["science", "asynchronous"]
 test-support = ["dep:axum", "dep:tokio-stream"]
 # Test-only provider-return/selection gate; no HTTP or CLI surface.
 workflow-test-support = ["nxrt-engine/workflow-test-support"]
-default = ["native-backend"]
-# Enables native decoder execution for models containing native-only operators.
-native-backend = ["nxrt-engine/native-backend"]
+default = []
 
 [dependencies]
+nxrt-decode = { workspace = true }
 nxrt-model-io = { workspace = true }
 cap-std = "4.0.3"
 nxrt-memory-api = { workspace = true }
-nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false }
+nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.9", default-features = false }
 nxrt-metadata = { workspace = true }
 nxrt-scheduler = { workspace = true }
 onnx-model-package = { workspace = true }
-nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.8", default-features = false }
 nxrt-preprocess = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true, optional = true }
@@ -52,12 +50,12 @@ libc = "0.2"
 tokio-stream.workspace = true
 futures-util = "0.3"
 axum = { workspace = true }
-fancy-regex = { package = "nxrt-fancy-regex", path = "../nxrt-fancy-regex", version = "=0.1.0-dev.8" }
+fancy-regex = { package = "nxrt-fancy-regex", path = "../nxrt-fancy-regex", version = "=0.1.0-dev.9" }
 half = { workspace = true }
 nxrt-loader = { workspace = true }
 upstream-tokenizers = { package = "tokenizers", version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 prost = { workspace = true }
-nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false, features = ["test-output-staging", "workflow-test-support"] }
+nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.9", default-features = false, features = ["test-output-staging", "workflow-test-support"] }
 nxrt-memory-governor = { workspace = true }
 tower = { workspace = true }
 

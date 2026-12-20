@@ -1,5 +1,4 @@
 //! Native CPU end-to-end coverage for canonical compressed-attention state.
-#![cfg(feature = "native-backend")]
 
 use std::path::{Path, PathBuf};
 

@@ -7,7 +7,7 @@
 //! ```bash
 //! QWEN3_0_6B_CUDA_E2E_DIR=/path/to/qwen3-0.6b-int4-cuda-postfix \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
-//!   --features cuda,native-backend --test qwen3_0_6b_native_cuda_e2e \
+//!   --features native-cuda --test qwen3_0_6b_native_cuda_e2e \
 //!   -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

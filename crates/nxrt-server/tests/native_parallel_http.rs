@@ -1,5 +1,4 @@
 //! Actual Native CPU owner overlap and physical slot wire routing.
-#![cfg(feature = "native-backend")]
 use nxrt_server::{AppState, ParallelWorkerCount, ServerConfig, app};
 use serde_json::{Value, json};
 use std::{

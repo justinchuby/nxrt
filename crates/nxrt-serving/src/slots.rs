@@ -2,7 +2,6 @@
 use crate::slot_storage::{SlotFilename, SlotStorage};
 use anyhow::Context;
 use serde_json::Value;
-#[cfg(feature = "native-backend")]
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +17,6 @@ pub struct NativeSlot {
     snapshot: Mutex<SlotSnapshot>,
 }
 impl NativeSlot {
-    #[cfg(feature = "native-backend")]
     pub fn from_engine(engine: &nxrt_engine::Engine) -> Option<Arc<Self>> {
         let state = engine.native_slot_state()?;
         Some(Arc::new(Self {
@@ -44,14 +42,11 @@ impl NativeSlot {
     }
     fn finish(&self, engine: &nxrt_engine::Engine) {
         if let Ok(mut state) = self.snapshot.lock() {
-            #[cfg(feature = "native-backend")]
             if let Some(actual) = engine.native_slot_state() {
                 state.n_past = actual.materialized_tokens;
                 state.n_ctx = actual.max_context;
                 state.state_files = actual.state_files;
             }
-            #[cfg(not(feature = "native-backend"))]
-            let _ = engine;
             state.is_processing = false;
         }
     }
@@ -79,7 +74,6 @@ impl Drop for SlotExecution {
 }
 
 // The shared command schema remains available in reference-only builds.
-#[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
 pub enum SlotOperation {
     Save {
         storage: Arc<SlotStorage>,
@@ -93,7 +87,6 @@ pub enum SlotOperation {
 }
 impl SlotOperation {
     pub fn run(self, engine: &mut nxrt_engine::Engine) -> anyhow::Result<Value> {
-        #[cfg(feature = "native-backend")]
         {
             let start = std::time::Instant::now();
             match self {
@@ -126,11 +119,6 @@ impl SlotOperation {
                 }
                 Self::Erase => Ok(json!({"n_erased":engine.erase_native_slot_state()?})),
             }
-        }
-        #[cfg(not(feature = "native-backend"))]
-        {
-            let _ = (self, engine);
-            anyhow::bail!("slot actions require the Native backend; rebuild with native-backend")
         }
     }
 }

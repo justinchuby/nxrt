@@ -613,13 +613,6 @@ impl OutputStreamFacts<'_> {
 /// A borrowed partition of one authored workflow's output declarations.
 /// Both complementary participants use the same canonical family validator.
 #[derive(Clone, Copy)]
-#[cfg_attr(
-    not(any(feature = "native-backend", test)),
-    expect(
-        dead_code,
-        reason = "Only/Except are constructed by Native quantum participants; reference builds use the same canonical constructor with All"
-    )
-)]
 pub(crate) enum OutputSelection<'a> {
     All,
     Only(&'a str),
@@ -666,7 +659,6 @@ pub(crate) struct OutputPublicationJournal {
 impl OutputPublicationJournal {
     /// Plan for one envelope per generated token before the first forward.
     /// Other authored outputs still grow on demand. Aborts drop the journal.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn prepare_stream_storage(
         &mut self,
         storage: &mut Vec<WorkflowOutputPublication>,
@@ -837,7 +829,6 @@ impl OutputPublicationJournal {
 
     /// Route a disjoint, independently committed output participant through the
     /// same canonical emit validation. Nested routers are deliberately unsupported.
-    #[cfg(any(feature = "native-backend", test))]
     pub(crate) fn attach_partition(&mut self, journal: Self) -> Result<()> {
         self.ensure_open("attach output participant")?;
         journal.ensure_open("attach output participant")?;
@@ -864,7 +855,6 @@ impl OutputPublicationJournal {
         Ok(())
     }
 
-    #[cfg(any(feature = "native-backend", test))]
     pub(crate) fn detach_partition(&mut self) -> Option<Self> {
         self.partition.take().map(|journal| *journal)
     }
@@ -1163,7 +1153,6 @@ impl OutputPublicationJournal {
     /// Prepare the actual publication payloads while the enclosing physical
     /// participant can still roll back. Materializing only the SSA output map
     /// does not update earlier journal-owned device views or retained heads.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn materialize_payloads(
         &mut self,
         mut materialize: impl FnMut(&Value) -> Result<Value>,
@@ -1335,7 +1324,6 @@ impl OutputPublicationJournal {
 
     /// Prepare transport payloads while the physical owner can still roll back.
     /// This does not grant publication authority or consume the journal.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn prepare_append_payloads<T>(
         &self,
         output: &str,
@@ -1362,7 +1350,6 @@ mod tests {
     use crate::pipeline::TurnTransaction;
     use proptest::prelude::*;
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn stream_storage_caps_the_hint_and_never_overwrites_live_envelopes() -> Result<()> {
         let mut workflow = revision_workflow(nxrt_metadata::WorkflowPublicationMode::CommitOnly);

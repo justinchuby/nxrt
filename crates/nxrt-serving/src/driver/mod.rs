@@ -39,7 +39,6 @@ pub use types::{
     SpeculativeControlOp, SubmittedPrefill, WorkerPermit, WorkerPolicyResolution,
     WorkerRuntimeStatus, WorkflowFacts, driver_event_channel,
 };
-#[cfg(feature = "native-backend")]
 pub use types::{DriverSpeechStream, SpeechEvent, WorkflowMigrationError};
 #[allow(unused_imports)]
 #[cfg(feature = "test-support")]
@@ -84,7 +83,6 @@ pub struct EngineDriver {
     pub workflow_facts: WorkflowFacts,
     pub runtime_sampling: bool,
     /// Actual loaded owner fact, not the requested backend or workflow shape.
-    #[cfg(feature = "native-backend")]
     pub has_native_decode_session: bool,
     /// Exact mode resolved by the loaded owner, not inferred from CLI defaults.
     pub speculation: crate::speculation::ResolvedSpeculation,
@@ -127,7 +125,6 @@ struct EngineWorkerReady {
     memory_accounting: Option<EngineMemoryAccounting>,
     workflow_facts: WorkflowFacts,
     runtime_sampling: bool,
-    #[cfg(feature = "native-backend")]
     has_native_decode_session: bool,
     speculation: crate::speculation::ResolvedSpeculation,
     reranking: Option<Arc<nxrt_metadata::task_profiles::RerankingContract>>,
@@ -273,16 +270,12 @@ fn prepare_engine_worker<DropProbe>(
     };
     let resource_snapshot = Arc::new(Mutex::new(Some(engine.resource_snapshot())));
     let runtime_sampling = engine.supports_runtime_sampling();
-    #[cfg(feature = "native-backend")]
     let has_native_decode_session = engine.decode_backend()
         == nxrt_engine::EngineDecodeBackend::Native
         && engine.has_native_decode_session();
     let speculation =
         crate::speculation::ResolvedSpeculation::from_mode(engine.resolved_speculative_mode());
-    #[cfg(feature = "native-backend")]
     let native_slot = crate::slots::NativeSlot::from_engine(&engine);
-    #[cfg(not(feature = "native-backend"))]
-    let native_slot = None;
     let ready = EngineWorkerReady {
         adapters,
         native_slot: native_slot.clone(),
@@ -293,7 +286,6 @@ fn prepare_engine_worker<DropProbe>(
         memory_accounting,
         workflow_facts,
         runtime_sampling,
-        #[cfg(feature = "native-backend")]
         has_native_decode_session,
         speculation,
         reranking,
@@ -357,7 +349,6 @@ impl EngineDriver {
             transcription: None,
             realtime: None,
             runtime_sampling: false,
-            #[cfg(feature = "native-backend")]
             has_native_decode_session: false,
             speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: crate::driver::WorkflowFacts {
@@ -423,9 +414,8 @@ impl EngineDriver {
         )
     }
 
-    /// Start an opt-in pool whose first worker loads the shared immutable ORT
-    /// resources and whose remaining workers construct only worker-local state
-    /// from that factory.
+    /// Start a pool after the primary owner verifies independent execution.
+    /// Each worker builds, runs and drops its Engine on the owning thread.
     pub(crate) fn start_workers<Ready, Build>(
         build_engine: Build,
         worker_policy: crate::ParallelWorkerCount,
@@ -602,11 +592,8 @@ impl EngineDriver {
             .first()
             .expect("at least one worker reported ready");
         for (index, ready) in worker_readies.iter().enumerate().skip(1) {
-            #[cfg(feature = "native-backend")]
             let native_owner_differs =
                 ready.has_native_decode_session != first_ready.has_native_decode_session;
-            #[cfg(not(feature = "native-backend"))]
-            let native_owner_differs = false;
             if native_owner_differs
                 || ready.batching.supported != first_ready.batching.supported
                 || ready.batching.effective_max_batch != first_ready.batching.effective_max_batch
@@ -664,7 +651,6 @@ impl EngineDriver {
                 batching: first_ready.batching,
                 workflow_facts: first_ready.workflow_facts,
                 runtime_sampling: first_ready.runtime_sampling,
-                #[cfg(feature = "native-backend")]
                 has_native_decode_session: first_ready.has_native_decode_session,
                 speculation: first_ready.speculation,
                 reranking: first_ready.reranking,
@@ -708,7 +694,7 @@ impl EngineDriver {
     ///
     /// Idempotent. **Blocking**: callers on an async task must go through
     /// `spawn_blocking`, because this waits for the worker to finish whatever
-    /// it is running. When it returns, the engine's ORT sessions, KV pages, and
+    /// it is running. When it returns, the engine's sessions, KV pages, and
     /// device allocations have been released on the thread that created them,
     /// and later commands report the stopped owner with a reload remedy.
     pub fn request_shutdown(&self) {
@@ -988,7 +974,6 @@ impl EngineDriver {
 
     /// Relocate an idle portable workflow through the existing worker queues.
     /// Once queued, the relocation owns its lease even if the caller disconnects.
-    #[cfg(feature = "native-backend")]
     pub async fn migrate_workflow_session(
         &self,
         registry: crate::session::SessionRegistry,
@@ -1006,7 +991,6 @@ impl EngineDriver {
         .await
     }
 
-    #[cfg(feature = "native-backend")]
     async fn migrate_workflow_session_with_retirement<F>(
         &self,
         registry: crate::session::SessionRegistry,
@@ -1390,7 +1374,6 @@ impl EngineDriver {
             .map_err(|error| GenerateSubmitError::Failed(DriverFailure::from_engine_error(&error)))
     }
 
-    #[cfg(feature = "native-backend")]
     pub async fn stream_speech(
         &self,
         request: GenerateRequest,

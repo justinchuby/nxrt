@@ -3,10 +3,13 @@ use crate::native_decode::NativeDecodeDevice;
 use crate::pipeline::{NativeProposerGraph, NativeProposerGraphLoad};
 use crate::{ProcessorAllocationRole, ProcessorExternalAdmission};
 use anyhow::Context;
+use nxrt_decode::recurrent_head::MtpDecodeSession;
+use nxrt_decode::recurrent_head::MtpStepOutput;
 use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
-use nxrt_ort::{MtpDecodeOptions, MtpDecodeSession, MtpDraftKvMode, MtpStepOutput};
+use nxrt_metadata::ProposalCacheMode;
+use nxrt_mobius::proposal::mtp::MtpDecodeOptions;
 use std::{collections::BTreeMap, sync::Arc};
 const LIMIT: u64 = 8 * 1024 * 1024;
 fn allocation_rows(
@@ -113,7 +116,7 @@ impl Fixture {
         let session = MtpDecodeSession::from_executor(
             head.executor(),
             MtpDecodeOptions {
-                kv_mode: MtpDraftKvMode::GrowCache,
+                kv_mode: ProposalCacheMode::GrowCache,
                 ..Default::default()
             },
         )?;
@@ -451,10 +454,10 @@ fn native_mtp_second_step_pressure_restores_executed_branch_original_carry_and_l
         lm_head_weights: "unused.head".into(),
         vocab_size: 2,
         hidden_size: 7,
-        kv_mode: MtpDraftKvMode::GrowCache,
+        kv_mode: ProposalCacheMode::GrowCache,
         num_speculative_tokens: 3,
     });
-    config.kernel_state_lifetime = nxrt_metadata::MtpKernelStateLifetime::SessionRetained;
+    config.kernel_state_lifetime = nxrt_metadata::ProposalKernelStateLifetime::SessionRetained;
     let mut physical = NativeMtpPhysical::new(inner, head.clone(), &config)?;
     let first = physical.forward_input(0, &[0.25; 7], 0)?;
     f.resources
@@ -564,7 +567,7 @@ output {name:"fixed.out" type {tensor_type {elem_type:1 shape {dim {dim_value:1}
         lm_head_weights: "unused.head".into(),
         vocab_size: 2,
         hidden_size: 7,
-        kv_mode: MtpDraftKvMode::GrowCache,
+        kv_mode: ProposalCacheMode::GrowCache,
         num_speculative_tokens: 3,
     });
     config.recurrent_cells.push(crate::config::ResolvedMtpCell {
@@ -833,7 +836,7 @@ impl nxrt_model_io::interop::ProposerGraphExecution for PanicAfterActualHead {
 }
 
 fn explicit_conditioning_scenario(
-    lifetime: nxrt_metadata::MtpKernelStateLifetime,
+    lifetime: nxrt_metadata::ProposalKernelStateLifetime,
     delta: i64,
 ) -> anyhow::Result<()> {
     use super::super::{
@@ -866,7 +869,7 @@ output {name:"conditioning.next" type {tensor_type {elem_type:1 shape {dim {dim_
             armed: catchup_panic.clone(),
         }),
         MtpDecodeOptions {
-            kv_mode: MtpDraftKvMode::GrowCache,
+            kv_mode: ProposalCacheMode::GrowCache,
             state_output: Some("conditioning.next".into()),
             ..Default::default()
         },
@@ -898,7 +901,7 @@ output {name:"conditioning.next" type {tensor_type {elem_type:1 shape {dim {dim_
         lm_head_weights: "unused.head".into(),
         vocab_size: 2,
         hidden_size: 7,
-        kv_mode: MtpDraftKvMode::GrowCache,
+        kv_mode: ProposalCacheMode::GrowCache,
         num_speculative_tokens: 2,
     });
     let mut owner = NativeScopedMtpProposer::new(inner, head.clone(), &closed)?;
@@ -1083,7 +1086,7 @@ output {name:"conditioning.next" type {tensor_type {elem_type:1 shape {dim {dim_
     let mut reference_session = MtpDecodeSession::from_executor(
         reference.executor(),
         MtpDecodeOptions {
-            kv_mode: MtpDraftKvMode::GrowCache,
+            kv_mode: ProposalCacheMode::GrowCache,
             state_output: Some("conditioning.next".into()),
             ..Default::default()
         },
@@ -1124,9 +1127,9 @@ output {name:"conditioning.next" type {tensor_type {elem_type:1 shape {dim {dim_
     )?);
     let two = reference.capture_execution_state()?;
     let expected_kernel = match lifetime {
-        nxrt_metadata::MtpKernelStateLifetime::ProposalLocal => &reference_initial,
-        nxrt_metadata::MtpKernelStateLifetime::AcceptedPrefix => &one,
-        nxrt_metadata::MtpKernelStateLifetime::SessionRetained => &two,
+        nxrt_metadata::ProposalKernelStateLifetime::ProposalLocal => &reference_initial,
+        nxrt_metadata::ProposalKernelStateLifetime::AcceptedPrefix => &one,
+        nxrt_metadata::ProposalKernelStateLifetime::SessionRetained => &two,
     };
     assert_eq!(
         head.capture_execution_state()?.semantic_contents()?,
@@ -1407,9 +1410,9 @@ output {name:"conditioning.next" type {tensor_type {elem_type:1 shape {dim {dim_
 fn native_mtp_explicit_conditioning_cold_seed_replay_and_real_target_catchup() -> anyhow::Result<()>
 {
     for lifetime in [
-        nxrt_metadata::MtpKernelStateLifetime::ProposalLocal,
-        nxrt_metadata::MtpKernelStateLifetime::AcceptedPrefix,
-        nxrt_metadata::MtpKernelStateLifetime::SessionRetained,
+        nxrt_metadata::ProposalKernelStateLifetime::ProposalLocal,
+        nxrt_metadata::ProposalKernelStateLifetime::AcceptedPrefix,
+        nxrt_metadata::ProposalKernelStateLifetime::SessionRetained,
     ] {
         for delta in [0, 1] {
             explicit_conditioning_scenario(lifetime, delta)?;
@@ -1472,12 +1475,12 @@ fn native_mtp_proposal_second_step_real_pressure_automatically_restores_original
         lm_head_weights: "unused.head".into(),
         vocab_size: 2,
         hidden_size: 7,
-        kv_mode: MtpDraftKvMode::GrowCache,
+        kv_mode: ProposalCacheMode::GrowCache,
         num_speculative_tokens: 3,
     });
     let mut physical = NativeMtpPhysical::new(inner, head.clone(), &closed)?;
     physical.private_scope = crate::MtpCacheScope::AcceptedPrefix;
-    physical.lifetime = nxrt_metadata::MtpKernelStateLifetime::SessionRetained;
+    physical.lifetime = nxrt_metadata::ProposalKernelStateLifetime::SessionRetained;
     // Warm exact-layout CPU working buffers before the ledger baseline. Their
     // original legal idle owners remain included, rather than mistaken for a
     // failed-proposal leak or silently removed from the budget observation.
@@ -1642,7 +1645,7 @@ fn assert_conditioning_portable_roundtrip(
             embedder,
             lm_head,
             hidden_output: "target.hidden".into(),
-            kv_mode: MtpDraftKvMode::GrowCache,
+            kv_mode: ProposalCacheMode::GrowCache,
             num_speculative_tokens: 2,
         })
     }
@@ -1688,7 +1691,7 @@ fn assert_conditioning_portable_roundtrip(
     let session = MtpDecodeSession::from_executor(
         head.executor(),
         MtpDecodeOptions {
-            kv_mode: MtpDraftKvMode::GrowCache,
+            kv_mode: ProposalCacheMode::GrowCache,
             state_output: Some("conditioning.next".into()),
             ..Default::default()
         },
@@ -2045,7 +2048,7 @@ fn native_mtp_loaded_inventory_requires_every_actual_cache_owner_before_admissio
         lm_head_weights: "unused.head".into(),
         vocab_size: 2,
         hidden_size: 7,
-        kv_mode: MtpDraftKvMode::GrowCache,
+        kv_mode: ProposalCacheMode::GrowCache,
         num_speculative_tokens: 2,
     });
     config.require_native_head_contract(&session)?;

@@ -12,7 +12,7 @@
 //!
 //! ```bash
 //! PHI35_MINI_E2E_DIR=~/.foundry/cache/models/Microsoft/Phi-3.5-mini-instruct-generic-cpu-2/v2 \
-//!   cargo test -p nxrt-engine --features cuda,native-backend \
+//!   cargo test -p nxrt-engine --features native-cuda \
 //!   --test phi35_fp16_decode_parity -- --ignored --nocapture
 //! # Select a single config in a fresh process: PARITY_ONE=ort|native_model|native_fp16
 //! ```

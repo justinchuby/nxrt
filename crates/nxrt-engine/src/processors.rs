@@ -1825,7 +1825,6 @@ mod ordered_sampler_tests {
             "implicit mandatory membership is a real processing stage"
         );
         assert!(!sparse.preserves_argmax());
-        #[cfg(feature = "native-backend")]
         assert!(!sparse.supports_raw_greedy_speculation());
         assert_eq!(
             device_sampling_plan(&sparse, &greedy, false, true, true),

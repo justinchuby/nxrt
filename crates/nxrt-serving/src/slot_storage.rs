@@ -1,6 +1,5 @@
 //! Operator-owned capability directory for bounded, atomic slot state files.
 // Reference-only builds retain configuration validation; persistence consumers require Native.
-#![cfg_attr(not(feature = "native-backend"), allow(dead_code))]
 use anyhow::Context;
 use cap_std::fs::{Dir, OpenOptions};
 use std::{

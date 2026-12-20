@@ -1,5 +1,4 @@
 //! Independent image and audio conditioning through real Native chat requests.
-#![cfg(feature = "native-backend")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},

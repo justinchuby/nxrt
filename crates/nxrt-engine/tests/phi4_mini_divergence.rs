@@ -6,7 +6,7 @@
 //!
 //! ```bash
 //! ONNX_GENAI_PHI4_MINI_CUDA_DIR=/path/to/model CUDA_VISIBLE_DEVICES=0 \
-//! cargo test -p nxrt-engine --features cuda,native-backend \
+//! cargo test -p nxrt-engine --features native-cuda \
 //!   --test phi4_mini_divergence -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

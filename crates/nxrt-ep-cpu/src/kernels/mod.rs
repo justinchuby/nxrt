@@ -638,7 +638,8 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("IsInf", "") | ("IsNaN", "") => FLOAT_DTYPES,
         ("EyeLike", "") => nxrt_ir::eye_like::DTYPES,
         ("Det", "") => nxrt_ep_api::det::DTYPES,
-        ("CDist" | "Inverse", "com.microsoft") => &[DataType::Float64],
+        ("CDist", "com.microsoft") => &[DataType::Float64],
+        ("Inverse", "com.microsoft") => &[DataType::Float32, DataType::Float64],
         (
             "linalg_inv" | "linalg_solve_triangular" | "linalg_qr" | "linalg_svd" | "linalg_eigh",
             nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN,

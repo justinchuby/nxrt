@@ -222,6 +222,9 @@ mod mock_kernel_ctx {
         std::ptr::dangling_mut::<ort::OrtStatus>()
     }
 
+    // The mock CreateStatus returns a sentinel and owns no allocation.
+    pub unsafe extern "C" fn mock_release_status(_: ort::OrtStatusPtr) {}
+
     pub unsafe extern "C" fn mock_get_input_count(
         _ctx: *const ort::OrtKernelContext,
         out: *mut usize,
@@ -420,6 +423,7 @@ mod mock_kernel_ctx {
     pub fn mock_ort_api() -> ort::OrtApi {
         ort::OrtApi {
             CreateStatus: Some(mock_create_status),
+            ReleaseStatus: Some(mock_release_status),
             KernelContext_GetInputCount: Some(mock_get_input_count),
             KernelContext_GetInput: Some(mock_get_input),
             KernelContext_GetOutput: Some(mock_get_output),

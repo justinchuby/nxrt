@@ -154,7 +154,7 @@ pub(crate) struct Counter {
 pub(crate) struct RunProfile {
     pub(crate) model: String,
     pub(crate) execution_provider: String,
-    /// Decode backend actually in use (`ort`, `native`, or `auto`'s choice).
+    /// Decode backend actually in use (`native` or `ort`).
     pub(crate) decode_backend: Option<String>,
     pub(crate) phases: Vec<Phase>,
     pub(crate) counters: Vec<Counter>,
@@ -1092,7 +1092,7 @@ impl RunProfile {
             }
         }
 
-        let stages = nxrt_ort::profile::report(self.timings.tokens() as u64);
+        let stages = nxrt_decode::profile::report(self.timings.tokens() as u64);
         if stages.lines().count() > 2 {
             let _ = writeln!(out, "\nper-stage breakdown:");
             let _ = write!(out, "{stages}");

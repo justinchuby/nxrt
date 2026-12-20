@@ -55,7 +55,7 @@ impl NativeEagleExecutor {
             )
         })?;
         let adapter = head.executor();
-        let signature=Eagle3DecodeSession::detect(adapter.as_ref())?.context("Native EAGLE graph omits its required embedding/fused/recycled/logits/hidden port contract; export a complete EAGLE head")?;
+        let signature=nxrt_mobius::proposal::eagle3::Eagle3HeadSignature::detect(adapter.as_ref())?.context("Native EAGLE graph omits its required embedding/fused/recycled/logits/hidden port contract; export a complete EAGLE head")?;
         anyhow::ensure!(
             signature.hidden_size == config.hidden_size,
             "Native EAGLE actual head hidden width {} differs from configured {}; repair the declared embedding/target hidden contract",

@@ -1,7 +1,6 @@
 //! Real Native and explicit ORT reference execution with contextual Regex
 //! decoders. The pinned tokenizer is an independent terminal oracle; model
 //! output is selected by actual graph/logit processing, never a mocked stream.
-#![cfg(feature = "native-backend")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},

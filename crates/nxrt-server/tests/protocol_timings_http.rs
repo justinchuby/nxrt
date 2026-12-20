@@ -1,5 +1,4 @@
 //! b12855 Messages timings from real Native CPU and explicit ORT execution.
-#![cfg(feature = "native-backend")]
 
 use axum::{
     body::{Body, to_bytes},

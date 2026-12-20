@@ -10,7 +10,6 @@ use std::{
 };
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "native-backend")]
     mod paired_hub_http_tests {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -18,7 +17,6 @@ mod tests {
         ));
     }
     use super::*;
-    #[cfg(feature = "native-backend")]
     use crate::model_hub::fixtures::variant_hub;
     use crate::model_hub::fixtures::{Transfer, hub};
     use axum::{
@@ -287,7 +285,6 @@ mod tests {
     fn request() -> Value {
         json!({"model":"owner/package","sidecars":[]})
     }
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn http_package_variant_identity_covers_progress_load_inference_and_independent_deletion()
     {
@@ -1836,23 +1833,20 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod package_workflow_tests {
     use crate::model_hub::{
         HubLimits, HubModel,
         fixtures::{package_hub, unpruned_control},
     };
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn selected_package_workflow_runs_through_the_real_systemone_route() {
         package_workflow(false).await;
     }
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn default_package_shared_workflow_runs_through_the_real_systemone_route() {
         package_workflow(true).await;
     }
-    #[cfg(feature = "native-backend")]
     async fn package_workflow(default_selection: bool) {
         let id = if default_selection {
             "owner/package"

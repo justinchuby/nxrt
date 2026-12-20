@@ -26,7 +26,7 @@
 //! ONNX_GENAI_QWEN15B_CUDA_DIR=/path/to/deployed/model \
 //! ONNX_GENAI_QWEN15B_ACC1_DIR=target/qwen15b-acc1 \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
-//!   --features native-backend,cuda --test qwen2_5_1_5b_divergence \
+//!   --features native-cuda --test qwen2_5_1_5b_divergence \
 //!   -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

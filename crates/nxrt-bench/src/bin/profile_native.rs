@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use nxrt_bench::{fixture_path, synthetic_decoder};
+use nxrt_decode::profile;
 use nxrt_engine::execution_metrics::{
     CudaOffloadSnapshot, cuda_offload_stats, cuda_pinned_hot_set, cuda_weight_paging_key_trace,
     reset_cuda_offload_stats,
@@ -19,11 +20,10 @@ use nxrt_engine::{
     ProcessorChain, SpeculativeMode, SpeculativeStats, parse_resource_limit,
 };
 use nxrt_ep_api::RawDeviceAllocationSiteStats;
-use nxrt_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
 use nxrt_model_io::DataType;
 use nxrt_model_io::Tokenizer;
 use nxrt_model_io::Value;
-use nxrt_ort::{available_execution_providers, profile};
+use nxrt_ort::available_execution_providers;
 use nxrt_session::InferenceSession;
 
 /// Honor `ONNX_GENAI_VRAM_LIMIT` in the profiler, mirroring the server CLI.
@@ -55,7 +55,6 @@ enum ExecutionProvider {
 enum DecodeBackend {
     Native,
     Ort,
-    Auto,
 }
 
 impl DecodeBackend {
@@ -63,7 +62,6 @@ impl DecodeBackend {
         match self {
             Self::Native => "native",
             Self::Ort => "ort",
-            Self::Auto => "auto",
         }
     }
 }
@@ -73,7 +71,6 @@ impl From<DecodeBackend> for EngineDecodeBackend {
         match backend {
             DecodeBackend::Native => Self::Native,
             DecodeBackend::Ort => Self::Ort,
-            DecodeBackend::Auto => Self::Auto,
         }
     }
 }
@@ -137,7 +134,7 @@ struct Args {
     decode_skip: usize,
     #[arg(long, value_enum, default_value_t = ExecutionProvider::Cpu)]
     ep: ExecutionProvider,
-    /// Decoder backend used by the engine timing path. ORT and auto require
+    /// Decoder backend used by the engine timing path. ORT requires
     /// --features bench-native,bench-ort (plus cuda for --ep cuda).
     #[arg(long, value_enum, default_value_t = DecodeBackend::Native)]
     backend: DecodeBackend,
@@ -544,7 +541,7 @@ fn native_session_generate(
             // Matches `decode_loop::select_and_commit_step`'s `loop.sampling`
             // span: the token-selection step, timed apart from the forward
             // pass that produced the logits it selects from.
-            let _span = nxrt_ort::prof_span!("loop.sampling");
+            let _span = nxrt_decode::prof_span!("loop.sampling");
             argmax_lowest_index(&logits)
         };
         token_ids.push(token)?;
@@ -555,7 +552,7 @@ fn native_session_generate(
         logits = {
             // Matches `decode_loop::forward_step`'s `loop.next_logits` span:
             // the forward pass that computes the next step's logits.
-            let _span = nxrt_ort::prof_span!("loop.next_logits");
+            let _span = nxrt_decode::prof_span!("loop.next_logits");
             session
                 .decode(&[token], past)?
                 .pop()
@@ -566,39 +563,6 @@ fn native_session_generate(
         token_ids: token_ids.freeze(),
         logprobs,
     })
-}
-
-/// Explicit I/O contract for [`synthetic_decoder::build_synthetic_decoder`].
-///
-/// Its `input_ids`/`attention_mask`/`position_ids` graph inputs are all
-/// `Int64, [-1, -1]`, so shape/dtype auto-resolution cannot disambiguate which
-/// port is the token stream (`NativeDecodeSession::from_session` reports "3
-/// ports match" and refuses to guess); KV ports have no auto-detection at all
-/// and must always be declared. Mirrors
-/// `crates/nxrt-bench/tests/fused_batch_prefill.rs`'s `synthetic_io()`
-/// for the same graph.
-fn synthetic_decoder_io() -> DecoderAbi {
-    DecoderAbi {
-        sequence_source: Some(SequenceInputKind::TokenIds),
-        kv_ownership: Some(KvOwnership::Owned),
-        token_input: Some("input_ids".into()),
-        attention_mask_input: Some("attention_mask".into()),
-        position_ids_input: Some("position_ids".into()),
-        logits_output: Some("logits".into()),
-        kv_inputs: Some(vec![
-            "past_key_values.0.key".into(),
-            "past_key_values.0.value".into(),
-            "past_key_values.1.key".into(),
-            "past_key_values.1.value".into(),
-        ]),
-        kv_outputs: Some(vec![
-            "present_key_values.0.key".into(),
-            "present_key_values.0.value".into(),
-            "present_key_values.1.key".into(),
-            "present_key_values.1.value".into(),
-        ]),
-        ..DecoderAbi::default()
-    }
 }
 
 /// Log-softmax the full vocabulary and return the selected (greedy) token's
@@ -779,7 +743,7 @@ fn median(values: &mut [f64]) -> f64 {
 
 fn validate_backend(args: &Args) -> Result<()> {
     #[cfg(not(feature = "bench-ort"))]
-    if matches!(args.backend, DecodeBackend::Ort | DecodeBackend::Auto) {
+    if matches!(args.backend, DecodeBackend::Ort) {
         bail!(
             "ORT backend requires building profile_native with \
              `--features bench-native,bench-ort,cuda` for CUDA \
@@ -3120,7 +3084,7 @@ fn run_steady(args: &Args, model_dir: &Path, device: NativeDecodeDevice) -> Resu
     print_backend_label(args.backend);
     println!("profile_native: {}", describe_sampling(args));
     println!("profile_native: {}", describe_speculative(args));
-    if matches!(args.backend, DecodeBackend::Ort | DecodeBackend::Auto) {
+    if matches!(args.backend, DecodeBackend::Ort) {
         configure_ort_provider(args)?;
     }
 
@@ -3161,7 +3125,6 @@ fn run_steady(args: &Args, model_dir: &Path, device: NativeDecodeDevice) -> Resu
             match engine.decode_backend() {
                 EngineDecodeBackend::Native => "native",
                 EngineDecodeBackend::Ort => "ort",
-                EngineDecodeBackend::Auto => "auto",
                 _ => "other",
             }
         );
@@ -3426,7 +3389,7 @@ fn run_pipeline(args: &Args, model_dir: &Path) -> Result<()> {
         args.runs
     );
     print_backend_label(args.backend);
-    if matches!(args.backend, DecodeBackend::Ort | DecodeBackend::Auto) {
+    if matches!(args.backend, DecodeBackend::Ort) {
         configure_ort_provider(args)?;
     }
 
@@ -3759,7 +3722,7 @@ fn main() -> Result<()> {
         }
         let native = InferenceSession::from_graph(synthetic_decoder::build_synthetic_decoder())
             .context("build synthetic native session")?;
-        NativeDecodeSession::from_session_with_io(native, &synthetic_decoder_io())
+        NativeDecodeSession::from_session_with_io(native, &synthetic_decoder::decoder_io())
             .context("wrap synthetic native decoder")?
     } else {
         NativeDecodeSession::load_with_resolved_io(&model, device.clone())
@@ -4046,7 +4009,6 @@ mod tests {
         for (value, expected) in [
             ("native", DecodeBackend::Native),
             ("ort", DecodeBackend::Ort),
-            ("auto", DecodeBackend::Auto),
         ] {
             let args = Args::try_parse_from(["profile_native", "--synthetic", "--backend", value])
                 .unwrap();

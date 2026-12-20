@@ -25,85 +25,23 @@
 //! - `present.0.value`       `f32 [B, KVH, P+T, D]`
 
 #![allow(clippy::arc_with_non_send_sync)]
-// ORT Values are session-owned handles. These Arcs provide shared ownership inside
+// Values may carry executor-owned handles. These Arcs provide shared ownership inside
 // one decode session; they are not used to move Values across threads.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::session_owner::OrtSessionOwner;
-use crate::{
-    DataType, GraphIo, OrtError, ProposerGraphExecution, Result, Session, TensorInfo, Value,
+use nxrt_metadata::ProposalCacheMode;
+use nxrt_mobius::proposal::mtp::MtpDecodeOptions;
+use nxrt_mobius::proposal::{
+    CachePair,
+    mtp::{MtpHeadSignature, detect_mtp_head},
 };
-
-/// Introspected MTP-head graph signature.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MtpHeadSignature {
-    /// Model hidden size `H` (last dim of `inputs_embeds` / `mtp_hidden`).
-    pub hidden_size: usize,
-    /// Number of key/value heads `KVH` in the head's own cache.
-    pub kv_heads: usize,
-    /// Per-head dimension `D` of the head's own cache.
-    pub head_dim: usize,
-    /// Number of KV layers in the head (single-layer for Qwen3.6 MTP).
-    pub layers: usize,
-    /// KV tensor element type.
-    pub dtype: DataType,
-    /// Element type shared by `inputs_embeds`, `hidden_states`, and MTP state.
-    pub activation_dtype: DataType,
-}
-
-/// Strategy for the MTP head's own key/value cache while chaining `k` drafts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MtpDraftKvMode {
-    /// Grow the head's cache across draft steps by rebinding each `present.*`
-    /// output as the next step's `past_key_values.*` input (zero-copy). Correct
-    /// for full-size MTP heads whose attention mask supports `P > 0`.
-    GrowCache,
-    /// Run every draft step with an empty past and a single token, threading
-    /// state solely through the `hidden_states` input. Required by heads whose
-    /// tiny/degenerate mask subgraph only executes for `past_len = 0, seq = 1`
-    /// (the `tiny-qwen35-mtp` fixture, Mobius `da92170`).
-    HiddenThreaded,
-}
-
-/// Options for [`MtpDecodeSession`].
-#[derive(Debug, Clone)]
-pub struct MtpDecodeOptions {
-    /// Draft-cache strategy. Defaults to [`MtpDraftKvMode::HiddenThreaded`],
-    /// which is safe for both the tiny fixture and any head that only needs the
-    /// hidden state threaded forward.
-    pub kv_mode: MtpDraftKvMode,
-    /// Batch size for the head forward. Speculation uses 1.
-    pub batch_size: i64,
-    /// Number of Hyper-Connection lanes in `hidden_states`.
-    pub hc_mult: usize,
-    /// Bind `hidden_states` as rank 4 `[B,S,C,H]` instead of legacy rank 3.
-    pub hidden_state_rank4: bool,
-    /// Exact graph input receiving the previous token embedding.
-    pub embedding_input: String,
-    /// Exact graph input receiving target or recurrent hidden features.
-    pub hidden_input: String,
-    /// Exact sidecar output consumed by the target LM head.
-    pub hidden_output: String,
-    /// Exact recurrent HC-state output. Legacy `hc_mult == 1` heads may omit it.
-    pub state_output: Option<String>,
-}
-
-impl Default for MtpDecodeOptions {
-    fn default() -> Self {
-        Self {
-            kv_mode: MtpDraftKvMode::HiddenThreaded,
-            batch_size: 1,
-            hc_mult: 1,
-            hidden_state_rank4: false,
-            embedding_input: "inputs_embeds".into(),
-            hidden_input: "hidden_states".into(),
-            hidden_output: "mtp_hidden".into(),
-            state_output: None,
-        }
-    }
-}
+#[cfg(test)]
+use nxrt_model_io::GraphIo;
+use nxrt_model_io::{
+    DataType, ModelIoError, Result, TensorInfo, Value, interop::ProposerGraphExecution,
+};
 
 /// Outputs from one MTP sidecar step.
 #[derive(Debug, Clone, PartialEq)]
@@ -112,14 +50,6 @@ pub struct MtpStepOutput {
     pub hidden: Vec<f32>,
     /// Recurrent `[B,S,C,H]` HC state, flattened in row-major order.
     pub state: Vec<f32>,
-}
-
-#[derive(Debug, Clone)]
-struct MtpKvPair {
-    past: String,
-    present: String,
-    input: TensorInfo,
-    seq_axis: usize,
 }
 
 /// Stateful runner for an MTP-head ONNX graph.
@@ -146,7 +76,7 @@ impl MtpTensorView<'_> {
         self.value.dtype()
     }
     pub fn as_raw_bytes(&self) -> Result<&[u8]> {
-        self.value.as_raw_bytes().map_err(Into::into)
+        self.value.as_raw_bytes()
     }
 }
 impl MtpPastSnapshot {
@@ -175,13 +105,13 @@ impl MtpPastSnapshot {
     pub fn payload_bytes(&self) -> Result<u64> {
         self.kv.values().try_fold(0u64, |total, value| {
             let bytes = u64::try_from(value.as_raw_bytes()?.len()).map_err(|_| {
-                OrtError::InvalidArgument(
+                ModelIoError::InvalidArgument(
                     "MTP retained tensor bytes exceed the portable byte range; use a smaller cache"
                         .into(),
                 )
             })?;
             total.checked_add(bytes).ok_or_else(|| {
-                OrtError::InvalidArgument(
+                ModelIoError::InvalidArgument(
                     "MTP retained cache byte count overflows; restore a smaller prefix".into(),
                 )
             })
@@ -192,9 +122,9 @@ impl MtpPastSnapshot {
 pub struct MtpDecodeSession<'a> {
     session: Box<dyn ProposerGraphExecution + 'a>,
     signature: MtpHeadSignature,
-    mode: MtpDraftKvMode,
+    mode: ProposalCacheMode,
     batch_size: i64,
-    kv_pairs: Vec<MtpKvPair>,
+    kv_pairs: Vec<CachePair>,
     current_kv: Arc<HashMap<String, Arc<Value>>>,
     empty_kv: Arc<HashMap<String, Arc<Value>>>,
     origin: Arc<()>,
@@ -210,44 +140,6 @@ pub struct MtpDecodeSession<'a> {
 }
 
 impl<'a> MtpDecodeSession<'a> {
-    /// Detect an MTP-head signature from graph I/O, if present.
-    pub fn detect(session: &impl GraphIo) -> Result<Option<MtpHeadSignature>> {
-        Ok(detect_mtp_head(
-            session,
-            "inputs_embeds",
-            "hidden_states",
-            "mtp_hidden",
-            None,
-            &[],
-        )?
-        .map(|(signature, _, _)| signature))
-    }
-
-    /// Create an MTP decode session from a head graph.
-    pub fn new(session: &'a Session, options: MtpDecodeOptions) -> Result<Self> {
-        Self::new_with_owner(OrtSessionOwner::borrowed(session), options)
-    }
-
-    /// Create an MTP decode session that owns a shared session handle.
-    pub fn new_owned(
-        session: Arc<Session>,
-        options: MtpDecodeOptions,
-    ) -> Result<MtpDecodeSession<'static>> {
-        MtpDecodeSession::new_with_owner(OrtSessionOwner::shared(session), options)
-    }
-
-    fn new_with_owner(
-        session_owner: OrtSessionOwner<'a>,
-        options: MtpDecodeOptions,
-    ) -> Result<Self> {
-        Self::from_executor(
-            Box::new(crate::proposer_graph::OrtProposerGraphExecution::new(
-                session_owner,
-            )?),
-            options,
-        )
-    }
-
     /// Admit a backend executor against the same metadata/KV/state contract.
     pub fn from_executor(
         session: Box<dyn ProposerGraphExecution + 'a>,
@@ -276,13 +168,13 @@ impl<'a> MtpDecodeSession<'a> {
                 || output == &options.hidden_output
                 || options.state_output.as_ref() == Some(output)
             {
-                return Err(OrtError::InvalidArgument(format!(
+                return Err(ModelIoError::InvalidArgument(format!(
                     "MTP separate state binding '{input}' -> '{output}' is missing, duplicated or shadows an invocation/carry port; provide the exact loaded state owner"
                 )));
             }
         }
         if options.hc_mult == 0 {
-            return Err(OrtError::InvalidArgument(
+            return Err(ModelIoError::InvalidArgument(
                 "MTP hc_mult must be greater than zero".into(),
             ));
         }
@@ -293,26 +185,26 @@ impl<'a> MtpDecodeSession<'a> {
             &options.hidden_output,
             options.state_output.as_deref(),
             state_bindings,
-        )?
+        ).map_err(|e| ModelIoError::InvalidArgument(e.to_string()))?
         .ok_or_else(|| {
-            OrtError::InvalidArgument(format!(
+            ModelIoError::InvalidArgument(format!(
                 "MTP graph must declare embedding input '{}', hidden input '{}', and hidden output '{}'; check speculative.proposal_execution port bindings",
                 options.embedding_input, options.hidden_input, options.hidden_output
             ))
         })?;
         if !state_bindings.is_empty() && io.mask_input.is_some() {
-            return Err(OrtError::InvalidArgument(
+            return Err(ModelIoError::InvalidArgument(
                 "MTP separately owned indexed state cannot use the legacy forward-count attention_mask builder; derive its mask inside the graph from the declared logical-length input, or provide a complete indexed-mask binding capability".into(),
             ));
         }
         if options.hidden_state_rank4 && io.hidden_rank != 4 {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "MTP hidden_states input must be rank 4 for BSHC, got rank {}",
                 io.hidden_rank
             )));
         }
         if !options.hidden_state_rank4 && io.hidden_rank != 3 {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "legacy MTP hidden_states input must be rank 3, got rank {}",
                 io.hidden_rank
             )));
@@ -365,18 +257,20 @@ impl<'a> MtpDecodeSession<'a> {
     /// request. This is shared by execution and explicit conditioning cells.
     pub fn conditioning_shape(&self, sequence_len: usize) -> Result<Vec<i64>> {
         let sequence = i64::try_from(sequence_len).map_err(|_| {
-            OrtError::InvalidArgument("MTP conditioning sequence exceeds signed dimensions".into())
+            ModelIoError::InvalidArgument(
+                "MTP conditioning sequence exceeds signed dimensions".into(),
+            )
         })?;
         let hidden = i64::try_from(self.signature.hidden_size).map_err(|_| {
-            OrtError::InvalidArgument("MTP hidden width exceeds signed dimensions".into())
+            ModelIoError::InvalidArgument("MTP hidden width exceeds signed dimensions".into())
         })?;
         let lanes = i64::try_from(self.hc_mult).map_err(|_| {
-            OrtError::InvalidArgument(
+            ModelIoError::InvalidArgument(
                 "MTP conditioning lane count exceeds signed dimensions".into(),
             )
         })?;
         if sequence <= 0 || self.batch_size <= 0 {
-            return Err(OrtError::InvalidArgument("MTP conditioning requires positive actual batch/sequence rows; supply a nonempty head input".into()));
+            return Err(ModelIoError::InvalidArgument("MTP conditioning requires positive actual batch/sequence rows; supply a nonempty head input".into()));
         }
         Ok(if self.hidden_state_rank4 {
             vec![self.batch_size, sequence, lanes, hidden]
@@ -400,7 +294,7 @@ impl<'a> MtpDecodeSession<'a> {
     }
 
     /// Selected draft-cache strategy.
-    pub fn mode(&self) -> MtpDraftKvMode {
+    pub fn mode(&self) -> ProposalCacheMode {
         self.mode
     }
 
@@ -415,7 +309,7 @@ impl<'a> MtpDecodeSession<'a> {
     /// metadata uses ordinary ownership; tensors keep their original allocator owners.
     pub fn host_workspace_bytes(&self, sequence_len: usize) -> Result<u64> {
         let fail = || {
-            OrtError::InvalidArgument("MTP host workspace overflows or has invalid batch/sequence geometry; reduce the declared dimensions/cache or use a nonempty forward".into())
+            ModelIoError::InvalidArgument("MTP host workspace overflows or has invalid batch/sequence geometry; reduce the declared dimensions/cache or use a nonempty forward".into())
         };
         let batch = usize::try_from(self.batch_size)
             .ok()
@@ -437,7 +331,7 @@ impl<'a> MtpDecodeSession<'a> {
             .checked_add(hidden)
             .and_then(|n| n.checked_mul(2 * std::mem::size_of::<f32>()))
             .ok_or_else(fail)?;
-        let past = if self.mode == MtpDraftKvMode::GrowCache {
+        let past = if self.mode == ProposalCacheMode::GrowCache {
             self.kv_len
         } else {
             0
@@ -554,21 +448,21 @@ impl<'a> MtpDecodeSession<'a> {
     /// actual dtype, rank and sequence axis rather than a fixed layout.
     pub fn validate_past(&self, snapshot: &MtpPastSnapshot) -> Result<()> {
         if !Arc::ptr_eq(&self.origin, &snapshot.origin) {
-            return Err(OrtError::InvalidArgument("MTP cache belongs to another loaded head/provider; restore through its original runner or a complete validated portable import".into()));
+            return Err(ModelIoError::InvalidArgument("MTP cache belongs to another loaded head/provider; restore through its original runner or a complete validated portable import".into()));
         }
-        if self.mode == MtpDraftKvMode::HiddenThreaded && snapshot.len != 0 {
-            return Err(OrtError::InvalidArgument("MTP hidden-threaded cache has a nonzero retained cursor; restore its complete hidden/graph boundary instead".into()));
+        if self.mode == ProposalCacheMode::HiddenThreaded && snapshot.len != 0 {
+            return Err(ModelIoError::InvalidArgument("MTP hidden-threaded cache has a nonzero retained cursor; restore its complete hidden/graph boundary instead".into()));
         }
-        let expected = if snapshot.len == 0 || self.mode == MtpDraftKvMode::HiddenThreaded {
+        let expected = if snapshot.len == 0 || self.mode == ProposalCacheMode::HiddenThreaded {
             0
         } else {
             self.kv_pairs.len()
         };
         if snapshot.kv.len() != expected {
-            return Err(OrtError::InvalidArgument("MTP cache inventory differs from its materialized cursor; restore a complete cache boundary".into()));
+            return Err(ModelIoError::InvalidArgument("MTP cache inventory differs from its materialized cursor; restore a complete cache boundary".into()));
         }
         let len = i64::try_from(snapshot.len).map_err(|_| {
-            OrtError::InvalidArgument(
+            ModelIoError::InvalidArgument(
                 "MTP cache cursor exceeds signed tensor dimensions; restore a smaller prefix"
                     .into(),
             )
@@ -577,7 +471,7 @@ impl<'a> MtpDecodeSession<'a> {
             if snapshot.len == 0 {
                 continue;
             }
-            let value = snapshot.kv.get(&pair.past).ok_or_else(|| OrtError::InvalidArgument(format!("MTP retained cache is missing declared tensor '{}'; restore the complete inventory", pair.past)))?;
+            let value = snapshot.kv.get(&pair.past).ok_or_else(|| ModelIoError::InvalidArgument(format!("MTP retained cache is missing declared tensor '{}'; restore the complete inventory", pair.past)))?;
             if value.dtype() != pair.input.dtype
                 || value.shape().len() != pair.input.shape.len()
                 || value.shape().get(pair.seq_axis) != Some(&len)
@@ -585,7 +479,7 @@ impl<'a> MtpDecodeSession<'a> {
                     axis != pair.seq_axis && dim >= 0 && value.shape()[axis] != dim
                 })
             {
-                return Err(OrtError::InvalidArgument(format!(
+                return Err(ModelIoError::InvalidArgument(format!(
                     "MTP cache '{}' shape/dtype/cursor differs from its declared head port; restore an intact boundary",
                     pair.past
                 )));
@@ -630,7 +524,7 @@ impl<'a> MtpDecodeSession<'a> {
         Ok(())
     }
 
-    /// Current head KV length (always 0 in [`MtpDraftKvMode::HiddenThreaded`]).
+    /// Current head KV length (always 0 in [`ProposalCacheMode::HiddenThreaded`]).
     pub fn past_len(&self) -> usize {
         self.kv_len
     }
@@ -643,17 +537,17 @@ impl<'a> MtpDecodeSession<'a> {
 
     /// Rewind the head cache to `target_len` (verify/reject support).
     ///
-    /// Only meaningful for [`MtpDraftKvMode::GrowCache`]; in
-    /// [`MtpDraftKvMode::HiddenThreaded`] the cache is empty so this only
+    /// Only meaningful for [`ProposalCacheMode::GrowCache`]; in
+    /// [`ProposalCacheMode::HiddenThreaded`] the cache is empty so this only
     /// validates `target_len == 0`.
     pub fn rewind(&mut self, target_len: usize) -> Result<()> {
         if target_len > self.kv_len {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "cannot rewind MTP cache from {} to larger length {}",
                 self.kv_len, target_len
             )));
         }
-        if self.mode == MtpDraftKvMode::HiddenThreaded {
+        if self.mode == ProposalCacheMode::HiddenThreaded {
             self.kv_len = target_len;
             return Ok(());
         }
@@ -665,14 +559,14 @@ impl<'a> MtpDecodeSession<'a> {
         let mut rewound = HashMap::with_capacity(self.current_kv.len());
         for pair in &self.kv_pairs {
             let value = self.current_kv.get(&pair.past).ok_or_else(|| {
-                OrtError::InvalidArgument(format!("missing MTP KV tensor '{}'", pair.past))
+                ModelIoError::InvalidArgument(format!("missing MTP KV tensor '{}'", pair.past))
             })?;
             let mut shape = value.shape().to_vec();
             shape[pair.seq_axis] = i64::try_from(target_len)
-                .map_err(|_| OrtError::InvalidArgument("rewind length exceeds i64".into()))?;
+                .map_err(|_| ModelIoError::InvalidArgument("rewind length exceeds i64".into()))?;
             let prefix_is_contiguous = shape.iter().take(pair.seq_axis).all(|&dim| dim == 1);
             if !prefix_is_contiguous {
-                return Err(OrtError::InvalidArgument(
+                return Err(ModelIoError::InvalidArgument(
                     "MTP KV rewind requires a leading batch of 1".into(),
                 ));
             }
@@ -730,17 +624,20 @@ impl<'a> MtpDecodeSession<'a> {
     ) -> Result<MtpStepOutput> {
         let hidden = self.signature.hidden_size;
         if inputs_embeds.is_empty() || !inputs_embeds.len().is_multiple_of(hidden) {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "inputs_embeds length {} must be a non-zero multiple of hidden {hidden}",
                 inputs_embeds.len()
             )));
         }
-        let expected_state_len = inputs_embeds
-            .len()
-            .checked_mul(self.hc_mult)
-            .ok_or_else(|| OrtError::InvalidArgument("MTP hidden state length overflow".into()))?;
+        let expected_state_len =
+            inputs_embeds
+                .len()
+                .checked_mul(self.hc_mult)
+                .ok_or_else(|| {
+                    ModelIoError::InvalidArgument("MTP hidden state length overflow".into())
+                })?;
         if hidden_states.len() != expected_state_len {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "hidden_states length {} must equal inputs_embeds length {} * hc_mult {}",
                 hidden_states.len(),
                 inputs_embeds.len(),
@@ -749,7 +646,7 @@ impl<'a> MtpDecodeSession<'a> {
         }
         let seq_len = inputs_embeds.len() / hidden;
         let seq_i64 = i64::try_from(seq_len)
-            .map_err(|_| OrtError::InvalidArgument("seq_len exceeds i64".into()))?;
+            .map_err(|_| ModelIoError::InvalidArgument("seq_len exceeds i64".into()))?;
 
         let embeds = Value::from_f32_slice_as(
             inputs_embeds,
@@ -763,14 +660,14 @@ impl<'a> MtpDecodeSession<'a> {
             self.signature.activation_dtype,
         )?;
 
-        let past = if self.mode == MtpDraftKvMode::GrowCache {
+        let past = if self.mode == ProposalCacheMode::GrowCache {
             self.kv_len
         } else {
             0
         };
-        let total = past.checked_add(seq_len).ok_or_else(|| OrtError::InvalidArgument("MTP cache prefix plus forward sequence overflows; shorten or reset the retained prefix".into()))?;
-        let total_i64 = i64::try_from(total).map_err(|_| OrtError::InvalidArgument("MTP cache prefix exceeds signed tensor dimensions; shorten or reset the retained prefix".into()))?;
-        position_start.checked_add(seq_i64 - 1).ok_or_else(|| OrtError::InvalidArgument("MTP absolute position plus forward sequence overflows; shorten the prefix or correct its declared position".into()))?;
+        let total = past.checked_add(seq_len).ok_or_else(|| ModelIoError::InvalidArgument("MTP cache prefix plus forward sequence overflows; shorten or reset the retained prefix".into()))?;
+        let total_i64 = i64::try_from(total).map_err(|_| ModelIoError::InvalidArgument("MTP cache prefix exceeds signed tensor dimensions; shorten or reset the retained prefix".into()))?;
+        position_start.checked_add(seq_i64 - 1).ok_or_else(|| ModelIoError::InvalidArgument("MTP absolute position plus forward sequence overflows; shorten the prefix or correct its declared position".into()))?;
         let mask: Option<Value> = if self.mask_input.is_some() {
             let data = vec![1i64; self.batch_size as usize * total];
             Some(Value::from_slice_i64(&data, &[self.batch_size, total_i64])?)
@@ -806,12 +703,12 @@ impl<'a> MtpDecodeSession<'a> {
         );
         for &(name, value) in cells {
             if inputs.iter().any(|(bound, _)| *bound == name) {
-                return Err(OrtError::InvalidArgument(format!(
+                return Err(ModelIoError::InvalidArgument(format!(
                     "MTP recurrent input '{name}' shadows a reserved embedding/conditioning/KV binding; declare one unambiguous state owner"
                 )));
             }
             let port = self.session.inputs().iter().find(|input| input.name == name)
-                .ok_or_else(|| OrtError::InvalidArgument(format!("MTP recurrent input '{name}' is absent from the loaded graph; correct its explicit recurrence binding")))?;
+                .ok_or_else(|| ModelIoError::InvalidArgument(format!("MTP recurrent input '{name}' is absent from the loaded graph; correct its explicit recurrence binding")))?;
             if value.dtype() != port.dtype
                 || value.shape().len() != port.shape.len()
                 || port
@@ -820,7 +717,7 @@ impl<'a> MtpDecodeSession<'a> {
                     .zip(value.shape())
                     .any(|(&declared, &actual)| declared >= 0 && declared != actual)
             {
-                return Err(OrtError::InvalidArgument(format!(
+                return Err(ModelIoError::InvalidArgument(format!(
                     "MTP recurrent input '{name}' shape/dtype differs from its declared graph port; restore the matching complete cell"
                 )));
             }
@@ -828,7 +725,7 @@ impl<'a> MtpDecodeSession<'a> {
         }
         let outputs = self.session.run(&inputs)?;
         if outputs.len() != self.session.output_names().len() {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "MTP executor returned {} values for {} declared outputs; repair the backend output mapping",
                 outputs.len(),
                 self.session.output_names().len()
@@ -854,13 +751,16 @@ impl<'a> MtpDecodeSession<'a> {
         }
 
         let hidden = mtp_hidden.ok_or_else(|| {
-            OrtError::InvalidArgument(format!("MTP head did not produce '{}'", self.hidden_output))
+            ModelIoError::InvalidArgument(format!(
+                "MTP head did not produce '{}'",
+                self.hidden_output
+            ))
         })?;
         let state = match mtp_state {
             Some(state) => state,
             None if self.hc_mult == 1 => hidden.clone(),
             None => {
-                return Err(OrtError::InvalidArgument(format!(
+                return Err(ModelIoError::InvalidArgument(format!(
                     "MTP head did not produce recurrent state '{}' for hc_mult {}",
                     self.state_output.as_deref().unwrap_or("mtp_state"),
                     self.hc_mult
@@ -868,20 +768,20 @@ impl<'a> MtpDecodeSession<'a> {
             }
         };
         if hidden.len() != inputs_embeds.len() {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "MTP hidden output length {} != expected {}",
                 hidden.len(),
                 inputs_embeds.len()
             )));
         }
         if state.len() != expected_state_len {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "MTP state output length {} != expected {}",
                 state.len(),
                 expected_state_len
             )));
         }
-        if self.mode == MtpDraftKvMode::GrowCache {
+        if self.mode == ProposalCacheMode::GrowCache {
             let candidate = MtpPastSnapshot {
                 origin: Arc::clone(&self.origin),
                 kv: Arc::new(next_kv),
@@ -897,7 +797,7 @@ impl<'a> MtpDecodeSession<'a> {
     fn kv_inputs(&self) -> Result<Vec<(String, Arc<Value>)>> {
         let mut inputs = Vec::with_capacity(self.kv_pairs.len());
         for pair in &self.kv_pairs {
-            let value = if self.mode == MtpDraftKvMode::GrowCache
+            let value = if self.mode == ProposalCacheMode::GrowCache
                 && let Some(value) = self.current_kv.get(&pair.past)
             {
                 Arc::clone(value)
@@ -914,228 +814,6 @@ impl<'a> MtpDecodeSession<'a> {
     }
 }
 
-struct MtpIo {
-    embeds_input: String,
-    hidden_input: String,
-    mask_input: Option<String>,
-    position_input: Option<String>,
-    hidden_output: String,
-    state_output: Option<String>,
-    hidden_rank: usize,
-}
-
-fn detect_mtp_head<T: GraphIo + ?Sized>(
-    session: &T,
-    embedding_input_name: &str,
-    hidden_input_name: &str,
-    hidden_output_name: &str,
-    state_output_name: Option<&str>,
-    state_bindings: &[(String, String)],
-) -> Result<Option<(MtpHeadSignature, Vec<MtpKvPair>, MtpIo)>> {
-    let embeds_input = session
-        .inputs()
-        .iter()
-        .find(|input| input.name == embedding_input_name);
-    let hidden_input = session
-        .inputs()
-        .iter()
-        .find(|input| input.name == hidden_input_name);
-    let hidden_output = session
-        .outputs()
-        .iter()
-        .find(|output| output.name == hidden_output_name);
-    let (Some(embeds_input), Some(hidden_input), Some(hidden_output)) =
-        (embeds_input, hidden_input, hidden_output)
-    else {
-        return Ok(None);
-    };
-
-    let hidden_size = last_positive_dim(&embeds_input.shape).ok_or_else(|| {
-        OrtError::InvalidArgument("inputs_embeds must have a static hidden dimension".into())
-    })?;
-    if !matches!(
-        embeds_input.dtype,
-        DataType::Float32 | DataType::Float16 | DataType::BFloat16
-    ) || hidden_input.dtype != embeds_input.dtype
-        || hidden_output.dtype != embeds_input.dtype
-    {
-        return Err(OrtError::InvalidArgument(format!(
-            "MTP activation inputs/output must share Float32, Float16, or BFloat16 dtype; got embeds={:?}, hidden={:?}, output={:?}",
-            embeds_input.dtype, hidden_input.dtype, hidden_output.dtype
-        )));
-    }
-    let state_output = state_output_name
-        .map(|name| {
-            session
-                .outputs()
-                .iter()
-                .find(|output| output.name == name)
-                .ok_or_else(|| {
-                    OrtError::InvalidArgument(format!(
-                        "MTP recurrent state output '{name}' was not found"
-                    ))
-                })
-        })
-        .transpose()?;
-    if let Some(state_output) = state_output
-        && state_output.dtype != embeds_input.dtype
-    {
-        return Err(OrtError::InvalidArgument(format!(
-            "MTP recurrent state output '{}' dtype {:?} does not match activation dtype {:?}",
-            state_output.name, state_output.dtype, embeds_input.dtype
-        )));
-    }
-
-    let kv_pairs = infer_mtp_kv_pairs(session, state_bindings)?;
-    let (kv_heads, head_dim, dtype) = if let Some(pair) = kv_pairs.first() {
-        let shape = &pair.input.shape;
-        let kv_heads = usize::try_from(shape[1].max(1)).unwrap_or(1);
-        let head_dim = usize::try_from(shape[shape.len() - 1].max(1)).unwrap_or(1);
-        (kv_heads, head_dim, pair.input.dtype)
-    } else {
-        (0, 0, DataType::Float32)
-    };
-
-    let mask_input = session
-        .inputs()
-        .iter()
-        .find(|input| matches_name(&input.name, "attention_mask"))
-        .map(|input| input.name.clone());
-    let position_input = session
-        .inputs()
-        .iter()
-        .find(|input| matches_name(&input.name, "position_ids"))
-        .map(|input| input.name.clone());
-
-    let signature = MtpHeadSignature {
-        hidden_size,
-        kv_heads,
-        head_dim,
-        layers: kv_pairs
-            .iter()
-            .filter(|pair| {
-                kv_suffix(&pair.present)
-                    .map(|suffix| suffix.ends_with("key"))
-                    .unwrap_or(false)
-            })
-            .count(),
-        dtype,
-        activation_dtype: embeds_input.dtype,
-    };
-    let io = MtpIo {
-        embeds_input: embeds_input.name.clone(),
-        hidden_input: hidden_input.name.clone(),
-        mask_input,
-        position_input,
-        hidden_output: hidden_output.name.clone(),
-        state_output: state_output.map(|output| output.name.clone()),
-        hidden_rank: hidden_input.shape.len(),
-    };
-    Ok(Some((signature, kv_pairs, io)))
-}
-
-fn infer_mtp_kv_pairs<T: GraphIo + ?Sized>(
-    session: &T,
-    state_bindings: &[(String, String)],
-) -> Result<Vec<MtpKvPair>> {
-    let mut pairs = Vec::new();
-    for output in session.outputs() {
-        if state_bindings
-            .iter()
-            .any(|(_, bound)| bound == &output.name)
-        {
-            continue;
-        }
-        if !is_present_output(&output.name) {
-            continue;
-        }
-        let Some(suffix) = kv_suffix(&output.name) else {
-            continue;
-        };
-        let Some(input) = session
-            .inputs()
-            .iter()
-            .find(|input| kv_suffix(&input.name).as_deref() == Some(suffix.as_str()))
-        else {
-            continue;
-        };
-        // The explicit owner claims the input as well as its selected output;
-        // another legacy-looking debug output must not create a second cache.
-        if state_bindings.iter().any(|(bound, _)| bound == &input.name) {
-            continue;
-        }
-        if input.dtype != DataType::Float32
-            && input.dtype != DataType::Float16
-            && input.dtype != DataType::BFloat16
-        {
-            return Err(OrtError::InvalidArgument(format!(
-                "MTP KV input '{}' must be Float32, Float16, or BFloat16, got {:?}",
-                input.name, input.dtype
-            )));
-        }
-        if input.shape.len() < 2 {
-            return Err(OrtError::InvalidArgument(format!(
-                "MTP KV input '{}' has unsupported shape {:?}",
-                input.name, input.shape
-            )));
-        }
-        let seq_axis = declared_mtp_cache_axis(input, output)?;
-        pairs.push(MtpKvPair {
-            past: input.name.clone(),
-            present: output.name.clone(),
-            input: input.clone(),
-            seq_axis,
-        });
-    }
-    Ok(pairs)
-}
-
-fn declared_mtp_cache_axis(input: &TensorInfo, output: &TensorInfo) -> Result<usize> {
-    if input.shape.len() != output.shape.len() || input.dtype != output.dtype {
-        return Err(OrtError::InvalidArgument(format!(
-            "MTP cache '{}' {:?}/{:?} and present '{}' {:?}/{:?} do not declare the same tensor rank/type; export matching cache input/output metadata",
-            input.name, input.shape, input.dtype, output.name, output.shape, output.dtype
-        )));
-    }
-    for info in [input, output] {
-        if info.shape[0] == 0 || info.shape[0] > 1 {
-            return Err(OrtError::InvalidArgument(format!(
-                "MTP cache '{}' shape {:?} does not declare the selected single-sequence leading-batch ABI; export batch-first cache metadata for batch_size=1",
-                info.name, info.shape
-            )));
-        }
-    }
-    let mut axes = input
-        .shape
-        .iter()
-        .enumerate()
-        .skip(1)
-        .filter(|(_, dim)| **dim <= 0);
-    let first = axes.next();
-    let second = axes.next();
-    let Some((axis, _)) = first else {
-        return Err(OrtError::InvalidArgument(format!(
-            "MTP cache '{}' shape {:?} has no declared variable or initially-empty sequence dimension; export explicit cache sequence metadata and fixed remaining dimensions",
-            input.name, input.shape
-        )));
-    };
-    if second.is_some() {
-        return Err(OrtError::InvalidArgument(format!(
-            "MTP cache '{}' shape {:?} has ambiguous variable/empty sequence dimensions; export one explicit sequence dimension and fixed remaining cache geometry instead of relying on tensor rank",
-            input.name, input.shape
-        )));
-    }
-    for (index, (&past, &present)) in input.shape.iter().zip(&output.shape).enumerate().skip(1) {
-        if index != axis && (past <= 0 || (present >= 0 && present != past)) {
-            return Err(OrtError::InvalidArgument(format!(
-                "MTP cache '{}' dimension {index} ({past}) differs from present '{}' ({present}); export matching fixed non-sequence cache geometry",
-                input.name, output.name
-            )));
-        }
-    }
-    Ok(axis)
-}
-
 fn empty_past_value(info: &TensorInfo, seq_axis: usize, batch_size: i64) -> Result<Value> {
     let mut shape = Vec::with_capacity(info.shape.len());
     for (axis, &dim) in info.shape.iter().enumerate() {
@@ -1146,49 +824,20 @@ fn empty_past_value(info: &TensorInfo, seq_axis: usize, batch_size: i64) -> Resu
         } else if dim > 0 {
             dim
         } else {
-            return Err(OrtError::InvalidArgument(format!(
+            return Err(ModelIoError::InvalidArgument(format!(
                 "cannot infer static dimension {axis} for empty MTP KV input '{}'",
                 info.name
             )));
         };
         shape.push(value);
     }
-    Value::empty(&shape, info.dtype).map_err(Into::into)
-}
-
-fn matches_name(name: &str, target: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower == target || lower.ends_with(&format!(".{target}"))
-}
-
-fn last_positive_dim(shape: &[i64]) -> Option<usize> {
-    shape.last().and_then(|&dim| usize::try_from(dim).ok())
-}
-
-fn is_present_output(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.contains("present") && (lower.contains("key") || lower.contains("value"))
-}
-
-fn kv_suffix(name: &str) -> Option<String> {
-    let lower = name.to_ascii_lowercase();
-    for prefix in [
-        "past_key_values.",
-        "present_key_values.",
-        "past.",
-        "present.",
-    ] {
-        if let Some(suffix) = lower.strip_prefix(prefix) {
-            return Some(suffix.to_string());
-        }
-    }
-    None
+    Value::empty(&shape, info.dtype)
 }
 
 #[cfg(test)]
 mod executor_contract_tests {
     use super::*;
-    use crate::GraphIoMetadata;
+    use nxrt_model_io::GraphIoMetadata;
 
     struct Head {
         io: GraphIoMetadata,
@@ -1252,7 +901,7 @@ mod executor_contract_tests {
         let mut decode = MtpDecodeSession::from_executor(
             Box::new(head()),
             MtpDecodeOptions {
-                kv_mode: MtpDraftKvMode::GrowCache,
+                kv_mode: ProposalCacheMode::GrowCache,
                 ..Default::default()
             },
         )?;

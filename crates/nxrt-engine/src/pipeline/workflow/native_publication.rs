@@ -452,7 +452,6 @@ pub(crate) struct WorkflowGenerationCursor {
     final_state_refs: HashMap<String, String>,
     component_overrides: HashMap<String, String>,
     publication_journal: Option<OutputPublicationJournal>,
-    #[cfg(feature = "native-backend")]
     publication_turn: Option<NativeResponsePublicationTurn>,
     telemetry: WorkflowRunTelemetry,
     limit: usize,
@@ -462,11 +461,9 @@ pub(crate) struct WorkflowGenerationCursor {
 /// Precommit capability binding a source worker to its own queue, or to the
 /// Engine worker that authored this iteration variant. No arbitrary worker can
 /// receive another response's finality.
-#[cfg(feature = "native-backend")]
 pub(super) struct NativePublicationDestination {
     pub(super) queue: Rc<std::cell::RefCell<Vec<WorkflowOutputPublication>>>,
 }
-#[cfg(feature = "native-backend")]
 impl NativePublicationDestination {
     pub(super) fn prepare(
         source: &WorkflowRuntime,
@@ -499,12 +496,10 @@ impl NativePublicationDestination {
 }
 
 /// Canonical selected-output continuation, owned by exactly one Native response.
-#[cfg(feature = "native-backend")]
 pub(crate) struct NativePcmPublicationState {
     output: super::audio::StreamingPcmOutput,
     states: BTreeMap<(String, OutputStreamId), super::turn_transaction::CommittedOutputState>,
 }
-#[cfg(feature = "native-backend")]
 impl NativePcmPublicationState {
     pub(crate) fn new(output: super::audio::StreamingPcmOutput) -> Self {
         Self {
@@ -560,13 +555,11 @@ impl NativePcmPublicationState {
         })
     }
 }
-#[cfg(feature = "native-backend")]
 pub(crate) struct NativePcmPublicationTurn {
     transaction: Option<TurnTransaction>,
     origin: Rc<()>,
     output: super::audio::StreamingPcmOutput,
 }
-#[cfg(feature = "native-backend")]
 impl Drop for NativePcmPublicationTurn {
     fn drop(&mut self) {
         if let Some(turn) = &mut self.transaction {
@@ -574,7 +567,6 @@ impl Drop for NativePcmPublicationTurn {
         }
     }
 }
-#[cfg(feature = "native-backend")]
 impl NativePcmPublicationTurn {
     pub(crate) fn prepare(
         self,
@@ -609,14 +601,12 @@ impl NativePcmPublicationTurn {
     }
 }
 /// Prepared before physical commit; released only by the enclosing matching Native quantum.
-#[cfg(feature = "native-backend")]
 pub(crate) struct PreparedNativePcm {
     turn: NativePcmPublicationTurn,
     journal: OutputPublicationJournal,
     next: NativePcmPublicationState,
     chunks: Vec<super::audio::EncodedAudio>,
 }
-#[cfg(feature = "native-backend")]
 impl PreparedNativePcm {
     /// The caller must first validate the same response/quantum and physical receipt.
     pub(crate) fn commit(
@@ -638,14 +628,12 @@ impl PreparedNativePcm {
 /// It is separate from token quanta: CommitOnly output finality belongs to the
 /// completed response. Dropping an unpublished response resolves this private
 /// transaction as aborted without exposing final frames.
-#[cfg(feature = "native-backend")]
 pub(super) struct NativeResponsePublicationTurn {
     transaction: TurnTransaction,
     origin: Rc<()>,
     destination: NativePublicationDestination,
     resolved: bool,
 }
-#[cfg(feature = "native-backend")]
 impl Drop for NativeResponsePublicationTurn {
     fn drop(&mut self) {
         if !self.resolved {
@@ -654,12 +642,10 @@ impl Drop for NativeResponsePublicationTurn {
     }
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) struct PreparedNativePublications {
     journal: OutputPublicationJournal,
     turn: NativeResponsePublicationTurn,
 }
-#[cfg(feature = "native-backend")]
 impl PreparedNativePublications {
     /// Only a Native terminal owner holding both its final quantum receipt and
     /// response-success proof may call this. All materialization/staging was
@@ -685,7 +671,6 @@ impl PreparedNativePublications {
     }
 }
 
-#[cfg(feature = "native-backend")]
 impl WorkflowRuntime {
     /// Begin a new Native streaming response even if admission subsequently
     /// rejects it. A previous direct Engine invocation's final frames must not
@@ -719,7 +704,6 @@ impl PerTokenCursorIneligible {
 impl WorkflowGenerationCursor {
     /// A stateless response output participant cannot silently take ownership
     /// of generic session baselines, effects or typed revision transactions.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn validate_native_publications(
         runtime: &WorkflowRuntime,
     ) -> Result<(), PerTokenCursorIneligible> {
@@ -746,7 +730,6 @@ impl WorkflowGenerationCursor {
         Self::validate_native_external_effects(&runtime.plan.workflow)
     }
 
-    #[cfg(feature = "native-backend")]
     pub(crate) fn validate_selected_pcm(
         runtime: &WorkflowRuntime,
         output: &super::audio::StreamingPcmOutput,
@@ -830,7 +813,6 @@ impl WorkflowGenerationCursor {
     /// output emits. Only authored external domains require an additional
     /// whole-pass participant; local state/output ownership is handled by the
     /// Native quantum and response output transactions respectively.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn validate_native_external_effects(
         workflow: &WorkflowSpec,
     ) -> Result<(), PerTokenCursorIneligible> {
@@ -900,7 +882,6 @@ impl WorkflowGenerationCursor {
         Self::start_with_journal(runtime, request, hosted, host, None)
     }
 
-    #[cfg(feature = "native-backend")]
     pub(crate) fn start_native_publications(
         runtime: &WorkflowRuntime,
         request: PipelineGenerateRequest,
@@ -1008,7 +989,6 @@ impl WorkflowGenerationCursor {
             final_state_refs,
             component_overrides,
             publication_journal,
-            #[cfg(feature = "native-backend")]
             publication_turn: None,
             telemetry,
             limit,
@@ -1065,7 +1045,6 @@ impl WorkflowGenerationCursor {
     /// Finalize response-level output while its final Native quantum remains
     /// provisional. Normal ORT prioritized cursors retain their existing finish
     /// path and never acquire this response output participant.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn finish_native_publications(
         mut self,
         runtime: &WorkflowRuntime,

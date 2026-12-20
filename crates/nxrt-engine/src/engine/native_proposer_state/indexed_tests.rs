@@ -147,7 +147,7 @@ fn native_mtp_indexed_public_none_reenable_fork_and_complete_import_keep_actual_
     resolved.require_native_state_contract()?;
     assert!(matches!(
         &resolved.proposal_state,
-        nxrt_metadata::MtpProposalState::AcceptedPrefix { .. }
+        nxrt_metadata::ProposalState::AcceptedPrefix { .. }
     ));
     for cell in &resolved.recurrent_cells {
         assert_eq!(
@@ -481,7 +481,7 @@ fn indexed_stream_abort(root: &Path) -> anyhow::Result<()> {
         "the committed first quantum must execute a real head"
     );
     if reference_model.runtime_config.kernel_state_lifetime
-        == nxrt_metadata::MtpKernelStateLifetime::ProposalLocal
+        == nxrt_metadata::ProposalKernelStateLifetime::ProposalLocal
     {
         assert_eq!(full_mtp_capsule_bytes(&reference)?, before_head);
     } else {

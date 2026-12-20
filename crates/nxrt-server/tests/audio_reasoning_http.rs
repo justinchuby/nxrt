@@ -1,5 +1,4 @@
 //! Actual Native decoder audio causality through the public chat route.
-#![cfg(feature = "native-backend")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},

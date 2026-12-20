@@ -1,9 +1,5 @@
 //! Real provider counters for declared interpreted decoder/selection chains.
-#![cfg(all(
-    feature = "native-backend",
-    feature = "metrics",
-    feature = "workflow-test-support"
-))]
+#![cfg(all(feature = "metrics", feature = "workflow-test-support"))]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},

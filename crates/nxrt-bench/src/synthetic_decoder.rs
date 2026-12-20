@@ -5,6 +5,7 @@ use nxrt_ir::{
     Attribute, DataType, Dim, Graph, Node, NodeId, Shape, TensorData, ValueId, WeightRef,
 };
 use nxrt_loader::{Model, write_model};
+use nxrt_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
 
 pub const HIDDEN_SIZE: usize = 64;
 pub const QUERY_HEADS: usize = 4;
@@ -13,6 +14,32 @@ pub const HEAD_DIM: usize = 16;
 pub const INTERMEDIATE_SIZE: usize = 128;
 pub const VOCAB_SIZE: usize = 32;
 const MAX_POSITIONS: usize = 512;
+
+/// The three Int64 inputs have identical symbolic shapes. Bind them by
+/// name and declare the KV pairs for both the profiler and parity tests.
+pub fn decoder_io() -> DecoderAbi {
+    DecoderAbi {
+        sequence_source: Some(SequenceInputKind::TokenIds),
+        kv_ownership: Some(KvOwnership::Owned),
+        token_input: Some("input_ids".into()),
+        attention_mask_input: Some("attention_mask".into()),
+        position_ids_input: Some("position_ids".into()),
+        logits_output: Some("logits".into()),
+        kv_inputs: Some(vec![
+            "past_key_values.0.key".into(),
+            "past_key_values.0.value".into(),
+            "past_key_values.1.key".into(),
+            "past_key_values.1.value".into(),
+        ]),
+        kv_outputs: Some(vec![
+            "present_key_values.0.key".into(),
+            "present_key_values.0.value".into(),
+            "present_key_values.1.key".into(),
+            "present_key_values.1.value".into(),
+        ]),
+        ..DecoderAbi::default()
+    }
+}
 
 pub fn build_synthetic_decoder() -> Graph {
     let mut graph = Graph::new();

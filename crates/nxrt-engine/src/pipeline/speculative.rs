@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 
 use anyhow::Context as _;
 use nxrt_metadata::{
-    CandidateTreeTopology, DFlashStateCommit, DFlashStructure, SpeculativeContract,
+    CandidateTreeTopology, MaskedBlockStateCommit, MaskedBlockStructure, SpeculativeContract,
     SpeculativeProposalExecution, SpeculativeRecurrenceBinding, StatePortAccess, WorkflowSpec,
     WorkflowStep,
 };
@@ -1364,12 +1364,12 @@ struct ChainedPlan<'a> {
 struct DFlashPlan<'a> {
     contract: &'a SpeculativeContract,
     version: &'a str,
-    conditioning: &'a nxrt_metadata::DFlashConditioning,
-    block: &'a nxrt_metadata::DFlashBlockLayout,
-    outputs: &'a nxrt_metadata::DFlashOutputs,
-    shared_weights: &'a nxrt_metadata::DFlashSharedWeights,
-    accepted_prefix_state: &'a BTreeMap<String, DFlashStateCommit>,
-    structure: &'a DFlashStructure,
+    conditioning: &'a nxrt_metadata::MaskedBlockConditioning,
+    block: &'a nxrt_metadata::MaskedBlockLayout,
+    outputs: &'a nxrt_metadata::MaskedBlockOutputs,
+    shared_weights: &'a nxrt_metadata::MaskedBlockSharedWeights,
+    accepted_prefix_state: &'a BTreeMap<String, MaskedBlockStateCommit>,
+    structure: &'a MaskedBlockStructure,
     proposer_bindings: BTreeMap<String, String>,
     proposer_outputs: BTreeMap<String, String>,
     target_bindings: BTreeMap<String, String>,
@@ -1379,7 +1379,7 @@ struct DFlashPlan<'a> {
 
 impl<'a> DFlashPlan<'a> {
     fn resolve(contract: &'a SpeculativeContract, workflow: &WorkflowSpec) -> anyhow::Result<Self> {
-        let SpeculativeProposalExecution::DflashFlatBlock {
+        let SpeculativeProposalExecution::MaskedBlock {
             version,
             conditioning,
             block,
@@ -1398,7 +1398,7 @@ impl<'a> DFlashPlan<'a> {
         anyhow::ensure!(
             matches!(
                 (version.as_str(), structure.as_ref()),
-                ("1", DFlashStructure::Base)
+                ("1", MaskedBlockStructure::Base)
             ),
             "this runtime executes only DFlash flat-block version 1 with structure base; \
              version {version} / {structure:?} must be refused at admission"
@@ -1476,7 +1476,7 @@ impl<'a> DFlashPlan<'a> {
         }
         matches!(
             self.structure,
-            DFlashStructure::SelectorConvolutionV1 { selector, .. }
+            MaskedBlockStructure::SelectorConvolutionV1 { selector, .. }
                 if selector.conditional_probabilities_output.is_some()
         )
     }
@@ -2530,7 +2530,7 @@ impl WorkflowRuntime {
 
     pub fn dflash_diagnostic(&self) -> Option<DFlashDiagnostic> {
         let contract = self.plan.speculative.as_ref()?;
-        let SpeculativeProposalExecution::DflashFlatBlock {
+        let SpeculativeProposalExecution::MaskedBlock {
             version,
             conditioning,
             outputs,
@@ -2554,14 +2554,14 @@ impl WorkflowRuntime {
             proposal_probabilities: outputs.proposal_probabilities.is_some()
                 || matches!(
                     structure.as_ref(),
-                    DFlashStructure::SelectorConvolutionV1 { selector, .. }
+                    MaskedBlockStructure::SelectorConvolutionV1 { selector, .. }
                         if selector.conditional_probabilities_output.is_some()
                 ),
             rollback_participants: contract.rollback_state.iter().cloned().collect(),
             draft_private_state: draft_private_state.iter().cloned().collect(),
             structure: match structure.as_ref() {
-                DFlashStructure::Base => "base",
-                DFlashStructure::SelectorConvolutionV1 { .. } => "selector_convolution_v1",
+                MaskedBlockStructure::Base => "base",
+                MaskedBlockStructure::SelectorConvolutionV1 { .. } => "selector_convolution_v1",
             },
             shared_batching_supported: false,
         })
@@ -3699,10 +3699,10 @@ impl WorkflowRuntime {
         let output_projection = self.shared_initializer(&plan.shared_weights.output_projection)?;
         let projection_shape = output_projection.shape();
         let expected_projection = match plan.shared_weights.output_projection.layout {
-            nxrt_metadata::DFlashProjectionLayout::HiddenVocabulary => {
+            nxrt_metadata::MaskedBlockProjectionLayout::HiddenVocabulary => {
                 [embedding.hidden_size(), embedding.vocab_size()]
             }
-            nxrt_metadata::DFlashProjectionLayout::VocabularyHidden => {
+            nxrt_metadata::MaskedBlockProjectionLayout::VocabularyHidden => {
                 [embedding.vocab_size(), embedding.hidden_size()]
             }
         };
@@ -3863,7 +3863,7 @@ impl WorkflowRuntime {
         outputs: &PipelineTensors,
         vocabulary: usize,
     ) -> anyhow::Result<Option<DFlashProposalProbabilities>> {
-        if let DFlashStructure::SelectorConvolutionV1 { selector, .. } = plan.structure {
+        if let MaskedBlockStructure::SelectorConvolutionV1 { selector, .. } = plan.structure {
             let Some(probability_port) = &selector.conditional_probabilities_output else {
                 return Ok(None);
             };
@@ -4187,8 +4187,8 @@ impl WorkflowRuntime {
                     format!("DFlash state '{cell}' group '{group_name}' is undeclared")
                 })?;
             let source = match commit {
-                DFlashStateCommit::Sequence { source }
-                | DFlashStateCommit::PrefixSnapshots { source, .. } => source,
+                MaskedBlockStateCommit::Sequence { source }
+                | MaskedBlockStateCommit::PrefixSnapshots { source, .. } => source,
             };
             let value = if source.component == contract.proposer {
                 proposal.proposer_outputs.get(&source.output)
@@ -4216,7 +4216,7 @@ impl WorkflowRuntime {
                 acceptance.accepted
             };
             let accepted_value = match commit {
-                DFlashStateCommit::Sequence { .. } => {
+                MaskedBlockStateCommit::Sequence { .. } => {
                     let axis = group.sequence_axis.with_context(|| {
                         format!("DFlash sequence state '{cell}' has no sequence axis")
                     })?;
@@ -4241,7 +4241,7 @@ impl WorkflowRuntime {
                             format!("truncate DFlash state '{cell}' to accepted prefix {length}")
                         })?
                 }
-                DFlashStateCommit::PrefixSnapshots { axis, .. } => {
+                MaskedBlockStateCommit::PrefixSnapshots { axis, .. } => {
                     let snapshot = if source_is_target {
                         committed_prefix.checked_sub(1).with_context(|| {
                             format!(
@@ -4893,7 +4893,7 @@ impl WorkflowRuntime {
 
     fn shared_initializer(
         &self,
-        source: &nxrt_metadata::DFlashOutputProjection,
+        source: &nxrt_metadata::MaskedBlockOutputProjection,
     ) -> anyhow::Result<Value> {
         let key = (source.component.clone(), source.initializer.clone());
         if let Some(cached) = self.worker.shared_initializers.borrow().get(&key) {
@@ -4902,6 +4902,7 @@ impl WorkflowRuntime {
         let path = self
             .backend
             .models
+            .assets
             .directory
             .model_paths
             .get(&source.component)
@@ -4914,7 +4915,7 @@ impl WorkflowRuntime {
             .to_path_buf();
         let (graph, weights) = nxrt_loader::load_model_with_weights(
             &path,
-            &self.backend.models.session_options().onnx_load_limits,
+            &self.backend.models.assets.onnx_load_limits,
         )
         .with_context(|| {
             format!(
@@ -5059,6 +5060,7 @@ impl WorkflowRuntime {
         let path = self
             .backend
             .models
+            .assets
             .directory
             .model_paths
             .get(component)
@@ -5068,7 +5070,7 @@ impl WorkflowRuntime {
             .to_path_buf();
         let (graph, weights) = nxrt_loader::load_model_with_weights(
             &path,
-            &self.backend.models.session_options().onnx_load_limits,
+            &self.backend.models.assets.onnx_load_limits,
         )
         .with_context(|| format!("failed to read '{component}' to gather '{table}'"))?;
         let (value_id, info) = graph
@@ -5658,7 +5660,7 @@ pub(super) fn externally_used_values(
         }
         return live;
     }
-    if let SpeculativeProposalExecution::DflashFlatBlock {
+    if let SpeculativeProposalExecution::MaskedBlock {
         conditioning,
         outputs,
         accepted_prefix_state,
@@ -5680,8 +5682,8 @@ pub(super) fn externally_used_values(
             }
             for commit in accepted_prefix_state.values() {
                 let source = match commit {
-                    DFlashStateCommit::Sequence { source }
-                    | DFlashStateCommit::PrefixSnapshots { source, .. } => source,
+                    MaskedBlockStateCommit::Sequence { source }
+                    | MaskedBlockStateCommit::PrefixSnapshots { source, .. } => source,
                 };
                 if source.component == contract.target
                     && let Some(value) = target_outputs.get(&source.output)
@@ -6230,7 +6232,7 @@ mod rollback_residency_tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod named_version_driver_tests {
     use super::*;
     use std::sync::{

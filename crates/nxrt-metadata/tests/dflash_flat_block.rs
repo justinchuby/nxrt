@@ -1,5 +1,5 @@
 use nxrt_metadata::{
-    extensions::{DFLASH_FLAT_BLOCK_V1, find},
+    extensions::{MASKED_BLOCK_V1, find},
     parse_metadata, validate_metadata,
 };
 
@@ -299,8 +299,15 @@ speculative:
 fn dflash_uses_exact_version_schema_and_extension_registry() {
     let metadata = parse_metadata(&document("v1", "1", true), Some("yaml")).expect("parses");
     validate_metadata(&metadata).expect("valid DFlash contract");
+    let wire = serde_json::to_value(&metadata).expect("serialize existing package");
+    assert_eq!(
+        wire["speculative"]["proposal_execution"]["kind"],
+        "dflash_flat_block"
+    );
+    assert_eq!(MASKED_BLOCK_V1.identity, "onnx-genai.dflash-flat-block");
+    assert_eq!(MASKED_BLOCK_V1.version, "1");
     assert!(
-        find(DFLASH_FLAT_BLOCK_V1.identity, DFLASH_FLAT_BLOCK_V1.version).is_some(),
+        find(MASKED_BLOCK_V1.identity, MASKED_BLOCK_V1.version).is_some(),
         "DFlash v1 must be an exact registered semantic extension"
     );
 }
@@ -312,7 +319,7 @@ fn unknown_or_implicit_structural_versions_fail_closed() {
     assert!(
         errors
             .iter()
-            .any(|error| error.contains("unsupported DFlash") && error.contains("'17'")),
+            .any(|error| error.contains("unsupported masked-block") && error.contains("'17'")),
         "{errors:#?}"
     );
 

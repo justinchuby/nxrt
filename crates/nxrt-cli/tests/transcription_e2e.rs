@@ -1,5 +1,4 @@
 //! Public process boundary: native frame decoding, stream/file segmentation and profiles.
-#![cfg(feature = "native-backend")]
 use serde_json::Value;
 use std::{
     io::Write,

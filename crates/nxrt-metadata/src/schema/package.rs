@@ -983,24 +983,25 @@ pub enum SpeculativeProposalExecution {
     /// One proposer invocation returns the complete token block.
     #[default]
     Block,
-    /// One DFlash invocation predicts every masked position of a flat block in
+    /// One proposer invocation predicts every masked position in
     /// parallel from explicitly bound target hidden features.
     ///
-    /// Version 1 is the base DFlash architecture. Version 2 adds the DFlash 2
-    /// selector and block-local convolution through [`DFlashStructure`];
-    /// neither version is inferred from optional ports or tensor names.
-    DflashFlatBlock {
+    /// Version 1 is the base layout. Version 2 requires a
+    /// selector and block-local convolution through [`MaskedBlockStructure`].
+    /// Neither version is inferred from optional ports or tensor names.
+    #[serde(rename = "dflash_flat_block")]
+    MaskedBlock {
         /// Exact structural ABI version implemented by the reader.
         #[schemars(length(min = 1))]
         version: String,
         /// Target hidden features and how they become one proposer input.
-        conditioning: Box<DFlashConditioning>,
+        conditioning: Box<MaskedBlockConditioning>,
         /// Anchor/masked-position layout and the proposer inputs carrying it.
-        block: Box<DFlashBlockLayout>,
+        block: Box<MaskedBlockLayout>,
         /// Proposer and verifier outputs consumed by the generic runtime.
-        outputs: Box<DFlashOutputs>,
+        outputs: Box<MaskedBlockOutputs>,
         /// Immutable target initializers reused by the proposer.
-        shared_weights: Box<DFlashSharedWeights>,
+        shared_weights: Box<MaskedBlockSharedWeights>,
         /// Mutable state cells owned only by the drafter.
         ///
         /// Every cell is also present in the enclosing contract's
@@ -1014,9 +1015,9 @@ pub enum SpeculativeProposalExecution {
         /// Sequence state is truncated on its declared state-group sequence
         /// axis. Fixed recurrent state selects an explicitly emitted
         /// per-prefix snapshot; a runtime never guesses from a port name.
-        accepted_prefix_state: Box<BTreeMap<String, DFlashStateCommit>>,
-        /// Base DFlash or an exact versioned structural extension.
-        structure: Box<DFlashStructure>,
+        accepted_prefix_state: Box<BTreeMap<String, MaskedBlockStateCommit>>,
+        /// Base layout or an exact versioned structural extension.
+        structure: Box<MaskedBlockStructure>,
     },
     /// Repeated proposer invocations form an autoregressive proposal chain.
     Chained {
@@ -1075,30 +1076,32 @@ pub enum SpeculativeProposalExecution {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token_embedding: Option<TokenEmbeddingSource>,
     },
-    /// A multi-token-prediction head conditioned on an explicitly named target
+    /// A recurrent proposal head conditioned on an explicitly named target
     /// hidden-state output. Its head inputs, outputs, shared weights, and
     /// private-state lifetime are all declared here; it is not selected by a
     /// model family or a legacy sidecar.
-    Mtp {
-        /// Target output that seeds the first MTP step of each proposal unless
+    // Preserve the published wire discriminator for existing model packages.
+    #[serde(rename = "mtp")]
+    RecurrentHead {
+        /// Target output that seeds the first step of each proposal unless
         /// a recurrent conditioning owner is explicitly declared. Such an owner
         /// adopts this seed only on its typed cold/reset event, then carries its
         /// actual aligned state output across proposal boundaries.
         target_hidden: SpeculativeValueRef,
-        /// MTP-head input receiving `target_hidden`.
+        /// Proposal head input receiving `target_hidden`.
         #[schemars(length(min = 1))]
         target_hidden_input: String,
-        /// MTP-head input receiving the selected token embedding.
+        /// Proposal head input receiving the selected token embedding.
         #[schemars(length(min = 1))]
         token_embedding_input: String,
-        /// MTP-head output projected through the declared shared LM head.
+        /// Proposal head output projected through the declared shared LM head.
         #[schemars(length(min = 1))]
         hidden_output: String,
-        /// Shape of the target hidden state and MTP-head hidden-state input.
+        /// Shape of the target hidden state and proposal head hidden-state input.
         /// `bsh` is `[batch, sequence, hidden]`; `bshc` additionally carries
         /// `hc_mult` before the feature axis.
         #[serde(default)]
-        hidden_layout: MtpHiddenStateLayout,
+        hidden_layout: ProposalHiddenLayout,
         /// Feature width of the declared hidden-state binding.
         #[schemars(range(min = 1))]
         hidden_size: usize,
@@ -1107,20 +1110,20 @@ pub enum SpeculativeProposalExecution {
         #[serde(default = "one")]
         #[schemars(range(min = 1))]
         hc_mult: usize,
-        /// Optional MTP-head replacement-state output.
+        /// Optional proposal head replacement-state output.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         state_output: Option<String>,
-        /// The target embedding and LM-head initializers MTP shares. Their
+        /// The target embedding and LM-head initializers the head shares. Their
         /// component ownership is explicit so no loader searches artifacts.
-        weights: MtpSharedWeights,
-        /// MTP private-state behavior between proposal blocks.
+        weights: ProposalSharedWeights,
+        /// Private state behavior between proposal blocks.
         #[serde(default)]
-        state: MtpProposalState,
+        state: ProposalState,
         /// Optional independent lifetime for the head's kernel execution state.
         /// Omission follows `state`: proposal-local kernels reset on every
         /// outcome; accepted-prefix kernels require accepted-prefix alignment.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        kernel_state_lifetime: Option<MtpKernelStateLifetime>,
+        kernel_state_lifetime: Option<ProposalKernelStateLifetime>,
     },
     /// A generic branching candidate tree.
     ///
@@ -1157,10 +1160,10 @@ fn one() -> usize {
     1
 }
 
-/// Layout of the target activation consumed by an MTP head.
+/// Layout of the target activation consumed by a proposal head.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum MtpHiddenStateLayout {
+pub enum ProposalHiddenLayout {
     /// `[batch, sequence, hidden]`.
     #[default]
     Bsh,
@@ -1168,18 +1171,18 @@ pub enum MtpHiddenStateLayout {
     Bshc,
 }
 
-/// Exact immutable weight sharing used by an MTP head.
+/// Exact immutable weight sharing used by a proposal head.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct MtpSharedWeights {
+pub struct ProposalSharedWeights {
     pub embedding: SpeculativeInitializerRef,
     pub lm_head: SpeculativeInitializerRef,
 }
 
-/// Whether MTP private state is reset or retained after a proposal.
+/// Whether proposal private state is reset or retained after a proposal.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum MtpProposalState {
+pub enum ProposalState {
     /// Private tensors reset on every outcome. Without an explicit independent
     /// kernel lifetime, the entire head also resets on every outcome and cannot
     /// become a hidden transaction participant.
@@ -1194,18 +1197,18 @@ pub enum MtpProposalState {
         /// Its explicit cold/reset event replaces the workflow literal seed;
         /// aligned subsequent steps use this one cell's actual carried output.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        conditioning: Option<MtpConditioningState>,
+        conditioning: Option<ProposalConditioningState>,
     },
 }
 
-/// One declared owner for an MTP conditioning port that is also recurrent.
+/// One declared owner for a proposal conditioning port that is also recurrent.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct MtpConditioningState {
+pub struct ProposalConditioningState {
     /// The same workflow cell named by exactly one recurrent input binding.
     #[schemars(length(min = 1))]
     pub state: String,
-    pub initialization: MtpConditioningInitialization,
+    pub initialization: ProposalConditioningInitialization,
 }
 
 /// The workflow initializer materializes cold/reset backing. The first actual
@@ -1213,14 +1216,14 @@ pub struct MtpConditioningState {
 /// later aligned inputs consume the cell's real output, never a second feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum MtpConditioningInitialization {
+pub enum ProposalConditioningInitialization {
     TargetHiddenOnColdOrReset,
 }
 
-/// Declared lifetime of opaque MTP kernel state, separate from tensor recurrence.
+/// Declared lifetime of opaque proposal kernel state, separate from tensor recurrence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum MtpKernelStateLifetime {
+pub enum ProposalKernelStateLifetime {
     /// Restore the declared initial kernel boundary on every proposal outcome.
     ProposalLocal,
     /// Keep only state aligned to the accepted prefix through an explicit participant.
@@ -1229,12 +1232,12 @@ pub enum MtpKernelStateLifetime {
     SessionRetained,
 }
 
-impl MtpProposalState {
+impl ProposalState {
     /// Preserve the original whole-head lifetime when no override is authored.
-    pub fn default_kernel_state_lifetime(&self) -> MtpKernelStateLifetime {
+    pub fn default_kernel_state_lifetime(&self) -> ProposalKernelStateLifetime {
         match self {
-            Self::ProposalLocal => MtpKernelStateLifetime::ProposalLocal,
-            Self::AcceptedPrefix { .. } => MtpKernelStateLifetime::AcceptedPrefix,
+            Self::ProposalLocal => ProposalKernelStateLifetime::ProposalLocal,
+            Self::AcceptedPrefix { .. } => ProposalKernelStateLifetime::AcceptedPrefix,
         }
     }
 }
@@ -1256,10 +1259,10 @@ pub enum CandidateTreeTopology {
     },
 }
 
-/// Explicit target-feature conditioning for a DFlash proposer.
+/// Explicit target-feature conditioning for a masked block proposer.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DFlashConditioning {
+pub struct MaskedBlockConditioning {
     /// Target component outputs, in concatenation order.
     ///
     /// A source must be a floating rank-3 `[batch, sequence, hidden]` output
@@ -1271,21 +1274,21 @@ pub struct DFlashConditioning {
     #[schemars(length(min = 1))]
     pub proposer_input: String,
     /// Structural operation used to combine multiple sources.
-    pub combination: DFlashFeatureCombination,
+    pub combination: MaskedBlockFeatureCombination,
 }
 
-/// How target hidden features are fused before DFlash consumes them.
+/// How target hidden features are fused before the proposer consumes them.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum DFlashFeatureCombination {
+pub enum MaskedBlockFeatureCombination {
     /// Concatenate sources in declaration order along `axis`.
     Concatenate { axis: usize },
 }
 
-/// Flat anchor-plus-mask block presented to one DFlash invocation.
+/// Anchor and masked positions presented to one proposer invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DFlashBlockLayout {
+pub struct MaskedBlockLayout {
     /// Proposer input receiving target-embedding rows for the anchor followed
     /// by the masked candidate positions.
     #[schemars(length(min = 1))]
@@ -1311,10 +1314,10 @@ pub struct DFlashBlockLayout {
     pub mask_token_id: u32,
 }
 
-/// Typed outputs of DFlash proposal and verification.
+/// Typed outputs of masked block proposal and verification.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DFlashOutputs {
+pub struct MaskedBlockOutputs {
     /// Proposer output containing selected candidate token ids
     /// `[batch, proposal]`.
     #[schemars(length(min = 1))]
@@ -1330,20 +1333,20 @@ pub struct DFlashOutputs {
     pub verifier_logits: SpeculativeValueRef,
 }
 
-/// Immutable target weights DFlash reuses.
+/// Immutable target weights reused by a masked block.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DFlashSharedWeights {
+pub struct MaskedBlockSharedWeights {
     /// Target token embedding table used for anchor and mask rows.
     pub input_embedding: TokenEmbeddingSource,
     /// Target output projection passed read-only to the proposer.
-    pub output_projection: DFlashOutputProjection,
+    pub output_projection: MaskedBlockOutputProjection,
 }
 
 /// Target LM-head initializer and the proposer input that borrows it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DFlashOutputProjection {
+pub struct MaskedBlockOutputProjection {
     /// Component owning the immutable initializer.
     #[schemars(length(min = 1))]
     pub component: String,
@@ -1354,13 +1357,13 @@ pub struct DFlashOutputProjection {
     #[schemars(length(min = 1))]
     pub proposer_input: String,
     /// Matrix layout required by the proposer graph.
-    pub layout: DFlashProjectionLayout,
+    pub layout: MaskedBlockProjectionLayout,
 }
 
 /// Layout of the shared output projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum DFlashProjectionLayout {
+pub enum MaskedBlockProjectionLayout {
     HiddenVocabulary,
     VocabularyHidden,
 }
@@ -1368,7 +1371,7 @@ pub enum DFlashProjectionLayout {
 /// How one speculative state cell is reduced to the accepted prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum DFlashStateCommit {
+pub enum MaskedBlockStateCommit {
     /// The component's ordinary state output grows on its declared sequence
     /// axis and is truncated to `baseline + accepted`.
     Sequence { source: SpeculativeValueRef },
@@ -1381,24 +1384,24 @@ pub enum DFlashStateCommit {
     },
 }
 
-/// Exact DFlash structural family.
+/// Exact masked block structural family.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum DFlashStructure {
-    /// Base DFlash: parallel masked-block prediction with target KV injection.
+pub enum MaskedBlockStructure {
+    /// The base layout uses parallel masked-block prediction with target KV injection.
     Base,
-    /// DFlash 2: base DFlash plus an explicit adjacent-candidate selector and
+    /// Version 2 adds an explicit adjacent-candidate selector and
     /// block-local dynamic convolution.
     SelectorConvolutionV1 {
-        selector: DFlashSelectorContract,
-        convolution: DFlashConvolutionContract,
+        selector: MaskedBlockSelectorContract,
+        convolution: MaskedBlockConvolutionContract,
     },
 }
 
-/// DFlash 2 adjacent-candidate selector ABI.
+/// Masked block v2 adjacent-candidate selector ABI.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DFlashSelectorContract {
+pub struct MaskedBlockSelectorContract {
     /// Proposer output containing the selected path `[batch, proposal]`.
     #[schemars(length(min = 1))]
     pub selected_tokens_output: String,
@@ -1416,10 +1419,10 @@ pub struct DFlashSelectorContract {
     pub rank: usize,
 }
 
-/// DFlash 2 block-local grouped dynamic convolution ABI.
+/// Masked block v2 block-local grouped dynamic convolution ABI.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DFlashConvolutionContract {
+pub struct MaskedBlockConvolutionContract {
     #[schemars(range(min = 2))]
     pub kernel_size: usize,
     #[schemars(range(min = 1))]

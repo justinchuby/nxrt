@@ -1141,7 +1141,7 @@ impl NativeDecodeSession {
             None
         };
         let io = io.or(derived_io.as_ref());
-        let mut io_span = nxrt_ort::prof_span!("native.inspect_decode_io");
+        let mut io_span = nxrt_decode::prof_span!("native.inspect_decode_io");
         let input_names = session
             .inputs()
             .iter()
@@ -1609,7 +1609,7 @@ impl NativeDecodeSession {
                 weight_offload_enabled,
                 weight_offload_stable_va,
             );
-            let mut span = nxrt_ort::prof_span!("native.cuda_kv_alloc");
+            let mut span = nxrt_decode::prof_span!("native.cuda_kv_alloc");
             span.set_arg("max_len", capacity.max_len as u64);
             span.set_arg("kv_pairs", present_to_past.len() as u64);
             span.set_arg("graph_capture", graph_capture.is_enabled());
@@ -1685,7 +1685,7 @@ impl NativeDecodeSession {
             && state_pairs.is_empty()
         {
             let max_len = cpu_inplace_kv_max_len_from_env()?;
-            let mut span = nxrt_ort::prof_span!("native.cpu_kv_alloc");
+            let mut span = nxrt_decode::prof_span!("native.cpu_kv_alloc");
             span.set_arg("max_len", max_len as u64);
             span.set_arg("kv_pairs", present_to_past.len() as u64);
             DecodeCpuKvState::new(

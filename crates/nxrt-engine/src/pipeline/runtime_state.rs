@@ -168,7 +168,6 @@ pub(crate) struct WorkerBackend {
     /// built for `EngineDecodeBackend::Native`. The universal interpreter drives
     /// these through the same seam it uses for ORT sessions; see
     /// `docs/architecture/NATIVE_WORKFLOW_BACKEND.md`.
-    #[cfg(feature = "native-backend")]
     pub(crate) native_components: Option<RefCell<super::native_component::NativeComponentSet>>,
     pub(crate) thread_bound: ThreadBound,
 }
@@ -181,14 +180,11 @@ impl WorkerBackend {
     pub(crate) fn new(
         models: PipelineModels,
         execution_islands: Vec<ExecutionIsland>,
-        #[cfg(feature = "native-backend")] native_components: Option<
-            RefCell<super::native_component::NativeComponentSet>,
-        >,
+        native_components: Option<RefCell<super::native_component::NativeComponentSet>>,
     ) -> Self {
         Self {
             models,
             execution_islands,
-            #[cfg(feature = "native-backend")]
             native_components,
             thread_bound: PhantomData,
         }
@@ -307,7 +303,6 @@ pub(crate) struct WorkerRuntimeState {
     >,
     /// Keeps deferred publication owners bound to this exact worker, including
     /// across runtime moves and after its allocation would otherwise be reused.
-    #[cfg(feature = "native-backend")]
     pub(crate) publication_origin: Rc<()>,
     /// Ordered transport-neutral publications from the last committed pass.
     /// This worker is thread-bound, so the execution plan can take the journal
@@ -357,7 +352,6 @@ pub(crate) struct WorkerRuntimeState {
     pub(crate) iteration_runtimes: RefCell<BTreeMap<IterationPolicy, Rc<WorkflowRuntime>>>,
     /// Independent mutable execution owners for package-authored named programs.
     /// All entries share only immutable declaration/graph/weight backing.
-    #[cfg(feature = "native-backend")]
     pub(crate) hosted_program_sources: RefCell<Option<super::NativeProgramSources>>,
     pub(crate) named_programs: RefCell<BTreeMap<String, Rc<WorkflowRuntime>>>,
     pub(crate) adapter_cache: RefCell<adapters::AdapterCache>,
@@ -388,7 +382,6 @@ impl WorkerRuntimeState {
             session_state: RefCell::new(super::session_tables::SessionTable::default()),
             session_effects: RefCell::new(super::session_tables::SessionTable::default()),
             session_outputs: RefCell::new(super::session_tables::SessionTable::default()),
-            #[cfg(feature = "native-backend")]
             publication_origin: Rc::new(()),
             last_output_publications: Rc::new(RefCell::new(Vec::new())),
             last_candidate_tree_block_traces: RefCell::new(Vec::new()),
@@ -396,7 +389,6 @@ impl WorkerRuntimeState {
             session_leases: RefCell::new(HashSet::new()),
             session_turn_versions: RefCell::new(HashMap::new()),
             session_allocation_scope,
-            #[cfg(feature = "native-backend")]
             hosted_program_sources: RefCell::new(None),
             named_programs: RefCell::new(BTreeMap::new()),
             iteration_runtimes: RefCell::new(BTreeMap::new()),

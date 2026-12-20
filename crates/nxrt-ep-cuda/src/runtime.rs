@@ -4016,6 +4016,99 @@ impl CudaRuntime {
             context: self.context.clone(),
         })
     }
+
+    /// Copy immutable bytes into page-locked, device-mapped host memory.
+    ///
+    /// Kernels read the returned table in place over the bus, so a large table
+    /// of which each step touches only a few rows costs no device memory.
+    /// The allocation is write-combined: the device reads it without snooping
+    /// CPU caches, and the host never reads it back.
+    pub fn alloc_mapped_host_copy(&self, bytes: &[u8]) -> Result<MappedHostTable> {
+        const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 0x02;
+        const CU_MEMHOSTALLOC_WRITECOMBINED: u32 = 0x04;
+        self.bind()?;
+        // Page-locking host memory synchronizes the device; see `alloc_raw`.
+        let _section = capture_gate::synchronizing_section();
+        let len = bytes.len().max(1);
+        // SAFETY: `malloc_host` returns a fresh page-locked, device-mapped
+        // allocation of `len` bytes on the bound context. `MappedHostTable`
+        // owns it from here and frees it once on drop.
+        let ptr = unsafe {
+            cudarc::driver::result::malloc_host(
+                len,
+                CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_WRITECOMBINED,
+            )
+        }
+        .map_err(|e| driver_err("cuMemHostAlloc(DEVICEMAP)", e))?;
+        let mut table = MappedHostTable {
+            ptr: ptr.cast::<u8>(),
+            device_ptr: 0,
+            len: bytes.len(),
+            context: self.context.clone(),
+        };
+        // SAFETY: the destination is a live `len`-byte host allocation that
+        // nothing else references yet, and it cannot overlap `bytes`.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), table.ptr, bytes.len()) };
+        let mut device_ptr: CUdeviceptr = 0;
+        // SAFETY: `ptr` was allocated with DEVICEMAP on this context, so the
+        // driver has a device address covering the whole allocation.
+        unsafe { cudarc::driver::sys::cuMemHostGetDevicePointer_v2(&mut device_ptr, ptr, 0) }
+            .result()
+            .map_err(|e| driver_err("cuMemHostGetDevicePointer", e))?;
+        table.device_ptr = device_ptr;
+        Ok(table)
+    }
+}
+
+/// Owned page-locked host table that device kernels read through its mapped
+/// device address. Freed exactly once on drop through the owning CUDA context.
+pub struct MappedHostTable {
+    ptr: *mut u8,
+    device_ptr: CUdeviceptr,
+    len: usize,
+    context: Arc<CudaContext>,
+}
+
+// SAFETY: the table owns one immutable page-locked allocation; its addresses
+// are plain values that may move between threads, and nothing mutates the
+// contents after construction.
+unsafe impl Send for MappedHostTable {}
+unsafe impl Sync for MappedHostTable {}
+
+impl MappedHostTable {
+    /// Device address of the first byte.
+    pub fn device_ptr(&self) -> CUdeviceptr {
+        self.device_ptr
+    }
+
+    /// Number of table bytes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the table is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl std::fmt::Debug for MappedHostTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MappedHostTable")
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+impl Drop for MappedHostTable {
+    fn drop(&mut self) {
+        let _ = self.context.bind_to_thread();
+        // Unpinning synchronizes the device; see `CudaRuntime::alloc_raw`.
+        let _section = capture_gate::synchronizing_section();
+        // SAFETY: `ptr` came from `malloc_host` on this context and is freed
+        // exactly once here.
+        let _ = unsafe { cudarc::driver::result::free_host(self.ptr.cast::<c_void>()) };
+    }
 }
 
 /// Witness that a host→device copy issued on the transfer stream has **completed

@@ -171,7 +171,6 @@ impl Engine {
             "adapter-aware embeddings require an embedding v1 workflow profile; declare profiles.<name>.outputs.embedding instead of bypassing the adapter workflow"
         );
 
-        #[cfg(feature = "native-backend")]
         if self.decode_backend == crate::EngineDecodeBackend::Native {
             let native = self.native_session.as_mut().context("native embedding extraction requires a declared decoder component with a hidden-state output")?;
             let (shape, data, name) = native
@@ -525,7 +524,6 @@ mod tests {
         assert_close(&mean, &expected_mean);
         assert_close(&last, &expected_last);
 
-        #[cfg(feature = "native-backend")]
         {
             let mut native = Engine::from_dir(&fixture("tiny-mtp-full")?, EngineConfig::default())?;
             assert_eq!(native.decode_backend, crate::EngineDecodeBackend::Native);
@@ -564,7 +562,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_embedding_does_not_change_live_conversation() -> anyhow::Result<()> {
         use crate::{GeneratePrompt, GenerateRequest};

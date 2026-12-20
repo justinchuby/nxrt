@@ -7,6 +7,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Opt-in `onnx-torch-importer` binary (`pt2` feature) mapping inspect, convert, and run commands to the PT2 importer and native CPU session APIs.
 
 ## Does not own
+- Backend session options and runtime library discovery. Use the Engine model entry points.
 - Duplicated inference loops, tokenizer/template logic, container parsing, or EP/hardware execution logic.
 - Protocol logic that diverges from `nxrt-server` or `nxrt-engine`.
 

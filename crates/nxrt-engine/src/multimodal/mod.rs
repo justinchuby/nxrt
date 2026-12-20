@@ -5,17 +5,15 @@ use std::path::Path;
 use anyhow::Context;
 use nxrt_metadata::{RuntimeInputRole, SemanticInputRole, TensorDimension};
 use nxrt_model_io::DataType;
+use nxrt_model_io::PipelineAssets;
 use nxrt_model_io::PipelineModelDirectory;
 use nxrt_model_io::Value;
-use nxrt_ort::PipelineModels;
 
 use crate::PipelineGenerateRequest;
 
 mod audio;
 pub mod positions;
-#[cfg(feature = "native-backend")]
 pub(crate) mod windowed_embedding;
-#[cfg(feature = "native-backend")]
 pub mod windowed_image;
 
 pub use audio::{
@@ -406,11 +404,7 @@ pub fn load(
     {
         return Ok(None);
     }
-    let _models = PipelineModels::load_with_ort_session_filter(
-        model_dir,
-        nxrt_ort::SessionOptions::default(),
-        |_| false,
-    )
+    let assets = PipelineAssets::load_resolved(directory, *limits)
     .map_err(|error| {
         anyhow::anyhow!(
             "What: the pipeline components at {} could not be inspected. \
@@ -419,6 +413,7 @@ pub fn load(
             model_dir.display()
         )
     })?;
+    let directory = assets.directory;
     Ok(Some(PipelineSetup {
         generation_defaults: directory
             .metadata

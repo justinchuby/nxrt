@@ -38,7 +38,6 @@ pub mod decode;
 
 #[cfg(feature = "cuda")]
 pub mod device_sampler;
-pub mod eagle3;
 pub mod env;
 pub mod error;
 pub mod governed_allocator;
@@ -46,9 +45,7 @@ pub mod governed_allocator;
 pub mod loader;
 #[cfg(feature = "cuda")]
 mod managed_cuda_allocator;
-pub mod mtp;
 
-pub mod profile;
 pub mod runtime_capability;
 pub mod session;
 mod session_owner;
@@ -58,30 +55,17 @@ pub mod value;
 pub use allocator::{Allocator, MemoryInfo};
 pub use binding::IoBinding;
 pub use decode::{
-    BatchStepLogits, BatchedDecodeSession, BatchedSharedBufferDecodeSession,
-    BatchedStaticCacheDecodeSession, DecodeKvMode, DecodeSession, DecodeSessionOptions,
-    DeviceSampleParams, LogitsD2hStats, SharedBufferBatchOptions, StaticCacheBindingMode,
-    StaticCacheBufferInfo, StaticCacheDecodeOptions, StaticCacheDecodeSession,
-    StaticCacheSignature,
-};
-pub use eagle3::{
-    Eagle3DecodeOptions, Eagle3DecodeSession, Eagle3DraftKvMode, Eagle3HeadSignature,
-    Eagle3PastSnapshot, Eagle3PastTensor, Eagle3StepOutput,
+    BatchedSharedBufferDecodeSession, BatchedStaticCacheDecodeSession, DecodeKvMode, DecodeSession,
+    DecodeSessionOptions, SharedBufferBatchOptions, StaticCacheBindingMode, StaticCacheBufferInfo,
+    StaticCacheDecodeOptions, StaticCacheDecodeSession, StaticCacheSignature,
 };
 pub use env::Environment;
 pub use error::{OrtError, Result};
 pub use loader::PipelineModels;
 #[cfg(feature = "cuda")]
 pub use managed_cuda_allocator::{ManagedCudaAllocatorConfig, ManagedCudaAllocatorStats};
-pub use mtp::{
-    MtpDecodeOptions, MtpDecodeSession, MtpDraftKvMode, MtpHeadSignature, MtpPastSnapshot,
-    MtpStepOutput, MtpTensorView,
-};
 use nxrt_model_io::Value;
 pub use nxrt_runtime_config::EpSelection;
-pub use onnx_model_package::{
-    SelectionRequest as ModelPackageSelection, is_model_package_directory,
-};
 pub use session::{
     ConcurrentRunSupport, CudaAttentionMode, EpCapabilities, ExecutionProviderStatus, HardwareKind,
     ResolvedEp, RunPhaseError, Session, SessionOptions, SkippedExecutionProvider,
@@ -94,7 +78,7 @@ pub use value::OrtValueExt;
 /// Human-readable report of the ONNX Runtime shared library selected for this process.
 ///
 /// Calling this resolves ORT if it has not already been loaded, so it is suitable
-/// for CLI diagnostics such as `nxrt version`.
+/// only for explicit reference diagnostics.
 #[must_use]
 pub fn onnxruntime_library_report() -> String {
     let previous_report_setting = nxrt_ort_sys::set_ort_selection_report_enabled(false);
@@ -120,8 +104,6 @@ pub fn onnxruntime_library_report() -> String {
 mod proposer_graph;
 
 // Private shared contracts used by the ORT adapters.
-use nxrt_model_io::{Tokenizer, TokenizerAsset};
+use nxrt_model_io::Tokenizer;
 
 use nxrt_model_io::{DataType, GraphIo, GraphIoMetadata, TensorInfo};
-
-use nxrt_model_io::interop::ProposerGraphExecution;

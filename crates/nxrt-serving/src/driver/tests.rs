@@ -113,33 +113,45 @@ mod admission_tests {
         }
     }
 
+    fn native_worker_pool(
+        path: std::path::PathBuf,
+        config: nxrt_engine::EngineConfig,
+    ) -> anyhow::Result<(Engine, OwnerEngineWorkerFactory)> {
+        let provider = Arc::new(crate::state::ServerMemoryAuthorities::new(
+            config.limits.vram_limit,
+        ));
+        let engine = Engine::from_dir_with_memory_authority_provider(
+            &path,
+            config.clone(),
+            provider.clone(),
+        )?;
+        let factory = engine.native_cpu_worker_factory(path, config, provider)?;
+        Ok((
+            engine,
+            OwnerEngineWorkerFactory::NativeCpu(Box::new(factory)),
+        ))
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn two_ort_workers_run_distinct_sessions_concurrently_with_colliding_local_ids() {
+    async fn two_native_workers_run_distinct_sessions_concurrently_with_colliding_local_ids() {
         let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm");
-        let model_directory =
-            nxrt_model_io::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
         let config = nxrt_engine::EngineConfig {
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
             ..nxrt_engine::EngineConfig::default()
         };
         let build_config = config.clone();
         let (driver, ()) = EngineDriver::start_workers(
             move || {
-                let engine = Engine::from_dir(&model_dir, build_config.clone())?;
-                let factory = Arc::new(
-                    engine
-                        .ort_worker_factory(model_directory, build_config)
-                        .expect("CPU ORT session supports concurrent Run"),
-                );
-                Ok((engine, (), Arc::new(OwnerEngineWorkerFactory::Ort(factory))))
+                let (engine, factory) = native_worker_pool(model_dir, build_config)?;
+                Ok((engine, (), Arc::new(factory)))
             },
             crate::ParallelWorkerCount::new(2).unwrap(),
             1,
             8,
             Arc::new(Default::default()),
         )
-        .expect("start two ORT workers");
+        .expect("start two Native workers");
 
         let first = driver.create_session().await.expect("first session");
         let second = driver.create_session().await.expect("second session");
@@ -201,29 +213,22 @@ mod admission_tests {
     async fn w2_resource_snapshot_tracks_worker1_host_release_without_worker0_command() {
         let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm");
-        let model_directory =
-            nxrt_model_io::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
         let config = nxrt_engine::EngineConfig {
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
             ..nxrt_engine::EngineConfig::default()
         };
         let build_config = config.clone();
         let (driver, ()) = EngineDriver::start_workers(
             move || {
-                let engine = Engine::from_dir(&model_dir, build_config.clone())?;
-                let factory = Arc::new(
-                    engine
-                        .ort_worker_factory(model_directory, build_config)
-                        .expect("CPU ORT session supports concurrent Run"),
-                );
-                Ok((engine, (), Arc::new(OwnerEngineWorkerFactory::Ort(factory))))
+                let (engine, factory) = native_worker_pool(model_dir, build_config)?;
+                Ok((engine, (), Arc::new(factory)))
             },
             crate::ParallelWorkerCount::new(2).unwrap(),
             1,
             8,
             Arc::new(Default::default()),
         )
-        .expect("start two ORT workers");
+        .expect("start two Native workers");
 
         let mut worker0_at_ready = driver
             .resource_snapshot
@@ -284,29 +289,22 @@ mod admission_tests {
     async fn one_worker_failure_loses_only_its_sessions() {
         let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm");
-        let model_directory =
-            nxrt_model_io::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
         let config = nxrt_engine::EngineConfig {
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
             ..nxrt_engine::EngineConfig::default()
         };
         let build_config = config.clone();
         let (driver, ()) = EngineDriver::start_workers(
             move || {
-                let engine = Engine::from_dir(&model_dir, build_config.clone())?;
-                let factory = Arc::new(
-                    engine
-                        .ort_worker_factory(model_directory, build_config)
-                        .expect("CPU ORT session supports concurrent Run"),
-                );
-                Ok((engine, (), Arc::new(OwnerEngineWorkerFactory::Ort(factory))))
+                let (engine, factory) = native_worker_pool(model_dir, build_config)?;
+                Ok((engine, (), Arc::new(factory)))
             },
             crate::ParallelWorkerCount::new(2).unwrap(),
             1,
             8,
             Arc::new(Default::default()),
         )
-        .expect("start two ORT workers");
+        .expect("start two Native workers");
         let lost = driver.create_session().await.expect("worker 0 session");
         let survivor = driver.create_session().await.expect("worker 1 session");
 
@@ -442,7 +440,6 @@ mod admission_tests {
         driver.shutdown();
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn portable_native_workflow_missing_ack_is_uncertain() {
         let (response, imported) = oneshot::channel::<anyhow::Result<()>>();
@@ -453,20 +450,17 @@ mod admission_tests {
         ));
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn portable_native_workflow_migrates_between_two_real_serving_workers()
     -> anyhow::Result<()> {
         verify_portable_workflow_migration(false).await
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn portable_native_workflow_retirement_failure_keeps_destination() -> anyhow::Result<()> {
         verify_portable_workflow_migration(true).await
     }
 
-    #[cfg(feature = "native-backend")]
     async fn verify_portable_workflow_migration(fail_retirement: bool) -> anyhow::Result<()> {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/decoder");
@@ -648,7 +642,6 @@ mod admission_tests {
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn i32_max_owners_are_refused_by_real_host_backing_before_additional_workers() {
         use nxrt_engine::MemoryAuthorityProvider;
@@ -732,7 +725,6 @@ mod admission_tests {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_partial_startup_joins_owner_and_releases_canonical_memory() {
         use nxrt_engine::MemoryAuthorityProvider;
@@ -800,10 +792,8 @@ mod admission_tests {
     fn partial_worker_startup_rolls_back_and_joins_ready_workers() {
         let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm");
-        let model_directory =
-            nxrt_model_io::ModelDirectory::load(&model_dir).expect("resolve tiny fixture");
         let config = nxrt_engine::EngineConfig {
-            decode_backend: nxrt_engine::EngineDecodeBackend::Ort,
+            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
             ..nxrt_engine::EngineConfig::default()
         };
         let build_config = config.clone();
@@ -812,17 +802,8 @@ mod admission_tests {
 
         let error = match EngineDriver::start_inner(
             move || {
-                let engine = Engine::from_dir(&model_dir, build_config.clone())?;
-                let factory = Arc::new(
-                    engine
-                        .ort_worker_factory(model_directory, build_config)
-                        .expect("CPU ORT session supports concurrent Run"),
-                );
-                Ok((
-                    engine,
-                    (),
-                    Some(Arc::new(OwnerEngineWorkerFactory::Ort(factory))),
-                ))
+                let (engine, factory) = native_worker_pool(model_dir, build_config)?;
+                Ok((engine, (), Some(Arc::new(factory))))
             },
             crate::ParallelWorkerCount::new(2).unwrap(),
             1,
@@ -1142,7 +1123,6 @@ mod admission_tests {
             transcription: None,
             realtime: None,
             runtime_sampling: false,
-            #[cfg(feature = "native-backend")]
             has_native_decode_session: false,
             speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: crate::driver::WorkflowFacts {
@@ -1183,12 +1163,7 @@ mod admission_tests {
         let mut engine = Engine::from_dir(
             &model_dir,
             nxrt_engine::EngineConfig {
-                decode_backend: if cfg!(feature = "native-backend") {
-                    nxrt_engine::EngineDecodeBackend::Native
-                } else {
-                    nxrt_engine::EngineDecodeBackend::Ort
-                },
-                #[cfg(feature = "native-backend")]
+                decode_backend: nxrt_engine::EngineDecodeBackend::Native,
                 native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
                 ..Default::default()
             },
@@ -1276,7 +1251,6 @@ mod admission_tests {
         );
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_slot_state_and_capacity_are_committed_before_terminal_replies() {
         let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1653,7 +1627,6 @@ mod admission_tests {
             transcription: None,
             realtime: None,
             runtime_sampling: false,
-            #[cfg(feature = "native-backend")]
             has_native_decode_session: false,
             speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: WorkflowFacts {
@@ -1721,7 +1694,6 @@ mod admission_tests {
             transcription: None,
             realtime: None,
             runtime_sampling: false,
-            #[cfg(feature = "native-backend")]
             has_native_decode_session: false,
             speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: WorkflowFacts {
@@ -2223,7 +2195,7 @@ mod driver_delivery_tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod native_batch_queue_tests {
     use super::*;
     use nxrt_engine::TokenBatchSink;
@@ -2539,7 +2511,7 @@ mod native_batch_queue_tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod native_fork_publication_tests {
     use super::*;
 

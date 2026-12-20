@@ -119,7 +119,7 @@
 //! QWEN14B_HEAD_DIR=/models/qwen14b-zp \
 //! QWEN14B_SEQ_DIR=/models/qwen14b-zp-seqmajor \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
-//!   --features cuda,native-backend \
+//!   --features native-cuda \
 //!   --test qwen14b_kv_floor_sweep_native_cuda \
 //!   -- --ignored --nocapture --test-threads=1
 //! ```
