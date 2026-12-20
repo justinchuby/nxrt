@@ -843,8 +843,7 @@ impl PluginCompiledKernel {
                      more than {MAX_PLUGIN_THREAD_STATES} threads, and it holds per-thread state \
                      for each. Why: plugin state is created per executing thread because plugins \
                      may be thread-affine, so a caller creating a fresh thread per call would \
-                     grow it without bound. Fix by running generation from a bounded thread pool, \
-                     or set ONNX_GENAI_BACKEND=ort to run without the plugin",
+                     grow it without bound. Fix by running generation from a bounded thread pool.",
                     self.shared.index
                 )));
             }

@@ -74,11 +74,11 @@ ONNX_GENAI_METAL_EP_LIB=$MLX ./target/release/nxrt \
   --profile-trace examples/traces/qwen2.5-0.5b-ort-mlx.perfetto.json \
   generate models/qwen2.5-0.5b --prompt "$P" --max-new-tokens 24 --temperature 0
 
-ONNX_GENAI_BACKEND=native ./target/release/nxrt \
+./target/release/nxrt \
   --profile-trace examples/traces/qwen2.5-0.5b-native-cpu.perfetto.json \
   generate models/qwen2.5-0.5b --prompt "$P" --max-new-tokens 4 --temperature 0
 
-ONNX_GENAI_BACKEND=native ONNX_GENAI_METAL_EP_LIB=$MLX ./target/release/nxrt \
+ONNX_GENAI_METAL_EP_LIB=$MLX ./target/release/nxrt \
   --profile-trace examples/traces/qwen2.5-0.5b-native-mlx.perfetto.json \
   generate models/qwen2.5-0.5b --prompt "$P" --max-new-tokens 12 --temperature 0
 ```

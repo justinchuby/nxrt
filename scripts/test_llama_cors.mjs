@@ -52,7 +52,7 @@ try {
   for (const name of Object.keys(env)) {
     if (name.startsWith('LLAMA_ARG_CORS_') || name === 'LLAMA_ARG_NO_CORS_CREDENTIALS' || name === 'LLAMA_API_KEY' || name === 'LLAMA_ARG_API_KEY_FILE') delete env[name];
   }
-  child = spawn(binary, ['serve', 'tests/fixtures/tiny-llm', '--backend', 'native', '--addr', new URL(backend).host,
+  child = spawn(binary, ['serve', 'tests/fixtures/tiny-llm', '--addr', new URL(backend).host,
     '--api-key', key, '--cors-origins', pages[0].origin, '--max-output-tokens', '32'],
   { env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
   let spawnError;

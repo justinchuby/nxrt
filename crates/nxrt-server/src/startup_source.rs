@@ -777,7 +777,18 @@ mod tests {
         .into_iter()
         .map(|name| (name.into(), std::fs::read(fixture.join(name)).unwrap()))
         .collect();
-        let hub=source_hub(BTreeMap::from([("owner/native".into(),native),("owner/preset".into(),BTreeMap::from([("preset.ini".into(),b"[*]\nbackend=native\ndevice=cpu\n[served]\nhf-repo=owner/native\nload-on-startup=true\n".to_vec())]))])).await;
+        let hub = source_hub(BTreeMap::from([
+            ("owner/native".into(), native),
+            (
+                "owner/preset".into(),
+                BTreeMap::from([(
+                    "preset.ini".into(),
+                    b"[*]\ndevice=cpu\n[served]\nhf-repo=owner/native\nload-on-startup=true\n"
+                        .to_vec(),
+                )]),
+            ),
+        ]))
+        .await;
         for (repository, last_grammar, id, is_router) in [
             ("owner/native", r#"root ::= "world""#, "owner/native", false),
             ("owner/preset", "root ::= ?", "served", true),
@@ -867,7 +878,7 @@ mod tests {
         .collect();
         let hub = source_hub(BTreeMap::from([
             ("owner/native".into(), native),
-            ("owner/preset".into(), BTreeMap::from([("preset.ini".into(), b"[*]\nbackend=native\ndevice=cpu\nctx-size=8\ntemp=0.8\ntop-k=1\n[served]\nhf-repo=owner/native\nload-on-startup=true\ndedup-cache-models=true\ntemp=0\n".to_vec())])),
+            ("owner/preset".into(), BTreeMap::from([("preset.ini".into(), b"[*]\ndevice=cpu\nctx-size=8\ntemp=0.8\ntop-k=1\n[served]\nhf-repo=owner/native\nload-on-startup=true\ndedup-cache-models=true\ntemp=0\n".to_vec())])),
         ])).await;
         let root = tempfile::tempdir().unwrap();
         let state = prepare_catalog(
@@ -1187,7 +1198,7 @@ mod tests {
         );
         let presets = crate::model_preset::ModelPresets::parse(
             std::path::Path::new("authored.ini"),
-            b"[owner/package:small]\nbackend=native\ndevice=cpu\ntemp=0\nload-on-startup=true\n",
+            b"[owner/package:small]\ndevice=cpu\ntemp=0\nload-on-startup=true\n",
         )
         .unwrap();
         let before = trace.lock().unwrap().len();
@@ -1224,7 +1235,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let catalog = tempfile::tempdir().unwrap();
         let ini = catalog.path().join("models.ini");
-        std::fs::write(&ini, "[*]\nbackend=native\ndevice=cpu\ntemp=0\n[owner/native]\nhf-repo=owner/native\n[not-downloaded]\nhf-repo=owner/absent\n").unwrap();
+        std::fs::write(&ini, "[*]\ndevice=cpu\ntemp=0\n[owner/native]\nhf-repo=owner/native\n[not-downloaded]\nhf-repo=owner/absent\n").unwrap();
         let mut cfg = config(root.path());
         cfg.model_cache_max_models = std::num::NonZeroUsize::new(1).unwrap();
         let state = prepare_catalog(

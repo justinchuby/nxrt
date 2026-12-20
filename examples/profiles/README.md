@@ -37,14 +37,14 @@ ONNX_GENAI_EP=cpu ./target/release/nxrt --profile \
   --max-new-tokens 200 --temperature 0
 
 # native CPU FP32 (the SPMD pool is the default; no env var needed)
-ONNX_GENAI_BACKEND=native ONNX_GENAI_EP=cpu \
+ONNX_GENAI_EP=cpu \
   ./target/release/nxrt --profile \
   generate models/qwen2.5-0.5b \
   --prompt "Write a short Rust function that reverses a string." \
   --max-new-tokens 200 --temperature 0
 
 # native CPU FP16
-ONNX_GENAI_BACKEND=native ONNX_GENAI_EP=cpu \
+ONNX_GENAI_EP=cpu \
   ./target/release/nxrt --profile \
   generate models/qwen2.5-0.5b-f16 \
   --prompt "Write a short Rust function that reverses a string." \
@@ -60,7 +60,7 @@ print(os.path.join(os.path.dirname(onnxruntime_mlx.__file__), "libonnxruntime_ml
 ./target/release/nxrt --profile generate models/qwen2.5-0.5b ...
 ```
 
-For the native backend, set `ONNX_GENAI_BACKEND=native`. The persistent SPMD
+The persistent SPMD
 pool is the default; no additional env var is needed. For the FP16 model, point
 at `models/qwen2.5-0.5b-f16`.
 

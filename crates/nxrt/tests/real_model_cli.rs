@@ -53,8 +53,7 @@ fn tinystories_cli_generates_coherent_english() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "real-model test: run scripts/build_qwen.sh to create models/qwen2.5-0.5b"]
-fn qwen_cli_applies_chat_template_and_generates_deterministically_on_cpu_ort() -> anyhow::Result<()>
-{
+fn qwen_cli_applies_chat_template_and_generates_deterministically_on_cpu() -> anyhow::Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let model_dir = root.join("models/qwen2.5-0.5b");
     for required_file in ["model.onnx", "tokenizer.json", "tokenizer_config.json"] {
@@ -67,12 +66,11 @@ fn qwen_cli_applies_chat_template_and_generates_deterministically_on_cpu_ort() -
     }
 
     let output = cli(&root)
-        .env("ONNX_GENAI_EP", "cpu")
         .args([
             "generate",
             model_dir.to_str().expect("model path is valid UTF-8"),
-            "--backend",
-            "ort",
+            "--device",
+            "cpu",
             "--max-new-tokens",
             "8",
             "--temperature",
@@ -95,7 +93,7 @@ fn qwen_cli_applies_chat_template_and_generates_deterministically_on_cpu_ort() -
     );
     assert!(
         !stderr.contains("missing from input feed"),
-        "ORT reported an undeclared required graph input; stderr:\n{stderr}"
+        "Native reported an undeclared required graph input; stderr:\n{stderr}"
     );
 
     let answer = stdout.trim();

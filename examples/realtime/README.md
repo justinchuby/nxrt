@@ -12,7 +12,7 @@ credentials. It connects directly to the native `/v1/realtime` WebSocket.
    ```powershell
    cargo build --release -p nxrt-server --no-default-features
    .\target\release\onnx-genai-server.exe C:\models\model.gguf `
-     --backend native --device cpu --addr 127.0.0.1:8080 --model-id native-omni `
+     --device cpu --addr 127.0.0.1:8080 --model-id native-omni `
      --mmproj C:\models\mmproj.gguf --hf-config C:\models\config.json `
      --gguf-source-config processor=C:\models\processor_config.json `
      --gguf-source-config audio_codec=C:\models\audio_tokenizer\config.json `

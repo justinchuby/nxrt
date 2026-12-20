@@ -58,9 +58,7 @@ The CPU wheel build matrix targets:
 | macOS | arm64 (Apple Silicon) |
 
 There is **no published macOS x86_64 (Intel) wheel** in the current matrix.
-Native CPU generation requires no installed ORT or MLX Python package. Explicit
-ORT reference execution needs a matching library selected by the shared backend
-configuration; it does not change the Native default.
+Native CPU generation requires no installed ORT or MLX Python package.
 
 ## API
 
@@ -335,10 +333,8 @@ token IDs retain their Rust owners until explicitly converted for Python.
 
 `nxrt.genai` is the canonical generation API; the independent
 `nxrt-server` wheel continues to provide the `nxrt` CLI and server.
-The `ort`, `ort-cuda`, and `mlx` extras install optional reference/plugin packages.
-Reference CUDA additionally requires a build with the `ort-cuda` Cargo feature;
-Native CUDA wheels select `cuda`. Library paths/backend selection are explicit
-shared runtime configuration, not imports of optional Python packages.
+The `mlx` extra installs the optional MLX plugin on Apple Silicon.
+Use the Rust differential tests for ONNX Runtime comparisons.
 
 Run installed-wheel Native acceptance with no ORT/MLX installed:
 

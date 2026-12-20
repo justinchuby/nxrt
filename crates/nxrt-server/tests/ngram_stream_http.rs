@@ -21,18 +21,10 @@ struct Flags {
     engine: nxrt_server::runtime_args::EngineArgs,
 }
 fn strategy_arguments(strategy: &str) -> Vec<String> {
-    let mut arguments = [
-        "test",
-        "--backend",
-        "native",
-        "--device",
-        "cpu",
-        "--spec-type",
-        strategy,
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect::<Vec<_>>();
+    let mut arguments = ["test", "--device", "cpu", "--spec-type", strategy]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
     if strategy == "ngram-mod" {
         arguments.extend([
             "--spec-ngram-mod-n-match".into(),
@@ -639,7 +631,7 @@ async fn metadata_mtp_http_inherits_for_buffered_and_streaming_while_explicit_no
     let mut expected_text = None;
     for explicit_none in [true, false] {
         for stream in [false, true] {
-            let mut arguments = vec!["test", "--backend", "native", "--device", "cpu"];
+            let mut arguments = vec!["test", "--device", "cpu"];
             if explicit_none {
                 arguments.extend(["--spec-type", "none"]);
             }

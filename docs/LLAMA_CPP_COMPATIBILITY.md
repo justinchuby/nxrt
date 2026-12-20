@@ -7,11 +7,7 @@ The [behavioral acceptance matrix](LLAMA_CPP_BEHAVIOR_MATRIX.md) links concrete
 test assertions and preserves unfinished requirements. Source links are distinct
 from revision-bound runtime receipts and full upstream parity.
 
-Native execution is enabled and selected by default in the engine, facade, CLI
-and server. ORT is an explicitly selected reference backend for tests and
-comparisons: use `--backend ort` or `EngineDecodeBackend::Ort`. Native failures
-remain visible instead of automatically switching production requests to ORT.
-The opt-in auto selector is also a reference/testing mode.
+The CLI and server run Native. Device selection uses `--device`.
 
 Ordinary engine and server tests select Native by default; explicit ORT reference
 tests are kept separate. Native acceptance runs set ORT library paths to missing

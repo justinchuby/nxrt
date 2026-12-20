@@ -163,8 +163,6 @@ try {
       "serve",
       fixture.directory,
       "--metrics",
-      "--backend",
-      "native",
       "--addr",
       `127.0.0.1:${port}`,
       "--cors-origins",

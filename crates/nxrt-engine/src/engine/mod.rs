@@ -1262,7 +1262,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("EngineDecodeBackend::Native"), "{error}");
-        assert!(error.contains("ONNX_GENAI_BACKEND=native"), "{error}");
+        assert!(!error.contains("ONNX_GENAI_BACKEND"), "{error}");
     }
 
     #[test]
