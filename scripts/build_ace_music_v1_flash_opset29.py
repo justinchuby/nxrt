@@ -31,9 +31,12 @@ import onnx_ir as ir
 from onnxscript import BOOL, FLOAT, INT64, script
 from onnxscript.values import Opset
 
-op = Opset("", 29)
+if __package__:
+    from .onnx_projections import OPSET
+else:
+    from onnx_projections import OPSET
 
-OPSET = 29
+op = Opset("", OPSET)
 IR_VERSION = 14
 
 # Compact dimensions preserving every rank, dtype, and architectural invariant.
@@ -76,7 +79,7 @@ def build_text_tower(rng: np.random.Generator, out_dir: Path) -> None:
         pw = op.Constant(value=onnx.numpy_helper.from_array(proj_w, "proj_w"))
         h = op.Gather(emb_tbl, text_ids, axis=0)
         h = op.RMSNormalization(h, nw, axis=-1, epsilon=1e-6)
-        text_cond = op.MatMul(h, pw)
+        text_cond = op.Gemm(h, pw)
         return text_cond
 
     proto = text_tower.to_model_proto(
@@ -115,13 +118,13 @@ def build_lm_prelude(rng: np.random.Generator, out_dir: Path) -> None:
 
         h = op.Gather(emb_tbl, input_ids, axis=0)
         h_norm = op.RMSNormalization(h, nw, axis=-1, epsilon=1e-6)
-        hidden_base = op.Add(h, op.MatMul(h_norm, pw))
+        hidden_base = op.Add(h, op.Gemm(h_norm, pw))
 
         # Produce K/V and append along sequence axis=2; fold KV history back into hidden.
         b_dim = op.Shape(hidden_base, start=0, end=1)
         s_dim = op.Shape(hidden_base, start=1, end=2)
-        k_4d = op.Transpose(op.Reshape(op.MatMul(h_norm, kvw), op.Concat(b_dim, s_dim, c_heads, axis=0)), perm=[0, 2, 1, 3])
-        v_4d = op.Transpose(op.Reshape(op.MatMul(h_norm, vw), op.Concat(b_dim, s_dim, c_heads, axis=0)), perm=[0, 2, 1, 3])
+        k_4d = op.Transpose(op.Reshape(op.Gemm(h_norm, kvw), op.Concat(b_dim, s_dim, c_heads, axis=0)), perm=[0, 2, 1, 3])
+        v_4d = op.Transpose(op.Reshape(op.Gemm(h_norm, vw), op.Concat(b_dim, s_dim, c_heads, axis=0)), perm=[0, 2, 1, 3])
         present_key = op.Concat(past_key, k_4d, axis=2)
         present_value = op.Concat(past_value, v_4d, axis=2)
         kv_ctx = op.Reshape(
@@ -148,7 +151,7 @@ def build_lm_prelude(rng: np.random.Generator, out_dir: Path) -> None:
         # separate initial recurrent state vs projected prelude write).
         state_ctx = op.Mul(op.Add(op.Add(kv_ctx, ssm_ctx), conv_ctx), op.Constant(value_float=0.25))
         hidden = op.Add(hidden_base, state_ctx)
-        init_state = op.Add(op.MatMul(h_norm, iw), state_ctx)
+        init_state = op.Add(op.Gemm(h_norm, iw), state_ctx)
 
         return hidden, init_state, present_key, present_value, ssm_out, conv_out
 
@@ -219,17 +222,16 @@ def build_lm_recurrent_block(rng: np.random.Generator, out_dir: Path) -> None:
 
         # RMSNorm + SwiGLU MLP + residual.
         h_norm = op.RMSNormalization(injected, nw, axis=-1, epsilon=1e-6)
-        gate = op.MatMul(h_norm, gw)
-        silu_gate = op.Mul(gate, op.Sigmoid(gate))
-        mlp_out = op.MatMul(op.Mul(silu_gate, op.MatMul(h_norm, uw)), dw)
+        gate = op.Gemm(h_norm, gw)
+        mlp_out = op.Gemm(op.SwiGLU(gate, op.Gemm(h_norm, uw)), dw)
         hidden_base = op.Add(injected, mlp_out)
 
         # Per-pass hybrid state updates (KV + SSM + conv) folded back into hidden
         # so cross-pass state corruption directly alters downstream activations.
         b_dim = op.Shape(hidden_base, start=0, end=1)
         s_dim = op.Shape(hidden_base, start=1, end=2)
-        k_4d = op.Transpose(op.Reshape(op.MatMul(h_norm, kvw), op.Concat(b_dim, s_dim, c_heads, axis=0)), perm=[0, 2, 1, 3])
-        v_4d = op.Transpose(op.Reshape(op.MatMul(h_norm, vw), op.Concat(b_dim, s_dim, c_heads, axis=0)), perm=[0, 2, 1, 3])
+        k_4d = op.Transpose(op.Reshape(op.Gemm(h_norm, kvw), op.Concat(b_dim, s_dim, c_heads, axis=0)), perm=[0, 2, 1, 3])
+        v_4d = op.Transpose(op.Reshape(op.Gemm(h_norm, vw), op.Concat(b_dim, s_dim, c_heads, axis=0)), perm=[0, 2, 1, 3])
         present_key = op.Concat(past_key, k_4d, axis=2)
         present_value = op.Concat(past_value, v_4d, axis=2)
         kv_ctx = op.Reshape(
@@ -306,8 +308,8 @@ def build_lm_coda(rng: np.random.Generator, out_dir: Path) -> None:
 
         b_dim = op.Shape(hidden, start=0, end=1)
         s_dim = op.Shape(hidden, start=1, end=2)
-        k_4d = op.Transpose(op.Reshape(op.MatMul(h_norm, kvw), op.Concat(b_dim, s_dim, c_heads, axis=0)), perm=[0, 2, 1, 3])
-        v_4d = op.Transpose(op.Reshape(op.MatMul(h_norm, vw), op.Concat(b_dim, s_dim, c_heads, axis=0)), perm=[0, 2, 1, 3])
+        k_4d = op.Transpose(op.Reshape(op.Gemm(h_norm, kvw), op.Concat(b_dim, s_dim, c_heads, axis=0)), perm=[0, 2, 1, 3])
+        v_4d = op.Transpose(op.Reshape(op.Gemm(h_norm, vw), op.Concat(b_dim, s_dim, c_heads, axis=0)), perm=[0, 2, 1, 3])
         present_key = op.Concat(past_key, k_4d, axis=2)
         present_value = op.Concat(past_value, v_4d, axis=2)
         kv_ctx = op.Reshape(
@@ -328,7 +330,7 @@ def build_lm_coda(rng: np.random.Generator, out_dir: Path) -> None:
         conv_ctx = op.Reshape(op.ReduceMean(conv_out, c2, keepdims=0), op.Concat(b_dim, c_ctx_shape, axis=0))
 
         state_ctx = op.Mul(op.Add(op.Add(kv_ctx, ssm_ctx), conv_ctx), op.Constant(value_float=0.25))
-        logits = op.MatMul(op.Add(h_norm, state_ctx), hw)
+        logits = op.Gemm(op.Add(h_norm, state_ctx), hw)
 
         return logits, present_key, present_value, ssm_out, conv_out
 
@@ -414,13 +416,13 @@ def build_dit_step(rng: np.random.Generator, out_dir: Path) -> None:
         m_cond = op.Transpose(op.Gather(te, music_tokens, axis=0), perm=[0, 2, 1])
         # Pooled text conditioning [B, TEXT_HIDDEN] -> [B, LATENT_CH, 1]
         t_pool = op.ReduceMean(text_cond, op.Constant(value_ints=[1]), keepdims=0)
-        t_cond = op.Unsqueeze(op.MatMul(t_pool, tp), op.Constant(value_ints=[2]))
+        t_cond = op.Unsqueeze(op.Gemm(t_pool, tp), op.Constant(value_ints=[2]))
         # Timestep modulation scalar
         t_scale = op.Mul(op.Cast(step_index, to=onnx.TensorProto.FLOAT), op.Constant(value_float=0.1))
 
         x = op.Add(op.Add(latent_in, m_cond), t_cond)
         x_t = op.Transpose(x, perm=[0, 2, 1])
-        v = op.Transpose(op.MatMul(x_t, vw), perm=[0, 2, 1])
+        v = op.Transpose(op.Gemm(x_t, vw), perm=[0, 2, 1])
         v = op.Mul(v, op.Add(op.Constant(value_float=1.0), t_scale))
         latent_out = op.Add(latent_in, op.Mul(v, dt))
         return latent_out

@@ -16,34 +16,42 @@ pub(super) fn is_slice(node: &Node, opset: u64) -> bool {
         && node.attributes.is_empty()
 }
 
-fn parameter_count(node: &Node, rank: usize, shapes: &[Shape]) -> Option<usize> {
-    let [data, starts, ends, optional @ ..] = shapes else {
-        return None;
-    };
-    let [count] = starts.as_slice() else {
-        return None;
-    };
-    let count = count.as_static()?;
-    if shapes.len() != node.inputs().len()
-        || data.len() != rank
-        || !(1..=4).contains(&rank)
-        || count > rank
-        || starts != ends
-        || node.inputs()[3..]
-            .iter()
-            .zip(optional)
-            .any(|(slot, shape)| slot.is_some() && shape != starts)
-    {
-        return None;
+// Only known extents constrain admission. The concrete vector lengths
+// are checked again for each plan, including forwarded views.
+fn compatible_bounds(node: &Node, rank: usize, shapes: &[Shape]) -> bool {
+    if !(1..=4).contains(&rank) || shapes.len() != node.inputs().len() {
+        return false;
     }
-    Some(count)
+    let mut known = None;
+    for (slot, shape) in node.inputs().iter().zip(shapes).skip(1) {
+        if slot.is_none() {
+            continue;
+        }
+        let [dim] = shape.as_slice() else {
+            return false;
+        };
+        if let Some(n) = dim.as_static() {
+            if n > rank || known.is_some_and(|prev| prev != n) {
+                return false;
+            }
+            known = Some(n);
+        }
+    }
+    true
+}
+
+fn supported_type(dtype: DataType) -> bool {
+    matches!(
+        dtype,
+        DataType::Float32 | DataType::Float16 | DataType::BFloat16
+    ) || (cfg!(target_endian = "little") && dtype == DataType::Int64)
 }
 
 pub(super) fn supports(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> bool {
     let Some(data) = shapes.first() else {
         return false;
     };
-    parameter_count(node, data.len(), shapes).is_some()
+    compatible_bounds(node, data.len(), shapes)
         && super::checked_dims(
             &data
                 .iter()
@@ -53,12 +61,20 @@ pub(super) fn supports(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> bo
         )
         .is_some()
         && dtypes.len() == node.inputs().len()
-        && (dtypes[0] == DataType::Float32
-            || (cfg!(target_endian = "little") && dtypes[0] == DataType::Int64))
+        && supported_type(dtypes[0])
         && node.inputs()[1..]
             .iter()
             .zip(&dtypes[1..])
             .all(|(slot, &kind)| slot.is_none() || kind == DataType::Int64)
+}
+
+fn bound_count(shape: &[usize], rank: usize) -> Result<usize> {
+    match shape {
+        &[count] if count <= rank => Ok(count),
+        _ => Err(EpError::KernelFailed(format!(
+            "ML Drift Slice starts has shape {shape:?}, supply a vector with at most {rank} entries for rank {rank} data"
+        ))),
+    }
 }
 
 fn bounds<'a>(input: &TensorView<'a>, len: usize, label: &str) -> Result<&'a [i64]> {
@@ -71,7 +87,8 @@ fn bounds<'a>(input: &TensorView<'a>, len: usize, label: &str) -> Result<&'a [i6
         || (len != 0 && (data.is_null() || !data.is_aligned()))
     {
         return Err(EpError::KernelFailed(format!(
-            "ML Drift Slice {label} requires a dense host INT64 vector of length {len}"
+            "ML Drift Slice {label} requires a dense host INT64 vector of length {len}, got {:?} {:?}",
+            input.dtype, input.shape
         )));
     }
     input.validate()?;
@@ -84,7 +101,6 @@ fn bounds<'a>(input: &TensorView<'a>, len: usize, label: &str) -> Result<&'a [i6
 
 pub(super) struct SliceKernel {
     backend: Arc<Backend>,
-    count: usize,
     compiled: Mutex<Option<CompiledSlice>>,
 }
 
@@ -96,50 +112,37 @@ struct CompiledSlice {
 }
 
 impl SliceKernel {
-    pub(super) fn new(node: &Node, shapes: &[Vec<usize>], backend: Arc<Backend>) -> Result<Self> {
-        let symbolic = shapes
-            .iter()
-            .map(|shape| nxrt_ir::static_shape(shape.iter().copied()))
-            .collect::<Vec<_>>();
-        let count = parameter_count(node, shapes.first().map_or(0, Vec::len), &symbolic)
-            .ok_or_else(|| {
-                EpError::KernelFailed(format!("ML Drift Slice cannot use input shapes {shapes:?}"))
-            })?;
-        Ok(Self {
+    pub(super) fn new(backend: Arc<Backend>) -> Self {
+        Self {
             backend,
-            count,
             compiled: Mutex::new(None),
-        })
+        }
     }
-}
 
-impl SliceKernel {
     fn plan(&self, inputs: &[TensorView<'_>]) -> Result<Vec<SliceAxisPlan>> {
         let [source, starts, ends, optional @ ..] = inputs else {
             return Err(EpError::KernelFailed(
                 "ML Drift Slice requires data, starts, and ends".into(),
             ));
         };
-        let starts = bounds(starts, self.count, "starts")?;
-        let ends = bounds(ends, self.count, "ends")?;
-        let read_optional = |position: usize, label: &str| {
-            optional
-                .get(position)
-                .filter(|view| !view.is_absent())
-                .map(|view| bounds(view, self.count, label))
-                .transpose()
-        };
-        let (axes, steps) = slice_axes_steps(
-            self.count,
-            read_optional(0, "axes")?,
-            read_optional(1, "steps")?,
-        );
         let input_shape = source.shape;
         if !(1..=4).contains(&input_shape.len()) {
             return Err(EpError::KernelFailed(format!(
                 "ML Drift Slice requires rank 1–4 data, got {input_shape:?}"
             )));
         }
+        let count = bound_count(starts.shape, input_shape.len())?;
+        let starts = bounds(starts, count, "starts")?;
+        let ends = bounds(ends, count, "ends")?;
+        let read_optional = |position: usize, label: &str| {
+            optional
+                .get(position)
+                .filter(|view| !view.is_absent())
+                .map(|view| bounds(view, count, label))
+                .transpose()
+        };
+        let (axes, steps) =
+            slice_axes_steps(count, read_optional(0, "axes")?, read_optional(1, "steps")?);
         slice_plan(input_shape, starts, ends, &axes, &steps)
     }
 }
@@ -174,7 +177,7 @@ impl Kernel for SliceKernel {
         if source.is_absent()
             || !source.is_contiguous()
             || !source.device.is_host_accessible()
-            || !matches!(source.dtype, DataType::Float32 | DataType::Int64)
+            || !supported_type(source.dtype)
         {
             return None;
         }
@@ -186,6 +189,16 @@ impl Kernel for SliceKernel {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        if inputs
+            .first()
+            .is_some_and(|x| matches!(x.dtype, DataType::Float16 | DataType::BFloat16))
+        {
+            // A half-word view can begin or end inside a GPU word. Preserve
+            // payload bits and copy only the selected runs on shared storage.
+            // SAFETY: Kernel execution supplies live, initialized inputs and
+            // writable outputs. The helper checks host access and overlap.
+            return unsafe { nxrt_ep_api::tensor::host_slice::copy_slice(inputs, outputs) };
+        }
         let plan = self.plan(inputs)?;
         let source = &inputs[0];
         let input_shape = source.shape;
@@ -196,7 +209,7 @@ impl Kernel for SliceKernel {
                 "ML Drift Slice requires one output".into(),
             ));
         };
-        if !matches!(source.dtype, DataType::Float32 | DataType::Int64)
+        if !supported_type(source.dtype)
             || source.is_absent()
             || !source.is_contiguous()
             || !source.device.device_type.is_host_accessible()
@@ -360,6 +373,46 @@ MAIN_FUNCTION($0) {{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbolic_bounds_still_check_known_lengths_and_runtime_rank() {
+        use nxrt_ir::{Dim, NodeId, SymbolId, ValueId};
+        let node = Node::new(
+            NodeId(0),
+            "Slice",
+            (0..5).map(|i| Some(ValueId(i))).collect(),
+            vec![ValueId(5)],
+        );
+        let sym = Dim::Symbolic(SymbolId(0));
+        let one = Dim::Static(1);
+        let mut shapes = [vec![sym, one], vec![sym], vec![one], vec![one], vec![sym]];
+        let mut types = [DataType::Int64; 5];
+        for dtype in [
+            DataType::Float16,
+            DataType::BFloat16,
+            DataType::Float32,
+            DataType::Int64,
+        ] {
+            types[0] = dtype;
+            assert!(supports(&node, &shapes, &types));
+        }
+        types[0] = DataType::String;
+        assert!(!supports(&node, &shapes, &types));
+        types[0] = DataType::Float32;
+        shapes[3] = vec![Dim::Static(2)];
+        assert!(!supports(&node, &shapes, &types));
+        shapes[3] = vec![one, one];
+        assert!(!supports(&node, &shapes, &types));
+        assert_eq!(bound_count(&[0], 2).unwrap(), 0);
+        assert_eq!(bound_count(&[2], 2).unwrap(), 2);
+        assert!(
+            bound_count(&[3], 2)
+                .unwrap_err()
+                .to_string()
+                .contains("at most 2")
+        );
+        assert!(bound_count(&[], 2).is_err());
+    }
 
     #[test]
     fn only_dense_slice_ranges_can_forward_storage() {

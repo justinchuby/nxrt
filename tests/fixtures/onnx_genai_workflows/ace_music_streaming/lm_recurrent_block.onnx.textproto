@@ -318,41 +318,28 @@ graph {
     input: "gw"
     output: "gate"
     name: "n28"
-    op_type: "MatMul"
-  }
-  node {
-    input: "gate"
-    output: "tmp_4"
-    name: "n29"
-    op_type: "Sigmoid"
-  }
-  node {
-    input: "gate"
-    input: "tmp_4"
-    output: "silu_gate"
-    name: "n30"
-    op_type: "Mul"
+    op_type: "Gemm"
   }
   node {
     input: "h_norm"
     input: "uw"
     output: "tmp_5"
     name: "n31"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   node {
-    input: "silu_gate"
+    input: "gate"
     input: "tmp_5"
     output: "tmp_6"
     name: "n32"
-    op_type: "Mul"
+    op_type: "SwiGLU"
   }
   node {
     input: "tmp_6"
     input: "dw"
     output: "mlp_out"
     name: "n33"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   node {
     input: "injected"
@@ -398,7 +385,7 @@ graph {
     input: "kvw"
     output: "tmp_7"
     name: "n37"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   node {
     input: "b_dim"
@@ -439,7 +426,7 @@ graph {
     input: "vw"
     output: "tmp_10"
     name: "n41"
-    op_type: "MatMul"
+    op_type: "Gemm"
   }
   node {
     input: "b_dim"

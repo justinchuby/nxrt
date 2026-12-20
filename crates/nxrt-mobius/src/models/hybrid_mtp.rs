@@ -193,33 +193,19 @@ impl HybridMtpTask {
                 // pooled/tail are not needed; supply tiny zero dummies that are
                 // dead-code-eliminated by IndexedMixer::forward's all_visible path.
                 let mut op = graph.ops();
-                let pooled_keys = op.onnx(
-                    "ConstantOfShape",
-                    &[Input::Ints(&[1, 1, g.index_width as i64])],
-                    &[(
-                        "value",
-                        Attribute::Tensor(TensorData::from_raw(
-                            cache_dtype,
-                            vec![1],
-                            vec![0u8; cache_dtype.byte_size()],
-                        )),
-                    )],
+                let pooled_keys = crate::nn::zeros(
+                    &mut op,
+                    Input::Ints(&[1, 1, g.index_width as i64]),
+                    cache_dtype,
                 )?;
-                let tail = op.onnx(
-                    "ConstantOfShape",
-                    &[Input::Ints(&[
+                let tail = crate::nn::zeros(
+                    &mut op,
+                    Input::Ints(&[
                         1,
                         g.compression as i64,
                         (g.index_width + 2 * g.rope_width) as i64,
-                    ])],
-                    &[(
-                        "value",
-                        Attribute::Tensor(TensorData::from_raw(
-                            DataType::Float32,
-                            vec![1],
-                            0f32.to_le_bytes().to_vec(),
-                        )),
-                    )],
+                    ]),
+                    DataType::Float32,
                 )?;
                 IndexedState {
                     key,

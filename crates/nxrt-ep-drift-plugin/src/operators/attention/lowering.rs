@@ -1175,6 +1175,7 @@ pub(crate) fn score_softmax_value_decode_split_k(
     flat_key: Option<([i32; 4], super::FlatCache)>,
     value: crate::drift::builder::Value,
     flat_value: Option<([i32; 4], super::FlatCache)>,
+    tail: Option<(crate::drift::builder::Value, crate::drift::builder::Value)>,
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
     let [b, heads, q, depth] = query.shape();
@@ -1217,6 +1218,21 @@ pub(crate) fn score_softmax_value_decode_split_k(
             )
         },
     );
+    let (read_key, read_value) = if tail.is_some() {
+        let past = keys - 1;
+        (
+            format!(
+                "(token=={past} ? args.k_tail.Read(0,value_head,d,0) : args.key.Read(0,0,(value_head*{past}+token)*{}+d,0))",
+                depth / 4
+            ),
+            format!(
+                "(token=={past} ? args.v_tail.Read(0,value_head,vl,0) : args.values.Read(0,0,(value_head*{past}+token)*{}+vl,0))",
+                width / 4
+            ),
+        )
+    } else {
+        (read_key, read_value)
+    };
     let head_group = heads / kh;
     let d_slices = (depth / 4) as usize;
     let v_slices = (width / 4) as usize;
@@ -1406,6 +1422,10 @@ MAIN_FUNCTION($0) {{
         (c"mask", &mask),
         (c"values", &value),
     ];
+    if let Some((k, v)) = &tail {
+        split_inputs.push((c"k_tail", k));
+        split_inputs.push((c"v_tail", v));
+    }
     if let Some(limit) = &mask_limit {
         split_inputs.push((c"limit", limit));
     }

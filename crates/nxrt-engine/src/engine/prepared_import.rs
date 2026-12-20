@@ -238,6 +238,7 @@ impl PreparedModel {
             scope,
             imported.mapping.clone(),
             imported.onnx_load_limits,
+            imported.packed_activation_arithmetic,
         )?;
         self.checkpoint(ModelLoadPhase::PublishModel)?;
         Ok(decoder)
@@ -662,6 +663,8 @@ impl PreparedModel {
                 );
                 ensure!(
                     imported.kv_storage == config.gguf_import.cache_types()
+                        && imported.packed_activation_arithmetic
+                            == config.gguf_import.packed_activation_arithmetic
                         && imported.fixed_attention == config.gguf_import.fixed_attention
                         && imported
                             .windowed_image
@@ -675,7 +678,7 @@ impl PreparedModel {
                                     .windowed_cuda_image_max_peak_kv_bytes
                                     .is_some()
                         }),
-                    "prepared GGUF KV storage, attention layout or windowed image policy differs from the load policy; prepare a fresh capability for the new graph or limit"
+                    "prepared GGUF KV storage, packed activation arithmetic, attention layout or windowed image policy differs from the load policy; prepare a fresh capability for the new graph or limit"
                 );
             }
             ensure!(
@@ -842,6 +845,7 @@ pub(crate) struct PreparedImport {
     fixed_attention: bool,
     pub(super) residuals: Vec<nxrt_ir::ValueId>,
     kv_storage: (super::ImportedKvStorage, super::ImportedKvStorage),
+    packed_activation_arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference,
     pub(super) source_context: usize,
     pub(super) effective_context: usize,
     /// Ordered trunk layer indices actually exported in `hidden_tap_features`.
@@ -1260,6 +1264,7 @@ impl PreparedImport {
                         device
                     ),
                     &digests,
+                    policy.packed_activation_arithmetic,
                 )?;
             drop(module);
             drop(group);
@@ -1293,6 +1298,7 @@ impl PreparedImport {
                 fixed_attention: policy.fixed_attention,
                 residuals: Vec::new(),
                 kv_storage: policy.cache_types(),
+                packed_activation_arithmetic: policy.packed_activation_arithmetic,
                 source_context,
                 effective_context,
                 exported_tap_layers: Vec::new(),
@@ -1341,6 +1347,7 @@ impl PreparedImport {
                         device
                     ),
                     &digests,
+                    policy.packed_activation_arithmetic,
                 )?;
             drop(module);
             drop(group);
@@ -1374,6 +1381,7 @@ impl PreparedImport {
                 fixed_attention: policy.fixed_attention,
                 residuals: Vec::new(),
                 kv_storage: policy.cache_types(),
+                packed_activation_arithmetic: policy.packed_activation_arithmetic,
                 source_context,
                 effective_context,
                 exported_tap_layers: Vec::new(),
@@ -1468,6 +1476,14 @@ impl PreparedImport {
                 .map(|model| (model, Vec::new()))
         }
         .context("construct the actual Native task graph from the admitted GGUF source")?;
+        // Startup adapters overlay packed bases whose contract keeps Float32
+        // activations, so adapted imports keep float32 arithmetic.
+        if config.startup_lora.is_empty() {
+            policy.packed_activation_arithmetic
+        } else {
+            nxrt_ir::packed_arithmetic::ArithmeticPreference::FLOAT32
+        }
+        .stamp_model_metadata(&mut product.graph);
         let effective_context = product.max_sequence_length;
         drop(module); // The task owns its graph/constants; release construction scratch before companion preparation.
         checkpoint(ModelLoadPhase::BuildGraph)?;
@@ -1630,6 +1646,7 @@ impl PreparedImport {
             residuals,
             fixed_attention: policy.fixed_attention,
             kv_storage: policy.cache_types(),
+            packed_activation_arithmetic: policy.packed_activation_arithmetic,
             source_context,
             effective_context,
             exported_tap_layers: union_taps,

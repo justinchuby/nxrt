@@ -13,7 +13,7 @@ use crate::{
         Linear, RmsNorm, RoutedMlp, RouterScore, Routing, SelectedNormalization,
     },
 };
-use nxrt_ir::{Attribute, DataType, TensorData, ai_ggml};
+use nxrt_ir::{Attribute, DataType, ai_ggml};
 use nxrt_metadata::{
     DecoderAbi, DecoderStatePort, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing,
     StatePortRole, StateUpdate,
@@ -231,7 +231,7 @@ impl NemoChonk {
         let raw = nn::read_parameter(op, &self.param(weight)?, DataType::Float32)?;
         let w = op.reshape_to(&raw, &[self.def.lanes as i64, 1])?;
         let flat = op.reshape_to(streams, &[-1, self.def.lanes as i64])?;
-        let dot = op.matmul(&flat, &w)?;
+        let dot = op.gemm(&flat, &w)?;
         op.reshape_to(&dot, &[1, -1, self.def.hidden as i64])
     }
 
@@ -244,57 +244,14 @@ impl NemoChonk {
     ) -> Result<Value> {
         let mix = nn::read_parameter(op, &self.param(&spec.mix)?, DataType::Float32)?;
         let mix = op.reshape_to(&mix, &[self.def.lanes as i64, self.def.lanes as i64])?;
-        let mt = op.transpose(&mix, &[1, 0])?;
         let flat = op.reshape_to(streams, &[-1, self.def.lanes as i64])?;
-        let mixed = op.matmul(&flat, &mt)?;
+        let mixed = op.matmul_transposed_rhs(&flat, &mix)?;
         let w = nn::read_parameter(op, &self.param(&spec.write)?, DataType::Float32)?;
         let w = op.reshape_to(&w, &[1, self.def.lanes as i64])?;
         let flat_x = op.reshape_to(x, &[-1, 1])?;
-        let update = op.matmul(&flat_x, &w)?;
+        let update = op.gemm(&flat_x, &w)?;
         let sum = op.add(&mixed, &update)?;
         op.reshape_to(&sum, &[-1, self.def.hidden as i64, self.def.lanes as i64])
-    }
-
-    fn causal(&self, op: &mut OpBuilder<'_>, past: &Value, present: &Value) -> Result<Value> {
-        let p = op.shape(past)?;
-        let k = op.shape(present)?;
-        let slice = |op: &mut OpBuilder<'_>, s: &Value| -> Result<Value> {
-            let v = op.onnx(
-                "Slice",
-                &[
-                    Input::Value(s),
-                    Input::Ints(&[2]),
-                    Input::Ints(&[3]),
-                    Input::Ints(&[0]),
-                ],
-                &[],
-            )?;
-            op.onnx("Squeeze", &[Input::Value(&v), Input::Ints(&[0])], &[])
-        };
-        let start = slice(op, &p)?;
-        let end = slice(op, &k)?;
-        let q = op.onnx(
-            "Range",
-            &[Input::Value(&start), Input::Value(&end), Input::I64(1)],
-            &[],
-        )?;
-        let k = op.onnx(
-            "Range",
-            &[Input::I64(0), Input::Value(&end), Input::I64(1)],
-            &[],
-        )?;
-        let q = op.onnx("Unsqueeze", &[Input::Value(&q), Input::Ints(&[0, 2])], &[])?;
-        let k = op.onnx("Unsqueeze", &[Input::Value(&k), Input::Ints(&[0, 1])], &[])?;
-        let keep = op.onnx("LessOrEqual", &[Input::Value(&k), Input::Value(&q)], &[])?;
-        op.onnx(
-            "Where",
-            &[
-                Input::Value(&keep),
-                Input::F32(0.0),
-                Input::F32(f32::NEG_INFINITY),
-            ],
-            &[],
-        )
     }
 
     fn sparse(
@@ -343,74 +300,7 @@ impl NemoChonk {
             ],
             &[],
         )?;
-        let s = op.shape(&scores)?;
-        let kv = op.onnx(
-            "Slice",
-            &[
-                Input::Value(&s),
-                Input::Ints(&[2]),
-                Input::Ints(&[3]),
-                Input::Ints(&[0]),
-            ],
-            &[],
-        )?;
-        let count = op.onnx(
-            "Min",
-            &[Input::Value(&kv), Input::Ints(&[self.def.top_k as i64])],
-            &[],
-        )?;
-        let top = op.onnx_multi(
-            "TopK",
-            2,
-            &[Input::Value(&scores), Input::Value(&count)],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("largest", Attribute::Int(1)),
-                ("sorted", Attribute::Int(1)),
-            ],
-        )?;
-        let picks = &top[1];
-        let zero = op.onnx(
-            "ConstantOfShape",
-            &[Input::Value(&s)],
-            &[(
-                "value",
-                Attribute::Tensor(TensorData::from_raw(
-                    DataType::Float32,
-                    vec![1],
-                    0.0f32.to_le_bytes().to_vec(),
-                )),
-            )],
-        )?;
-        let ps = op.shape(picks)?;
-        let one = op.onnx(
-            "ConstantOfShape",
-            &[Input::Value(&ps)],
-            &[(
-                "value",
-                Attribute::Tensor(TensorData::from_raw(
-                    DataType::Float32,
-                    vec![1],
-                    1.0f32.to_le_bytes().to_vec(),
-                )),
-            )],
-        )?;
-        let scatter = op.onnx(
-            "ScatterElements",
-            &[Input::Value(&zero), Input::Value(picks), Input::Value(&one)],
-            &[("axis", Attribute::Int(-1))],
-        )?;
-        let keep = op.onnx("Greater", &[Input::Value(&scatter), Input::F32(0.5)], &[])?;
-        let mask = op.onnx(
-            "Where",
-            &[
-                Input::Value(&keep),
-                Input::Value(causal),
-                Input::F32(f32::NEG_INFINITY),
-            ],
-            &[],
-        )?;
-        let mask = op.onnx("Unsqueeze", &[Input::Value(&mask), Input::Ints(&[1])], &[])?;
+        let mask = nn::sparse_mask::select(op, &scores, causal, self.def.top_k)?;
         Ok((mask, present))
     }
 
@@ -435,7 +325,7 @@ impl NemoChonk {
         let v = split(op, &m.v, 1)?;
         let present_k = super::state_ports::append_kv(op, past_k, &k, self.cache_dtype)?;
         let present_v = super::state_ports::append_kv(op, past_v, &v, self.value_cache_dtype)?;
-        let causal = self.causal(op, past_k, &present_k)?;
+        let causal = nn::sparse_mask::causal(op, past_k, &present_k)?;
         let (mask, idx) = if let Some(past_idx) = past_idx {
             let (mask, idx) = self.sparse(op, m, x, past_idx, &causal)?;
             (mask, Some(idx))
@@ -590,29 +480,9 @@ impl NemoChonk {
         )?;
         let y = op.reshape_to(&y, &[1, -1, h * v])?;
         let gate = self.linear(&m.gate)?.forward(op, x.clone())?;
-        let gate = op.unary("Swish", &gate)?;
-        let y = op.mul(&y, &gate)?;
+        let y = nn::Activation::Silu.gated(op, gate, y)?;
         let y = op.reshape_to(&y, &[1, -1, h, v])?;
-        let ones = op.onnx(
-            "ConstantOfShape",
-            &[Input::Ints(&[v])],
-            &[(
-                "value",
-                Attribute::Tensor(TensorData::from_raw(
-                    DataType::Float32,
-                    vec![1],
-                    1.0f32.to_le_bytes().to_vec(),
-                )),
-            )],
-        )?;
-        let y = op.onnx(
-            "RMSNormalization",
-            &[Input::Value(&y), Input::Value(&ones)],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(self.def.epsilon)),
-            ],
-        )?;
+        let y = nn::unit_rms_norm(op, &y, self.def.epsilon)?;
         let y = op.reshape_to(&y, &[1, -1, h * v])?;
         let scale = nn::read_parameter(op, &self.param(&m.norm)?, DataType::Float32)?;
         let scale = op.reshape_to(&scale, &[h * v])?;

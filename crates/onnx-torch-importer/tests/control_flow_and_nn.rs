@@ -2,7 +2,7 @@
 //! quantization, vision, recurrent networks, and residual opset-29 operators:
 //! - Higher-order ops (`cond` -> `If`, `while_loop` -> `Loop`, `scan` -> `Scan`, `invoke_subgraph`, `auto_functionalized[_v2]`)
 //! - Sequences (`SequenceType`, `SequenceConstruct`, `SequenceAt`, `SequenceLength`, `SequenceInsert`, `SequenceErase`, `SplitToSequence`, `ConcatFromSequence`, variadic `Split` fast path, `tensor_split`, `repeat_interleave.Tensor`)
-//! - Quantization (`quantized_decomposed.*`, `fake_quantize_*`, `torchao.*` blockwise `QuantizeLinear`/`DequantizeLinear`, `_weight_int8pack_mm`, packed `int4_weight_only` via standard `DequantizeLinear` + `MatMul`)
+//! - Quantization (`quantized_decomposed.*`, `fake_quantize_*`, `torchao.*` blockwise `QuantizeLinear`/`DequantizeLinear`, `_weight_int8pack_mm`, packed `int4_weight_only` via standard `DequantizeLinear` + `Gemm`)
 //! - Vision (`GridSample`, `AffineGrid`, `Col2Im`/`im2col`, opset 29 `Resize` with `axes`/`antialias`/`exclude_outside`/`cubic_coeff_a`, `DeformConv`, `RoiAlign`, `NonMaxSuppression`, `DepthToSpace(CRD)` & opset 28+ `SpaceToDepth(CRD)`)
 //! - Recurrent (`LSTM`, `GRU`, `RNN` with multi-layer, bidirectional, `batch_first`, biases on CPU EP)
 //! - Residual opset 29 native ops (`BitCast` for `view.dtype`/`signbit`/`nextafter`/`copysign`, `LogCumSumExp`, standard ONNX `cdist`, `Unique`, `CenterCropPad`, `diag`/`diagonal`/`diag_embed`/`trace`, `bucketize`/`searchsorted`, `bincount`, exact `Int64` `TopK`/`kthvalue`/`median`/`nanmedian`/`mode`, `hypot`, `heaviside`, `fmax`/`fmin`, `allclose(equal_nan=True)`, `bilinear`, `linalg_cross`)
@@ -1953,7 +1953,7 @@ fn residual_and_quantized_additional_ops_execution() {
                 "outputs": [{"as_tensor": {"name": "unb_fold"}}],
                 "name": "unb_col2im"
             },
-            // _weight_int8pack_mm -> DequantizeLinear + Transpose + MatMul
+            // _weight_int8pack_mm -> DequantizeLinear + Gemm(transB=1)
             {
                 "target": "torch.ops.aten._weight_int8pack_mm.default",
                 "inputs": [
@@ -3078,7 +3078,7 @@ fn exact_int64_topk_distinguishes_above_2_pow_53() {
     }
 }
 
-/// Packed `torchao.int4_weight_only` lowers to portable opset-29 `DequantizeLinear` + `MatMul`
+/// Packed `torchao.int4_weight_only` lowers to portable opset-29 `DequantizeLinear` + `Gemm`
 /// with zero `com.microsoft` ops and executes accurately on CPU EP.
 #[test]
 fn torchao_int4_packed_emits_portable_dequantize_linear_without_com_microsoft() {
@@ -3109,7 +3109,11 @@ fn torchao_int4_packed_emits_portable_dequantize_linear_without_com_microsoft() 
     );
     let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
     assert!(has_op(&imp.graph, "DequantizeLinear"));
-    assert!(has_op(&imp.graph, "MatMul"));
+    assert!(has_op(&imp.graph, "Unpack"));
+    assert!(!has_op(&imp.graph, "BitShift"));
+    assert!(!has_op(&imp.graph, "BitwiseAnd"));
+    assert!(has_op(&imp.graph, "Gemm"));
+    assert!(!has_op(&imp.graph, "MatMul"));
     assert!(
         !imp.graph.opset_imports().contains_key("com.microsoft")
             && !imp
@@ -3448,7 +3452,10 @@ fn int4_single_group_packed_zp_and_partial_k_slice_execute() {
     let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
     assert!(has_op(&imp.graph, "DequantizeLinear"));
     assert!(has_op(&imp.graph, "Slice"));
-    assert!(has_op(&imp.graph, "MatMul"));
+    assert!(has_op(&imp.graph, "Unpack"));
+    assert!(!has_op(&imp.graph, "BitShift"));
+    assert!(!has_op(&imp.graph, "BitwiseAnd"));
+    assert!(has_op(&imp.graph, "Gemm"));
 
     // Overflowing qGroupSize must return a clean import error, never panic.
     let bad_group_pt2 = build_stateless_pt2(

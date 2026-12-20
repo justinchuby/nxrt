@@ -10,6 +10,15 @@ Every EP plugin `cdylib` speaks the **standard ONNX Runtime Plugin EP C ABI** as
 - **Third-party compatibility**: Any standard ORT EP plugin loads into `nxrt` with zero nxrt-specific exports.
 - **Upstream compatibility**: First-party plugins (`nxrt-ep-cpu-plugin`, `nxrt-ep-cuda-plugin`, `nxrt-ep-drift-plugin`) remain standard ORT EP plugins usable inside upstream ONNX Runtime.
 
+The Rust wire declarations live in [`nxrt-api`](../../crates/nxrt-api/README.md)
+and are shared by the Native host and plugin exports. They retain the ORT wire
+names and callback layout without requiring the ORT SDK, a reference runtime,
+or build-time binding generation. `nxrt-ep-api::abi` implements the Native
+host side; the ORT reference adapter is a separate consumer of the same
+declarations. For C or C++, the nxrt extension headers forward-declare opaque
+handles. Code that accesses the full `OrtApi` table must include the matching
+ABI header explicitly.
+
 ### Single Extension Discovery Entry Point (`nxrt_ep_query_extensions_v1`)
 
 Plugins that opt into nxrt-native capabilities export **one** additional C symbol alongside `CreateEpFactories`:
@@ -175,6 +184,21 @@ part of this opt-in. The ORT and nxrt C ABIs do not change.
   3. padding incoming dynamic inputs to the selected compiled bucket and respecting `ValidTokens` / `padding.valid_lengths` (or declining cleanly with an actionable diagnostic when a shape exceeds compiled bounds).
 - **Dynamic EPs may still specialize internally.** Dynamic EPs (such as CUDA Graph capture) may freeze shapes or bucket internally at capture time, while continuing to accept the same symbolic graph and metadata without forcing static shapes onto the package.
 - **Explicit static packages remain supported, not mandatory.** When a producer explicitly ships a fixed-capacity graph (`TensorDimension::Fixed` + `StateUpdate::IndexedScatter` + `PortRole::ValidTokens`), every EP honors its declared contract directly; no EP may reject symbolic packages merely because another EP prefers static shapes.
+
+### Host outputs sized during Compute
+
+For a synchronous Host graph kernel, `KernelContext_GetOutput` can allocate
+a fresh output through the selected provider as soon as the plugin supplies
+concrete dimensions. The plugin still borrows the pointer only for the
+duration of Compute. Acquiring the same slot twice requires identical
+dimensions. The executor validates all payloads before moving unique,
+same-provider allocations into its buffer table. Failure releases pending
+allocations through their original provider. Existing destinations, bound
+outputs, and empty tensors keep their ordinary publication paths.
+
+The executor phase counter `kernel_sized.moved_host_bytes` reports the
+payload bytes moved by ownership transfer. It excludes staging or layout
+conversions inside the plugin.
 
 ## 3. External Memory Mechanisms (`nxmem`)
 

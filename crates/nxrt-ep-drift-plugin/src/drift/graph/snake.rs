@@ -46,10 +46,7 @@ impl Snake {
         let [x, a, b] = inputs;
         let shape = logical_shape(graph, x).ok()?;
         let scale = logical_shape(graph, a).ok()?;
-        // The linked shader path does not reliably preserve batch strides
-        // across a following convolution. Keep batched layouts decomposed.
-        if matches!(shape.as_slice(), [batch,_,_,_] if *batch != 1)
-            || shape.len() > 4
+        if shape.len() > 4
             || shape.len() != scale.len()
             || logical_shape(graph, b).ok()? != scale
             || logical_shape(graph, output).ok()? != shape
@@ -79,21 +76,24 @@ pub(super) fn emit(builder: &mut Builder, inputs: [Value; 3], target: Tensor) ->
             target.shape()
         )));
     }
-    let [_, h, w, c] = alpha.shape();
+    let [batch, h, w, c] = alpha.shape();
     let mut shader = format!(
         r#"
 MAIN_FUNCTION($0) {{
-  int x = ucl::GetGlobalId<0>();
+  int linear_x = ucl::GetGlobalId<0>();
+  int b = linear_x / args.output.Width();
+  int x = linear_x % args.output.Width();
   int y = ucl::GetGlobalId<1>();
   int s = ucl::GetGlobalId<2>();
-  if (x >= args.output.Width() || y >= args.output.Height() || s >= args.output.Slices()) return;
-  float4 src = args.src.Read(x,y,s,0);
-  float4 a = args.alpha.Read({xx},{yy},{ss},0);
-  float4 k = args.gain.Read({xx},{yy},{ss},0);
+  if (b >= args.output.Batch() || y >= args.output.Height() || s >= args.output.Slices()) return;
+  float4 src = args.src.Read(x,y,s,b);
+  float4 a = args.alpha.Read({xx},{yy},{ss},{bb});
+  float4 k = args.gain.Read({xx},{yy},{ss},{bb});
   float4 result = ucl::Init<float4>(0.0f);
   for (int i=0; i<4; ++i) {{
     float value = src[i] * a[{lane}];
 "#,
+        bb = if batch == 1 { "0" } else { "b" },
         xx = if w == 1 { "0" } else { "x" },
         yy = if h == 1 { "0" } else { "y" },
         ss = if c == 1 { "0" } else { "s" },
@@ -104,7 +104,7 @@ MAIN_FUNCTION($0) {{
         r#"
     result[i] = src[i] + (value * value) * k[{lane}];
   }}
-  args.output.Write(result,x,y,s,0);
+  args.output.Write(result,x,y,s,b);
 }}
 "#,
         lane = if c == 1 { "0" } else { "i" }

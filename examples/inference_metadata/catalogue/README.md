@@ -55,7 +55,9 @@ to dispatch or proof that the runtime implements it.
 command below to reproduce that capacity. The root workflow
 takes a text request. The `token_policy.onnx` graph applies repetition penalties,
 TopK and TopP and feeds the selected token back into the LM. The named
-`render_audio` workflow accepts previously generated codes.
+`render_audio` workflow accepts previously generated codes. The exporter also provides
+[`continue_codes`](../../../docs/genai/AUTHORING_GUIDE.md) to checkpoint
+a partial score and branch on the same engine.
 
 Run the ACE-Music Native CPU tests against the checked-in
 [TextFormat fixtures](../../../tests/fixtures/onnx_genai_workflows/README.md#ace-music-fixtures):
@@ -64,14 +66,25 @@ Run the ACE-Music Native CPU tests against the checked-in
 cargo test -p nxrt-engine --test ace_music_v1_flash_e2e
 ```
 
-The tests use weight-free graphs. To build and run a full package with a
+The [miniature package](../../../crates/nxrt-engine/tests/fixtures/ace-music)
+uses a byte tokenizer, the exported token policy and weight-free ONNX graphs.
+It covers caption-to-WAV generation, resident and split rendering, streaming
+across multiple windows, and checkpoint resume and fork. The Rust tests need
+no downloaded weights, Python environment or package path. Regenerate the
+package with `python scripts/build_ace_music_package_fixture.py` after changing
+the catalogue or variant publisher.
+
+To build and run a full package with a
 local ACE-Music V1 Flash snapshot and Mobius installed, use
 
 ```shell
-python scripts/convert_ace_music_v1_flash_mobius_opset29.py --snapshot "$SNAPSHOT" --output-dir "$MODEL" --steps 8 --seed 42 --bpm 104 --key "C major"
+python scripts/convert_ace_music_v1_flash_mobius_opset29.py --snapshot "$SNAPSHOT" --output-dir "$MODEL" --allow-fp32 "ACE state and PCM contracts" --steps 8 --seed 42 --bpm 104 --key "C major"
 cargo run --release -p nxrt-engine --no-default-features --example ace_music_v1_flash_render -- "$MODEL" "Warm jazzy piano and brushed drums" 64 out.wav
-NXRT_ACE_PACKAGE="$MODEL" cargo test --release -p nxrt-engine --no-default-features --test ace_music_v1_flash_e2e instrumental_caption -- --ignored
 ```
+
+The ONNX graphs reference the package-local `lm.safetensors`, `loop.safetensors`,
+`dit.safetensors` and `decoder.safetensors` directly. Keep these files beside
+the graphs when moving the package. All variants share them.
 
 Open the directory with `Engine::from_dir`, pass a plain single-line
 caption as `GeneratePrompt::Text` and set `max_new_tokens` to the number
@@ -93,7 +106,11 @@ full-vocabulary LM. Re-export the LM to restrict the projection to music codes.
 The [package variants](../../../docs/genai/AUTHORING_GUIDE.md#sharing-graphs-and-weights-between-execution-modes)
 select full generation, reusable codes, rendering or raw PCM output via
 `EngineConfig::package_variant`. See the [Native round-trip test](../../../crates/nxrt-engine/tests/ace_music_v1_flash_e2e.rs)
-for moving a code row between engines.
+for moving a code row between engines. Newly exported default packages can
+also keep one worker resident for all modes. Select `codes` or `render` with
+`run_named_generation_outputs` for plain text captions, or request `stream: true` with raw PCM on
+the same speech model ID used for WAV. The stream runs the LM, denoiser
+and decoder concurrently over stable prefixes.
 
 For callers with their own conditioning, `run_named_pipeline_outputs` still
 accepts `render_audio` with single-row DiT `prompt_ids` and `lyric_ids`,

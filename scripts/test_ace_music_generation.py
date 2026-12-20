@@ -4,12 +4,130 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import export_precision
 import numpy as np
 from ace_music_generation import CODE_COUNT, _write_policy
 from onnx.reference import ReferenceEvaluator
 
 
-class CodePolicyTest(unittest.TestCase):
+class FloatWorkflowTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(export_precision.export_scope("FP32 workflow fixture"))
+
+
+class CodePolicyTest(FloatWorkflowTest):
+    def test_sampled_prefix_recovers_target_mass_with_reordered_sparse_support(self):
+        import ace_music_audio_workflow as audio
+        from onnx_verify import sampled_prefix
+
+        # q(4, 7) = (3/4, 1/4), p(4, 7, 9) = (1/4, 1/2, 1/4).
+        # A grid with three acceptance intervals and two residual intervals
+        # integrates this discrete example exactly, without a statistical tolerance.
+        def build(op, *args):
+            return (sampled_prefix(op, *args),)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio._save_helper(root, "sample", build, {
+                "draft": (audio.I, [1]), "q_ids": (audio.I, [2, 2]),
+                "q": (audio.F, [2, 2]), "p_ids": (audio.I, [2, 3]),
+                "p": (audio.F, [2, 3]), "accept": (audio.F, [2]),
+                "redraw": (audio.F, [2]),
+            }, {"selected": (audio.I, ["kept"])})
+            verify = ReferenceEvaluator(str(root / "sample.onnx"))
+            counts = np.zeros(10, np.int64)
+            accepted = 0
+            for token in [4, 4, 4, 7]:
+                for coin in [0., 0.5, 0.875]:
+                    for draw in [0., 0.75]:
+                        selected, = verify.run(None, {
+                            "draft": np.array([token], np.int64),
+                            "q_ids": np.array([[7, 4], [0, 0]], np.int64),
+                            "q": np.array([[0.25, 0.75], [0, 0]], np.float32),
+                            "p_ids": np.array([[4, 7, 9], [3, 8, 1]], np.int64),
+                            "p": np.array([[0.25, 0.5, 0.25], [0, 1, 0]], np.float32),
+                            "accept": np.array([coin, 0], np.float32),
+                            "redraw": np.array([draw, 0], np.float32),
+                        })
+                        counts[selected[0]] += 1
+                        if len(selected) == 2:
+                            accepted += 1
+                            np.testing.assert_array_equal(selected, [token, 8])
+            self.assertEqual(accepted, 12)
+            np.testing.assert_array_equal(counts[[4, 7, 9]], [6, 12, 6])
+
+    def test_draft_reports_the_penalized_truncated_distribution_it_samples(self):
+        import ace_music_audio_workflow as audio
+        from ace_music_generation import TOP_K, proposal_sampler
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio._save_helper(root, "proposal", proposal_sampler(17, CODE_COUNT), {
+                "logits": (audio.F, [1, 1, CODE_COUNT]), "codes": audio.IDS,
+                "index": audio.COUNT, "draws": (audio.F, ["frames"]),
+            }, {
+                "token": (audio.I, [1, 1]), "updated": audio.IDS,
+                "ids": (audio.I, [TOP_K]), "probabilities": (audio.F, [TOP_K]),
+            })
+            sampler = ReferenceEvaluator(str(root / "proposal.onnx"))
+            logits = np.full((1, 1, CODE_COUNT), -100, np.float32)
+            logits[0, 0, 1:4] = [14.4, 10, 6]
+            # Two repetitions lower the first logit to 10. The third token
+            # is in the top 100 but outside the 95 percent nucleus.
+            for draw in (0.1, 0.9):
+                token, updated, ids, q = sampler.run(None, {
+                    "logits": logits, "codes": np.array([1, 1, 0], np.int64),
+                    "index": np.array([2], np.int64), "draws": np.full(3, draw, np.float32),
+                })
+                np.testing.assert_allclose(q[:2], [0.5, 0.5], atol=1e-6)
+                np.testing.assert_array_equal(q[2:], 0)
+                self.assertEqual(set(ids[:2]), {1, 2})
+                self.assertEqual(token.item(), 17 + ids[int(draw > 0.5)])
+                self.assertEqual(updated[-1], token.item() - 17)
+
+    def test_point_mass_policy_commits_exactly_the_sequential_sample_prefix(self):
+        from ace_music_generation import write_verify_policy
+
+        first = 19
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _write_policy(root, first, CODE_COUNT)
+            write_verify_policy(root, first)
+            ordinary = ReferenceEvaluator(str(root / "token_policy.onnx"))
+            verify = ReferenceEvaluator(str(root / "verify_policy.onnx"))
+            for start, length in ((1, 1), (2, 4), (51, 4)):
+                codes = np.zeros(start + length, np.int64)
+                codes[:start] = 1
+                draws = np.linspace(0.02, 0.97, len(codes), dtype=np.float32)
+                scores = np.full((1, length, CODE_COUNT), -100, np.float32)
+                for row in range(length):
+                    scores[0, row, row + 2] = 20
+                prefix = codes.copy()
+                expected = []
+                for row in range(length):
+                    token, prefix, *_ = ordinary.run(None, {
+                        "logits": scores[:, row:row + 1], "codes": prefix,
+                        "index": np.array([start + row], np.int64), "draws": draws,
+                    })
+                    expected.append((token.item(), prefix.copy()))
+                for keep in range(1, length + 1):
+                    draft = np.array([t for t, _ in expected[:-1]], np.int64)
+                    if keep < length:
+                        draft[keep - 1:] = first + 6
+                    probs = np.zeros((length, 100), np.float32)
+                    probs[np.arange(length - 1), draft - first] = 1
+                    support = np.tile(np.arange(100, dtype=np.int64), (length, 1))
+                    result = verify.run(None, {
+                        "logits": scores, "codes": codes, "index": np.array([start], np.int64),
+                        "proposal_ids": support, "proposal_probs": probs, "proposals": draft,
+                    })
+                    token, updated, cursor, count, rejected, done, active = result
+                    self.assertEqual(active.item(), keep != length)
+                    self.assertEqual(token.item(), expected[keep - 1][0])
+                    np.testing.assert_array_equal(updated, expected[keep - 1][1])
+                    self.assertEqual((cursor.item(), count.item(), rejected.item(), done.item()),
+                                     (start + keep, keep, length - keep, keep == length))
+
     def test_full_and_restricted_projections(self):
         first = 7
         for width in (CODE_COUNT, CODE_COUNT + first):
@@ -49,7 +167,20 @@ class CodePolicyTest(unittest.TestCase):
                 self.assertEqual(run(2, 0.99)[0].item(), first + 1)
 
 
-class PackageTest(unittest.TestCase):
+class PackageTest(FloatWorkflowTest):
+    def test_shared_table_counted_once_per_variant(self):
+        from ace_music_generation import _unique_weight_bytes
+
+        spans = [
+            ("lm.safetensors", 400, 500),
+            ("lm.safetensors", 100, 450),
+            ("lm.safetensors", 125, 150),
+            ("lm.safetensors", 100, 450),
+            ("lm.safetensors", 600, 610),
+            ("dit.safetensors", 125, 150),
+        ]
+        self.assertEqual(_unique_weight_bytes(spans), 435)
+
     def test_partial_reexport_rejects_inconsistent_position_tables(self):
         import onnx
         from ace_music_generation import _lm_capacity
@@ -144,9 +275,9 @@ class PackageTest(unittest.TestCase):
             for a, b in zip(short, long, strict=True):
                 np.testing.assert_array_equal(a, b[:64])
 
-    def test_variants_use_the_same_graphs_and_transfer_code_rows(self):
-        import json
-
+    def publish(
+        self, root, first=None, *, chunk=None, hops=1, startup=0, cache_encoders=False, protect=False
+    ):
         import yaml
         from ace_music_generation import _publish_variants
 
@@ -157,38 +288,356 @@ class PackageTest(unittest.TestCase):
         package = yaml.safe_load(
             (catalogue / "27-ace-music-v1-flash-caption-to-audio.yaml").read_text()
         )
+        import ace_music_audio_workflow as audio
+
+        audio.audio_helpers(root)
+        for key in set(audio.audio_models()) | {
+            "lm_prelude",
+            "lm_recurrent_block",
+            "lm_coda",
+        }:
+            import onnx
+
+            weight = onnx.numpy_helper.from_array(np.zeros(256, dtype=np.float32), "weight")
+            graph = onnx.helper.make_graph([], key, [], [], initializer=[weight])
+            onnx.save(onnx.helper.make_model(graph), root / f"{key}.onnx")
+        _publish_variants(
+            root,
+            package,
+            package["pipeline"]["additional_workflows"]["render_audio"],
+            {},
+            first,
+            stream_chunk_frames=chunk,
+            stream_denoise_hops=hops,
+            stream_startup_hops=startup,
+            stream_prevent_clipping=protect,
+            cache_encoders=cache_encoders,
+        )
+
+    def test_stream_clipping_policy_is_explicit_and_scoped_to_streaming(self):
+        import json
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            import ace_music_audio_workflow as audio
+            for enabled in (False, True):
+                self.publish(root, protect=enabled)
+                package = json.loads((root / "inference_metadata.yaml").read_text())[
+                    "pipeline"
+                ]
+                stream = json.loads((root / "stream.yaml").read_text())["pipeline"][
+                    "workflow"
+                ]
+                programs = package["additional_workflows"]
+                for workflow in [stream, programs["stream_audio"]]:
+                    media = workflow["outputs"]["audio"]["media"]
+                    self.assertEqual(media.get("prevent_clipping", False), enabled)
+                self.assertNotIn(
+                    "prevent_clipping",
+                    programs["render_audio"]["outputs"]["audio"]["media"],
+                )
 
-            for key in set(audio.audio_models()) | {
-                "lm_prelude",
-                "lm_recurrent_block",
-                "lm_coda",
-            }:
-                (root / f"{key}.onnx.data").write_bytes(bytes(1024))
-            _publish_variants(
-                root,
-                package,
-                package["pipeline"]["additional_workflows"]["render_audio"],
+    def test_stream_prefix_and_tail_are_contiguous(self):
+        for first, chunk, expected in [
+            (None, None, 96), (None, 112, 80), (None, 64, 48), (None, 33, 33),
+            (96, None, 96), (96, 112, 96), (33, 64, 33),
+        ]:
+            with self.subTest(first=first, chunk=chunk):
+                self.check_stream_windows(first, chunk, expected)
+
+    def test_denoise_releases_multiple_codec_hops_after_short_prefix(self):
+        import ace_music_audio_workflow as audio
+
+        for first, chunk, hops in [(48, 64, 2), (96, 128, 5), (128, 128, 7)]:
+            with self.subTest(first=first, chunk=chunk, hops=hops):
+                self.check_stream_windows(first, chunk, first, hops)
+        for hops in [0, -1, 8]:
+            with self.assertRaisesRegex(ValueError, f"stream-denoise-hops.*got {hops}"):
+                audio.stream_geometry({}, None, denoise_hops=hops)
+
+    def test_startup_hops_precede_grouped_denoising(self):
+        import ace_music_audio_workflow as audio
+
+        for first, chunk, hops, startup in [(80, 128, 2, 3), (48, 64, 4, 1), (64, 64, 3, 2)]:
+            with self.subTest(first=first, chunk=chunk, hops=hops, startup=startup):
+                self.check_stream_windows(first, chunk, first, hops, startup)
+        for hops, startup in [(1, 2), (2, -1), (2, 2**63)]:
+            with self.assertRaisesRegex(ValueError, "stream-startup-hops"):
+                audio.stream_geometry({}, None, denoise_hops=hops, startup=startup)
+
+    def check_stream_windows(self, first, chunk, expected, hops=1, startup=0):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.publish(root, first, chunk=chunk, hops=hops, startup=startup)
+            chunk = chunk or 128
+            first = expected
+            stride = chunk - 32
+            denoise_stride = stride * hops
+            stream = json.loads((root / "stream.yaml").read_text())["pipeline"][
+                "workflow"
+            ]
+            package = json.loads((root / "inference_metadata.yaml").read_text())[
+                "pipeline"
+            ]
+            full = package["workflow"]
+            resident = package["additional_workflows"][
+                full["manifest"]["streaming_program"]
+            ]
+            self.assertEqual(stream["steps"], resident["steps"])
+            self.assertEqual(
+                full["steps"][-1]["steps"][0]["component"], "open_codec_window"
             )
+            self.assertEqual(
+                stream["steps"][-1]["steps"][0]["component"],
+                "open_codec_window" if first == chunk == 128 else "stream_open_codec_window",
+            )
+            for key, component in stream["components"].items():
+                self.assertEqual(full["components"][key], component)
+            edges = stream["manifest"]["window_edges"]
+            self.assertEqual(
+                [(e["first"], e["stride"]) for e in edges],
+                [(first + 16, denoise_stride), (first, stride)],
+            )
+
+            self.assertEqual(
+                edges[0].get("startup"),
+                {"advances": startup, "stride": stride} if startup else None,
+            )
+
+            def graph(step):
+                name = step["component"]
+                return ReferenceEvaluator(
+                    str(root / stream["components"][name]["implementation"]["artifact"])
+                )
+
+            denoise, codec = stream["steps"][-2:]
+            count = graph(stream["steps"][3])
+            open_window = graph(denoise["steps"][0])
+            open_codec = graph(codec["steps"][0])
+            for size in (
+                first - 1,
+                first,
+                first + 1,
+                first + stride,
+                first + stride + 1,
+                first + stride + 16,
+                first + stride + 17,
+                first + denoise_stride + 16,
+                first + denoise_stride + 17,
+                first + startup * stride + 16,
+                first + startup * stride + 17,
+                first + startup * stride + denoise_stride + 16,
+                first + startup * stride + denoise_stride + 17,
+                1,
+                95,
+                96,
+                97,
+                112,
+                113,
+                127,
+                128,
+                129,
+                192,
+                193,
+                208,
+                209,
+                4500,
+            ):
+                with self.subTest(size=size):
+                    ids = np.arange(size, dtype=np.int64)
+                    song = np.broadcast_to(ids[:, None], (size, 128)).astype(np.float32)
+                    _, windows, chunks = count.run(None, {"noise": song})
+                    ends = [first + 16]
+                    while ends[-1] < size:
+                        ends.append(ends[-1] + (stride if len(ends) <= startup else denoise_stride))
+                    self.assertEqual(windows.item(), len(ends))
+                    stable = 0
+                    for i in range(windows.item()):
+                        codes, _, _, rows, mask, _ = open_window.run(
+                            None,
+                            {
+                                "codes": ids,
+                                "noise": song,
+                                "song": song,
+                                "index": np.array([i], np.int64),
+                            },
+                        )
+                        np.testing.assert_array_equal(codes, rows)
+                        self.assertEqual(
+                            rows[-1] + 1, min(size, ends[i])
+                        )
+                        self.assertEqual(rows[~mask[:, 0]][0], stable)
+                        stable = size if rows[-1] + 1 == size else rows[-1] + 1 - 16
+                    self.assertEqual(stable, size)
+                    played = []
+                    for i in range(chunks.item()):
+                        latent, start, end = open_codec.run(
+                            None, {"song": song, "index": np.array([i], np.int64)}
+                        )
+                        self.assertEqual(
+                            latent[0, -1, 0] + 1, min(size, first + i * stride)
+                        )
+                        self.assertEqual(start.item() % 1920, 0)
+                        self.assertEqual(end.item() % 1920, 0)
+                        self.assertTrue(
+                            0 <= start.item() < end.item() <= latent.shape[1] * 1920
+                        )
+                        played.extend(
+                            latent[0, start.item() // 1920 : end.item() // 1920, 0]
+                        )
+                    np.testing.assert_array_equal(played, ids)
+
+    def test_first_window_must_leave_room_for_overlap(self):
+        import ace_music_audio_workflow as audio
+
+        for chunk in (0, 32, 129):
+            with self.assertRaisesRegex(
+                ValueError, f"stream-chunk-frames.*got {chunk}"
+            ):
+                audio.pipeline_windows({}, None, {}, stream_chunk=chunk)
+        with self.assertRaisesRegex(ValueError, "stream-first-frames.*at most 96"):
+            audio.pipeline_windows({}, None, {}, 97, stream_chunk=96)
+        for first in (0, 32, 129):
+            with self.assertRaisesRegex(
+                ValueError, f"stream-first-frames.*got {first}"
+            ):
+                audio.pipeline_windows({}, None, {}, first)
+
+    def test_grouping_only_changes_the_inner_flow_schedule(self):
+        import ace_music_audio_workflow as audio
+
+        grouped = audio.audio_workflow(group_denoising=True)
+        solver = grouped["steps"][3]["steps"][2]
+        self.assertEqual(solver["iteration"].pop("locality_group"), "denoise")
+        self.assertEqual(grouped, audio.audio_workflow())
+
+    def test_encoder_cache_only_declared_for_rendering_programs(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.publish(root, cache_encoders=True)
+            package = json.loads((root / "inference_metadata.yaml").read_text())[
+                "pipeline"
+            ]
+            workflows = {"generate": package["workflow"]}
+            for mode in ("stream", "codes", "continue_codes", "render"):
+                workflows[mode] = json.loads((root / f"{mode}.yaml").read_text())[
+                    "pipeline"
+                ]["workflow"]
+            programs = package["additional_workflows"]
+            for mode, spec in [*workflows.items(), *programs.items()]:
+                with self.subTest(mode=mode):
+                    manifest = spec.get("manifest", {})
+                    if mode in ("codes", "continue_codes"):
+                        self.assertNotIn("exact_cache_components", manifest)
+                    else:
+                        self.assertEqual(
+                            manifest["exact_cache_components"],
+                            ["prompt_encoder", "lyrics_encoder"],
+                        )
+
+    def test_variants_use_the_same_graphs_and_transfer_code_rows(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.publish(root)
             manifest = json.loads((root / "manifest.json").read_text())
             variants = manifest["components"]["model"]["variants"]
-            self.assertEqual(list(variants), ["generate", "codes", "render", "stream"])
+            self.assertEqual(
+                list(variants),
+                ["generate", "codes", "render", "stream", "continue_codes"],
+            )
             workflows = {}
             for name, spec in variants.items():
                 self.assertEqual(spec["ep"], "CPUExecutionProvider")
                 self.assertEqual(spec["variant_directory"], ".")
                 info = spec["executor_info"]["nxrt"]
                 doc = json.loads((root / info["inference_metadata"]).read_text())
-                count = {"generate": 8, "stream": 8, "codes": 3, "render": 5}[name]
+                count = {
+                    "generate": 8,
+                    "stream": 8,
+                    "codes": 3,
+                    "render": 5,
+                    "continue_codes": 3,
+                }[name]
                 self.assertEqual(
                     doc["hardware_requirements"]["weight_memory_mb"], count / 1024
                 )
                 workflows[name] = doc["pipeline"]["workflow"]
+            continuation = workflows["continue_codes"]
+            for group in continuation["serving"]["state_service"]["groups"].values():
+                for templates in group["port_templates"].values():
+                    for port in templates:
+                        self.assertEqual(port["scope"], "session")
+                        self.assertEqual(port["release_boundary"], "session")
+            for key in ("lm_prelude", "lm_recurrent_block", "lm_coda", "token_policy"):
+                self.assertEqual(
+                    continuation["components"][key],
+                    workflows["codes"]["components"][key],
+                )
+            draws = np.arange(7, dtype=np.float32) / 7
+            rotate = ReferenceEvaluator(str(root / "select_draws.onnx"))
+            for offset in (0, 2, -1, 15):
+                (selected,) = rotate.run(
+                    None, {"draws": draws, "offset": np.array([offset], np.int64)}
+                )
+                np.testing.assert_array_equal(selected, np.roll(draws, -offset))
+            prefix = ReferenceEvaluator(str(root / "score_prefix.onnx"))
+            (row,) = prefix.run(
+                None,
+                {
+                    "codes": np.array([1, 0, 3, 0, 0], np.int64),
+                    "index": np.array([3], np.int64),
+                },
+            )
+            np.testing.assert_array_equal(row, [[1, 0, 3]])
             full = workflows["generate"]
-            self.assertEqual(full["components"], workflows["stream"]["components"])
-            self.assertEqual(full["steps"], workflows["stream"]["steps"])
+            stream = workflows["stream"]
+            for key, component in stream["components"].items():
+                self.assertEqual(full["components"][key], component)
+            for name in ("generate", "stream", "codes"):
+                self.assertEqual(
+                    workflows[name]["manifest"]["prefill_cache_components"],
+                    ["lm_prelude", "lm_recurrent_block", "lm_coda"],
+                )
+            entry = full["manifest"]["streaming_program"]
+            programs = json.loads((root / "inference_metadata.yaml").read_text())[
+                "pipeline"
+            ]["additional_workflows"]
+            self.assertEqual(
+                set(full["manifest"]["resident_programs"]),
+                {"codes", "render", "render_audio"},
+            )
+            for name in full["manifest"]["resident_programs"]:
+                self.assertNotIn("components", programs[name])
+                if name in ("codes", "render"):
+                    self.assertEqual(programs[name]["steps"], workflows[name]["steps"])
+            for name in ("codes", entry):
+                self.assertEqual(
+                    programs[name]["manifest"]["prefill_cache_components"],
+                    full["manifest"]["prefill_cache_components"],
+                )
+            for name in ("render", "render_audio"):
+                self.assertNotIn("prefill_cache_components", programs[name]["manifest"])
+            for spec in [*workflows.values(), *programs.values()]:
+                self.assertNotIn("exact_cache_components", spec.get("manifest", {}))
+            self.assertNotIn("components", programs[entry])
+            self.assertEqual(programs[entry]["steps"], stream["steps"])
+            self.assertEqual(
+                [e["cell"] for e in stream["manifest"]["window_edges"]],
+                ["music_codes", "song"],
+            )
+            self.assertEqual(
+                [
+                    (edge["first"], edge["stride"])
+                    for edge in stream["manifest"]["window_edges"]
+                ],
+                [(112, 96), (96, 96)],
+            )
+            self.assertIn("stream_open_codec_window", full["components"])
             self.assertNotIn("lm_coda", workflows["render"]["components"])
             self.assertNotIn("audio_decoder", workflows["codes"]["components"])
             adapter = full["components"]["speech_text_assembly"]
@@ -197,7 +646,12 @@ class PackageTest(unittest.TestCase):
             )
             self.assertEqual(processor["segments"], [{"field": "input"}])
             for name, component in full["components"].items():
-                if name == "speech_text_assembly":
+                if name in {
+                    "speech_text_assembly",
+                    "stream_audio_plan",
+                    "stream_open_denoise_window",
+                    "stream_open_codec_window",
+                }:
                     for variant in ("codes", "render"):
                         self.assertNotIn(name, workflows[variant]["components"])
                     continue
@@ -217,3 +671,277 @@ class PackageTest(unittest.TestCase):
             )
             np.testing.assert_array_equal(restored, codes)
             np.testing.assert_array_equal(frames, [4500])
+
+
+class PackageFixtureTest(unittest.TestCase):
+    def test_native_fixture_tracks_variant_publisher(self):
+        import json
+
+        import onnx
+        import yaml
+        from build_ace_music_package_fixture import DEST, build
+
+        def contents(path):
+            if path.suffix == ".textproto":
+                # Compare the executable graph, excluding producer annotations.
+                return onnx.load(path, format="textproto").graph
+            if path.suffix == ".yaml":
+                return yaml.safe_load(path.read_text())
+            return json.loads(path.read_text())
+
+        with tempfile.TemporaryDirectory() as directory:
+            generated = Path(directory)
+            build(generated)
+            self.assertEqual(
+                {p.name for p in generated.iterdir()},
+                {p.name for p in DEST.iterdir()},
+            )
+            for path in generated.iterdir():
+                with self.subTest(artifact=path.name):
+                    self.assertEqual(
+                        contents(path),
+                        contents(DEST / path.name),
+                        "Regenerate with python scripts/build_ace_music_package_fixture.py",
+                    )
+
+
+class DraftGraphTest(FloatWorkflowTest):
+    def test_taps_distinguish_repeated_visits(self):
+        from ace_music_dspark import target_taps
+
+        spec = {"target_layer_ids": [1, 2, 4, 6, 7], "num_target_layers": 8}
+        self.assertEqual(target_taps(spec, [2, 2, 2], 2), [
+            ("prelude", 0, "tap.1"), ("recurrent", 0, "tap.0"),
+            ("recurrent", 1, "tap.0"), ("coda", 0, "tap.0"), ("coda", 0, "tap.1"),
+        ])
+        with self.assertRaisesRegex(ValueError, "target visits"):
+            target_taps(spec, [2, 2, 2], 1)
+        spec["target_layer_ids_by_depth"] = {"1": [0, 1, 3, 4, 5]}
+        self.assertEqual(target_taps(spec, [2, 2, 2], 1)[2], ("recurrent", 0, "hidden"))
+        for bad in [[1], [1, 2, 3, 4, 6], [1, 2, 3, 4, 4], [False, 1, 2, 3, 4]]:
+            spec["target_layer_ids_by_depth"]["1"] = bad
+            with self.assertRaisesRegex(ValueError, "target_layer_ids"):
+                target_taps(spec, [2, 2, 2], 1)
+
+    def test_speculative_visits_commit_after_decision_with_independent_state(self):
+        from unittest.mock import patch
+        import ace_music_speculative as spec
+
+        def component(directory, name):
+            def ports(inputs, outputs):
+                cache = ("float32", [1, 1, "past", 2])
+                return spec.audio._component(name, {k: cache for k in inputs}, {k: cache for k in outputs})
+
+            if name.startswith("commit_"):
+                return ports(["present_key", "rejected"], ["past_key"])
+            fixed = {
+                "token_policy": (["logits", "codes", "draws", "index"], ["updated", "token", "accepted_len", "active"]),
+                "verify_policy": (["proposals", "proposal_probs", "proposal_ids", "logits"], ["rejected", "accepted_len", "updated", "cursor", "token", "active"]),
+                "prefix_positions": (["prefix"], ["positions"]),
+                "draft_append": (["positions", "recurrent.1.hidden"], ["key.0"]),
+                "draft_propose": (["past.key.0", "anchor"], ["input_ids", "proposals", "proposal_ids", "proposal_probs"]),
+                "draft_extend": (["past.key.0", "accepted_len", "recurrent.1.hidden"], ["key.0"]),
+            }
+            if name in fixed:
+                return ports(*fixed[name])
+            args, results = {
+                "prelude": (["input_ids"], ["hidden", "init_state"]),
+                "recurrent_block": (["prelude_write", "state_in"], ["hidden"]),
+                "coda": (["hidden"], ["logits"]),
+            }[name.split("_", 1)[1]]
+            return ports([*args, "past_key"], [*results, "present_key"])
+
+        root = {"inputs": {}, "outputs": {"audio": {}}, "state": {}, "components": {}, "steps": [{}, {}]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(spec, "_component", component):
+            graph = spec.workflow(Path(tmp), root, 2)
+        loop = graph["steps"][-1]
+        next_values = {item["cell"]: item["next"] for item in loop["carried"]}
+        self.assertEqual(len(next_values), len(loop["carried"]))
+        for i in range(2):
+            key = f"cache.recurrent.{i}.past_key"
+            self.assertEqual(graph["state"][key]["initializer"], f"prefill.recurrent.{i}.present_key")
+            self.assertEqual(next_values[key], f"commit.recurrent.{i}.past_key")
+        available = {"draws", *graph["state"]}
+        for step in loop["steps"]:
+            self.assertTrue(set(step["inputs"].values()) <= available, step)
+            available.update(step["outputs"].values())
+        self.assertEqual(loop["steps"][-1]["inputs"]["accepted_len"], "decision.accepted_len")
+        self.assertEqual(loop["steps"][-1]["inputs"]["recurrent.1.hidden"], "verify.recurrent.1.hidden")
+
+    def test_parallel_block_matches_dense_reference(self):
+        import ace_music_dspark as draft
+        import onnx_ir as ir
+
+        cfg = dict(
+            hidden_size=4, intermediate_size=5, num_attention_heads=2, num_key_value_heads=1,
+            head_dim=2, num_hidden_layers=1, block_size=3, mask_token_id=7, markov_rank=2,
+            vocab_size=11, rms_norm_eps=1e-6, attention_bias=False, hidden_act="silu",
+            rope_parameters={"rope_theta": 10000, "rope_type": "default"},
+            layer_types=["full_attention"], markov_head_type="vanilla",
+        )
+        rng = np.random.default_rng(42)
+        layer = "layers.0."
+        a = layer + "self_attn."
+        m = layer + "mlp."
+        weights = {
+            "fc": (4, 8), "hidden_norm": (4,), "norm": (4,),
+            "embed_tokens": (11, 4), "lm_head": (11, 4),
+            "markov_head.markov_w1": (11, 2), "markov_head.markov_w2": (11, 2),
+            layer + "input_layernorm": (4,), layer + "post_attention_layernorm": (4,),
+            a + "k_proj": (2, 4), a + "v_proj": (2, 4), a + "q_proj": (4, 4),
+            a + "o_proj": (4, 4), a + "q_norm": (2,), a + "k_norm": (2,),
+            m + "gate_proj": (5, 4), m + "up_proj": (5, 4), m + "down_proj": (4, 5),
+        }
+        w = {name: rng.normal(0, 0.3, size).astype("f") for name, size in weights.items()}
+
+        def tensor(name, rows):
+            x = w[name.removesuffix(".weight")]
+            return ir.tensor(x if rows is None else x[rows])
+
+        def norm(x, name):
+            return x / np.sqrt(np.mean(x**2, axis=-1, keepdims=True) + 1e-6) * (w[name] + 1)
+
+        def rotary(x, pos, kind):
+            x = norm(x, a + kind + "_norm")
+            phase = pos[:, None, :, None]
+            other = np.stack([-x[..., 1], x[..., 0]], axis=-1)
+            return x * np.cos(phase) + other * np.sin(phase)
+
+        with tempfile.TemporaryDirectory() as directory:
+            taps = [("prelude", 0, "tap.0"), ("recurrent", 1, "hidden")]
+            def greedy(op, row, codes, index, draws):
+                local = op.Reshape(op.ArgMax(row, axis=-1, keepdims=0), [1])
+                q = op.Expand([1.0], [1])
+                return op.Unsqueeze(op.Add(local, [4]), [0]), op.ScatterElements(codes, index, local), local, q
+
+            draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor, sample=greedy)
+
+            def run(name, **inputs):
+                return ReferenceEvaluator(str(Path(directory) / f"draft_{name}.onnx")).run(None, inputs)
+
+            features = rng.normal(size=(2, 2, 8)).astype("f")
+            pos = np.array([[0, 1], [2, 3]], np.int64)
+            k, v = run("append", positions=pos, **{
+                "prelude.0.tap.0": features[..., :4], "recurrent.1.hidden": features[..., 4:]
+            })
+            h = norm(norm(features @ w["fc"].T, "hidden_norm"), layer + "input_layernorm")
+            expected_k = rotary((h @ w[a + "k_proj"].T)[:, None], pos, "k")
+            expected_v = (h @ w[a + "v_proj"].T)[:, None]
+            np.testing.assert_allclose(k, expected_k, atol=2e-6)
+            np.testing.assert_allclose(v, expected_v, atol=2e-6)
+
+            ids = np.array([[2, 7, 7], [3, 7, 7]], np.int64)
+            positions = np.array([[2, 3, 4], [4, 5, 6]], np.int64)
+            base, = run("block", anchor=ids[:, :1], positions=positions, **{"key.0": k, "value.0": v})
+            hidden = norm(w["embed_tokens"][ids], "hidden_norm")
+            x = norm(hidden, layer + "input_layernorm")
+            q = rotary((x @ w[a + "q_proj"].T).reshape(2, 3, 2, 2).swapaxes(1, 2), positions, "q")
+            key = rotary((x[:, :1] @ w[a + "k_proj"].T)[:, None], positions[:, :1], "k")
+            value = (x[:, :1] @ w[a + "v_proj"].T)[:, None]
+            scores = q @ np.concatenate([expected_k, key], axis=2).swapaxes(-1, -2) / np.sqrt(2)
+            probs = np.exp(scores) / np.exp(scores).sum(axis=-1, keepdims=True)
+            context = probs @ np.concatenate([expected_v, value], axis=2)
+            hidden += context.swapaxes(1, 2).reshape(2, 3, 4) @ w[a + "o_proj"].T
+            x = norm(hidden, layer + "post_attention_layernorm")
+            gate = x @ w[m + "gate_proj"].T
+            hidden += (gate / (1 + np.exp(-gate)) * (x @ w[m + "up_proj"].T)) @ w[m + "down_proj"].T
+            expected = norm(hidden, "norm") @ w["lm_head"][4:9].T
+            np.testing.assert_allclose(base, expected, atol=3e-6)
+            previous = ids[:, :1]
+            sequence = [previous[0, 0]]
+            for i in range(3):
+                scores, = run("condition", previous=previous, base=base[:, i:i+1])
+                bias = w["markov_head.markov_w1"][previous] @ w["markov_head.markov_w2"][4:9].T
+                np.testing.assert_allclose(scores, expected[:, i:i+1] + bias, atol=3e-6)
+                previous = scores.argmax(axis=-1) + 4
+                sequence.append(previous[0, 0])
+
+            history = {"past.key.0": k[:1], "past.value.0": v[:1]}
+            for frames in (2, 3, 5):
+                proposed, verify, support, probs = run(
+                    "propose", **history, anchor=ids[:1, :1], index=np.array([1], np.int64),
+                    codes=np.zeros(frames, np.int64), draws=np.zeros(frames, np.float32),
+                )
+                np.testing.assert_array_equal(proposed, sequence[1:frames-1])
+                np.testing.assert_array_equal(verify, [sequence[:frames-1]])
+                np.testing.assert_array_equal(support[:-1, 0], proposed - 4)
+                np.testing.assert_array_equal(probs[:-1], 1)
+                np.testing.assert_array_equal(probs[-1], 0)
+
+            for count in (1, 2):
+                extended = run("extend", accepted_len=np.array([count], np.int64), **history, **{
+                    "prelude.0.tap.0": features[:1, :, :4], "recurrent.1.hidden": features[:1, :, 4:]
+                })
+                delta = run("append", positions=positions[:1, :count], **{
+                    "prelude.0.tap.0": features[:1, :count, :4], "recurrent.1.hidden": features[:1, :count, 4:]
+                })
+                for old, accepted, actual in zip((k, v), delta, extended, strict=True):
+                    np.testing.assert_allclose(actual, np.concatenate([old[:1], accepted], axis=2), atol=2e-6)
+
+            for width in (1, 2):
+                draft.export_graphs(
+                    directory, cfg, taps, slice(4, 9), 16, tensor, sample=greedy,
+                    draft_width=width,
+                )
+                short, = run("block", anchor=ids[:, :1], positions=positions[:, :width],
+                             **{"key.0": k, "value.0": v})
+                np.testing.assert_allclose(short, base[:, :width], atol=2e-6)
+                proposed, verify, support, probs = run(
+                    "propose", **history, anchor=ids[:1, :1], index=np.array([1], np.int64),
+                    codes=np.zeros(5, np.int64), draws=np.zeros(5, np.float32),
+                )
+                np.testing.assert_array_equal(proposed, sequence[1:width + 1])
+                np.testing.assert_array_equal(verify, [sequence[:width + 1]])
+                np.testing.assert_array_equal(support[:-1, 0], proposed - 4)
+                np.testing.assert_array_equal(probs[:, 0], [1] * width + [0])
+            for invalid in (0, -1, 4, True):
+                with self.assertRaisesRegex(ValueError, "draft width"):
+                    draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor, draft_width=invalid)
+
+
+class PrefixCommitTest(FloatWorkflowTest):
+    def test_commit_keeps_exact_rows_in_every_cache(self):
+        import onnx
+        import onnx_ir as ir
+        from onnxscript import GraphBuilder
+        from onnx_verify import prefix_commit
+
+        graph = ir.Graph([], [], nodes=[], opset_imports={"": 29}, name="verify")
+        builder = GraphBuilder(graph)
+        pairs = []
+
+        def state(kind, shape, slot, *, swapped=False):
+            past = builder.input("past_" + kind, dtype=ir.DataType.FLOAT, shape=shape)
+            inputs = [None] * 6
+            inputs[0] = builder.input("x_" + kind, dtype=ir.DataType.FLOAT, shape=[2, 3, 4])
+            inputs[slot + 3 if kind == "Attention" else 3] = past
+            node = ir.node(kind, inputs, num_outputs=slot + 1)
+            graph.append(node)
+            present = node.outputs[slot]
+            present.name = "next_" + kind
+            present.type = ir.TensorType(ir.DataType.FLOAT)
+            present.shape = ir.Shape(shape)
+            pairs.append((inputs[0] if swapped else past, present))
+
+        state("LinearAttention", [2, 1, 2, 3], 1)
+        state("CausalConvWithState", [2, 3, 3], 1)
+        state("Attention", [2, 1, "total", 2], 2)
+        model = ir.serde.serialize_model(prefix_commit(graph, pairs))
+        onnx.checker.check_model(model, full_check=True)
+        run = ReferenceEvaluator(model)
+        trajectory = np.arange(48, dtype=np.float32).reshape(2, 4, 1, 2, 3)
+        history = np.arange(42, dtype=np.float32).reshape(2, 3, 7)
+        kv = np.arange(40, dtype=np.float32).reshape(2, 1, 10, 2)
+        for keep in range(1, 5):
+            ssm, conv, cache = run.run(None, {
+                "rejected": np.array([4 - keep], dtype=np.int64),
+                "trace.next_LinearAttention": trajectory,
+                "trace.next_CausalConvWithState": history,
+                "next_Attention": kv,
+            })
+            np.testing.assert_array_equal(ssm, trajectory[:, keep - 1])
+            np.testing.assert_array_equal(conv, history[:, :, keep:keep + 3])
+            np.testing.assert_array_equal(cache, kv[:, :, :6 + keep])
+        state("Attention", [2, 1, "total", 2], 1, swapped=True)
+        with self.assertRaisesRegex(ValueError, "attention cache"):
+            prefix_commit(graph, pairs[-1:])

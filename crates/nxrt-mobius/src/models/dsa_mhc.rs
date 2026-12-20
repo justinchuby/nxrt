@@ -21,7 +21,7 @@ use crate::{
         read_parameter_rows,
     },
 };
-use nxrt_ir::{Attribute, DataType, TensorData, ai_ggml};
+use nxrt_ir::{Attribute, DataType, ai_ggml};
 use nxrt_metadata::{
     DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StatePortRole,
     StateUpdate,
@@ -316,27 +316,7 @@ impl DsaMhcDecoder {
             .and_then(|n| i64::try_from(n).ok())
             .ok_or_else(|| bad("hyper-connection flattened stream width overflows INT64"))?;
         let flat = op.reshape_to(streams, &[-1, flat_width])?;
-        // Emit unit-scale vector via ConstantOfShape so no large host vector is allocated.
-        let ones_v = op.onnx(
-            "ConstantOfShape",
-            &[Input::Ints(&[flat_width])],
-            &[(
-                "value",
-                Attribute::Tensor(TensorData::from_raw(
-                    DataType::Float32,
-                    vec![1],
-                    1.0f32.to_le_bytes().to_vec(),
-                )),
-            )],
-        )?;
-        op.onnx(
-            "RMSNormalization",
-            &[(&flat).into(), (&ones_v).into()],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("epsilon", Attribute::Float(self.def.epsilon)),
-            ],
-        )
+        crate::nn::unit_rms_norm(op, &flat, self.def.epsilon)
     }
 
     /// Compute `(pre_w [T, L], post_w [T, L], comb [T, L, L])` via `ai.ggml::Dsv4HcComb`.
@@ -622,74 +602,7 @@ impl DsaMhcDecoder {
         )?;
         let scores = score_outs.pop().unwrap(); // [1, T, kv_len]
 
-        // Select min(top_k, kv_len) entries per query row and build sparse additive mask [1, 1, T, kv_len].
-        let s_shape = op.shape(&scores)?;
-        let kv_len_1d = op.onnx(
-            "Slice",
-            &[
-                (&s_shape).into(),
-                Input::Ints(&[2]),
-                Input::Ints(&[3]),
-                Input::Ints(&[0]),
-            ],
-            &[],
-        )?;
-        let topk_cap = op.onnx(
-            "Min",
-            &[(&kv_len_1d).into(), Input::Ints(&[spec.top_k as i64])],
-            &[],
-        )?;
-        let mut topk_outs = op.onnx_multi(
-            "TopK",
-            2,
-            &[(&scores).into(), (&topk_cap).into()],
-            &[("axis", Attribute::Int(-1)), ("largest", Attribute::Int(1))],
-        )?;
-        let picks = topk_outs.pop().unwrap(); // [1, T, k_sel] INT64
-        let _vals = topk_outs.pop().unwrap();
-
-        // Build boolean keep mask via ScatterElements on zeros [1, T, kv_len] -> Where(keep, causal_mask_3d, -inf).
-        let zero_init = op.onnx(
-            "ConstantOfShape",
-            &[(&s_shape).into()],
-            &[(
-                "value",
-                Attribute::Tensor(TensorData::from_raw(
-                    DataType::Float32,
-                    vec![1],
-                    0.0f32.to_le_bytes().to_vec(),
-                )),
-            )],
-        )?;
-        let picks_shape = op.shape(&picks)?;
-        let ones_src = op.onnx(
-            "ConstantOfShape",
-            &[(&picks_shape).into()],
-            &[(
-                "value",
-                Attribute::Tensor(TensorData::from_raw(
-                    DataType::Float32,
-                    vec![1],
-                    1.0f32.to_le_bytes().to_vec(),
-                )),
-            )],
-        )?;
-        let scattered = op.onnx(
-            "ScatterElements",
-            &[(&zero_init).into(), (&picks).into(), (&ones_src).into()],
-            &[("axis", Attribute::Int(-1))],
-        )?;
-        let keep = op.onnx("Greater", &[(&scattered).into(), Input::F32(0.5)], &[])?;
-        let sparse_3d = op.onnx(
-            "Where",
-            &[
-                (&keep).into(),
-                causal_mask_3d.into(),
-                Input::F32(f32::NEG_INFINITY),
-            ],
-            &[],
-        )?;
-        let sparse_4d = op.onnx("Unsqueeze", &[(&sparse_3d).into(), Input::Ints(&[1])], &[])?;
+        let sparse_4d = crate::nn::sparse_mask::select(op, &scores, causal_mask_3d, spec.top_k)?;
         Ok((sparse_4d, present_idx_k))
     }
 
@@ -830,9 +743,8 @@ impl DsaMhcDecoder {
                 activation,
             } => {
                 let g_lin = self.make_linear(gate)?.forward(op, x.clone())?;
-                let g = activation.forward(op, g_lin)?;
                 let u = self.make_linear(up)?.forward(op, x)?;
-                let gu = op.mul(&g, &u)?;
+                let gu = activation.gated(op, g_lin, u)?;
                 self.make_linear(down)?.forward(op, gu)
             }
             DsaLayerFfn::Moe(spec) => {
@@ -907,9 +819,8 @@ impl DsaMhcDecoder {
                 let mut out = moe.forward(op, x.clone())?;
                 if let Some((sg, su, sd)) = shared {
                     let g_lin = self.make_linear(sg)?.forward(op, x.clone())?;
-                    let g = Activation::Silu.forward(op, g_lin)?;
                     let u = self.make_linear(su)?.forward(op, x)?;
-                    let gu = op.mul(&g, &u)?;
+                    let gu = Activation::Silu.gated(op, g_lin, u)?;
                     let sh = self.make_linear(sd)?.forward(op, gu)?;
                     out = op.add(&out, &sh)?;
                 }
@@ -1413,7 +1324,7 @@ impl DsaMhcDecoder {
 
                             let pres_k = op.cast(&pres_k, DataType::Float32)?;
                             let pres_v = op.cast(&pres_v, DataType::Float32)?;
-                            let causal_3d = build_causal_additive_mask_3d(op, past_k, &pres_k)?;
+                            let causal_3d = crate::nn::sparse_mask::causal(op, past_k, &pres_k)?;
                             let attn_mask =
                                 if let (Some(idx_spec), Some(p_idx_k)) = (&m.indexer, past_idx_k) {
                                     let (sparse_4d, pres_idx_k) = self.build_dsa_sparse_mask(
@@ -1554,7 +1465,7 @@ impl DsaMhcDecoder {
 
                             let pres_k = op.cast(&pres_k, DataType::Float32)?;
                             let pres_v = op.cast(&pres_v, DataType::Float32)?;
-                            let causal_3d = build_causal_additive_mask_3d(op, past_k, &pres_k)?;
+                            let causal_3d = crate::nn::sparse_mask::causal(op, past_k, &pres_k)?;
                             let attn_mask =
                                 if let (Some(idx_spec), Some(p_idx_k)) = (&g.indexer, past_idx_k) {
                                     let (sparse_4d, pres_idx_k) = self.build_dsa_sparse_mask(
@@ -1812,64 +1723,4 @@ impl DsaMhcDecoder {
             max_sequence_length: context,
         })
     }
-}
-
-/// Build causal float32 additive mask `[1, q_len, kv_len]` using append-cache
-/// extents (`past_len..kv_len` vs `0..kv_len`) so offset `position_ids` never
-/// leak future tokens.
-fn build_causal_additive_mask_3d(
-    op: &mut OpBuilder<'_>,
-    past_k: &Value,    // [1, H, past_len, D]
-    present_k: &Value, // [1, H, kv_len, D]
-) -> Result<Value> {
-    let p_shape = op.shape(past_k)?;
-    let past_len_1d = op.onnx(
-        "Slice",
-        &[
-            (&p_shape).into(),
-            Input::Ints(&[2]),
-            Input::Ints(&[3]),
-            Input::Ints(&[0]),
-        ],
-        &[],
-    )?;
-    let past_len = op.onnx("Squeeze", &[(&past_len_1d).into(), Input::Ints(&[0])], &[])?;
-    let k_shape = op.shape(present_k)?;
-    let kv_len_1d = op.onnx(
-        "Slice",
-        &[
-            (&k_shape).into(),
-            Input::Ints(&[2]),
-            Input::Ints(&[3]),
-            Input::Ints(&[0]),
-        ],
-        &[],
-    )?;
-    let kv_len = op.onnx("Squeeze", &[(&kv_len_1d).into(), Input::Ints(&[0])], &[])?;
-    let q_pos = op.onnx(
-        "Range",
-        &[(&past_len).into(), (&kv_len).into(), Input::I64(1)],
-        &[],
-    )?;
-    let k_pos = op.onnx(
-        "Range",
-        &[Input::I64(0), (&kv_len).into(), Input::I64(1)],
-        &[],
-    )?; // [kv_len]
-    let k_pos_3d = op.onnx("Unsqueeze", &[(&k_pos).into(), Input::Ints(&[0, 1])], &[])?; // [1, 1, kv_len]
-    let q_pos_3d = op.onnx("Unsqueeze", &[(&q_pos).into(), Input::Ints(&[0, 2])], &[])?; // [1, q_len, 1]
-    let keep = op.onnx(
-        "LessOrEqual",
-        &[(&k_pos_3d).into(), (&q_pos_3d).into()],
-        &[],
-    )?;
-    op.onnx(
-        "Where",
-        &[
-            (&keep).into(),
-            Input::F32(0.0),
-            Input::F32(f32::NEG_INFINITY),
-        ],
-        &[],
-    )
 }

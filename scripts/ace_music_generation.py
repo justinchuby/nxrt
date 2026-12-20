@@ -1,6 +1,8 @@
 """Author the instrumental caption -> codes -> stereo workflow for ACE-Music."""
 
+import copy
 import json
+import math
 import shutil
 
 import numpy as np
@@ -10,10 +12,11 @@ import yaml
 from tokenizers import Tokenizer
 
 if __package__:
-    from . import ace_music_audio_workflow as audio
+    from . import ace_music_audio_workflow as audio, onnx_verify
     from .prepare_ace_music_v1_flash import conditions
 else:
     import ace_music_audio_workflow as audio
+    import onnx_verify
     from prepare_ace_music_v1_flash import conditions
 
 LM_POSITIONS = 8192
@@ -21,6 +24,9 @@ INITIAL_STATE_ROWS = 24576
 MAX_PLAN_SECONDS = 600
 FPS = 25
 CODE_COUNT = 32768
+TOP_K = 100
+REPETITION_WINDOW = 50
+REPETITION_PENALTY = 1.2
 
 
 def _draws(seed, count):
@@ -104,37 +110,118 @@ def _conditioning(tokenizer, bpm, key, seed, capacity):
     return build
 
 
-def _sample(first_music, width):
+def _nucleus(op, scores, factors, *, block=False):
+    """Shared single-row and block sampling, with the codebook on the last axis."""
+    adjusted = op.Where(
+        op.Greater(scores, 0.0), op.Div(scores, factors), op.Mul(scores, factors)
+    )
+    axis = 1 if block else 0
+    top, ids = op.TopK(adjusted, [TOP_K], axis=axis, largest=1, sorted=1, _outputs=2)
+    probs = op.Softmax(top, axis=axis)
+    cumulative = op.CumSum(probs, axis)
+
+    def rank(threshold):
+        return op.ArgMax(
+            op.Cast(op.GreaterOrEqual(cumulative, threshold), to=ir.DataType.FLOAT),
+            axis=axis,
+            keepdims=1,
+        )
+
+    def pick(data, indices):
+        if block:
+            return op.GatherElements(data, indices, axis=axis)
+        return op.Gather(data, indices)
+
+    cutoff = rank(0.95)
+    limit = pick(cumulative, cutoff)
+    return ids, probs, cumulative, cutoff, limit
+
+
+def _normalized(op, probs, cutoff, limit):
+    return op.Where(op.LessOrEqual(list(range(TOP_K)), cutoff), op.Div(probs, limit), 0.0)
+
+
+def write_verify_policy(out_dir, first_music, *, seed=42):
+    """Use two independent streams indexed by absolute output position."""
+    rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(1,)))
+    streams = rng.random((2, MAX_PLAN_SECONDS * FPS), dtype=np.float32)
+
+    def decide(op, logits, codes, index, proposals, proposal_ids, proposal_probs):
+        scores = op.Squeeze(logits, [0])
+        rows = op.Shape(scores, start=0, end=1)
+        positions = op.Range(op.Squeeze(index, [0]), op.Squeeze(op.Add(index, rows), [0]), 1)
+        draft = op.Sub(proposals, [first_music])
+        # Only earlier proposals may affect each row. Results after the first
+        # rejection are discarded, including their hypothetical history.
+        history = op.Concat(op.Slice(codes, [0], index, [0]), draft, axis=0)
+        offsets = op.Add(op.Unsqueeze(positions, [1]), list(range(-REPETITION_WINDOW, 0)))
+        recent = op.Gather(history, op.Max(offsets, [0]))
+        factors = op.ScatterElements(
+            op.Expand([1.0], op.Shape(scores)), recent,
+            op.Where(op.Less(offsets, [0]), 1.0, REPETITION_PENALTY), axis=1, reduction="mul",
+        )
+        ids, probs, _, cutoff, limit = _nucleus(op, scores, factors, block=True)
+        accept, redraw = (
+            op.Gather(op.Constant(value=ir.tensor(stream)), positions) for stream in streams
+        )
+        selected = onnx_verify.sampled_prefix(
+            op, draft, proposal_ids, proposal_probs, ids, _normalized(op, probs, cutoff, limit), accept, redraw
+        )
+        keep = op.Shape(selected)
+        updated = op.ScatterElements(codes, op.Slice(positions, [0], keep, [0]), selected)
+        token = op.Unsqueeze(op.Add(op.Gather(selected, [-1]), [first_music]), [0])
+        cursor = op.Add(index, keep)
+        return token, updated, cursor, keep, op.Sub(rows, keep), op.Equal(cursor, op.Shape(codes)), op.Less(cursor, op.Shape(codes))
+
+    audio._save_helper(out_dir, "verify_policy", decide, {
+        "logits": (audio.F, [1, "sequence", CODE_COUNT]),
+        "codes": audio.IDS, "index": audio.COUNT,
+        "proposals": (audio.I, ["draft"]),
+        "proposal_ids": (audio.I, ["sequence", TOP_K]),
+        "proposal_probs": (audio.F, ["sequence", TOP_K]),
+    }, {
+        "token": (audio.I, [1, 1]), "updated": audio.IDS, "cursor": audio.COUNT,
+        "accepted_len": audio.COUNT, "rejected": audio.COUNT, "done": (audio.B, [1]), "active": (audio.B, [1]),
+    })
+
+
+def proposal_sampler(first_music, width, *, distribution=True):
     def build(op, logits, codes, index, draws):
         scores = op.Reshape(logits, [-1])
         if width != CODE_COUNT:
             scores = op.Slice(scores, [first_music], [first_music + CODE_COUNT], [0])
-        recent = op.Slice(codes, op.Max([0], op.Sub(index, [50])), index, [0])
+        recent = op.Slice(codes, op.Max([0], op.Sub(index, [REPETITION_WINDOW])), index, [0])
         # One factor per occurrence, including duplicates in the last 50 codes.
         factors = op.ScatterElements(
             op.Expand([1.0], [CODE_COUNT]),
             recent,
-            op.Expand([1.2], op.Shape(recent)),
+            op.Expand([REPETITION_PENALTY], op.Shape(recent)),
             reduction="mul",
         )
-        adjusted = op.Where(
-            op.Greater(scores, 0.0), op.Div(scores, factors), op.Mul(scores, factors)
+        ids, probs, cumulative, cutoff, limit = _nucleus(op, scores, factors)
+        threshold = op.Mul(op.Gather(draws, index), limit)
+        rank = op.ArgMax(
+            op.Cast(op.GreaterOrEqual(cumulative, threshold), to=ir.DataType.FLOAT),
+            axis=0, keepdims=1,
         )
-        top, ids = op.TopK(adjusted, [100], axis=0, largest=1, sorted=1, _outputs=2)
-        cumulative = op.CumSum(op.Softmax(top, axis=0), 0)
-
-        def rank(threshold):
-            return op.ArgMax(
-                op.Cast(op.GreaterOrEqual(cumulative, threshold), to=ir.DataType.FLOAT),
-                axis=0,
-                keepdims=1,
-            )
-
-        limit = op.Gather(cumulative, rank(0.95))
-        selected = op.Gather(ids, rank(op.Mul(op.Gather(draws, index), limit)))
-        return (
+        selected = op.Gather(ids, rank)
+        result = (
             op.Unsqueeze(op.Add(selected, [first_music]), [0]),
             op.ScatterElements(codes, index, selected),
+        )
+        if not distribution:
+            return result
+        return (*result, ids, _normalized(op, probs, cutoff, limit))
+
+    return build
+
+
+def _sample(first_music, width):
+    draw = proposal_sampler(first_music, width, distribution=False)
+
+    def build(op, logits, codes, index, draws):
+        return (
+            *draw(op, logits, codes, index, draws),
             op.Less(op.Add(index, [1]), op.Shape(codes)),
             op.Equal(op.Add(index, [1]), op.Shape(codes)),
             op.Identity([1]),
@@ -197,7 +284,22 @@ def _lm_capacity(out_dir):
 
 
 def write_package(
-    snapshot, out_dir, source, *, bpm=104, key="C major", seed=42, steps=16
+    snapshot,
+    out_dir,
+    source,
+    *,
+    bpm=104,
+    key="C major",
+    seed=42,
+    steps=16,
+    stream_first_frames=None,
+    stream_chunk_frames=None,
+    stream_denoise_hops=1,
+    stream_startup_hops=0,
+    stream_prevent_clipping=False,
+    cache_encoders=False,
+    group_denoising=False,
+    draft_depth=None,
 ):
     if not 0 <= seed < 2**64:
         raise ValueError("use an unsigned 64-bit seed for music sampling")
@@ -243,7 +345,7 @@ def write_package(
     inputs = root["inputs"]
     capacity = _lm_capacity(out_dir)
     inputs["package.sequence_capacity"]["default"] = capacity
-    program = audio.audio_workflow(steps)
+    program = audio.audio_workflow(steps, group_denoising=group_denoising)
     package["pipeline"]["additional_workflows"] = {"render_audio": program}
     for name in ("package.run", "package.solver_evaluations"):
         inputs[name] = program["inputs"][name]
@@ -303,10 +405,174 @@ def write_package(
         loop,
         *program["steps"],
     ]
-    _publish_variants(out_dir, package, program)
+    if draft_depth is not None:
+        write_verify_policy(out_dir, first, seed=seed)
+    _publish_variants(
+        out_dir,
+        package,
+        program,
+        decoder,
+        stream_first_frames,
+        stream_chunk_frames=stream_chunk_frames,
+        stream_denoise_hops=stream_denoise_hops,
+        stream_startup_hops=stream_startup_hops,
+        stream_prevent_clipping=stream_prevent_clipping,
+        cache_encoders=cache_encoders,
+        draft_depth=draft_depth,
+    )
 
 
-def _publish_variants(out_dir, package, program):
+def _continuation(out_dir, codes):
+    """Keep a fixed score plan while each named turn advances its own budget."""
+    program = copy.deepcopy(codes)
+    condition, loop, pack, _ = program["steps"]
+    inputs = program["inputs"]
+    components = program["components"]
+    state = program["state"]
+    inputs["request.frames"] = {
+        "role": {"kind": "opaque"},
+        "source": {"kind": "application", "name": "total_frames"},
+        "contract": audio._contract(audio.COUNT),
+    }
+    inputs["request.offset"] = {
+        **inputs["request.frames"],
+        "source": {"kind": "application", "name": "draw_offset"},
+        "required": False,
+        "default": 0,
+    }
+    inputs["package.zero"] = {
+        **inputs["request.offset"],
+        "source": {"kind": "literal"},
+    }
+    condition["inputs"]["frames"] = "request.frames"
+    for group in program["serving"]["state_service"]["groups"].values():
+        for templates in group["port_templates"].values():
+            for port in templates:
+                port.update(scope="session", release_boundary="session")
+
+    # The next LM input, cache groups and index refer to one committed step.
+    # Keep the original caption and planned frame count with the checkpoint.
+    keys = {"caption_key": "request.input_ids", "frames_key": "request.frames"}
+    program.setdefault("manifest", {})["session_input_cells"] = list(keys)
+    for cell, name in keys.items():
+        state[cell] = {
+            **audio._state(audio.COUNT, name),
+            "contract": inputs[name]["contract"],
+        }
+        loop["carried"].append({"cell": cell, "next": name})
+    # Keep the private full-size carry distinct from the published prefix row.
+    state["score"] = state.pop("music_codes")
+    for carry in loop["carried"]:
+        if carry["cell"] == "music_codes":
+            carry["cell"] = "score"
+    state["cursor"] = audio._state(audio.COUNT, "package.zero")
+    loop["carried"].append({"cell": "cursor", "next": "next.cursor"})
+    for cell in state.values():
+        cell["scope"] = "session"
+    loop.pop("iteration")
+    policy = next(
+        step for step in loop["steps"] if step.get("component") == "token_policy"
+    )
+    policy["inputs"].update(codes="score", index="cursor", draws="segment.draws")
+
+    def helper(name, build, ports, results):
+        audio._save_helper(out_dir, name, build, ports, results)
+        components[name] = audio._component(name, ports, results)
+
+    def rotate(op, draws, offset):
+        size = op.Shape(draws)
+        indices = op.Range(0, op.Squeeze(size, [0]), 1)
+        return (op.Gather(draws, op.Mod(op.Add(indices, op.Mod(offset, size)), size)),)
+
+    draws = (audio.F, ["frames"])
+    helper(
+        "select_draws",
+        rotate,
+        {"draws": draws, "offset": audio.COUNT},
+        {"selected": draws},
+    )
+    program["steps"].insert(
+        1,
+        audio._invoke(
+            "select_draws",
+            {"draws": "draws", "offset": "request.offset"},
+            {"selected": "segment.draws"},
+        ),
+    )
+    helper(
+        "advance_cursor",
+        lambda op, index: (op.Add(index, [1]),),
+        {"index": audio.COUNT},
+        {"next_index": audio.COUNT},
+    )
+    loop["steps"].insert(
+        -1,
+        audio._invoke(
+            "advance_cursor", {"index": "cursor"}, {"next_index": "next.cursor"}
+        ),
+    )
+
+    # Never expose the unfilled suffix of the preallocated score.
+    helper(
+        "score_prefix",
+        lambda op, codes, index: (op.Unsqueeze(op.Slice(codes, [0], index, [0]), [0]),),
+        {"codes": audio.IDS, "index": audio.COUNT},
+        {"row": (audio.I, [1, "generated"])},
+    )
+    pack.update(component="score_prefix", inputs={"codes": "score", "index": "cursor"})
+    del components["code_row"]
+    contract = program["outputs"]["music_codes"]["contract"]
+    contract["shape"] = [1, "generated"]
+    components["score_prefix"]["ports"]["outputs"]["row"] = contract
+    return program
+
+
+def _weight_ranges(path):
+    """Read tensor descriptors, never the external payloads."""
+    if not path.is_file():
+        return None
+    model = onnx.load(path, load_external_data=False)
+    ranges = []
+    inline = 0
+    for tensor in model.graph.initializer:
+        size = (math.prod(tensor.dims) * ir.DataType(tensor.data_type).bitwidth + 7) // 8
+        if tensor.data_location != onnx.TensorProto.EXTERNAL:
+            inline += size
+            continue
+        fields = {item.key: item.value for item in tensor.external_data}
+        start = int(fields.get("offset", 0))
+        ranges.append((path.parent / fields["location"], start, start + size))
+    ranges.append((path, 0, inline))
+    return ranges
+
+
+def _unique_weight_bytes(ranges):
+    """Tied heads can be proper subranges of a shared embedding table."""
+    total = 0
+    previous = None
+    end = 0
+    for path, start, stop in sorted(ranges):
+        if previous != path:
+            previous, end = path, 0
+        total += max(0, stop - max(start, end))
+        end = max(end, stop)
+    return total
+
+
+def _publish_variants(
+    out_dir,
+    package,
+    program,
+    decoder,
+    stream_first_frames=None,
+    *,
+    stream_chunk_frames=None,
+    stream_denoise_hops=1,
+    stream_startup_hops=0,
+    stream_prevent_clipping=False,
+    cache_encoders=False,
+    draft_depth=None,
+):
     """Keep one copy of every model graph and vary only the orchestration."""
     root = package["pipeline"]["workflow"]
     condition, loop, *_ = root["steps"]
@@ -392,8 +658,7 @@ def _publish_variants(out_dir, package, program):
             *program["steps"],
         ],
     }
-    # Reuse the exact denoiser and decoder schedule. Publish each trimmed
-    # codec chunk as raw float PCM without the offline whole-song peak pass.
+
     pcm = program["outputs"]["audio"]
     stream = {
         **root,
@@ -402,15 +667,20 @@ def _publish_variants(out_dir, package, program):
             "audio": {**pcm, "media": {**pcm["media"], "delivery": "streaming"}},
         },
     }
-    # The converter stores each learned graph's weights in one adjacent
-    # .onnx.data shard. Use file sizes without loading weights into Python.
+    if stream_prevent_clipping:
+        stream["outputs"]["audio"]["media"]["prevent_clipping"] = True
+    audio.pipeline_windows(
+        stream, out_dir, decoder, stream_first_frames,
+        stream_chunk=stream_chunk_frames, denoise_hops=stream_denoise_hops,
+        startup=stream_startup_hops,
+    )
     learned = set(audio.audio_models()) | {
         "lm_prelude",
         "lm_recurrent_block",
         "lm_coda",
     }
-    shards = {
-        key: out_dir / (components[key]["implementation"]["artifact"] + ".data")
+    ranges = {
+        key: _weight_ranges(out_dir / components[key]["implementation"]["artifact"])
         for key in learned
     }
     # Text-only HTTP requests have no application tensor for the render entry.
@@ -427,19 +697,32 @@ def _publish_variants(out_dir, package, program):
     }
     (out_dir / artifact).write_text(json.dumps(processor, indent=2), encoding="utf-8")
     variants = {}
-    for name, workflow, entry in (
+    entries = [
         ("generate", root, "lm_prelude"),
         ("codes", codes, "lm_prelude"),
         ("render", render, "dit_step"),
         ("stream", stream, "lm_prelude"),
-    ):
+        ("continue_codes", _continuation(out_dir, codes), "lm_prelude"),
+    ]
+    if draft_depth is not None:
+        if __package__:
+            from . import ace_music_speculative
+        else:
+            import ace_music_speculative
+        speculative = ace_music_speculative.workflow(out_dir, root, draft_depth)
+        entries.append(("dspark", speculative, "prefill_prelude"))
+        for key, component in speculative["components"].items():
+            if key.startswith(("prefill_", "verify_", "draft_")):
+                learned.add(key)
+                ranges[key] = _weight_ranges(out_dir / component["implementation"]["artifact"])
+    for name, workflow, entry in entries:
         filename = "inference_metadata.yaml" if name == "generate" else f"{name}.yaml"
         doc = (
             package
             if name == "generate"
             else {**package, "pipeline": {"workflow": workflow}}
         )
-        if name in ("generate", "stream"):
+        if name in ("generate", "stream", "dspark"):
             adapter = {
                 "implementation": {
                     "kind": "adapter",
@@ -463,18 +746,67 @@ def _publish_variants(out_dir, package, program):
             }
             doc = {**doc, "pipeline": {**doc["pipeline"], "workflow": workflow}}
             if name == "generate":
-                # Named workflows inherit the component table.
-                doc["pipeline"]["additional_workflows"] = {
-                    "render_audio": {**program, "manifest": workflow["manifest"]}
+                # Select either delivery mode on one resident component set.
+                # Only the window helpers differ between the two schedules.
+                shared = {
+                    **stream,
+                    "manifest": {**workflow["manifest"], **stream["manifest"]},
                 }
-        weights = {shards[key] for key in learned.intersection(workflow["components"])}
+
+                def resident(entry, workflow=workflow):
+                    named = {**entry}
+                    workflow["components"].update(named.pop("components"))
+                    named["manifest"] = {
+                        **workflow["manifest"],
+                        **entry.get("manifest", {}),
+                    }
+                    return named
+
+                doc["pipeline"]["additional_workflows"] = {
+                    "render_audio": {**program, "manifest": workflow["manifest"]},
+                    "stream_audio": resident(shared),
+                    "codes": resident(codes),
+                    "render": resident(render),
+                }
+                workflow["manifest"] = {
+                    **workflow["manifest"],
+                    "streaming_program": "stream_audio",
+                    "resident_programs": ["codes", "render", "render_audio"],
+                }
+        # Each program certifies only the components it actually runs.
+        # A shared registry can contain graphs unused by a resident program.
+        programs = {name: workflow}
+        if name == "generate":
+            programs.update(doc["pipeline"]["additional_workflows"])
+        for mode, spec in programs.items():
+            manifest = dict(spec.get("manifest", {}))
+            if mode in ("generate", "stream", "stream_audio", "codes"):
+                manifest["prefill_cache_components"] = [
+                    "lm_prelude",
+                    "lm_recurrent_block",
+                    "lm_coda",
+                ]
+            if cache_encoders and mode in (
+                "generate",
+                "stream",
+                "stream_audio",
+                "render",
+                "render_audio",
+            ):
+                manifest["exact_cache_components"] = [
+                    "prompt_encoder",
+                    "lyrics_encoder",
+                ]
+            if manifest:
+                spec["manifest"] = manifest
+        weights = [ranges[key] for key in learned.intersection(workflow["components"])]
         hardware = dict(package["hardware_requirements"])
-        if all(path.is_file() for path in weights):
-            hardware["weight_memory_mb"] = (
-                sum(path.stat().st_size for path in weights) / 2**20
-            )
+        if all(group is not None for group in weights):
+            hardware["weight_memory_mb"] = _unique_weight_bytes(
+                span for group in weights for span in group
+            ) / 2**20
         else:
-            # Metadata-only fixtures need not have the model shards.
+            # Metadata-only fixtures need not have the learned graphs.
             hardware.pop("weight_memory_mb", None)
         doc = {**doc, "hardware_requirements": hardware}
         (out_dir / filename).write_text(json.dumps(doc, indent=2), encoding="utf-8")
@@ -485,7 +817,7 @@ def _publish_variants(out_dir, package, program):
             "variant_directory": ".",
             "executor_info": {
                 "nxrt": {
-                    "model_file": components[entry]["implementation"]["artifact"],
+                    "model_file": workflow["components"][entry]["implementation"]["artifact"],
                     "inference_metadata": filename,
                 }
             },

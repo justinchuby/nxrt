@@ -20,6 +20,7 @@ use nxrt_model_io::DataType;
 use nxrt_model_io::PipelineModelDirectory;
 use nxrt_model_io::Tokenizer;
 use nxrt_model_io::Value;
+mod component_cache;
 mod models;
 use crate::engine::LoadOptions;
 pub(crate) use models::WorkflowModels;
@@ -972,6 +973,24 @@ impl HostedWorkflowSource<'_> {
         }
     }
 }
+
+// The whole file set shares one Host authority, including components
+// that a placement leaves on CPU. Each provider decides which spans to import.
+fn file_mapping_admission(
+    device: &crate::NativeDecodeDevice,
+    placement: Option<native_component::HostBinding<'_>>,
+    governor: &EngineResourceGovernor,
+) -> Option<Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>> {
+    match device {
+        crate::NativeDecodeDevice::Cpu if placement.is_some() => Some(governor.mapping_admission()),
+        crate::NativeDecodeDevice::Plugin {
+            plugin_host_resources: Some(_),
+            ..
+        } => Some(governor.mapping_admission()),
+        _ => None,
+    }
+}
+
 fn file_workflow_memory_profile(
     directory: &PipelineModelDirectory,
     weights: &crate::keyed_weights::GraphWeightFiles,
@@ -1374,7 +1393,7 @@ impl WorkflowRuntime {
             }
         };
         components.bind_semantic_payload_scope(scope)?;
-        runtime.backend.native_components = Some(RefCell::new(components));
+        runtime.backend.native_components = Some(Rc::new(RefCell::new(components)));
         // Preprocessing is part of the same actual authored workflow, not a second pipeline.
         let plan = Arc::get_mut(&mut runtime.plan)
             .context("new prepared workflow unexpectedly shares its initialization plan")?;
@@ -1662,12 +1681,13 @@ impl WorkflowRuntime {
             let device = native_device
                 .as_ref()
                 .expect("native device is resolved when the decode backend is Native");
+            let placement = config
+                .host_placement
+                .as_deref()
+                .map(|p| (p, &session_allocation_scope));
             let mut components = native_component::NativeComponentSet::load(
                 native_component::NativeComponentSources::Files {
-                    placement: config
-                        .host_placement
-                        .as_deref()
-                        .map(|p| (p, &session_allocation_scope)),
+                    placement,
                     models: &directory.model_paths,
                     weights: &graph_weights,
                 },
@@ -1691,21 +1711,24 @@ impl WorkflowRuntime {
                         resource_governor.cpu_memory_resources(retention)
                     }
                 },
-                // Admit mapped external weight sources when the selected plugin
-                // declares Host mapped-weight resources so multi-component
-                // packages share one certified mmap per shard and import weights
-                // persistently onto the accelerator.
-                matches!(
-                    device,
-                    crate::native_decode::NativeDecodeDevice::Plugin {
-                        plugin_host_resources: Some(_),
-                        ..
-                    }
-                )
-                .then(|| resource_governor.mapping_admission()),
+                file_mapping_admission(device, placement, &resource_governor),
                 &config.onnx_load_limits,
             )?;
             components.bind_semantic_payload_scope(session_allocation_scope.clone())?;
+            if config.pipeline_cache_bytes > 0
+                && (!workflow.manifest.prefill_cache_components.is_empty()
+                    || !workflow.manifest.exact_cache_components.is_empty())
+                && invocation_local(&workflow)
+                && speculative.is_none()
+                && directory.adapters.is_none()
+                && matches!(device, crate::NativeDecodeDevice::Cpu)
+                && !components.has_semantic_execution_state()?
+            {
+                components.component_cache = Some(Arc::new(component_cache::ComponentCache::new(
+                    config.pipeline_cache_bytes,
+                    session_allocation_scope.clone(),
+                )));
+            }
             if config.native_state_files != crate::NativeStateFilePolicy::Disabled {
                 let support = (|| -> anyhow::Result<_> {
                     state_file::require_supported_platform()?;
@@ -2856,6 +2879,19 @@ impl WorkflowRuntime {
         checkpoint: &WorkflowSessionCheckpoint,
     ) -> anyhow::Result<()> {
         self.require_session_idle(session_id)?;
+        if !self.plan.workflow.manifest.session_input_cells.is_empty()
+            || !checkpoint
+                .plan
+                .workflow
+                .manifest
+                .session_input_cells
+                .is_empty()
+        {
+            anyhow::ensure!(
+                Arc::ptr_eq(&self.plan, &checkpoint.plan),
+                "input-bound workflow checkpoint belongs to a different plan; restore on the original engine"
+            );
+        }
         let mut encoder_version = None;
         if self.plan.decode_backend == crate::EngineDecodeBackend::Native
             && self.has_session_encoder_source()
@@ -3313,7 +3349,86 @@ pub(crate) use workflow::{
 
 pub(crate) use workflow::workflow_literal_value_with_shape;
 
+fn invocation_local(program: &WorkflowSpec) -> bool {
+    program.effects.is_empty()
+        && program
+            .state
+            .values()
+            .all(|s| s.scope == nxrt_metadata::WorkflowStateScope::Invocation)
+        && program.components.values().all(|c| c.effects.is_empty())
+}
+
+/// Only immutable, admitted sources cross owner threads. Each owner builds
+/// its own sessions, scratch storage and resident program bindings locally.
+pub(crate) struct InvocationSources {
+    plan: Arc<runtime_state::WorkflowPlan>,
+    models: WorkflowModels,
+    components: NativeProgramSources,
+    loop_locality: Arc<nxrt_scheduler::locality::LoopLocality>,
+    component_cache: Option<Arc<component_cache::ComponentCache>>,
+    scope: crate::ProcessorAllocationScope,
+}
+
+impl InvocationSources {
+    pub(crate) fn build(&self) -> anyhow::Result<WorkflowRuntime> {
+        let mut components = self.components.build()?;
+        anyhow::ensure!(
+            !components.has_semantic_execution_state()?,
+            "parallel workflow placement introduced persistent kernel state. Use --parallel 1"
+        );
+        components.loop_locality = self.loop_locality.clone();
+        components.component_cache = self.component_cache.clone();
+        let runtime = WorkflowRuntime {
+            plan: Arc::clone(&self.plan),
+            worker: runtime_state::WorkerRuntimeState::new(self.scope.clone()),
+            backend: runtime_state::WorkerBackend::new(
+                self.models
+                    .sibling(self.models.assets.directory.clone(), &Default::default()),
+                Some(RefCell::new(components)),
+            ),
+        };
+        runtime.admit_named_programs()?;
+        Ok(runtime)
+    }
+}
+
 impl WorkflowRuntime {
+    pub(crate) fn invocation_sources(&self) -> anyhow::Result<InvocationSources> {
+        self.require_execution_admitted()?;
+        anyhow::ensure!(
+            self.plan.decode_backend == EngineDecodeBackend::Native
+                && self.plan.adapter_service.is_none()
+                && self.plan.speculative.is_none()
+                && self.worker.hosted_program_sources.borrow().is_none()
+                && invocation_local(&self.plan.workflow)
+                && self
+                    .worker
+                    .named_programs
+                    .borrow()
+                    .values()
+                    .all(|p| invocation_local(&p.plan.workflow)),
+            "parallel invocation workers require independent Native workflows with invocation-local state, no effects, adapters or hosted decoding. Use --parallel 1"
+        );
+        let mut components = self
+            .backend
+            .native_components
+            .as_ref()
+            .context("parallel workflow requires Native graph sessions. Use --parallel 1")?
+            .try_borrow_mut()
+            .context("workflow components are busy. Create workers before serving requests")?;
+        Ok(InvocationSources {
+            plan: Arc::clone(&self.plan),
+            models: self.backend.models.sibling(
+                self.backend.models.assets.directory.clone(),
+                &Default::default(),
+            ),
+            loop_locality: components.loop_locality.clone(),
+            component_cache: components.component_cache.clone(),
+            components: components.invocation_sources()?,
+            scope: self.worker.session_allocation_scope.clone(),
+        })
+    }
+
     pub(crate) fn run_named_program_outputs(
         &self,
         name: &str,
@@ -3322,6 +3437,10 @@ impl WorkflowRuntime {
         if let Some(control) = &request.generation_control {
             control.check(GenerationBoundary::BeforeWorkflowNode)?;
         }
+        self.named_program(name)?.run_workflow_outputs(request)
+    }
+
+    pub(crate) fn named_program(&self, name: &str) -> anyhow::Result<Rc<Self>> {
         let cached = self.worker.named_programs.borrow().get(name).cloned();
         let runtime = match cached {
             Some(runtime) => runtime,
@@ -3340,8 +3459,13 @@ impl WorkflowRuntime {
         runtime
             .reject_candidate_tree_raw_execution("WorkflowRuntime::run_named_program_outputs")?;
         runtime.reject_dflash_raw_execution("WorkflowRuntime::run_named_program_outputs")?;
-        runtime.run_workflow_outputs(request)
+        Ok(runtime)
     }
+    pub(crate) fn streaming_program(&self) -> Option<Rc<Self>> {
+        let name = self.plan.workflow.manifest.streaming_program.as_ref()?;
+        self.worker.named_programs.borrow().get(name).cloned()
+    }
+
     fn prepare_named_program(&self, name: &str) -> anyhow::Result<Self> {
         let mut directory = self.backend.models.assets.directory.clone();
         let workflow = directory
@@ -3359,8 +3483,29 @@ impl WorkflowRuntime {
         execution_admission.require_supported()?;
         let mut names = std::collections::BTreeSet::new();
         collect_program_components(&workflow.steps, &mut names);
+        // The two delivery modes are mutually exclusive uses of this worker.
+        // Keep separate value slots, counters and transactions, but retain the
+        // original provider sessions, including their imported weights.
+        let manifest = &self.plan.workflow.manifest;
+        let streaming = manifest.streaming_program.as_deref() == Some(name);
+        let shared = streaming || manifest.resident_programs.contains(name);
         let native_components = {
-            if let Some(source) = self.worker.hosted_program_sources.borrow().as_ref() {
+            if shared {
+                anyhow::ensure!(
+                    !streaming || workflow.inputs == self.plan.workflow.inputs,
+                    "streaming program '{name}' requires the same input contracts as its root"
+                );
+                anyhow::ensure!(
+                    workflow.manifest.resident_programs.is_empty()
+                        && workflow.manifest.streaming_program.is_none()
+                        && self.worker.hosted_program_sources.borrow().is_none()
+                        && [&workflow, &self.plan.workflow]
+                            .iter()
+                            .all(|p| invocation_local(p)),
+                    "resident program '{name}' requires invocation-local, effect-free workflows on the same graph worker"
+                );
+                None
+            } else if let Some(source) = self.worker.hosted_program_sources.borrow().as_ref() {
                 let prepared = source.subset(&names);
                 for name in &names {
                     if matches!(
@@ -3413,6 +3558,10 @@ impl WorkflowRuntime {
                 .map(adapters::WorkflowAdapterService::admit)
                 .transpose()?;
             let fast_index = workflow::WorkflowFastIndex::build(&workflow, &compiled_workflow);
+            let mut backend = runtime_state::WorkerBackend::new(models, native_components);
+            if shared {
+                backend.native_components = self.backend.native_components.clone();
+            }
             Ok(Self {
                 plan: Arc::new(runtime_state::WorkflowPlan {
                     #[cfg(feature = "workflow-test-support")]
@@ -3435,7 +3584,7 @@ impl WorkflowRuntime {
                 worker: runtime_state::WorkerRuntimeState::new(
                     self.worker.session_allocation_scope.clone(),
                 ),
-                backend: runtime_state::WorkerBackend::new(models, native_components),
+                backend,
             })
         }
     }
@@ -3546,6 +3695,22 @@ impl WorkflowRuntime {
         Ok(())
     }
     pub(crate) fn admit_named_programs(&self) -> anyhow::Result<()> {
+        for name in self
+            .plan
+            .workflow
+            .manifest
+            .streaming_program
+            .iter()
+            .chain(&self.plan.workflow.manifest.resident_programs)
+        {
+            self.backend
+                .models
+                .assets
+                .directory
+                .spec
+                .selected_workflow(Some(name))
+                .map_err(anyhow::Error::msg)?;
+        }
         // A model-authored selector is the authority, not a client request.
         // Prepare the finite declared programs cold, before publishing an Engine.
         for name in self

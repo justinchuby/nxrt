@@ -1149,6 +1149,18 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 } else {
                     value
                 };
+                if workflow.manifest.session_input_cells.contains(cell) {
+                    let input = &workflow.state[cell].initializer;
+                    let supplied = values
+                        .get(input)
+                        .with_context(|| format!("missing session input '{input}'"))?;
+                    anyhow::ensure!(
+                        supplied.dtype() == value.dtype()
+                            && supplied.shape() == value.shape()
+                            && supplied.as_raw_bytes()? == value.as_raw_bytes()?,
+                        "workflow input '{input}' changed since this session began; restore the original input or start a new session"
+                    );
+                }
                 match carrier {
                     nxrt_metadata::SessionStateCarrier::LoopCarry => {
                         carried_values.insert(session_state_value_name(cell), value);
@@ -1689,6 +1701,16 @@ pub(crate) trait WorkflowNodeHost {
         Ok(())
     }
 
+    /// Whether this stage is producing its first stable window.
+    fn first_window(&self) -> bool {
+        false
+    }
+
+    /// Poll cancellation while waiting without invoking user checkpoints.
+    fn check_wait(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Observe an authored control boundary while the generic transaction is
     /// still provisional.
     fn observe_boundary(&mut self, _boundary: GenerationBoundary) -> anyhow::Result<()> {
@@ -1775,6 +1797,7 @@ pub(crate) trait WorkflowNodeHost {
 }
 
 mod native_publication;
+mod windows;
 /// Only an invocation-local, append-only terminal loop can release PCM before
 /// the structured result is complete. No durable state or external effects may
 /// depend on a later iteration. Each delivered chunk owns its own commit race.

@@ -216,8 +216,14 @@ impl GgufEagle3Runner {
             max_nodes: onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: policy.graph_bytes.get(),
         };
-        let built = mobius_gguf::build_eagle3_sidecar(&eagle_group, trunk_group.as_ref(), options)
-            .with_context(|| format!("build EAGLE-3 graphs from '{}'", path.display()))?;
+        let mut built =
+            mobius_gguf::build_eagle3_sidecar(&eagle_group, trunk_group.as_ref(), options)
+                .with_context(|| format!("build EAGLE-3 graphs from '{}'", path.display()))?;
+        for graph in [&mut built.encoder_graph, &mut built.decoder_graph] {
+            policy
+                .packed_activation_arithmetic
+                .stamp_model_metadata(graph);
+        }
 
         let trunk_tap_slots = built
             .metadata

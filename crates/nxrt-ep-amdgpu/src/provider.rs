@@ -368,6 +368,22 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         let mut claims = Vec::new();
         for node in graph.nodes().values() {
             let opset = graph.effective_opset(node).unwrap_or(0);
+            if self.masked_flash_aggregate && crate::packed_projection::replay_family(node) {
+                crate::packed_projection::replay_geometry(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
+            if self.masked_flash_aggregate && rms_norm::matches(node) {
+                rms_norm::replay_spec(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
+            if self.masked_flash_aggregate
+                && crate::packed_get_rows::replay_geometry(graph, node, opset).is_ok()
+            {
+                claims.push(node.id());
+                continue;
+            }
             if self.masked_flash_graph && !cache_attention::is_masked(node) {
                 continue;
             }
@@ -407,6 +423,44 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             return Err(EpError::KernelFailed(
                 "AMD GPU closed rewrite requires the ordered operands certified by its proof; recompile the original ONNX region".into(),
             ));
+        }
+        if self.masked_flash_aggregate
+            && let Ok((geometry, index_dtype)) =
+                crate::packed_get_rows::replay_geometry(request.graph, request.node, opset)
+        {
+            return Ok(Box::new(GetRows::sealed(
+                geometry,
+                self.hip_kernel(
+                    &self.packed_rows_module,
+                    crate::packed_get_rows::SEALED_SOURCE,
+                    c"packed_get_rows",
+                )?,
+                self.device,
+                index_dtype,
+            )?));
+        }
+        if self.masked_flash_aggregate && crate::packed_projection::replay_family(request.node) {
+            let geometry =
+                crate::packed_projection::replay_geometry(request.graph, request.node, opset)?;
+            return Ok(Box::new(Projection::retained(
+                geometry,
+                self.hip_kernel(
+                    &self.q5_module,
+                    crate::packed_projection::Q5_SOURCE,
+                    c"packed_projection",
+                )?,
+                self.device,
+            )?));
+        }
+        if self.masked_flash_aggregate && rms_norm::matches(request.node) {
+            let spec = rms_norm::replay_spec(request.graph, request.node, opset)?;
+            let kernel = self.hip_kernel(&self.rms_norm_module, rms_norm::SOURCE, c"rms_norm")?;
+            return Ok(Box::new(RmsNorm {
+                spec,
+                graph_api: Some(kernel.graph_api()?),
+                kernel,
+                device: self.device,
+            }));
         }
         if self.masked_flash_graph != cache_attention::is_masked(request.node) {
             return Err(EpError::KernelFailed(
@@ -979,12 +1033,9 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         if rms_norm::matches(node) {
             return Ok(Box::new(RmsNorm {
                 spec: rms_norm::Spec::parse(node, opset)?,
-                kernel: self.hip_kernel(
-                    &self.rms_norm_module,
-                    concat!(include_str!("rms_norm.hip"), "\0"),
-                    c"rms_norm",
-                )?,
+                kernel: self.hip_kernel(&self.rms_norm_module, rms_norm::SOURCE, c"rms_norm")?,
                 device: self.device,
+                graph_api: None,
             }));
         }
         if rotary_embedding::matches(node) {
@@ -1056,7 +1107,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     }
                     let (module, source) = match geometry.encoding {
                         Encoding::Q8 => (&self.q8_module, source!("")),
-                        Encoding::Q5 => (&self.q5_module, source!("#define NXRT_PACKED_Q5_0\n")),
+                        Encoding::Q5 => (&self.q5_module, crate::packed_projection::Q5_SOURCE),
                         Encoding::Q4K => (&self.q4_k_module, source!("#define NXRT_PACKED_Q4_K\n")),
                         Encoding::Q6K => (&self.q6_k_module, source!("#define NXRT_PACKED_Q6_K\n")),
                     };
@@ -1072,11 +1123,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     geometry,
                     self.hip_kernel(
                         &self.packed_rows_module,
-                        concat!(
-                            include_str!("packed_block32.hip"),
-                            include_str!("packed_get_rows.hip"),
-                            "\0"
-                        ),
+                        crate::packed_get_rows::SOURCE,
                         c"packed_get_rows",
                     )?,
                     self.hip.clone(),

@@ -174,6 +174,19 @@ impl Compiler<'_> {
         {
             return movement::gather(g, &self.b, n);
         }
+        if n.op_type == "Transpose"
+            && let Some(raw) = lower::filter_source(g, out)
+        {
+            let shape: [usize; 4] = dims(g, out)?
+                .try_into()
+                .map_err(|_| "expected OIHW filter")?;
+            let data = floats(g, raw)?;
+            return embed(
+                &self.b,
+                &shape,
+                lower::filter_indices(shape).map(|i| data[i]),
+            );
+        }
         let x = self.value(id)?;
         let b = &self.b;
         let target = dims(g, out)?;
@@ -255,9 +268,9 @@ impl Compiler<'_> {
             }
             "Gemm" => vision::gemm(g, b, n, &x),
             "Conv"
-                if n.input_values()
-                    .skip(1)
-                    .any(|v| !g.is_constant_initializer(v)) =>
+                if n.input_values().skip(1).any(|v| {
+                    !g.is_constant_initializer(v) && lower::filter_source(g, v).is_none()
+                }) =>
             {
                 Err("Conv requires immutable weights and bias".into())
             }

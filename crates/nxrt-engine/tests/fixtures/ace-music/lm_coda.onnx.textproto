@@ -1,0 +1,372 @@
+ir_version: 14
+graph {
+  node {
+    input: "hidden"
+    input: "const_1d_0"
+    input: "const_1d_1"
+    input: "const_1d_2"
+    output: "v_Slice_0"
+    name: "Slice_node_0"
+    op_type: "Slice"
+  }
+  node {
+    input: "const_0_i64"
+    input: "const_32768_i64"
+    input: "const_1_i64"
+    output: "v_Range_1"
+    name: "Range_node_1"
+    op_type: "Range"
+  }
+  node {
+    input: "v_Range_1"
+    output: "v_Cast_2"
+    name: "Cast_node_2"
+    op_type: "Cast"
+    attribute {
+      name: "to"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "v_Slice_0"
+    input: "const_1d_6"
+    output: "v_Mod_3"
+    name: "Mod_node_3"
+    op_type: "Mod"
+    attribute {
+      name: "fmod"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "v_Cast_2"
+    input: "v_Mod_3"
+    output: "v_Sub_4"
+    name: "Sub_node_4"
+    op_type: "Sub"
+  }
+  node {
+    input: "v_Sub_4"
+    output: "v_Abs_5"
+    name: "Abs_node_5"
+    op_type: "Abs"
+  }
+  node {
+    input: "v_Abs_5"
+    input: "const_1d_7"
+    output: "v_Div_6"
+    name: "Div_node_6"
+    op_type: "Div"
+  }
+  node {
+    input: "v_Div_6"
+    output: "logits"
+    name: "Neg_node_7"
+    op_type: "Neg"
+  }
+  name: "lm_coda"
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_0"
+    raw_data: "\377\377\377\377\377\377\377\377"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_1"
+    raw_data: "\377\377\377\177\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_2"
+    raw_data: "\001\000\000\000\000\000\000\000"
+  }
+  initializer {
+    data_type: 7
+    name: "const_0_i64"
+    raw_data: "\000\000\000\000\000\000\000\000"
+  }
+  initializer {
+    data_type: 7
+    name: "const_32768_i64"
+    raw_data: "\000\200\000\000\000\000\000\000"
+  }
+  initializer {
+    data_type: 7
+    name: "const_1_i64"
+    raw_data: "\001\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 1
+    name: "const_1d_6"
+    raw_data: "\000\000\200B"
+  }
+  initializer {
+    dims: 1
+    data_type: 1
+    name: "const_1d_7"
+    raw_data: "\000\000HB"
+  }
+  input {
+    name: "hidden"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+            dim_param: "sequence"
+          }
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "logits"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+            dim_value: 1
+          }
+          dim {
+            dim_value: 32768
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_0"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_1"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_2"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_0_i64"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_32768_i64"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1_i64"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_6"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_7"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Slice_0"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+          }
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Range_1"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 32768
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Cast_2"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 32768
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Mod_3"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+          }
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Sub_4"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+          }
+          dim {
+            dim_value: 32768
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Abs_5"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+          }
+          dim {
+            dim_value: 32768
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Div_6"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+          }
+          dim {
+            dim_value: 32768
+          }
+        }
+      }
+    }
+  }
+}
+opset_import {
+  domain: ""
+  version: 29
+}
+metadata_props {
+  key: "nxrt.export.fp32_reason"
+  value: "Weight-free Native CPU workflow fixture with FP32 audio ports"
+}

@@ -1093,12 +1093,13 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
             .nodes()
             .iter()
             .filter_map(|(id, n)| {
-                (n.is_default_domain()
-                    && n.op_type == "Mul"
-                    && n.overload.is_empty()
-                    && n.attributes.is_empty()
-                    && n.inputs().len() == 2
-                    && n.outputs().len() == 1)
+                (nxrt_ir::standard_math::is_unit_swiglu(graph, n)
+                    || (n.is_default_domain()
+                        && n.op_type == "Mul"
+                        && n.overload.is_empty()
+                        && n.attributes.is_empty()
+                        && n.inputs().len() == 2
+                        && n.outputs().len() == 1))
                     .then_some(id)
             })
             .collect();
@@ -1126,21 +1127,29 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
                 {
                     continue;
                 }
-                let Some(act_id) = graph.value(act_out).producer() else {
-                    continue;
+                let (gate_out, activation) = if mul_node.op_type == "SwiGLU" {
+                    if act_out != in0 {
+                        continue;
+                    }
+                    (act_out, None)
+                } else {
+                    let Some(act_id) = graph.value(act_out).producer() else {
+                        continue;
+                    };
+                    let Some(act_node) = graph.try_node(act_id) else {
+                        continue;
+                    };
+                    if !is_silu_activation_node(act_node) {
+                        continue;
+                    }
+                    let Some(gate_out) = act_node.inputs()[0] else {
+                        continue;
+                    };
+                    if !is_private_single_consumer(graph, gate_out, act_id, &protected) {
+                        continue;
+                    }
+                    (gate_out, Some((act_id, act_out)))
                 };
-                let Some(act_node) = graph.try_node(act_id) else {
-                    continue;
-                };
-                if !is_silu_activation_node(act_node) {
-                    continue;
-                }
-                let Some(gate_out) = act_node.inputs()[0] else {
-                    continue;
-                };
-                if !is_private_single_consumer(graph, gate_out, act_id, &protected) {
-                    continue;
-                }
                 let (Some(gate_id), Some(up_id)) = (
                     graph.value(gate_out).producer(),
                     graph.value(up_out).producer(),
@@ -1165,12 +1174,12 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
                     && gate.x_dtype == up.x_dtype
                     && graph.value(mul_out).dtype() == gate.x_dtype
                 {
-                    matched = Some((gate, up, act_id, act_out));
+                    matched = Some((gate, up, activation));
                     break;
                 }
             }
 
-            let Some((gate, up, act_id, act_out)) = matched else {
+            let Some((gate, up, activation)) = matched else {
                 continue;
             };
 
@@ -1258,14 +1267,18 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
                 graph.remove_node(down.node_id);
             }
             graph.remove_node(mul_id);
-            graph.remove_node(act_id);
+            if let Some((id, _)) = activation {
+                graph.remove_node(id);
+            }
             graph.remove_node(gate.node_id);
             graph.remove_node(up.node_id);
 
             if folded_down.is_some() {
                 graph.gc_value_if_orphan(mul_out);
             }
-            graph.gc_value_if_orphan(act_out);
+            if let Some((_, output)) = activation {
+                graph.gc_value_if_orphan(output);
+            }
             graph.gc_value_if_orphan(gate.y);
             graph.gc_value_if_orphan(up.y);
             changed = true;
@@ -1920,7 +1933,7 @@ mod tests {
         );
         assert!(multi.attr(BANK_ARITHMETICS_ATTR).is_none());
 
-        // 2. SwiGLU (gate + up + Swish + Mul + down) -> 1 BlockQuantizedSwiGLU
+        // 2. SwiGLU (gate + up + SwiGLU + down) -> 1 BlockQuantizedSwiGLU
         let mut ffn_graph = Graph::new();
         let fx = ffn_graph.create_value(DataType::Float32, static_shape([2, 256]));
         ffn_graph.add_input(fx);
@@ -1947,18 +1960,12 @@ mod tests {
             None,
             static_shape([2, 128]),
         );
-        let swish_y = ffn_graph.create_value(DataType::Float32, static_shape([2, 128]));
-        ffn_graph.insert_node(Node::new(
-            NodeId(0),
-            "Swish",
-            vec![Some(gate_y)],
-            vec![swish_y],
-        ));
+        ffn_graph.set_opset_import("", 29);
         let prod_y = ffn_graph.create_value(DataType::Float32, static_shape([2, 128]));
         ffn_graph.insert_node(Node::new(
             NodeId(0),
-            "Mul",
-            vec![Some(swish_y), Some(up_y)],
+            "SwiGLU",
+            vec![Some(gate_y), Some(up_y)],
             vec![prod_y],
         ));
         let down_y = emit_bqmm(

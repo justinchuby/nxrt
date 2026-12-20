@@ -115,6 +115,10 @@ pub struct EngineArgs {
     /// --kv-cache-dtype independently controls the paged mirror.
     #[arg(long, value_name = "f32|f16|bf16|fp8", env = "NXRT_GGUF_KV_STORAGE", value_parser = parse_gguf_kv_storage)]
     pub gguf_kv_storage: Option<ImportedKvStorage>,
+    /// Activation arithmetic of packed projections in bare GGUF graphs.
+    /// Defaults to q8_k,q8_0 (integer activation dots, like llama.cpp).
+    #[arg(long, value_name = "float32|q8_k|q8_0|q8_k,q8_0", value_parser = parse_gguf_activation_arithmetic)]
+    pub gguf_activation_arithmetic: Option<nxrt_engine::ArithmeticPreference>,
     /// Override bare GGUF key storage. FP8 uses E4M3FN with scale 1.
     #[arg(long, value_name="f32|f16|bf16|fp8",value_parser=parse_gguf_kv_storage)]
     pub cache_type_k: Option<ImportedKvStorage>,
@@ -300,6 +304,14 @@ pub fn parse_gguf_kv_storage(input: &str) -> Result<ImportedKvStorage, String> {
     }
 }
 
+/// Parse a `--gguf-activation-arithmetic` value.
+pub fn parse_gguf_activation_arithmetic(
+    input: &str,
+) -> Result<nxrt_engine::ArithmeticPreference, String> {
+    nxrt_engine::ArithmeticPreference::parse(input.trim())
+        .map_err(|error| format!("--gguf-activation-arithmetic: {error}"))
+}
+
 fn parse_gguf_source_config(value: &str) -> Result<(String, std::path::PathBuf), String> {
     let (role, path) = value.split_once('=').ok_or_else(|| {
         "expected ROLE=PATH, e.g. --gguf-source-config processor=processor_config.json".to_string()
@@ -338,6 +350,9 @@ impl EngineArgs {
         }
         if let Some(storage) = self.gguf_kv_storage {
             config.gguf_import.kv_storage = storage;
+        }
+        if let Some(arithmetic) = self.gguf_activation_arithmetic {
+            config.gguf_import.packed_activation_arithmetic = arithmetic;
         }
         config.gguf_import.cache_type_k = self.cache_type_k;
         config.gguf_import.cache_type_v = self.cache_type_v;
@@ -1161,6 +1176,30 @@ mod model_config_cli_tests {
         for malformed in ["=a", "processor=", "processor", "hf_config=a"] {
             assert!(parse(&["nxrt", "--gguf-source-config", malformed]).is_err());
         }
+    }
+
+    #[test]
+    fn gguf_activation_arithmetic_defaults_to_q8_and_accepts_float32() {
+        use nxrt_engine::ArithmeticPreference;
+        let parse = |arguments: &[&str]| {
+            let matches = EngineArgs::augment_args(clap::Command::new("nxrt"))
+                .try_get_matches_from(arguments)?;
+            <EngineArgs as clap::FromArgMatches>::from_arg_matches(&matches)
+        };
+        let arithmetic = |arguments: &[&str]| {
+            parse(arguments)
+                .unwrap()
+                .to_config()
+                .unwrap()
+                .gguf_import
+                .packed_activation_arithmetic
+        };
+        assert_eq!(arithmetic(&["nxrt"]), ArithmeticPreference::Q8);
+        assert_eq!(
+            arithmetic(&["nxrt", "--gguf-activation-arithmetic", "float32"]),
+            ArithmeticPreference::FLOAT32
+        );
+        assert!(parse(&["nxrt", "--gguf-activation-arithmetic", "q8"]).is_err());
     }
 
     #[test]

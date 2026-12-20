@@ -385,9 +385,14 @@ impl DFlash2Runner {
             max_nodes: onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: policy.graph_bytes.get(),
         };
-        let built =
+        let mut built =
             mobius_gguf::build_dflash2_sidecar(&dflash_group, trunk_group.as_ref(), options)
                 .with_context(|| format!("build DFlash2 graphs from '{}'", path.display()))?;
+        for graph in [&mut built.inject_graph, &mut built.draft_graph] {
+            policy
+                .packed_activation_arithmetic
+                .stamp_model_metadata(graph);
+        }
 
         // Validate total SWA KV ring footprint against a strict hard bound
         // before building sessions or allocating buffers.

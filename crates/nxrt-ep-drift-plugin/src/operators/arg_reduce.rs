@@ -55,35 +55,183 @@ impl ArgReduction {
         })
     }
 
-    pub(super) fn compile(
-        self,
-        backend: Arc<Backend>,
-        input_shape: Vec<usize>,
-    ) -> Result<Box<dyn Kernel>> {
+    fn compile(&self, backend: Arc<Backend>, dtype: DataType) -> Result<DeviceGraph> {
+        let count = self.input.iter().product::<i32>();
+        let words = self.output_words()?;
+        let grid = region::builder::word_grid(words as usize);
         let mut builder = region::builder::Builder::new(&backend.builder_api)?;
-        let input = builder.float_input(self.input)?;
+        let input = match dtype {
+            DataType::Float32 => builder.float_input([1, 1, 1, count])?,
+            DataType::Int64 => builder.word_input([
+                1,
+                1,
+                1,
+                count
+                    .checked_mul(2)
+                    .filter(|n| *n <= i32::MAX - 3)
+                    .ok_or_else(|| {
+                        EpError::KernelFailed(
+                            "ML Drift INT64 reduction exceeds signed word capacity".into(),
+                        )
+                    })?,
+            ])?,
+            _ => {
+                return Err(EpError::KernelFailed(
+                    "ML Drift index reduction needs FP32 or INT64".into(),
+                ));
+            }
+        };
+        let source = self.source(dtype, [1, 1, 1, count], [1, 1, 1, words], grid);
+        let output =
+            builder.named_word_shader([(c"src", input)], [1, 1, 1, words], Some(grid), &source)?;
+        let handle = builder.finish(&[output])?;
+        Ok(DeviceGraph { handle, backend })
+    }
+
+    fn output_words(&self) -> Result<i32> {
+        self.output_shape
+            .iter()
+            .product::<usize>()
+            .checked_mul(2)
+            .filter(|&n| n <= (i32::MAX - 3) as usize)
+            .map(|n| n as i32)
+            .ok_or_else(|| {
+                EpError::KernelFailed("ML Drift index output exceeds signed word capacity".into())
+            })
+    }
+
+    pub(crate) fn emit_graph(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        input: &crate::drift::builder::Value,
+        dtype: DataType,
+        expected: &[usize],
+    ) -> Result<crate::drift::builder::Value> {
+        use crate::drift::builder::{Scalar, Tensor};
+        let fail = || {
+            EpError::KernelFailed(format!(
+                "ML Drift index reduction requires matching FP32 or INT64 geometry, got {:?} for {:?} -> {expected:?}",
+                input.shape(),
+                self.input
+            ))
+        };
+        let mut wire = self.input;
+        if dtype == DataType::Int64 {
+            wire[3] = wire[3].checked_mul(2).ok_or_else(fail)?;
+        }
+        if !matches!(dtype, DataType::Float32 | DataType::Int64)
+            || input.shape() != wire
+            || expected != self.output_shape
+            || checked_dims(&wire.map(|d| d as usize)).is_none()
+        {
+            return Err(fail());
+        }
+        let words = self.output_words()?;
+        let mut out = bhwc(expected).ok_or_else(fail)?;
+        out[3] *= 2;
+        let output = Tensor::new(out, Scalar::I32)?;
+        let grid = region::builder::word_grid(
+            (out[3] as usize).div_ceil(4) * 4 * (words / out[3]) as usize,
+        );
+        let source = self.source(dtype, self.input, out, grid);
+        // SAFETY: each thread owns one padded output slice. Only logical lanes
+        // enter the reduction, whose axis and products are checked above.
+        let result = unsafe {
+            builder.shader(
+                &source,
+                &[(c"src", input)],
+                &[(c"output", output)],
+                Some(grid.map(|x| x as u32)),
+                None,
+            )
+        }?;
+        Ok(result[0].clone())
+    }
+
+    fn source(&self, dtype: DataType, input: [i32; 4], output: [i32; 4], grid: [i32; 3]) -> String {
         let [axis, minimum, last, _] = self.parameters;
-        let indices = select_axis_index(
-            &mut builder,
-            input,
-            self.input,
-            axis as usize,
-            minimum != 0,
-            last != 0,
-        )?;
-        let handle = builder.finish(&[indices])?;
-        Ok(Box::new(ArgKernel {
-            graph: DeviceGraph { handle, backend },
-            input_shape,
-            output_shape: self.output_shape,
-        }))
+        let axis = axis as usize;
+        let length = self.input[axis];
+        let inner = self.input[axis + 1..].iter().product::<i32>();
+        let read = if dtype == DataType::Float32 {
+            r#"
+      float candidate = args.src.Read(ix, iy, channel / 4, ib)[channel % 4];
+      bool better = args.minimum != 0 ? candidate < best : candidate > best;
+      bool equal = candidate == best;
+"#
+        } else {
+            r#"
+      int4 pair = args.src.Read(ix, iy, channel / 2, ib);
+      int2 candidate = (channel % 2 == 0) ? pair.xy : pair.zw;
+      uint low = ucl::Reinterpret<int, uint>(candidate.x);
+      uint previous = ucl::Reinterpret<int, uint>(best.x);
+      bool equal = candidate.y == best.y && low == previous;
+      bool less = candidate.y < best.y || (candidate.y == best.y && low < previous);
+      bool better = args.minimum != 0 ? less : (!less && !equal);
+"#
+        };
+        REDUCE_INDICES
+            .replace("INPUT_C", &input[3].to_string())
+            .replace("INPUT_W", &input[2].to_string())
+            .replace("INPUT_H", &input[1].to_string())
+            .replace(
+                "OUTPUT_ROWS",
+                &output[..3].iter().product::<i32>().to_string(),
+            )
+            .replace("READ_VALUE", read)
+            .replace(
+                "BEST_VALUE",
+                if dtype == DataType::Float32 {
+                    "float best = 0.0f;"
+                } else {
+                    "int2 best = ucl::Init<int2>(0);"
+                },
+            )
+            .replace("args.grid_x", &grid[0].to_string())
+            .replace("args.grid_y", &grid[1].to_string())
+            .replace("args.inner", &inner.to_string())
+            .replace("args.length", &length.to_string())
+            .replace("args.minimum", &minimum.to_string())
+            .replace("args.last", &last.to_string())
     }
 }
 
+pub(super) fn supports(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataType]) -> bool {
+    let ([shape], [dt]) = (shapes, dtypes) else {
+        return false;
+    };
+    if !cfg!(target_endian = "little") || !matches!(dt, DataType::Float32 | DataType::Int64) {
+        return false;
+    }
+    let dims = shape
+        .iter()
+        .map(|d| d.as_static().unwrap_or(1))
+        .collect::<Vec<_>>();
+    ArgReduction::parse(node, opset, &[dims]).is_some_and(|spec| {
+        let limit = (i32::MAX - 3) as usize / 2;
+        (*dt != DataType::Int64 || spec.input.iter().product::<i32>() as usize <= limit)
+            && spec.output_shape.iter().product::<usize>() <= limit
+    })
+}
+
+pub(super) fn prepare(node: &Node, opset: u64, backend: Arc<Backend>) -> Box<dyn Kernel> {
+    let node = node.clone();
+    runtime_geometry::prepare("index reduction", move |shapes| {
+        let spec=ArgReduction::parse(&node,opset,shapes).ok_or_else(||EpError::KernelFailed(format!("ML Drift {} needs a nonempty reduction axis and rank 1–4 input within GPU limits, got {shapes:?}",node.op_type)))?;
+        Ok(Box::new(ArgKernel {
+            backend: backend.clone(),
+            spec,
+            input_shape: shapes[0].clone(),
+            graph: Mutex::new(None),
+        }))
+    })
+}
+
 struct ArgKernel {
-    graph: DeviceGraph,
+    backend: Arc<Backend>,
+    spec: ArgReduction,
+    graph: Mutex<Option<(DataType, DeviceGraph)>>,
     input_shape: Vec<usize>,
-    output_shape: Vec<usize>,
 }
 
 impl Kernel for ArgKernel {
@@ -93,14 +241,14 @@ impl Kernel for ArgKernel {
                 "ML Drift ArgMax and ArgMin require one input and one output".into(),
             ));
         };
-        let source = input.data_ptr::<f32>();
+        let source = input.data_ptr::<i32>();
         let destination = output.data_ptr_mut::<i64>();
-        if input.dtype != DataType::Float32
+        if !matches!(input.dtype, DataType::Float32 | DataType::Int64)
             || input.shape != self.input_shape
             || !input.is_contiguous()
             || !input.device.device_type.is_host_accessible()
             || output.dtype != DataType::Int64
-            || output.shape != self.output_shape
+            || output.shape != self.spec.output_shape
             || !output.is_contiguous()
             || !output.device.device_type.is_host_accessible()
             || input.is_absent()
@@ -111,31 +259,81 @@ impl Kernel for ArgKernel {
             || !destination.is_aligned()
         {
             return Err(EpError::KernelFailed(format!(
-                "ML Drift ArgMax or ArgMin requires dense host FP32 input {:?} and INT64 output {:?}",
-                self.input_shape, self.output_shape,
+                "ML Drift ArgMax or ArgMin requires dense host FP32 or INT64 input {:?} and INT64 output {:?}",
+                self.input_shape, self.spec.output_shape,
             )));
         }
-
-        let mut indices = vec![0i32; self.output_shape.iter().product()];
+        input.validate()?;
+        output.validate()?;
+        validate_disjoint_buffers(
+            "index reduction",
+            source.cast(),
+            input.byte_size(),
+            destination.cast(),
+            output.byte_size(),
+        )?;
+        let mut cache = self.graph.lock().map_err(|_| {
+            EpError::KernelFailed("ML Drift index reduction cache lock poisoned".into())
+        })?;
+        if cache.as_ref().is_none_or(|(dt, _)| *dt != input.dtype) {
+            *cache = Some((
+                input.dtype,
+                self.spec.compile(self.backend.clone(), input.dtype)?,
+            ));
+        }
+        let (_, graph) = cache.as_ref().expect("validated index reduction");
         let mut error = [0; 1024];
-        // SAFETY: the buffers match the compiled FP32 and INT32 wire shapes,
-        // and the backend does not retain either pointer.
+        // SAFETY: Dense disjoint slots cover all compiled words, including
+        // both halves of each INT64 index. The run retains neither pointer.
         let status = unsafe {
-            self.graph
+            graph
                 .handle
-                .run(&[source.cast()], &[indices.as_mut_ptr().cast()], &mut error)
+                .run(&[source.cast()], &[destination.cast()], &mut error)
         };
         if status != 0 {
             return Err(diagnostic("execute ArgMax or ArgMin", &error));
         }
-        // SAFETY: the checked output has one writable INT64 per index.
-        let output = unsafe { std::slice::from_raw_parts_mut(destination, indices.len()) };
-        for (slot, index) in output.iter_mut().zip(indices) {
-            *slot = i64::from(index);
-        }
         Ok(())
     }
 }
+
+// Emit two little-endian INT64 indices per vector directly into the caller's
+// buffer. Compare signed high halves and unsigned low halves for INT64 data.
+const REDUCE_INDICES: &str = r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  if (x >= args.grid_x || y >= args.grid_y) return;
+  int linear = (ucl::GetGlobalId<2>() * args.grid_y + y) * args.grid_x + x;
+  int row = linear / args.output.Slices();
+  if (row >= OUTPUT_ROWS) return;
+  int slice = linear % args.output.Slices();
+  int ox = row % args.output.Width();
+  int oy = row / args.output.Width() % args.output.Height();
+  int ob = row / args.output.Width() / args.output.Height();
+  int4 result = args.output::zero_value;
+  for (int lane = 0; lane < 2; ++lane) {
+    int col = slice * 2 + lane;
+    if (col >= args.output.Channels() / 2) break;
+    int index = row * (args.output.Channels() / 2) + col;
+    int base = (index / args.inner) * args.length * args.inner + index % args.inner;
+    BEST_VALUE
+    for (int i = 0; i < args.length; ++i) {
+      int src = base + i * args.inner;
+      int channel = src % INPUT_C;
+      int ix = src / INPUT_C % INPUT_W;
+      int iy = src / INPUT_C / INPUT_W % INPUT_H;
+      int ib = src / INPUT_C / INPUT_W / INPUT_H;
+      READ_VALUE
+      if (i == 0 || better || (args.last != 0 && equal)) {
+        best = candidate;
+        result[lane * 2] = i;
+      }
+    }
+  }
+  args.output.Write(result, ox, oy, slice, ob);
+}
+"#;
 
 const SELECT_AXIS_INDEX: &str = r#"
 MAIN_FUNCTION($0) {
@@ -188,4 +386,34 @@ pub(super) fn select_axis_index(
         .replace("args.minimum", &i32::from(minimum).to_string())
         .replace("args.last", &i32::from(last).to_string());
     builder.named_word_shader([(c"src", input)], output, None, &source)
+}
+
+#[test]
+fn dynamic_arg_reduction_bounds_word_counts_and_axis() {
+    use nxrt_ir::{Dim, NodeId, ValueId, static_shape};
+    let mut node = Node::new(
+        NodeId(0),
+        "ArgMax",
+        vec![Some(ValueId(0))],
+        vec![ValueId(1)],
+    );
+    node.attributes
+        .insert("axis".into(), nxrt_ir::Attribute::Int(-1));
+    let dynamic = vec![Dim::Symbolic(nxrt_ir::SymbolId(0)), Dim::Static(100)];
+    for dtype in [DataType::Int64, DataType::Float32] {
+        assert!(supports(
+            &node,
+            29,
+            std::slice::from_ref(&dynamic),
+            &[dtype]
+        ));
+        assert!(!supports(&node, 29, &[static_shape([3, 0])], &[dtype]));
+        assert!(!supports(
+            &node,
+            29,
+            &[static_shape([1 << 30, 1])],
+            &[dtype]
+        ));
+    }
+    assert!(!supports(&node, 29, &[dynamic], &[DataType::Bool]));
 }

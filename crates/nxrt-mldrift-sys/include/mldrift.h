@@ -282,6 +282,12 @@ NXRT_DRIFT_FFI_EXPORT NxrtDriftStatus nxrt_drift_borrow_host_buffer_v1(
     NxrtDriftDevice *, void *data, size_t bytes, uint32_t writable, NxrtDriftBuffer **out,
     NxrtDriftError);
 
+// Optional matrix input. The caller only consumes this port through layout-aware
+// operations. Logical BHWC order and host buffer requirements match input().
+NXRT_DRIFT_FFI_EXPORT NxrtDriftStatus nxrt_drift_matrix_input_v1(
+    NxrtDriftBuilder *builder, const NxrtDriftTensorDesc *desc,
+    NxrtDriftValue *out, NxrtDriftError error);
+
 #undef NXRT_DRIFT_FFI_EXPORT
 
 #ifdef __cplusplus

@@ -277,8 +277,8 @@ fn pipelined_mi(runtime: &CudaRuntime, p: &Q8Projection) -> Option<usize> {
 }
 
 /// Whether CUDA's `BlockQuantizedMatMul` implements `arithmetic` for the GGUF
-/// projection format `name`. This is CUDA's predicate for the shared
-/// `NXRT_PACKED_ACTIVATION_ARITHMETIC` policy.
+/// projection format `name`. This is CUDA's predicate for the model's
+/// `pkg.nxrt.packed_activation_arithmetic` preference.
 pub(crate) fn implements(arithmetic: ActivationArithmetic, name: &str) -> bool {
     arithmetic == ActivationArithmetic::Float32
         || BlockFormat::parse_projection(name)

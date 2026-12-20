@@ -720,13 +720,45 @@ impl AudioFfnMod {
                 activation,
             } => {
                 let g_raw = gate.forward(op, input.clone())?;
-                let g = activation.forward(op, g_raw)?;
                 let u = up.forward(op, input)?;
-                let gu = op.mul(&g, &u)?;
+                let gu = activation.gated(op, g_raw, u)?;
                 down.forward(op, gu)
             }
         }
     }
+}
+
+fn axis_length(op: &mut OpBuilder<'_>, x: &Value, axis: i64) -> Result<Value> {
+    op.onnx(
+        "Shape",
+        &[x.into()],
+        &[
+            ("start", Attribute::Int(axis)),
+            ("end", Attribute::Int(axis + 1)),
+        ],
+    )
+}
+
+fn pad_to_multiple(op: &mut OpBuilder<'_>, x: &Value, axis: i64, multiple: i64) -> Result<Value> {
+    // Floor Mod with a positive divisor yields zero for already aligned lengths.
+    let length = axis_length(op, x, axis)?;
+    let neg = op.unary("Neg", &length)?;
+    let right = op.onnx("Mod", &[(&neg).into(), Input::Ints(&[multiple])], &[])?;
+    let pads = op.onnx(
+        "Concat",
+        &[Input::Ints(&[0]), (&right).into()],
+        &[("axis", Attribute::Int(0))],
+    )?;
+    op.onnx(
+        "Pad",
+        &[
+            x.into(),
+            (&pads).into(),
+            Input::Missing,
+            Input::Ints(&[axis]),
+        ],
+        &[],
+    )
 }
 
 fn stack_audio_frames(
@@ -739,36 +771,7 @@ fn stack_audio_frames(
         return Ok(x);
     }
     let k = stack_factor as i64;
-    let x_shape = op.shape(&x)?;
-    let t_1d = op.onnx(
-        "Slice",
-        &[
-            Input::Value(&x_shape),
-            Input::Ints(&[1]),
-            Input::Ints(&[2]),
-            Input::Ints(&[0]),
-        ],
-        &[],
-    )?;
-    // Right-pad time axis so T % k == 0: rem = T % k; pad = (k - rem) % k.
-    let rem = op.onnx("Mod", &[Input::Value(&t_1d), Input::Ints(&[k])], &[])?;
-    let k_const = op.constant(&nxrt_ir::TensorData::from_raw(
-        DataType::Int64,
-        vec![1],
-        k.to_le_bytes().to_vec(),
-    ))?;
-    let diff = op.sub(&k_const, &rem)?;
-    let pad_t = op.onnx("Mod", &[Input::Value(&diff), Input::Ints(&[k])], &[])?;
-    let pads = op.onnx(
-        "Concat",
-        &[
-            Input::Ints(&[0, 0, 0, 0]),
-            Input::Value(&pad_t),
-            Input::Ints(&[0]),
-        ],
-        &[("axis", Attribute::Int(0))],
-    )?;
-    let padded = op.onnx("Pad", &[Input::Value(&x), Input::Value(&pads)], &[])?;
+    let padded = pad_to_multiple(op, &x, 1, k)?;
     op.reshape_to(&padded, &[0, -1, k * hidden])
 }
 
@@ -845,7 +848,6 @@ impl AudioMmprojModel {
         let hidden = d.hidden as i64;
         let heads = d.heads as i64;
         let head_dim = (d.hidden / d.heads) as i64;
-        let kq_scale = 1.0f32 / (head_dim as f32).sqrt();
 
         let mut graph = GraphBuilder::new(limits);
         let frames_dim = match mel_frames {
@@ -920,34 +922,7 @@ impl AudioMmprojModel {
                     // `[n_chunks, 1, n_mel, chunk_size]` so each chunk convolves independently
                     // (matching Qwen3-Audio's 100-frame chunked Conv2D stem).
                     let cs_i64 = cs as i64;
-                    let inp_shape = op.shape(&input)?;
-                    let t_1d = op.onnx(
-                        "Slice",
-                        &[
-                            Input::Value(&inp_shape),
-                            Input::Ints(&[2]),
-                            Input::Ints(&[3]),
-                            Input::Ints(&[0]),
-                        ],
-                        &[],
-                    )?;
-                    let rem =
-                        op.onnx("Mod", &[Input::Value(&t_1d), Input::Ints(&[cs_i64])], &[])?;
-                    let cs_const = op.constant(&nxrt_ir::TensorData::from_raw(
-                        DataType::Int64,
-                        vec![1],
-                        cs_i64.to_le_bytes().to_vec(),
-                    ))?;
-                    let diff = op.sub(&cs_const, &rem)?;
-                    let pad_t =
-                        op.onnx("Mod", &[Input::Value(&diff), Input::Ints(&[cs_i64])], &[])?;
-                    let pads = op.onnx(
-                        "Concat",
-                        &[Input::Ints(&[0, 0, 0, 0, 0]), Input::Value(&pad_t)],
-                        &[("axis", Attribute::Int(0))],
-                    )?;
-                    let padded =
-                        op.onnx("Pad", &[Input::Value(&input), Input::Value(&pads)], &[])?;
+                    let padded = pad_to_multiple(op, &input, 2, cs_i64)?;
                     // [1, n_mel, n_chunks * cs] -> [1, n_mel, n_chunks, cs] -> [n_chunks, 1, n_mel, cs]
                     let chunked = op.reshape_to(&padded, &[1, d.n_mel as i64, -1, cs_i64])?;
                     op.transpose(&chunked, &[2, 0, 1, 3])?
@@ -1021,17 +996,7 @@ impl AudioMmprojModel {
             let pos_param = param(d, pos_key)?;
             x = graph.ops().with_scope("audio/pos_embd", |op| {
                 let pos = nn::read_parameter(op, &pos_param, DataType::Float32)?;
-                let xs = op.shape(&x)?;
-                let t_len = op.onnx(
-                    "Slice",
-                    &[
-                        Input::Value(&xs),
-                        Input::Ints(&[1]),
-                        Input::Ints(&[2]),
-                        Input::Ints(&[0]),
-                    ],
-                    &[],
-                )?;
+                let t_len = axis_length(op, &x, 1)?;
                 let pos_slice = if let Some(per_chunk) = chunk_out_len {
                     // Repeat `[0..per_chunk)` positions for each chunk via Gather(Range(0, T) % per_chunk).
                     let t_0d =
@@ -1070,17 +1035,7 @@ impl AudioMmprojModel {
         // Dynamic 1D RoPE tables when configured
         let rope_pair = if let Some(theta) = d.rope_theta {
             Some(graph.ops().with_scope("audio/rope", |op| {
-                let xs = op.shape(&x)?;
-                let t_1d = op.onnx(
-                    "Slice",
-                    &[
-                        Input::Value(&xs),
-                        Input::Ints(&[1]),
-                        Input::Ints(&[2]),
-                        Input::Ints(&[0]),
-                    ],
-                    &[],
-                )?;
+                let t_1d = axis_length(op, &x, 1)?;
                 let t_0d = op.onnx("Squeeze", &[Input::Value(&t_1d), Input::Ints(&[0])], &[])?;
                 let pos_i64 = op.onnx(
                     "Range",
@@ -1179,27 +1134,20 @@ impl AudioMmprojModel {
                         (q, k, v)
                     }
                 };
-                let q = op.reshape_to(&q, &[0, -1, heads, head_dim])?;
-                let mut q = op.transpose(&q, &[0, 2, 1, 3])?;
-                let k = op.reshape_to(&k, &[0, -1, heads, head_dim])?;
-                let mut k = op.transpose(&k, &[0, 2, 1, 3])?;
-                if let Some((cos, sin)) = &rope_pair {
-                    q = apply_1d_rope(op, &q, cos, sin, head_dim)?;
-                    k = apply_1d_rope(op, &k, cos, sin, head_dim)?;
-                }
-                let k_t = op.transpose(&k, &[0, 1, 3, 2])?;
-                let v = op.reshape_to(&v, &[0, -1, heads, head_dim])?;
-                let v = op.transpose(&v, &[0, 2, 1, 3])?;
-                let qk = op.matmul(&q, &k_t)?;
-                let scores = op.onnx("Mul", &[Input::Value(&qk), Input::F32(kq_scale)], &[])?;
-                let probs = op.onnx(
-                    "Softmax",
-                    &[Input::Value(&scores)],
-                    &[("axis", Attribute::Int(-1))],
-                )?;
-                let pv = op.matmul(&probs, &v)?;
-                let pv_t = op.transpose(&pv, &[0, 2, 1, 3])?;
-                let ctx = op.reshape_to(&pv_t, &[0, -1, hidden])?;
+                let ctx = if let Some((cos, sin)) = &rope_pair {
+                    let mut split = |x: &Value| {
+                        let x = op.reshape_to(x, &[0, -1, heads, head_dim])?;
+                        op.transpose(&x, &[0, 2, 1, 3])
+                    };
+                    let (q, k, v) = (split(&q)?, split(&k)?, split(&v)?);
+                    let q = apply_1d_rope(op, &q, cos, sin, head_dim)?;
+                    let k = apply_1d_rope(op, &k, cos, sin, head_dim)?;
+                    let pv = op.onnx("Attention", &[(&q).into(), (&k).into(), (&v).into()], &[])?;
+                    let pv_t = op.transpose(&pv, &[0, 2, 1, 3])?;
+                    op.reshape_to(&pv_t, &[0, -1, hidden])?
+                } else {
+                    op.packed_attention(&q, &k, &v, heads, None)?
+                };
                 let attn_out = linear_mod(d, &layer.attention_output)?.forward(op, ctx)?;
                 cur = op.add(&cur, &attn_out)?;
 
@@ -1386,11 +1334,9 @@ impl AudioMmprojModel {
                         &[],
                     )?;
                     let gated = if *swapped {
-                        let sb = Activation::Silu.forward(op, b)?;
-                        op.mul(&sb, &a)?
+                        Activation::Silu.gated(op, b, a)?
                     } else {
-                        let sa = Activation::Silu.forward(op, a)?;
-                        op.mul(&sa, &b)?
+                        Activation::Silu.gated(op, a, b)?
                     };
                     let mid =
                         AudioNorm::new(d, mid_norm, d.projector_epsilon)?.forward(op, gated)?;

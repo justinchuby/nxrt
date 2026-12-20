@@ -153,7 +153,7 @@ pub(crate) struct WorkerBackend {
     /// built for `EngineDecodeBackend::Native`. The universal interpreter drives
     /// these through the same seam it uses for ORT sessions; see
     /// `docs/architecture/NATIVE_WORKFLOW_BACKEND.md`.
-    pub(crate) native_components: Option<RefCell<super::native_component::NativeComponentSet>>,
+    pub(crate) native_components: Option<Rc<RefCell<super::native_component::NativeComponentSet>>>,
     pub(crate) thread_bound: ThreadBound,
 }
 
@@ -168,7 +168,7 @@ impl WorkerBackend {
     ) -> Self {
         Self {
             models,
-            native_components,
+            native_components: native_components.map(Rc::new),
             thread_bound: PhantomData,
         }
     }

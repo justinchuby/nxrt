@@ -148,3 +148,9 @@ jobs:
             cargo test -p nxrt-engine \
               --test onnx_genai_workflow_conformance \
               shared_state_pixel_flow -- --nocapture
+      - name: Verify ACE export with synthetic checkpoint tensors
+        if: ${{ !cancelled() }}
+        run: |
+          python -m pip install safetensors pyyaml tokenizers
+          python -c "import mobius"
+          python -m unittest discover -s scripts -p test_ace_music_export_precision.py

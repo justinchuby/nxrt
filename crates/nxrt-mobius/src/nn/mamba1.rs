@@ -215,19 +215,7 @@ impl Mamba1Mixer {
         } else {
             input
         };
-        let sq = op.mul(&input_f32, &input_f32)?;
-        let mean = op.onnx(
-            "ReduceMean",
-            &[Input::Value(&sq), Input::Ints(&[-1])],
-            &[("keepdims", Attribute::Int(1))],
-        )?;
-        let var_eps = op.onnx(
-            "Add",
-            &[Input::Value(&mean), Input::F32(self.config.epsilon)],
-            &[],
-        )?;
-        let denom = op.unary("Sqrt", &var_eps)?;
-        let normed = op.div(&input_f32, &denom)?;
+        let normed = super::unit_rms_norm(op, &input_f32, self.config.epsilon)?;
         if self.config.dtype != DataType::Float32 {
             op.cast(&normed, self.config.dtype)
         } else {
@@ -340,8 +328,7 @@ impl Module for Mamba1Mixer {
         }
         let skip = op.mul(&x, &d_skip)?;
         let y = op.add(&ssm_y, &skip)?;
-        let z_gate = op.unary("Swish", &z)?;
-        let gated = op.mul(&y, &z_gate)?;
+        let gated = super::Activation::Silu.gated(op, z, y)?;
         let output = self.out_proj.forward(op, gated)?;
 
         Ok(Mamba1MixerOutputs {

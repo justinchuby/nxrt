@@ -112,6 +112,28 @@ fn gather_repeats(g: &Graph, node: &Node, version: u64) -> Result<usize> {
     Ok(repeats)
 }
 
+/// ANE convolution descriptors expect OIHW. An immutable OHWI source can
+/// supply those bytes while constructing the constant, without a MIL transpose.
+pub(super) fn filter_source(g: &Graph, view: ValueId) -> Option<ValueId> {
+    let uses = g.uses(view);
+    let [(id, 1)] = uses.as_slice() else {
+        return None;
+    };
+    let conv = g.node(*id);
+    if conv.op_type != "Conv" {
+        return None;
+    }
+    let (_, source) = nxrt_ir::conv::channels_last_filter(g, conv)?;
+    g.is_constant_initializer(source).then_some(source)
+}
+
+pub(super) fn filter_indices([oc, ic, h, w]: [usize; 4]) -> impl Iterator<Item = usize> {
+    let taps = h * w;
+    (0..oc).flat_map(move |o| {
+        (0..ic).flat_map(move |i| (0..taps).map(move |tap| (o * taps + tap) * ic + i))
+    })
+}
+
 // Capability checks run the same shape and operator checks, without copying weights.
 pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
     if g.outputs().is_empty() {
@@ -136,6 +158,36 @@ pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
             return Err(error(format!("node {id:?} requires one output")));
         };
         let version = g.effective_opset(node).unwrap_or(0);
+        if node.op_type == "Transpose"
+            && (7..=29).contains(&version)
+            && let Some(raw) = filter_source(g, out)
+        {
+            let dims: [usize; 4] = shape(g, out)?
+                .try_into()
+                .map_err(|_| error("expected OIHW filter"))?;
+            let Some(WeightRef::Inline(w)) = g.initializer(raw) else {
+                return Err(error(format!(
+                    "resolve OHWI filter {raw:?} to inline FP16 bytes before ANE compilation"
+                )));
+            };
+            if w.dtype != DataType::Float16
+                || w.dims != shape(g, raw)?
+                || w.checked_expected_bytes() != Some(w.data.len())
+            {
+                return Err(error(format!(
+                    "expected FP16 OHWI storage for filter {raw:?}"
+                )));
+            }
+            let packed = materialize.then(|| {
+                let mut bytes = Vec::with_capacity(w.data.len());
+                for i in filter_indices(dims) {
+                    bytes.extend_from_slice(&w.data[i * 2..i * 2 + 2]);
+                }
+                bytes
+            });
+            tensors.insert(out, source(&b, &dims, packed.as_deref())?);
+            continue;
+        }
         let repeats = if node.is_default_domain() && node.op_type == "Gather" {
             Some(gather_repeats(g, node, version)?)
         } else {
@@ -143,11 +195,9 @@ pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
         };
         let mut args = Vec::new();
         if node.op_type == "Conv"
-            && node
-                .inputs()
-                .iter()
-                .skip(1)
-                .any(|v| !v.is_some_and(|id| g.is_constant_initializer(id)))
+            && node.inputs().iter().skip(1).any(|v| {
+                !v.is_some_and(|id| g.is_constant_initializer(id) || filter_source(g, id).is_some())
+            })
         {
             return Err(error(format!(
                 "Conv at {id:?} requires immutable weights and bias"
@@ -432,6 +482,16 @@ pub(super) fn op(
             .map_or(Ok(-1), |a| a.as_int().ok_or_else(unsupported))
     };
     match (n.op_type.as_str(), args) {
+        ("SwiGLU" | "GeGLU", [x, up]) if x.shape() == up.shape() => {
+            use nxrt_ir::standard_math::{Math, gated};
+            let activated = match gated(n, version) {
+                Some(Math::SwiGlu { .. }) => transformer::swish(b, x, parameter("alpha", 1.)?),
+                Some(Math::GeGlu { tanh: true }) => Activation::GeluTanh.apply(b, x),
+                Some(Math::GeGlu { tanh: false }) => Activation::Gelu.apply(b, x),
+                _ => return Err(unsupported()),
+            };
+            activated.and_then(|gate| b.multiplication(&gate, up))
+        }
         ("Gelu", [x]) if version >= 20 && only(&["approximate"]) => {
             let mode = match n.attr("approximate").map(|a| a.as_str()) {
                 None | Some(Some("none")) => Activation::Gelu,
@@ -440,7 +500,9 @@ pub(super) fn op(
             };
             mode.apply(b, x)
         }
-        ("Attention", [q, k, v]) if version >= 23 && only(&["is_causal", "scale"]) => {
+        ("Attention", [q, k, v])
+            if version >= 23 && only(&["is_causal", "scale", "q_num_heads", "kv_num_heads"]) =>
+        {
             let causal = match n.attr("is_causal").map(|a| a.as_int()) {
                 None | Some(Some(0)) => false,
                 Some(Some(1)) => true,
@@ -450,18 +512,48 @@ pub(super) fn op(
                 .attr("scale")
                 .map(|a| a.as_float().ok_or_else(unsupported))
                 .transpose()?;
-            return attention(
-                b,
-                q,
-                k,
-                v,
-                scale,
-                if causal {
-                    transformer::Mask::Causal
-                } else {
-                    transformer::Mask::None
-                },
-            );
+            let mask = if causal { Mask::Causal } else { Mask::None };
+            if q.shape().len() == 3 {
+                let heads = |key| {
+                    n.attr(key)
+                        .and_then(|a| a.as_int())
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|&h| h > 0)
+                        .ok_or_else(unsupported)
+                };
+                let h = heads("q_num_heads")?;
+                let kh = heads("kv_num_heads")?;
+                let split = |x: &Tensor, count: usize| -> Result<Tensor> {
+                    let &[batch, rows, width] = x.shape() else {
+                        return Err(unsupported());
+                    };
+                    if width == 0 || !width.is_multiple_of(count) {
+                        return Err(unsupported());
+                    }
+                    let x = b
+                        .reshape(x, [batch, rows, count, width / count])
+                        .map_err(error)?;
+                    b.transpose(&x, [0, 2, 1, 3]).map_err(error)
+                };
+                let y = attention(
+                    b,
+                    &split(q, h)?,
+                    &split(k, kh)?,
+                    &split(v, kh)?,
+                    scale,
+                    mask,
+                )?;
+                let &[batch, _, rows, depth] = y.shape() else {
+                    return Err(unsupported());
+                };
+                let width = h.checked_mul(depth).ok_or_else(unsupported)?;
+                let y = b.transpose(&y, [0, 2, 1, 3]).map_err(error)?;
+                return b.reshape(&y, [batch, rows, width]).map_err(error);
+            }
+            if n.attr("q_num_heads").is_some() || n.attr("kv_num_heads").is_some() {
+                return Err(unsupported());
+            }
+            return attention(b, q, k, v, scale, mask);
         }
         ("Tanh", [x]) if only(&[]) => b.tanh(x),
         ("HardSigmoid", [x]) if only(&["alpha", "beta"]) => {
@@ -533,6 +625,7 @@ pub(super) fn op(
         ("Erf", [x]) if only(&[]) => b.erf(x),
         ("Abs", [x]) if only(&[]) => b.absolute(x),
         ("Log", [x]) if only(&[]) => b.logarithm(x, 0.),
+        ("Log1p", [x]) if version >= 29 && only(&[]) => b.logarithm(x, 1.),
         ("Sqrt", [x]) if only(&[]) => b.square_root(x),
 
         ("MatMul", [x, y]) if only(&[]) => b.matrix_multiplication(x, y, false, false),
@@ -540,12 +633,8 @@ pub(super) fn op(
         ("Mul", [x, y]) if only(&[]) => b.multiplication(x, y),
         ("Relu", [x]) if only(&[]) => b.relu(x),
         ("Sigmoid", [x]) if only(&[]) => b.sigmoid(x),
-        ("Swish", [x])
-            if version >= 24
-                && only(&["alpha"])
-                && n.attr("alpha").is_none_or(|a| a.as_float() == Some(1.0)) =>
-        {
-            Activation::Silu.apply(b, x)
+        ("Swish", [x]) if version >= 24 && only(&["alpha"]) => {
+            transformer::swish(b, x, parameter("alpha", 1.)?)
         }
         ("Softmax", [x]) if only(&["axis"]) => b.soft_max(x, axis()?),
         ("Transpose", [x]) if only(&["perm"]) => {
@@ -822,10 +911,155 @@ mod tests {
     }
 
     #[test]
-    fn fp16_sigmoid_and_unit_swish_lower_at_opset_29() {
+    fn native_glu_requires_equal_shapes_and_supported_attributes() {
         let b = Builder::new();
         let x = b.placeholder([1, 16], Float16).unwrap();
-        for kind in ["Sigmoid", "Swish"] {
+        let up = b.placeholder([1, 16], Float16).unwrap();
+        let narrow = b.placeholder([1, 1], Float16).unwrap();
+        for (kind, since) in [("SwiGLU", 28), ("GeGLU", 29)] {
+            let mut n = Node::new(
+                NodeId(0),
+                kind,
+                vec![Some(ValueId(0)), Some(ValueId(1))],
+                vec![ValueId(2)],
+            );
+            let result = op(&b, &n, 29, &[x, up], true).unwrap();
+            assert_eq!(
+                b.program(&[result], &[Float16])
+                    .unwrap()
+                    .feed_tensors()
+                    .len(),
+                2
+            );
+            assert!(op(&b, &n, since - 1, &[x, up], true).is_err());
+            assert!(op(&b, &n, 29, &[x, narrow], true).is_err());
+            n.attributes.insert("alpha".into(), Attribute::Float(2.0));
+            assert_eq!(op(&b, &n, 29, &[x, up], true).is_ok(), kind == "SwiGLU");
+            n.attributes
+                .insert("alpha".into(), Attribute::Float(f32::INFINITY));
+            assert!(op(&b, &n, 29, &[x, up], true).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Apple Neural Engine"]
+    fn native_glu_on_ane_preserves_gate_order() {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+        use nxrt_ir::{DeviceId, compute_contiguous_strides};
+        let shape = [1, 128, 64];
+        let strides = compute_contiguous_strides(&shape).unwrap();
+        let gate = (0..8192)
+            .map(|i| (i % 31) as f32 / 8. - 2.)
+            .collect::<Vec<_>>();
+        let up = (0..8192)
+            .map(|i| (i % 13) as f32 / 8. - 0.5)
+            .collect::<Vec<_>>();
+        for (kind, alpha) in [
+            ("SwiGLU", 1.0),
+            ("SwiGLU", 1.702),
+            ("SwiGLU", 0.0),
+            ("SwiGLU", -1.0),
+            ("GeGLU", 1.0),
+        ] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let [a, b, y] =
+                std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape(shape)));
+            g.set_inputs(vec![a, b]);
+            g.set_outputs(vec![y]);
+            let mut n = Node::new(NodeId(0), kind, vec![Some(a), Some(b)], vec![y]);
+            if kind == "SwiGLU" && alpha != 1.0 {
+                n.attributes.insert("alpha".into(), Attribute::Float(alpha));
+            }
+            if kind == "GeGLU" {
+                n.attributes
+                    .insert("approximate".into(), Attribute::String(b"tanh".to_vec()));
+            }
+            g.insert_node(n);
+            let kernel = crate::AneExecutionProvider
+                .compile_fp32_with_fp16_compute(&g)
+                .unwrap();
+            let inputs = [&gate, &up].map(|v| {
+                TensorView::new(
+                    DevicePtr(v.as_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                )
+            });
+            let mut out = vec![0f32; gate.len()];
+            let output = TensorMut::new(
+                DevicePtrMut(out.as_mut_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            kernel.execute(&inputs, &mut [output]).unwrap();
+            for (i, &x) in gate.iter().enumerate() {
+                let act = if kind == "SwiGLU" {
+                    x / (1. + (-alpha * x).exp())
+                } else {
+                    0.5 * x * (1. + (0.7978846 * (x + 0.044715 * x * x * x)).tanh())
+                };
+                assert!(
+                    (out[i] - act * up[i]).abs() < 0.005,
+                    "{kind} at {i}: {}",
+                    out[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Apple Neural Engine"]
+    fn log1p_on_ane_shifts_before_log() {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+        use nxrt_ir::{DeviceId, compute_contiguous_strides};
+        let shape = [1, 128, 64];
+        let strides = compute_contiguous_strides(&shape).unwrap();
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let [x, y] =
+            std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape(shape)));
+        g.set_inputs(vec![x]);
+        g.set_outputs(vec![y]);
+        g.insert_node(Node::new(NodeId(0), "Log1p", vec![Some(x)], vec![y]));
+        let kernel = crate::AneExecutionProvider
+            .compile_fp32_with_fp16_compute(&g)
+            .unwrap();
+        let data = (-3..5)
+            .map(|i| i as f32 / 4.)
+            .cycle()
+            .take(shape.iter().product())
+            .collect::<Vec<_>>();
+        let mut out = vec![0f32; data.len()];
+        let input = TensorView::new(
+            DevicePtr(data.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let output = TensorMut::new(
+            DevicePtrMut(out.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        kernel.execute(&[input], &mut [output]).unwrap();
+        for (v, actual) in data.into_iter().zip(out) {
+            assert!((v.ln_1p() - actual).abs() < 0.002, "Log1p({v}) = {actual}");
+        }
+    }
+
+    #[test]
+    fn fp16_sigmoid_scaled_swish_and_log1p_lower_at_opset_29() {
+        let b = Builder::new();
+        let x = b.placeholder([1, 16], Float16).unwrap();
+        for kind in ["Sigmoid", "Swish", "Log1p"] {
             let mut n = Node::new(NodeId(0), kind, vec![None], vec![]);
             let result = op(&b, &n, 29, &[x], true).unwrap();
             assert_eq!(result.shape(), x.shape());
@@ -836,9 +1070,16 @@ mod tests {
                     .len(),
                 1
             );
+            if kind == "Log1p" {
+                assert!(op(&b, &n, 28, &[x], true).is_err());
+                n.attributes.insert("epsilon".into(), Attribute::Float(0.));
+                assert!(op(&b, &n, 29, &[x], true).is_err());
+            }
             if kind == "Swish" {
                 assert!(op(&b, &n, 23, &[x], true).is_err());
                 n.attributes.insert("alpha".into(), Attribute::Float(2.0));
+                assert_eq!(op(&b, &n, 29, &[x], true).unwrap().shape(), x.shape());
+                n.attributes.insert("alpha".into(), Attribute::Float(1e20));
                 assert!(op(&b, &n, 29, &[x], true).is_err());
             }
         }

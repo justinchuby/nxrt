@@ -145,6 +145,19 @@ fn verify_rwkv_chunk_equivalence(
         "{label}: expected ai.ggml::{expected_ggml_op} node in Mobius graph"
     );
 
+    if expected_ggml_op == ai_ggml::RWKV_WKV6 {
+        let count = |op: &str| {
+            built
+                .graph
+                .nodes()
+                .values()
+                .filter(|n| n.op_type == op)
+                .count()
+        };
+        assert_eq!(count("SwiGLU"), count(expected_ggml_op));
+        assert_eq!(count("Swish"), 0);
+    }
+
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(source)])
         .external_weight_mapping_admission(policy)

@@ -1,5 +1,4 @@
 use std::ffi::{CStr, CString, c_char};
-use std::path::Path;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
@@ -70,7 +69,21 @@ unsafe fn create_factory(
             )
         };
     }
-    let provider = match AmdGpuExecutionProvider::load(Path::new("/opt/rocm/lib"), ordinal) {
+    #[cfg(feature = "bundle-runtime")]
+    let library_dir = match nxrt_ep_plugin::pin::plugin_directory() {
+        Some(dir) => dir.join("rocm/lib"),
+        None => {
+            return unsafe {
+                status(
+                    api_base,
+                    "Register the absolute AMD GPU plugin path with its rocm/lib runtime",
+                )
+            };
+        }
+    };
+    #[cfg(not(feature = "bundle-runtime"))]
+    let library_dir = std::path::PathBuf::from("/opt/rocm/lib");
+    let provider = match AmdGpuExecutionProvider::load(&library_dir, ordinal) {
         Ok(provider) => provider,
         Err(error) => return unsafe { status(api_base, &error.to_string()) },
     };

@@ -576,21 +576,102 @@ impl ExportedComputeInfo {
         &self,
         entry: usize,
     ) -> Option<nxrt_ep_api::device_recording::ReplayScratchSpec> {
+        if self.routing.as_ref()?.input_sources.get(entry)?.len() != 1 {
+            return None;
+        }
+        self.replay_scratch_from_input(entry, 0, 0)
+    }
+
+    #[doc(hidden)]
+    pub fn replay_scratch_from_input(
+        &self,
+        entry: usize,
+        input: usize,
+        trailing_width: usize,
+    ) -> Option<nxrt_ep_api::device_recording::ReplayScratchSpec> {
         let routing = self.routing.as_ref()?;
         match (
-            routing.input_sources.get(entry)?.as_slice(),
+            routing.input_sources.get(entry)?.get(input)?,
             routing.output_sinks.get(entry)?.as_slice(),
             self.entries.get(entry)?.output_dtypes.as_slice(),
         ) {
-            ([NodeInputSource::Ort(input)], [NodeOutputSink::Buffer(slot)], [dtype]) => {
+            (NodeInputSource::Ort(input), [NodeOutputSink::Buffer(slot)], [dtype]) => {
                 Some(nxrt_ep_api::device_recording::ReplayScratchSpec {
                     slot: *slot,
                     source_input: *input,
                     onnx_dtype: dtype.to_onnx(),
+                    trailing_width,
                 })
             }
+
             _ => None,
         }
+    }
+
+    /// Inherit only shape geometry from a previously certified scratch slot,
+    /// optionally replacing a proved appended width with a new positive width.
+    /// The provider must have proved preservation of every other axis.
+    #[doc(hidden)]
+    pub fn replay_scratch_from_prior(
+        &self,
+        entry: usize,
+        prior: &[nxrt_ep_api::device_recording::ReplayScratchSpec],
+        replacement_widths: Option<(usize, usize)>,
+    ) -> Option<nxrt_ep_api::device_recording::ReplayScratchSpec> {
+        let routing = self.routing.as_ref()?;
+        let (
+            [NodeInputSource::Buffer(input), NodeInputSource::Weight(_)],
+            [NodeOutputSink::Buffer(slot)],
+            [dtype],
+        ) = (
+            routing.input_sources.get(entry)?.as_slice(),
+            routing.output_sinks.get(entry)?.as_slice(),
+            self.entries.get(entry)?.output_dtypes.as_slice(),
+        )
+        else {
+            return None;
+        };
+        let source = prior.get(*input)?;
+        if source.slot != *input || *slot != prior.len() || source.onnx_dtype != dtype.to_onnx() {
+            return None;
+        }
+        let trailing_width = match replacement_widths {
+            None => source.trailing_width,
+            Some((depth, width)) if depth != 0 && depth == source.trailing_width && width != 0 => {
+                width
+            }
+            Some(_) => return None,
+        };
+        Some(nxrt_ep_api::device_recording::ReplayScratchSpec {
+            slot: *slot,
+            trailing_width,
+            ..*source
+        })
+    }
+
+    /// Resolve this kernel's required sealed index to the original boundary.
+    /// Packed rows also require the exact Compile-owned immutable weight slot.
+    #[doc(hidden)]
+    pub fn replay_index_seal(
+        &self,
+        entry: usize,
+    ) -> Option<nxrt_ep_api::device_recording::ReplayIndexSeal> {
+        let mut seal = self
+            .entries
+            .get(entry)?
+            .kernel
+            .device_recording()?
+            .index_seal()?;
+        let [NodeInputSource::Weight(_), NodeInputSource::Ort(input)] =
+            self.routing.as_ref()?.input_sources.get(entry)?.as_slice()
+        else {
+            return None;
+        };
+        if seal.input != 1 {
+            return None;
+        }
+        seal.input = *input;
+        Some(seal)
     }
 
     /// Resolve provider-certified recurrent operand/result positions to
@@ -1944,6 +2025,63 @@ unsafe extern "C" fn compute_execute(
                     "Compute: a retained recorder requires the exact active Native plan and stream before each replay; recreate the Device plan",
                 );
             }
+            if let Some(binding) = replay {
+                match unsafe {
+                    nxrt_ep_api::abi::device_submission::ReplayScratchAllocator::discover(
+                        api_ref,
+                        kernel_context,
+                    )
+                } {
+                    Ok(allocator) => replay_scratch = Some(allocator),
+                    Err(error) => return fail_status(&error),
+                }
+                debug_assert_eq!(binding.plan, info.addr());
+            }
+            for (index, entry) in exported.entries.iter().enumerate() {
+                if entry
+                    .kernel
+                    .device_recording()
+                    .and_then(|entry| entry.index_seal())
+                    .is_none()
+                {
+                    continue;
+                }
+                let (Some(seal), Some(verifier), Some(get_input), Some(get_data)) = (
+                    exported.replay_index_seal(index),
+                    &replay_scratch,
+                    api_ref.KernelContext_GetInput,
+                    api_ref.GetTensorData,
+                ) else {
+                    return fail_status(
+                        "Compute: packed GetRows needs the certified retained Host index endpoint and immutable compiled table; prepare a strict Device replay",
+                    );
+                };
+                let mut value = std::ptr::null();
+                let mut address = std::ptr::null();
+                crate::dispatch_probe::ort_call();
+                // SAFETY: These are the live KernelContext, compiled input
+                // slot and writable pointer slots from the current callback.
+                let status = unsafe { get_input(kernel_context, seal.input, &mut value) };
+                if !status.is_null() {
+                    return status;
+                }
+                if value.is_null() {
+                    return fail_status(
+                        "Compute: the compiled sealed Host index input is absent; bind exact retained indices",
+                    );
+                }
+                crate::dispatch_probe::ort_call();
+                // SAFETY: get_input returned a non-null value for this live callback.
+                let status = unsafe { get_data(value, &mut address) };
+                if !status.is_null() {
+                    return status;
+                }
+                if !unsafe { verifier.verify_index(seal, address.addr()) } {
+                    return fail_status(
+                        "Compute: packed GetRows indices are not from this active generation's sealed upload; use the exact compiled Host index port",
+                    );
+                }
+            }
             let Some(entry) = exported.entries[0].kernel.device_recording() else {
                 return fail_status(
                     "Compute: compiled Device recording entry lost its capability; recompile the strict Device plan",
@@ -1956,16 +2094,6 @@ unsafe extern "C" fn compute_execute(
                 }
             }
             if let (Some(binding), Some(recording)) = (replay, device_recording.as_mut()) {
-                // SAFETY: v2 just certified this Native context as retained.
-                match unsafe {
-                    nxrt_ep_api::abi::device_submission::ReplayScratchAllocator::discover(
-                        api_ref,
-                        kernel_context,
-                    )
-                } {
-                    Ok(allocator) => replay_scratch = Some(allocator),
-                    Err(error) => return fail_status(&error),
-                }
                 // SAFETY: Native owns this state, graph and all backing. It
                 // does not issue a new attempt until the prior one is fenced.
                 if let Err(error) = unsafe { recording.begin_replay(binding) } {

@@ -121,15 +121,9 @@ extern "C" fn address_anchor() {}
 
 #[cfg(all(unix, not(target_os = "emscripten")))]
 fn pin_once() -> PinOutcome {
-    use std::ffi::CStr;
-
-    // SAFETY: `info` is written only if `dladdr` returns non-zero, and
-    // `address_anchor` is a real function address in this object.
-    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
-    let found = unsafe { libc::dladdr(address_anchor as *const libc::c_void, &mut info) };
-    if found == 0 || info.dli_fname.is_null() {
+    let Some(name) = image_name() else {
         return PinOutcome::Failed;
-    }
+    };
 
     // `RTLD_NOLOAD` refuses to load anything new: it either finds the object
     // already mapped -- which it must be, we are running from it -- or fails.
@@ -143,13 +137,12 @@ fn pin_once() -> PinOutcome {
     // one -- `RTLD_NOLOAD | RTLD_NODELETE` alone returns null with "invalid
     // mode for dlopen()". It binds nothing here, since `RTLD_NOLOAD` resolves
     // an object that is already fully relocated.
-    let name: &CStr = unsafe { CStr::from_ptr(info.dli_fname) };
 
     // A statically linked test binary reaches here too, and `dlopen` of the
     // main executable fails on glibc -- which would report `Failed` for a
     // process that has nothing to pin. Distinguish the two before calling, so a
     // real failure in the cdylib is never masked by a benign one in a test.
-    if same_file(name, std::env::current_exe().ok().as_deref()) {
+    if same_file(&name, std::env::current_exe().ok().as_deref()) {
         return PinOutcome::NotDynamicallyLoaded;
     }
 
@@ -165,7 +158,7 @@ fn pin_once() -> PinOutcome {
             eprintln!(
                 "nxrt ep plugin: dlopen(RTLD_NOLOAD) on {} failed: {}",
                 name.to_string_lossy(),
-                unsafe { CStr::from_ptr(err) }.to_string_lossy()
+                unsafe { std::ffi::CStr::from_ptr(err) }.to_string_lossy()
             );
         }
         return PinOutcome::Failed;
@@ -229,6 +222,76 @@ fn pin_once() -> PinOutcome {
 #[cfg(not(any(unix, windows)))]
 fn pin_once() -> PinOutcome {
     PinOutcome::Unsupported
+}
+
+/// Directory of the loaded plugin image. Never search the host executable's
+/// directory or interpret a loader's relative filename against a changed cwd.
+pub fn plugin_directory() -> Option<std::path::PathBuf> {
+    let image = image_path()?;
+    if !image.is_absolute() {
+        return None;
+    }
+    let image = image.canonicalize().ok()?;
+    if std::env::current_exe()
+        .and_then(|path| path.canonicalize())
+        .is_ok_and(|host| host == image)
+    {
+        return None;
+    }
+    image.parent().map(ToOwned::to_owned)
+}
+
+#[cfg(all(unix, not(target_os = "emscripten")))]
+fn image_path() -> Option<std::path::PathBuf> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    Some(OsStr::from_bytes(image_name()?.as_bytes()).into())
+}
+
+#[cfg(all(unix, not(target_os = "emscripten")))]
+fn image_name() -> Option<std::ffi::CString> {
+    let mut info = std::mem::MaybeUninit::<libc::Dl_info>::uninit();
+    // SAFETY: the anchor is in this live image. dladdr initializes info on
+    // success and its path remains valid while the module is mapped.
+    unsafe {
+        if libc::dladdr(address_anchor as *const libc::c_void, info.as_mut_ptr()) == 0 {
+            return None;
+        }
+        let name = info.assume_init().dli_fname;
+        if name.is_null() {
+            return None;
+        }
+        Some(std::ffi::CStr::from_ptr(name).to_owned())
+    }
+}
+
+#[cfg(windows)]
+fn image_path() -> Option<std::path::PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    let mut module = std::ptr::null_mut();
+    let mut path = vec![0u16; 32768];
+    // SAFETY: the anchor belongs to the calling image. Borrow the handle
+    // only for this call, and pass the exact writable UTF-16 buffer size.
+    let len = unsafe {
+        if GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address_anchor as *const u16,
+            &mut module,
+        ) == 0
+        {
+            return None;
+        }
+        GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) as usize
+    };
+    (len > 0 && len < path.len()).then(|| OsString::from_wide(&path[..len]).into())
+}
+
+#[cfg(any(target_os = "emscripten", not(any(unix, windows))))]
+fn image_path() -> Option<std::path::PathBuf> {
+    None
 }
 
 #[cfg(test)]

@@ -370,8 +370,7 @@ impl NonCausalEncoder {
                 )?;
                 let up = parts.pop().unwrap();
                 let gate = parts.pop().unwrap();
-                let activated = activation.forward(op, gate)?;
-                let gated = op.mul(&activated, &up)?;
+                let gated = activation.gated(op, gate, up)?;
                 self.make_linear(down)?.forward(op, gated)
             }
             EncoderFfn::Gated {
@@ -381,9 +380,8 @@ impl NonCausalEncoder {
                 activation,
             } => {
                 let g = self.make_linear(gate)?.forward(op, x.clone())?;
-                let g = activation.forward(op, g)?;
                 let u = self.make_linear(up)?.forward(op, x)?;
-                let gated = op.mul(&g, &u)?;
+                let gated = activation.gated(op, g, u)?;
                 self.make_linear(down)?.forward(op, gated)
             }
             EncoderFfn::MoE {
@@ -930,7 +928,6 @@ impl NonCausalEncoder {
                         let gate = self
                             .make_linear(&ple_layer.inp_gate)?
                             .forward(pscope, layer_out.clone())?;
-                        let gate = Activation::GeluTanh.forward(pscope, gate)?;
                         let idx = pscope.onnx(
                             "Constant",
                             &[],
@@ -948,7 +945,7 @@ impl NonCausalEncoder {
                             &[ple_tensor.into(), (&idx).into()],
                             &[("axis", Attribute::Int(2))],
                         )?;
-                        let mul = pscope.mul(&gate, &inp_i)?;
+                        let mul = Activation::GeluTanh.gated(pscope, gate, inp_i)?;
                         let proj = self.make_linear(&ple_layer.proj)?.forward(pscope, mul)?;
                         let normed = self.apply_norm(pscope, &ple_layer.post_norm, proj)?;
                         let sum = pscope.add(&layer_out, &normed)?;

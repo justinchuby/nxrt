@@ -1,7 +1,7 @@
 //! Standard-domain schema history. Revisions are facts about the ONNX operator
 //! set, not permission to reinterpret an operator without an adapter.
 
-pub(super) const MAX_OPSET: u32 = 29;
+pub(super) const MAX_OPSET: u32 = nxrt_ir::TARGET_ONNX_OPSET as u32;
 
 macro_rules! revisions {
     ($($name:literal => $versions:expr),* $(,)?) => {

@@ -44,8 +44,8 @@ use crate::schema::{
     RuntimeInputRole, SemanticInputRole, SequenceInputKind, ServingServiceContract,
     ShapeRecurrence, StateAliasing, StateGroupContract, StateKind, StatePortAlias, StatePortRole,
     StateServiceContract, StateUpdate, TensorContract, WorkflowComponent, WorkflowInput,
-    WorkflowInputSource, WorkflowManifest, WorkflowOutput, WorkflowOutputRole, WorkflowSpec,
-    WorkflowStateCell, WorkflowStateScope, WorkflowStep,
+    WorkflowInputSource, WorkflowOutput, WorkflowOutputRole, WorkflowSpec, WorkflowStateCell,
+    WorkflowStateScope, WorkflowStep,
 };
 
 /// Component name a converted single-decoder workflow binds its graph to.
@@ -801,9 +801,7 @@ fn decoder_workflow_impl(
     }
     let _ = compressed_state;
     let spec = WorkflowSpec {
-        manifest: WorkflowManifest {
-            adapter_abis: BTreeMap::new(),
-        },
+        manifest: Default::default(),
         publication_mode: crate::schema::WorkflowPublicationMode::CommitOnly,
         storage_policy: Default::default(),
         inputs: builder.inputs,
@@ -840,6 +838,7 @@ fn decoder_workflow_impl(
             carried,
             carried_groups: Vec::new(),
             iteration: Some(Box::new(crate::schema::WorkflowLoopIteration {
+                locality_group: None,
                 value: LOOP_ITERATION.to_string(),
                 contract: scalar_contract(),
             })),

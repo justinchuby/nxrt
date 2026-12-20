@@ -1,0 +1,201 @@
+"""Standard ONNX projections over checkpoint storage in its original layout."""
+
+import onnx
+import onnx_ir as ir
+
+OPSET = 29
+
+
+def remove_identity_casts(graph: ir.Graph) -> None:
+    """Follow ONNX type variables after inserting checkpoint precision boundaries."""
+    if graph.opset_imports.get("") != OPSET:
+        return
+    # Builder annotations on intermediate values may predate operand matching.
+    # Only trust ports and initializers, then propagate schema equalities.
+    types = {v: v.dtype for v in (*graph.inputs, *graph.initializers.values()) if v.dtype}
+    schemas = {}
+    for node in list(graph):
+        if node.domain or node.overload:
+            continue
+        if node.op_type not in schemas:
+            if not onnx.defs.has(node.op_type, OPSET, ""):
+                continue
+            schemas[node.op_type] = onnx.defs.get_schema(node.op_type, OPSET)
+        schema = schemas[node.op_type]
+        bindings = {
+            port.type_str: types[value]
+            for port, value in zip(schema.inputs, node.inputs)
+            if value in types and port.is_homogeneous
+        }
+        for port, value in zip(schema.outputs, node.outputs):
+            if port.is_homogeneous and port.type_str in bindings:
+                types[value] = bindings[port.type_str]
+        if node.op_type not in ("Cast", "CastLike"):
+            continue
+        source, result = node.inputs[0], node.outputs[0]
+        if node.op_type == "Cast":
+            target = node.attributes["to"]
+            if target.is_ref():
+                continue
+            types[result] = ir.DataType(target.as_int())
+        if (not result.is_graph_output() and source in types
+                and types[source] in (ir.DataType.FLOAT, ir.DataType.FLOAT16, ir.DataType.BFLOAT16)
+                and types[source] == types.get(result)):
+            result.replace_all_uses_with(source)
+            graph.remove(node, safe=True)
+
+
+def use_linear_gemm(graph: ir.Graph) -> None:
+    """Lower floating Linear projections, preserving every leading axis of A."""
+    version = graph.opset_imports.get("")
+    if version != OPSET:
+        raise ValueError(f"Linear export requires ONNX opset {OPSET}, got {version}. Convert the graph before export.")
+    for node in list(graph):
+        if node.domain or node.overload or node.op_type != "MatMul":
+            continue
+        rhs = node.inputs[1]
+        transpose = rhs.producer()
+        weight = rhs
+        trans_b = False
+        if transpose is not None:
+            if transpose.domain or transpose.overload or transpose.op_type != "Transpose":
+                continue
+            weight = transpose.inputs[0]
+            perm = transpose.attributes.get("perm")
+            axes = tuple(perm.as_ints()) if perm is not None else (1, 0)
+            if axes not in ((1, 0), (0, 1)):
+                continue
+            trans_b = axes == (1, 0)
+        if not weight.is_initializer() or weight.shape is None or len(weight.shape) != 2:
+            continue
+        if weight.dtype not in (ir.DataType.FLOAT, ir.DataType.DOUBLE, ir.DataType.FLOAT16, ir.DataType.BFLOAT16):
+            continue
+        node.op_type = "Gemm"
+        node.version = OPSET
+        if transpose is not None:
+            node.replace_input_with(1, weight)
+            if trans_b:
+                node.attributes["transB"] = ir.AttrInt64("transB", 1)
+            if not rhs.uses() and not rhs.is_graph_output():
+                graph.remove(transpose, safe=True)
+
+
+def _same_shape(gate: ir.Value, up: ir.Value) -> bool:
+    if gate.shape is not None and up.shape is not None:
+        if gate.shape != up.shape:
+            return False
+        if all(isinstance(d, int) or d.value is not None for d in gate.shape):
+            return True
+    # Mobius may omit intermediate shapes. Sibling Gemms preserve identical
+    # leading dimensions when they read the same input without transposing A.
+    widths = []
+    source = None
+    for value in (gate, up):
+        node = value.producer()
+        if node is None or node.domain or node.overload or node.op_type != "Gemm":
+            return False
+        if "transA" in node.attributes or (source is not None and node.inputs[0] is not source):
+            return False
+        source, weight = node.inputs[:2]
+        if weight.shape is None or len(weight.shape) != 2:
+            return False
+        trans_b = node.attributes.get("transB")
+        widths.append(weight.shape[0 if trans_b and trans_b.as_int() else 1])
+    return isinstance(widths[0], int) and widths[0] == widths[1]
+
+
+def _standard(value, *kinds):
+    node = value.producer() if value is not None else None
+    if node is not None and not node.domain and not node.overload and node.op_type in kinds:
+        return node
+    return None
+
+
+def _drop_unused(graph, value):
+    # Only prune the generated scalar and shape expressions we disconnected.
+    node = _standard(value, "Constant", "Cast", "CastLike", "Expand", "Shape", "Concat")
+    if node is None or node.graph is not graph or len(node.outputs) != 1 or value.uses() or value.is_graph_output():
+        return
+    inputs = tuple(node.inputs)
+    graph.remove(node, safe=True)
+    for operand in inputs:
+        _drop_unused(graph, operand)
+
+
+def use_optional_state_inputs(graph: ir.Graph) -> None:
+    """Omit generated zero defaults, retaining state port types and external weights."""
+    if graph.opset_imports.get("") != OPSET:
+        raise ValueError(f"State export requires ONNX opset {OPSET}")
+    for node in list(graph):
+        if node.domain or node.overload or node.op_type not in ("CausalConvWithState", "LinearAttention"):
+            continue
+        linear = node.op_type == "LinearAttention"
+        for slot in ((3,) if linear else (2, 3)):
+            if slot >= len(node.inputs):
+                continue
+            value = node.inputs[slot]
+            expand = _standard(value, "Expand")
+            if expand is None:
+                continue
+            scalar = expand.inputs[0]
+            cast = _standard(scalar, "Cast", "CastLike")
+            zero = _standard(cast.inputs[0] if cast is not None else scalar, "Constant")
+            if zero is None or set(zero.attributes) != {"value_float"} or zero.attributes["value_float"].as_float() != 0:
+                continue
+            if linear:
+                # Omitting past_state changes present_state to the query dtype.
+                dtype = ir.DataType.FLOAT
+                if cast is not None:
+                    dtype = (ir.DataType(cast.attributes["to"].as_int()) if cast.op_type == "Cast"
+                             else cast.inputs[1].dtype)
+                if dtype is None or dtype != node.inputs[0].dtype:
+                    continue
+            node.replace_input_with(slot, None)
+            _drop_unused(graph, value)
+        while node.inputs[-1] is None:
+            node.resize_inputs(len(node.inputs) - 1)
+
+
+def _use_swish(graph):
+    # A sigmoid output gate alone is not SiLU. The multiplier must be the
+    # exact same value that went into Sigmoid.
+    for node in list(graph):
+        if node.domain or node.overload or node.op_type != "Mul" or node.attributes:
+            continue
+        for x, gate in (node.inputs, node.inputs[::-1]):
+            sigmoid = _standard(gate, "Sigmoid")
+            if (sigmoid is None or sigmoid.attributes or sigmoid.inputs[0] is not x
+                    or gate.is_graph_output() or len(gate.uses()) != 1):
+                continue
+            node.replace_input_with(0, x)
+            node.resize_inputs(1)
+            node.op_type = "Swish"
+            node.version = OPSET
+            graph.remove(sigmoid, safe=True)
+            break
+
+
+def use_gated_activations(graph: ir.Graph) -> None:
+    """Fuse private activation products only when Mul cannot broadcast."""
+    if graph.opset_imports.get("") != OPSET:
+        raise ValueError(f"Gated activation export requires ONNX opset {OPSET}")
+    _use_swish(graph)
+    for node in list(graph):
+        if node.domain or node.overload or node.op_type != "Mul" or node.attributes:
+            continue
+        for activated, up in (node.inputs, node.inputs[::-1]):
+            act = activated.producer()
+            if act is None or act.domain or act.overload or act.op_type not in ("Swish", "Gelu"):
+                continue
+            if activated.is_graph_output() or len(activated.uses()) != 1:
+                continue
+            gate = act.inputs[0]
+            if not _same_shape(gate, up):
+                continue
+            node.op_type = "SwiGLU" if act.op_type == "Swish" else "GeGLU"
+            node.version = OPSET
+            node.attributes.update(act.attributes)
+            node.replace_input_with(0, gate)
+            node.replace_input_with(1, up)
+            graph.remove(act, safe=True)
+            break

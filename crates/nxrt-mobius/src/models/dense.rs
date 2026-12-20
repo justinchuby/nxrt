@@ -46,17 +46,7 @@ impl Module for NormalizationModule {
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         match self {
             Self::Rms(norm) => norm.forward(op, input),
-            Self::WeightlessRms(eps) => {
-                let sq = op.mul(&input, &input)?;
-                let mean = op.onnx(
-                    "ReduceMean",
-                    &[Input::Value(&sq), Input::Ints(&[-1])],
-                    &[("keepdims", Attribute::Int(1))],
-                )?;
-                let var_eps = op.onnx("Add", &[Input::Value(&mean), Input::F32(*eps)], &[])?;
-                let denom = op.unary("Sqrt", &var_eps)?;
-                op.div(&input, &denom)
-            }
+            Self::WeightlessRms(eps) => nn::unit_rms_norm(op, &input, *eps),
             Self::Layer(norm) => norm.forward(op, input),
             Self::HeadLayer(norm) => norm.forward(op, input),
         }
@@ -2021,10 +2011,7 @@ pub(crate) struct CausalAttentionOptions<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum CausalAttentionMask<'a> {
     AppendOrder {
-        window: Option<&'a SlidingWindowMask>,
-    },
-    AppendOrderMasked {
-        mask: &'a Value,
+        mask: Option<&'a Value>,
         window: Option<&'a SlidingWindowMask>,
     },
     PositionOrder {
@@ -2075,39 +2062,11 @@ pub(crate) fn causal_attention(
         value = op.cast(&stored, DataType::Float32)?;
         past_value = op.cast(&past_value, DataType::Float32)?;
     }
-    // Attention distributes sqrt(scale) over Q and K. Retain a signed
-    // source coefficient by moving only its exact sign onto Q; an explicit
-    // zero must not be confused with an operator's default-scale sentinel.
-    // Positive and absent scales keep their original graph unchanged.
-    let (query, scale) = match scale {
-        Some(0.) => (
-            op.onnx("Mul", &[Input::Value(&query), Input::F32(0.)], &[])?,
-            Some(1.),
-        ),
-        Some(scale) if scale < 0. => (op.unary("Neg", &query)?, Some(-scale)),
-        scale => (query, scale),
-    };
+    let (query, scale) = op.attention_scale(query, scale)?;
     let (window, left_window_size, is_causal) = match mask {
-        CausalAttentionMask::AppendOrder { window } => (
-            window
-                .map(|mask| {
-                    mask.forward(
-                        op,
-                        WindowInputs {
-                            query: query.clone(),
-                            past_key: past_key.clone(),
-                        },
-                    )
-                })
-                .transpose()?,
-            None,
-            1,
-        ),
-        CausalAttentionMask::AppendOrderMasked { mask, window } => (
-            Some(mask.clone()),
-            window.map(|w| (w.width() - 1) as i64),
-            1,
-        ),
+        CausalAttentionMask::AppendOrder { mask, window } => {
+            (mask.cloned(), window.map(SlidingWindowMask::left_extent), 1)
+        }
         CausalAttentionMask::PositionOrder {
             window,
             mask,
@@ -2121,20 +2080,13 @@ pub(crate) fn causal_attention(
                     key_positions: history.clone(),
                 },
             )?;
-            let position = match window {
-                Some(window) => {
-                    let keep = window.forward(
-                        op,
-                        WindowInputs {
-                            query: query.clone(),
-                            past_key: past_key.clone(),
-                        },
-                    )?;
-                    position.intersect(op, keep)?
-                }
-                None => position,
-            };
-            (Some(position.into_value()), None, 0)
+            // Position order alone need not follow append order. The optional
+            // local window also imposed append causality on the original mask.
+            (
+                Some(position.into_value()),
+                window.map(SlidingWindowMask::left_extent),
+                i64::from(window.is_some()),
+            )
         }
         CausalAttentionMask::PrefixWindow {
             mask,
@@ -2595,23 +2547,7 @@ impl CausalBlock {
                                 &val,
                                 &[0, 0, heads as i64, self.width as i64],
                             )?;
-                            let sq = op.mul(&reshaped, &reshaped)?;
-                            let mean_sq = op.onnx(
-                                "ReduceMean",
-                                &[Input::Value(&sq), Input::Ints(&[-1])],
-                                &[("keepdims", Attribute::Int(1))],
-                            )?;
-                            let var_eps = op.onnx(
-                                "Add",
-                                &[Input::Value(&mean_sq), Input::F32(eps)],
-                                &[],
-                            )?;
-                            let denom = op.unary("Sqrt", &var_eps)?;
-                            let normed = op.onnx(
-                                "Div",
-                                &[Input::Value(&reshaped), Input::Value(&denom)],
-                                &[],
-                            )?;
+                            let normed = nn::unit_rms_norm(op, &reshaped, eps)?;
                             op.reshape_to(&normed, &[0, 0, -1])
                         };
                     let q = rms_per_head(op, query, self.query_heads)?;
@@ -2631,8 +2567,7 @@ impl CausalBlock {
                         &[],
                     )?;
                     let bucket = op.unary("Floor", &bucket)?;
-                    let bucket_p1 = op.onnx("Add", &[Input::Value(&bucket), Input::F32(1.)], &[])?;
-                    let log_term = op.unary("Log", &bucket_p1)?;
+                    let log_term = op.unary("Log1p", &bucket)?;
                     let scaled = op.onnx(
                         "Mul",
                         &[Input::Value(&log_term), Input::F32(tuning.scale)],
@@ -2672,15 +2607,9 @@ impl CausalBlock {
                         sinks: self.sinks.as_ref(),
                         mask: match &self.mask {
                             ResolvedCausalMask::AppendOrder { window } => {
-                                if let Some(mask) = input.attention_mask.as_ref() {
-                                    CausalAttentionMask::AppendOrderMasked {
-                                        mask,
-                                        window: window.as_ref(),
-                                    }
-                                } else {
-                                    CausalAttentionMask::AppendOrder {
-                                        window: window.as_ref(),
-                                    }
+                                CausalAttentionMask::AppendOrder {
+                                    mask: input.attention_mask.as_ref(),
+                                    window: window.as_ref(),
                                 }
                             }
                             ResolvedCausalMask::PositionOrder { window, mask } => {

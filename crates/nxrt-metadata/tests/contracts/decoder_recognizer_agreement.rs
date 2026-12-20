@@ -73,6 +73,48 @@ const MATRIX: &[Row] = &[
         false,
         None,
     ),
+    // The weight-free fixture splits token input and logits across graphs.
+    // It carries only recurrence, with no self-attention cache on the prelude.
+    row(
+        "crates/nxrt-engine/tests/fixtures/ace-music/codes.yaml",
+        6,
+        Composite,
+        None,
+        false,
+        None,
+    ),
+    row(
+        "crates/nxrt-engine/tests/fixtures/ace-music/continue_codes.yaml",
+        8,
+        Composite,
+        None,
+        false,
+        None,
+    ),
+    row(
+        "crates/nxrt-engine/tests/fixtures/ace-music/inference_metadata.yaml",
+        23,
+        Composite,
+        None,
+        false,
+        None,
+    ),
+    row(
+        "crates/nxrt-engine/tests/fixtures/ace-music/render.yaml",
+        14,
+        Composite,
+        None,
+        false,
+        None,
+    ),
+    row(
+        "crates/nxrt-engine/tests/fixtures/ace-music/stream.yaml",
+        18,
+        Composite,
+        None,
+        false,
+        None,
+    ),
     row(
         "crates/nxrt-engine/tests/fixtures/dflash-session-version/inference_metadata.yaml",
         2,

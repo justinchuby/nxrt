@@ -620,7 +620,7 @@ fn qwen4exp_logits_indices_select_before_projection_without_trimming_hidden() {
 }
 
 #[test]
-fn qwen4exp_task_refuses_unbound_media_and_changed_state_precision_then_healthy_build() {
+fn qwen4exp_task_refuses_unbound_media_and_invalid_kv_precision_then_healthy_build() {
     let bytes = SyntheticQwen4Fixture::new().single_file();
     let index = gguf_index(&bytes, bytes.len() as u64).unwrap();
     let mut options = options();
@@ -628,11 +628,19 @@ fn qwen4exp_task_refuses_unbound_media_and_changed_state_precision_then_healthy_
     let error = gguf::inspect_headers(&index, options, None).err().unwrap();
     assert!(error.to_string().contains("lexical IDs"), "{error}");
     options.sequence_source = SequenceInputKind::TokenIds;
-    options.cache_dtype = DataType::Float16;
-    assert!(gguf::inspect_headers(&index, options, None).is_ok());
-    options.cache_dtype = DataType::Float8E4M3FN;
-    let error = gguf::inspect_headers(&index, options, None).err().unwrap();
-    assert!(error.to_string().contains("fixed-capacity"), "{error}");
+    for dtype in [
+        DataType::Float16,
+        DataType::BFloat16,
+        DataType::Float8E4M3FN,
+    ] {
+        options.cache_dtype = dtype;
+        gguf::inspect_headers(&index, options, None).unwrap();
+    }
+    options.cache_dtype = DataType::Int8;
+    let error = gguf::inspect_headers(&index, options, None)
+        .err()
+        .expect("Int8 is not a supported KV type");
+    assert!(error.to_string().contains("K/V storage"), "{error}");
     options.cache_dtype = DataType::Float32;
     assert!(gguf::inspect_headers(&index, options, None).is_ok());
 }

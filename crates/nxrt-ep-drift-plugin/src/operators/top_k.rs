@@ -24,6 +24,18 @@ pub(super) struct TopK {
 }
 
 impl TopK {
+    pub(crate) fn last_axis(&self) -> bool {
+        self.axis + 1 == self.rank
+    }
+
+    fn direct_indices(&self, dtype: DataType, expected: &[usize], subgroups: bool) -> bool {
+        cfg!(target_endian = "little")
+            && dtype == DataType::Float32
+            && self.last_axis()
+            && nxrt_ir::checked_numel(expected).is_some_and(|n| n <= ((i32::MAX - 3) / 2) as usize)
+            && subgroups
+    }
+
     pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<Self> {
         if node.op_type != "TopK"
             || !node.is_default_domain()
@@ -135,7 +147,8 @@ impl TopK {
         }
         .ok_or_else(invalid)?;
         let [b, h, w, channels] = input.shape();
-        if self.axis + 1 != shape.len()
+        if !self.last_axis()
+            || shape.len() != self.rank
             || !(1..=channels as usize).contains(&requested)
             || requested > i32::MAX as usize / 2
         {
@@ -366,12 +379,67 @@ impl TopK {
     }
 }
 
-type CompiledTopK = ((usize, i32, [i32; 4]), DeviceGraph);
+enum TopKProgram {
+    NativeIndices(DeviceGraph),
+    NarrowIndices(DeviceGraph),
+}
+
+type CompiledTopK = ((usize, i32, [i32; 4]), TopKProgram);
 
 struct TopKKernel {
     backend: Arc<Backend>,
     spec: TopK,
     graph: Mutex<Option<CompiledTopK>>,
+}
+
+impl TopKKernel {
+    fn compile_program(
+        &self,
+        shape: &[usize],
+        dims: [i32; 4],
+        dtype: DataType,
+        k: usize,
+        expected: &[usize],
+    ) -> Result<TopKProgram> {
+        use crate::drift::builder::{Scalar, Tensor};
+        let api = &self.backend.builder_api;
+        let graph = |handle| DeviceGraph {
+            handle,
+            backend: Arc::clone(&self.backend),
+        };
+        // Dynamic K is concrete here. Use the graph lowering for last-axis
+        // FP32 so subgroup selection and split reductions serve standalone
+        // sampling too. Each INT64 index occupies two little-endian words.
+        if self
+            .spec
+            .direct_indices(dtype, expected, api.supports_subgroup())
+        {
+            let device = crate::drift::Device::open_device(api.primitive().clone(), 0)?;
+            let mut builder = device.builder()?;
+            let input = builder.input(Tensor::new(dims, Scalar::F32)?)?;
+            let (values, indices) = self.spec.emit_graph(
+                &mut builder,
+                &input,
+                shape,
+                Some(k as i64),
+                expected,
+                None,
+                true,
+            )?;
+            return Ok(TopKProgram::NativeIndices(graph(
+                builder.compile_host(&[values, indices])?,
+            )));
+        }
+        let handle = compile(
+            api,
+            dims,
+            4 - self.spec.rank + self.spec.axis,
+            k as i32,
+            self.spec.largest,
+            dtype,
+        )?;
+        Ok(TopKProgram::NarrowIndices(graph(handle)))
+    }
 }
 
 impl Kernel for TopKKernel {
@@ -444,27 +512,19 @@ impl Kernel for TopKKernel {
         let graph = match compiled.as_ref() {
             Some((cached, graph)) if *cached == key => graph,
             _ => {
-                let handle = compile(
-                    &self.backend.builder_api,
-                    dims,
-                    4 - self.spec.rank + self.spec.axis,
-                    k as i32,
-                    self.spec.largest,
-                    input.dtype,
-                )?;
-                &compiled
-                    .insert((
-                        key,
-                        DeviceGraph {
-                            handle,
-                            backend: Arc::clone(&self.backend),
-                        },
-                    ))
-                    .1
+                let program = self.compile_program(input.shape, dims, input.dtype, k, &shape)?;
+                &compiled.insert((key, program)).1
             }
         };
 
-        let mut wire_indices = vec![0i32; shape.iter().product()];
+        let mut staged = Vec::new();
+        let (graph, index_output) = match graph {
+            TopKProgram::NativeIndices(graph) => (graph, index_ptr.cast::<std::ffi::c_void>()),
+            TopKProgram::NarrowIndices(graph) => {
+                staged.resize(shape.iter().product(), 0i32);
+                (graph, staged.as_mut_ptr().cast())
+            }
+        };
         let mut error = [0; 1024];
         // SAFETY: validation established the live, disjoint dense ports and lengths.
         // Word staging pads the final odd FP16/BF16 element without changing its bits.
@@ -475,11 +535,10 @@ impl Kernel for TopKKernel {
                 values.data_ptr_mut::<u8>(),
                 values.byte_size(),
                 |src, dst| {
-                    let status = graph.handle.run(
-                        &[src.cast()],
-                        &[dst.cast(), wire_indices.as_mut_ptr().cast()],
-                        &mut error,
-                    );
+                    let status =
+                        graph
+                            .handle
+                            .run(&[src.cast()], &[dst.cast(), index_output], &mut error);
                     if status == 0 {
                         Ok(())
                     } else {
@@ -487,9 +546,11 @@ impl Kernel for TopKKernel {
                     }
                 },
             )?;
-            let indices = std::slice::from_raw_parts_mut(index_ptr, wire_indices.len());
-            for (slot, index) in indices.iter_mut().zip(wire_indices) {
-                *slot = i64::from(index);
+            if !staged.is_empty() {
+                let indices = std::slice::from_raw_parts_mut(index_ptr, staged.len());
+                for (slot, index) in indices.iter_mut().zip(staged) {
+                    *slot = i64::from(index);
+                }
             }
         }
         Ok(())
@@ -1765,5 +1826,28 @@ MAIN_FUNCTION($0) {{
             Some([32, rows as u32, 1]),
             Some([32, 1, 1]),
         )
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+
+    #[test]
+    fn direct_indices_require_supported_layout_and_addressable_pairs() {
+        let mut op = TopK {
+            axis: 1,
+            rank: 2,
+            k: KSource::Input,
+            largest: true,
+        };
+        let eligible = |shape: &[usize]| op.direct_indices(DataType::Float32, shape, true);
+        assert_eq!(eligible(&[3, 100]), cfg!(target_endian = "little"));
+        assert!(!eligible(&[1, i32::MAX as usize / 2]));
+        assert!(!eligible(&[usize::MAX, 2]));
+        assert!(!op.direct_indices(DataType::Float32, &[1, 7], false));
+        assert!(!op.direct_indices(DataType::Float16, &[1, 7], true));
+        op.axis = 0;
+        assert!(!op.direct_indices(DataType::Float32, &[1, 7], true));
     }
 }

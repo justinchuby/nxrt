@@ -13,6 +13,13 @@ use nxrt_ir::{
 use crate::{OptimizationPass, PassContext, Result};
 use nxrt_ir::packed_arithmetic::ActivationArithmetic;
 
+/// Cheap anchor check shared by partition selection and both packed passes.
+/// Actual fusion still requires a closed match and provider acceptance.
+pub fn is_projection_candidate(graph: &Graph, node: &Node) -> bool {
+    (node.is_default_domain() && node.op_type == "MatMul")
+        || packed_matmul::is_transposed_gemm(graph, node)
+}
+
 pub struct PackedMatMulFusion {
     accepts: fn(&Node) -> bool,
 }
@@ -36,9 +43,7 @@ impl OptimizationPass for PackedMatMulFusion {
             .collect();
         let mut proposals = Vec::new();
         for source in graph.nodes().values() {
-            if !((source.is_default_domain() && source.op_type == "MatMul")
-                || packed_matmul::is_transposed_gemm(graph, source))
-            {
+            if !is_projection_candidate(graph, source) {
                 continue;
             }
             let Some((mut removed, replacement)) = projection(graph, source, &captured) else {
@@ -65,11 +70,7 @@ impl OptimizationPass for PackedMatMulFusion {
         let anchors: Vec<NodeId> = graph
             .nodes()
             .iter()
-            .filter_map(|(id, node)| {
-                (node.is_default_domain() && node.op_type == "MatMul"
-                    || packed_matmul::is_transposed_gemm(graph, node))
-                .then_some(id)
-            })
+            .filter_map(|(id, node)| is_projection_candidate(graph, node).then_some(id))
             .collect();
         for id in anchors {
             let source = graph.node(id);
@@ -474,36 +475,39 @@ fn extend_swiglu(
             let [Some(activated)] = swish.outputs() else {
                 continue;
             };
-            if !swish.is_default_domain()
-                || swish.op_type != "Swish"
-                || swish.inputs() != [Some(*gate_value)]
-                || graph.effective_opset(swish).is_none_or(|opset| opset < 24)
-                || !swish.overload.is_empty()
-                || swish.has_runtime_artifact()
-                || !swish.attributes.iter().all(|(name, attr)| {
-                    name == "alpha" && matches!(attr, Attribute::Float(value) if *value == 1.0)
-                })
-            {
+            let native = nxrt_ir::standard_math::is_unit_swiglu(graph, swish);
+            if native {
+                if swish.inputs()[0] != Some(*gate_value) {
+                    continue;
+                }
+            } else if !is_unit_swish(graph, swish) || swish.inputs() != [Some(*gate_value)] {
                 continue;
             }
-            for mul in graph
-                .consumers(*activated)
-                .into_iter()
-                .map(|id| graph.node(id))
-            {
+            let products = if native {
+                vec![swish.id()]
+            } else {
+                graph.consumers(*activated)
+            };
+            for id in products {
+                let mul = graph.node(id);
                 let ([Some(left), Some(right)], [Some(product)]) = (mul.inputs(), mul.outputs())
                 else {
                     continue;
                 };
-                if !mul.is_default_domain()
-                    || mul.op_type != "Mul"
-                    || !mul.overload.is_empty()
-                    || !mul.attributes.is_empty()
-                    || mul.has_runtime_artifact()
+                if !native
+                    && (!mul.is_default_domain()
+                        || mul.op_type != "Mul"
+                        || !mul.overload.is_empty()
+                        || !mul.attributes.is_empty()
+                        || mul.has_runtime_artifact())
                 {
                     continue;
                 }
-                let other = if left == activated { right } else { left };
+                let other = if native || left == activated {
+                    right
+                } else {
+                    left
+                };
                 let Some(up) = siblings.iter().position(|(_, _, value, n, _)| {
                     value == other
                         && n == width
@@ -696,9 +700,7 @@ impl ParallelPackedMatMulFusion {
                     packed_matmul::OP | packed_matmul::HALF_OP
                 ) {
                 Some((Vec::new(), source.clone()))
-            } else if source.is_default_domain() && source.op_type == "MatMul"
-                || packed_matmul::is_transposed_gemm(graph, source)
-            {
+            } else if is_projection_candidate(graph, source) {
                 projection(graph, source, &captured)
             } else {
                 continue;
@@ -727,10 +729,28 @@ impl ParallelPackedMatMulFusion {
                 };
                 (members, packed.inputs().to_vec(), width, depth, dtype)
             } else {
-                let Some(matched) = crate::transpose_matmul::recognize(graph, source) else {
-                    continue;
-                };
-                let (activation, weight) = (matched.left, matched.right);
+                // Dense siblings can store [N,K] directly. Only the MatMul
+                // encoding has a separate transpose to remove.
+                let (activation, weight, transpose) =
+                    if packed_matmul::is_transposed_gemm(graph, source) {
+                        let ([Some(a), Some(b)], [Some(y)]) = (source.inputs(), source.outputs())
+                        else {
+                            continue;
+                        };
+                        if graph.value(*a).tensor_shape().is_none_or(|s| s.len() < 2)
+                            || [*a, *b, *y]
+                                .into_iter()
+                                .any(|id| graph.value(id).dtype() != DataType::Float32)
+                        {
+                            continue;
+                        }
+                        (*a, *b, None)
+                    } else if let Some(matched) = crate::transpose_matmul::recognize(graph, source)
+                    {
+                        (matched.left, matched.right, Some(matched.transpose))
+                    } else {
+                        continue;
+                    };
                 let Some([Dim::Static(width), Dim::Static(depth)]) =
                     graph.value(weight).tensor_shape().map(Vec::as_slice)
                 else {
@@ -745,7 +765,7 @@ impl ParallelPackedMatMulFusion {
                     continue;
                 }
                 (
-                    vec![matched.transpose],
+                    transpose.into_iter().collect(),
                     vec![Some(activation), Some(weight)],
                     *width,
                     *depth,
@@ -867,10 +887,11 @@ impl ParallelPackedMatMulFusion {
             .iter()
             .flat_map(|proposal| proposal.source_nodes.iter().copied())
             .collect();
-        for node in graph.nodes().values().filter(|node| {
-            node.is_default_domain() && node.op_type == "MatMul"
-                || packed_matmul::is_transposed_gemm(graph, node)
-        }) {
+        for node in graph
+            .nodes()
+            .values()
+            .filter(|node| is_projection_candidate(graph, node))
+        {
             if taken.contains(&node.id()) {
                 continue;
             }
@@ -1091,6 +1112,36 @@ mod tests {
         assert_eq!(metadata.output_widths().collect::<Vec<_>>(), [2, 3]);
 
         graph.add_output(transposed);
+        assert!(pass.closed_replacements(&graph).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parallel_dense_gemm_requires_unscaled_transposed_fp32_weights() {
+        let mut graph = projection(None, false);
+        let activation = graph.inputs()[0];
+        let dense = graph.create_value(DataType::Float32, nxrt_ir::static_shape([3, 32]));
+        graph.add_input(dense);
+        let y = graph.create_value(DataType::Float32, nxrt_ir::static_shape([1, 3]));
+        graph.add_output(y);
+        let mut gemm = Node::new(
+            NodeId(0),
+            "Gemm",
+            vec![Some(activation), Some(dense)],
+            vec![y],
+        );
+        gemm.attributes.insert("transB".into(), Attribute::Int(1));
+        graph.insert_node(gemm);
+        let pass = ParallelPackedMatMulFusion::selecting(|_| true);
+        let proposals = pass.closed_replacements(&graph).unwrap();
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].source_nodes.len(), 4);
+        assert_eq!(proposals[0].replacement.inputs()[2], Some(dense));
+        let id = graph.value(y).producer().unwrap();
+        let mut scaled = graph.node(id).clone();
+        scaled
+            .attributes
+            .insert("alpha".into(), Attribute::Float(0.5));
+        graph.replace_node(id, scaled);
         assert!(pass.closed_replacements(&graph).unwrap().is_empty());
     }
 

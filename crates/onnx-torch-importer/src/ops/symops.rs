@@ -169,13 +169,9 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<nxrt_ir::ValueId
             let a = ctx.scalar_or_tensor_arg("a", 0)?;
             let b = ctx.scalar_or_tensor_arg("b", 1)?;
             let (a, b, out_dt) = ctx.promote_pair_values(&a, &b, PromotionKind::Default)?;
-            let fmod = i64::from(out_dt.is_float());
-            Ok(ctx.builder.emit1(
-                "Mod",
-                vec![Some(a), Some(b)],
-                out_dt,
-                vec![("fmod", nxrt_ir::Attribute::Int(fmod))],
-            ))
+            Ok(ctx
+                .builder
+                .emit1("Mod", vec![Some(a), Some(b)], out_dt, vec![]))
         }
         "operator.pow" | "_operator.pow" => {
             let a = ctx.scalar_or_tensor_arg("a", 0)?;

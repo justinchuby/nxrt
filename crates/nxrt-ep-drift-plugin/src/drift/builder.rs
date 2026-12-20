@@ -33,6 +33,8 @@ pub(crate) enum Scalar {
 pub(crate) struct Tensor {
     raw: ffi::NxrtDriftTensorDesc,
     pub(super) bytes: usize,
+    // A hint to attempt a certified import. The backend checks actual strides.
+    pub(super) matrix_import_candidate: bool,
     scalar: Scalar,
 }
 
@@ -61,6 +63,7 @@ impl Tensor {
                 scalar: raw_scalar,
             },
             bytes,
+            matrix_import_candidate: false,
             scalar,
         })
     }
@@ -154,6 +157,10 @@ pub(crate) struct Builder {
 impl Builder {
     pub(crate) fn supports_shader(&self) -> bool {
         self.device.table().shader.is_some()
+    }
+
+    pub(crate) fn max_workgroup_bytes(&self) -> Result<u32> {
+        Ok(self.device.info()?.max_workgroup_bytes)
     }
 
     pub(crate) fn supports_x_workgroup(&self, threads: u32) -> Result<bool> {
@@ -277,7 +284,24 @@ MAIN_FUNCTION($0) {{
     }
 
     pub(crate) fn input(&mut self, tensor: Tensor) -> Result<Value> {
-        let input = entry(self.device.table().input, "input")?;
+        self.declare_input(tensor, self.device.table().input)
+    }
+
+    pub(super) fn matrix_input(&mut self, mut tensor: Tensor) -> Result<Value> {
+        let Some(input) = self.device.0.api.matrix_input else {
+            return self.input(tensor);
+        };
+        tensor.matrix_import_candidate = matches!(tensor.scalar, Scalar::F32)
+            && matches!(tensor.shape(), [1, 1, rows, c] if rows > 1 && c % 4 == 0);
+        self.declare_input(tensor, Some(input))
+    }
+
+    fn declare_input(
+        &mut self,
+        tensor: Tensor,
+        input: Option<super::DeclareInput>,
+    ) -> Result<Value> {
+        let input = entry(input, "input")?;
         let mut id = 0;
         self.mutate("declare graph input", |handle, error| {
             // SAFETY: the builder is live and the input descriptor and result remain valid.

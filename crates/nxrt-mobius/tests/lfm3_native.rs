@@ -595,6 +595,15 @@ fn rejects_inconsistent_lfm3_roles_and_noncausal_profiles() {
     let fixture = Fixture::new(false);
     let bytes = fixture.bytes();
     let index = gguf_index(&bytes, bytes.len() as u64).unwrap();
+    gguf::inspect_headers(
+        &index,
+        BuildOptions {
+            cache_dtype: DataType::Float8E4M3FN,
+            ..options()
+        },
+        None,
+    )
+    .unwrap();
     for cache_dtype in [DataType::Int8, DataType::Float64] {
         let error = gguf::inspect_headers(
             &index,
@@ -607,7 +616,10 @@ fn rejects_inconsistent_lfm3_roles_and_noncausal_profiles() {
         .err()
         .unwrap()
         .to_string();
-        assert!(error.contains("select Float32, Float16 or BFloat16 attention KV storage"));
+        assert!(
+            error.contains("attention KV storage") && error.contains("Float8E4M3FN"),
+            "{error}"
+        );
         assert!(error.contains("short-convolution history remains Float32"));
     }
 }

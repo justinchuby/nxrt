@@ -120,6 +120,10 @@ pub mod topk;
 pub mod trig;
 pub mod weight_layout;
 
+/// Standard ONNX opset for graphs authored by NXRT. Imported ONNX models
+/// retain their declared revisions until semantic conversion succeeds.
+pub const TARGET_ONNX_OPSET: u64 = 29;
+
 /// Descriptor for the same vendored schema that defines [`onnx`].
 pub const ONNX_FILE_DESCRIPTOR_SET: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/onnx_descriptor.bin"));

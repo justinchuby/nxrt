@@ -1,6 +1,6 @@
 //! Lowering for `torch.ops.prims.*` operators (ported from `torch-onnx/_torchlib/ops/prims.py`).
 
-use nxrt_ir::{Attribute, DataType, ValueId};
+use nxrt_ir::{DataType, ValueId};
 
 use super::{DispatchOutcome, LoweringCtx};
 use crate::builder::ShapeElement;
@@ -121,14 +121,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<ValueId> {
         "prims.remainder.default" => {
             let a = ctx.tensor_arg("a", 0)?;
             let b = ctx.tensor_arg("b", 1)?;
-            let dt = ctx.builder.dtype(a);
-            let fmod = i64::from(dt.is_float());
-            Ok(ctx.builder.emit1(
-                "Mod",
-                vec![Some(a), Some(b)],
-                dt,
-                vec![("fmod", Attribute::Int(fmod))],
-            ))
+            ctx.builder.remainder(a, b)
         }
         "prims.where.default" => {
             let pred = ctx.tensor_arg("pred", 0)?;

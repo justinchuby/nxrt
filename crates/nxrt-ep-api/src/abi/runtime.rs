@@ -841,6 +841,7 @@ impl PluginCompiledKernel {
             }
         }
         context.resources = execution.resources();
+        context.output_provider = execution.output_provider;
         context.native_code = Some(&self.shared.runtime.lib);
         context.prepare_scratch(
             self.shared.host_provider.as_ref(),

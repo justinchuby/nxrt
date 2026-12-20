@@ -1,14 +1,17 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use nxrt_ep_api::{
+    EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView,
+    device_recording::{DeviceRecording, DeviceRecordingKernel},
+};
 use nxrt_ir::{
-    DataType, DeviceId, Node, Shape, TensorLayout, checked_numel,
+    DataType, DeviceId, Graph, Node, Shape, TensorLayout, checked_numel,
     dequantize_packed::Format,
     gguf_functions::{self, VerifiedGgufOp},
 };
 
-use crate::hip::{HipKernel, overlaps, ptr_arg};
+use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
 
 const TILE_LANES: u32 = 32;
 const THREADS: u32 = 256;
@@ -20,6 +23,14 @@ const Q5_TILED_MIN_WIDTH: usize = 4096;
 const Q5_TILED_MIN_DEPTH: usize = 512;
 const Q6_TILED_WIDTH: std::ops::RangeInclusive<usize> = 768..=1024;
 const Q6_TILED_MIN_DEPTH: usize = 4096;
+
+pub(crate) const Q5_SOURCE: &str = concat!(
+    "#define NXRT_PACKED_Q5_0\n",
+    include_str!("packed_block32.hip"),
+    include_str!("packed_k_block.hip"),
+    include_str!("packed_projection.hip"),
+    "\0"
+);
 
 pub(crate) const Q5_FOUR_ROWS_SOURCE: &str = concat!(
     include_str!("packed_block32.hip"),
@@ -198,6 +209,57 @@ pub(crate) struct Projection {
     module: Arc<HipKernel>,
     four_rows: Option<Arc<HipKernel>>,
     device: DeviceId,
+    graph_api: Option<GraphApi>,
+}
+
+fn unavailable(reason: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("AMD retained Q5_0 packed projection: {reason}"))
+}
+
+pub(crate) fn replay_family(node: &Node) -> bool {
+    matches!(gguf_functions::parse_verified(node), Some(VerifiedGgufOp::PackedMulMat(spec))
+        if spec.format == Format::Q5_0)
+}
+
+pub(crate) fn replay_geometry(graph: &Graph, node: &Node, opset: u64) -> Result<Geometry> {
+    if !replay_family(node) {
+        return Err(unavailable("use the original verified Q5_0 MulMat call"));
+    }
+    let geometry = Geometry::from_spec(node, opset, gguf_functions::parse_verified(node))?;
+    let ([Some(x), Some(weight)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+        return Err(unavailable("bind activation, immutable weight and output"));
+    };
+    if node.has_runtime_artifact()
+        || graph.value(*x).producer().is_none()
+        || graph.inputs().contains(x)
+        || graph.outputs().contains(x)
+        || graph.outputs().contains(y)
+        || graph.inputs().contains(weight)
+        || graph.value(*weight).producer().is_some()
+    {
+        return Err(unavailable(
+            "bind internal activation and result scratch with immutable Compile-owned packed weight",
+        ));
+    }
+    let [x, weight, y] = [x, weight, y].map(|id| graph.value(*id));
+    geometry.check_inputs(
+        &[x.shape().to_vec(), weight.shape().to_vec()],
+        &[x.dtype(), weight.dtype()],
+        &[x.layout.clone(), weight.layout.clone()],
+    )?;
+    let dense_y = y.layout.strides.is_none()
+        || nxrt_ir::as_static_shape(y.shape()).is_some_and(|shape| y.layout.is_contiguous(&shape));
+    if y.dtype() != DataType::Float32
+        || !dense_y
+        || !matches!(y.shape().split_last(), Some((last, leading))
+            if last.as_static() == Some(geometry.width) && leading == &x.shape()[..x.shape().len() - 1])
+    {
+        return Err(unavailable(format!(
+            "bind a dense FP32 output preserving the activation's leading axes with width {}",
+            geometry.width
+        )));
+    }
+    Ok(geometry)
 }
 
 impl Projection {
@@ -228,12 +290,115 @@ impl Projection {
             module,
             four_rows,
             device,
+            graph_api: None,
         })
+    }
+
+    pub(crate) fn retained(
+        geometry: Geometry,
+        module: Arc<HipKernel>,
+        device: DeviceId,
+    ) -> Result<Self> {
+        if !matches!(geometry.encoding, Encoding::Q5) {
+            return Err(unavailable("record only the original per-row Q5_0 kernel"));
+        }
+        Ok(Self {
+            geometry,
+            graph_api: Some(module.graph_api()?),
+            module,
+            four_rows: None,
+            device,
+        })
+    }
+
+    pub(crate) fn retained_widths(&self) -> Option<(usize, usize)> {
+        (self.graph_api.is_some() && self.module.replay_supported())
+            .then_some((self.geometry.depth, self.geometry.width))
     }
 }
 
 impl Kernel for Projection {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        self.graph_api.is_some()
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if self.graph_api.is_none() {
+            return Ok(None);
+        }
+        let [x, weight] = inputs else {
+            return Err(unavailable("bind activation and weight metadata"));
+        };
+        if !x.present
+            || !weight.present
+            || x.dtype != DataType::Float32
+            || weight.dtype != DataType::Uint8
+        {
+            return Err(unavailable(
+                "bind present FP32 activation and UINT8 packed weight metadata",
+            ));
+        }
+        if self
+            .geometry
+            .validate_geometry(x.shape, weight.shape)?
+            .elements
+            == 0
+        {
+            return Err(unavailable("bind at least one logical activation row"));
+        }
+        let mut shape = x.shape[..x.shape.len() - 1].to_vec();
+        shape.push(self.geometry.width);
+        Ok(Some(vec![shape]))
+    }
+
+    fn device_recording(&self) -> Option<&dyn DeviceRecordingKernel> {
+        self.graph_api.map(|_| self as &dyn DeviceRecordingKernel)
+    }
+
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        if self.graph_api.is_some() {
+            return Err(unavailable(
+                "use retained Native replay; direct execution is disabled",
+            ));
+        }
+        self.execute_bound(inputs, outputs, None)
+    }
+}
+
+impl DeviceRecordingKernel for Projection {
+    fn begin_recording(&self, stream: std::num::NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
+        let api = self
+            .graph_api
+            .ok_or_else(|| unavailable("ordinary projection cannot begin retained recording"))?;
+        InvocationGraph::for_partition(&self.module, api, stream)
+    }
+
+    unsafe fn record(
+        &self,
+        recording: &mut dyn DeviceRecording,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+    ) -> Result<()> {
+        let recording = InvocationGraph::from_recording(recording)?;
+        if self.graph_api.is_none() || !recording.is_retained() {
+            return Err(unavailable(
+                "use a certified retained recording with its compiled immutable weight",
+            ));
+        }
+        self.execute_bound(inputs, outputs, Some(recording))
+    }
+}
+
+impl Projection {
+    fn execute_bound(
+        &self,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+        recording: Option<&mut InvocationGraph>,
+    ) -> Result<()> {
         let ([x, w], [y]) = (inputs, outputs) else {
             return Err(EpError::KernelFailed(
                 "AMD GPU packed projection needs two inputs and one output; bind all tensor ports"
@@ -269,6 +434,9 @@ impl Kernel for Projection {
             )));
         }
         if launch.elements == 0 {
+            if recording.is_some() {
+                return Err(unavailable("bind at least one logical activation row"));
+            }
             return Ok(());
         }
         let mut x_ptr = x.data_ptr::<c_void>();
@@ -278,6 +446,16 @@ impl Kernel for Projection {
             if overlaps(src_ptr.addr(), bytes, y_ptr.addr(), y.byte_size()) {
                 return Err(EpError::KernelFailed(
                     "AMD GPU packed projection output overlaps an input; bind disjoint device storage".into(),
+                ));
+            }
+            if recording.is_some()
+                && (overlaps(x_ptr.addr(), x.byte_size(), w_ptr.addr(), w.byte_size())
+                    || [x_ptr.addr(), y_ptr.addr()]
+                        .into_iter()
+                        .any(|address| !address.is_multiple_of(align_of::<f32>())))
+            {
+                return Err(unavailable(
+                    "bind disjoint activation and packed weight with aligned FP32 activation and output",
                 ));
             }
         }
@@ -294,6 +472,19 @@ impl Kernel for Projection {
             ptr_arg(&mut width),
             ptr_arg(&mut count),
         ];
+        if let Some(recording) = recording {
+            // SAFETY: The retained slot pins these checked operands, compiled
+            // weights and the same stock function through completion.
+            return unsafe {
+                self.module.record_graph_node(
+                    recording,
+                    "retained packed Q5_0 projection",
+                    launch.blocks,
+                    THREADS,
+                    &mut args,
+                )
+            };
+        }
         let (kernel, blocks) = self
             .four_rows
             .as_ref()
@@ -309,6 +500,46 @@ impl Kernel for Projection {
 mod tests {
     use super::*;
 
+    #[test]
+    fn retained_q5_requires_verified_projection_and_exact_dense_geometry() {
+        use nxrt_ir::{Dim, NodeId};
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        graph.set_opset_import(gguf_functions::DOMAIN, 1);
+        let seq = Dim::Symbolic(graph.intern_symbol("seq"));
+        let activation = vec![1.into(), seq, 32.into()];
+        let host = graph.create_value(DataType::Float32, activation.clone());
+        let x = graph.create_value(DataType::Float32, activation);
+        let w = graph.create_value(DataType::Uint8, vec![(64 * 22).into()]);
+        let y = graph.create_value(DataType::Float32, vec![1.into(), seq, 64.into()]);
+        graph.set_inputs(vec![host]);
+        graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(host)], vec![x]));
+        let fun = gguf_functions::packed_mul_mat(Format::Q5_0, 64, 32).unwrap();
+        let mut call = Node::new(NodeId(0), &fun.name, vec![Some(x), Some(w)], vec![y]);
+        call.set_domain(&fun.domain);
+        call.overload = fun.overload.clone();
+        let id = graph.insert_node(call);
+        assert!(replay_geometry(&graph, graph.node(id), 1).is_err());
+        let tag = gguf_functions::verify_tag(&fun).and_then(std::num::NonZeroU8::new);
+        graph.node_mut(id).set_verified_function_specialization(tag);
+        let geometry = replay_geometry(&graph, graph.node(id), 1).unwrap();
+        assert_eq!((geometry.depth, geometry.width), (32, 64));
+        let mut mutable_weight = graph.clone();
+        mutable_weight.add_input(w);
+        assert!(replay_geometry(&mutable_weight, mutable_weight.node(id), 1).is_err());
+        let mut invalid_span = graph.clone();
+        invalid_span.value_mut(w).set_dim(0, (64 * 22 - 1).into());
+        assert!(replay_geometry(&invalid_span, invalid_span.node(id), 1).is_err());
+        for visible in [x, y] {
+            let mut escapes = graph.clone();
+            escapes.set_outputs(vec![visible]);
+            assert!(replay_geometry(&escapes, escapes.node(id), 1).is_err());
+        }
+        let unknown = graph.intern_symbol("unproved_width");
+        graph.value_mut(y).set_dim(2, Dim::Symbolic(unknown));
+        assert!(replay_geometry(&graph, graph.node(id), 1).is_err());
+    }
+
     fn packed_geometry(format: Format, width: usize, depth: usize) -> Geometry {
         let (block_width, block_bytes) = format.block();
         Geometry {
@@ -320,6 +551,16 @@ mod tests {
     }
 
     #[test]
+    fn per_row_projection_keeps_partial_final_block() {
+        let geometry = packed_geometry(Format::Q5_0, 65, 96);
+        let launch = geometry
+            .validate_geometry(&[3, 96], &[geometry.packed_bytes])
+            .unwrap();
+        assert_eq!((launch.elements, launch.blocks), (195, 25));
+        assert!(launch.four_row_blocks.is_none());
+    }
+
+    #[test]
     fn four_row_grid_requires_large_q5_weights_and_complete_row_tiles() {
         let geometry = packed_geometry(Format::Q5_0, 4097, 512);
         for rows in [0, 1, 508, 511, 513, 515] {
@@ -328,6 +569,7 @@ mod tests {
                 .unwrap();
             assert!(launch.four_row_blocks.is_none(), "rows={rows}");
         }
+
         for activation in [vec![2, 256, 512], vec![516, 512]] {
             let launch = geometry
                 .validate_geometry(&activation, &[geometry.packed_bytes])

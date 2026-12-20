@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nxrt-ep-drift"
+version = "0.1.0.dev9"
+description = "Native nxrt ML Drift plugin with a platform-specific GPU backend"
+requires-python = ">=3.10"
+readme = "README.md"
+license = "MIT"
+
+[project.optional-dependencies]
+onnxruntime = ["onnxruntime>=1.32,<2"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

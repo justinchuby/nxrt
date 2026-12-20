@@ -242,6 +242,16 @@ fn build_and_run_prefill_decode(
         )
         .unwrap_or_else(|e| panic!("build {expected_arch} failed: {e}"));
 
+    if expected_arch == "apertus" {
+        let ops = built.graph.nodes();
+        assert!(ops.values().any(|node| node.op_type == "Expm1"));
+        assert!(!ops.values().any(|node| node.op_type == "Exp"));
+    }
+    if expected_arch == "llama4" {
+        let ops = built.graph.nodes();
+        assert!(ops.values().any(|node| node.op_type == "Log1p"));
+        assert!(!ops.values().any(|node| node.op_type == "Log"));
+    }
     assert_graph_hygiene(&built.graph, expected_name, expected_arch);
 
     let mut session = InferenceSession::builder()
@@ -4121,6 +4131,21 @@ fn gemma4_kv_shared_layers_run_only_the_output_row_suffix() {
                     gguf::HybridExportExtras::default(),
                 )
                 .unwrap();
+            let nodes = built.graph.nodes();
+            assert!(!nodes.values().any(|n| n.op_type == "ReduceMean"));
+            assert!(nodes.values().any(|n| n.op_type == "RMSNormalization"
+                && matches!(n.inputs()[1].and_then(|id| built.graph.initializer(id)),
+                  Some(nxrt_ir::WeightRef::Inline(scale)) if scale.dims.is_empty() && scale.data.as_ref() == 1f32.to_le_bytes())));
+            if indices.is_some() {
+                assert!(
+                    built
+                        .graph
+                        .nodes()
+                        .values()
+                        .any(|node| node.op_type == "CumSum"
+                            && node.attr("exclusive").and_then(|v| v.as_int()) == Some(1))
+                );
+            }
             InferenceSession::builder()
                 .model_graph_with_keyed_weights(
                     built.graph,

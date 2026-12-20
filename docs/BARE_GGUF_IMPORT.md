@@ -246,16 +246,20 @@ Existing ONNX packages declare their own port types. The component flags
 apply to GGUF import. Speculative GGUF sidecars currently require matching
 K/V types and the windowed image worker requires Float32 for both.
 
-Native packed projections default to Float32 activation arithmetic.
-Set `NXRT_PACKED_ACTIVATION_ARITHMETIC=q8_k,q8_0` before starting the
-process to opt into integer activation dots: Q8_K for supported K-quant
-weights (including Q2_K on CPU, but not on CUDA), then Q8_0 for supported
-Q4_0/Q5_0/Q8_0 weights. Each projection selects the first choice its execution
-provider implements; other weight formats retain Float32 arithmetic. See the
+Native packed projections default to integer activation dots, like llama.cpp:
+Q8_K for supported K-quant weights (including Q2_K on CPU, but not on CUDA),
+then Q8_0 for supported Q4_0/Q5_0/Q8_0 weights. Each projection selects the
+first choice its execution provider implements; other weight formats retain
+Float32 arithmetic. See the
 [provider capability table](quantization/PACKED_ACTIVATION_ARITHMETIC.md).
-Invalid or duplicate choices fail admission. This policy is independent of
-`--gguf-kv-storage f16`; both choices can change generated output and must be
-included in correctness and performance comparisons.
+The import records the choice in the graph's
+`pkg.nxrt.packed_activation_arithmetic` model metadata, where execution
+providers read it. Select it with `GgufImportPolicy::packed_activation_arithmetic`
+or `--gguf-activation-arithmetic` (`float32`, `q8_k`, `q8_0`, or an ordered
+list such as `q8_k,q8_0`). Invalid or duplicate choices fail admission. This
+policy is independent of `--gguf-kv-storage f16`; both choices can change
+generated output and must be included in correctness and performance
+comparisons.
 
 ## Tiered RAM+SSD prefix KV caching
 

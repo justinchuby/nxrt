@@ -372,13 +372,6 @@
       "retirement": "Remove after bit parity and the latency crossover are verified across admitted widths and CUDA GPU tiers."
     },
     {
-      "name": "NXRT_PACKED_ACTIVATION_ARITHMETIC",
-      "owner": "nxrt-optimizer",
-      "scope": "runtime",
-      "purpose": "Select integer activation arithmetic (q8_k, q8_0, or an ordered list) for packed GGUF projections on every EP that implements it; unimplemented formats stay float32 and malformed values fail graph optimization.",
-      "default": "Unset or float32; keep float32 activations."
-    },
-    {
       "name": "NXRT_PLUGIN_PARTIAL_GPU_CLAIM",
       "owner": "nxrt-ep-plugin",
       "scope": "runtime",

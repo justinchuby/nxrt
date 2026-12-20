@@ -1,0 +1,9 @@
+{
+  "max_input_tokens": 512,
+  "max_output_units": 1280,
+  "segments": [
+    {
+      "field": "input"
+    }
+  ]
+}

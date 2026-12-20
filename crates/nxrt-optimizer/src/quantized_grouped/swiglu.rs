@@ -61,24 +61,29 @@ fn recognize(
     activated: ValueId,
     other: ValueId,
 ) -> Option<ClosedReplacement> {
-    let swish = producer(graph, activated)?;
-    let [Some(gate_value)] = swish.inputs() else {
-        return None;
+    let (gate_value, activation_id) = if root.op_type == "SwiGLU" {
+        (activated, None)
+    } else {
+        let swish = producer(graph, activated)?;
+        let [Some(gate_value)] = swish.inputs() else {
+            return None;
+        };
+        if !swish.is_default_domain()
+            || swish.op_type != "Swish"
+            || graph
+                .effective_opset(swish)
+                .is_none_or(|version| version < 24)
+            || !swish.overload.is_empty()
+            || swish.outputs() != [Some(activated)]
+            || !(swish.attributes.is_empty()
+                || swish.attributes.len() == 1
+                    && matches!(swish.attr("alpha"), Some(Attribute::Float(alpha)) if *alpha == 1.0))
+        {
+            return None;
+        }
+        (*gate_value, Some(swish.id()))
     };
-    if !swish.is_default_domain()
-        || swish.op_type != "Swish"
-        || graph
-            .effective_opset(swish)
-            .is_none_or(|version| version < 24)
-        || !swish.overload.is_empty()
-        || swish.outputs() != [Some(activated)]
-        || !(swish.attributes.is_empty()
-            || swish.attributes.len() == 1
-                && matches!(swish.attr("alpha"), Some(Attribute::Float(alpha)) if *alpha == 1.0))
-    {
-        return None;
-    }
-    let (gate, gate_source, [activation, gate_bank, routes]) = projection(graph, *gate_value)?;
+    let (gate, gate_source, [activation, gate_bank, routes]) = projection(graph, gate_value)?;
     let (up, up_source, [up_activation, up_bank, up_routes]) = projection(graph, other)?;
     if nxrt_ir::quantized_grouped::skips_negative_one(&gate)
         != nxrt_ir::quantized_grouped::skips_negative_one(&up)
@@ -104,7 +109,8 @@ fn recognize(
     fused
         .attributes
         .insert("up_format".into(), up.attr("format")?.clone());
-    let mut source_nodes = vec![root.id(), swish.id()];
+    let mut source_nodes = vec![root.id()];
+    source_nodes.extend(activation_id);
     source_nodes.extend(gate_source);
     source_nodes.extend(up_source);
     source_nodes.sort_unstable();
@@ -144,6 +150,9 @@ fn gate_up(graph: &Graph, root: &Node) -> Option<ClosedReplacement> {
     let [Some(left), Some(right)] = root.inputs() else {
         return None;
     };
+    if nxrt_ir::standard_math::is_unit_swiglu(graph, root) {
+        return recognize(graph, root, *left, *right);
+    }
     if !root.is_default_domain()
         || root.op_type != "Mul"
         || !root.overload.is_empty()

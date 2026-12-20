@@ -26,6 +26,7 @@ pub use decoded_text_control::{TextResources, decoded_text_resource_limit};
 pub mod embedding;
 pub mod engine;
 pub use engine::{GgufImportPolicy, ImageInputContract, ImportedKvStorage, PreparedModel};
+pub use nxrt_ir::packed_arithmetic::ArithmeticPreference;
 mod model_load_control;
 pub use model_load_control::{ModelLoadCancelled, ModelLoadControl, ModelLoadPhase};
 pub mod fim;
@@ -129,20 +130,20 @@ pub use engine::{
     EngineDecodeBackend, EngineGovernorError, EngineResourceGovernor, FinishReason,
     GenerateConstraint, GenerateOptions, GeneratePrompt, GenerateRequest, GenerateResult,
     GenerateToken, GenerateTokenCallback, GenerationBudgetCap, GenerationTimings,
-    GrammarActivation, GrammarCollation, GrammarSpelling, GrammarTrigger, KvConnectorBackend,
-    KvConnectorConfig, LayerWeightBytes, LimitParseError, LogprobSource, MemoryPolicyApplication,
-    MemoryStrategy, MemoryStrategyDecision, MemoryStrategyPlan, MirostatConfig, MirostatVersion,
-    MtpCacheScope, MtpConfig, MtpHiddenLayout, MtpWeightSource, NativeCpuEngineWorkerFactory,
-    NgramDraftWidth, NgramKeyWidth, NgramMapConfig, NgramMapKind, NgramMapMinHits, NgramModConfig,
-    NgramModMatchWidth, NgramModMaximumDraft, NgramModMinimumDraft, NgramSimpleConfig,
-    PackageExecutionError, PrefillRequest, PrefillResult, PrioritizedGenerateRequest,
-    PrioritizedGenerateResult, RewindTokenCount, RuntimeSamplingUnavailableReason, SamplerSequence,
-    SamplerStage, SamplingOverrides, ScheduledGenerateArrival, SessionForkError,
-    SessionForkParticipant, SessionForkParticipantKind, SessionForkPlan, SessionId,
-    SessionPosition, SessionPrefillCarry, SessionPromptMode, SpeculativeMode, TokenLogprob,
-    ToolCallPolicy, TopLogprobs, WeightAccessPattern, WeightPlacementReport, XtcConfig,
-    package_execution_error, parse_device_policy, parse_resource_limit,
-    resolve_device_vram_limit_bytes,
+    GrammarActivation, GrammarCollation, GrammarSpelling, GrammarTrigger, InvocationWorkerFactory,
+    KvConnectorBackend, KvConnectorConfig, LayerWeightBytes, LimitParseError, LogprobSource,
+    MemoryPolicyApplication, MemoryStrategy, MemoryStrategyDecision, MemoryStrategyPlan,
+    MirostatConfig, MirostatVersion, MtpCacheScope, MtpConfig, MtpHiddenLayout, MtpWeightSource,
+    NativeCpuEngineWorkerFactory, NgramDraftWidth, NgramKeyWidth, NgramMapConfig, NgramMapKind,
+    NgramMapMinHits, NgramModConfig, NgramModMatchWidth, NgramModMaximumDraft,
+    NgramModMinimumDraft, NgramSimpleConfig, PackageExecutionError, PrefillRequest, PrefillResult,
+    PrioritizedGenerateRequest, PrioritizedGenerateResult, RewindTokenCount,
+    RuntimeSamplingUnavailableReason, SamplerSequence, SamplerStage, SamplingOverrides,
+    ScheduledGenerateArrival, SessionForkError, SessionForkParticipant, SessionForkParticipantKind,
+    SessionForkPlan, SessionId, SessionPosition, SessionPrefillCarry, SessionPromptMode,
+    SpeculativeMode, TokenLogprob, ToolCallPolicy, TopLogprobs, WeightAccessPattern,
+    WeightPlacementReport, XtcConfig, package_execution_error, parse_device_policy,
+    parse_resource_limit, resolve_device_vram_limit_bytes,
 };
 pub use fim::{FimConfig, InfillOrder};
 pub use logits::{

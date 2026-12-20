@@ -2620,3 +2620,31 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
         assert_eq!(exec.last_transfer_count, 2);
     }
 }
+
+#[test]
+fn extracted_partitions_keep_model_metadata() {
+    let mut graph = Graph::new();
+    let x = graph.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Float32, nxrt_ir::static_shape([2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let node = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+    nxrt_ir::packed_arithmetic::ArithmeticPreference::Q8.stamp_model_metadata(&mut graph);
+    let extraction = extract_subgraph(
+        &graph,
+        &Partition {
+            ep: EpId(0),
+            device: DeviceId::cpu(),
+            nodes: vec![node],
+            inputs: vec![x],
+            outputs: vec![y],
+        },
+    );
+    assert_eq!(
+        nxrt_ir::packed_arithmetic::ArithmeticPreference::from_model_metadata(
+            &extraction.graph.model_metadata_props
+        )
+        .unwrap(),
+        nxrt_ir::packed_arithmetic::ArithmeticPreference::Q8
+    );
+}

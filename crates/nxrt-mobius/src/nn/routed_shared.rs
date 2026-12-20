@@ -183,8 +183,7 @@ impl Module for RoutedWithShared {
                     SharedGate::Vector(parameter) => {
                         let vector = read_parameter(op, parameter, DataType::Float32)?;
                         let matrix = op.reshape_to(&vector, &[1, self.hidden as i64])?;
-                        let matrix = op.transpose(&matrix, &[1, 0])?;
-                        op.matmul(&input, &matrix)?
+                        op.matmul_transposed_rhs(&input, &matrix)?
                     }
                 };
                 let scalar = op.unary("Sigmoid", &scalar)?;

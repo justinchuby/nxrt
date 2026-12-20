@@ -310,14 +310,104 @@ external weight file.
 | --- | --- | --- | --- |
 | `generate` (default) | Caption and frame count | Token IDs and stereo PCM for WAV encoding | LM, sampler and renderer |
 | `codes` | Caption and frame count | Token IDs and a zero-based int64 `music_codes` row of shape `[1, frames]` | LM, sampler and row packing |
+| `continue_codes` | Caption, planned frame count, session ID and turn budget | Committed `music_codes` of shape `[1, generated]` | LM, sampler and cursor helpers |
 | `render` | Caption and `music_codes` | Stereo PCM for WAV encoding | Row unpacking and renderer |
-| `stream` | Caption and frame count | Token IDs and raw float PCM chunks | Same graphs and schedule as `generate` |
+| `stream` | Caption and frame count | Token IDs and raw float PCM chunks | Same learned graphs with shorter overlapping windows |
 
 Music codes are generated inside the workflow. The condition graph supplies
 the seeded random draws and initial noise for the requested length. The
 sampling graph consumes LM logits and recent codes at each step. Its output
 feeds the next LM invocation. The seed and the solver schedule are export
 settings. Durations vary per request within the exported position budget.
+
+### Reusing deterministic component results
+
+The exporter declares eligible components for each program. For example,
+the ACE Music converter declares LM prefill by default. With
+`--cache-encoders`, generation and streaming also reuse the encoded prompt
+and lyrics. The render programs receive only the encoder policy. Measure
+both single-request latency and concurrent throughput before enabling it.
+Skipping CPU work can increase overlap and contention on a shared device.
+
+```yaml
+manifest:
+  prefill_cache_components: [lm_prelude, lm_recurrent_block, lm_coda]
+  exact_cache_components: [prompt_encoder, lyrics_encoder]
+```
+
+Listing a component asserts that its outputs depend only on immutable weights
+and its explicit input tensors. Omit sampling, random operators and components
+that read external or mutable state. Choose one policy per component.
+
+- `prefill_cache_components` requires at least one empty input, such as
+  the initial KV history. Subsequent decoding skips cache lookup.
+- `exact_cache_components` checks every invocation, including nonempty
+  inputs. Use it for expensive deterministic encoders with recurring inputs.
+  Avoid it for high-frequency calls with changing state.
+
+Both policies match every named input by dtype, shape and bytes, including
+any recurrent state. Changing the caption or encoded duration invalidates
+only the affected matches. For example, an unchanged lyric input can still
+hit across captions. Sampling and audio generation still run.
+
+The Native Host interpreter shares detached snapshots within one
+loaded model across its resident programs and invocation workers. The cache
+requires a declaration on the root workflow. Each resident program also
+declares its own eligible components. The root must be effect-free and
+invocation-local without adapters, speculative execution or persistent
+kernel state. Private workspaces and components with
+in-place KV bindings bypass it. The engine retains at most 32 entries under
+`EngineConfig::pipeline_cache_bytes` (512 MiB by default). Set it to zero
+to disable reuse, including when requests must be isolated. A cache miss or
+insufficient cache space leaves the ordinary execution path available.
+
+A ready result can be read concurrently by multiple workers. When the Host
+memory budget denies a new snapshot, the cache releases only entries the new
+snapshot would replace and retries once if any were removed. A failed retry
+leaves the computed request result available without caching it.
+
+On concurrent misses with the same input fingerprint, a worker waits up to
+three seconds per component for publication. It verifies all inputs against the
+snapshot before reuse. If the producer fails, the next worker can compute
+and publish its own result. A worker that times out can execute independently
+without replacing the pending result.
+
+### Branching a score
+
+To branch a score, load the standalone `continue_codes` variant. Set
+`total_frames` once for the whole song and supply the same value and
+caption on each turn. The prompt includes the duration. Each turn advances
+by up to `max_new_tokens` frames and returns the entire committed prefix.
+Stop when the row reaches the planned length.
+
+```rust
+let turn = |session: &str, budget: usize, offset: i64| -> anyhow::Result<_> {
+    let mut req = GenerateRequest::new(GeneratePrompt::Text("Warm piano trio".into()));
+    req.options.max_new_tokens = budget;
+    Ok(PipelineGenerateRequest::new(req)
+        .with_session_id(session)
+        .with_input("total_frames", Value::from_slice_i64(&[32], &[1])?)
+        .with_input("draw_offset", Value::from_slice_i64(&[offset], &[1])?))
+};
+engine.run_generation_outputs(turn("take", 12, 0)?)?;
+let prefix = engine.checkpoint_workflow_session("take")?;
+let original = engine.run_generation_outputs(turn("take", 20, 0)?)?;
+engine.restore_workflow_session_checkpoint("alternate", &prefix)?;
+let alternate = engine.run_generation_outputs(turn("alternate", 20, 7)?)?;
+```
+
+The optional `draw_offset` rotates the exported random draws for this turn.
+It defaults to zero. Reuse the offset on later turns to keep that rotation.
+Checkpoints include the next token, cursor, score and hybrid LM state.
+Restore on the same engine. The caller owns checkpoint lifetime and lookup.
+This workflow caches music codes and LM state only. Render a completed row
+separately to obtain audio.
+
+For other workflows, list fixed input keys in `manifest.session_input_cells`.
+Each entry names a semantic session cell with a workflow input as its
+initializer and the same input as its next value in one top-level loop.
+The engine compares dtype, shape and bytes before resuming. Use small,
+host-readable keys. Keep mutable controls outside this set.
 
 For a single render, keep all stages in one workflow. For repeated renders,
 move the `music_codes` tensor from `PipelineOutputs::into_tensors()` into
@@ -335,41 +425,77 @@ files using `external_data` location, offset and length. Share only identical
 dtype, layout and contents. Keep references inside the package. Separate
 per-request KV, recurrent state, noise, cursor and output buffers.
 
-For serving several variants, resolve the workflow first and then bind each
-component to a compatible implementation. A shared weight cache should key
-immutable storage by package revision, shard identity, byte range, dtype and
-layout. Include provider, device, precision and packing format when caching
-derived buffers. Keep compiled programs keyed by graph identity, shape
-profile and compilation options. Pin resources until outstanding work
-finishes and account for shared storage only once. This is a serving design,
-not a cross-engine cache provided by the exporter.
+For Native Host plugins with a host-accessible shared allocator, declare
+output dimensions using the same symbols as the inputs when their extents
+are guaranteed equal. For example, an input and its replacement state may
+both use `[batch, heads, width]`. The runtime can then lend a fresh shared
+output allocation to the plugin and retain its owner with the result.
+A failed call discards the new allocation. An earlier result can remain
+live across calls. Use a distinct symbol for a growing sequence or any
+other data-dependent extent. The session sizes those outputs at runtime.
+
+The root manifest can list `resident_programs` by name. Each such program
+borrows the worker's original Native component sessions during its turn.
+The named `streaming_program` also borrows those sessions and must accept the
+same inputs as the root. Use this only with invocation-local state and no
+external effects. The worker serializes these entry points. Applications
+opening separate engines or worker processes still get independent sessions.
+
+The exporter includes `codes`, `render` and `render_audio` as resident
+programs. Use `Engine::run_named_generation_outputs` with text captions.
+The standalone variants still support loading just the components needed
+for one task. The following example keeps the music codes in caller-owned
+memory and renders them twice on the same worker.
+
+```rust
+use nxrt_engine::{Engine, GeneratePrompt, GenerateRequest, PipelineGenerateRequest};
+use nxrt_model_io::Value;
+
+fn replay(engine: &mut Engine, caption: &str, frames: usize) -> anyhow::Result<()> {
+    let request = || {
+        let mut req = GenerateRequest::new(GeneratePrompt::Text(caption.into()));
+        req.options.max_new_tokens = frames;
+        PipelineGenerateRequest::new(req)
+    };
+    let codes = engine.run_named_generation_outputs("codes", request())?
+        .into_tensors().remove("music_codes").expect("exported code row");
+    let shared = Value::into_alias_with_shape(codes, &[1, frames as i64])?;
+    for _ in 0..2 {
+        let row = shared.try_alias_clone().expect("shared storage")?;
+        let audio = engine.run_named_generation_outputs(
+            "render", request().with_input("music_codes", row),
+        )?;
+        // Consume audio["audio"] before the next render.
+        assert_eq!(audio["audio"].shape()[2], frames as i64 * 1920);
+    }
+    Ok(())
+}
+```
+
+This reuses the complete score. It skips the LM and reruns the renderer.
+The row does not include recurrent state for continuing the LM. Preserve
+the caption, package revision, duration and generation settings with the
+row when reproducing a previous request. Use `run_named_pipeline_outputs`
+for raw tensor inputs such as the conditioning tensors of `render_audio`.
 
 #### Streaming and batching
 
-The `stream` metadata declares raw PCM and appends trimmed decoder chunks
-after the LM and denoising loops. `run_generation_outputs` returns the complete
-waveform. Use `Engine::stream_pcm` for incremental delivery. This accepts the
-Native decoder's committed PCM path or a graph-owned workflow with
-invocation-local state, no external effects and a single terminal sample-axis
-append in the final loop. The selected output cannot feed another computation.
-Each graph chunk reserves transport capacity before its independent commit.
-A later failure can end the body early. Streaming PCM cannot use the offline
-WAV encoder's whole-song peak measurement.
+Use `Engine::stream_pcm` to receive incremental output. The default package
+selects `stream_audio` for PCM streaming and keeps buffered WAV generation on
+the root. Each graph chunk reserves transport capacity before commit. A later
+failure can end the body early. Streaming PCM cannot use the offline WAV
+encoder's whole-song peak measurement. Shortening the denoiser context can
+change the music even with identical codes, seed and solver schedule.
 
-To serve both ACE entry points, export the metadata including the text assembly
-adapter and use this `--models-config` file with `nxrt-server`. Adjust both paths
-to the same local package. Each ID loads its own worker resources.
+Use one model ID with `nxrt-server --models-config` for both delivery modes.
 
 ```json
-{"models":[
-  {"id":"ace","path":"/models/ACE-Music.nxpackage","package_variant":"generate"},
-  {"id":"ace-stream","path":"/models/ACE-Music.nxpackage","package_variant":"stream"}
-]}
+{"models":[{"id":"ace","path":"/models/ACE-Music.nxpackage","package_variant":"generate"}]}
 ```
 
 ```sh
 curl --fail http://127.0.0.1:8080/v1/audio/speech --json '{"model":"ace","input":"Warm piano trio","max_output_units":225,"response_format":"wav"}' -o song.wav
-curl --fail --no-buffer http://127.0.0.1:8080/v1/audio/speech --json '{"model":"ace-stream","input":"Warm piano trio","max_output_units":225,"response_format":"pcm","stream":true}' -o song.pcm
+curl --fail --no-buffer http://127.0.0.1:8080/v1/audio/speech --json '{"model":"ace","input":"Warm piano trio","max_output_units":225,"response_format":"pcm","stream":true}' -o song.pcm
 ```
 
 Here 225 units produce nine seconds. The OpenAI speech endpoint sends
@@ -377,11 +503,204 @@ interleaved signed little-endian PCM16 at 48 kHz in stereo for this export.
 Read sample counts from the byte stream. HTTP chunk boundaries may change in
 transit.
 
-For lower first-audio latency, a future workflow can trigger denoising when
-a music-code window fills, retain the revisable tail, and decode only stable
-samples. The existing window graphs can be reused. Scheduling needs a window
-readiness check, absolute offsets and a final partial-window flush. A causal
-decoder with a different state interface would require a different graph.
+For a streaming waveform with peaks outside the PCM16 range, use
+`--stream-prevent-clipping` during metadata export. This sets
+`media.prevent_clipping: true` on both streaming programs. The setting
+affects conversion to signed PCM16 only. The raw float samples stay intact.
+
+Buffered WAV delivery uses one gain computed from the complete waveform.
+Streaming delivery cannot see future peaks. It uses the largest absolute
+sample across channels at each sample frame. Up to 0.875 full scale the
+samples pass through unchanged. Above that point a smooth curve maps the
+peak toward full scale, applying the same gain to every channel. For
+example, a peak of 1.0 becomes 0.9375. This changes loud transients but
+requires no lookahead or extra buffering. Splitting a waveform at different
+frame boundaries gives identical PCM16 bytes. Leave the option off to keep
+the usual hard clamp.
+
+To check time to first audio and continuous playback, run the
+[streaming PCM benchmark](../../scripts/bench_streaming_pcm.py) from the
+repository root. It reads the request body from standard input. The nine
+second example above should return 432000 sample frames per channel.
+
+```sh
+python3 scripts/bench_streaming_pcm.py http://127.0.0.1:8080/v1/audio/speech --expected-frames 432000 <<'JSON'
+{"model":"ace","input":"Warm piano trio","max_output_units":225,"response_format":"pcm","stream":true}
+JSON
+```
+
+For a three-minute test of this export, use 4500 units and 8640000 expected
+frames. For other packages, obtain the duration contract from their metadata.
+If duration varies, omit the frame count or pass `--reference song.pcm` to
+compare a deterministic stream byte for byte against an existing raw file.
+Without either check a stream ending cleanly on a frame boundary can still
+be shorter than intended.
+
+The JSON report times the request through the end of the HTTP body, including
+connection setup and any reference reads. `real_time_factor` divides that time
+by audio duration. A value below one alone does not guarantee uninterrupted
+playback. `first_frame_s` measures the first complete sample across all
+channels. `playback_stall_s` estimates cumulative starvation if playback
+begins immediately at that frame. It accounts for buffered audio between
+reads and excludes sound device latency. `max_frame_gap_s` is the longest
+gap between client reads delivering complete frames, which can reflect
+transport buffering as well as generation time.
+
+To measure contention, send a second request over an independent connection
+to the same endpoint. For example, save the following as `peer.json`.
+
+```json
+{"model":"ace","input":"Warm piano trio","max_output_units":250,"response_format":"wav","stream":false}
+```
+
+```sh
+python3 scripts/bench_streaming_pcm.py http://127.0.0.1:8080/v1/audio/speech --expected-frames 480000 --wav-request peer.json --pcm-offset-ms 60 <<'JSON'
+{"model":"ace","input":"Warm piano trio","max_output_units":250,"response_format":"pcm","stream":true}
+JSON
+```
+
+Use `60` to start PCM about 60 ms after WAV, `-60` to start PCM first, or
+omit the offset for simultaneous submission. Warm up each format separately
+before comparing orders. Check the measured client start difference
+`pcm_offset_s` and both `pcm` and `wav` reports. `pair_completion_s` runs from
+the earlier request start to the later body completion. For deterministic
+tests pass `--reference` and `--wav-reference` with separate serial outputs,
+including the WAV header for the latter.
+
+The workflow manifest's `window_edges` describes the final sequence of
+counted loops. The source loop commits one row per iteration into a tensor
+with the requested total extent along axis zero. Each edge names a carried
+`cell` of its producer, plus immutable setup `inputs` for its consumer.
+Consumer iteration zero reads through the exclusive end `min(total, first)`.
+Each later iteration advances by `stride` rows up to the total. An optional
+`startup: {advances: 3, stride: 96}` uses 96 rows for the first three
+advances after iteration zero. Both startup fields must be positive.
+The graph producing loop counts and slices must use the same schedule. The consumer promises to leave all but
+`hold_back` rows of that prefix unchanged in its output, releasing the
+entire tail at the last iteration. Consumers must respect their declared
+read ranges. Use disjoint graph components and a single unconditional
+terminal append. One bounded channel per edge transfers stable deltas.
+The Native worker publishes in order and returns every session to its owner.
+
+Streaming starts with a shorter window by default. Subtract the smaller
+of the decoder overlap and half the regular hop (rounded down) from the
+streaming chunk size. This leaves at least half a hop of fresh context.
+The default 128-frame decoder with 32 frames of overlap starts with 96
+frames. Denoising waits for 112 codes, holds back 16 rows and releases
+96 rows. The decoder publishes 80 frames (3.2 s) after trimming. Later
+windows advance by 96 frames and the final window releases the entire tail.
+
+Use `--stream-first-frames 128` with the default decoder to wait for a
+full first window (144 codes and 4.48 s of initial audio). Set
+`--stream-chunk-frames` to change the sustained schedule. For example,
+a 112-frame chunk starts at 80 frames and advances by 80 frames. An
+explicit first window must exceed the overlap and fit the chunk, which
+cannot exceed the decoder capacity.
+
+Use `--stream-denoise-hops 2` to let each subsequent DiT pass feed two
+codec hops. The default is one. With the 128-frame decoder above, the first
+pass still takes 112 codes. Later passes advance by 192 codes and keep 32
+frames of left context and 16 frames for revision. The decoder still
+advances by 96 frames. For 4,500 codes this gives 24 DiT windows and 47
+codec windows. The exporter limits each DiT window to 768 frames. Larger
+hops reduce repeated overlap work but can increase playback stalls while
+waiting for the LM to produce the next group of codes.
+
+To build playback buffer before grouping, combine `--stream-first-frames 80`,
+`--stream-denoise-hops 2` and `--stream-startup-hops 3`. For a 128-frame
+decoder with 32 frames of overlap, DiT reads through codes 96, 192, 288,
+384, 576, 768 and so on, capped at the song length. The codec publishes
+64 frames first and advances by 96 frames throughout. Startup defaults to
+zero and requires grouped denoising when enabled. This schedule is fixed
+by the package and does not measure client playback.
+
+Buffered generation keeps its own schedule. To reuse the learned graphs, pass `--only metadata` to the
+[converter](../../scripts/convert_ace_music_v1_flash_mobius_opset29.py)
+with your original generation settings. Changing the denoising context
+can change the music at a fixed seed. Compare cold and warm playback
+stalls as well as first audio when tuning the window.
+
+Shorter hops can bring the next chunk forward but require more solver
+and decoder calls on long songs. Check playback stalls over several
+windows under the expected concurrency. A change in window size can
+change the audio. Use a separate serial PCM reference for each schedule.
+
+#### Referencing SafeTensors weights
+
+Use [safetensor_export.py](../../scripts/safetensor_export.py) for checkpoint
+exports. The ACE converter stages one unchanged file per source under the
+package root. On supported macOS volumes, `clonefile` shares the file blocks
+until either copy changes. Across volumes or on unsupported filesystems the
+exporter copies the original file once. Move the whole package together.
+The package remains usable after the source cache is removed.
+
+ONNX external data entries store the relative filename, absolute byte offset
+inside the file and byte length. The offset includes the eight-byte size field
+and the JSON header. Contiguous slices such as a tied output projection can
+reference a subrange. Emit every dense Linear projection as
+[Gemm-29](../../scripts/onnx_projections.py). Use `transB=1` for stored weights
+`[N, K]` and the default `transB=0` for `[K, N]`. Both preserve leading axes
+from `[..., K]` to `[..., N]`. Keep dynamic attention products as `MatMul`.
+Keep explicit permutations for other layouts such as convolution kernels. Keep
+generated constants that have no checkpoint backing inside the graph.
+Use a fresh output directory when replacing an older export to avoid keeping
+unreferenced `.onnx.data` files.
+
+#### Export precision
+
+Keep each checkpoint weight in its original dtype across slicing, packing and
+transposition. Reject unsupported source types. The ACE exporter requires
+`--allow-fp32 "ACE state and PCM contracts"` because its workflow uses FP32
+activations, recurrent state and audio. This opt-in also permits existing FP32
+weights. It never authorizes changing a weight's precision. The reason is
+recorded in ONNX metadata as `nxrt.export.fp32_reason`.
+
+New Python checkpoint exporters should use
+[`export_precision`](../../scripts/export_precision.py). Register the CLI option
+with `add_precision_argument`, enter `export_scope(args.allow_fp32)`, record
+the checkpoint dtype with `record_source`, then use `save_model` or
+`save_package`. Check all components before publishing a package. Keep
+activation casts separate from checkpoint storage. Run
+`python -m unittest discover -s scripts -p 'test_*export_precision.py'`
+in the exporter environment.
+
+#### Keeping repeated graph calls together
+
+A Native workflow can ask workers sharing one loaded model to finish a
+compute loop before another worker starts a loop with the same
+`iteration.locality_group`. Use a nonblank name on the innermost loop.
+Its body must contain only effect-free graph calls. For example, a solver
+with a rank-one iteration counter can declare
+
+```yaml
+iteration:
+  value: flow.index
+  contract: {dtype: int64, shape: [1]}
+  locality_group: denoise
+```
+
+The interpreter acquires the group after setup and releases it when the
+loop exits, including on error. Loops limited to one iteration skip the
+wait. Different names and independent model loads do not compete for
+the same group. Waiting workers poll cancellation and can proceed
+independently after three seconds per acquisition.
+
+A stage producing its first window has priority within its group. Between
+iterations, a regular loop can release its turn once for a waiting first
+window, then wait up to another three seconds to resume. A first window
+or resumed loop keeps its turn until it exits. This applies to window
+stages regardless of transport. The hint cannot enforce synchronization
+or protect mutable state. Do not rely on it for correctness.
+
+The ACE Music export option `--group-denoising` applies this hint to each
+window's solver across the buffered, streaming and render programs. It
+can reduce recompilation when workers repeatedly switch between input
+shapes that cannot stay compiled together. It leaves code generation
+and audio decoding outside the group. Measure both submission orders.
+Giving a late stream an earlier first window can delay buffered output
+and add graph switches. Measure first audio and total time together.
+
+#### Batching
 
 For throughput, queue independent requests by stage and compatible shape.
 The current export is single-row. Concurrent workers can reuse stored codes,
@@ -711,6 +1030,61 @@ that implements a custom contract passes its supported pairs to
 validation checks the declaration and its admission, not the contents of
 opaque `config`. The consuming code must validate that payload, implement the
 contract, and apply it only on an execution path that supports it.
+
+**Exporting DSpark graphs.** Pass `--only lm --drafter /path/to/drafter`
+to `scripts/convert_ace_music_v1_flash_mobius_opset29.py` alongside the
+snapshot, output directory and explicit FP32 state declaration. The drafter
+directory must contain its config and full SafeTensors checkpoint. Ordinary
+`lm_*` and `verify_*` graphs share the same target weight ranges. Verification
+exposes the selected residuals and returns one logits row per input token.
+
+Use `prefill_*` for the prompt. These stages expose the selected features
+without allocating a recurrent state per prompt position. Run `draft_append`
+only on committed visits. `draft_block` takes the next anchor, positions and
+the resulting cache. Pass each base-logits row and the preceding global
+token ID to `draft_condition`. Leave room for one target sample after the
+last proposal, shortening the block near the end of a request.
+
+Use `--draft-width 2` alongside `--drafter` to export a shorter proposal
+block when acceptance is low. The width must be between one and the
+checkpoint block size, inclusive. Omitting the flag uses the full block.
+The smaller graph omits trailing mask queries and their sampling work.
+Measure committed codes per second over the same prompts and sampler
+settings when choosing a width.
+
+Run `verify_*` on the anchor followed by the proposals. Give `verify_policy`
+the all-row logits, global proposals without the anchor, the committed
+codes (including the anchor), and the next output index. Also pass the
+`proposal_ids` and `proposal_probs` from `draft_propose`. These hold local
+codebook IDs and normalized probabilities for the top 100 candidates per
+row, including a final row with zero probability mass for the bonus.
+
+Both policies penalize the preceding 50 codes. Each proposal drawn from
+q is accepted with probability `min(1, p / q)` under the target distribution
+p. At the first rejection, sample from normalized `max(p - q, 0)`. Full
+acceptance yields a bonus sample from p. Either sample becomes the next
+anchor. The export seed determines separate acceptance and correction
+streams indexed by absolute position. A seed can yield different sequences
+in speculative and single-token generation.
+
+`accepted_len` counts the input anchor and accepted proposals. Supply
+`rejected` and the corresponding visit's `trace.*` and present KV outputs
+to `commit_*` to recover its next inputs without replay. On full acceptance
+the ordinary present outputs already describe the committed state. Keep
+separate state for every visit to a shared block. Limit draft feature
+updates to the accepted prefix.
+
+**Buffered HTTP generation.** With the audio components already present,
+use `--only lm metadata --drafter /path/to/drafter` to publish a
+`dspark` variant alongside `generate` and `stream`. Set
+`"package_variant": "dspark"` on the server model entry for
+`/v1/audio/speech`. This variant handles one sequence per invocation and
+renders after the score is complete. It keeps each visit’s state separate
+and shares the underlying target weights. The default variant stays
+unchanged. Acceptance depends on the overlap of the two normalized
+distributions. Batched low-precision verification can change individual
+samples. Measure acceptance and latency on the intended provider before
+deployment.
 
 **Example: ACE-Music V1 Flash DSpark settings.** The top-level entry below
 shows a subset of the optional settings for a drafter that works with the

@@ -15,6 +15,7 @@
 //! | `RMSNormalization`    | 23    | `x / sqrt(mean(x^2) + eps) * weight` and `x * rsqrt(...) * weight` (incl. FP32 stash upcast) |
 //! | `LayerNormalization`  | 17    | Shared/split-`Sub` LayerNorm (with or without bias, incl. FP32 stash upcast) |
 //! | `Gelu`                | 20    | Exact `Erf` GELU (`approximate="none"`) and `Tanh` GELU (`approximate="tanh"`) |
+//! | `SwiGLU`, `GeGLU`      | 28, 29 | Private Swish or Gelu multiplied by an equal-shaped tensor |
 //! | `Swish`               | 24    | `x * Sigmoid(x)` and `x * Sigmoid(alpha * x)` |
 //!
 //! Every rule uses compiled [`nxrt_ir::pattern`] matchers with strict
@@ -155,6 +156,8 @@ impl OptimizationPass for StandardOpFusion {
         run_if_allowed(OPSET_RMS_NORM, graph, fuse_rms_norm)?;
         run_if_allowed(OPSET_GELU, graph, fuse_gelu)?;
         run_if_allowed(OPSET_SWISH, graph, fuse_swish)?;
+        run_if_allowed(28, graph, fuse_gate::<28>)?;
+        run_if_allowed(29, graph, fuse_gate::<29>)?;
 
         if highest_emitted > 0 {
             apply_default_opset_bump(graph, initial_opset, highest_emitted, &emitted);
@@ -892,6 +895,84 @@ pub(crate) fn insert_inline_initializer(
 }
 
 // ─── 1. Swish (ai.onnx::Swish, opset 24) ────────────────────────────────────
+
+static SWIGLU_RULE: LazyLock<RecognitionRule> = LazyLock::new(|| {
+    RecognitionRule::parse(
+        "StandardSwiGLU",
+        "(x, up) => {
+        gate = Swish(x)
+        out = Mul(gate, up) | Mul(up, gate)
+        return out
+    }",
+        "gate",
+    )
+    .expect("built-in SwiGLU rule must compile")
+});
+static GEGLU_RULE: LazyLock<RecognitionRule> = LazyLock::new(|| {
+    RecognitionRule::parse(
+        "StandardGeGLU",
+        "(x, up) => {
+        gate = Gelu(x)
+        out = Mul(gate, up) | Mul(up, gate)
+        return out
+    }",
+        "gate",
+    )
+    .expect("built-in GeGLU rule must compile")
+});
+
+fn fuse_gate<const VERSION: u64>(
+    graph: &mut Graph,
+    _: &PassContext,
+    emitted: &mut HashSet<NodeId>,
+) -> Result<bool> {
+    let (activation, op, rule) = match VERSION {
+        28 => ("Swish", "SwiGLU", &SWIGLU_RULE),
+        29 => ("Gelu", "GeGLU", &GEGLU_RULE),
+        _ => unreachable!(),
+    };
+    if !has_op(graph, activation) {
+        return Ok(false);
+    }
+    let session = MatchSession::new(graph)?;
+    let mut claimed = HashSet::new();
+    let mut plans = Vec::new();
+    for (_, matched) in rule.candidates(&session)? {
+        let nodes = matched.nodes();
+        let gate = graph.node(capture_node(&matched, "gate")?);
+        let mul = graph.node(capture_node(&matched, "out")?);
+        let x = capture_value(&matched, "x")?;
+        let up = capture_value(&matched, "up")?;
+        let out = capture_value(&matched, "out")?;
+        // GLU cannot broadcast. Preserve a narrow activation's intermediate rounding.
+        let Some(shape) = graph.value(x).tensor_shape() else {
+            continue;
+        };
+        if gate.output_values().any(|v| v == up)
+            || graph.value(up).tensor_shape() != Some(shape)
+            || !all_nodes_same_dtype(graph, nodes, DataType::Float32)
+            || !all_plain_default(graph, nodes)
+            || !mul.attributes.is_empty()
+            || nodes.iter().any(|n| claimed.contains(n))
+            || !region_is_closed(&session, nodes, &[out])
+        {
+            continue;
+        }
+        let fused = make_standard_node(
+            op,
+            VERSION,
+            vec![Some(x), Some(up)],
+            vec![Some(out)],
+            gate.attributes.clone(),
+        );
+        if nxrt_ir::standard_math::gated(&fused, VERSION).is_none() {
+            continue;
+        }
+        claimed.extend(nodes.iter().copied());
+        plans.push((nodes.to_vec(), fused));
+    }
+    Ok(apply_batch_replacements(graph, plans, emitted))
+}
 
 static SWISH_ALPHA_RULE: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(

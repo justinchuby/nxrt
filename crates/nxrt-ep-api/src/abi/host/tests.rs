@@ -2249,6 +2249,8 @@ fn strict_device_ports_reject_incomplete_extra_or_duplicate_claims() {
 }
 
 struct ScratchProvider {
+    output_backing: Option<Arc<dyn nxrt_memory_api::DeviceAllocator>>,
+    live_outputs: AtomicUsize,
     pool: nxrt_memory_governor::HostWorkspacePool,
     loans: AtomicUsize,
     returns: AtomicUsize,
@@ -2284,11 +2286,27 @@ impl crate::ExecutionProvider for ScratchProvider {
     fn get_kernel(&self, _: &Node, _: &[Vec<usize>], _: u64) -> Result<Box<dyn crate::Kernel>> {
         unreachable!("scratch-only provider")
     }
-    fn allocate(&self, _: usize, _: usize) -> Result<crate::DeviceBuffer> {
-        unreachable!("use configured workspace lane")
+    fn allocate(&self, len: usize, alignment: usize) -> Result<crate::DeviceBuffer> {
+        let backing = self
+            .output_backing
+            .as_ref()
+            .expect("use configured workspace lane");
+        // SAFETY: this test uses a dedicated HostAllocator, retained below.
+        let buffer = unsafe {
+            crate::host_buffer::allocate(backing.as_ref(), self.device_id(), len, alignment)
+        }?;
+        self.live_outputs.fetch_add(1, Ordering::Relaxed);
+        Ok(buffer)
     }
-    fn deallocate(&self, _: crate::DeviceBuffer) -> Result<()> {
-        unreachable!("return configured workspace lane")
+    fn deallocate(&self, buffer: crate::DeviceBuffer) -> Result<()> {
+        let backing = self
+            .output_backing
+            .as_ref()
+            .expect("return configured workspace lane");
+        // SAFETY: return the original test allocation to its issuer.
+        unsafe { crate::host_buffer::release_raw(backing, self.device_id(), buffer) }?;
+        self.live_outputs.fetch_sub(1, Ordering::Relaxed);
+        Ok(())
     }
     fn copy(&self, _: &crate::DeviceBuffer, _: &mut crate::DeviceBuffer, _: usize) -> Result<()> {
         unreachable!("scratch-only provider")
@@ -2357,6 +2375,8 @@ fn scratch_provider(
     )));
     let manager = ProcessMemoryManager::new().unwrap();
     let provider = Arc::new(ScratchProvider {
+        output_backing: None,
+        live_outputs: AtomicUsize::new(0),
         pool: HostWorkspacePool::governed(&manager, books.clone()).unwrap(),
         loans: AtomicUsize::new(0),
         returns: AtomicUsize::new(0),
@@ -2807,4 +2827,74 @@ fn capability_reclaims_keep_fresh_work_and_reject_mixed_opaque_boundaries() {
         vec![(vec![existing, fresh], true)],
         "a refused capability result is not partially changed"
     );
+}
+
+#[test]
+fn dynamic_host_output_moves_only_after_validation_and_unique_ownership() {
+    let (mut provider, _) = scratch_provider(1024);
+    Arc::get_mut(&mut provider).unwrap().output_backing =
+        Some(Arc::new(nxrt_memory_api::HostAllocator));
+    let ep: Arc<dyn crate::ExecutionProvider> = provider.clone();
+    let other: Arc<dyn crate::ExecutionProvider> = scratch_provider(1024).0;
+    let acquire = |context: &mut HostKernelContext<'_>| {
+        let mut value = ptr::null_mut();
+        let status = unsafe {
+            host_kernel_context_get_output(
+                (context as *mut HostKernelContext<'_>).cast(),
+                0,
+                [2i64].as_ptr(),
+                1,
+                &mut value,
+            )
+        };
+        assert!(status.is_null());
+        assert_eq!(provider.live_outputs.load(Ordering::Relaxed), 1);
+        context.outputs[0].data_mut_ptr().cast::<u8>()
+    };
+    let mut failed = HostKernelContext::dynamic(&[], &[DataType::Float32; 2], &[true; 2]).unwrap();
+    failed.output_provider = Some(crate::resources::HostOutputProvider {
+        provider: &ep,
+        slots: &[true],
+    });
+    acquire(&mut failed);
+    // The second requested slot was never acquired. Discard the first.
+    assert!(failed.into_dynamic_outputs().is_err());
+    assert_eq!(provider.live_outputs.load(Ordering::Relaxed), 0);
+
+    let mut context = HostKernelContext::dynamic(&[], &[DataType::Float32], &[true]).unwrap();
+    context.output_provider = Some(crate::resources::HostOutputProvider {
+        provider: &ep,
+        slots: &[true],
+    });
+    // The output fits usize, but cannot form an addressable Host slice.
+    // Refusing it leaves the unresolved slot available for a valid retry.
+    let extent = (isize::MAX as usize / 4 + 1) as i64;
+    let mut rejected = ptr::null_mut();
+    let status = unsafe {
+        host_kernel_context_get_output((&raw mut context).cast(), 0, &extent, 1, &mut rejected)
+    };
+    assert!(!status.is_null());
+    release_status(status);
+    assert!(rejected.is_null());
+    assert_eq!(provider.live_outputs.load(Ordering::Relaxed), 0);
+    let address = acquire(&mut context);
+    assert_eq!(address, acquire(&mut context));
+    // SAFETY: first byte of the unique eight-byte output.
+    unsafe { address.write(7) };
+    let mut payload = context
+        .into_dynamic_outputs()
+        .unwrap()
+        .remove(0)
+        .unwrap()
+        .bytes;
+    assert_eq!(payload.as_ref(), [7, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(payload.take_allocation(&other).is_none());
+    let retained = payload.clone();
+    assert!(payload.take_allocation(&ep).is_none());
+    drop(retained);
+    let buffer = payload.take_allocation(&ep).unwrap();
+    assert_eq!(buffer.as_ptr().cast::<u8>(), address.cast_const());
+    assert!(payload.is_empty());
+    ep.deallocate(buffer).unwrap();
+    assert_eq!(provider.live_outputs.load(Ordering::Relaxed), 0);
 }

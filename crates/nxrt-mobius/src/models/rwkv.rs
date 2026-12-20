@@ -617,12 +617,6 @@ impl RwkvDecoder {
         let k = self.make_linear(&v6.key)?.forward(op, xk)?;
         let v = self.make_linear(&v6.value)?.forward(op, xv)?;
         let g_lin = self.make_linear(&v6.gate)?.forward(op, xg)?;
-        let g = if is_qrwkv {
-            op.unary("Sigmoid", &g_lin)?
-        } else {
-            Activation::Silu.forward(op, g_lin)?
-        };
-
         // Optional GQA repeat for rwkv6qwen2 when kv_heads < heads
         let repeat_kv = |op: &mut OpBuilder<'_>, t: Value| -> Result<Value> {
             if v6.kv_heads == heads {
@@ -705,7 +699,12 @@ impl RwkvDecoder {
         if let Some((ln_w, ln_b)) = &v6.ln {
             y = self.apply_group_norm(op, y, heads, v6.head_size, ln_w, ln_b)?;
         }
-        let gated = op.mul(&y, &g)?;
+        let gated = if is_qrwkv {
+            let g = op.unary("Sigmoid", &g_lin)?;
+            op.mul(&y, &g)?
+        } else {
+            Activation::Silu.gated(op, g_lin, y)?
+        };
         let out = self.make_linear(&v6.output)?.forward(op, gated)?;
         Ok((out, wkv_out))
     }
@@ -913,9 +912,8 @@ impl RwkvDecoder {
             }
             RwkvChannelMix::SwiGlu { gate, up, down } => {
                 let g_lin = self.make_linear(gate)?.forward(op, cur.clone())?;
-                let g = Activation::Silu.forward(op, g_lin)?;
                 let u = self.make_linear(up)?.forward(op, cur.clone())?;
-                let gu = op.mul(&g, &u)?;
+                let gu = Activation::Silu.gated(op, g_lin, u)?;
                 self.make_linear(down)?.forward(op, gu)
             }
         }

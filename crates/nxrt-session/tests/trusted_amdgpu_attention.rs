@@ -161,28 +161,70 @@ fn half_cache_graph(key: usize, value: usize) -> (Graph, [SymbolId; 3], ValueId)
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
 -> Result<(), Box<dyn std::error::Error>> {
-    run_masked_flash_with_growing_cache(false, false, false)
+    run_masked_flash_with_growing_cache(false, false, false, FlashKey::Host)
 }
 
 #[test]
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_shared_mask_flash_graph_matches_cpu_with_growing_cache()
 -> Result<(), Box<dyn std::error::Error>> {
-    run_masked_flash_with_growing_cache(true, false, false)
+    run_masked_flash_with_growing_cache(true, false, false, FlashKey::Host)
 }
 
 #[test]
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_aggregate_masked_flash_matches_cpu_with_growing_cache()
 -> Result<(), Box<dyn std::error::Error>> {
-    run_masked_flash_with_growing_cache(true, true, false)
+    run_masked_flash_with_growing_cache(true, true, false, FlashKey::Host)
 }
 
 #[test]
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_retained_masked_flash_replays_growing_device_kv()
 -> Result<(), Box<dyn std::error::Error>> {
-    run_masked_flash_with_growing_cache(true, true, true)
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::Host)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_sealed_get_rows_feeds_masked_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::Packed)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_rms_norm_between_get_rows_and_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedRmsNorm)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlashKey {
+    Host,
+    Packed,
+    PackedRmsNorm,
+    PackedRmsProjection,
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_q5_projection_between_rms_norm_and_flash()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, true, FlashKey::PackedRmsProjection)
+}
+
+fn append_fixture_q5(bytes: &mut Vec<u8>, scale: u16, signed_code: impl Fn(usize) -> i8) {
+    let mut high = 0u32;
+    let mut low = [0u8; 16];
+    for lane in 0..32 {
+        let code = (signed_code(lane) + 16) as u8;
+        high |= u32::from(code >> 4) << lane;
+        low[lane % 16] |= (code & 15) << (4 * (lane / 16));
+    }
+    bytes.extend(scale.to_le_bytes());
+    bytes.extend(high.to_le_bytes());
+    bytes.extend(low);
 }
 
 #[test]
@@ -450,7 +492,25 @@ fn run_masked_flash_with_growing_cache(
     shared: bool,
     aggregate: bool,
     retained: bool,
+    key_source: FlashKey,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let packed = key_source != FlashKey::Host;
+    let project = key_source == FlashKey::PackedRmsProjection;
+    let normalize = project || key_source == FlashKey::PackedRmsNorm;
+    let depth = if project { 96 } else { 64 };
+    let projection_terms = |col: usize| {
+        [
+            (col % 32, if col < 32 { 2 } else { -2 }),
+            (64 + (col + 3) % 32, 1),
+        ]
+    };
+    let rms_scale = |col: usize| {
+        if col.is_multiple_of(2) {
+            0.5_f32
+        } else {
+            1.25_f32
+        }
+    };
     // SAFETY: Use the trusted local plugin in Native strict Device mode,
     // which owns each invocation's buffers until completion or quarantine.
     let spec = unsafe {
@@ -471,7 +531,13 @@ fn run_masked_flash_with_growing_cache(
         spec,
         Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
     )?);
-    for &s in if retained { &[1][..] } else { &[1, 17] } {
+    for &s in if project {
+        &[2][..]
+    } else if retained {
+        &[1][..]
+    } else {
+        &[1, 17]
+    } {
         let (mut graph, [seq, past, present], _) = half_cache_graph(64, 64);
         let attn = graph
             .nodes()
@@ -575,12 +641,235 @@ fn run_masked_flash_with_growing_cache(
         let mut graph =
             graph.isolate_region(&graph.topological_order()?, &boundary, graph.outputs())?;
         graph.set_inputs(inputs);
+        if packed {
+            use nxrt_ir::gguf_functions::{self, PackedGetRows};
+            let rows = 7;
+            let format = nxrt_ir::dequantize_packed::Format::Q5_0;
+            let mut packed_bytes = Vec::new();
+            for row in 0..rows {
+                for block in 0..depth / 32 {
+                    append_fixture_q5(&mut packed_bytes, 0x3400, |lane| {
+                        ((row * 7 + (block * 32 + lane) as i64) % 19 - 9) as i8
+                    });
+                }
+            }
+            let table = graph.create_named_value(
+                "packed_rows",
+                DataType::Uint8,
+                vec![packed_bytes.len().into()],
+            );
+            graph.set_initializer(
+                table,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Uint8,
+                    vec![packed_bytes.len()],
+                    packed_bytes,
+                ))),
+            );
+            let ids = graph.create_named_value(
+                "ids",
+                DataType::Int64,
+                vec![1.into(), Dim::Symbolic(seq)],
+            );
+            let mut inputs = graph.inputs().to_vec();
+            let k = std::mem::replace(&mut inputs[1], ids);
+            graph.set_inputs(inputs);
+            let fun = PackedGetRows {
+                format,
+                shape: vec![rows, depth as i64],
+                batch_dims: 0,
+                output_dtype: DataType::Float32,
+            }
+            .function()
+            .ok_or("invalid packed GetRows fixture geometry")?;
+            let gathered = if normalize {
+                graph.create_named_value(
+                    "gathered",
+                    DataType::Float32,
+                    vec![1.into(), Dim::Symbolic(seq), depth.into()],
+                )
+            } else {
+                k
+            };
+            let mut call = Node::new(
+                NodeId(0),
+                &fun.name,
+                vec![Some(table), Some(ids)],
+                vec![gathered],
+            );
+            call.set_domain(&fun.domain);
+            call.overload = fun.overload.clone();
+            call.version = Some(gguf_functions::VERSION);
+            graph.insert_node(call);
+            graph.set_opset_import(gguf_functions::DOMAIN, 1);
+            graph.model_functions.insert(
+                nxrt_ir::ModelFunctionKey::from_function(&fun),
+                nxrt_loader::build_model_function(&fun, Some(12), Arc::from([]))?,
+            );
+            if normalize {
+                let scale =
+                    graph.create_named_value("norm_scale", DataType::Float32, vec![depth.into()]);
+                graph.set_initializer(
+                    scale,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        DataType::Float32,
+                        vec![depth],
+                        (0..depth)
+                            .flat_map(|col| rms_scale(col).to_le_bytes())
+                            .collect(),
+                    ))),
+                );
+                let normalized = if project {
+                    graph.create_named_value(
+                        "normalized_rows",
+                        DataType::Float32,
+                        graph.value(gathered).shape().to_vec(),
+                    )
+                } else {
+                    k
+                };
+                let mut rms = Node::new(
+                    NodeId(0),
+                    "RMSNormalization",
+                    vec![Some(gathered), Some(scale)],
+                    vec![normalized],
+                );
+                rms.attributes
+                    .insert("epsilon".into(), Attribute::Float(1e-5));
+                graph.insert_node(rms);
+                if project {
+                    let mut bytes = Vec::new();
+                    for col in 0..64 {
+                        let [a, b] = projection_terms(col);
+                        for block in 0..depth / 32 {
+                            append_fixture_q5(&mut bytes, 0x3800, |lane| {
+                                let position = block * 32 + lane;
+                                if position == a.0 {
+                                    a.1
+                                } else if position == b.0 {
+                                    b.1
+                                } else {
+                                    0
+                                }
+                            });
+                        }
+                    }
+                    let weight = graph.create_named_value(
+                        "projection_weight",
+                        DataType::Uint8,
+                        vec![bytes.len().into()],
+                    );
+                    graph.set_initializer(
+                        weight,
+                        WeightRef::Inline(Arc::new(TensorData::from_raw(
+                            DataType::Uint8,
+                            vec![bytes.len()],
+                            bytes,
+                        ))),
+                    );
+                    let fun = gguf_functions::packed_mul_mat(format, 64, depth as i64)
+                        .ok_or("invalid Q5_0 projection fixture geometry")?;
+                    let mut node = Node::new(
+                        NodeId(0),
+                        &fun.name,
+                        vec![Some(normalized), Some(weight)],
+                        vec![k],
+                    );
+                    node.set_domain(&fun.domain);
+                    node.overload = fun.overload.clone();
+                    node.version = Some(gguf_functions::VERSION);
+                    graph.insert_node(node);
+                    graph.model_functions.insert(
+                        nxrt_ir::ModelFunctionKey::from_function(&fun),
+                        nxrt_loader::build_model_function(&fun, Some(12), Arc::from([]))?,
+                    );
+                }
+            }
+            graph.refresh_model_function_specializations();
+        }
         let build = |g| {
             InferenceSession::builder()
                 .model_graph(g, Default::default())
                 .option("optimization", "none")
                 .option("opset_conversion", "none")
         };
+        if packed {
+            let mut derived = graph.clone();
+            let get_rows = derived
+                .nodes()
+                .values()
+                .find(|node| node.op_type == nxrt_ir::gguf_functions::PACKED_GET_ROWS)
+                .unwrap()
+                .id();
+            let ids = derived.inputs()[1];
+            let produced =
+                derived.create_value(DataType::Int64, derived.value(ids).shape().to_vec());
+            derived.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(ids)],
+                vec![produced],
+            ));
+            derived.replace_input(get_rows, 1, Some(produced));
+            assert!(
+                build(derived)
+                    .execution_provider(provider.clone())
+                    .build()
+                    .is_err(),
+                "strict retained GetRows must reject indices produced by a Device node"
+            );
+        }
+        if normalize {
+            let mut live_scale = graph.clone();
+            let scale = live_scale
+                .nodes()
+                .values()
+                .find(|node| node.op_type == "RMSNormalization")
+                .unwrap()
+                .inputs()[1]
+                .unwrap();
+            live_scale.remove_initializer(scale).unwrap();
+            live_scale.add_input(scale);
+            assert!(
+                build(live_scale)
+                    .execution_provider(provider.clone())
+                    .build()
+                    .is_err(),
+                "retained RMSNorm must reject a replaceable scale"
+            );
+        }
+        if project {
+            let mut live_weight = graph.clone();
+            let projection = graph
+                .nodes()
+                .values()
+                .find(|node| node.op_type == nxrt_ir::gguf_functions::PACKED_MUL_MAT)
+                .unwrap();
+            let weight = projection.inputs()[1].unwrap();
+            for exposed in [
+                projection.inputs()[0].unwrap(),
+                projection.outputs()[0].unwrap(),
+            ] {
+                let mut observable = graph.clone();
+                observable.insert_output(observable.outputs().len(), exposed);
+                assert!(
+                    build(observable)
+                        .execution_provider(provider.clone())
+                        .build()
+                        .is_err(),
+                    "retained projection must reject boundary-visible activation or result scratch"
+                );
+            }
+            live_weight.remove_initializer(weight).unwrap();
+            live_weight.add_input(weight);
+            assert!(
+                build(live_weight)
+                    .execution_provider(provider.clone())
+                    .build()
+                    .is_err(),
+                "retained projection must reject replaceable packed weights"
+            );
+        }
         let mut all_live = graph.clone();
         all_live
             .remove_initializer(axes)
@@ -607,7 +896,13 @@ fn run_masked_flash_with_growing_cache(
             &gpu,
             &vec![PluginOutputDisposition::Host; branches * 3],
         )?;
-        let steps = if retained { 7 } else { 3 };
+        let steps = if packed {
+            5
+        } else if retained {
+            7
+        } else {
+            3
+        };
         let mut replay = if retained {
             let ceilings =
                 HashMap::from([(seq, s), (past, (steps - 1) * s), (present, steps * s + 1)]);
@@ -642,7 +937,22 @@ fn run_masked_flash_with_growing_cache(
                 }
                 Tensor::from_f32(&[1, s, 64], &values)
             };
-            let k = input(2 + p)?;
+            let sequence_ids: [i64; 5] = if project {
+                [-7, 6, -2, 2, 1]
+            } else {
+                [-7, 6, -1, 2, 0]
+            };
+            let ids = (0..s)
+                .map(|row| sequence_ids[(p + row) % sequence_ids.len()])
+                .collect::<Vec<_>>();
+            if project {
+                assert_ne!(ids[0].rem_euclid(7), ids[1].rem_euclid(7));
+            }
+            let k = if packed {
+                Tensor::from_i64(&[1, s], &ids)?
+            } else {
+                input(2 + p)?
+            };
             let v = input(9 + p)?;
             let q_second = data([1, s, 128], 11);
             let k_second = input(12 + p)?;
@@ -654,7 +964,7 @@ fn run_masked_flash_with_growing_cache(
             let mask = Tensor::from_i64(&[1, p + s], &bits)?;
             let mut binding = vec![
                 ("q", &q),
-                ("k", &k),
+                (if packed { "ids" } else { "k" }, &k),
                 ("v", &v),
                 ("half_past_k", &state[0][0]),
                 ("half_past_v", &state[0][1]),
@@ -670,7 +980,32 @@ fn run_masked_flash_with_growing_cache(
             }
             binding.push(("mask", &mask));
             let extents = HashMap::from([(seq, s), (past, p), (present, p + s)]);
+            if packed && p == 2 {
+                let original = binding
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, x))| (!matches!(index, 3 | 4 | 8 | 9)).then(|| x.as_bytes()))
+                    .collect::<Vec<_>>();
+                for bad_index in [-8i64, 7, i64::MIN] {
+                    let mut invalid = ids.clone();
+                    invalid[0] = bad_index;
+                    let bytes = invalid
+                        .into_iter()
+                        .flat_map(i64::to_ne_bytes)
+                        .collect::<Vec<_>>();
+                    let mut bad = original.clone();
+                    bad[1] = Some(&bytes);
+                    let err = replay
+                        .as_mut()
+                        .unwrap()
+                        .run(&bad, &extents)
+                        .unwrap_err()
+                        .to_string();
+                    assert!(err.contains("outside [-7, 7)"), "{err}");
+                }
+            }
             if let Some(replay) = &mut replay
+                && !packed
                 && p == 3 * s
             {
                 let mut mismatched = extents.clone();
@@ -748,6 +1083,42 @@ fn run_masked_flash_with_growing_cache(
                 }
                 assert_eq!(key, expected[1].as_bytes());
                 assert_eq!(value, expected[2].as_bytes());
+                if packed && branch == 0 {
+                    for (selected_id, appended) in ids
+                        .iter()
+                        .copied()
+                        .zip(key[key.len() - s * 128..].chunks_exact(128))
+                    {
+                        let row = if selected_id < 0 {
+                            selected_id + 7
+                        } else {
+                            selected_id
+                        };
+                        let selected = (0..depth)
+                            .map(|col| ((row * 7 + col as i64) % 19 - 9) as f32 * 0.25)
+                            .collect::<Vec<_>>();
+                        let divisor = (selected.iter().map(|x| x * x).sum::<f32>() / depth as f32
+                            + 1e-5)
+                            .sqrt();
+                        let intermediate = |col| {
+                            if normalize {
+                                selected[col] / divisor * rms_scale(col)
+                            } else {
+                                selected[col]
+                            }
+                        };
+                        for (col, word) in appended.chunks_exact(2).enumerate() {
+                            let scalar = if project {
+                                let [a, b] = projection_terms(col);
+                                intermediate(a.0) * (a.1 as f32 * 0.5)
+                                    + intermediate(b.0) * (b.1 as f32 * 0.5)
+                            } else {
+                                intermediate(col)
+                            };
+                            assert_eq!(word, half::f16::from_f32(scalar).to_bits().to_ne_bytes());
+                        }
+                    }
+                }
                 *state = [
                     Tensor::from_raw(DataType::Float16, vec![1, 1, p + s, 64], key)?,
                     Tensor::from_raw(DataType::Float16, vec![1, 1, p + s, 64], value)?,

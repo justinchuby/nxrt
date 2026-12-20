@@ -20,6 +20,20 @@ fn compute_dtype(dtype: DataType) -> Result<()> {
         )))
     }
 }
+/// Construct state or padding in its final storage type, including empty KV axes.
+pub(crate) fn zeros(op: &mut OpBuilder<'_>, shape: Input<'_>, dtype: DataType) -> Result<Value> {
+    compute_dtype(dtype)?;
+    if dtype == DataType::Float32 {
+        return op.onnx("ConstantOfShape", &[shape], &[]);
+    }
+    let zero = nxrt_ir::TensorData::from_raw(dtype, vec![1], vec![0; dtype.byte_size()]);
+    op.onnx(
+        "ConstantOfShape",
+        &[shape],
+        &[("value", Attribute::Tensor(zero))],
+    )
+}
+
 /// Read an original parameter using an explicit computation precision policy.
 /// This constructs graph operations; the canonical loader retains the payload.
 pub fn read_parameter(
@@ -256,6 +270,53 @@ pub enum Activation {
     QuickGelu,
     ReluSquared,
 }
+impl Activation {
+    /// Gate two projections of the same shape. GLU inputs are ordered, gate first.
+    pub(crate) fn gated(self, op: &mut OpBuilder<'_>, gate: Value, up: Value) -> Result<Value> {
+        let inputs = [Input::Value(&gate), Input::Value(&up)];
+        match self {
+            Self::Silu => op.onnx("SwiGLU", &inputs, &[]),
+            Self::QuickGelu => op.onnx("SwiGLU", &inputs, &[("alpha", Attribute::Float(1.702))]),
+            Self::GeluErf => op.onnx("GeGLU", &inputs, &[]),
+            Self::GeluTanh => op.onnx(
+                "GeGLU",
+                &inputs,
+                &[("approximate", Attribute::String(b"tanh".to_vec()))],
+            ),
+            Self::Relu | Self::ReluSquared => {
+                let activated = self.forward(op, gate)?;
+                op.mul(&activated, &up)
+            }
+        }
+    }
+
+    fn clamped_gate(
+        self,
+        op: &mut OpBuilder<'_>,
+        gate: Value,
+        up: Value,
+        limit: f32,
+        after: bool,
+    ) -> Result<Value> {
+        let up = op.onnx(
+            "Clip",
+            &[Input::Value(&up), Input::F32(-limit), Input::F32(limit)],
+            &[],
+        )?;
+        let gate = if after { self.forward(op, gate)? } else { gate };
+        let gate = op.onnx(
+            "Clip",
+            &[Input::Value(&gate), Input::Missing, Input::F32(limit)],
+            &[],
+        )?;
+        if after {
+            op.mul(&gate, &up)
+        } else {
+            self.gated(op, gate, up)
+        }
+    }
+}
+
 impl Module for Activation {
     type Inputs = Value;
     type Outputs = Value;
@@ -322,6 +383,19 @@ impl RmsNorm {
         })
     }
 }
+/// Last-axis RMS normalization for FP32 activations without a learned scale.
+/// A shared scalar broadcasts across the feature axis regardless of head width.
+pub(crate) fn unit_rms_norm(op: &mut OpBuilder<'_>, input: &Value, epsilon: f32) -> Result<Value> {
+    op.onnx(
+        "RMSNormalization",
+        &[input.into(), Input::F32(1.)],
+        &[
+            ("axis", Attribute::Int(-1)),
+            ("epsilon", Attribute::Float(epsilon)),
+        ],
+    )
+}
+
 impl Module for RmsNorm {
     type Inputs = Value;
     type Outputs = Value;
@@ -543,30 +617,10 @@ impl Module for GatedMlp {
         op.type_info(&input)?;
         let (gate, up) = self.pair.forward(op, input)?;
         let mut product = if let Some((limit, clamp_after_silu)) = self.swiglu_clamp {
-            let up = op.onnx(
-                "Clip",
-                &[Input::Value(&up), Input::F32(-limit), Input::F32(limit)],
-                &[],
-            )?;
-            let gate_act = if clamp_after_silu {
-                let act = self.activation.forward(op, gate)?;
-                op.onnx(
-                    "Clip",
-                    &[Input::Value(&act), Input::Missing, Input::F32(limit)],
-                    &[],
-                )?
-            } else {
-                let clamped = op.onnx(
-                    "Clip",
-                    &[Input::Value(&gate), Input::Missing, Input::F32(limit)],
-                    &[],
-                )?;
-                self.activation.forward(op, clamped)?
-            };
-            op.mul(&gate_act, &up)?
+            self.activation
+                .clamped_gate(op, gate, up, limit, clamp_after_silu)?
         } else {
-            let gate = self.activation.forward(op, gate)?;
-            op.mul(&gate, &up)?
+            self.activation.gated(op, gate, up)?
         };
         if let Some(sub_norm) = &self.sub_norm {
             product = op.with_scope("ffn_sub_norm", |op| sub_norm.forward(op, product))?;
@@ -698,8 +752,7 @@ impl Module for XIeluMlp {
         let ap_x2 = op.mul(&ap, &x_sq)?;
         let pos = op.add(&ap_x2, &beta_x)?;
         let clamped = op.onnx("Min", &[Input::Value(&x), Input::F32(self.eps)], &[])?;
-        let exp_x = op.unary("Exp", &clamped)?;
-        let exp_m1 = op.onnx("Sub", &[Input::Value(&exp_x), Input::F32(1.0)], &[])?;
+        let exp_m1 = op.unary("Expm1", &clamped)?;
         let an_exp = op.mul(&an, &exp_m1)?;
         let an_x = op.mul(&an, &x)?;
         let neg_base = op.sub(&an_exp, &an_x)?;
@@ -787,6 +840,7 @@ pub use compression_boundaries::{
     CompressionQueryBoundaries, CompressionQueryInputs, CompressionQueryOutputs,
 };
 mod indexed_sparse_attention;
+pub(crate) mod sparse_mask;
 pub use indexed_sparse_attention::{
     IndexedSparseAttention, IndexedSparseAttentionConfig, IndexedSparseAttentionInputs,
     IndexedSparseAttentionOutputs,

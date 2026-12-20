@@ -46,6 +46,43 @@ enum NativeCpuWorkerProfile {
     PortableWorkflow([u8; 32]),
 }
 
+/// Admitted workflow plan and immutable Host weights shared across explicit owners.
+pub struct InvocationWorkerFactory {
+    sources: crate::pipeline::InvocationSources,
+    governor: Arc<EngineResourceGovernor>,
+    context_limit: Option<std::num::NonZeroUsize>,
+}
+
+impl InvocationWorkerFactory {
+    /// Construct on the new owner thread before publishing the worker.
+    pub fn build_worker(&self) -> anyhow::Result<Engine> {
+        Engine::from_workflow(
+            self.sources.build()?,
+            Arc::clone(&self.governor),
+            self.context_limit,
+        )
+        .map(|engine| *engine)
+        .context("build independent workflow sessions from shared Native sources")
+    }
+}
+
+impl Engine {
+    /// Explicit owner counts only. Host placement may allocate private device resources.
+    pub fn invocation_worker_factory(&self) -> anyhow::Result<InvocationWorkerFactory> {
+        anyhow::ensure!(
+            !self.holds_decode_core()
+                && self._prepared_model.is_none()
+                && self.native_adapters.is_none(),
+            "shared invocation workers require a standalone interpreted workflow without adapters. Use the Native worker factory or --parallel 1"
+        );
+        Ok(InvocationWorkerFactory {
+            sources: self.workflow.invocation_sources()?,
+            governor: Arc::clone(&self.governor),
+            context_limit: self.context_limit,
+        })
+    }
+}
+
 impl NativeCpuEngineWorkerFactory {
     pub fn build_worker(&self) -> anyhow::Result<Engine> {
         let engine = match &self.prepared {
@@ -2168,7 +2205,7 @@ impl Engine {
             &governor,
         )?;
         let tiered_prefix_store = config.open_tiered_prefix_store()?;
-        let tiered_prefix_model_hint = compute_model_artifact_fingerprint(
+        let mut tiered_prefix_model_hint = compute_model_artifact_fingerprint(
             &model_directory.model_path,
             metadata
                 .model
@@ -2176,6 +2213,11 @@ impl Engine {
                 .and_then(|m| m.vocab_size)
                 .unwrap_or(0) as u64,
         );
+        // A GGUF import's program identity covers import choices that change
+        // cached state, such as packed activation arithmetic.
+        if let Some(imported) = prepared.import() {
+            tiered_prefix_model_hint.extend_from_slice(&imported.identity);
+        }
         if let Some(ref store) = tiered_prefix_store {
             let s = store.stats();
             tracing::info!(

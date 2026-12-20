@@ -394,3 +394,89 @@ fn shared_plugin_provider_keeps_each_graphs_actual_compiled_artifact() -> anyhow
     }
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires NXRT_DRIFT_PLUGIN_PATH and the Metal backend"]
+fn shared_workflow_outputs_survive_checked_failure_and_shape_changes() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("gather.onnx.textproto");
+    std::fs::write(
+        &path,
+        r#"
+ir_version: 14
+opset_import { domain: "" version: 29 }
+graph {
+ name: "checked-output"
+ node { op_type: "Gather" input: "data" input: "ids" output: "rows" }
+ input { name: "data" type { tensor_type { elem_type: 1 shape { dim { dim_value: 3 } dim { dim_value: 2 } } } } }
+ input { name: "ids" type { tensor_type { elem_type: 7 shape { dim { dim_param: "n" } } } } }
+ output { name: "rows" type { tensor_type { elem_type: 1 shape { dim { dim_param: "n" } dim { dim_value: 2 } } } } }
+}
+"#,
+    )?;
+    let device = NativeDecodeDevice::Plugin {
+        library: std::env::var_os("NXRT_DRIFT_PLUGIN_PATH")
+            .context("set NXRT_DRIFT_PLUGIN_PATH to the Drift plugin")?
+            .into(),
+        registration_name: Some("ml_drift:metal".into()),
+        session_options: Default::default(),
+        provider_name: "ml_drift".into(),
+        require_full_graph: true,
+        dimension_overrides: Vec::new(),
+        plugin_host_resources: None,
+    };
+    let mut components = NativeComponentSet::load(
+        NativeComponentSources::Files {
+            placement: None,
+            models: &BTreeMap::from([("lookup".into(), path)]),
+            weights: &Default::default(),
+        },
+        &device,
+        Default::default(),
+        None,
+        &Default::default(),
+    )?;
+    components.bind_semantic_payload_scope(crate::ProcessorAllocationScope::standalone(32))?;
+    let publications = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let observed = publications.clone();
+    let _guard = observe_host_allocations(move |event| {
+        if event.phase == "shared-output" {
+            observed.borrow_mut().push(event.buffer_bytes);
+        }
+    })?;
+    let data = Value::from_f32_slice_as(&[1., 2., 3., 4., 5., 6.], &[3, 2], DataType::Float32)?;
+    let mut run = |ids: &[i64]| -> anyhow::Result<Value> {
+        let indices = Value::from_slice_i64(ids, &[ids.len() as i64])?;
+        let mut outputs = components.run_component(
+            "lookup",
+            &[("data", &data), ("ids", &indices)],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            NativeHostInvocationStorage::CompletedReusable,
+        )?;
+        Ok(outputs.remove(0).1)
+    };
+    let first = run(&[2, 0])?;
+    // The first output retains half of the budget. Admission rejects a
+    // 24-byte sibling before Compute and leaves the session usable.
+    let error = run(&[0, 1, 2])
+        .err()
+        .context("retained output lost its admission")?;
+    assert!(
+        format!("{error:#}").contains("admit shared workflow"),
+        "{error:#}"
+    );
+    assert_eq!(run(&[1, 2])?.to_vec_f32_lossy()?, [3., 4., 5., 6.]);
+    assert_eq!(run(&[0])?.to_vec_f32_lossy()?, [1., 2.]);
+    // A failed plugin Compute retires its workspace lane. No output
+    // from this call may be adopted, even after partial device writes.
+    let err = run(&[0, 3])
+        .err()
+        .context("out-of-range index was accepted")?;
+    assert!(format!("{err:#}").contains("index"), "{err:#}");
+    assert_eq!(first.to_vec_f32_lossy()?, [5., 6., 1., 2.]);
+    assert_eq!(*publications.borrow(), [Some(16), Some(16), Some(8)]);
+    Ok(())
+}

@@ -39,9 +39,9 @@ flowchart LR
 程序。不同平台使用不同后端，例如 Apple 平台上的 Metal 或浏览器中的 WebGPU；
 项目也构建 OpenCL 和 OpenGL ES 后端。设备能力和可运行的图因平台而异。
 
-在 macOS 上，运行时需要两份来自同一 nxrt 修订的库：Drift EP 插件和 Metal 后端。
-`NXRT_ML_DRIFT_BACKEND_LIBRARY` 指向后端库；注册插件时用 `ml_drift:metal` 标明预期
-后端。这个名字用来校验选择，而不是代替库路径。
+在 macOS 上，注册插件时用 `ml_drift:metal`。默认构建会从插件所在目录加载
+`libnxrt_drift_metal.dylib`。需要测试其他构建时，可以用
+`NXRT_ML_DRIFT_BACKEND_LIBRARY` 显式指定后端库。
 [Drift 安装和运行说明](../../crates/nxrt-ep-drift-plugin/README.md) 提供完整命令。
 
 ## 为什么图的形状会影响 GPU 执行

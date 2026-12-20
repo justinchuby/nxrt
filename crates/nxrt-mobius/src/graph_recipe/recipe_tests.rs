@@ -309,9 +309,15 @@ fn dense_recipe_uses_existing_packed_decode_bias_and_tied_embedding_contracts() 
         graph.node.iter().any(|node| node.op_type == "Add"
             && node.input.iter().any(|name| name == "blk.0.ffn_up.bias"))
     );
-    assert!(graph.node.iter().any(|node| node.op_type == "Transpose"
-        && node.output == ["transpose.token_embd"]
-        && node.input == ["token_embd.weight"]));
+    assert!(graph.node.iter().all(|node| node.op_type != "MatMul"));
+    let projections: Vec<_> = graph.node.iter().filter(|n| n.op_type == "Gemm").collect();
+    assert!(projections.iter().all(|node| {
+        node.attribute
+            .iter()
+            .any(|a| a.name == "transB" && a.i == Some(1))
+    }));
+    assert!(projections.iter().any(|node| node.output == ["logits"]
+        && node.input == ["last_hidden_state", "token_embd.weight"]));
 }
 
 #[test]

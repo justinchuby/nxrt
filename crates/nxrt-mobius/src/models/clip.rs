@@ -1365,7 +1365,7 @@ struct ClipAttention {
     heads: i64,
     width: i64,
     hidden: i64,
-    kq_scale: f32,
+    kq_scale: Option<f32>,
 }
 impl ClipAttention {
     fn forward(
@@ -1374,7 +1374,6 @@ impl ClipAttention {
         input: Value,
         rope: Option<(&Value, &Value, RopeMode)>,
         visibility: Option<&Value>,
-        symbolic_grid: bool,
     ) -> Result<Value> {
         op.type_info(&input)?;
         let (mut q, mut k, v) = match &self.proj {
@@ -1424,6 +1423,16 @@ impl ClipAttention {
         if let Some((kn, true)) = &self.k_norm {
             k = kn.forward(op, k)?;
         }
+        let (q, scale) = op.attention_scale(q, self.kq_scale)?;
+        if rope.is_none()
+            && visibility.is_none()
+            && !matches!(self.q_norm, Some((_, false)))
+            && !matches!(self.k_norm, Some((_, false)))
+            && self.value_epsilon.is_none()
+        {
+            let context = op.packed_attention(&q, &k, &v, self.heads, scale)?;
+            return self.output.forward(op, context);
+        }
         let mut q = op.reshape_to(&q, &[0, -1, self.heads, self.width])?;
         let mut k = op.reshape_to(&k, &[0, -1, self.heads, self.width])?;
         if let Some((qn, false)) = &self.q_norm {
@@ -1443,41 +1452,17 @@ impl ClipAttention {
             v = unit_rms(op, v, self.width as usize, eps)?;
         }
         let v = op.transpose(&v, &[0, 2, 1, 3])?;
-        let context = if symbolic_grid {
-            op.onnx(
-                "Attention",
-                &[
-                    (&q).into(),
-                    (&k).into(),
-                    (&v).into(),
-                    visibility.map_or(Input::Missing, Input::Value),
-                ],
-                &[("scale", Attribute::Float(self.kq_scale))],
-            )?
-        } else {
-            let k_t = op.transpose(&k, &[0, 1, 3, 2])?;
-            let mut scores = op.matmul(&q, &k_t)?;
-            if (self.kq_scale - 1.0).abs() > 1e-7 {
-                scores = op.onnx("Mul", &[(&scores).into(), Input::F32(self.kq_scale)], &[])?;
-            }
-            if let Some(visibility) = visibility {
-                scores = op.onnx(
-                    "Where",
-                    &[
-                        visibility.into(),
-                        (&scores).into(),
-                        Input::F32(f32::NEG_INFINITY),
-                    ],
-                    &[],
-                )?;
-            }
-            let probabilities = op.onnx(
-                "Softmax",
-                &[(&scores).into()],
-                &[("axis", Attribute::Int(-1))],
-            )?;
-            op.matmul(&probabilities, &v)?
-        };
+        let scale = scale.map(|s| ("scale", Attribute::Float(s)));
+        let context = op.onnx(
+            "Attention",
+            &[
+                (&q).into(),
+                (&k).into(),
+                (&v).into(),
+                visibility.map_or(Input::Missing, Input::Value),
+            ],
+            scale.as_slice(),
+        )?;
         let context = op.transpose(&context, &[0, 2, 1, 3])?;
         let context = op.reshape_to(&context, &[0, 0, self.hidden])?;
         self.output.forward(op, context)
@@ -1505,9 +1490,8 @@ impl BlockFfn {
                 activation,
             } => {
                 let g = gate.forward(op, input.clone())?;
-                let g = activation.forward(op, g)?;
                 let u = up.forward(op, input)?;
-                let h = op.mul(&g, &u)?;
+                let h = activation.gated(op, g, u)?;
                 down.forward(op, h)
             }
         }
@@ -1532,13 +1516,10 @@ impl ClipBlock {
         input: Value,
         rope: Option<(&Value, &Value, RopeMode)>,
         visibility: Option<&Value>,
-        symbolic_grid: bool,
     ) -> Result<Value> {
         op.type_info(&input)?;
         let normalized = self.norm1.forward(op, input.clone())?;
-        let mut attended =
-            self.attention
-                .forward(op, normalized, rope, visibility, symbolic_grid)?;
+        let mut attended = self.attention.forward(op, normalized, rope, visibility)?;
         if let Some(norm) = &self.attention_post_norm {
             attended = norm.forward(op, attended)?;
         }
@@ -1891,7 +1872,7 @@ impl ClipEncoder {
                 .as_ref()
                 .filter(|(window, _)| !(idx + 1).is_multiple_of(window.full_every.get()))
                 .map(|(_, visibility)| visibility);
-            hidden = block.forward(op, hidden, rope_ref, visibility, runtime_grid.is_some())?;
+            hidden = block.forward(op, hidden, rope_ref, visibility)?;
         }
         if self.feature_layers.contains(&self.blocks.len()) {
             tapped.push(hidden.clone());
@@ -2092,7 +2073,6 @@ enum ProjectorModule {
         proj: Option<Linear>,
         grid: usize,
         heads: i64,
-        head_dim: i64,
         r_dim: i64,
     },
     ConvDownsampleMlp {
@@ -2172,7 +2152,7 @@ impl ProjectorModule {
                     AvgPoolProj::Standard(linear) => linear.forward(op, normed),
                     AvgPoolProj::Transposed { weight, bias } => {
                         let w = nn::read_parameter(op, weight, DataType::Float32)?;
-                        let mut out = op.matmul(&normed, &w)?;
+                        let mut out = op.gemm(&normed, &w)?;
                         if let Some(bp) = bias {
                             let b = nn::read_parameter(op, bp, DataType::Float32)?;
                             out = op.add(&out, &b)?;
@@ -2242,11 +2222,9 @@ impl ProjectorModule {
                     &[],
                 )?;
                 let gated = if *swapped {
-                    let g = Activation::Silu.forward(op, b)?;
-                    op.mul(&g, &a)?
+                    Activation::Silu.gated(op, b, a)?
                 } else {
-                    let g = Activation::Silu.forward(op, a)?;
-                    op.mul(&g, &b)?
+                    Activation::Silu.gated(op, a, b)?
                 };
                 down.forward(op, gated)
             }
@@ -2282,7 +2260,6 @@ impl ProjectorModule {
                 proj,
                 grid,
                 heads,
-                head_dim,
                 r_dim,
             } => {
                 let kv = kv_proj.forward(op, x)?;
@@ -2330,29 +2307,7 @@ impl ProjectorModule {
                 let q = q_proj.forward(op, q_n)?;
                 let k = k_proj.forward(op, k_in)?;
                 let v = v_proj.forward(op, kv)?;
-                let q = op.reshape_to(&q, &[0, -1, *heads, *head_dim])?;
-                let q = op.transpose(&q, &[0, 2, 1, 3])?;
-                let k = op.reshape_to(&k, &[0, -1, *heads, *head_dim])?;
-                let k = op.transpose(&k, &[0, 2, 3, 1])?;
-                let v = op.reshape_to(&v, &[0, -1, *heads, *head_dim])?;
-                let v = op.transpose(&v, &[0, 2, 1, 3])?;
-                let qk = op.matmul(&q, &k)?;
-                let scores = op.onnx(
-                    "Mul",
-                    &[
-                        Input::Value(&qk),
-                        Input::F32(1.0 / (*head_dim as f32).sqrt()),
-                    ],
-                    &[],
-                )?;
-                let probs = op.onnx(
-                    "Softmax",
-                    &[Input::Value(&scores)],
-                    &[("axis", Attribute::Int(-1))],
-                )?;
-                let pv = op.matmul(&probs, &v)?;
-                let pv_t = op.transpose(&pv, &[0, 2, 1, 3])?;
-                let ctx = op.reshape_to(&pv_t, &[0, 0, *r_dim])?;
+                let ctx = op.packed_attention(&q, &k, &v, *heads, None)?;
                 let mut out = out_proj.forward(op, ctx)?;
                 if let Some(pn) = post_norm {
                     out = pn.forward(op, out)?;
@@ -2436,7 +2391,7 @@ impl ClipModel {
         let d = &c.definition;
         let grid = d.image_size / d.patch_size;
         let head_dim = d.hidden / d.heads;
-        let kq_scale = d.kq_scale.unwrap_or_else(|| 1.0 / (head_dim as f32).sqrt());
+        let kq_scale = d.kq_scale;
 
         let mut blocks = Vec::new();
         for layer in d.layers.iter().take(c.selected) {
@@ -2662,7 +2617,6 @@ impl ClipModel {
                     proj: proj.as_ref().map(|p| affine_module(d, p)).transpose()?,
                     grid,
                     heads: *heads as i64,
-                    head_dim: (r_dim / *heads) as i64,
                     r_dim: r_dim as i64,
                 }
             }

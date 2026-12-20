@@ -10,6 +10,10 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["bundle-runtime"]
+bundle-runtime = []
+
 [dependencies]
 half.workspace = true
 libloading.workspace = true
@@ -27,6 +31,9 @@ nxrt-quantization.workspace = true
 nxrt-ep-plugin = { path = "../nxrt-ep-plugin" }
 nxrt-executor.workspace = true
 nxrt-tensor.workspace = true
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 image = { workspace = true, features = ["bmp", "jpeg", "png", "pnm", "tiff", "webp"] }

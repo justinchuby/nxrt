@@ -508,9 +508,8 @@ fn build_draft_graph(facts: &DFlash2Facts, limits: Limits, cache_dtype: DataType
             DataType::Float32,
         )?;
         let gate_act = w_gate.forward(&mut op, h.clone())?;
-        let gate_act = Activation::Silu.forward(&mut op, gate_act)?;
         let up_act = w_up.forward(&mut op, h)?;
-        let gated = op.onnx("Mul", &[(&gate_act).into(), (&up_act).into()], &[])?;
+        let gated = Activation::Silu.gated(&mut op, gate_act, up_act)?;
         let mut ffn_out = w_down.forward(&mut op, gated)?;
         if let Some((dyn_val, base_p)) = ffn_dyn {
             ffn_out = build_dflash2_conv(

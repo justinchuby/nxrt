@@ -803,10 +803,7 @@ impl RoutedMlp {
             }
         };
         let product = match self.activation {
-            ExpertActivation::Gated(act) => {
-                let gate = act.forward(op, pair.gate)?;
-                op.mul(&gate, &pair.up)?
-            }
+            ExpertActivation::Gated(act) => act.gated(op, pair.gate, pair.up)?,
             ExpertActivation::Plain(act) => act.forward(op, pair.up)?,
             ExpertActivation::PlainReluSquaredTanh { limit } => {
                 super::tanh_bounded_relu_squared(op, pair.up, limit)?
@@ -821,11 +818,6 @@ impl RoutedMlp {
                     &[Input::Value(&pair.gate), Input::Missing, Input::F32(limit)],
                     &[],
                 )?;
-                let gate_act = op.onnx(
-                    "Swish",
-                    &[Input::Value(&gate)],
-                    &[("alpha", Attribute::Float(alpha))],
-                )?;
                 let up = op.onnx(
                     "Clip",
                     &[
@@ -836,38 +828,16 @@ impl RoutedMlp {
                     &[],
                 )?;
                 let up = op.onnx("Add", &[Input::Value(&up), Input::F32(up_offset)], &[])?;
-                op.mul(&gate_act, &up)?
+                op.onnx(
+                    "SwiGLU",
+                    &[Input::Value(&gate), Input::Value(&up)],
+                    &[("alpha", Attribute::Float(alpha))],
+                )?
             }
             ExpertActivation::SwigluClamp {
                 limit,
                 clamp_after_silu,
-            } => {
-                let up = op.onnx(
-                    "Clip",
-                    &[
-                        Input::Value(&pair.up),
-                        Input::F32(-limit),
-                        Input::F32(limit),
-                    ],
-                    &[],
-                )?;
-                let gate_act = if clamp_after_silu {
-                    let act = Activation::Silu.forward(op, pair.gate)?;
-                    op.onnx(
-                        "Clip",
-                        &[Input::Value(&act), Input::Missing, Input::F32(limit)],
-                        &[],
-                    )?
-                } else {
-                    let clamped = op.onnx(
-                        "Clip",
-                        &[Input::Value(&pair.gate), Input::Missing, Input::F32(limit)],
-                        &[],
-                    )?;
-                    Activation::Silu.forward(op, clamped)?
-                };
-                op.mul(&gate_act, &up)?
-            }
+            } => Activation::Silu.clamped_gate(op, pair.gate, pair.up, limit, clamp_after_silu)?,
         };
         let product = op.reshape_to(&product, &[-1, intermediate])?;
         let down = self.down.forward(op, (product, flat_ids))?;

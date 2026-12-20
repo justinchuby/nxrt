@@ -584,18 +584,23 @@ pub(in crate::tokenizer) fn load(
             )));
         }
     }
-    // A byte-BPE model must represent every input byte; otherwise a tokenizer
-    // without an unknown token could silently omit unsupported input bytes.
-    if profile.byte_encode {
-        for byte in 0..=u8::MAX {
-            let symbol = crate::tokenizer::alphabet_symbol(byte).to_string();
-            if !vocab.contains_key(symbol.as_str()) {
-                return Err(error(format!(
-                    "GGUF byte-BPE vocabulary lacks the symbol for byte {byte}; restore the complete byte alphabet or use a different declared algorithm"
-                )));
-            }
-        }
-    }
+    // Some byte alphabets omit control bytes. Never let BPE silently
+    // discard those bytes or infer a replacement from BOS/EOS defaults.
+    let byte_unknown = if profile.byte_encode
+        && let Some(byte) = (0..=u8::MAX).find(|&b| {
+            !vocab.contains_key(crate::tokenizer::alphabet_symbol(b).to_string().as_str())
+        }) {
+        let Some(id) =
+            attributes::optional_id(facts, "tokenizer.ggml.unknown_token_id", tokens.len())?
+        else {
+            return Err(error(format!(
+                "GGUF byte-BPE vocabulary lacks the symbol for byte {byte}; restore the complete byte alphabet or declare tokenizer.ggml.unknown_token_id"
+            )));
+        };
+        Some(tokens[id].as_ref())
+    } else {
+        None
+    };
     let merges = strings(facts, "tokenizer.ggml.merges")?;
     let mut unique = BTreeSet::new();
     for (rank, merge_) in merges.iter().enumerate() {
@@ -682,11 +687,12 @@ pub(in crate::tokenizer) fn load(
     let mut pre: Vec<Value> = profile.patterns.iter().map(|pattern| json!({"type":"Split","pattern":{"Regex":pattern},"behavior":"Isolated","invert":false})).collect();
     let add_space_prefix = flag(facts, "tokenizer.ggml.add_space_prefix", false)?;
     let has_byte_fallback = !profile.byte_encode && vocab.contains_key("<0x00>");
-    let unk_token: Option<&str> = if !profile.byte_encode
-        && let Some(uid) =
-            attributes::numeric_id_value(facts.get("tokenizer.ggml.unknown_token_id"))
-                .and_then(|id| usize::try_from(id).ok())
-                .filter(|&id| id < tokens.len())
+    let unk_token: Option<&str> = if profile.byte_encode {
+        byte_unknown
+    } else if let Some(uid) =
+        attributes::numeric_id_value(facts.get("tokenizer.ggml.unknown_token_id"))
+            .and_then(|id| usize::try_from(id).ok())
+            .filter(|&id| id < tokens.len())
     {
         Some(tokens[uid].as_ref())
     } else {

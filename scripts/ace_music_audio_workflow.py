@@ -5,7 +5,13 @@ import onnx
 import onnx_ir as ir
 from onnxscript import GraphBuilder
 
-OPSET = 29
+if __package__:
+    from . import export_precision
+    from .onnx_projections import OPSET
+else:
+    import export_precision
+    from onnx_projections import OPSET
+
 LATENT_WIDTH = 128
 AUDIO_RATE_HZ = 48_000
 CHANNELS = 2
@@ -44,17 +50,22 @@ PCM = (F, [1, CHANNELS, "samples"])
 DTYPES = {I: ir.DataType.INT64, F: ir.DataType.FLOAT, B: ir.DataType.BOOL}
 
 
-def _plan(op, noise, codec_chunk, codec_overlap):
+def _plan(op, noise, codec_first, codec_hop, window=WINDOW, hop=HOP, startup=0):
     frames = op.Shape(noise, start=0, end=1)
-    # One window covers WINDOW frames; each later window adds HOP new frames.
-    remaining = op.Max([0], op.Sub(frames, [WINDOW]))
+    # Count the initial prefix, single-hop advances, then grouped advances.
+    remaining = op.Max([0], op.Sub(frames, [window]))
+    initial = [1]
+    if startup:
+        early = op.Min(remaining, [startup * codec_hop])
+        advances = op.Div(op.Add(early, [codec_hop - 1]), [codec_hop])
+        initial = op.Add(initial, advances)
+        remaining = op.Sub(remaining, early)
     count = op.Where(
         op.Greater(frames, [0]),
-        op.Add([1], op.Div(op.Add(remaining, [HOP - 1]), [HOP])),
+        op.Add(initial, op.Div(op.Add(remaining, [hop - 1]), [hop])),
         [0],
     )
-    last = op.Max([0], op.Sub(frames, [codec_chunk]))
-    codec_hop = codec_chunk - codec_overlap
+    last = op.Max([0], op.Sub(frames, [codec_first]))
     chunks = op.Where(
         op.Greater(frames, [0]),
         op.Add([1], op.Div(op.Add(last, [codec_hop - 1]), [codec_hop])),
@@ -63,9 +74,28 @@ def _plan(op, noise, codec_chunk, codec_overlap):
     return op.ConstantOfShape(op.Shape(noise)), count, chunks
 
 
-def _open_window(op, codes, noise, song, index):
-    start = op.Mul(index, [HOP])
-    end = op.Min(op.Shape(codes), op.Add(start, [WINDOW]))
+def _open_window(
+    op, codes, noise, song, index, window=WINDOW, hop=HOP, first=None,
+    startup=0, early_hop=None,
+):
+    if startup:
+        # Choose the width before clipping the end so a short final pass
+        # keeps the same overlap and redo suffix as a full pass.
+        early = op.Min(index, [startup])
+        offset = op.Add(op.Mul(early, [early_hop]), op.Mul(op.Sub(index, early), [hop]))
+        limit = op.Add(offset, [first])
+        width = op.Where(op.Greater(index, [startup]), [window], [window - hop + early_hop])
+        start = op.Max([0], op.Sub(limit, width))
+        end = op.Min(op.Shape(codes), limit)
+    elif first is None or first == window:
+        start = op.Mul(index, [hop])
+        end = op.Min(op.Shape(codes), op.Add(start, [window]))
+    else:
+        # Only the first pass is short. Subsequent passes keep the full
+        # left context and advance by the decoder's regular hop.
+        limit = op.Add(op.Mul(index, [hop]), [first])
+        start = op.Max([0], op.Sub(limit, [window]))
+        end = op.Min(op.Shape(codes), limit)
     window_noise = op.Slice(noise, start, end, [0])
     previous = op.Slice(song, start, end, [0])
     zeros = op.ConstantOfShape(op.Shape(window_noise))
@@ -73,7 +103,7 @@ def _open_window(op, codes, noise, song, index):
         *(op.Unsqueeze(x, [0]) for x in (window_noise, zeros, zeros)), axis=0
     )
     rows = op.Range(op.Squeeze(start, [0]), op.Squeeze(end, [0]), 1)
-    locked = op.Where(op.Equal(index, [0]), [0], [OVERLAP - REDO])
+    locked = op.Where(op.Equal(index, [0]), [0], [window - hop - REDO])
     mask = op.Unsqueeze(op.Less(op.Sub(rows, start), locked), [1])
     return op.Slice(codes, start, end, [0]), window_noise, previous, rows, mask, state
 
@@ -119,18 +149,29 @@ def _commit_window(op, song, state, reference, rows, mask):
     return (op.ScatterND(song, op.Unsqueeze(rows, [1]), values),)
 
 
-def _codec_window(op, song, index, chunk, overlap, samples_per_frame):
+def _codec_window(op, song, index, chunk, overlap, samples_per_frame, first=None):
     hop = chunk - overlap
     frames = op.Shape(song, start=0, end=1)
     last = op.Max([0], op.Sub(frames, [chunk]))
-    start = op.Min(last, op.Mul(index, [hop]))
-    end = op.Min(frames, op.Add(start, [chunk]))
-    stable = op.Where(op.Equal(start, last), end, op.Sub(end, [overlap // 2]))
-    previous = op.Where(
-        op.Equal(index, [0]),
-        [0],
-        op.Add(op.Mul(op.Sub(index, [1]), [hop]), [chunk - overlap // 2]),
-    )
+    if first is None or first == chunk:
+        start = op.Min(last, op.Mul(index, [hop]))
+        end = op.Min(frames, op.Add(start, [chunk]))
+        stable = op.Where(op.Equal(start, last), end, op.Sub(end, [overlap // 2]))
+        previous = op.Where(
+            op.Equal(index, [0]),
+            [0],
+            op.Add(op.Mul(op.Sub(index, [1]), [hop]), [chunk - overlap // 2]),
+        )
+    else:
+        # A short song can have two windows starting at zero. Only the
+        # window reaching the true end may publish its right overlap.
+        limit = op.Add(op.Mul(index, [hop]), [first])
+        start = op.Min(last, op.Max([0], op.Sub(limit, [chunk])))
+        end = op.Min(frames, limit)
+        stable = op.Where(op.Equal(end, frames), end, op.Sub(end, [overlap // 2]))
+        previous = op.Where(
+            op.Equal(index, [0]), [0], op.Sub(limit, [hop + overlap // 2])
+        )
     latent = op.Unsqueeze(op.Slice(song, start, end, [0]), [0])
     pcm_start = op.Mul(op.Sub(previous, start), [samples_per_frame])
     pcm_end = op.Mul(op.Sub(stable, start), [samples_per_frame])
@@ -144,7 +185,9 @@ def _trim_pcm(op, pcm, start, end):
 def _helper_specs(codec_chunk, codec_overlap, samples_per_frame, evaluations):
     return {
         "audio_plan": (
-            lambda op, noise: _plan(op, noise, codec_chunk, codec_overlap),
+            lambda op, noise: _plan(
+                op, noise, codec_chunk, codec_chunk - codec_overlap
+            ),
             {"noise": SONG},
             {"initial": SONG, "windows": COUNT, "chunks": COUNT},
         ),
@@ -247,8 +290,12 @@ def _save_helper(out_dir, name, build, inputs, outputs, *, textproto=False):
         value.type = ir.TensorType(DTYPES[dtype])
         value.shape = ir.Shape(shape)
         builder.add_output(value, port)
-    proto = ir.serde.serialize_model(ir.Model(g, ir_version=14))
+    model = ir.Model(g, ir_version=14)
+    if not textproto:
+        export_precision.check_model(model, name)
+    proto = ir.serde.serialize_model(model)
     onnx.checker.check_model(proto, full_check=True)
+    # export-precision: checked above before protobuf validation, or a text fixture
     onnx.save(
         proto,
         out_dir / _artifact(name, textproto),
@@ -260,12 +307,15 @@ def _invoke(name, inputs, outputs):
     return {"kind": "invoke", "component": name, "inputs": inputs, "outputs": outputs}
 
 
-def _loop(name, limit, steps, carried=()):
+def _loop(name, limit, steps, carried=(), *, locality_group=None):
+    iteration = {"value": name, "contract": _contract(COUNT)}
+    if locality_group:
+        iteration["locality_group"] = locality_group
     return {
         "kind": "loop",
         "continue_when": "package.run",
         "max_iterations": limit,
-        "iteration": {"value": name, "contract": _contract(COUNT)},
+        "iteration": iteration,
         "carried": list(carried),
         "steps": steps,
     }
@@ -280,7 +330,7 @@ def _state(spec, initializer):
     }
 
 
-def audio_workflow(evaluations=SOLVER_EVALUATIONS):
+def audio_workflow(evaluations=SOLVER_EVALUATIONS, *, group_denoising=False):
     """Return a named workflow that accepts codebook IDs and explicit flow noise."""
 
     def app(name, spec):
@@ -420,6 +470,7 @@ def audio_workflow(evaluations=SOLVER_EVALUATIONS):
                             ),
                         ],
                         [{"cell": "solver", "next": "flow.next"}],
+                        locality_group="denoise" if group_denoising else None,
                     ),
                     _invoke(
                         "commit_denoise_window",
@@ -541,3 +592,116 @@ def audio_models(*, textproto=False):
             textproto=textproto,
         ),
     }
+
+
+def stream_geometry(decoder, first_chunk, stream_chunk=None, denoise_hops=1, startup=0):
+    capacity = decoder.get("chunk_frames", 128)
+    overlap = decoder.get("chunk_overlap", 32)
+    chunk = capacity if stream_chunk is None else stream_chunk
+    if not overlap < chunk <= capacity:
+        raise ValueError(
+            f"--stream-chunk-frames must exceed decoder overlap {overlap} "
+            f"and be at most {capacity}, got {chunk}"
+        )
+    # Start up to one overlap earlier while retaining at least half a hop
+    # of fresh context. Explicit schedules keep their requested geometry.
+    first = first_chunk
+    if first is None:
+        first = chunk - min(overlap, (chunk - overlap) // 2)
+    if not overlap < first <= chunk:
+        raise ValueError(
+            f"--stream-first-frames must exceed decoder overlap {overlap} "
+            f"and be at most {chunk}, got {first}"
+        )
+    # Keep the same left context and redo tail as the one-hop schedule.
+    # A later DiT pass can release several whole decoder hops together.
+    max_hops = (WINDOW - REDO - overlap) // (chunk - overlap)
+    if not 1 <= denoise_hops <= max_hops:
+        raise ValueError(
+            f"--stream-denoise-hops must be in 1..{max_hops} for chunk {chunk}, "
+            f"overlap {overlap} and DiT capacity {WINDOW}, got {denoise_hops}"
+        )
+    if not 0 <= startup <= (2**63 - 1 - first - REDO) // (chunk - overlap):
+        raise ValueError(
+            f"--stream-startup-hops must be nonnegative and fit INT64 frame offsets, got {startup}"
+        )
+    if startup and denoise_hops == 1:
+        raise ValueError("--stream-startup-hops requires --stream-denoise-hops greater than 1")
+    return chunk, overlap, first, denoise_hops * (chunk - overlap)
+
+
+def pipeline_windows(
+    stream, out_dir, decoder, first_chunk=None, *, stream_chunk=None, denoise_hops=1, startup=0
+):
+    """Keep a short first release, then publish whole codec hops from each pass."""
+    import copy
+
+    chunk, overlap, first, denoise_hop = stream_geometry(
+        decoder, first_chunk, stream_chunk, denoise_hops, startup
+    )
+    hop = chunk - overlap
+    window = denoise_hop + overlap + REDO
+    condition, source, prompt, lyrics, plan, denoise, codec = copy.deepcopy(
+        stream["steps"]
+    )
+    stream["steps"] = [condition, prompt, lyrics, plan, source, denoise, codec]
+    stream["components"] = dict(stream["components"])
+    samples = decoder.get("samples_per_latent", 1920)
+    specs = _helper_specs(chunk, overlap, samples, SOLVER_EVALUATIONS)
+    helpers = [
+        (plan, lambda op, noise: _plan(op, noise, first, hop, first + REDO, denoise_hop, startup)),
+        (
+            denoise["steps"][0],
+            lambda op, *args: _open_window(op, *args, window, denoise_hop, first + REDO, startup, hop),
+        ),
+    ]
+    # Buffered rendering still uses the original decoder geometry.
+    if first != chunk or chunk != decoder.get("chunk_frames", 128):
+        helpers.append(
+            (
+                codec["steps"][0],
+                lambda op, *args: _codec_window(
+                    op, *args, chunk, overlap, samples, first
+                ),
+            )
+        )
+    for step, build in helpers:
+        name = step["component"]
+        _, inputs, outputs = specs[name]
+        artifact = "stream_" + name
+        _save_helper(out_dir, artifact, build, inputs, outputs)
+        step["component"] = artifact
+        del stream["components"][name]
+        stream["components"][artifact] = _component(artifact, inputs, outputs)
+    stream["manifest"] = {
+        **stream.get("manifest", {}),
+        "window_edges": [
+            {
+                "cell": "music_codes",
+                "first": first + REDO,
+                "stride": denoise_hop,
+                "hold_back": REDO,
+                "inputs": [
+                    "plan.windows",
+                    "package.run",
+                    "package.solver_evaluations",
+                    "plan.initial",
+                    "text.prompt",
+                    "text.lyrics",
+                    "noise",
+                ],
+            },
+            {
+                "cell": "song",
+                "first": first,
+                "stride": hop,
+                "hold_back": 0,
+                "inputs": ["plan.chunks", "package.run"],
+            },
+        ],
+    }
+    if startup:
+        stream["manifest"]["window_edges"][0]["startup"] = {
+            "advances": startup,
+            "stride": hop,
+        }

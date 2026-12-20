@@ -6,6 +6,35 @@ use crate::{
 };
 use std::sync::Arc;
 
+#[test]
+fn invocation_workers_share_loaded_weights_and_keep_private_sessions() -> anyhow::Result<()> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/onnx_genai_workflows/speech_wav");
+    let primary = Engine::from_dir(&path, crate::fixture_engine_config())?;
+    let factory = primary.invocation_worker_factory()?;
+    let sibling = factory.build_worker()?;
+    let original = primary
+        .workflow_runtime()
+        .backend
+        .native_components
+        .as_ref()
+        .unwrap();
+    let other = sibling
+        .workflow_runtime()
+        .backend
+        .native_components
+        .as_ref()
+        .unwrap();
+    assert!(!Rc::ptr_eq(original, other));
+    assert!(
+        original
+            .borrow()
+            .shares_program_weights(&other.borrow(), "vocoder")
+    );
+    assert!(Arc::ptr_eq(&primary.governor, &sibling.governor));
+    Ok(())
+}
+
 fn package() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -78,6 +107,14 @@ fn named_decision_and_generation_share_backbone_weights_but_not_rng_or_mutable_e
     let dir = package()?;
     let mut engine = Engine::from_dir(dir.path(), crate::fixture_engine_config())?;
     let mut control = Engine::from_dir(dir.path(), crate::fixture_engine_config())?;
+    let error = engine
+        .invocation_worker_factory()
+        .err()
+        .context("persistent RNG must stay on its owner")?;
+    assert!(
+        format!("{error:#}").contains("persistent kernel state"),
+        "{error:#}"
+    );
     let stateless = features(&mut engine)?;
     assert_eq!(
         stateless,
@@ -572,6 +609,44 @@ fn named_graph_missing_loaded_source_refuses_cold_then_original_owner_retries() 
     assert!(
         child_set.run_count() > 0,
         "healthy Graph child must execute real provider work"
+    );
+    Ok(())
+}
+
+#[test]
+fn named_generation_tokenizes_text_and_honors_explicit_prompt_bindings() -> anyhow::Result<()> {
+    let dir = package()?;
+    let mut engine = Engine::from_dir(dir.path(), crate::fixture_engine_config())?;
+    let text = "hello the hello world";
+    let ids = engine.workflow_runtime().tokenize(text)?;
+    let tokens =
+        PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(ids.clone())));
+    let expected = engine
+        .run_named_pipeline_outputs(Some("judge"), tokens)?
+        .aggregate("decision.probabilities")
+        .unwrap()
+        .to_vec_f32()?;
+    let caption = |s: &str| {
+        PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(s.into())))
+    };
+    let override_ids: Vec<i64> = ids.iter().map(|&v| i64::from(v)).collect();
+    let binding = Value::from_slice_i64(&override_ids, &[1, ids.len() as i64])?;
+    for input in [
+        caption(text),
+        caption("the").with_input("question.ids", binding),
+    ] {
+        let out = engine.run_named_generation_outputs("judge", input)?;
+        assert_eq!(
+            out.aggregate("decision.probabilities")
+                .unwrap()
+                .to_vec_f32()?,
+            expected
+        );
+    }
+    assert!(
+        engine
+            .run_named_generation_outputs("undeclared", caption(text))
+            .is_err()
     );
     Ok(())
 }
