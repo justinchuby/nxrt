@@ -33,6 +33,7 @@ use super::{
     row_binding::{RowBinding, RowIndexCompiler},
 };
 
+mod append;
 mod snake;
 
 static L2_NORMALIZATION_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
@@ -3168,6 +3169,58 @@ fn compile_graph(
         }
     }
     let mut ordered_weight_layouts = HashMap::new();
+    if subgroup && builder.supports_x_workgroup(32)? {
+        for &w in graph.inputs() {
+            if graph.value(w).dtype() != DataType::Float32 || graph.outputs().contains(&w) {
+                continue;
+            }
+            if let [(consumer, slot)] = graph.uses(w)[..] {
+                let op = graph.node(consumer);
+                let gather = slot == 0
+                    && op.op_type == "Gather"
+                    && op.attr("axis").and_then(|a| a.as_int()).unwrap_or(0) == 0;
+                let cache =
+                    matches!(slot, 4 | 5) && op.op_type == "Attention" && op.outputs().len() == 1;
+                if op.is_default_domain()
+                    && (gather || cache)
+                    && let Ok(s) = logical_shape(graph, w)
+                    && ((gather && s.len() == 2) || (cache && s.len() == 4))
+                    && s.last().is_some_and(|n| n % 4 == 0)
+                    && let Some(words) = s
+                        .into_iter()
+                        .try_fold(1usize, usize::checked_mul)
+                        .and_then(|n| i32::try_from(n).ok())
+                        .filter(|n| *n > 0)
+                {
+                    ordered_weight_layouts.insert(w, Tensor::new([1, 1, 1, words], Scalar::F32)?);
+                    continue;
+                }
+            }
+            let [(id, 1)] = graph.uses(w)[..] else {
+                continue;
+            };
+            let node = graph.node(id);
+            if !node.is_default_domain() || node.op_type != "MatMul" {
+                continue;
+            }
+            let Some(x) = node.inputs()[0] else { continue };
+            let Ok([1, 1, 1, k]) = tensor(graph, x).map(|t| t.shape()) else {
+                continue;
+            };
+            let Ok([1, 1, rows, n]) = tensor(graph, w).map(|t| t.shape()) else {
+                continue;
+            };
+            if k == rows
+                && k >= 256
+                && k % 64 == 0
+                && n >= 128
+                && n % 128 == 0
+                && let Some(words) = k.checked_mul(n)
+            {
+                ordered_weight_layouts.insert(w, Tensor::new([1, 1, 1, words], Scalar::F32)?);
+            }
+        }
+    }
     for [wide, gate] in paired_matmuls.values() {
         // A direct column is private by construction. Bind its backing as a
         // single channel row so the shader needs no physical reshape.
@@ -10859,7 +10912,17 @@ fn emit(
         {
             let a_sh = a.shape();
             let b_sh = b.shape();
-            if a_sh[0] != 1 && a_sh[..2] == b_sh[..2] {
+            if subgroup
+                && a_sh[..3] == [1, 1, 1]
+                && b_sh[..2] == [1, 1]
+                && a_sh[3] == b_sh[2]
+                && a_sh[3] % 64 == 0
+                && b_sh[3] % 128 == 0
+                && let Some(words) = b_sh[2].checked_mul(b_sh[3])
+                && b.storage_view()?.shape() == [1, 1, 1, words]
+            {
+                flat_projection(builder, a, &b.storage_view()?, tensor(graph, output)?)
+            } else if a_sh[0] != 1 && a_sh[..2] == b_sh[..2] {
                 let batch = a_sh[0]
                     .checked_mul(a_sh[1])
                     .ok_or_else(|| unsupported(node, "matmul batch count overflow"))?;
@@ -11602,6 +11665,71 @@ fn half_conv_weight_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
         }
     }
     casts
+}
+
+/// Each group reads adjacent output columns from the original K x N buffer.
+/// A second pass reduces contiguous groups of 64 rows.
+fn flat_projection(
+    builder: &mut Builder,
+    a: &Value,
+    bank: &Value,
+    target: Tensor,
+) -> Result<Value> {
+    let inner = a.shape()[3];
+    let cols = target.shape()[3];
+    let tiles = inner / 64;
+    let partial = Tensor::new([1, 1, tiles, cols], Scalar::F32)?;
+    let source = r#"
+MAIN_FUNCTION($0) {
+   int col=ucl::GetGlobalId<0>();
+   int tile=ucl::GetGlobalId<1>();
+   int pitch=args.output.Slices();
+   if(col>=pitch || tile>=args.output.Width()) return;
+   float4 sum=ucl::Init<float4>(0.0f);
+   for(int j=0;j<16;++j) {
+     int i=tile*16+j;
+     float4 x=args.x.Read(0,0,i,0);
+     int offset=4*i*pitch+col;
+     sum+=x.x*args.w.Read(0,0,offset,0);
+     sum+=x.y*args.w.Read(0,0,offset+pitch,0);
+     sum+=x.z*args.w.Read(0,0,offset+2*pitch,0);
+     sum+=x.w*args.w.Read(0,0,offset+3*pitch,0);
+   }
+   args.output.Write(sum,tile,0,col,0);
+}
+"#;
+    let reduce = r#"
+MAIN_FUNCTION($0) {
+   int lane=ucl::GetGlobalId<0>(),col=ucl::GetGlobalId<1>();
+   if(col>=args.output.Slices()) return;
+   float4 sum=ucl::Init<float4>(0.0f);
+   for(int k=lane;k<args.partials.Width();k+=32) sum+=args.partials.Read(k,0,col,0);
+   sum.x=ucl::SubGroupReduceAdd(sum.x);
+   sum.y=ucl::SubGroupReduceAdd(sum.y);
+   sum.z=ucl::SubGroupReduceAdd(sum.z);
+   sum.w=ucl::SubGroupReduceAdd(sum.w);
+   if(lane==0) args.output.Write(sum,0,0,col,0);
+}
+"#;
+    // SAFETY: K is divisible by 64 and N by 128. Each tile reads exactly
+    // 64 rows of N weights. Reduction has one 32-lane group per output slice.
+    unsafe {
+        let p = builder.shader(
+            source,
+            &[(c"x", a), (c"w", bank)],
+            &[(c"output", partial)],
+            Some([cols as u32 / 4, tiles as u32, 1]),
+            Some([32, 1, 1]),
+        )?;
+        let out = builder.shader(
+            reduce,
+            &[(c"partials", &p[0])],
+            &[(c"output", target)],
+            Some([32, cols as u32 / 4, 1]),
+            Some([32, 1, 1]),
+        )?;
+        Ok(out[0].clone())
+    }
 }
 
 fn emit_graph_conv_or_transpose(
@@ -13118,6 +13246,7 @@ const MAX_CACHED_PREFILL_SHAPES: usize = 16;
 
 #[derive(Default)]
 struct Specializations {
+    bucket: Option<append::Bucket>,
     current: Option<Specialization>,
     prefill: Vec<Specialization>,
     decode: Vec<Specialization>,
@@ -13339,6 +13468,12 @@ impl Kernel for SymbolicGraph {
             .specializations
             .lock()
             .map_err(|_| invalid("whole graph specialization lock is poisoned"))?;
+        if let Some(b) = &cache.bucket
+            && let Some(p) = b.matches(inputs)
+        {
+            self.bindings(inputs)?;
+            return Ok(Some(b.shapes(p)));
+        }
         let matches_profile = |profile: &Specialization| {
             inputs.len() == profile.kernel.input_shapes.len()
                 && inputs.iter().zip(&profile.kernel.input_shapes).all(
@@ -13465,6 +13600,16 @@ impl Kernel for SymbolicGraph {
             .specializations
             .lock()
             .map_err(|_| invalid("whole graph specialization lock is poisoned"))?;
+        if let Some(b) = &mut cache.bucket {
+            let md: Vec<_> = inputs
+                .iter()
+                .map(|x| TensorMetadata::new(x.dtype, x.shape, !x.is_absent()))
+                .collect();
+            if let Some(p) = b.matches(&md) {
+                self.bindings(&md)?;
+                return b.run(inputs, outputs, p);
+            }
+        }
         if let Some(current) = cache.current.as_ref()
             && current.matches(inputs.iter().map(|input| input.shape), &aliased_outputs)
         {
@@ -13509,6 +13654,23 @@ impl Kernel for SymbolicGraph {
                 graph
             };
             let decode_past = single_query_past(&graph);
+            if let Some(p) = decode_past
+                && p > 0
+                && let Some(b) = {
+                    let Specializations {
+                        bucket, current, ..
+                    } = &mut *cache;
+                    let prev = bucket
+                        .as_mut()
+                        .map(|b| &mut b.kernel)
+                        .or_else(|| current.as_mut().map(|c| &mut c.kernel));
+                    append::Bucket::build(self, &graph, p, prev)?
+                }
+            {
+                cache.current = None;
+                let b = cache.bucket.insert(b);
+                return b.run(inputs, outputs, p);
+            }
             if let Some(new_past) = decode_past
                 && new_past > 0
                 && !crate::allow_dynamic_kv()
@@ -13954,6 +14116,7 @@ fn prepare_graph_kernel(
         state_pairs,
         index_status,
         execution: Mutex::new(GraphExecution {
+            history: HashMap::new(),
             device,
             executable,
             resident: vec![false; inputs.len()],
@@ -14014,6 +14177,8 @@ struct GraphKernel {
 }
 
 struct GraphExecution {
+    // Owned by the same device and protected by the specialization lock.
+    history: HashMap<usize, Buffer<'static>>,
     resident: Vec<bool>,
     device: Device,
     executable: Executable,
@@ -14156,6 +14321,7 @@ impl Kernel for GraphKernel {
             row_bindings,
             recurrent,
             mappings,
+            ..
         } = &mut *execution;
         let input_started = graph_timer();
         let mut reusable_states = HashMap::new();
@@ -15744,5 +15910,100 @@ fn metal_batched_transpose_convolution_patches() -> anyhow::Result<()> {
         run_static_metal(&g, &[&[1., 2., 3., 4.], &[2., 3.]])?,
         [2., 7., 6., 6., 17., 12.]
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_flat_projection_matches_dense_reference() -> anyhow::Result<()> {
+    use nxrt_ir::static_shape;
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, w, y] = [[1, 320], [320, 384], [1, 384]]
+        .map(|s| g.create_value(DataType::Float32, static_shape(s)));
+    g.set_inputs(vec![x, w]);
+    g.set_outputs(vec![y]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(x), Some(w)],
+        vec![y],
+    ));
+    let a: Vec<_> = (0..320).map(|i| (i % 9) as f32 - 4.).collect();
+    let b: Vec<_> = (0..320 * 384).map(|i| (i % 17) as f32 - 8.).collect();
+    let y = run_static_metal(&g, &[&a, &b])?;
+    for (j, v) in y.into_iter().enumerate() {
+        assert_eq!(
+            v,
+            a.iter()
+                .enumerate()
+                .map(|(k, &x)| x * b[384 * k + j])
+                .sum::<f32>()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_flat_gather_checks_logical_index_bounds() -> anyhow::Result<()> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::{DeviceId, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let bank = g.create_value(f, static_shape([19, 12]));
+    let index = g.create_value(DataType::Int64, static_shape([2]));
+    let y = g.create_value(f, static_shape([2, 12]));
+    g.set_inputs(vec![bank, index]);
+    g.set_outputs(vec![y]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Gather",
+        vec![Some(bank), Some(index)],
+        vec![y],
+    ));
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let kernel = prepare(backend.primitive_api.clone(), &g)?;
+    let table: Vec<_> = (0..228).map(|i| i as f32).collect();
+    let cpu = DeviceId::cpu();
+    for indices in [[-1i64, 5], [19, 1], [-20, 0], [0, 18]] {
+        let mut result = [f32::NAN; 24];
+        let r = kernel.execute(
+            &[
+                TensorView::new(
+                    DevicePtr(table.as_ptr().cast()),
+                    f,
+                    &[19, 12],
+                    &[12, 1],
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(indices.as_ptr().cast()),
+                    DataType::Int64,
+                    &[2],
+                    &[1],
+                    cpu,
+                ),
+            ],
+            &mut [TensorMut::new(
+                DevicePtrMut(result.as_mut_ptr().cast()),
+                f,
+                &[2, 12],
+                &[12, 1],
+                cpu,
+            )],
+        );
+        if !(-19..19).contains(&indices[0]) {
+            assert!(r.is_err());
+            continue;
+        }
+        r?;
+        for (v, i) in result.chunks_exact(12).zip(indices) {
+            let row = i.rem_euclid(19) as usize;
+            assert_eq!(v, &table[row * 12..row * 12 + 12]);
+        }
+    }
     Ok(())
 }

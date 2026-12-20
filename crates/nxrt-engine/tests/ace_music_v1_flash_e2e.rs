@@ -280,3 +280,70 @@ fn music_variants_preserve_code_rows_and_pcm() -> anyhow::Result<()> {
     assert!(outputs["audio"].to_vec_f32()? == expected);
     Ok(())
 }
+
+#[test]
+fn resident_window_pipeline_matches_serial_render_and_resets() -> anyhow::Result<()> {
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    for file in std::fs::read_dir(fixture("ace_music_audio"))? {
+        let file = file?;
+        std::fs::copy(file.path(), dir.path().join(file.file_name()))?;
+    }
+    let path = dir.path().join("inference_metadata.json");
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let pipeline = &mut doc["pipeline"];
+    let mut render = pipeline["additional_workflows"]["render_audio"].clone();
+    render["inputs"]["extent"] = json!({"role":{"kind":"opaque"},"source":{"kind":"application","name":"extent"},"contract":{"dtype":"int64","shape":[1]}});
+    let mut stream = render.clone();
+    stream["outputs"]["audio"]["media"]["delivery"] = json!("streaming");
+    stream["manifest"] = json!({"window_edges":[
+        {"cell":"codes","first":768,"stride":512,"hold_back":16,"inputs":["plan.windows","package.run","package.solver_evaluations","plan.initial","text.prompt","text.lyrics","noise"]},
+        {"cell":"song","first":128,"stride":96,"hold_back":0,"inputs":["plan.chunks","package.run"]}
+    ]});
+    // Expose one new row of the pre-filled fixture per producer iteration.
+    stream["state"]["codes"] = json!({"contract":{"dtype":"int64","shape":["frames"]},"scope":"invocation","initializer":"music_codes","recurrence":{"kind":"invariant"}});
+    stream["steps"][3]["steps"][0]["inputs"]["codes"] = json!("codes");
+    stream["steps"].as_array_mut().unwrap().insert(3,json!({
+        "kind":"loop","continue_when":"package.run","max_iterations":"extent",
+        "carried":[{"cell":"codes","next":"music_codes"}],"steps":[{"kind":"invoke","component":"lyrics_encoder","inputs":{"input_ids":"lyric_ids"},"outputs":{"hidden":"tick"}}]
+    }));
+    render["components"] = pipeline["workflow"]["components"].take();
+    render["manifest"] = json!({"streaming_program":"incremental"});
+    pipeline["workflow"] = render;
+    pipeline["additional_workflows"] = json!({"incremental":stream});
+    std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+    let mut engine = Engine::from_dir(dir.path(), native_cpu_config())?;
+    for n in [1281, 7, 769] {
+        let codes: Vec<i64> = (0..n).map(|i| i / 512 + 1).collect();
+        let mut run = |name, extent| -> anyhow::Result<Vec<f32>> {
+            let req = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(
+                vec![],
+            )))
+            .with_input("extent", Value::from_slice_i64(&[extent], &[1])?)
+            .with_input("prompt_ids", Value::from_slice_i64(&[1, 2], &[1, 2])?)
+            .with_input("lyric_ids", Value::from_slice_i64(&[3], &[1, 1])?)
+            .with_input("music_codes", Value::from_slice_i64(&codes, &[n])?)
+            .with_input(
+                "noise",
+                Value::from_slice_f32(&vec![0.; n as usize * 128], &[n, 128])?,
+            );
+            Ok(engine
+                .run_named_pipeline_outputs(name, req)?
+                .aggregate("audio")
+                .unwrap()
+                .to_vec_f32()?)
+        };
+        let expected = run(None, n)?;
+        if n == 7 {
+            let error = run(Some("incremental"), n - 1).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("must have 6 rows"),
+                "{error:#}"
+            );
+        }
+        assert_eq!(expected.len(), 4 * n as usize);
+        assert_eq!(run(Some("incremental"), n)?, expected);
+        assert!(engine.native_component_run_count().unwrap() > n as u64);
+    }
+    Ok(())
+}

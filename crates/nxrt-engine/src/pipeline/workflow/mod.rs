@@ -1775,6 +1775,7 @@ pub(crate) trait WorkflowNodeHost {
 }
 
 mod native_publication;
+mod windows;
 /// Only an invocation-local, append-only terminal loop can release PCM before
 /// the structured result is complete. No durable state or external effects may
 /// depend on a later iteration. Each delivered chunk owns its own commit race.
