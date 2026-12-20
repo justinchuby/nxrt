@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Prepare only the selected candidate. Restore the source before asking a fallback to prepare its own graph. Keep recipe selection outside the executor.
+- Invoke the host preparation callback on the selected candidate before capability checks. Preserve the CUDA fallback source before preparation or weight derivation and restore it before preparing the replacement. Recipe selection belongs to the provider.
 - Provider-facing graph preparation shared by selected and mixed native execution: operator coverage facts, bounded ONNX IR function legalization, and restoration of compiled EP contexts for caller-selected providers.
 - The selected runtime's immutable graph and initializer backing. Graph-kernel preparation and rebind evidence use that exact source and its graph-owned node.
 - Compiled-runtime state ownership and its typed failures: logical node-state inventories, semantic addresses shared by shape plans, and the private provider artifact transaction, readiness, and captured use leases.
