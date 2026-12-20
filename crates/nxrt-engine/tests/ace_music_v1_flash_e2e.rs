@@ -227,3 +227,56 @@ fn instrumental_caption_to_wav_from_metadata() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// The split schedule releases the LM before allocating the audio decoder.
+/// Bind the returned tensor directly. The renderer derives duration from it.
+#[test]
+#[ignore = "requires NXRT_ACE_PACKAGE with the multi-variant ACE-Music export"]
+fn music_variants_preserve_code_rows_and_pcm() -> anyhow::Result<()> {
+    let dir = std::env::var_os("NXRT_ACE_PACKAGE").ok_or_else(|| {
+        anyhow::anyhow!("set NXRT_ACE_PACKAGE to the exported directory containing manifest.json")
+    })?;
+    let open = |variant: Option<&str>| {
+        Engine::from_dir(
+            Path::new(&dir),
+            EngineConfig {
+                package_variant: variant.map(String::from),
+                ..native_cpu_config()
+            },
+        )
+    };
+    let request = |frames| {
+        let mut request = GenerateRequest::new(GeneratePrompt::Text("Warm piano trio".into()));
+        request.options.max_new_tokens = frames;
+        PipelineGenerateRequest::new(request)
+    };
+    let frames = 64;
+    let expected = {
+        let mut default = open(None)?;
+        let outputs = default.run_generation_outputs(request(frames))?;
+        outputs["audio"].to_vec_f32()?
+    };
+    let codes = {
+        let mut lm = open(Some("codes"))?;
+        let codes = lm
+            .run_generation_outputs(request(frames))?
+            .into_tensors()
+            .remove("music_codes")
+            .expect("missing code row");
+        assert_eq!(codes.shape(), [1, frames as i64]);
+        assert!(codes.to_vec_i64()?.iter().all(|id| (0..32768).contains(id)));
+        assert!(!lm.component_invocations().contains_key("dit_step"));
+        codes
+    };
+    {
+        let mut renderer = open(Some("render"))?;
+        let outputs =
+            renderer.run_generation_outputs(request(1).with_input("music_codes", codes))?;
+        assert!(!renderer.component_invocations().contains_key("lm_prelude"));
+        assert!(outputs["audio"].to_vec_f32()? == expected);
+    }
+    let mut stream = open(Some("stream"))?;
+    let outputs = stream.run_generation_outputs(request(frames))?;
+    assert!(outputs["audio"].to_vec_f32()? == expected);
+    Ok(())
+}

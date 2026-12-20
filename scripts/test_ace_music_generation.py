@@ -47,3 +47,164 @@ class CodePolicyTest(unittest.TestCase):
                 self.assertTrue(done.item())
                 self.assertEqual(accepted.item(), 1)
                 self.assertEqual(run(2, 0.99)[0].item(), first + 1)
+
+
+class PackageTest(unittest.TestCase):
+    def test_partial_reexport_rejects_inconsistent_position_tables(self):
+        import onnx
+        from ace_music_generation import _lm_capacity
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+
+            def stage(name, size):
+                model = onnx.ModelProto()
+                for table in ("rope_cos_cache", "rope_sin_cache"):
+                    model.graph.initializer.add(name=table, dims=[size, 64])
+                if name == "lm_prelude":
+                    model.graph.initializer.add(
+                        name="loop.initial_state", dims=[8192, 64]
+                    )
+                onnx.save(model, path / f"{name}.onnx")
+
+            stage("lm_prelude", 8192)
+            stage("lm_recurrent_block", 8192)
+            stage("lm_coda", 2048)
+            with self.assertRaisesRegex(ValueError, "incompatible lengths"):
+                _lm_capacity(path)
+            stage("lm_coda", 8192)
+            self.assertEqual(_lm_capacity(path), 8192)
+            stage("lm_prelude", 4096)
+            stage("lm_recurrent_block", 4096)
+            stage("lm_coda", 4096)
+            with self.assertRaisesRegex(ValueError, "incompatible lengths"):
+                _lm_capacity(path)
+
+    def test_long_conditions_are_request_sized_and_preserve_short_prefix(self):
+        import ace_music_audio_workflow as audio
+        from ace_music_generation import _conditioning
+        from prepare_ace_music_v1_flash import conditions
+
+        class AsciiTokenizer:
+            def encode(self, text, *, add_special_tokens):
+                from types import SimpleNamespace
+
+                return SimpleNamespace(ids=list(text.encode("ascii")))
+
+            def get_vocab(self):
+                return {chr(i): i for i in range(128)}
+
+            def get_vocab_size(self):
+                return 128
+
+            def id_to_token(self, i):
+                return chr(i)
+
+        with tempfile.TemporaryDirectory() as directory:
+            inputs = {"tokens": (audio.I, [1, "caption"]), "frames": audio.COUNT}
+            outputs = {
+                "prefix": (audio.I, [1, "sequence"]),
+                "prompt": (audio.I, [1, "text"]),
+                "lyrics": (audio.I, [1, "lyric"]),
+                "noise": audio.SONG,
+                "draws": (audio.F, ["frames"]),
+                "codes": audio.IDS,
+            }
+            audio._save_helper(
+                Path(directory),
+                "condition",
+                _conditioning(AsciiTokenizer(), 104, "C major", 42, 8192),
+                inputs,
+                outputs,
+            )
+            model = ReferenceEvaluator(str(Path(directory) / "condition.onnx"))
+            caption = "Warm piano trio"
+
+            def run(n):
+                prefix, prompt, lyrics, noise, draws, codes = model.run(
+                    None,
+                    {
+                        "tokens": np.asarray([list(caption.encode())], np.int64),
+                        "frames": np.asarray([n], np.int64),
+                    },
+                )
+                for tensor, text in zip(
+                    (prefix, prompt, lyrics),
+                    conditions(caption, 104, "C major", n / 25),
+                    strict=True,
+                ):
+                    self.assertEqual(bytes(tensor[0].tolist()).decode(), text)
+                self.assertEqual(noise.shape, (n, 128))
+                self.assertEqual(codes.shape, (n,))
+                self.assertEqual(draws.shape, (n,))
+                return noise, draws
+
+            short = run(64)
+            long = run(4500)
+            for a, b in zip(short, long, strict=True):
+                np.testing.assert_array_equal(a, b[:64])
+
+    def test_variants_use_the_same_graphs_and_transfer_code_rows(self):
+        import json
+
+        import yaml
+        from ace_music_generation import _publish_variants
+
+        catalogue = (
+            Path(__file__).resolve().parents[1]
+            / "examples/inference_metadata/catalogue"
+        )
+        package = yaml.safe_load(
+            (catalogue / "27-ace-music-v1-flash-caption-to-audio.yaml").read_text()
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            import ace_music_audio_workflow as audio
+
+            for key in set(audio.audio_models()) | {
+                "lm_prelude",
+                "lm_recurrent_block",
+                "lm_coda",
+            }:
+                (root / f"{key}.onnx.data").write_bytes(bytes(1024))
+            _publish_variants(
+                root,
+                package,
+                package["pipeline"]["additional_workflows"]["render_audio"],
+            )
+            manifest = json.loads((root / "manifest.json").read_text())
+            variants = manifest["components"]["model"]["variants"]
+            self.assertEqual(list(variants), ["generate", "codes", "render", "stream"])
+            workflows = {}
+            for name, spec in variants.items():
+                self.assertEqual(spec["ep"], "CPUExecutionProvider")
+                self.assertEqual(spec["variant_directory"], ".")
+                info = spec["executor_info"]["nxrt"]
+                doc = json.loads((root / info["inference_metadata"]).read_text())
+                count = {"generate": 8, "stream": 8, "codes": 3, "render": 5}[name]
+                self.assertEqual(
+                    doc["hardware_requirements"]["weight_memory_mb"], count / 1024
+                )
+                workflows[name] = doc["pipeline"]["workflow"]
+            full = workflows["generate"]
+            self.assertEqual(full["components"], workflows["stream"]["components"])
+            self.assertEqual(full["steps"], workflows["stream"]["steps"])
+            self.assertNotIn("lm_coda", workflows["render"]["components"])
+            self.assertNotIn("audio_decoder", workflows["codes"]["components"])
+            for name, component in full["components"].items():
+                consumers = [
+                    w["components"][name]
+                    for w in (workflows["render"], workflows["codes"])
+                    if name in w["components"]
+                ]
+                self.assertTrue(consumers)
+                self.assertTrue(all(c == component for c in consumers))
+            codes = np.arange(4500, dtype=np.int64)
+            (row,) = ReferenceEvaluator(str(root / "code_row.onnx")).run(
+                None, {"codes": codes}
+            )
+            restored, frames = ReferenceEvaluator(str(root / "unpack_codes.onnx")).run(
+                None, {"row": row}
+            )
+            np.testing.assert_array_equal(restored, codes)
+            np.testing.assert_array_equal(frames, [4500])

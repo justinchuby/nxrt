@@ -28,10 +28,12 @@ use std::sync::Arc;
 pub trait HostPlacement: std::any::Any + std::fmt::Debug + Send + Sync {
     /// Prepare an independent graph owner. Static kernels can bind during
     /// session construction, before the optimized graph reaches commit.
+    /// Return None to keep the requested component on the supplied CPU owner.
     fn for_component(
         &self,
+        _name: &str,
         _scope: &crate::ProcessorAllocationScope,
-    ) -> anyhow::Result<Arc<dyn HostPlacement>> {
+    ) -> anyhow::Result<Option<Arc<dyn HostPlacement>>> {
         anyhow::bail!(
             "this Host placement only supports a decoder. Select a policy with independent component funding or omit Host placement"
         )

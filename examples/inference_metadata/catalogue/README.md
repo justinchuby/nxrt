@@ -50,8 +50,9 @@ to dispatch or proof that the runtime implements it.
 
 ## ACE-Music V1 Flash
 
-[Example 27](27-ace-music-v1-flash-caption-to-audio.yaml) is the metadata
-produced by the export command below, formatted as YAML. The root workflow
+[Example 27](27-ace-music-v1-flash-caption-to-audio.yaml) records the original
+2,048-position export, formatted as YAML. Add `--lm-positions 2048` to the
+command below to reproduce that capacity. The root workflow
 takes a text request. The `token_policy.onnx` graph applies repetition penalties,
 TopK and TopP and feeds the selected token back into the LM. The named
 `render_audio` workflow accepts previously generated codes.
@@ -74,8 +75,11 @@ NXRT_ACE_PACKAGE="$MODEL" cargo test --release -p nxrt-engine --no-default-featu
 
 Open the directory with `Engine::from_dir`, pass a plain single-line
 caption as `GeneratePrompt::Text` and set `max_new_tokens` to the number
-of music frames (25 per second). The prompt and frames share a 2048-position
-LM budget. The default workflow builds the instrumental conditions, samples
+of music frames (25 per second). Use 4,500 frames for three minutes.
+The formatted prompt and frames share 8,192 LM positions by default.
+To change the position tables, export `--only lm metadata --lm-positions 17048`
+for up to 600 seconds plus a 2,048-position prompt. Metadata-only export reads
+the actual table sizes and rejects inconsistent stages. The default workflow builds the instrumental conditions, samples
 music codes, runs the windowed solver and decodes stereo audio. Read
 `tokens` and `audio` from `run_generation_outputs` and use `encode_audio_output`
 for buffered 48 kHz PCM16 WAV. Both channels share one gain if peaks exceed
@@ -85,6 +89,11 @@ The converter fixes the instrumental plan with `--bpm`, `--key`, `--seed`
 and `--steps` (default 16). Rebuild just the workflow graphs and metadata with
 `--only metadata` to change these values. This also accepts an existing
 full-vocabulary LM. Re-export the LM to restrict the projection to music codes.
+
+The [package variants](../../../docs/genai/AUTHORING_GUIDE.md#sharing-graphs-and-weights-between-execution-modes)
+select full generation, reusable codes, rendering or raw PCM output via
+`EngineConfig::package_variant`. See the [Native round-trip test](../../../crates/nxrt-engine/tests/ace_music_v1_flash_e2e.rs)
+for moving a code row between engines.
 
 For callers with their own conditioning, `run_named_pipeline_outputs` still
 accepts `render_audio` with single-row DiT `prompt_ids` and `lyric_ids`,

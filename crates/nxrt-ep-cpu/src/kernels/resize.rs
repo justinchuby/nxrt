@@ -299,6 +299,21 @@ impl ResizeKernel {
                 .collect()
         });
 
+        // Prove an exact nearest-neighbor expansion from the resolved map.
+        // Attribute-based shortcuts would miss crop offsets and tie modes.
+        let repeats = cached_x_off.as_deref().and_then(|offsets| {
+            if last_has_outside || last_stride != 1 {
+                return None;
+            }
+            let count = offsets.iter().take_while(|&&offset| offset == 0).count();
+            (matches!(count, 2 | 4)
+                && offsets.len().is_multiple_of(count)
+                && offsets
+                    .chunks_exact(count)
+                    .enumerate()
+                    .all(|(i, chunk)| chunk.iter().all(|&offset| offset == i)))
+            .then_some(count)
+        });
         let fill_row = |row_idx: usize, row_dst: &mut [MaybeUninit<T>]| {
             let mut rem = row_idx;
             let mut row_base = 0usize;
@@ -313,7 +328,18 @@ impl ResizeKernel {
                 }
                 row_base += sample_maps[axis][c][0].0 * input_strides[axis];
             }
-            if let Some(x_off) = cached_x_off.as_deref() {
+            if let Some(count) = repeats {
+                let src = &input[row_base..row_base + last_dim / count];
+                if count == 2 {
+                    for (dst, &x) in row_dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+                        dst.fill(MaybeUninit::new(x));
+                    }
+                } else {
+                    for (dst, &x) in row_dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                        dst.fill(MaybeUninit::new(x));
+                    }
+                }
+            } else if let Some(x_off) = cached_x_off.as_deref() {
                 if last_has_outside {
                     for (ow, slot) in row_dst.iter_mut().enumerate() {
                         slot.write(if last_outside[ow] {
@@ -812,6 +838,26 @@ mod tests {
                 (actual - expected).abs() <= 1e-5,
                 "element {index}: actual {actual}, expected {expected}"
             );
+        }
+    }
+
+    #[test]
+    fn nearest_expands_each_resolved_row_without_crossing_boundaries() {
+        let values: Vec<_> = (0..3 * 129).map(|x| x as f32).collect();
+        let input = Owned::f32(&[1, 1, 3, 129], &values);
+        for scale in [2, 3, 4] {
+            let actual = run_scales(
+                19,
+                &[],
+                &input,
+                &[1., 1., 1., scale as f32],
+                &[1, 1, 3, 129 * scale],
+            );
+            let expected: Vec<_> = values
+                .iter()
+                .flat_map(|&x| std::iter::repeat_n(x, scale))
+                .collect();
+            assert_eq!(actual, expected);
         }
     }
 

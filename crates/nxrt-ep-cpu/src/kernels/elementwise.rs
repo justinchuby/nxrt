@@ -1837,7 +1837,7 @@ fn binary_row_broadcast_typed<T: NumericElem>(
     });
 }
 
-fn binary_broadcast_typed<T: NumericElem>(
+fn binary_broadcast_typed<T: NumericElem + Send + Sync>(
     op: BinOp,
     inputs: &[TensorView],
     output: &mut TensorMut,
@@ -1863,6 +1863,26 @@ fn binary_broadcast_typed<T: NumericElem>(
     // entirely (measured: 1.1 ns/element for an f32 multiply, ~8x off ORT).
     // Resolving it once here lets each arm monomorphise to a straight-line
     // loop over a single arithmetic op.
+    // Split only on complete suffix repetitions. Each worker reads the
+    // broadcast operand from its beginning, even for a partial final task.
+    let width = lhs_len.min(rhs_len);
+    if T::DTYPE == DataType::Float32
+        && n >= 65_536
+        && lhs_len.max(rhs_len) == n
+        && width <= n / 2
+        && !crate::kernels::decoded_projection::in_explicit_rayon_pool()
+        && crate::task_runtime::can_parallelize()
+        && crate::task_runtime::caller_has_standard_fp_mode()
+    {
+        crate::task_runtime::chunk_runs_mut(out, width, 16_384usize.div_ceil(width), |row, dst| {
+            let start = row * width;
+            let end = start + dst.len();
+            let a = if lhs_len == n { &lhs[start..end] } else { lhs };
+            let b = if rhs_len == n { &rhs[start..end] } else { rhs };
+            dispatch_binop!(op, fold => broadcast_loops::<T, _>(fold, a, b, dst));
+        });
+        return;
+    }
     dispatch_binop!(op, fold => broadcast_loops::<T, _>(fold, lhs, rhs, out));
 }
 
@@ -3390,6 +3410,8 @@ mod dense_broadcast_equivalence_tests {
         for op in [BinOp::Sub, BinOp::Mul, BinOp::Div] {
             for (out_shape, rhs_shape) in [
                 (vec![64usize], vec![] as Vec<usize>),
+                (vec![513, 129], vec![129]),
+                (vec![65537], vec![1]),
                 (vec![64], vec![1]),
                 (vec![8, 8], vec![8]),
                 (vec![4, 2, 8], vec![8]),
