@@ -15,6 +15,7 @@ pub const TEXT_ASSEMBLY_ABI: &str = "onnx-genai.text-assembly";
 pub enum SpeechOutputDelivery {
     Buffered,
     RawStreaming,
+    BufferedAndStreaming,
 }
 
 #[derive(Debug, Clone)]
@@ -326,7 +327,7 @@ fn prepare_speech(
             handle.id
         ))
     })?;
-    if request.stream && capability.delivery != crate::speech::SpeechOutputDelivery::RawStreaming {
+    if request.stream && capability.delivery == crate::speech::SpeechOutputDelivery::Buffered {
         return Err(InputError::invalid_request(format!(
             "model '{}' output '{}' is buffered-only; stream=true requires a declared raw streaming PCM output",
             handle.id, capability.audio_output

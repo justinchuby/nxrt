@@ -418,9 +418,35 @@ pub(crate) enum NativeComponentSources<'a> {
 }
 
 impl NativeComponentSet {
-    /// Move independent mutable executors under the same workflow owner. The
-    /// caller built these from the physical decoder's actual CPU load context,
-    /// sharing immutable initializer backing rather than reopening its source.
+    /// Lend disjoint sessions for a scoped stage. The source retains
+    /// ownership of the turn snapshot and rollback authority.
+    pub(super) fn take_stage(&mut self, names: &std::collections::BTreeSet<String>) -> Self {
+        Self {
+            reload: self.reload.clone(),
+            execution_state_origin: self.execution_state_origin.clone(),
+            portable_identity: self.portable_identity,
+            semantic_owners: state::ComponentSemanticOwners::new(false),
+            semantic_payload_scope: self.semantic_payload_scope.clone(),
+            components: names
+                .iter()
+                .filter_map(|n| self.components.remove_entry(n))
+                .collect(),
+            device_label: self.device_label.clone(),
+            cuda_ordinal: self.cuda_ordinal,
+            run_count: 0,
+            device_input_bindings: 0,
+            device_outputs: 0,
+        }
+    }
+
+    pub(super) fn return_stage(&mut self, stage: Self) {
+        self.components.extend(stage.components);
+        self.run_count += stage.run_count;
+        self.device_input_bindings += stage.device_input_bindings;
+        self.device_outputs += stage.device_outputs;
+    }
+
+    /// Move independently built executors under the same workflow owner.
     pub(crate) fn include_owned(&mut self, other: Self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.device_label == other.device_label && self.cuda_ordinal == other.cuda_ordinal,

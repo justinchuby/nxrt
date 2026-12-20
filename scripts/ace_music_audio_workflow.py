@@ -44,13 +44,13 @@ PCM = (F, [1, CHANNELS, "samples"])
 DTYPES = {I: ir.DataType.INT64, F: ir.DataType.FLOAT, B: ir.DataType.BOOL}
 
 
-def _plan(op, noise, codec_chunk, codec_overlap):
+def _plan(op, noise, codec_chunk, codec_overlap, window=WINDOW, hop=HOP):
     frames = op.Shape(noise, start=0, end=1)
     # One window covers WINDOW frames; each later window adds HOP new frames.
-    remaining = op.Max([0], op.Sub(frames, [WINDOW]))
+    remaining = op.Max([0], op.Sub(frames, [window]))
     count = op.Where(
         op.Greater(frames, [0]),
-        op.Add([1], op.Div(op.Add(remaining, [HOP - 1]), [HOP])),
+        op.Add([1], op.Div(op.Add(remaining, [hop - 1]), [hop])),
         [0],
     )
     last = op.Max([0], op.Sub(frames, [codec_chunk]))
@@ -63,9 +63,9 @@ def _plan(op, noise, codec_chunk, codec_overlap):
     return op.ConstantOfShape(op.Shape(noise)), count, chunks
 
 
-def _open_window(op, codes, noise, song, index):
-    start = op.Mul(index, [HOP])
-    end = op.Min(op.Shape(codes), op.Add(start, [WINDOW]))
+def _open_window(op, codes, noise, song, index, window=WINDOW, hop=HOP):
+    start = op.Mul(index, [hop])
+    end = op.Min(op.Shape(codes), op.Add(start, [window]))
     window_noise = op.Slice(noise, start, end, [0])
     previous = op.Slice(song, start, end, [0])
     zeros = op.ConstantOfShape(op.Shape(window_noise))
@@ -73,7 +73,7 @@ def _open_window(op, codes, noise, song, index):
         *(op.Unsqueeze(x, [0]) for x in (window_noise, zeros, zeros)), axis=0
     )
     rows = op.Range(op.Squeeze(start, [0]), op.Squeeze(end, [0]), 1)
-    locked = op.Where(op.Equal(index, [0]), [0], [OVERLAP - REDO])
+    locked = op.Where(op.Equal(index, [0]), [0], [window - hop - REDO])
     mask = op.Unsqueeze(op.Less(op.Sub(rows, start), locked), [1])
     return op.Slice(codes, start, end, [0]), window_noise, previous, rows, mask, state
 
@@ -540,4 +540,58 @@ def audio_models(*, textproto=False):
             {"pcm": PCM},
             textproto=textproto,
         ),
+    }
+
+
+def pipeline_windows(stream, out_dir, decoder):
+    """Publish only stable rows. Each denoising pass unlocks one codec chunk."""
+    import copy
+
+    chunk = decoder.get("chunk_frames", 128)
+    overlap = decoder.get("chunk_overlap", 32)
+    hop = chunk - overlap
+    window = chunk + REDO
+    condition, source, prompt, lyrics, plan, denoise, codec = copy.deepcopy(
+        stream["steps"]
+    )
+    stream["steps"] = [condition, prompt, lyrics, plan, source, denoise, codec]
+    stream["components"] = dict(stream["components"])
+    specs = _helper_specs(chunk, overlap, 1920, SOLVER_EVALUATIONS)
+    for step, build in (
+        (plan, lambda op, noise: _plan(op, noise, chunk, overlap, window, hop)),
+        (denoise["steps"][0], lambda op, *args: _open_window(op, *args, window, hop)),
+    ):
+        name = step["component"]
+        _, inputs, outputs = specs[name]
+        artifact = "stream_" + name
+        _save_helper(out_dir, artifact, build, inputs, outputs)
+        step["component"] = artifact
+        del stream["components"][name]
+        stream["components"][artifact] = _component(artifact, inputs, outputs)
+    stream["manifest"] = {
+        **stream.get("manifest", {}),
+        "window_edges": [
+            {
+                "cell": "music_codes",
+                "first": window,
+                "stride": hop,
+                "hold_back": REDO,
+                "inputs": [
+                    "plan.windows",
+                    "package.run",
+                    "package.solver_evaluations",
+                    "plan.initial",
+                    "text.prompt",
+                    "text.lyrics",
+                    "noise",
+                ],
+            },
+            {
+                "cell": "song",
+                "first": chunk,
+                "stride": hop,
+                "hold_back": 0,
+                "inputs": ["plan.chunks", "package.run"],
+            },
+        ],
     }

@@ -1374,7 +1374,7 @@ impl WorkflowRuntime {
             }
         };
         components.bind_semantic_payload_scope(scope)?;
-        runtime.backend.native_components = Some(RefCell::new(components));
+        runtime.backend.native_components = Some(Rc::new(RefCell::new(components)));
         // Preprocessing is part of the same actual authored workflow, not a second pipeline.
         let plan = Arc::get_mut(&mut runtime.plan)
             .context("new prepared workflow unexpectedly shares its initialization plan")?;
@@ -3342,6 +3342,11 @@ impl WorkflowRuntime {
         runtime.reject_dflash_raw_execution("WorkflowRuntime::run_named_program_outputs")?;
         runtime.run_workflow_outputs(request)
     }
+    pub(crate) fn streaming_program(&self) -> Option<Rc<Self>> {
+        let name = self.plan.workflow.manifest.streaming_program.as_ref()?;
+        self.worker.named_programs.borrow().get(name).cloned()
+    }
+
     fn prepare_named_program(&self, name: &str) -> anyhow::Result<Self> {
         let mut directory = self.backend.models.assets.directory.clone();
         let workflow = directory
@@ -3359,8 +3364,34 @@ impl WorkflowRuntime {
         execution_admission.require_supported()?;
         let mut names = std::collections::BTreeSet::new();
         collect_program_components(&workflow.steps, &mut names);
+        // The two delivery modes are mutually exclusive uses of this worker.
+        // Keep separate value slots, counters and transactions, but retain the
+        // original provider sessions, including their imported weights.
+        let manifest = &self.plan.workflow.manifest;
+        let streaming = manifest.streaming_program.as_deref() == Some(name);
+        let shared = streaming || manifest.resident_programs.contains(name);
         let native_components = {
-            if let Some(source) = self.worker.hosted_program_sources.borrow().as_ref() {
+            if shared {
+                anyhow::ensure!(
+                    !streaming || workflow.inputs == self.plan.workflow.inputs,
+                    "streaming program '{name}' requires the same input contracts as its root"
+                );
+                anyhow::ensure!(
+                    workflow.manifest.resident_programs.is_empty()
+                        && workflow.manifest.streaming_program.is_none()
+                        && self.worker.hosted_program_sources.borrow().is_none()
+                        && [&workflow, &self.plan.workflow]
+                            .iter()
+                            .all(|p| p.effects.is_empty()
+                                && p.state
+                                    .values()
+                                    .all(|s| s.scope
+                                        == nxrt_metadata::WorkflowStateScope::Invocation)
+                                && p.components.values().all(|c| c.effects.is_empty())),
+                    "resident program '{name}' requires invocation-local, effect-free workflows on the same graph worker"
+                );
+                None
+            } else if let Some(source) = self.worker.hosted_program_sources.borrow().as_ref() {
                 let prepared = source.subset(&names);
                 for name in &names {
                     if matches!(
@@ -3413,6 +3444,10 @@ impl WorkflowRuntime {
                 .map(adapters::WorkflowAdapterService::admit)
                 .transpose()?;
             let fast_index = workflow::WorkflowFastIndex::build(&workflow, &compiled_workflow);
+            let mut backend = runtime_state::WorkerBackend::new(models, native_components);
+            if shared {
+                backend.native_components = self.backend.native_components.clone();
+            }
             Ok(Self {
                 plan: Arc::new(runtime_state::WorkflowPlan {
                     #[cfg(feature = "workflow-test-support")]
@@ -3435,7 +3470,7 @@ impl WorkflowRuntime {
                 worker: runtime_state::WorkerRuntimeState::new(
                     self.worker.session_allocation_scope.clone(),
                 ),
-                backend: runtime_state::WorkerBackend::new(models, native_components),
+                backend,
             })
         }
     }
@@ -3546,6 +3581,22 @@ impl WorkflowRuntime {
         Ok(())
     }
     pub(crate) fn admit_named_programs(&self) -> anyhow::Result<()> {
+        for name in self
+            .plan
+            .workflow
+            .manifest
+            .streaming_program
+            .iter()
+            .chain(&self.plan.workflow.manifest.resident_programs)
+        {
+            self.backend
+                .models
+                .assets
+                .directory
+                .spec
+                .selected_workflow(Some(name))
+                .map_err(anyhow::Error::msg)?;
+        }
         // A model-authored selector is the authority, not a client request.
         // Prepare the finite declared programs cold, before publishing an Engine.
         for name in self

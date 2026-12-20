@@ -258,6 +258,25 @@ impl WorkflowRuntime {
         }
         match node {
             WorkflowNode::Sequence { nodes } => {
+                if !workflow.manifest.window_edges.is_empty()
+                    && std::ptr::eq(node, self.plan.compiled_workflow.graph())
+                    && self.backend.native_components.is_some()
+                {
+                    return self.run_windows(
+                        nodes,
+                        workflow,
+                        values,
+                        symbols,
+                        dynamic_symbols,
+                        workflow_request_count,
+                        emit_counts,
+                        final_state_refs,
+                        component_overrides,
+                        publication_journal,
+                        telemetry,
+                        host,
+                    );
+                }
                 for node in nodes {
                     self.run_workflow_node(
                         node,

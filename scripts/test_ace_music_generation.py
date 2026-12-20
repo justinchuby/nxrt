@@ -171,6 +171,7 @@ class PackageTest(unittest.TestCase):
                 root,
                 package,
                 package["pipeline"]["additional_workflows"]["render_audio"],
+                {},
             )
             manifest = json.loads((root / "manifest.json").read_text())
             variants = manifest["components"]["model"]["variants"]
@@ -187,8 +188,27 @@ class PackageTest(unittest.TestCase):
                 )
                 workflows[name] = doc["pipeline"]["workflow"]
             full = workflows["generate"]
-            self.assertEqual(full["components"], workflows["stream"]["components"])
-            self.assertEqual(full["steps"], workflows["stream"]["steps"])
+            stream = workflows["stream"]
+            for key, component in stream["components"].items():
+                self.assertEqual(full["components"][key], component)
+            entry = full["manifest"]["streaming_program"]
+            programs = json.loads((root / "inference_metadata.yaml").read_text())[
+                "pipeline"
+            ]["additional_workflows"]
+            self.assertEqual(
+                set(full["manifest"]["resident_programs"]),
+                {"codes", "render", "render_audio"},
+            )
+            for name in full["manifest"]["resident_programs"]:
+                self.assertNotIn("components", programs[name])
+                if name in ("codes", "render"):
+                    self.assertEqual(programs[name]["steps"], workflows[name]["steps"])
+            self.assertNotIn("components", programs[entry])
+            self.assertEqual(programs[entry]["steps"], stream["steps"])
+            self.assertEqual(
+                [e["cell"] for e in stream["manifest"]["window_edges"]],
+                ["music_codes", "song"],
+            )
             self.assertNotIn("lm_coda", workflows["render"]["components"])
             self.assertNotIn("audio_decoder", workflows["codes"]["components"])
             adapter = full["components"]["speech_text_assembly"]
@@ -197,7 +217,11 @@ class PackageTest(unittest.TestCase):
             )
             self.assertEqual(processor["segments"], [{"field": "input"}])
             for name, component in full["components"].items():
-                if name == "speech_text_assembly":
+                if name in {
+                    "speech_text_assembly",
+                    "stream_audio_plan",
+                    "stream_open_denoise_window",
+                }:
                     for variant in ("codes", "render"):
                         self.assertNotIn(name, workflows[variant]["components"])
                     continue
