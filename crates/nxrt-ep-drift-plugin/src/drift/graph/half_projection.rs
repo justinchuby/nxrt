@@ -54,14 +54,23 @@ impl Projection {
         let a = g.value(*x).tensor_shape()?;
         let b = g.value(*w).tensor_shape()?;
         let axes = nxrt_ir::gemm::GemmAxes::new(a.len(), b.len(), false, trans_b, true).ok()?;
-        let k = a[axes.a_k].as_static()?;
+        // A dynamic slice can lose its static contraction width. The weight
+        // still fixes K and concrete lowering rechecks both operand shapes.
+        let k = b[axes.b_k].as_static()?;
         let n = b[1 - axes.b_k].as_static()?;
         if k == 0
             || n == 0
-            || b[axes.b_k].as_static() != Some(k)
+            || a[axes.a_k].as_static().is_some_and(|inner| inner != k)
             || !axes
                 .output_dims(a, b)
-                .eq(g.value(*y).tensor_shape()?.iter())
+                // Shape inference may mint separate symbols for the same
+                // sliced extent. Concrete specialization checks the values.
+                .map(|dim| dim.as_static())
+                .eq(g
+                    .value(*y)
+                    .tensor_shape()?
+                    .iter()
+                    .map(|dim| dim.as_static()))
         {
             return None;
         }
@@ -304,6 +313,30 @@ mod tests {
         g.set_outputs(vec![y]);
         g.insert_node(node);
         g
+    }
+
+    #[test]
+    fn standalone_half_projection_uses_weight_width_when_slice_width_is_symbolic() {
+        use nxrt_ir::{Dim, SymbolId};
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let mut g = graph(dtype, 2, 16, 8, true, false);
+            let x = g.inputs()[0];
+            let mut shape = static_shape([1, 2, 16]);
+            shape[2] = Dim::Symbolic(SymbolId(0));
+            g.value_mut(x).set_shape(shape);
+            assert!(standalone_projection(&g, g.node(NodeId(0))));
+            let y = g.outputs()[0];
+            let mut input = static_shape([1, 2, 16]);
+            let mut output = static_shape([1, 2, 8]);
+            input[1] = Dim::Symbolic(SymbolId(1));
+            output[1] = Dim::Symbolic(SymbolId(2));
+            g.value_mut(x).set_shape(input);
+            g.value_mut(y).set_shape(output);
+            assert!(standalone_projection(&g, g.node(NodeId(0))));
+            g.value_mut(y).set_shape(static_shape([1, 2, 8]));
+            g.value_mut(x).set_shape(static_shape([1, 2, 17]));
+            assert!(!standalone_projection(&g, g.node(NodeId(0))));
+        }
     }
 
     #[test]

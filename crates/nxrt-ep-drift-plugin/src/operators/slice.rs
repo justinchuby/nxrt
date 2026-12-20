@@ -40,6 +40,13 @@ fn compatible_bounds(node: &Node, rank: usize, shapes: &[Shape]) -> bool {
     true
 }
 
+fn supported_type(dtype: DataType) -> bool {
+    matches!(
+        dtype,
+        DataType::Float32 | DataType::Float16 | DataType::BFloat16
+    ) || (cfg!(target_endian = "little") && dtype == DataType::Int64)
+}
+
 pub(super) fn supports(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> bool {
     let Some(data) = shapes.first() else {
         return false;
@@ -54,8 +61,7 @@ pub(super) fn supports(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> bo
         )
         .is_some()
         && dtypes.len() == node.inputs().len()
-        && (dtypes[0] == DataType::Float32
-            || (cfg!(target_endian = "little") && dtypes[0] == DataType::Int64))
+        && supported_type(dtypes[0])
         && node.inputs()[1..]
             .iter()
             .zip(&dtypes[1..])
@@ -171,7 +177,7 @@ impl Kernel for SliceKernel {
         if source.is_absent()
             || !source.is_contiguous()
             || !source.device.is_host_accessible()
-            || !matches!(source.dtype, DataType::Float32 | DataType::Int64)
+            || !supported_type(source.dtype)
         {
             return None;
         }
@@ -183,6 +189,16 @@ impl Kernel for SliceKernel {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        if inputs
+            .first()
+            .is_some_and(|x| matches!(x.dtype, DataType::Float16 | DataType::BFloat16))
+        {
+            // A half-word view can begin or end inside a GPU word. Preserve
+            // payload bits and copy only the selected runs on shared storage.
+            // SAFETY: Kernel execution supplies live, initialized inputs and
+            // writable outputs. The helper checks host access and overlap.
+            return unsafe { nxrt_ep_api::tensor::host_slice::copy_slice(inputs, outputs) };
+        }
         let plan = self.plan(inputs)?;
         let source = &inputs[0];
         let input_shape = source.shape;
@@ -193,7 +209,7 @@ impl Kernel for SliceKernel {
                 "ML Drift Slice requires one output".into(),
             ));
         };
-        if !matches!(source.dtype, DataType::Float32 | DataType::Int64)
+        if !supported_type(source.dtype)
             || source.is_absent()
             || !source.is_contiguous()
             || !source.device.device_type.is_host_accessible()
@@ -370,8 +386,19 @@ mod tests {
         let sym = Dim::Symbolic(SymbolId(0));
         let one = Dim::Static(1);
         let mut shapes = [vec![sym, one], vec![sym], vec![one], vec![one], vec![sym]];
-        let types = [DataType::Int64; 5];
-        assert!(supports(&node, &shapes, &types));
+        let mut types = [DataType::Int64; 5];
+        for dtype in [
+            DataType::Float16,
+            DataType::BFloat16,
+            DataType::Float32,
+            DataType::Int64,
+        ] {
+            types[0] = dtype;
+            assert!(supports(&node, &shapes, &types));
+        }
+        types[0] = DataType::String;
+        assert!(!supports(&node, &shapes, &types));
+        types[0] = DataType::Float32;
         shapes[3] = vec![Dim::Static(2)];
         assert!(!supports(&node, &shapes, &types));
         shapes[3] = vec![one, one];

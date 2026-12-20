@@ -11707,6 +11707,30 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
     })
 }
 
+/// Standalone projections use the same packed primitive as whole graphs.
+/// Require a complete, non-aliased boundary so the plugin input order is exact.
+pub(crate) fn standalone_projection(graph: &Graph, node: &Node) -> bool {
+    if node.op_type != "Gemm" || half_projection::Projection::parse(graph, node).is_none() {
+        return false;
+    }
+    let slots = node.inputs();
+    slots
+        .iter()
+        .enumerate()
+        .all(|(i, slot)| slot.is_some() && !slots[..i].contains(slot))
+}
+
+pub(crate) fn prepare_projection(api: Api, graph: &Graph, node: &Node) -> Result<Box<dyn Kernel>> {
+    let inputs = node.input_values().collect::<Vec<_>>();
+    let outputs = node.output_values().collect::<Vec<_>>();
+    let mut projection = graph
+        .isolate_region(&[node.id()], &inputs, &outputs)
+        .map_err(|e| invalid(format!("isolate Drift projection {}: {e}", node.name)))?;
+    // The standalone ABI binds weights through its input slots on each run.
+    projection.clear_initializers();
+    prepare(api, &projection)
+}
+
 pub(crate) fn prepare(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
     prepare_partition(
         api,
@@ -13992,6 +14016,10 @@ impl SymbolicGraph {
 }
 
 impl Kernel for SymbolicGraph {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        true
+    }
+
     fn set_constant_inputs(&mut self, constants: &[bool]) {
         self.constants = constants.to_vec();
     }

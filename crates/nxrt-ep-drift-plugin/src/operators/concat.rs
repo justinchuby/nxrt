@@ -1,4 +1,4 @@
-//! Dynamic, bit-preserving concatenation through the Drift graph builder.
+//! Bit-preserving concatenation on Drift graphs and shared half-word storage.
 
 use std::sync::{Arc, Mutex};
 
@@ -49,8 +49,10 @@ pub(super) fn supports(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> bo
         return false;
     };
     shapes.len() == dtypes.len()
-        && matches!(dtype, DataType::Float32 | DataType::Int64)
-        && (cfg!(target_endian = "little") || *dtype == DataType::Float32)
+        && (matches!(
+            dtype,
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32
+        ) || (cfg!(target_endian = "little") && *dtype == DataType::Int64))
         && dtypes.iter().all(|kind| kind == dtype)
         && shapes.iter().enumerate().all(|(index, shape)| {
             shape.len() == first.len()
@@ -87,6 +89,27 @@ struct Compiled {
 }
 
 impl Kernel for Concat {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        true
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        let shapes = inputs
+            .iter()
+            .map(|input| input.shape.to_vec())
+            .collect::<Vec<_>>();
+        let (_, shape) = output_shape(self.axis, &shapes).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift Concat axis {} is incompatible with {shapes:?}",
+                self.axis
+            ))
+        })?;
+        Ok(Some(vec![shape]))
+    }
+
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
         let [output] = outputs else {
             return Err(EpError::KernelFailed(
@@ -94,6 +117,15 @@ impl Kernel for Concat {
             ));
         };
         let dtype = output.dtype;
+        if matches!(dtype, DataType::Float16 | DataType::BFloat16) {
+            // A row can end halfway through a GPU word. Join slabs directly
+            // in shared storage without repacking either source.
+            // SAFETY: Kernel execution provides live initialized inputs and
+            // writable output. The helper handles host access and aliasing.
+            return unsafe {
+                nxrt_ep_api::tensor::host_concat::copy_concat(self.axis, inputs, outputs)
+            };
+        }
         let valid = |input: &TensorView<'_>| {
             input.dtype == dtype
                 && input.is_contiguous()
@@ -211,5 +243,17 @@ impl Kernel for Concat {
             return Err(diagnostic("execute Concat", &error));
         }
         Ok(())
+    }
+}
+
+#[test]
+fn concat_admits_matching_half_caches_with_odd_row_width() {
+    use nxrt_ir::{Attribute, NodeId, static_shape};
+    let mut node = Node::new(NodeId(0), "Concat", vec![], vec![]);
+    node.attributes.insert("axis".into(), Attribute::Int(-2));
+    let shapes = [static_shape([1, 2, 0, 3]), static_shape([1, 2, 5, 3])];
+    for dt in [DataType::Float16, DataType::BFloat16] {
+        assert!(supports(&node, &shapes, &[dt, dt]));
+        assert!(!supports(&node, &shapes, &[dt, DataType::Float32]));
     }
 }
