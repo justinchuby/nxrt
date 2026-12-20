@@ -22,6 +22,7 @@ type Handle = *mut ffi::NxrtDriftBuilder;
 pub(crate) struct Api {
     primitive: drift::Api,
     subgroup: bool,
+    max_workgroup_bytes: u32,
     tensor_ops: bool,
     needs_gles_log: bool,
 }
@@ -29,12 +30,14 @@ pub(crate) struct Api {
 impl Api {
     pub(crate) fn new(primitive: drift::Api, backend_name: &str) -> Result<Self> {
         let device = drift::Device::open_device(primitive.clone(), 0)?;
-        let caps = device.info()?.capabilities;
+        let info = device.info()?;
+        let caps = info.capabilities;
         let subgroup = caps & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
         let tensor_ops = caps & u64::from(ffi::NXRT_DRIFT_FFI_TENSOR_OPS) != 0;
         Ok(Self {
             primitive,
             subgroup,
+            max_workgroup_bytes: info.max_workgroup_bytes,
             tensor_ops,
             needs_gles_log: backend_name == "opengl_es",
         })
@@ -659,6 +662,10 @@ impl<'a> Builder<'a> {
             group,
             source,
         )
+    }
+
+    pub(crate) fn max_workgroup_bytes(&self) -> u32 {
+        self.api.max_workgroup_bytes
     }
 
     pub(crate) fn supports_subgroup(&self) -> bool {
@@ -2566,6 +2573,7 @@ MAIN_FUNCTION($0) {
             primitive: drift::Api::from_test_table(table),
             needs_gles_log: false,
             subgroup: false,
+            max_workgroup_bytes: 0,
             tensor_ops: false,
         }
     }

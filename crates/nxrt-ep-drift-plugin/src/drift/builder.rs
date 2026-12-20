@@ -156,6 +156,10 @@ impl Builder {
         self.device.table().shader.is_some()
     }
 
+    pub(crate) fn max_workgroup_bytes(&self) -> Result<u32> {
+        Ok(self.device.info()?.max_workgroup_bytes)
+    }
+
     pub(crate) fn supports_x_workgroup(&self, threads: u32) -> Result<bool> {
         let info = self.device.info()?;
         Ok(threads <= info.max_threads_per_group && threads <= info.max_group_size[0])
