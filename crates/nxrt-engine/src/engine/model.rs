@@ -2,11 +2,6 @@
 
 use super::*;
 
-/// Error message used when the ORT decode backend is unexpectedly missing its
-/// decoder session. Shared by [`Engine::ort_session`] and the few call sites
-/// that must borrow the session field disjointly from other mutable fields.
-pub(crate) const MISSING_ORT_SESSION: &str = "ORT backend must own a decoder session";
-
 pub(crate) type ExternalKvRequest = dyn Fn(
         &mut Engine,
         GenerateRequest,
@@ -56,11 +51,8 @@ pub struct Engine {
     pub(crate) kv_cache: PagedKvCache,
     /// Shared-prefix cache for reusing paged KV across sessions.
     pub(crate) prefix_cache: PrefixCache,
-    /// Token-only prefix index used by ORT-owned decode sessions until page import/export lands.
     /// KV tensor layout inferred from model present/past TensorInfo.
     pub(crate) kv_model: Option<KvModelInfo>,
-    /// ORT decode path selected by model I/O introspection.
-    pub(crate) decode_path: ModelDecodePath,
     /// Batch scheduler.
     pub(crate) scheduler: Scheduler,
     /// Per-device resource ceilings and shared scheduler byte budget.
@@ -69,8 +61,6 @@ pub struct Engine {
     /// reservation — which is why the workflow interpreter beside it holds
     /// none and this is not an `Option`.
     pub(crate) governor: Arc<EngineResourceGovernor>,
-    /// Persistent multi-turn session state, keyed by session id.
-    pub(crate) sessions: HashMap<SessionId, EngineSession>,
     /// Conversations continued through the interpreter's session-scoped state.
     ///
     /// A package whose components the interpreter invokes has no decode core to
@@ -83,11 +73,6 @@ pub struct Engine {
     /// with `WorkerId`, so different workers may intentionally mint the same
     /// local id without aliasing conversations.
     pub(crate) workflow_session_ids: SharedSessionIds,
-    /// Immutable ORT decoder model resource.
-    ///
-    /// Workers may clone this `Arc` without cloning mutable KV, bindings,
-    /// allocators, device values, or graph-capture state.
-    pub(crate) session: Option<Arc<Session>>,
     /// Native decoder session. Native execution is single-request and serialized
     /// by the server's fallback driver in this first milestone.
     pub(crate) native_session: Option<crate::native_decode::NativeDecodeSession>,
@@ -123,10 +108,6 @@ pub struct Engine {
     /// Stable model source hint used to namespace tiered prefix blocks when
     /// `state_identity` is not computed.
     pub(crate) tiered_prefix_model_hint: Vec<u8>,
-    /// Optional draft model used by the speculative decoding path.
-    pub(crate) draft: Option<DraftModel>,
-    /// Optional MTP head and target-side projections.
-    pub(crate) ort_mtp: Option<MtpModel>,
     /// Exactly one separately mutable Native proposer is loaded at a time.
     pub(crate) native_proposer: Option<NativeProposerModel>,
     /// Zero-reload hot-switchable speculative proposer pool (MTP, DFlash2, EAGLE-3).
@@ -134,8 +115,6 @@ pub struct Engine {
     /// Retained target device & GGUF import policy for hot-attaching sidecars
     /// onto an already-loaded Engine without reloading the trunk.
     pub(crate) sidecar_load_context: Option<SidecarLoadContext>,
-    /// Optional EAGLE-3 head and target-side embedding.
-    pub(crate) eagle3: Option<Eagle3Model>,
     /// Optional shared-KV draft proposer.
     /// Tokenizer loaded from the model directory.
     ///
@@ -156,16 +135,7 @@ pub struct Engine {
     /// configured as `Null` (the default), preserving in-process-only behavior.
     pub(crate) connector: ConnectorBridge,
     pub(crate) external_kv_request: Option<Arc<ExternalKvRequest>>,
-    /// ORT environment — MUST be the LAST field so it (and the plugin EP factory it owns via
-    /// RegisterExecutionProviderLibrary) drops AFTER every Session/draft/mtp/eagle3 field above.
-    /// Rust drops struct fields in declaration order; if the env dropped first, ORT would tear down
-    /// the plugin EP factory before the sessions, causing a teardown use-after-free (segfault) in
-    /// the Metal/MLX plugin EP's allocator/data-transfer/context release path.
-    ///
-    /// Tests that exercise pre-session validation may set this to `None` so they
-    /// stay model-free and do not touch the local ORT library.
     pub(crate) _prepared_model: Option<Arc<PreparedModel>>,
-    pub(crate) _environment: Option<Arc<Environment>>,
 }
 
 impl Engine {
@@ -208,13 +178,10 @@ impl Engine {
             kv_cache: PagedKvCache::new(1, 1),
             prefix_cache: PrefixCache::new(),
             kv_model: None,
-            decode_path: ModelDecodePath::Generic,
             scheduler: Scheduler::new(nxrt_scheduler::SchedulerConfig::default()),
             governor: Arc::new(governor),
-            sessions: HashMap::new(),
             workflow_sessions: HashMap::new(),
             workflow_session_ids: SharedSessionIds::new(),
-            session: None,
             native_session: None,
             resident_decoder_state: Default::default(),
             native_adapters: None,
@@ -229,14 +196,11 @@ impl Engine {
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
             tiered_prefix_store: None,
             tiered_prefix_model_hint: Vec::new(),
-            draft: None,
-            ort_mtp: None,
             native_proposer: None,
             proposer_pool: Arc::new(std::sync::Mutex::new(
                 crate::speculative::pool::ProposerPool::new(),
             )),
             sidecar_load_context: None,
-            eagle3: None,
             tokenizer: None,
             fim_config: None,
             num_speculative_tokens: 1,
@@ -245,7 +209,6 @@ impl Engine {
             connector: ConnectorBridge::null(),
             external_kv_request: None,
             _prepared_model: None,
-            _environment: None,
         }))
     }
 }
@@ -382,10 +345,7 @@ impl NativeProposerModel {
     }
 }
 
-pub(crate) enum MtpHeadModel {
-    Ort(Arc<Session>),
-    Native(Arc<crate::pipeline::NativeProposerGraph>),
-}
+pub(crate) struct MtpHeadModel(pub(crate) Arc<crate::pipeline::NativeProposerGraph>);
 impl MtpHeadModel {
     pub(crate) fn decode_with_config(
         &self,
@@ -396,33 +356,24 @@ impl MtpHeadModel {
         if bindings.is_empty() {
             return self.decode(options);
         }
-        match self {
-            Self::Native(head) => Ok(
-                nxrt_decode::recurrent_head::MtpDecodeSession::from_executor_with_state_bindings(
-                    head.executor(),
-                    options,
-                    &bindings,
-                )?,
-            ),
-            Self::Ort(_) => anyhow::bail!(
-                "Reference MTP does not own indexed AcceptedPrefix; select the declared Native CPU participant instead of inferring append KV"
-            ),
-        }
+        Ok(
+            nxrt_decode::recurrent_head::MtpDecodeSession::from_executor_with_state_bindings(
+                self.0.executor(),
+                options,
+                &bindings,
+            )?,
+        )
     }
     pub(crate) fn decode(
         &self,
         options: nxrt_mobius::proposal::mtp::MtpDecodeOptions,
     ) -> anyhow::Result<nxrt_decode::recurrent_head::MtpDecodeSession<'static>> {
-        Ok(match self {
-            Self::Ort(session) => nxrt_decode::recurrent_head::MtpDecodeSession::from_executor(
-                Arc::clone(session).owned_proposal_executor()?,
+        Ok(
+            nxrt_decode::recurrent_head::MtpDecodeSession::from_executor(
+                self.0.executor(),
                 options,
             )?,
-            Self::Native(head) => nxrt_decode::recurrent_head::MtpDecodeSession::from_executor(
-                head.executor(),
-                options,
-            )?,
-        })
+        )
     }
 }
 
@@ -464,12 +415,9 @@ impl ValidatedNativeMtpTarget {
 
 /// A Prepared owner is published only after actual target admission, complete
 /// loaded-head inventory validation and successful funded physical construction.
-pub(crate) enum NativeMtpModelOwner {
-    ReferenceBackend,
-    Prepared {
-        owner: crate::native_speculative::NativeScopedMtpProposer,
-        target: ValidatedNativeMtpTarget,
-    },
+pub(crate) struct NativeMtpModelOwner {
+    pub(crate) owner: crate::native_speculative::NativeScopedMtpProposer,
+    pub(crate) target: ValidatedNativeMtpTarget,
 }
 
 pub(crate) struct MtpModel {
@@ -478,11 +426,10 @@ pub(crate) struct MtpModel {
     pub(crate) config: MtpConfig,
     pub(crate) runtime_config: ResolvedMtpConfig,
     pub(crate) session: MtpHeadModel,
+    #[cfg(test)]
     pub(crate) embedder: MtpEmbedder,
+    #[cfg(test)]
     pub(crate) lm_head: MtpLmHead,
-    pub(crate) hidden_output: String,
-    pub(crate) kv_mode: nxrt_metadata::ProposalCacheMode,
-    pub(crate) num_speculative_tokens: usize,
 }
 
 impl MtpModel {
@@ -505,53 +452,39 @@ impl MtpModel {
         lm_head: &MtpLmHead,
         target: Option<&crate::native_decode::NativeDecodeSession>,
     ) -> anyhow::Result<NativeMtpModelOwner> {
-        match session {
-            MtpHeadModel::Ort(_) => Ok(NativeMtpModelOwner::ReferenceBackend),
-            MtpHeadModel::Native(head) => {
-                let target = ValidatedNativeMtpTarget::admit(
+        let head = &session.0;
+        let target = ValidatedNativeMtpTarget::admit(
                     target.context("Native MTP publication requires its actual loaded target; the reference constructor cannot mint a Native participant")?, config,
                 )?;
-                anyhow::ensure!(
-                    target.scope.same_scope(&head.semantic_allocation_scope()?),
-                    "Native MTP head and actual target have different Host/process scopes; bind the original target scope before publishing the participant"
-                );
-                let mut proposer = Self::proposer_from_parts(
-                    session,
-                    config,
-                    config.public_config.kv_mode,
-                    embedder.clone(),
-                    lm_head.clone(),
-                )?;
-                proposer.with_native_decode(|session, _, _| {
+        anyhow::ensure!(
+            target.scope.same_scope(&head.semantic_allocation_scope()?),
+            "Native MTP head and actual target have different Host/process scopes; bind the original target scope before publishing the participant"
+        );
+        let mut proposer = Self::proposer_from_parts(
+            session,
+            config,
+            config.public_config.kv_mode,
+            embedder.clone(),
+            lm_head.clone(),
+        )?;
+        proposer.with_native_decode(|session, _, _| {
                     config.require_native_head_contract(session)
                 }).context("admit every loaded Native MTP head input before publishing its original participant")?;
-                Ok(NativeMtpModelOwner::Prepared {
+        Ok(NativeMtpModelOwner {
                     owner: crate::native_speculative::NativeScopedMtpProposer::new(
                         proposer, Arc::clone(head), config,
                     ).context("prepare the funded original complete Native MTP participant before Model publication; no head forward or target seed is executed")?,
                     target,
                 })
-            }
-        }
     }
 
     pub(crate) fn native_physical_owner(
         &self,
     ) -> anyhow::Result<crate::native_speculative::NativeScopedMtpProposer> {
-        match &self.native_owner {
-            NativeMtpModelOwner::Prepared { owner, .. } => Ok(owner.clone()),
-            NativeMtpModelOwner::ReferenceBackend => anyhow::bail!(
-                "Native MTP state requires its funded original Native participant prepared before Model publication; reload through the Native backend instead of initializing an owner during import"
-            ),
-        }
+        Ok(self.native_owner.owner.clone())
     }
     pub(crate) fn native_target_contract(&self) -> anyhow::Result<ValidatedNativeMtpTarget> {
-        match &self.native_owner {
-            NativeMtpModelOwner::Prepared { target, .. } => Ok(target.clone()),
-            NativeMtpModelOwner::ReferenceBackend => anyhow::bail!(
-                "Reference MTP has no validated Native target participant; select the Native backend"
-            ),
-        }
+        Ok(self.native_owner.target.clone())
     }
     pub(crate) fn capture_native_state(
         &self,
@@ -596,17 +529,6 @@ impl MtpModel {
         )
     }
 
-    pub(crate) fn proposer(
-        &self,
-    ) -> anyhow::Result<crate::speculative::MtpProposer<'static, MtpEmbedder, MtpLmHead>> {
-        Self::proposer_from_parts(
-            &self.session,
-            &self.runtime_config,
-            self.kv_mode,
-            self.embedder.clone(),
-            self.lm_head.clone(),
-        )
-    }
     fn proposer_from_parts(
         session: &MtpHeadModel,
         config: &ResolvedMtpConfig,
@@ -633,16 +555,6 @@ impl MtpModel {
             config.cache_scope(),
         )
     }
-}
-
-pub(crate) struct Eagle3Model {
-    pub(crate) config: Eagle3Config,
-    pub(crate) session: Arc<Session>,
-    pub(crate) embedder: LinearEmbedder,
-    pub(crate) token_map: Option<Vec<TokenId>>,
-    pub(crate) hidden_outputs: Vec<String>,
-    pub(crate) kv_mode: nxrt_metadata::ProposalCacheMode,
-    pub(crate) num_speculative_tokens: usize,
 }
 
 #[derive(Clone)]
@@ -712,7 +624,7 @@ impl Engine {
     /// post-warmup state reset errors are returned so callers never publish an
     /// engine with dirty KV/recurrent state.
     ///
-    /// No-op for CPU/ORT/CUDA engines or when `NXRT_SKIP_WARMUP=1`.
+    /// No-op for CPU/CUDA engines or when `NXRT_SKIP_WARMUP=1`.
     pub fn warmup_plugin_pipelines(&mut self) -> anyhow::Result<()> {
         if std::env::var_os("NXRT_SKIP_WARMUP").as_deref() == Some(std::ffi::OsStr::new("1")) {
             return Ok(());
@@ -1134,43 +1046,11 @@ impl Engine {
             options.num_speculative_tokens = Some(self.num_speculative_tokens);
         }
     }
+    #[cfg(test)]
     pub(crate) fn mtp_model(&self) -> Option<&MtpModel> {
-        if self.decode_backend == EngineDecodeBackend::Native {
-            return self
-                .native_proposer
-                .as_ref()
-                .and_then(NativeProposerModel::as_mtp);
-        }
-        self.ort_mtp.as_ref()
-    }
-}
-
-#[cfg(test)]
-mod ownership_tests {
-    use super::*;
-
-    fn assert_arc_session(_: &Arc<Session>) {}
-
-    fn assert_engine_session_holders(
-        engine: &Engine,
-        draft: &DraftModel,
-        mtp: &MtpModel,
-        eagle3: &Eagle3Model,
-    ) {
-        if let Some(session) = &engine.session {
-            assert_arc_session(session);
-        }
-        assert_arc_session(&draft.session);
-        match &mtp.session {
-            MtpHeadModel::Ort(session) => assert_arc_session(session),
-            MtpHeadModel::Native(_) => {}
-        }
-        assert_arc_session(&eagle3.session);
-    }
-
-    #[test]
-    fn primary_and_speculative_ort_session_holders_are_arc_owned() {
-        let _ = assert_engine_session_holders as fn(&Engine, &DraftModel, &MtpModel, &Eagle3Model);
+        self.native_proposer
+            .as_ref()
+            .and_then(NativeProposerModel::as_mtp)
     }
 }
 

@@ -23,44 +23,6 @@ pub(crate) fn run_decode_session_logits(
     Ok(result)
 }
 
-/// Greedy fast-path sibling of [`run_decode_session_logits`]: advance the
-/// runner one step and return only the argmax token id, or `None` if the runner
-/// cannot select internally. Callers gate this on
-/// [`DecodeState::runner_supports_argmax`], so `None` should not occur in
-/// practice once the fast path is chosen.
-pub(crate) fn run_decode_session_argmax(
-    decode_state: &mut DecodeState,
-    token_ids: &[TokenId],
-    past_len: usize,
-) -> anyhow::Result<Option<u32>> {
-    align_runner_cursor(decode_state, token_ids, past_len)?;
-    let result = decode_state
-        .runner
-        .as_mut()
-        .context("decode session runner not initialized")?
-        .as_backend()
-        .decode_argmax(token_ids, past_len)
-        .map_err(map_decode_context_error)?;
-    Ok(result)
-}
-
-pub(crate) fn run_decode_session_sampled(
-    decode_state: &mut DecodeState,
-    token_ids: &[TokenId],
-    past_len: usize,
-    params: &DeviceSampleParams,
-) -> anyhow::Result<Option<u32>> {
-    align_runner_cursor(decode_state, token_ids, past_len)?;
-    let result = decode_state
-        .runner
-        .as_mut()
-        .context("decode session runner not initialized")?
-        .as_backend()
-        .decode_sampled(token_ids, past_len, params)
-        .map_err(map_decode_context_error)?;
-    Ok(result)
-}
-
 /// Align the runner's KV cursor to `past_len`, rewinding if it is ahead and
 /// erroring if it is behind (replay is required). Shared by the logits and
 /// argmax decode-session entry points.

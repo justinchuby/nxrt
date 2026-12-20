@@ -14,8 +14,7 @@ fn managed_engine() -> anyhow::Result<(Engine, HostTensorAllocator)> {
     Ok((engine, allocator))
 }
 fn managed_engine_with_memory() -> anyhow::Result<(Engine, HostTensorAllocator, CpuBufferMemory)> {
-    let mut engine =
-        super::tests::model_free_rewind_test_engine(PagedKvCache::new(1, 1), HashMap::new())?;
+    let mut engine = super::tests::model_free_test_engine(PagedKvCache::new(1, 1))?;
     let limits = ResourceLimits {
         host_ram_limit: ResourceLimit::Bytes(1024 * 1024),
         ..ResourceLimits::default()

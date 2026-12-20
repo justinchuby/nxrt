@@ -29,6 +29,7 @@ pub(crate) struct DecodeState {
     pub(super) loop_state: HashMap<String, Value>,
     pub(super) positions: Option<PositionProgram>,
     pub(super) next_positions: Option<Vec<i64>>,
+
     pub(super) sliding_window: Option<usize>,
     pub(super) sink_tokens: usize,
     pub(super) retained_kv_len: usize,
@@ -60,141 +61,6 @@ pub(crate) struct DecodeTurnBaseline {
 }
 
 impl DecodeState {
-    pub(crate) fn fixed_state_names(&self) -> Vec<String> {
-        let mut names = self
-            .io
-            .state_pairs
-            .iter()
-            .map(|(input, _)| input.clone())
-            .collect::<Vec<_>>();
-        for name in self.loop_state.keys() {
-            if !names.contains(name) {
-                names.push(name.clone());
-            }
-        }
-        names.sort();
-        names
-    }
-
-    /// Clone every mutable decoder value into a freshly constructed state for
-    /// a semantic session fork.
-    ///
-    /// `target` must come from the same engine/model configuration. Fixed
-    /// recurrent and convolution bindings are deep-cloned. A runner is admitted
-    /// only when it can export owned KV and the fresh runner can import it;
-    /// fixed shared-buffer/static-cache identities are refused before a child
-    /// sequence is created.
-    pub(crate) fn clone_for_session_fork(
-        &self,
-        mut target: DecodeState,
-        materialized_len: usize,
-        participant: &str,
-        backend: &str,
-    ) -> anyhow::Result<DecodeState> {
-        if self.has_test_runner_marker() {
-            anyhow::bail!(
-                "cannot fork participant '{participant}' state type 'runner-backed test backend' \
-                 on backend '{backend}': the backend declares no independent clone/import \
-                 capability"
-            );
-        }
-        if self.use_kv {
-            let actual = self.current_kv_len();
-            anyhow::ensure!(
-                actual == materialized_len,
-                "cannot fork participant '{participant}' on backend '{backend}': decoder KV \
-                 materialization is at token {actual}, but the committed semantic baseline is at \
-                 token {materialized_len}; materialize the complete committed prefix first"
-            );
-        }
-
-        let mut loop_state = HashMap::with_capacity(self.loop_state.len());
-        for (name, value) in &self.loop_state {
-            loop_state.insert(
-                name.clone(),
-                clone_value(value).with_context(|| {
-                    format!(
-                        "cannot fork participant '{participant}' fixed state '{name}' with dtype \
-                         {:?} on backend '{backend}'",
-                        value.dtype()
-                    )
-                })?,
-            );
-        }
-
-        match (&self.runner, &mut target.runner) {
-            (None, None) => {
-                let mut past = HashMap::with_capacity(self.past.len());
-                for (name, value) in &self.past {
-                    past.insert(
-                        name.clone(),
-                        clone_value(value).with_context(|| {
-                            format!(
-                                "cannot fork participant '{participant}' KV tensor '{name}' with \
-                                 dtype {:?} on backend '{backend}'",
-                                value.dtype()
-                            )
-                        })?,
-                    );
-                }
-                target.past = past;
-                target.kv_len = self.kv_len;
-            }
-            (Some(DecodeRunner::PastPresent(source)), Some(DecodeRunner::PastPresent(target))) => {
-                if source.mode() != DecodeKvMode::ZeroCopyRebind
-                    || target.mode() != DecodeKvMode::ZeroCopyRebind
-                {
-                    anyhow::bail!(
-                        "cannot fork participant '{participant}' state type \
-                         'past-present shared-buffer KV' on backend '{backend}': the runner owns \
-                         fixed mutable buffers with no independent export/import path; configure \
-                         zero-copy rebind KV or use a backend that implements semantic clone"
-                    );
-                }
-                if materialized_len > 0 {
-                    let exported = source.export_kv().with_context(|| {
-                        format!(
-                            "cannot export participant '{participant}' from backend '{backend}'"
-                        )
-                    })?;
-                    target
-                        .import_kv(materialized_len, exported)
-                        .with_context(|| {
-                            format!(
-                                "cannot import participant '{participant}' into an independent \
-                             backend '{backend}' runner"
-                            )
-                        })?;
-                }
-            }
-            (Some(DecodeRunner::StaticCache(_)), Some(DecodeRunner::StaticCache(_))) => {
-                anyhow::bail!(
-                    "cannot fork participant '{participant}' state type 'indexed static-cache \
-                     buffers' on backend '{backend}': the runner exposes a rewind cursor but no \
-                     independent buffer clone/import operation"
-                );
-            }
-            (Some(DecodeRunner::Native(_)), Some(DecodeRunner::Native(_))) => {
-                anyhow::bail!(
-                    "cannot fork participant '{participant}' state type 'native decoder KV and \
-                     recurrent state' on backend '{backend}': native per-session snapshot/import \
-                     is not implemented"
-                );
-            }
-            _ => {
-                anyhow::bail!(
-                    "cannot fork participant '{participant}' on backend '{backend}': source and \
-                     child decoder state resolved different runner types"
-                );
-            }
-        }
-
-        target.loop_state = loop_state;
-        target.next_positions = self.next_positions.clone();
-        target.retained_kv_len = self.retained_kv_len;
-        Ok(target)
-    }
-
     /// Unbounded reference state for small test fixtures.
     #[cfg(test)]
     pub(crate) fn new_with_io(
@@ -273,7 +139,7 @@ impl DecodeState {
                 positions,
                 fixed_state_budget_bytes,
             ),
-            ModelDecodePath::StaticCache { .. } => {
+            ModelDecodePath::StaticCache => {
                 let resolved = ResolvedIo::resolve_with_positions(session.as_ref(), io, positions)?;
                 if !resolved.state_pairs.is_empty() || positions.is_some() {
                     anyhow::bail!(
@@ -356,10 +222,6 @@ impl DecodeState {
 
     pub(crate) fn is_windowed(&self) -> bool {
         self.sliding_window.is_some()
-    }
-
-    pub(crate) fn sliding_window(&self) -> Option<usize> {
-        self.sliding_window
     }
 
     /// Number of pinned leading attention-sink tokens (0 if disabled).
@@ -485,22 +347,6 @@ impl DecodeState {
         self.truncate_past(self.current_kv_len(), target)
     }
 
-    /// Whether the active runner can select the greedy token internally via
-    /// [`DecodeBackend::decode_argmax`] without materializing host logits. Only
-    /// the shared-buffer past/present runner supports this today; the check is
-    /// side-effect-free so callers can decide before consuming any input.
-    pub(crate) fn runner_supports_argmax(&self) -> bool {
-        self.runner
-            .as_ref()
-            .is_some_and(DecodeRunner::supports_argmax)
-    }
-
-    pub(crate) fn runner_supports_sampled(&self) -> bool {
-        self.runner
-            .as_ref()
-            .is_some_and(DecodeRunner::supports_sampled)
-    }
-
     /// Drop the KV for everything past `target_len`, so a prompt that diverges
     /// from the retained context can still reuse the part it shares.
     ///
@@ -528,26 +374,6 @@ impl DecodeState {
             sliding_window: None,
             sink_tokens: 0,
             retained_kv_len: 0,
-            runner: None,
-            test_runner_marker: false,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test_windowed(sliding_window: usize, retained_kv_len: usize) -> Self {
-        Self {
-            use_kv: true,
-            past: HashMap::new(),
-            kv_len: 0,
-            present_to_past: HashMap::new(),
-            kv_inputs: Vec::new(),
-            io: ResolvedIo::default(),
-            loop_state: HashMap::new(),
-            positions: None,
-            next_positions: None,
-            sliding_window: Some(sliding_window),
-            sink_tokens: 0,
-            retained_kv_len,
             runner: None,
             test_runner_marker: false,
         }
@@ -738,60 +564,6 @@ impl DecodeState {
             self.next_positions = None;
         }
         Ok(())
-    }
-
-    /// Whether this state's runner can hand off its KV cache as owned host
-    /// tensors (export/import) — true only for a `PastPresent` runner in
-    /// [`DecodeKvMode::ZeroCopyRebind`]. Shared-buffer / static-cache runners own
-    /// fixed device buffers that are not portable across sessions, so the
-    /// connector cannot extract or inject their KV.
-    pub(crate) fn runner_supports_kv_handoff(&self) -> bool {
-        matches!(
-            &self.runner,
-            Some(DecodeRunner::PastPresent(session))
-                if session.mode() == DecodeKvMode::ZeroCopyRebind
-        )
-    }
-
-    pub(crate) fn runner_prefix_bytes(&self, len: usize) -> anyhow::Result<u64> {
-        match &self.runner {
-            Some(DecodeRunner::PastPresent(session)) => Ok(session.kv_prefix_bytes(len)?),
-            _ => anyhow::bail!("this decoder runner cannot export a portable KV prefix"),
-        }
-    }
-
-    pub(crate) fn export_runner_prefix(&self, len: usize) -> anyhow::Result<Vec<(String, Value)>> {
-        match &self.runner {
-            Some(DecodeRunner::PastPresent(session)) => Ok(session.export_kv_prefix(len)?),
-            _ => anyhow::bail!("this decoder runner cannot export a portable KV prefix"),
-        }
-    }
-
-    /// Export the runner's current KV as owned `(past_key_values.* name, Value)`
-    /// pairs covering `[0, runner_len())`. Only valid when
-    /// [`runner_supports_kv_handoff`](Self::runner_supports_kv_handoff) is true.
-    pub(crate) fn export_runner_kv(&self) -> anyhow::Result<Vec<(String, Value)>> {
-        match &self.runner {
-            Some(DecodeRunner::PastPresent(session)) => Ok(session.export_kv()?),
-            _ => anyhow::bail!("no ZeroCopyRebind PastPresent runner to export KV from"),
-        }
-    }
-
-    /// Replace the runner's KV with `kv` (covering `len` tokens) so the next
-    /// decode step continues from `len` tokens of context. Only valid when
-    /// [`runner_supports_kv_handoff`](Self::runner_supports_kv_handoff) is true.
-    pub(crate) fn import_runner_kv(
-        &mut self,
-        len: usize,
-        kv: Vec<(String, Value)>,
-    ) -> anyhow::Result<()> {
-        match &mut self.runner {
-            Some(DecodeRunner::PastPresent(session)) => {
-                session.import_kv(len, kv)?;
-                Ok(())
-            }
-            _ => anyhow::bail!("no ZeroCopyRebind PastPresent runner to import KV into"),
-        }
     }
 
     pub(crate) fn apply_window_after_step(

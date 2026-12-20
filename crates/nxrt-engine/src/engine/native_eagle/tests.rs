@@ -748,12 +748,6 @@ fn engine_actual_eagle_default_and_named_fork_run_independent_native_graph_and_e
         let target = package(&target_fixture)?;
         let mut actual = engine(&target, Some(&head_fixture))?;
         let mut plain = engine(&target, None)?;
-        assert!(
-            actual._environment.is_none()
-                && actual.eagle3.is_none()
-                && actual.ort_mtp.is_none()
-                && actual.draft.is_none()
-        );
         let id = named.then(|| actual.create_session()).transpose()?;
         let plain_id = named.then(|| plain.create_session()).transpose()?;
         let run = |engine: &mut crate::Engine, id: Option<crate::SessionId>, request| match id {

@@ -478,18 +478,7 @@ pub struct PhaseObservation {
 pub fn phase_for_worker_command(class: ExecutionClass) -> PhaseObservation {
     phase(class)
 }
-pub(crate) fn prompt_if_unclassified() -> PhaseObservation {
-    let current = CONTEXT.with(|c| {
-        c.borrow()
-            .as_ref()
-            .map_or(ExecutionClass::Unclassified, |c| c.class)
-    });
-    phase(if current == ExecutionClass::Unclassified {
-        ExecutionClass::Prompt
-    } else {
-        current
-    })
-}
+
 pub(crate) fn phase(class: ExecutionClass) -> PhaseObservation {
     let previous = CONTEXT.with(|c| {
         c.borrow_mut().as_mut().map(|context| {
@@ -1148,7 +1137,7 @@ mod tests {
         assert_eq!(failed.incomplete_observations, 0);
     }
     #[test]
-    fn actual_reference_sampler_scrape_between_forward_and_selection_preserves_rate_pair()
+    fn actual_native_sampler_scrape_between_forward_and_selection_preserves_rate_pair()
     -> anyhow::Result<()> {
         struct ScrapingSampler {
             metrics: Arc<ExecutionMetrics>,
@@ -1173,7 +1162,7 @@ mod tests {
         let mut engine = crate::Engine::from_dir(
             &root,
             crate::EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Ort,
+                decode_backend: crate::EngineDecodeBackend::Native,
                 ..Default::default()
             },
         )?;
@@ -1259,18 +1248,14 @@ mod tests {
         assert_eq!(completed.busy_slots, 2);
     }
     #[test]
-    fn actual_reference_and_native_priority_preserve_prompt_provenance() -> anyhow::Result<()> {
+    fn ordinary_and_prioritized_native_preserve_prompt_provenance() -> anyhow::Result<()> {
         for prioritized in [false, true] {
             let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tests/fixtures/tiny-native-engine");
             let mut engine = crate::Engine::from_dir(
                 &root,
                 crate::EngineConfig {
-                    decode_backend: if prioritized {
-                        crate::EngineDecodeBackend::Native
-                    } else {
-                        crate::EngineDecodeBackend::Ort
-                    },
+                    decode_backend: crate::EngineDecodeBackend::Native,
                     ..Default::default()
                 },
             )?;
@@ -1305,12 +1290,11 @@ mod tests {
                 "prioritized={prioritized}: generated KV-tail replay is not prompt input"
             );
             assert_eq!(observed.predicted_tokens, 2);
-            // Native leaves the last selected token pending. The reference
-            // executes one more forward to populate its paged KV mirror.
-            let forwards = if prioritized { 2 } else { 3 };
+            // Both paths keep the last selection pending.
+            let forwards = 2;
             assert_eq!(observed.ordinary_forwards, forwards);
             assert_eq!(observed.busy_slots, forwards);
-            assert_eq!(observed.maximum_context, if prioritized { 3 } else { 4 });
+            assert_eq!(observed.maximum_context, 3);
             if prioritized {
                 assert_eq!(result.retained_cache_tokens, 3);
             }

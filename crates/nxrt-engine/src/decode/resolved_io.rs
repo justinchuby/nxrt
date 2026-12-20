@@ -16,7 +16,6 @@ pub(crate) struct ResolvedIo {
     pub(crate) inputs_embeds_input: Option<String>,
     pub(crate) attention_mask_input: Option<String>,
     pub(crate) position_ids_input: Option<String>,
-    pub(crate) logits_output: Option<String>,
     /// `(past_input, present_output)` pairs, positionally paired. Empty for a
     /// non-KV graph.
     pub(crate) kv_pairs: Vec<(String, String)>,
@@ -306,7 +305,7 @@ impl ResolvedIo {
                  port's role in pipeline.workflow.components.<component>.ports.roles"
             );
         }
-        let logits_output =
+        let _logits_output =
             output("logits_output", is_rank_one_to_three_output)?.with_context(|| {
                 "cannot resolve logits_output from tensor shape; declare the port's role in pipeline.workflow.components.<component>.ports.roles"
             })?;
@@ -326,7 +325,6 @@ impl ResolvedIo {
             inputs_embeds_input,
             attention_mask_input: None,
             position_ids_input: None,
-            logits_output: Some(logits_output),
             kv_pairs: Vec::new(),
             state_pairs: Vec::new(),
         })
@@ -408,7 +406,7 @@ impl ResolvedIo {
                     .map(|pair| pair.output.as_str()),
             )
             .collect::<HashSet<_>>();
-        let logits_output = resolve_port(
+        let _logits_output = resolve_port(
             session.outputs(),
             io.logits_output.as_deref(),
             "logits_output",
@@ -496,7 +494,6 @@ impl ResolvedIo {
             inputs_embeds_input,
             attention_mask_input: io.attention_mask_input.clone(),
             position_ids_input,
-            logits_output: Some(logits_output),
             kv_pairs,
             state_pairs,
         })

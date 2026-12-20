@@ -546,43 +546,6 @@ impl ModelMemoryPlan {
             .sum()
     }
 
-    /// Build a KV page pool that leases from this plan's governor.
-    ///
-    /// The pool holds its own lease -- `PagedKvCache` takes one at construction
-    /// so it cannot exist without one -- which is why this hands the governor
-    /// over rather than reserving here. What it does own is the
-    /// `(governor, tier, holder)` triple, so a call site says what pool it wants
-    /// and how big, and cannot pass the device tier for a pool that is
-    /// host-allocated.
-    pub(crate) fn kv_pool(
-        &self,
-        holder: Holder,
-        page_size: usize,
-        dtype: nxrt_kv::KvDType,
-        layer_configs: Vec<nxrt_kv::LayerTensorConfig>,
-        pages: usize,
-    ) -> Result<nxrt_kv::PagedKvCache, nxrt_kv::KvError> {
-        let cache = nxrt_kv::PagedKvCache::new_leased(
-            page_size,
-            dtype,
-            layer_configs,
-            pages,
-            &self.governor,
-            holder.tier(),
-            holder.id(),
-        )?;
-        // Recorded here rather than at the call site because this is the only
-        // place a governed pool is built, so admission cannot be shown a stale
-        // figure by someone forgetting to report one.
-        if holder.tier() == Tier::Device {
-            self.kv_pool_bytes.fetch_add(
-                cache.pool_lease_bytes().unwrap_or(0),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
-        Ok(cache)
-    }
-
     /// Bytes free on `tier` right now.
     ///
     /// Read from the ledger rather than from this plan's own entries, so it

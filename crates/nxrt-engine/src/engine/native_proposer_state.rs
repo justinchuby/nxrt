@@ -1,5 +1,5 @@
 //! Closed Native proposer ownership. Capsules retain their actual funded state.
-use super::model::{MtpHeadModel, MtpModel, NativeProposerModel};
+use super::model::{MtpModel, NativeProposerModel};
 use anyhow::Context;
 
 #[derive(Clone)]
@@ -11,12 +11,7 @@ pub(crate) enum NativeProposerState {
 }
 
 pub(super) fn mtp_head(model: &MtpModel) -> anyhow::Result<&crate::pipeline::NativeProposerGraph> {
-    match &model.session {
-        MtpHeadModel::Native(head) => Ok(head),
-        MtpHeadModel::Ort(_) => anyhow::bail!(
-            "Native proposer ownership found an ORT MTP head; reload the package with a Native head rather than sharing a foreign execution backend"
-        ),
-    }
+    Ok(&model.session.0)
 }
 
 impl NativeProposerState {

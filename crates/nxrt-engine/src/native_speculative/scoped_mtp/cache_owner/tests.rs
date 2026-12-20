@@ -1635,18 +1635,15 @@ fn assert_conditioning_portable_roundtrip(
         )?;
         Ok(MtpModel {
             native_portable_binding: Some(binding),
-            native_owner: crate::engine::NativeMtpModelOwner::Prepared {
+            native_owner: crate::engine::NativeMtpModelOwner {
                 owner,
                 target: crate::engine::ValidatedNativeMtpTarget::admit(target, config)?,
             },
             config: config.public_config.clone(),
             runtime_config: config.clone(),
-            session: MtpHeadModel::Native(head),
+            session: MtpHeadModel(head),
             embedder,
             lm_head,
-            hidden_output: "target.hidden".into(),
-            kv_mode: ProposalCacheMode::GrowCache,
-            num_speculative_tokens: 2,
         })
     }
     let source_head = source.0.try_borrow()?.head.clone();

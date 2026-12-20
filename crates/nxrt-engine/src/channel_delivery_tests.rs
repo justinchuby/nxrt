@@ -266,17 +266,6 @@ fn cancelled_then_retry(backend: EngineDecodeBackend) -> anyhow::Result<()> {
     Ok(())
 }
 #[test]
-#[ignore = "explicit ORT reference test; requires ORT runtime"]
-fn ort_atomic_channels_scalar_unicode_empty_and_plain_use_actual_transition_head()
--> anyhow::Result<()> {
-    atomic_cases(EngineDecodeBackend::Ort)
-}
-#[test]
-#[ignore = "explicit ORT reference test; requires ORT runtime"]
-fn ort_precommit_channel_cancel_has_no_callbacks_and_same_session_retries() -> anyhow::Result<()> {
-    cancelled_then_retry(EngineDecodeBackend::Ort)
-}
-#[test]
 fn native_atomic_channels_scalar_unicode_empty_and_plain_use_actual_transition_head()
 -> anyhow::Result<()> {
     atomic_cases(EngineDecodeBackend::Native)

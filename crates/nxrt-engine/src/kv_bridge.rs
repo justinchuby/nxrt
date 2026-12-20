@@ -1,18 +1,25 @@
 //! KV model metadata, paged-cache mirroring, and rewind helpers.
 
+#[cfg(test)]
 use crate::config::SessionId;
+#[cfg(test)]
 use crate::decode::DecodeState;
 use crate::kv_sizing::{KvDimension, KvStorageType, KvTensorSpec};
 use crate::logits::TokenId;
-use crate::session::{DraftModel, DraftSession, EngineSession};
+#[cfg(test)]
+use crate::session::EngineSession;
 use anyhow::Context;
+#[cfg(test)]
 use nxrt_kv::{
-    KvCacheOps, KvDType, KvLayerPayload, KvPayload, KvPayloadDtype, LayerKv, LayerTensorConfig,
-    PageId, PageTensorConfig, PagedKvCache,
+    KvCacheOps, KvLayerPayload, KvPayload, KvPayloadDtype, LayerKv, PageId, PagedKvCache,
 };
+use nxrt_kv::{KvDType, LayerTensorConfig, PageTensorConfig};
+#[cfg(test)]
 use nxrt_model_io::Value;
 use nxrt_model_io::{DataType, GraphIo, TensorInfo};
+#[cfg(test)]
 use nxrt_ort::Session;
+#[cfg(test)]
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -36,6 +43,7 @@ impl KvModelInfo {
     /// The tensor config for a single exported KV layer, carrying that layer's
     /// own `num_kv_heads`/`head_dim` while inheriting the shared `num_layers`,
     /// `page_size` and `dtype`.
+    #[cfg(test)]
     pub(crate) fn layer_tensor_config(&self, layer: usize) -> PageTensorConfig {
         let geom = self.layer_configs[layer];
         PageTensorConfig {
@@ -50,7 +58,9 @@ impl KvModelInfo {
 
 #[derive(Debug, Clone)]
 pub(crate) struct KvLayerIo {
+    #[cfg(test)]
     pub(crate) key_present: String,
+    #[cfg(test)]
     pub(crate) value_present: String,
     pub(crate) key_past: String,
     pub(crate) value_past: String,
@@ -60,8 +70,10 @@ pub(crate) struct KvLayerIo {
 /// reading any tensor name.
 struct ResolvedKvLayer {
     key_past: String,
+    #[cfg(test)]
     key_present: String,
     value_past: String,
+    #[cfg(test)]
     value_present: String,
     key_present_info: TensorInfo,
     key_past_info: TensorInfo,
@@ -101,7 +113,9 @@ pub(crate) fn infer_kv_model_info(
     let layers = resolved_layers
         .into_iter()
         .map(|layer| KvLayerIo {
+            #[cfg(test)]
             key_present: layer.key_present,
+            #[cfg(test)]
             value_present: layer.value_present,
             key_past: layer.key_past,
             value_past: layer.value_past,
@@ -199,8 +213,10 @@ fn resolve_kv_layers(
         let value_past_info = require_kv_input(graph, &ports.value_past)?;
         layers.push(ResolvedKvLayer {
             key_past: ports.key_past,
+            #[cfg(test)]
             key_present: ports.key_present,
             value_past: ports.value_past,
+            #[cfg(test)]
             value_present: ports.value_present,
             key_present_info,
             key_past_info,
@@ -448,510 +464,6 @@ fn is_supported_kv_dtype(dtype: DataType) -> bool {
     )
 }
 
-pub(crate) fn mirror_present_kv_to_pages(
-    session: &Session,
-    kv_model: &KvModelInfo,
-    kv_cache: &mut PagedKvCache,
-    seq: SessionId,
-    outputs: &[Value],
-    past_len: usize,
-    input_len: usize,
-) -> anyhow::Result<()> {
-    let output_lookup = session
-        .output_names()
-        .iter()
-        .enumerate()
-        .map(|(idx, name)| (name.as_str(), idx))
-        .collect::<HashMap<_, _>>();
-    let layer_indices = kv_model
-        .layers
-        .iter()
-        .map(|layer| {
-            let key_idx = *output_lookup
-                .get(layer.key_present.as_str())
-                .with_context(|| format!("missing output '{}'", layer.key_present))?;
-            let value_idx = *output_lookup
-                .get(layer.value_present.as_str())
-                .with_context(|| format!("missing output '{}'", layer.value_present))?;
-            Ok((key_idx, value_idx))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-
-    for offset in 0..input_len {
-        let token_pos = past_len + offset;
-        let owned_layers = layer_indices
-            .iter()
-            .enumerate()
-            .map(|(layer_idx, &(key_idx, value_idx))| {
-                let layer_config = kv_model.layer_tensor_config(layer_idx);
-                Ok((
-                    extract_present_token_from_value(&outputs[key_idx], layer_config, token_pos)?,
-                    extract_present_token_from_value(&outputs[value_idx], layer_config, token_pos)?,
-                ))
-            })
-            .collect::<anyhow::Result<Vec<(Vec<f32>, Vec<f32>)>>>()?;
-        let borrowed = owned_layers
-            .iter()
-            .map(|(key, value)| LayerKv {
-                key: key.as_slice(),
-                value: value.as_slice(),
-            })
-            .collect::<Vec<_>>();
-        kv_cache
-            .append_token_kv(seq, &borrowed)
-            // Keep the `KvError` as the source rather than flattening it to a
-            // string: callers distinguish a full pool (recoverable — stop
-            // mirroring) from a real fault (not recoverable) by downcasting.
-            .context("Failed to mirror present KV into pages")?;
-    }
-    Ok(())
-}
-
-/// Extract a single token's `[num_kv_heads * head_dim]` slice directly from a
-/// host-resident `Value`'s raw bytes without copying or widening the full
-/// `[0..past_len + input_len]` cache.
-pub(crate) fn extract_present_token_from_value(
-    value: &Value,
-    config: PageTensorConfig,
-    token_pos: usize,
-) -> anyhow::Result<Vec<f32>> {
-    let shape = value.shape();
-    let dtype = value.dtype();
-    let raw = value
-        .as_raw_bytes()
-        .with_context(|| format!("read host present KV tensor ({dtype:?} {shape:?})"))?;
-    let elem_bytes = match dtype {
-        DataType::Float32 => 4usize,
-        DataType::Float16 | DataType::BFloat16 => 2usize,
-        other => anyhow::bail!(
-            "cannot mirror {other:?} present KV tensor to f32 pages; expected Float32, Float16, or BFloat16"
-        ),
-    };
-    let axes = kv_tensor_axes(shape, config, token_pos)?;
-    let strides = row_major_strides(shape);
-    let head_stride = strides[axes.head];
-    let seq_offset = token_pos
-        .checked_mul(strides[axes.sequence])
-        .context("present KV sequence offset overflow")?;
-    let dim_stride = strides[axes.head_dim];
-    let numel = raw.len() / elem_bytes;
-    let mut token = Vec::with_capacity(config.num_kv_heads * config.head_dim);
-
-    let decode_elem = |flat: usize| -> anyhow::Result<f32> {
-        anyhow::ensure!(flat < numel, "present KV tensor index out of bounds");
-        let off = flat * elem_bytes;
-        Ok(match dtype {
-            DataType::Float32 => {
-                f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
-            }
-            DataType::Float16 => {
-                half::f16::from_bits(u16::from_le_bytes([raw[off], raw[off + 1]])).to_f32()
-            }
-            DataType::BFloat16 => {
-                half::bf16::from_bits(u16::from_le_bytes([raw[off], raw[off + 1]])).to_f32()
-            }
-            _ => unreachable!("checked above"),
-        })
-    };
-
-    for head in 0..config.num_kv_heads {
-        let base = seq_offset
-            .checked_add(
-                head.checked_mul(head_stride)
-                    .context("present KV head offset overflow")?,
-            )
-            .context("present KV base offset overflow")?;
-        if dim_stride == 1 {
-            let end = base
-                .checked_add(config.head_dim)
-                .context("present KV head_dim end overflow")?;
-            anyhow::ensure!(end <= numel, "present KV tensor index out of bounds");
-            let slice = &raw[base * elem_bytes..end * elem_bytes];
-            match dtype {
-                DataType::Float32 => {
-                    for chunk in slice.chunks_exact(4) {
-                        token.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-                    }
-                }
-                DataType::Float16 => {
-                    for chunk in slice.chunks_exact(2) {
-                        token.push(
-                            half::f16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])).to_f32(),
-                        );
-                    }
-                }
-                DataType::BFloat16 => {
-                    for chunk in slice.chunks_exact(2) {
-                        token.push(
-                            half::bf16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]]))
-                                .to_f32(),
-                        );
-                    }
-                }
-                _ => unreachable!("checked above"),
-            }
-        } else {
-            for dim in 0..config.head_dim {
-                let flat = base
-                    .checked_add(
-                        dim.checked_mul(dim_stride)
-                            .context("present KV dim offset overflow")?,
-                    )
-                    .context("present KV flat index overflow")?;
-                token.push(decode_elem(flat)?);
-            }
-        }
-    }
-    Ok(token)
-}
-
-pub(crate) fn extract_present_token(
-    data: &[f32],
-    shape: &[i64],
-    config: PageTensorConfig,
-    token_pos: usize,
-) -> anyhow::Result<Vec<f32>> {
-    let axes = kv_tensor_axes(shape, config, token_pos)?;
-    let strides = row_major_strides(shape);
-    let head_stride = strides[axes.head];
-    let seq_offset = token_pos
-        .checked_mul(strides[axes.sequence])
-        .context("present KV sequence offset overflow")?;
-    let dim_stride = strides[axes.head_dim];
-    let mut token = Vec::with_capacity(config.num_kv_heads * config.head_dim);
-    for head in 0..config.num_kv_heads {
-        let base = seq_offset
-            .checked_add(
-                head.checked_mul(head_stride)
-                    .context("present KV head offset overflow")?,
-            )
-            .context("present KV base offset overflow")?;
-        if dim_stride == 1 {
-            let end = base
-                .checked_add(config.head_dim)
-                .context("present KV head_dim end overflow")?;
-            let slice = data
-                .get(base..end)
-                .context("present KV tensor index out of bounds")?;
-            token.extend_from_slice(slice);
-        } else {
-            for dim in 0..config.head_dim {
-                let flat = base
-                    .checked_add(
-                        dim.checked_mul(dim_stride)
-                            .context("present KV dim offset overflow")?,
-                    )
-                    .context("present KV flat index overflow")?;
-                token.push(
-                    *data
-                        .get(flat)
-                        .context("present KV tensor index out of bounds")?,
-                );
-            }
-        }
-    }
-    Ok(token)
-}
-
-pub(crate) fn load_materialized_past(
-    session: &Session,
-    kv_model: &KvModelInfo,
-    decode_state: &mut DecodeState,
-    materialized: &nxrt_kv::MaterializedKv,
-) -> anyhow::Result<()> {
-    decode_state.set_past(
-        materialized_past_values(session, kv_model, materialized)?,
-        materialized.sequence_len,
-    );
-    Ok(())
-}
-
-fn materialized_past_values(
-    session: &Session,
-    kv_model: &KvModelInfo,
-    materialized: &nxrt_kv::MaterializedKv,
-) -> anyhow::Result<HashMap<String, Value>> {
-    if materialized.start_position != 0 || materialized.sink_len != 0 {
-        anyhow::bail!(
-            "cannot load paged KV starting at absolute position {} (sink_len {}) into a contiguous past/present graph; discontinuous attention-sink positions require explicit position_ids support",
-            materialized.start_position,
-            materialized.sink_len
-        );
-    }
-    let input_shapes = session
-        .inputs()
-        .iter()
-        .map(|info| (info.name.as_str(), info.shape.as_slice()))
-        .collect::<HashMap<_, _>>();
-    let input_dtypes = session
-        .inputs()
-        .iter()
-        .map(|info| (info.name.as_str(), info.dtype))
-        .collect::<HashMap<_, _>>();
-    let mut past = HashMap::new();
-    for (idx, layer) in kv_model.layers.iter().enumerate() {
-        let key_shape = past_shape(
-            input_shapes
-                .get(layer.key_past.as_str())
-                .copied()
-                .context("missing key past input shape")?,
-            materialized.sequence_len,
-        )?;
-        let value_shape = past_shape(
-            input_shapes
-                .get(layer.value_past.as_str())
-                .copied()
-                .context("missing value past input shape")?,
-            materialized.sequence_len,
-        )?;
-        // Paged storage holds KV widened to f32; narrow back to the graph's
-        // declared past-input dtype (e.g. fp16 GQA exports) so the injected KV
-        // matches the model contract. For an fp16 model this is the exact
-        // inverse of the fp16->f32 widening done when mirroring present KV.
-        let key_dtype = input_dtypes
-            .get(layer.key_past.as_str())
-            .copied()
-            .context("missing key past input dtype")?;
-        let value_dtype = input_dtypes
-            .get(layer.value_past.as_str())
-            .copied()
-            .context("missing value past input dtype")?;
-        past.insert(
-            layer.key_past.clone(),
-            Value::from_f32_slice_as(&materialized.layers[idx].key, &key_shape, key_dtype)?,
-        );
-        past.insert(
-            layer.value_past.clone(),
-            Value::from_f32_slice_as(&materialized.layers[idx].value, &value_shape, value_dtype)?,
-        );
-    }
-    Ok(past)
-}
-
-pub(crate) fn past_shape(shape: &[i64], sequence_len: usize) -> anyhow::Result<Vec<i64>> {
-    if shape.len() < 3 {
-        anyhow::bail!("KV past shape rank must be >= 3, got {shape:?}");
-    }
-    let seq_axis = shape.len() - 2;
-    Ok(shape
-        .iter()
-        .enumerate()
-        .map(|(axis, &dim)| {
-            if axis == 0 {
-                1
-            } else if axis == seq_axis {
-                sequence_len as i64
-            } else {
-                dim
-            }
-        })
-        .collect())
-}
-
-pub(crate) fn attach_pages_to_sequence(
-    kv_cache: &mut PagedKvCache,
-    seq: SessionId,
-    page_ids: &[PageId],
-    len: usize,
-) -> anyhow::Result<()> {
-    if !kv_cache
-        .page_table
-        .get_sequence(seq)
-        .context("sequence not found")?
-        .is_empty()
-    {
-        anyhow::bail!("cannot attach prefix pages to a non-empty sequence");
-    }
-    for &page_id in page_ids {
-        kv_cache.page_table.push_page(seq, page_id);
-    }
-    kv_cache.page_table.set_sequence_len(seq, len);
-    Ok(())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RewindRunnerPolicy {
-    AllowRunnerRewind,
-    RejectRunnerRewind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RewindRequest {
-    pub(crate) len: usize,
-    pub(crate) runner_policy: RewindRunnerPolicy,
-}
-
-impl RewindRequest {
-    pub(crate) fn new(len: usize, runner_policy: RewindRunnerPolicy) -> Self {
-        Self { len, runner_policy }
-    }
-}
-
-pub(crate) fn rewind_target_state_to_len(
-    session: &Session,
-    kv_model: Option<&KvModelInfo>,
-    kv_cache: &mut PagedKvCache,
-    seq: SessionId,
-    state: &mut EngineSession,
-    request: RewindRequest,
-) -> anyhow::Result<()> {
-    validate_target_state_rewind_to_len(kv_model, kv_cache, seq, state, request)?;
-    state.tokens.truncate(request.len);
-    rewind_decode_state_to_len(
-        session,
-        kv_model,
-        kv_cache,
-        seq,
-        &mut state.decode_state,
-        &mut state.kv_token_count,
-        request,
-    )
-}
-
-/// Restore one decoder participant to an admitted atomic-turn baseline.
-///
-/// A normal rewind deliberately rejects runner-backed/fixed loop state because
-/// it has no snapshot for it. An atomic turn does: `baseline` was captured
-/// before the first mutation, so this function rewinds the position-addressable
-/// KV and restores the non-addressable bindings as one rollback operation.
-pub(crate) struct DecodeTurnRestore<'a> {
-    pub(crate) session: &'a Session,
-    pub(crate) kv_model: Option<&'a KvModelInfo>,
-    pub(crate) kv_cache: &'a mut PagedKvCache,
-    pub(crate) seq: SessionId,
-    pub(crate) tokens: &'a mut Vec<TokenId>,
-    pub(crate) decode_state: &'a mut DecodeState,
-    pub(crate) kv_token_count: &'a mut usize,
-    pub(crate) baseline_tokens: &'a [TokenId],
-    pub(crate) baseline_kv_token_count: usize,
-    pub(crate) baseline: &'a crate::decode::DecodeTurnBaseline,
-}
-
-pub(crate) fn restore_decode_turn_baseline(restore: DecodeTurnRestore<'_>) -> anyhow::Result<()> {
-    let DecodeTurnRestore {
-        session,
-        kv_model,
-        kv_cache,
-        seq,
-        tokens,
-        decode_state,
-        kv_token_count,
-        baseline_tokens,
-        baseline_kv_token_count,
-        baseline,
-    } = restore;
-    let rewind = RewindRequest::new(
-        baseline_kv_token_count,
-        RewindRunnerPolicy::AllowRunnerRewind,
-    );
-    validate_decode_state_rewind_to_len(
-        kv_model,
-        kv_cache,
-        seq,
-        decode_state,
-        *kv_token_count,
-        rewind,
-    )?;
-    if decode_state.has_runner() {
-        if decode_state.use_kv && *kv_token_count != baseline_kv_token_count {
-            kv_cache
-                .rewind_to(seq, baseline_kv_token_count)
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "failed to restore atomic-turn KV participant {seq} to \
-                         baseline position {baseline_kv_token_count}: {e}"
-                    )
-                })?;
-        }
-        decode_state.restore_turn_baseline(baseline_kv_token_count, baseline)?;
-        *kv_token_count = baseline_kv_token_count;
-    } else {
-        rewind_decode_state_to_len(
-            session,
-            kv_model,
-            kv_cache,
-            seq,
-            decode_state,
-            kv_token_count,
-            rewind,
-        )?;
-        decode_state.restore_turn_baseline(baseline_kv_token_count, baseline)?;
-    }
-    *tokens = baseline_tokens.to_vec();
-    Ok(())
-}
-
-pub(crate) fn validate_target_state_rewind_to_len(
-    kv_model: Option<&KvModelInfo>,
-    kv_cache: &PagedKvCache,
-    seq: SessionId,
-    state: &EngineSession,
-    request: RewindRequest,
-) -> anyhow::Result<()> {
-    validate_decode_state_rewind_to_len(
-        kv_model,
-        kv_cache,
-        seq,
-        &state.decode_state,
-        state.kv_token_count,
-        request,
-    )
-}
-
-pub(crate) fn trim_overmaterialized_target_kv(
-    session: &Session,
-    kv_model: Option<&KvModelInfo>,
-    kv_cache: &mut PagedKvCache,
-    seq: SessionId,
-    state: &mut EngineSession,
-    runner_policy: RewindRunnerPolicy,
-) -> anyhow::Result<()> {
-    if state.kv_token_count > state.tokens.len() {
-        rewind_target_state_to_len(
-            session,
-            kv_model,
-            kv_cache,
-            seq,
-            state,
-            RewindRequest::new(state.tokens.len(), runner_policy),
-        )?;
-    }
-    Ok(())
-}
-
-pub(crate) fn rewind_draft_state_to_len(
-    draft_model: &mut DraftModel,
-    state: &mut DraftSession,
-    request: RewindRequest,
-) -> anyhow::Result<()> {
-    validate_draft_state_rewind_to_len(draft_model, state, request)?;
-    state.tokens.truncate(request.len);
-    rewind_decode_state_to_len(
-        &draft_model.session,
-        draft_model.kv_model.as_ref(),
-        &mut draft_model.kv_cache,
-        state.seq,
-        &mut state.decode_state,
-        &mut state.kv_token_count,
-        request,
-    )
-}
-
-pub(crate) fn validate_draft_state_rewind_to_len(
-    draft_model: &DraftModel,
-    state: &DraftSession,
-    request: RewindRequest,
-) -> anyhow::Result<()> {
-    validate_decode_state_rewind_to_len(
-        draft_model.kv_model.as_ref(),
-        &draft_model.kv_cache,
-        state.seq,
-        &state.decode_state,
-        state.kv_token_count,
-        request,
-    )
-}
-
 pub(crate) fn common_prefix_len(left: &[TokenId], right: &[TokenId]) -> usize {
     left.iter()
         .zip(right.iter())
@@ -959,403 +471,701 @@ pub(crate) fn common_prefix_len(left: &[TokenId], right: &[TokenId]) -> usize {
         .count()
 }
 
-pub(crate) fn validate_decode_state_rewind_to_len(
-    kv_model: Option<&KvModelInfo>,
-    kv_cache: &PagedKvCache,
-    seq: SessionId,
-    decode_state: &DecodeState,
-    kv_token_count: usize,
-    request: RewindRequest,
-) -> anyhow::Result<()> {
-    let len = request.len;
-    decode_state.validate_rewind_to_len(
-        kv_token_count,
-        len,
-        kv_model.is_some(),
-        request.runner_policy,
-    )?;
-    if decode_state.use_kv
-        && kv_token_count != len
-        && (decode_state.has_runner() || decode_state.is_windowed() || kv_model.is_some())
-    {
-        kv_cache.validate_rewind_to(seq, len).map_err(|e| {
-            anyhow::anyhow!("Failed to validate KV sequence {seq} rewind to {len}: {e}")
-        })?;
-    }
-    Ok(())
-}
-
-pub(crate) fn rewind_decode_state_to_len(
-    session: &Session,
-    kv_model: Option<&KvModelInfo>,
-    kv_cache: &mut PagedKvCache,
-    seq: SessionId,
-    decode_state: &mut DecodeState,
-    kv_token_count: &mut usize,
-    request: RewindRequest,
-) -> anyhow::Result<()> {
-    let len = request.len;
-    validate_decode_state_rewind_to_len(
-        kv_model,
-        kv_cache,
-        seq,
-        decode_state,
-        *kv_token_count,
-        request,
-    )?;
-    if !decode_state.use_kv {
-        *kv_token_count = 0;
-        return Ok(());
-    }
-    if *kv_token_count == len {
-        return Ok(());
-    }
-    if decode_state.has_runner() {
-        kv_cache
-            .rewind_to(seq, len)
-            .map_err(|e| anyhow::anyhow!("Failed to rewind KV sequence {seq} to {len}: {e}"))?;
-        decode_state.rewind_runner(len)?;
-        *kv_token_count = len;
-        return Ok(());
-    }
-    if decode_state.is_windowed() {
-        decode_state.rewind_windowed(*kv_token_count, len)?;
-        kv_cache
-            .rewind_to(seq, len)
-            .map_err(|e| anyhow::anyhow!("Failed to rewind KV sequence {seq} to {len}: {e}"))?;
-        *kv_token_count = len;
-        return Ok(());
-    }
-    if kv_model.is_none() && *kv_token_count != len {
-        anyhow::bail!("cannot rewind ORT KV tensors without paged KV materialization");
-    }
-    if len == 0 {
-        kv_cache
-            .rewind_to(seq, len)
-            .map_err(|e| anyhow::anyhow!("Failed to rewind KV sequence {seq} to {len}: {e}"))?;
-        *kv_token_count = len;
-        decode_state.set_past(HashMap::new(), 0);
-        return Ok(());
-    }
-    let kv_model = kv_model.context("missing KV model after rewind check")?;
-    // Materialize the rewound view *before* mutating anything. The previous
-    // shape cloned the entire page pool, rewound the copy, and read from it --
-    // duplicating every page's storage to answer a question about one
-    // sequence. Reading first gives the same guarantee (a failed read leaves
-    // the sequence untouched) without the copy.
-    let materialized = kv_cache
-        .materialize_sequence_to(seq, len)
-        .map_err(|e| anyhow::anyhow!("Failed to materialize rewound KV sequence {seq}: {e}"))?;
-    let past = materialized_past_values(session, kv_model, &materialized)?;
-    kv_cache
-        .rewind_to(seq, len)
-        .map_err(|e| anyhow::anyhow!("Failed to rewind KV sequence {seq} to {len}: {e}"))?;
-    *kv_token_count = len;
-    decode_state.set_past(past, len);
-    Ok(())
-}
-
-pub(crate) fn sequence_pages_for_len(
-    kv_cache: &PagedKvCache,
-    seq: SessionId,
-    len: usize,
-) -> anyhow::Result<Vec<PageId>> {
-    let pages_needed = len.div_ceil(kv_cache.page_table.page_size);
-    let pages = kv_cache
-        .page_table
-        .get_sequence(seq)
-        .with_context(|| format!("sequence {seq} not found"))?;
-    // Refuse to hand back a short list. These pages get published under a key
-    // that says they hold `len` tokens, so silently returning fewer would let a
-    // later request attach pages missing the KV they claim to have and decode
-    // from whatever those pages held before — wrong output, no error anywhere.
-    if pages.len() < pages_needed {
-        anyhow::bail!(
-            "What: cannot collect {pages_needed} KV page(s) covering {len} token(s) for sequence              {seq}; it holds only {}.              Why: the sequence was not mirrored to that length, so publishing it would claim KV              that was never written.              Fix: publish only the mirrored prefix, or raise the KV page budget so mirroring can              keep up.",
-            pages.len()
-        );
-    }
-    Ok(pages.iter().copied().take(pages_needed).collect())
-}
-
-struct KvTensorAxes {
-    head: usize,
-    sequence: usize,
-    head_dim: usize,
-}
-
-fn kv_tensor_axes(
-    shape: &[i64],
-    config: PageTensorConfig,
-    token_pos: usize,
-) -> anyhow::Result<KvTensorAxes> {
-    let head_dim = shape
-        .iter()
-        .rposition(|&dim| dim == config.head_dim as i64)
-        .context("KV tensor head_dim axis not found")?;
-    let head = shape
-        .iter()
-        .enumerate()
-        .find_map(|(idx, &dim)| {
-            (idx != head_dim && dim == config.num_kv_heads as i64).then_some(idx)
-        })
-        .context("KV tensor head axis not found")?;
-    let sequence = shape
-        .iter()
-        .enumerate()
-        .find_map(|(idx, &dim)| {
-            (idx != head && idx != head_dim && dim as usize > token_pos).then_some(idx)
-        })
-        .context("KV tensor sequence axis not found")?;
-    Ok(KvTensorAxes {
-        head,
-        sequence,
-        head_dim,
-    })
-}
-
-pub(crate) fn row_major_strides(shape: &[i64]) -> Vec<usize> {
-    let mut strides = vec![1; shape.len()];
-    for idx in (0..shape.len().saturating_sub(1)).rev() {
-        strides[idx] = strides[idx + 1] * shape[idx + 1] as usize;
-    }
-    strides
-}
-
-// ---------------------------------------------------------------------------
-// Connector KV payload <-> runner-KV conversion (DESIGN §38, K4)
-// ---------------------------------------------------------------------------
-
-/// One layer's exported past K/V as owned host floats plus their ORT shapes.
-///
-/// Produced from a `PastPresent` runner's [`crate::decode::DecodeState::export_runner_kv`]
-/// so a chunk's token range can be sliced out into a portable [`KvPayload`].
-pub(crate) struct ExportedLayerKv {
-    pub(crate) key: Vec<f32>,
-    pub(crate) key_shape: Vec<i64>,
-    pub(crate) value: Vec<f32>,
-    pub(crate) value_shape: Vec<i64>,
-}
-
-/// Collect exported runner KV into per-layer host buffers in `kv_model` layer
-/// order, ready for chunk slicing via [`chunk_payload_from_exported`].
-pub(crate) fn exported_layers_from_runner(
-    kv_model: &KvModelInfo,
-    exported: &[(String, nxrt_model_io::Value)],
-) -> anyhow::Result<Vec<ExportedLayerKv>> {
-    let by_name = exported
-        .iter()
-        .map(|(name, value)| (name.as_str(), value))
-        .collect::<HashMap<_, _>>();
-    kv_model
-        .layers
-        .iter()
-        .map(|layer| {
-            let key_v = *by_name
-                .get(layer.key_past.as_str())
-                .with_context(|| format!("exported KV missing '{}'", layer.key_past))?;
-            let value_v = *by_name
-                .get(layer.value_past.as_str())
-                .with_context(|| format!("exported KV missing '{}'", layer.value_past))?;
-            Ok(ExportedLayerKv {
-                key: key_v.to_vec_f32_lossy()?,
-                key_shape: key_v.shape().to_vec(),
-                value: value_v.to_vec_f32_lossy()?,
-                value_shape: value_v.shape().to_vec(),
+#[cfg(test)]
+mod reference {
+    use super::*;
+    pub(crate) fn mirror_present_kv_to_pages(
+        session: &Session,
+        kv_model: &KvModelInfo,
+        kv_cache: &mut PagedKvCache,
+        seq: SessionId,
+        outputs: &[Value],
+        past_len: usize,
+        input_len: usize,
+    ) -> anyhow::Result<()> {
+        let output_lookup = session
+            .output_names()
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| (name.as_str(), idx))
+            .collect::<HashMap<_, _>>();
+        let layer_indices = kv_model
+            .layers
+            .iter()
+            .map(|layer| {
+                let key_idx = *output_lookup
+                    .get(layer.key_present.as_str())
+                    .with_context(|| format!("missing output '{}'", layer.key_present))?;
+                let value_idx = *output_lookup
+                    .get(layer.value_present.as_str())
+                    .with_context(|| format!("missing output '{}'", layer.value_present))?;
+                Ok((key_idx, value_idx))
             })
-        })
-        .collect()
-}
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
-/// Slice the token range `[chunk_start, chunk_start + num_tokens)` out of the
-/// exported per-layer KV into a portable [`KvPayload`].
-///
-/// The payload uses the head-major `[num_kv_heads, num_tokens, head_dim]` layout
-/// documented on [`KvPayload`], read via the same [`extract_present_token`] axis
-/// handling used to mirror present KV, so it matches the engine's KV contract
-/// for arbitrary tensor axis orders.
-pub(crate) fn chunk_payload_from_exported(
-    layers: &[ExportedLayerKv],
-    config: PageTensorConfig,
-    chunk_start: usize,
-    num_tokens: usize,
-) -> anyhow::Result<KvPayload> {
-    let num_kv_heads = config.num_kv_heads;
-    let head_dim = config.head_dim;
-    let per_layer = num_kv_heads * num_tokens * head_dim;
-    let mut payload_layers = Vec::with_capacity(layers.len());
-    for layer in layers {
-        let mut key = vec![0.0_f32; per_layer];
-        let mut value = vec![0.0_f32; per_layer];
-        for t in 0..num_tokens {
-            let abs = chunk_start + t;
-            let key_tok = extract_present_token(&layer.key, &layer.key_shape, config, abs)?;
-            let value_tok = extract_present_token(&layer.value, &layer.value_shape, config, abs)?;
-            for head in 0..num_kv_heads {
-                for dim in 0..head_dim {
-                    let dst = (head * num_tokens + t) * head_dim + dim;
-                    let src = head * head_dim + dim;
-                    key[dst] = key_tok[src];
-                    value[dst] = value_tok[src];
+        for offset in 0..input_len {
+            let token_pos = past_len + offset;
+            let owned_layers = layer_indices
+                .iter()
+                .enumerate()
+                .map(|(layer_idx, &(key_idx, value_idx))| {
+                    let layer_config = kv_model.layer_tensor_config(layer_idx);
+                    Ok((
+                        extract_present_token_from_value(
+                            &outputs[key_idx],
+                            layer_config,
+                            token_pos,
+                        )?,
+                        extract_present_token_from_value(
+                            &outputs[value_idx],
+                            layer_config,
+                            token_pos,
+                        )?,
+                    ))
+                })
+                .collect::<anyhow::Result<Vec<(Vec<f32>, Vec<f32>)>>>()?;
+            let borrowed = owned_layers
+                .iter()
+                .map(|(key, value)| LayerKv {
+                    key: key.as_slice(),
+                    value: value.as_slice(),
+                })
+                .collect::<Vec<_>>();
+            kv_cache
+                .append_token_kv(seq, &borrowed)
+                // Keep the `KvError` as the source rather than flattening it to a
+                // string: callers distinguish a full pool (recoverable — stop
+                // mirroring) from a real fault (not recoverable) by downcasting.
+                .context("Failed to mirror present KV into pages")?;
+        }
+        Ok(())
+    }
+
+    /// Extract a single token's `[num_kv_heads * head_dim]` slice directly from a
+    /// host-resident `Value`'s raw bytes without copying or widening the full
+    /// `[0..past_len + input_len]` cache.
+    pub(crate) fn extract_present_token_from_value(
+        value: &Value,
+        config: PageTensorConfig,
+        token_pos: usize,
+    ) -> anyhow::Result<Vec<f32>> {
+        let shape = value.shape();
+        let dtype = value.dtype();
+        let raw = value
+            .as_raw_bytes()
+            .with_context(|| format!("read host present KV tensor ({dtype:?} {shape:?})"))?;
+        let elem_bytes = match dtype {
+            DataType::Float32 => 4usize,
+            DataType::Float16 | DataType::BFloat16 => 2usize,
+            other => anyhow::bail!(
+                "cannot mirror {other:?} present KV tensor to f32 pages; expected Float32, Float16, or BFloat16"
+            ),
+        };
+        let axes = kv_tensor_axes(shape, config, token_pos)?;
+        let strides = row_major_strides(shape);
+        let head_stride = strides[axes.head];
+        let seq_offset = token_pos
+            .checked_mul(strides[axes.sequence])
+            .context("present KV sequence offset overflow")?;
+        let dim_stride = strides[axes.head_dim];
+        let numel = raw.len() / elem_bytes;
+        let mut token = Vec::with_capacity(config.num_kv_heads * config.head_dim);
+
+        let decode_elem = |flat: usize| -> anyhow::Result<f32> {
+            anyhow::ensure!(flat < numel, "present KV tensor index out of bounds");
+            let off = flat * elem_bytes;
+            Ok(match dtype {
+                DataType::Float32 => {
+                    f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
+                }
+                DataType::Float16 => {
+                    half::f16::from_bits(u16::from_le_bytes([raw[off], raw[off + 1]])).to_f32()
+                }
+                DataType::BFloat16 => {
+                    half::bf16::from_bits(u16::from_le_bytes([raw[off], raw[off + 1]])).to_f32()
+                }
+                _ => unreachable!("checked above"),
+            })
+        };
+
+        for head in 0..config.num_kv_heads {
+            let base = seq_offset
+                .checked_add(
+                    head.checked_mul(head_stride)
+                        .context("present KV head offset overflow")?,
+                )
+                .context("present KV base offset overflow")?;
+            if dim_stride == 1 {
+                let end = base
+                    .checked_add(config.head_dim)
+                    .context("present KV head_dim end overflow")?;
+                anyhow::ensure!(end <= numel, "present KV tensor index out of bounds");
+                let slice = &raw[base * elem_bytes..end * elem_bytes];
+                match dtype {
+                    DataType::Float32 => {
+                        for chunk in slice.chunks_exact(4) {
+                            token
+                                .push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                        }
+                    }
+                    DataType::Float16 => {
+                        for chunk in slice.chunks_exact(2) {
+                            token.push(
+                                half::f16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]]))
+                                    .to_f32(),
+                            );
+                        }
+                    }
+                    DataType::BFloat16 => {
+                        for chunk in slice.chunks_exact(2) {
+                            token.push(
+                                half::bf16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]]))
+                                    .to_f32(),
+                            );
+                        }
+                    }
+                    _ => unreachable!("checked above"),
+                }
+            } else {
+                for dim in 0..config.head_dim {
+                    let flat = base
+                        .checked_add(
+                            dim.checked_mul(dim_stride)
+                                .context("present KV dim offset overflow")?,
+                        )
+                        .context("present KV flat index overflow")?;
+                    token.push(decode_elem(flat)?);
                 }
             }
         }
-        payload_layers.push(KvLayerPayload { key, value });
+        Ok(token)
     }
-    Ok(KvPayload {
-        num_tokens,
-        num_layers: layers.len(),
-        num_kv_heads,
-        head_dim,
-        dtype: KvPayloadDtype::F32,
-        layers: payload_layers,
-    })
-}
 
-/// A fetched chunk's payload positioned at a token offset relative to the start
-/// of the contiguous fetched region (`relative_start == 0` for the first chunk).
-pub(crate) struct PlacedPayload<'a> {
-    pub(crate) relative_start: usize,
-    pub(crate) payload: &'a KvPayload,
-}
+    pub(crate) fn extract_present_token(
+        data: &[f32],
+        shape: &[i64],
+        config: PageTensorConfig,
+        token_pos: usize,
+    ) -> anyhow::Result<Vec<f32>> {
+        let axes = kv_tensor_axes(shape, config, token_pos)?;
+        let strides = row_major_strides(shape);
+        let head_stride = strides[axes.head];
+        let seq_offset = token_pos
+            .checked_mul(strides[axes.sequence])
+            .context("present KV sequence offset overflow")?;
+        let dim_stride = strides[axes.head_dim];
+        let mut token = Vec::with_capacity(config.num_kv_heads * config.head_dim);
+        for head in 0..config.num_kv_heads {
+            let base = seq_offset
+                .checked_add(
+                    head.checked_mul(head_stride)
+                        .context("present KV head offset overflow")?,
+                )
+                .context("present KV base offset overflow")?;
+            if dim_stride == 1 {
+                let end = base
+                    .checked_add(config.head_dim)
+                    .context("present KV head_dim end overflow")?;
+                let slice = data
+                    .get(base..end)
+                    .context("present KV tensor index out of bounds")?;
+                token.extend_from_slice(slice);
+            } else {
+                for dim in 0..config.head_dim {
+                    let flat = base
+                        .checked_add(
+                            dim.checked_mul(dim_stride)
+                                .context("present KV dim offset overflow")?,
+                        )
+                        .context("present KV flat index overflow")?;
+                    token.push(
+                        *data
+                            .get(flat)
+                            .context("present KV tensor index out of bounds")?,
+                    );
+                }
+            }
+        }
+        Ok(token)
+    }
 
-/// Assemble contiguous fetched chunk payloads into full-length
-/// `(past_key_values.* name, Value)` past tensors covering `[0, total_len)`,
-/// ready for [`crate::decode::DecodeState::import_runner_kv`].
-///
-/// Each per-layer tensor is built in `[num_kv_heads, total_len, head_dim]`
-/// head-major order and shaped with [`past_shape`], matching the past-tensor
-/// contract [`load_materialized_past`] uses, so the injected KV is consumed by
-/// the model exactly as if it had been recomputed.
-pub(crate) fn past_kv_from_payloads(
-    session: &Session,
-    kv_model: &KvModelInfo,
-    placed: &[PlacedPayload<'_>],
-    total_len: usize,
-) -> anyhow::Result<Vec<(String, Value)>> {
-    let config = kv_model.tensor_config;
-    let num_kv_heads = config.num_kv_heads;
-    let head_dim = config.head_dim;
-    let input_shapes = session
-        .inputs()
-        .iter()
-        .map(|info| (info.name.as_str(), info.shape.as_slice()))
-        .collect::<HashMap<_, _>>();
+    pub(crate) fn load_materialized_past(
+        session: &Session,
+        kv_model: &KvModelInfo,
+        decode_state: &mut DecodeState,
+        materialized: &nxrt_kv::MaterializedKv,
+    ) -> anyhow::Result<()> {
+        decode_state.set_past(
+            materialized_past_values(session, kv_model, materialized)?,
+            materialized.sequence_len,
+        );
+        Ok(())
+    }
 
-    let mut out = Vec::with_capacity(kv_model.layers.len() * 2);
-    for (idx, layer) in kv_model.layers.iter().enumerate() {
-        let key_shape = past_shape(
-            input_shapes
+    pub(super) fn materialized_past_values(
+        session: &Session,
+        kv_model: &KvModelInfo,
+        materialized: &nxrt_kv::MaterializedKv,
+    ) -> anyhow::Result<HashMap<String, Value>> {
+        if materialized.start_position != 0 || materialized.sink_len != 0 {
+            anyhow::bail!(
+                "cannot load paged KV starting at absolute position {} (sink_len {}) into a contiguous past/present graph; discontinuous attention-sink positions require explicit position_ids support",
+                materialized.start_position,
+                materialized.sink_len
+            );
+        }
+        let input_shapes = session
+            .inputs()
+            .iter()
+            .map(|info| (info.name.as_str(), info.shape.as_slice()))
+            .collect::<HashMap<_, _>>();
+        let input_dtypes = session
+            .inputs()
+            .iter()
+            .map(|info| (info.name.as_str(), info.dtype))
+            .collect::<HashMap<_, _>>();
+        let mut past = HashMap::new();
+        for (idx, layer) in kv_model.layers.iter().enumerate() {
+            let key_shape = past_shape(
+                input_shapes
+                    .get(layer.key_past.as_str())
+                    .copied()
+                    .context("missing key past input shape")?,
+                materialized.sequence_len,
+            )?;
+            let value_shape = past_shape(
+                input_shapes
+                    .get(layer.value_past.as_str())
+                    .copied()
+                    .context("missing value past input shape")?,
+                materialized.sequence_len,
+            )?;
+            // Paged storage holds KV widened to f32; narrow back to the graph's
+            // declared past-input dtype (e.g. fp16 GQA exports) so the injected KV
+            // matches the model contract. For an fp16 model this is the exact
+            // inverse of the fp16->f32 widening done when mirroring present KV.
+            let key_dtype = input_dtypes
                 .get(layer.key_past.as_str())
                 .copied()
-                .context("missing key past input shape")?,
-            total_len,
-        )?;
-        let value_shape = past_shape(
-            input_shapes
+                .context("missing key past input dtype")?;
+            let value_dtype = input_dtypes
                 .get(layer.value_past.as_str())
                 .copied()
-                .context("missing value past input shape")?,
-            total_len,
+                .context("missing value past input dtype")?;
+            past.insert(
+                layer.key_past.clone(),
+                Value::from_f32_slice_as(&materialized.layers[idx].key, &key_shape, key_dtype)?,
+            );
+            past.insert(
+                layer.value_past.clone(),
+                Value::from_f32_slice_as(
+                    &materialized.layers[idx].value,
+                    &value_shape,
+                    value_dtype,
+                )?,
+            );
+        }
+        Ok(past)
+    }
+
+    pub(crate) fn past_shape(shape: &[i64], sequence_len: usize) -> anyhow::Result<Vec<i64>> {
+        if shape.len() < 3 {
+            anyhow::bail!("KV past shape rank must be >= 3, got {shape:?}");
+        }
+        let seq_axis = shape.len() - 2;
+        Ok(shape
+            .iter()
+            .enumerate()
+            .map(|(axis, &dim)| {
+                if axis == 0 {
+                    1
+                } else if axis == seq_axis {
+                    sequence_len as i64
+                } else {
+                    dim
+                }
+            })
+            .collect())
+    }
+
+    pub(crate) fn attach_pages_to_sequence(
+        kv_cache: &mut PagedKvCache,
+        seq: SessionId,
+        page_ids: &[PageId],
+        len: usize,
+    ) -> anyhow::Result<()> {
+        if !kv_cache
+            .page_table
+            .get_sequence(seq)
+            .context("sequence not found")?
+            .is_empty()
+        {
+            anyhow::bail!("cannot attach prefix pages to a non-empty sequence");
+        }
+        for &page_id in page_ids {
+            kv_cache.page_table.push_page(seq, page_id);
+        }
+        kv_cache.page_table.set_sequence_len(seq, len);
+        Ok(())
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum RewindRunnerPolicy {
+        AllowRunnerRewind,
+        RejectRunnerRewind,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct RewindRequest {
+        pub(crate) len: usize,
+        pub(crate) runner_policy: RewindRunnerPolicy,
+    }
+
+    impl RewindRequest {
+        pub(crate) fn new(len: usize, runner_policy: RewindRunnerPolicy) -> Self {
+            Self { len, runner_policy }
+        }
+    }
+
+    pub(crate) fn rewind_target_state_to_len(
+        session: &Session,
+        kv_model: Option<&KvModelInfo>,
+        kv_cache: &mut PagedKvCache,
+        seq: SessionId,
+        state: &mut EngineSession,
+        request: RewindRequest,
+    ) -> anyhow::Result<()> {
+        validate_target_state_rewind_to_len(kv_model, kv_cache, seq, state, request)?;
+        state.tokens.truncate(request.len);
+        rewind_decode_state_to_len(
+            session,
+            kv_model,
+            kv_cache,
+            seq,
+            &mut state.decode_state,
+            &mut state.kv_token_count,
+            request,
+        )
+    }
+
+    pub(crate) fn validate_target_state_rewind_to_len(
+        kv_model: Option<&KvModelInfo>,
+        kv_cache: &PagedKvCache,
+        seq: SessionId,
+        state: &EngineSession,
+        request: RewindRequest,
+    ) -> anyhow::Result<()> {
+        validate_decode_state_rewind_to_len(
+            kv_model,
+            kv_cache,
+            seq,
+            &state.decode_state,
+            state.kv_token_count,
+            request,
+        )
+    }
+
+    pub(crate) fn trim_overmaterialized_target_kv(
+        session: &Session,
+        kv_model: Option<&KvModelInfo>,
+        kv_cache: &mut PagedKvCache,
+        seq: SessionId,
+        state: &mut EngineSession,
+        runner_policy: RewindRunnerPolicy,
+    ) -> anyhow::Result<()> {
+        if state.kv_token_count > state.tokens.len() {
+            rewind_target_state_to_len(
+                session,
+                kv_model,
+                kv_cache,
+                seq,
+                state,
+                RewindRequest::new(state.tokens.len(), runner_policy),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_decode_state_rewind_to_len(
+        kv_model: Option<&KvModelInfo>,
+        kv_cache: &PagedKvCache,
+        seq: SessionId,
+        decode_state: &DecodeState,
+        kv_token_count: usize,
+        request: RewindRequest,
+    ) -> anyhow::Result<()> {
+        let len = request.len;
+        decode_state.validate_rewind_to_len(
+            kv_token_count,
+            len,
+            kv_model.is_some(),
+            request.runner_policy,
         )?;
-        let full = num_kv_heads * total_len * head_dim;
-        let mut key = vec![0.0_f32; full];
-        let mut value = vec![0.0_f32; full];
-        for placed in placed {
-            let layer_payload = placed
-                .payload
-                .layers
-                .get(idx)
-                .context("fetched payload missing a layer")?;
-            let num_tokens = placed.payload.num_tokens;
-            for head in 0..num_kv_heads {
-                for t in 0..num_tokens {
+        if decode_state.use_kv
+            && kv_token_count != len
+            && (decode_state.has_runner() || decode_state.is_windowed() || kv_model.is_some())
+        {
+            kv_cache.validate_rewind_to(seq, len).map_err(|e| {
+                anyhow::anyhow!("Failed to validate KV sequence {seq} rewind to {len}: {e}")
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rewind_decode_state_to_len(
+        session: &Session,
+        kv_model: Option<&KvModelInfo>,
+        kv_cache: &mut PagedKvCache,
+        seq: SessionId,
+        decode_state: &mut DecodeState,
+        kv_token_count: &mut usize,
+        request: RewindRequest,
+    ) -> anyhow::Result<()> {
+        let len = request.len;
+        validate_decode_state_rewind_to_len(
+            kv_model,
+            kv_cache,
+            seq,
+            decode_state,
+            *kv_token_count,
+            request,
+        )?;
+        if !decode_state.use_kv {
+            *kv_token_count = 0;
+            return Ok(());
+        }
+        if *kv_token_count == len {
+            return Ok(());
+        }
+        if decode_state.has_runner() {
+            kv_cache
+                .rewind_to(seq, len)
+                .map_err(|e| anyhow::anyhow!("Failed to rewind KV sequence {seq} to {len}: {e}"))?;
+            decode_state.rewind_runner(len)?;
+            *kv_token_count = len;
+            return Ok(());
+        }
+        if decode_state.is_windowed() {
+            decode_state.rewind_windowed(*kv_token_count, len)?;
+            kv_cache
+                .rewind_to(seq, len)
+                .map_err(|e| anyhow::anyhow!("Failed to rewind KV sequence {seq} to {len}: {e}"))?;
+            *kv_token_count = len;
+            return Ok(());
+        }
+        if kv_model.is_none() && *kv_token_count != len {
+            anyhow::bail!("cannot rewind ORT KV tensors without paged KV materialization");
+        }
+        if len == 0 {
+            kv_cache
+                .rewind_to(seq, len)
+                .map_err(|e| anyhow::anyhow!("Failed to rewind KV sequence {seq} to {len}: {e}"))?;
+            *kv_token_count = len;
+            decode_state.set_past(HashMap::new(), 0);
+            return Ok(());
+        }
+        let kv_model = kv_model.context("missing KV model after rewind check")?;
+        // Materialize the rewound view *before* mutating anything. The previous
+        // shape cloned the entire page pool, rewound the copy, and read from it --
+        // duplicating every page's storage to answer a question about one
+        // sequence. Reading first gives the same guarantee (a failed read leaves
+        // the sequence untouched) without the copy.
+        let materialized = kv_cache
+            .materialize_sequence_to(seq, len)
+            .map_err(|e| anyhow::anyhow!("Failed to materialize rewound KV sequence {seq}: {e}"))?;
+        let past = materialized_past_values(session, kv_model, &materialized)?;
+        kv_cache
+            .rewind_to(seq, len)
+            .map_err(|e| anyhow::anyhow!("Failed to rewind KV sequence {seq} to {len}: {e}"))?;
+        *kv_token_count = len;
+        decode_state.set_past(past, len);
+        Ok(())
+    }
+
+    pub(crate) fn sequence_pages_for_len(
+        kv_cache: &PagedKvCache,
+        seq: SessionId,
+        len: usize,
+    ) -> anyhow::Result<Vec<PageId>> {
+        let pages_needed = len.div_ceil(kv_cache.page_table.page_size);
+        let pages = kv_cache
+            .page_table
+            .get_sequence(seq)
+            .with_context(|| format!("sequence {seq} not found"))?;
+        // Refuse to hand back a short list. These pages get published under a key
+        // that says they hold `len` tokens, so silently returning fewer would let a
+        // later request attach pages missing the KV they claim to have and decode
+        // from whatever those pages held before — wrong output, no error anywhere.
+        if pages.len() < pages_needed {
+            anyhow::bail!(
+                "What: cannot collect {pages_needed} KV page(s) covering {len} token(s) for sequence              {seq}; it holds only {}.              Why: the sequence was not mirrored to that length, so publishing it would claim KV              that was never written.              Fix: publish only the mirrored prefix, or raise the KV page budget so mirroring can              keep up.",
+                pages.len()
+            );
+        }
+        Ok(pages.iter().copied().take(pages_needed).collect())
+    }
+
+    struct KvTensorAxes {
+        head: usize,
+        sequence: usize,
+        head_dim: usize,
+    }
+
+    fn kv_tensor_axes(
+        shape: &[i64],
+        config: PageTensorConfig,
+        token_pos: usize,
+    ) -> anyhow::Result<KvTensorAxes> {
+        let head_dim = shape
+            .iter()
+            .rposition(|&dim| dim == config.head_dim as i64)
+            .context("KV tensor head_dim axis not found")?;
+        let head = shape
+            .iter()
+            .enumerate()
+            .find_map(|(idx, &dim)| {
+                (idx != head_dim && dim == config.num_kv_heads as i64).then_some(idx)
+            })
+            .context("KV tensor head axis not found")?;
+        let sequence = shape
+            .iter()
+            .enumerate()
+            .find_map(|(idx, &dim)| {
+                (idx != head && idx != head_dim && dim as usize > token_pos).then_some(idx)
+            })
+            .context("KV tensor sequence axis not found")?;
+        Ok(KvTensorAxes {
+            head,
+            sequence,
+            head_dim,
+        })
+    }
+
+    pub(crate) fn row_major_strides(shape: &[i64]) -> Vec<usize> {
+        let mut strides = vec![1; shape.len()];
+        for idx in (0..shape.len().saturating_sub(1)).rev() {
+            strides[idx] = strides[idx + 1] * shape[idx + 1] as usize;
+        }
+        strides
+    }
+
+    // ---------------------------------------------------------------------------
+    // Connector KV payload <-> runner-KV conversion (DESIGN §38, K4)
+    // ---------------------------------------------------------------------------
+
+    /// One layer's exported past K/V as owned host floats plus their ORT shapes.
+    ///
+    /// Produced from a `PastPresent` runner's [`crate::decode::DecodeState::export_runner_kv`]
+    /// so a chunk's token range can be sliced out into a portable [`KvPayload`].
+    pub(crate) struct ExportedLayerKv {
+        pub(crate) key: Vec<f32>,
+        pub(crate) key_shape: Vec<i64>,
+        pub(crate) value: Vec<f32>,
+        pub(crate) value_shape: Vec<i64>,
+    }
+
+    /// Slice the token range `[chunk_start, chunk_start + num_tokens)` out of the
+    /// exported per-layer KV into a portable [`KvPayload`].
+    ///
+    /// The payload uses the head-major `[num_kv_heads, num_tokens, head_dim]` layout
+    /// documented on [`KvPayload`], read via the same [`extract_present_token`] axis
+    /// handling used to mirror present KV, so it matches the engine's KV contract
+    /// for arbitrary tensor axis orders.
+    pub(crate) fn chunk_payload_from_exported(
+        layers: &[ExportedLayerKv],
+        config: PageTensorConfig,
+        chunk_start: usize,
+        num_tokens: usize,
+    ) -> anyhow::Result<KvPayload> {
+        let num_kv_heads = config.num_kv_heads;
+        let head_dim = config.head_dim;
+        let per_layer = num_kv_heads * num_tokens * head_dim;
+        let mut payload_layers = Vec::with_capacity(layers.len());
+        for layer in layers {
+            let mut key = vec![0.0_f32; per_layer];
+            let mut value = vec![0.0_f32; per_layer];
+            for t in 0..num_tokens {
+                let abs = chunk_start + t;
+                let key_tok = extract_present_token(&layer.key, &layer.key_shape, config, abs)?;
+                let value_tok =
+                    extract_present_token(&layer.value, &layer.value_shape, config, abs)?;
+                for head in 0..num_kv_heads {
                     for dim in 0..head_dim {
-                        let dst = (head * total_len + placed.relative_start + t) * head_dim + dim;
-                        let src = (head * num_tokens + t) * head_dim + dim;
-                        key[dst] = layer_payload.key[src];
-                        value[dst] = layer_payload.value[src];
+                        let dst = (head * num_tokens + t) * head_dim + dim;
+                        let src = head * head_dim + dim;
+                        key[dst] = key_tok[src];
+                        value[dst] = value_tok[src];
                     }
                 }
             }
+            payload_layers.push(KvLayerPayload { key, value });
         }
-        out.push((
-            layer.key_past.clone(),
-            Value::from_vec_f32(key, &key_shape)?,
-        ));
-        out.push((
-            layer.value_past.clone(),
-            Value::from_vec_f32(value, &value_shape)?,
-        ));
+        Ok(KvPayload {
+            num_tokens,
+            num_layers: layers.len(),
+            num_kv_heads,
+            head_dim,
+            dtype: KvPayloadDtype::F32,
+            layers: payload_layers,
+        })
     }
-    Ok(out)
-}
 
-/// Whether `kv_model`'s past KV inputs are plain f32 in the ORT graph — the
-/// only dtype the connector payload round-trips today. Non-f32 KV (fp16/fp8/
-/// int8) is skipped so a dtype mismatch can never corrupt injected output. The
-/// check uses the model's actual past-input dtype (not the coarser
-/// [`KvDType`], which folds fp16 into `F32`).
-/// Whether the ORT decoder `session` declares loop-carried recurrent state
-/// (hybrid conv/recurrent `fixed_state` alongside attention KV).
-///
-/// This mirrors the native [`has_recurrent_state`] gate (#700) onto the ORT
-/// paged-KV reuse path (#701). Paged / materialized-past reuse
-/// ([`load_materialized_past`]) restores only attention KV, so a hybrid
-/// recurrent model reused this way would run a fresh-zero recurrent/conv state
-/// against a reused attention prefix and silently emit wrong continuation
-/// logits (the #695 failure #700 fixed for the native backend). When this
-/// returns `true` the reuse decision must decline paged reuse and force a full
-/// recompute — correct, if slower — until per-prefix recurrent-state restore
-/// lands.
-///
-/// The signal is purely structural (RULES.md §2), never a model-name gate: a
-/// state counts as recurrent only when the model's I/O spec declares it as a
-/// loop-carried `state_pair` input AND that input's shape carries a static
-/// penultimate (feature) axis, exactly as the native path classifies declared
-/// state inputs. Attention KV past inputs carry a symbolic `past_sequence`
-/// length on that axis and are never declared as state pairs, so this is a
-/// guaranteed no-op for every attention-only model loadable today.
-///
-/// [`has_recurrent_state`]: crate::native_decode
-pub(crate) fn ort_session_has_recurrent_state(
-    session: &Session,
-    io: Option<&nxrt_metadata::DecoderAbi>,
-) -> bool {
-    let Some(state_pairs) = io.and_then(|io| io.state_pairs.as_ref()) else {
-        return false;
-    };
-    let declared = state_pairs
-        .iter()
-        .map(|pair| pair.input.as_str())
-        .collect::<std::collections::HashSet<_>>();
-    session
-        .inputs()
-        .iter()
-        .filter(|info| declared.contains(info.name.as_str()))
-        .any(|info| is_recurrent_state_input_shape(&info.shape))
-}
+    /// Whether `kv_model`'s past KV inputs are plain f32 in the ORT graph — the
+    /// only dtype the connector payload round-trips today. Non-f32 KV (fp16/fp8/
+    /// int8) is skipped so a dtype mismatch can never corrupt injected output. The
+    /// check uses the model's actual past-input dtype (not the coarser
+    /// [`KvDType`], which folds fp16 into `F32`).
+    /// Whether the ORT decoder `session` declares loop-carried recurrent state
+    /// (hybrid conv/recurrent `fixed_state` alongside attention KV).
+    ///
+    /// This mirrors the native [`has_recurrent_state`] gate (#700) onto the ORT
+    /// paged-KV reuse path (#701). Paged / materialized-past reuse
+    /// ([`load_materialized_past`]) restores only attention KV, so a hybrid
+    /// recurrent model reused this way would run a fresh-zero recurrent/conv state
+    /// against a reused attention prefix and silently emit wrong continuation
+    /// logits (the #695 failure #700 fixed for the native backend). When this
+    /// returns `true` the reuse decision must decline paged reuse and force a full
+    /// recompute — correct, if slower — until per-prefix recurrent-state restore
+    /// lands.
+    ///
+    /// The signal is purely structural (RULES.md §2), never a model-name gate: a
+    /// state counts as recurrent only when the model's I/O spec declares it as a
+    /// loop-carried `state_pair` input AND that input's shape carries a static
+    /// penultimate (feature) axis, exactly as the native path classifies declared
+    /// state inputs. Attention KV past inputs carry a symbolic `past_sequence`
+    /// length on that axis and are never declared as state pairs, so this is a
+    /// guaranteed no-op for every attention-only model loadable today.
+    ///
+    /// [`has_recurrent_state`]: crate::native_decode
+    pub(crate) fn ort_session_has_recurrent_state(
+        session: &Session,
+        io: Option<&nxrt_metadata::DecoderAbi>,
+    ) -> bool {
+        let Some(state_pairs) = io.and_then(|io| io.state_pairs.as_ref()) else {
+            return false;
+        };
+        let declared = state_pairs
+            .iter()
+            .map(|pair| pair.input.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        session
+            .inputs()
+            .iter()
+            .filter(|info| declared.contains(info.name.as_str()))
+            .any(|info| is_recurrent_state_input_shape(&info.shape))
+    }
 
-/// Structural test matching `native_decode::is_recurrent_state_shape` for the
-/// ORT session's concrete `i64` shapes: a declared loop-carried state input is
-/// a fixed-size recurrent state (replaced wholesale each step) rather than a
-/// growable KV cache when its sequence axis — the penultimate axis — is
-/// statically sized (`>= 0`) rather than symbolic (`< 0`).
-fn is_recurrent_state_input_shape(shape: &[i64]) -> bool {
-    shape.len() >= 2 && shape[shape.len() - 2] >= 0
+    /// Structural test matching `native_decode::is_recurrent_state_shape` for the
+    /// ORT session's concrete `i64` shapes: a declared loop-carried state input is
+    /// a fixed-size recurrent state (replaced wholesale each step) rather than a
+    /// growable KV cache when its sequence axis — the penultimate axis — is
+    /// statically sized (`>= 0`) rather than symbolic (`< 0`).
+    fn is_recurrent_state_input_shape(shape: &[i64]) -> bool {
+        shape.len() >= 2 && shape[shape.len() - 2] >= 0
+    }
 }
-
-pub(crate) fn kv_model_past_is_f32(session: &Session, kv_model: &KvModelInfo) -> bool {
-    let Some(layer) = kv_model.layers.first() else {
-        return false;
-    };
-    session
-        .inputs()
-        .iter()
-        .find(|info| info.name == layer.key_past)
-        .map(|info| info.dtype == DataType::Float32)
-        .unwrap_or(false)
-}
+#[cfg(test)]
+pub(crate) use reference::*;
 
 #[cfg(test)]
 mod tests {
@@ -1492,8 +1302,6 @@ mod tests {
             tokens: vec![10, 11, 12, 13],
             kv_token_count: 4,
             decode_state: DecodeState::for_test_runner_backed(),
-            draft: None,
-            sampled_fastpath_failed: false,
         };
 
         validate_target_state_rewind_to_len(
@@ -1978,6 +1786,69 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn actual_reference_verification_survives_post_provider_kv_and_logits_failures()
+    -> anyhow::Result<()> {
+        use crate::execution_metrics::{ExecutionClass, ExecutionMetrics, ExecutionObservation};
+        for corrupt_kv in [true, false] {
+            let _guard = model_test_lock();
+            let (_environment, session) = load_session("tiny-llm")?;
+            let io = fixture_io("tiny-llm")?;
+            let model = infer_kv_model_info(&session, Some(&io), 2, KvDType::F32)?.unwrap();
+            let mut cache = PagedKvCache::new_with_tensor_config(model.tensor_config, 8);
+            let id = cache.create_sequence();
+            let mut state = DecodeState::new_with_io(&session, Some(&io))?;
+            if corrupt_kv {
+                cache.remove(id)?;
+            }
+            let metrics = std::sync::Arc::new(ExecutionMetrics::default());
+            let _worker = ExecutionObservation::Enabled(metrics.clone()).enter_worker();
+            let owner = metrics.queued();
+            owner.start()?;
+            let _phase = crate::execution_metrics::phase(ExecutionClass::Speculative);
+            let rate = crate::execution_metrics::rate_step();
+            let binding = rate.enter();
+            let _verification =
+                crate::execution_metrics::verification(crate::execution_metrics::ExecutedTokens(2));
+            let values = run_decode_step(&session, &mut state, &[4, 5], 0)?;
+            let result =
+                mirror_present_kv_to_pages(&session, &model, &mut cache, id, &values, 0, 2)
+                    .and_then(|()| {
+                        extract_next_token_logits_from_outputs(
+                            &session,
+                            &values,
+                            Some("missing_verify_logits_output"),
+                        )
+                    });
+            let error = result.err().context(
+                "post-provider failure must not publish a successful verification result",
+            )?;
+            if corrupt_kv {
+                assert!(
+                    error.to_string().contains("Failed to mirror present KV"),
+                    "{error:#}"
+                );
+            } else {
+                assert!(
+                    format!("{error:#}").contains("missing_verify_logits_output"),
+                    "{error:#}"
+                );
+            }
+            drop(binding);
+            drop(rate);
+            let observed = metrics.snapshot();
+            assert_eq!(
+                observed.verification_steps, 1,
+                "completed real verify remains visible after {error:#}"
+            );
+            assert_eq!(observed.predicted_tokens, 0);
+            assert!(observed.predicted_ns > 0);
+            assert_eq!(observed.ordinary_forwards, 0);
+            assert_eq!(observed.incomplete_observations, 0);
+        }
+        Ok(())
+    }
+
     /// Compare resumed logits with the original reference session after an
     /// actual hot-tier eviction. Scheduling policy is tested on Native.
     #[test]
@@ -2198,10 +2069,7 @@ mod tests {
     fn rejects_static_and_past_present_decode_runner_rewind() -> anyhow::Result<()> {
         let _guard = model_test_lock();
         for (fixture_name, path) in [
-            (
-                "tiny-llm-scatter",
-                ModelDecodePath::StaticCache { max_len: 16 },
-            ),
+            ("tiny-llm-scatter", ModelDecodePath::StaticCache),
             (
                 "tiny-llm",
                 ModelDecodePath::PastPresent {
@@ -2402,8 +2270,6 @@ mod tests {
                 let io = fixture_io("tiny-llm-scatter")?;
                 DecodeState::new_with_io(&session, Some(&io))?
             },
-            draft: None,
-            sampled_fastpath_failed: false,
         };
 
         trim_overmaterialized_target_kv(
