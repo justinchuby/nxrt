@@ -12,10 +12,11 @@ import yaml
 from tokenizers import Tokenizer
 
 if __package__:
-    from . import ace_music_audio_workflow as audio
+    from . import ace_music_audio_workflow as audio, onnx_verify
     from .prepare_ace_music_v1_flash import conditions
 else:
     import ace_music_audio_workflow as audio
+    import onnx_verify
     from prepare_ace_music_v1_flash import conditions
 
 LM_POSITIONS = 8192
@@ -23,6 +24,7 @@ INITIAL_STATE_ROWS = 24576
 MAX_PLAN_SECONDS = 600
 FPS = 25
 CODE_COUNT = 32768
+TOP_K = 100
 REPETITION_WINDOW = 50
 REPETITION_PENALTY = 1.2
 
@@ -108,14 +110,15 @@ def _conditioning(tokenizer, bpm, key, seed, capacity):
     return build
 
 
-def _draw_code(op, scores, factors, draws, index, *, block=False):
+def _nucleus(op, scores, factors, *, block=False):
     """Shared single-row and block sampling, with the codebook on the last axis."""
     adjusted = op.Where(
         op.Greater(scores, 0.0), op.Div(scores, factors), op.Mul(scores, factors)
     )
     axis = 1 if block else 0
-    top, ids = op.TopK(adjusted, [100], axis=axis, largest=1, sorted=1, _outputs=2)
-    cumulative = op.CumSum(op.Softmax(top, axis=axis), axis)
+    top, ids = op.TopK(adjusted, [TOP_K], axis=axis, largest=1, sorted=1, _outputs=2)
+    probs = op.Softmax(top, axis=axis)
+    cumulative = op.CumSum(probs, axis)
 
     def rank(threshold):
         return op.ArgMax(
@@ -129,22 +132,27 @@ def _draw_code(op, scores, factors, draws, index, *, block=False):
             return op.GatherElements(data, indices, axis=axis)
         return op.Gather(data, indices)
 
-    limit = pick(cumulative, rank(0.95))
-    draw = op.Gather(draws, index)
-    if block:
-        draw = op.Unsqueeze(draw, [1])
-    return pick(ids, rank(op.Mul(draw, limit)))
+    cutoff = rank(0.95)
+    limit = pick(cumulative, cutoff)
+    return ids, probs, cumulative, cutoff, limit
 
 
-def write_verify_policy(out_dir, first_music):
-    """Couple all target samples to the ordinary draw stream at absolute positions."""
-    def decide(op, logits, codes, index, draws, proposals):
+def _normalized(op, probs, cutoff, limit):
+    return op.Where(op.LessOrEqual(list(range(TOP_K)), cutoff), op.Div(probs, limit), 0.0)
+
+
+def write_verify_policy(out_dir, first_music, *, seed=42):
+    """Use two independent streams indexed by absolute output position."""
+    rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(1,)))
+    streams = rng.random((2, MAX_PLAN_SECONDS * FPS), dtype=np.float32)
+
+    def decide(op, logits, codes, index, proposals, proposal_ids, proposal_probs):
         scores = op.Squeeze(logits, [0])
         rows = op.Shape(scores, start=0, end=1)
         positions = op.Range(op.Squeeze(index, [0]), op.Squeeze(op.Add(index, rows), [0]), 1)
         draft = op.Sub(proposals, [first_music])
         # Only earlier proposals may affect each row. Results after the first
-        # mismatch are discarded, including their hypothetical history.
+        # rejection are discarded, including their hypothetical history.
         history = op.Concat(op.Slice(codes, [0], index, [0]), draft, axis=0)
         offsets = op.Add(op.Unsqueeze(positions, [1]), list(range(-REPETITION_WINDOW, 0)))
         recent = op.Gather(history, op.Max(offsets, [0]))
@@ -152,32 +160,32 @@ def write_verify_policy(out_dir, first_music):
             op.Expand([1.0], op.Shape(scores)), recent,
             op.Where(op.Less(offsets, [0]), 1.0, REPETITION_PENALTY), axis=1, reduction="mul",
         )
-        selected = op.Squeeze(_draw_code(
-            op, scores, factors, draws, positions, block=True
-        ), [1])
-        compared = op.Slice(selected, [0], op.Shape(draft), [0])
-        mismatch = op.Cast(op.Not(op.Equal(compared, draft)), to=ir.DataType.INT64)
-        # Sentinel selects the bonus row when all proposals were accepted.
-        boundary = op.ArgMax(op.Concat(mismatch, [1], axis=0), axis=0, keepdims=1)
-        keep = op.Add(boundary, [1])
-        updated = op.ScatterElements(
-            codes, op.Slice(positions, [0], keep, [0]), op.Slice(selected, [0], keep, [0])
+        ids, probs, _, cutoff, limit = _nucleus(op, scores, factors, block=True)
+        accept, redraw = (
+            op.Gather(op.Constant(value=ir.tensor(stream)), positions) for stream in streams
         )
-        token = op.Unsqueeze(op.Add(op.Gather(selected, boundary), [first_music]), [0])
+        selected = onnx_verify.sampled_prefix(
+            op, draft, proposal_ids, proposal_probs, ids, _normalized(op, probs, cutoff, limit), accept, redraw
+        )
+        keep = op.Shape(selected)
+        updated = op.ScatterElements(codes, op.Slice(positions, [0], keep, [0]), selected)
+        token = op.Unsqueeze(op.Add(op.Gather(selected, [-1]), [first_music]), [0])
         cursor = op.Add(index, keep)
         return token, updated, cursor, keep, op.Sub(rows, keep), op.Equal(cursor, op.Shape(codes)), op.Less(cursor, op.Shape(codes))
 
     audio._save_helper(out_dir, "verify_policy", decide, {
         "logits": (audio.F, [1, "sequence", CODE_COUNT]),
         "codes": audio.IDS, "index": audio.COUNT,
-        "draws": (audio.F, ["frames"]), "proposals": (audio.I, ["draft"]),
+        "proposals": (audio.I, ["draft"]),
+        "proposal_ids": (audio.I, ["sequence", TOP_K]),
+        "proposal_probs": (audio.F, ["sequence", TOP_K]),
     }, {
         "token": (audio.I, [1, 1]), "updated": audio.IDS, "cursor": audio.COUNT,
         "accepted_len": audio.COUNT, "rejected": audio.COUNT, "done": (audio.B, [1]), "active": (audio.B, [1]),
     })
 
 
-def proposal_sampler(first_music, width):
+def proposal_sampler(first_music, width, *, distribution=True):
     def build(op, logits, codes, index, draws):
         scores = op.Reshape(logits, [-1])
         if width != CODE_COUNT:
@@ -190,17 +198,26 @@ def proposal_sampler(first_music, width):
             op.Expand([REPETITION_PENALTY], op.Shape(recent)),
             reduction="mul",
         )
-        selected = _draw_code(op, scores, factors, draws, index)
-        return (
+        ids, probs, cumulative, cutoff, limit = _nucleus(op, scores, factors)
+        threshold = op.Mul(op.Gather(draws, index), limit)
+        rank = op.ArgMax(
+            op.Cast(op.GreaterOrEqual(cumulative, threshold), to=ir.DataType.FLOAT),
+            axis=0, keepdims=1,
+        )
+        selected = op.Gather(ids, rank)
+        result = (
             op.Unsqueeze(op.Add(selected, [first_music]), [0]),
             op.ScatterElements(codes, index, selected),
         )
+        if not distribution:
+            return result
+        return (*result, ids, _normalized(op, probs, cutoff, limit))
 
     return build
 
 
 def _sample(first_music, width):
-    draw = proposal_sampler(first_music, width)
+    draw = proposal_sampler(first_music, width, distribution=False)
 
     def build(op, logits, codes, index, draws):
         return (
@@ -388,6 +405,8 @@ def write_package(
         loop,
         *program["steps"],
     ]
+    if draft_depth is not None:
+        write_verify_policy(out_dir, first, seed=seed)
     _publish_variants(
         out_dir,
         package,

@@ -1046,13 +1046,21 @@ token ID to `draft_condition`. Leave room for one target sample after the
 last proposal, shortening the block near the end of a request.
 
 Run `verify_*` on the anchor followed by the proposals. Give `verify_policy`
-the all-row logits, global proposal IDs without the anchor, and the same
-codes, draws and next output index used by the single-token policy. Codes
-already include the anchor. Each row uses its own preceding 50 codes and
-absolute draw. The first disagreement selects a correction. Full acceptance
-selects a bonus sample. That sample becomes the next anchor.
+the all-row logits, global proposals without the anchor, the committed
+codes (including the anchor), and the next output index. Also pass the
+`proposal_ids` and `proposal_probs` from `draft_propose`. These hold local
+codebook IDs and normalized probabilities for the top 100 candidates per
+row, including a final row with zero probability mass for the bonus.
 
-`accepted_len` counts the input anchor and matching proposals. Supply
+Both policies penalize the preceding 50 codes. Each proposal drawn from
+q is accepted with probability `min(1, p / q)` under the target distribution
+p. At the first rejection, sample from normalized `max(p - q, 0)`. Full
+acceptance yields a bonus sample from p. Either sample becomes the next
+anchor. The export seed determines separate acceptance and correction
+streams indexed by absolute position. A seed can yield different sequences
+in speculative and single-token generation.
+
+`accepted_len` counts the input anchor and accepted proposals. Supply
 `rejected` and the corresponding visit's `trace.*` and present KV outputs
 to `commit_*` to recover its next inputs without replay. On full acceptance
 the ordinary present outputs already describe the committed state. Keep
@@ -1066,8 +1074,8 @@ use `--only lm metadata --drafter /path/to/drafter` to publish a
 `/v1/audio/speech`. This variant handles one sequence per invocation and
 renders after the score is complete. It keeps each visit’s state separate
 and shares the underlying target weights. The default variant stays
-unchanged. Matched draws can yield low acceptance when candidate ranks
-differ, and batched low-precision verification can change individual
+unchanged. Acceptance depends on the overlap of the two normalized
+distributions. Batched low-precision verification can change individual
 samples. Measure acceptance and latency on the intended provider before
 deployment.
 

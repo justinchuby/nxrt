@@ -16,7 +16,76 @@ class FloatWorkflowTest(unittest.TestCase):
 
 
 class CodePolicyTest(FloatWorkflowTest):
-    def test_block_policy_commits_exactly_the_sequential_sample_prefix(self):
+    def test_sampled_prefix_recovers_target_mass_with_reordered_sparse_support(self):
+        import ace_music_audio_workflow as audio
+        from onnx_verify import sampled_prefix
+
+        # q(4, 7) = (3/4, 1/4), p(4, 7, 9) = (1/4, 1/2, 1/4).
+        # A grid with three acceptance intervals and two residual intervals
+        # integrates this discrete example exactly, without a statistical tolerance.
+        def build(op, *args):
+            return (sampled_prefix(op, *args),)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio._save_helper(root, "sample", build, {
+                "draft": (audio.I, [1]), "q_ids": (audio.I, [2, 2]),
+                "q": (audio.F, [2, 2]), "p_ids": (audio.I, [2, 3]),
+                "p": (audio.F, [2, 3]), "accept": (audio.F, [2]),
+                "redraw": (audio.F, [2]),
+            }, {"selected": (audio.I, ["kept"])})
+            verify = ReferenceEvaluator(str(root / "sample.onnx"))
+            counts = np.zeros(10, np.int64)
+            accepted = 0
+            for token in [4, 4, 4, 7]:
+                for coin in [0., 0.5, 0.875]:
+                    for draw in [0., 0.75]:
+                        selected, = verify.run(None, {
+                            "draft": np.array([token], np.int64),
+                            "q_ids": np.array([[7, 4], [0, 0]], np.int64),
+                            "q": np.array([[0.25, 0.75], [0, 0]], np.float32),
+                            "p_ids": np.array([[4, 7, 9], [3, 8, 1]], np.int64),
+                            "p": np.array([[0.25, 0.5, 0.25], [0, 1, 0]], np.float32),
+                            "accept": np.array([coin, 0], np.float32),
+                            "redraw": np.array([draw, 0], np.float32),
+                        })
+                        counts[selected[0]] += 1
+                        if len(selected) == 2:
+                            accepted += 1
+                            np.testing.assert_array_equal(selected, [token, 8])
+            self.assertEqual(accepted, 12)
+            np.testing.assert_array_equal(counts[[4, 7, 9]], [6, 12, 6])
+
+    def test_draft_reports_the_penalized_truncated_distribution_it_samples(self):
+        import ace_music_audio_workflow as audio
+        from ace_music_generation import TOP_K, proposal_sampler
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio._save_helper(root, "proposal", proposal_sampler(17, CODE_COUNT), {
+                "logits": (audio.F, [1, 1, CODE_COUNT]), "codes": audio.IDS,
+                "index": audio.COUNT, "draws": (audio.F, ["frames"]),
+            }, {
+                "token": (audio.I, [1, 1]), "updated": audio.IDS,
+                "ids": (audio.I, [TOP_K]), "probabilities": (audio.F, [TOP_K]),
+            })
+            sampler = ReferenceEvaluator(str(root / "proposal.onnx"))
+            logits = np.full((1, 1, CODE_COUNT), -100, np.float32)
+            logits[0, 0, 1:4] = [14.4, 10, 6]
+            # Two repetitions lower the first logit to 10. The third token
+            # is in the top 100 but outside the 95 percent nucleus.
+            for draw in (0.1, 0.9):
+                token, updated, ids, q = sampler.run(None, {
+                    "logits": logits, "codes": np.array([1, 1, 0], np.int64),
+                    "index": np.array([2], np.int64), "draws": np.full(3, draw, np.float32),
+                })
+                np.testing.assert_allclose(q[:2], [0.5, 0.5], atol=1e-6)
+                np.testing.assert_array_equal(q[2:], 0)
+                self.assertEqual(set(ids[:2]), {1, 2})
+                self.assertEqual(token.item(), 17 + ids[int(draw > 0.5)])
+                self.assertEqual(updated[-1], token.item() - 17)
+
+    def test_point_mass_policy_commits_exactly_the_sequential_sample_prefix(self):
         from ace_music_generation import write_verify_policy
 
         first = 19
@@ -31,7 +100,8 @@ class CodePolicyTest(FloatWorkflowTest):
                 codes[:start] = 1
                 draws = np.linspace(0.02, 0.97, len(codes), dtype=np.float32)
                 scores = np.full((1, length, CODE_COUNT), -100, np.float32)
-                scores[:, :, 1:5] = [13, 10, 9, 8]
+                for row in range(length):
+                    scores[0, row, row + 2] = 20
                 prefix = codes.copy()
                 expected = []
                 for row in range(length):
@@ -44,9 +114,12 @@ class CodePolicyTest(FloatWorkflowTest):
                     draft = np.array([t for t, _ in expected[:-1]], np.int64)
                     if keep < length:
                         draft[keep - 1:] = first + 6
+                    probs = np.zeros((length, 100), np.float32)
+                    probs[np.arange(length - 1), draft - first] = 1
+                    support = np.tile(np.arange(100, dtype=np.int64), (length, 1))
                     result = verify.run(None, {
                         "logits": scores, "codes": codes, "index": np.array([start], np.int64),
-                        "draws": draws, "proposals": draft,
+                        "proposal_ids": support, "proposal_probs": probs, "proposals": draft,
                     })
                     token, updated, cursor, count, rejected, done, active = result
                     self.assertEqual(active.item(), keep != length)
@@ -663,10 +736,10 @@ class DraftGraphTest(FloatWorkflowTest):
                 return ports(["present_key", "rejected"], ["past_key"])
             fixed = {
                 "token_policy": (["logits", "codes", "draws", "index"], ["updated", "token", "accepted_len", "active"]),
-                "verify_policy": (["proposals", "logits"], ["rejected", "accepted_len", "updated", "cursor", "token", "active"]),
+                "verify_policy": (["proposals", "proposal_probs", "proposal_ids", "logits"], ["rejected", "accepted_len", "updated", "cursor", "token", "active"]),
                 "prefix_positions": (["prefix"], ["positions"]),
                 "draft_append": (["positions", "recurrent.1.hidden"], ["key.0"]),
-                "draft_propose": (["past.key.0", "anchor"], ["input_ids", "proposals"]),
+                "draft_propose": (["past.key.0", "anchor"], ["input_ids", "proposals", "proposal_ids", "proposal_probs"]),
                 "draft_extend": (["past.key.0", "accepted_len", "recurrent.1.hidden"], ["key.0"]),
             }
             if name in fixed:
@@ -738,7 +811,8 @@ class DraftGraphTest(FloatWorkflowTest):
             taps = [("prelude", 0, "tap.0"), ("recurrent", 1, "hidden")]
             def greedy(op, row, codes, index, draws):
                 local = op.Reshape(op.ArgMax(row, axis=-1, keepdims=0), [1])
-                return op.Unsqueeze(op.Add(local, [4]), [0]), op.ScatterElements(codes, index, local)
+                q = op.Expand([1.0], [1])
+                return op.Unsqueeze(op.Add(local, [4]), [0]), op.ScatterElements(codes, index, local), local, q
 
             draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor, sample=greedy)
 
@@ -784,12 +858,15 @@ class DraftGraphTest(FloatWorkflowTest):
 
             history = {"past.key.0": k[:1], "past.value.0": v[:1]}
             for frames in (2, 3, 5):
-                proposed, verify = run(
+                proposed, verify, support, probs = run(
                     "propose", **history, anchor=ids[:1, :1], index=np.array([1], np.int64),
                     codes=np.zeros(frames, np.int64), draws=np.zeros(frames, np.float32),
                 )
                 np.testing.assert_array_equal(proposed, sequence[1:frames-1])
                 np.testing.assert_array_equal(verify, [sequence[:frames-1]])
+                np.testing.assert_array_equal(support[:-1, 0], proposed - 4)
+                np.testing.assert_array_equal(probs[:-1], 1)
+                np.testing.assert_array_equal(probs[-1], 0)
 
             for count in (1, 2):
                 extended = run("extend", accepted_len=np.array([count], np.int64), **history, **{
