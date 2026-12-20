@@ -257,9 +257,7 @@ impl OpRegistry {
         {
             assert!(
                 !reason.is_empty(),
-                "shape classifier for {}::{} returned an empty reason",
-                domain,
-                op_type
+                "shape classifier for {domain}::{op_type} returned an empty reason"
             );
         }
         safety

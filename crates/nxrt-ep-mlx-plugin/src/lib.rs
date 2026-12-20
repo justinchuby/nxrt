@@ -39,8 +39,7 @@ use sys::ort;
 
 /// Catch any panic at a C-ABI entry point so it can never unwind into ORT/MLX C++ (which is
 /// undefined behavior) or abort the host process. On a caught panic this returns a non-null
-/// `ORT_EP_FAIL` status, so ORT fails the call — and for EP compute, transparently falls back to
-/// the CPU EP — instead of taking the whole process down. It ALSO logs the panic explicitly to
+/// `ORT_EP_FAIL` status, so the host can fail the call while preserving its placement policy. It ALSO logs the panic explicitly to
 /// stderr (with the panic message), so an error is never silent even if the host app installed a
 /// quiet/custom panic hook. `api` is the ORT API used to build the status; it must be non-null for
 /// a status to be produced (all call sites derive it from a live factory/EP/session pointer).

@@ -1,7 +1,5 @@
 //! Explicit per-Compute resource views; admission stays in the host's cold factory.
 use crate::sys::ort;
-// Stock ORT has no immutable source API; retain the same Plan type without
-// manufacturing source imports or hot-path work in that build.
 mod immutable_cache;
 pub(crate) use immutable_cache::ImmutableInputCache;
 use immutable_cache::ImmutableInputKey;

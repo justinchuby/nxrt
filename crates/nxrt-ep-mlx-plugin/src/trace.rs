@@ -864,7 +864,7 @@ impl MlxTracer {
             out.push_str("  timing:  ");
             let mut parts: Vec<String> = Vec::new();
             for (phase, (us, calls)) in s.phase_us.iter() {
-                parts.push(format!("{phase}={}us (x{calls})", us));
+                parts.push(format!("{phase}={us}us (x{calls})"));
             }
             out.push_str(&parts.join(", "));
             out.push('\n');
