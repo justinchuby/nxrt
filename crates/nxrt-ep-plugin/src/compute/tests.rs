@@ -156,6 +156,98 @@ fn aggregate_recording_refuses_mixed_or_ordinary_compute_entries() {
 }
 
 #[test]
+fn retained_pair_and_consumer_require_exact_routed_scratch() {
+    use nxrt_ep_api::device_recording::ReplayScratchSpec;
+    let entry = |num_inputs, num_outputs| CompiledKernelEntry {
+        kernel: Box::new(DeviceKernelSizedMock {
+            prepares: Arc::new(AtomicUsize::new(0)),
+            materializes: Arc::new(AtomicUsize::new(0)),
+        }),
+        num_inputs,
+        num_outputs,
+        output_dtypes: vec![DataType::Float32; num_outputs],
+        absent_output_slots: Default::default(),
+        shape_inference: ShapeInference::StaticOutputs(Vec::new()),
+        input_slots: Vec::new(),
+    };
+    let mut compiled = ExportedComputeInfo::new(vec![entry(2, 2), entry(3, 1)], None);
+    let mut routing = SubgraphRouting {
+        input_sources: vec![
+            vec![NodeInputSource::Ort(4), NodeInputSource::Weight(0)],
+            vec![
+                NodeInputSource::Buffer(0),
+                NodeInputSource::Buffer(1),
+                NodeInputSource::Buffer(2),
+            ],
+        ],
+        output_sinks: vec![
+            vec![NodeOutputSink::Buffer(1), NodeOutputSink::Buffer(2)],
+            vec![NodeOutputSink::Buffer(3)],
+        ],
+        num_intermediate_buffers: 4,
+    };
+    compiled.set_routing(routing.clone());
+    let [a, b] = compiled
+        .replay_scratch_pair_from_weighted_input(0, 32)
+        .unwrap();
+    assert_eq!(
+        [a, b],
+        [1, 2].map(|slot| ReplayScratchSpec {
+            slot,
+            source_input: 4,
+            onnx_dtype: DataType::Float32.to_onnx(),
+            trailing_width: 32,
+        })
+    );
+    let activation = ReplayScratchSpec {
+        slot: 0,
+        source_input: 1,
+        trailing_width: 64,
+        ..a
+    };
+    let prior = [activation, a, b];
+    assert_eq!(
+        compiled.replay_scratch_from_three_prior(1, &prior),
+        Some((
+            prior,
+            ReplayScratchSpec {
+                slot: 3,
+                ..activation
+            }
+        ))
+    );
+    assert!(
+        compiled
+            .replay_scratch_from_three_prior(1, &prior[..2])
+            .is_none()
+    );
+    for bad in [
+        vec![NodeOutputSink::Buffer(2), NodeOutputSink::Buffer(1)],
+        vec![NodeOutputSink::Buffer(1), NodeOutputSink::Ort(2)],
+        vec![
+            NodeOutputSink::Buffer(1),
+            NodeOutputSink::Buffer(2),
+            NodeOutputSink::Buffer(3),
+        ],
+    ] {
+        routing.output_sinks[0] = bad;
+        compiled.set_routing(routing.clone());
+        assert!(
+            compiled
+                .replay_scratch_pair_from_weighted_input(0, 32)
+                .is_none()
+        );
+    }
+    routing.input_sources[1][2] = NodeInputSource::Buffer(1);
+    compiled.set_routing(routing);
+    assert!(
+        compiled
+            .replay_scratch_from_three_prior(1, &prior)
+            .is_none()
+    );
+}
+
+#[test]
 fn retained_scratch_geometry_needs_certified_source_and_owned_weight() {
     use nxrt_ep_api::device_recording::ReplayScratchSpec;
     let entry = CompiledKernelEntry {

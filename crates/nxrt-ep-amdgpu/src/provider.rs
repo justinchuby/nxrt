@@ -371,7 +371,12 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
-        if self.masked_flash_graph {
+        if self.masked_flash_aggregate {
+            vec![
+                Box::new(rotary_phase::Fuse),
+                Box::new(cache_attention::MaskedFuse),
+            ]
+        } else if self.masked_flash_graph {
             vec![Box::new(cache_attention::MaskedFuse)]
         } else if self.hiprtc.is_ok() {
             vec![
@@ -401,6 +406,16 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             }
             if self.masked_flash_aggregate && pointwise::is_bias_add_family(node) {
                 pointwise::replay_bias_width(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
+            if self.masked_flash_aggregate && rotary_phase::matches(node) {
+                rotary_phase::replay_width(graph, node, opset)?;
+                claims.push(node.id());
+                continue;
+            }
+            if self.masked_flash_aggregate && rotary_embedding::matches(node) {
+                rotary_embedding::replay_spec(graph, node, opset)?;
                 claims.push(node.id());
                 continue;
             }
@@ -492,6 +507,33 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 self.hip_kernel(&self.pointwise_module, module.source(), module.entrypoint())?,
                 self.device,
             )?));
+        }
+        if self.masked_flash_aggregate && rotary_phase::matches(request.node) {
+            let width = rotary_phase::replay_width(request.graph, request.node, opset)?;
+            let kernel = self.hip_kernel(
+                &self.rotary_phase_module,
+                rotary_phase::SOURCE,
+                c"rotary_phase",
+            )?;
+            return Ok(Box::new(RotaryPhase {
+                retained: Some((kernel.graph_api()?, width)),
+                kernel,
+                device: self.device,
+            }));
+        }
+        if self.masked_flash_aggregate && rotary_embedding::matches(request.node) {
+            let (spec, widths) = rotary_embedding::replay_spec(request.graph, request.node, opset)?;
+            let kernel = self.hip_kernel(
+                &self.rotary_embedding_module,
+                rotary_embedding::SOURCE,
+                c"rotary_embedding",
+            )?;
+            return Ok(Box::new(RotaryEmbedding {
+                spec,
+                retained: Some((kernel.graph_api()?, widths)),
+                kernel,
+                device: self.device,
+            }));
         }
         if self.masked_flash_graph != cache_attention::is_masked(request.node) {
             return Err(EpError::KernelFailed(
@@ -589,10 +631,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         Ok(Box::new(RotaryPhase {
             kernel: self.hip_kernel(
                 &self.rotary_phase_module,
-                concat!(include_str!("rotary_phase.hip"), "\0"),
+                rotary_phase::SOURCE,
                 c"rotary_phase",
             )?,
             device: self.device,
+            retained: None,
         }))
     }
 
@@ -1074,10 +1117,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 spec: rotary_embedding::Spec::parse(node, opset)?,
                 kernel: self.hip_kernel(
                     &self.rotary_embedding_module,
-                    concat!(include_str!("rotary_embedding.hip"), "\0"),
+                    rotary_embedding::SOURCE,
                     c"rotary_embedding",
                 )?,
                 device: self.device,
+                retained: None,
             }));
         }
         if group_normalization::matches(node) {

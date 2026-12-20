@@ -83,6 +83,27 @@ pub fn retained_bias_add_width(kernel: &dyn nxrt_ep_api::Kernel) -> Option<usize
 
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
+pub fn retained_rotary_phase_spec(
+    kernel: &dyn nxrt_ep_api::Kernel,
+) -> Option<(nxrt_ir::DataType, usize)> {
+    kernel
+        .as_any()
+        .downcast_ref::<rotary_phase::RotaryPhase>()?
+        .replay_width()
+        .map(|width| (nxrt_ir::DataType::Float32, width))
+}
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn retained_rotary_embedding_widths(kernel: &dyn nxrt_ep_api::Kernel) -> Option<[usize; 3]> {
+    kernel
+        .as_any()
+        .downcast_ref::<rotary_embedding::RotaryEmbedding>()?
+        .replay_widths()
+}
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
 pub fn is_retained_rms_norm(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
     kernel
         .as_any()
