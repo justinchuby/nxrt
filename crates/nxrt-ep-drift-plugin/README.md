@@ -109,6 +109,14 @@ slice including three padding zeros. Grouped transfers, batched inputs and
 strided planes retain general indexing. Both paths still convert the layout
 and are included in the shared copy counters.
 
+### Pointwise Conv1d filters
+
+When a Float32 input is used only as a one-tap Conv1d filter and is not a
+graph output, Drift can bind its contiguous weights as an output-by-input
+channel matrix. This avoids padding each scalar tap separately on four-lane
+backends. Only the physical input descriptor changes. The ONNX tensor shape
+and byte order stay intact. Shared filters keep their original descriptors.
+
 ### Packed SwiGLU on Metal
 
 For a closed pair of Q4_0 or Q8_0 projections with a common input, matching
