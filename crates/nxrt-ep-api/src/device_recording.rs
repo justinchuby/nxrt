@@ -22,6 +22,16 @@ pub struct ReplayStatePair {
     pub present: usize,
 }
 
+/// Physical capacity derives from a compiled boundary input's element count
+/// and the actual typed intermediate. The slot is the compiled buffer sink.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplayScratchSpec {
+    pub slot: usize,
+    pub source_input: usize,
+    pub onnx_dtype: i32,
+}
+
 /// Unsubmitted or pending recording. Its owner retains the graph, loaded
 /// command code and private resources until the issuing submission completes.
 pub trait DeviceRecording: Any + Send {

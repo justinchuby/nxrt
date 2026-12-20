@@ -67,11 +67,12 @@ pub const ONNX_OPSET: u64 = 29;
 /// produced by the aggregate INT64 mask converter.
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
-pub fn retained_mask_scratch_divisor(kernel: &dyn nxrt_ep_api::Kernel) -> Option<usize> {
-    let converter = kernel
+pub fn retained_mask_dtype(kernel: &dyn nxrt_ep_api::Kernel) -> Option<nxrt_ir::DataType> {
+    kernel
         .as_any()
-        .downcast_ref::<cache_attention::MaskConversion>()?;
-    (converter.aggregate && converter.kernel.replay_supported()).then_some(size_of::<i64>())
+        .downcast_ref::<cache_attention::MaskConversion>()
+        .filter(|converter| converter.aggregate && converter.kernel.replay_supported())
+        .map(|_| nxrt_ir::DataType::Bool)
 }
 
 /// (Original compiled kernel input, output) in K then V order.

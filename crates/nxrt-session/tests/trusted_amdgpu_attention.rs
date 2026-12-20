@@ -185,6 +185,267 @@ fn symbolic_rocm_retained_masked_flash_replays_growing_device_kv()
     run_masked_flash_with_growing_cache(true, true, true)
 }
 
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_flash_uses_distinct_typed_scratch_for_two_masks()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (graph, symbols, pairs) = two_independent_shared_masks()?;
+    let names = graph
+        .inputs()
+        .iter()
+        .map(|&id| graph.value(id).name.as_ref().unwrap().to_string())
+        .collect::<Vec<_>>();
+    let build = |g| {
+        InferenceSession::builder()
+            .model_graph(g, Default::default())
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+    };
+    // SAFETY: Match this fixture to the trusted local strict Device cdylib.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            discover_amdgpu_plugin_library()?,
+            None,
+            "amdgpu_ep",
+            DeviceType::Rocm,
+            PluginSessionOptions::new([(
+                "nxrt.pre_factory.amdgpu.masked_flash_graph".into(),
+                "aggregate".into(),
+            )])?,
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Symbolic,
+        )?
+    };
+    let provider = Arc::new(PluginExecutionProvider::new(
+        spec,
+        Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
+    )?);
+    let gpu = build(graph.clone())
+        .execution_provider(provider.clone())
+        .build()?;
+    assert!(gpu.execution_provider_fallback_report().is_none());
+    assert_eq!(gpu.graph().num_nodes(), 1);
+    let invocation =
+        provider.prepare_resident_invocation(&gpu, &[PluginOutputDisposition::Host; 12])?;
+    let ceiling = HashMap::from_iter(
+        symbols[0]
+            .into_iter()
+            .zip([2, 7, 9])
+            .chain(symbols[1].into_iter().zip([4, 12, 16])),
+    );
+    let mut replay = invocation.prepare_replay(&ceiling, &pairs)?;
+    let mut cpu = build(graph).device(DevicePreference::Cpu).build()?;
+    let empty = Tensor::zeros(DataType::Float16, vec![1, 1, 0, 64])?;
+    let mut states = [
+        [empty.clone(), empty.clone()],
+        [empty.clone(), empty.clone()],
+        [empty.clone(), empty.clone()],
+        [empty.clone(), empty],
+    ];
+    let mut past = [0, 0];
+    for (step, seq) in [[1, 3], [2, 1], [1, 4], [2, 2], [1, 1]]
+        .into_iter()
+        .enumerate()
+    {
+        let total = [past[0] + seq[0], past[1] + seq[1]];
+        assert_ne!(total[0], total[1]);
+        let extents = HashMap::from_iter(
+            symbols[0]
+                .into_iter()
+                .zip([seq[0], past[0], total[0]])
+                .chain(symbols[1].into_iter().zip([seq[1], past[1], total[1]])),
+        );
+        let mut tensors = Vec::new();
+        for (branch, state) in states.iter().enumerate() {
+            let s = seq[branch / 2];
+            tensors.extend([
+                data([1, s, 128], 7 + branch + step),
+                data([1, s, 64], 2 + 3 * branch + step),
+                data([1, s, 64], 3 + 5 * branch + step),
+                state[0].clone(),
+                state[1].clone(),
+            ]);
+        }
+        for (group, length) in total.into_iter().enumerate() {
+            let mask = (0..length)
+                .map(|index| {
+                    if step == group + 1 || index % 3 == group + 1 {
+                        0
+                    } else {
+                        -3 - group as i64
+                    }
+                })
+                .collect::<Vec<_>>();
+            tensors.push(Tensor::from_i64(&[1, length], &mask)?);
+        }
+        let expected = cpu.run(
+            &names
+                .iter()
+                .map(String::as_str)
+                .zip(&tensors)
+                .collect::<Vec<_>>(),
+        )?;
+        let seeds = tensors
+            .iter()
+            .enumerate()
+            .map(|(index, tensor)| (index >= 20 || index % 5 < 3).then(|| tensor.as_bytes()))
+            .collect::<Vec<_>>();
+        let actual = replay.run(&seeds, &extents)?;
+        assert_eq!(actual.len(), 12);
+        for (index, state) in states.iter_mut().enumerate() {
+            let group = index / 2;
+            let ports = &actual[3 * index..3 * index + 3];
+            let oracle = &expected[3 * index..3 * index + 3];
+            let y = ports[0].as_deref().unwrap();
+            assert_eq!(y.len(), oracle[0].as_bytes().len());
+            for (gpu, cpu) in as_f32(y).zip(oracle[0].to_vec_f32()) {
+                assert!(
+                    (gpu - cpu).abs() <= 2e-6,
+                    "wrong mask on group {group} step {step}"
+                );
+                if step == group + 1 {
+                    assert_eq!(gpu.to_bits(), 0);
+                }
+            }
+            for k in 0..2 {
+                let raw = ports[k + 1].as_deref().unwrap();
+                assert_eq!(
+                    raw,
+                    oracle[k + 1].as_bytes(),
+                    "wrong KV on branch {index} step {step}"
+                );
+                state[k] = Tensor::from_raw(DataType::Float16, vec![1, 1, total[group], 64], raw)?;
+            }
+        }
+        past = total;
+    }
+    Ok(())
+}
+
+type MultiMaskFixture = (Graph, [[SymbolId; 3]; 2], Vec<(usize, usize)>);
+
+fn two_independent_shared_masks() -> Result<MultiMaskFixture, Box<dyn std::error::Error>> {
+    let (mut branch, branch_symbols, _) = half_cache_graph(64, 64);
+    let attn = branch
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "Attention")
+        .unwrap();
+    let (id, add) = (
+        attn.id(),
+        branch.value(attn.inputs()[0].unwrap()).producer().unwrap(),
+    );
+    branch.replace_input(id, 0, Some(branch.inputs()[0]));
+    branch.remove_nodes(&[add]);
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let axes = graph.create_named_value("mask_axes", DataType::Int64, vec![2.into()]);
+    graph.set_initializer(
+        axes,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![2],
+            [1i64.to_le_bytes(), 2i64.to_le_bytes()].concat(),
+        ))),
+    );
+    let symbols = std::array::from_fn(|group| {
+        ["seq", "past", "present"].map(|name| graph.intern_symbol(&format!("{name}_{group}")))
+    });
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    let mut raw_masks = Vec::new();
+    let mut pairs = Vec::new();
+    for (group, group_symbols) in symbols.iter().enumerate() {
+        let length = Dim::Symbolic(group_symbols[2]);
+        let raw = graph.create_named_value(
+            format!("mask_{group}"),
+            DataType::Int64,
+            vec![1.into(), length],
+        );
+        let boolean = graph.create_value(DataType::Bool, vec![1.into(), length]);
+        cast_port(&mut graph, raw, boolean);
+        let mask = graph.create_value(DataType::Bool, vec![1.into(), 1.into(), 1.into(), length]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Unsqueeze",
+            vec![Some(boolean), Some(axes)],
+            vec![mask],
+        ));
+        raw_masks.push(raw);
+        for replica in 0..2 {
+            let mut remap = HashMap::new();
+            let mut map_value = |g: &mut Graph, id| {
+                let value = branch.value(id);
+                let shape = value
+                    .shape()
+                    .iter()
+                    .map(|&dim| {
+                        if let Dim::Symbolic(symbol) = dim
+                            && let Some(index) =
+                                branch_symbols.iter().position(|&item| item == symbol)
+                        {
+                            return Dim::Symbolic(group_symbols[index]);
+                        }
+                        dim
+                    })
+                    .collect();
+                let mapped = if value.is_graph_input() || value.is_graph_output() {
+                    g.create_named_value(
+                        format!("g{group}_r{replica}_{}", value.name.as_deref().unwrap()),
+                        value.dtype(),
+                        shape,
+                    )
+                } else {
+                    g.create_value(value.dtype(), shape)
+                };
+                remap.insert(id, mapped);
+                mapped
+            };
+            let (first_input, first_output) = (inputs.len(), outputs.len());
+            for &input in branch.inputs() {
+                inputs.push(map_value(&mut graph, input));
+            }
+            for node in branch.topological_order()? {
+                for output in branch.node(node).output_values() {
+                    map_value(&mut graph, output);
+                }
+            }
+            for node in branch.topological_order()? {
+                let source = branch.node(node);
+                let mut operands = source
+                    .inputs()
+                    .iter()
+                    .map(|slot| slot.map(|id| remap[&id]))
+                    .collect::<Vec<_>>();
+                if node == id {
+                    operands[3] = Some(mask);
+                }
+                let mut copy = Node::new(
+                    NodeId(0),
+                    &source.op_type,
+                    operands,
+                    source
+                        .output_values()
+                        .map(|id| remap[&id])
+                        .collect::<Vec<_>>(),
+                );
+                copy.attributes = source.attributes.clone();
+                graph.insert_node(copy);
+            }
+            outputs.extend(branch.outputs().iter().map(|id| remap[id]));
+            pairs.extend([
+                (first_input + 3, first_output + 1),
+                (first_input + 4, first_output + 2),
+            ]);
+        }
+    }
+    inputs.extend(raw_masks);
+    graph.set_inputs(inputs);
+    graph.set_outputs(outputs);
+    graph.validate().unwrap();
+    Ok((graph, symbols, pairs))
+}
+
 fn run_masked_flash_with_growing_cache(
     shared: bool,
     aggregate: bool,
