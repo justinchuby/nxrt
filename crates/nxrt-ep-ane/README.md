@@ -308,10 +308,10 @@ and packed matrix enter this region. The model's dynamic cache stays outside.
 ```sh
 cargo build --release --locked -p nxrt-bench --no-default-features \
   --features checkpoint --example native_checkpoint_probe
-cargo build --release --locked -p nxrt-ep-drift-plugin
+cargo build --release --locked -p nxrt-ep-drift
 # Set MODEL to the GGUF and NXRT_ML_DRIFT_BACKEND_LIBRARY to the Metal backend.
 target/release/examples/native_checkpoint_probe --ane-prefill-fp16 \
-  --drift-projection "$PWD/target/release/libnxrt_ep_drift_plugin.dylib" \
+  --drift-projection "$PWD/target/release/libnxrt_ep_drift.dylib" \
   --benchmark 1 3 24 --prompt-len 256 --last-logits \
   "$MODEL" /tmp/mixed 8589934592 512 100 200 300
 ```
@@ -785,7 +785,7 @@ Use `null` to leave that projection on the host.
       "decode_steps": 12,
       "expected_requests": 100,
       "ane_decode": true,
-      "drift_projection": "target/release/libnxrt_ep_drift_plugin.dylib"
+      "drift_projection": "target/release/libnxrt_ep_drift.dylib"
     }
   ]
 }
@@ -860,7 +860,7 @@ export RAYON_NUM_THREADS=8 RUST_LOG=nxrt_engine=info,nxrt_server=info
 target/release/nxrt serve target/ane-eval/qwen.gguf \
   --addr 127.0.0.1:8080 --device cpu --cpu-cores 8 --parallel 2 \
   --host-ram-limit 8GiB --ctx-size 512 --ane both \
-  --drift-projection "$PWD/target/release/libnxrt_ep_drift_plugin.dylib"
+  --drift-projection "$PWD/target/release/libnxrt_ep_drift.dylib"
 ```
 
 `--device cpu` keeps the dynamic graph, KV and allocator under Native CPU
@@ -882,7 +882,7 @@ on Drift. Use the same environment and a trusted plugin built as above.
 target/release/nxrt serve target/ane-eval/qwen.gguf \
   --addr 127.0.0.1:8080 --cpu-cores 8 --parallel 1 \
   --host-ram-limit 8GiB --ctx-size 512 --fixed-attention \
-  --drift-metal "$PWD/target/release/libnxrt_ep_drift_plugin.dylib"
+  --drift-metal "$PWD/target/release/libnxrt_ep_drift.dylib"
 ```
 
 This profile requires one unpadded sequence with contiguous absolute
@@ -990,7 +990,7 @@ strict mapped Metal sessions in the search. Use a trusted library.
 ```json
 {
   "drift_search": {
-    "library": "target/release/libnxrt_ep_drift_plugin.dylib",
+    "library": "target/release/libnxrt_ep_drift.dylib",
     "eligible": [0, 1],
     "max_sessions": 2,
     "max_candidates": 4
@@ -1122,7 +1122,7 @@ with open("serving.json") as source:
 for model, name in zip(plan["models"], ["small", "large"], strict=True):
     model["id"] = name
 plan["drift_search"] = dict(
-    library="target/release/libnxrt_ep_drift_plugin.dylib",
+    library="target/release/libnxrt_ep_drift.dylib",
     eligible=[0, 1], max_sessions=1, max_candidates=3)
 with open("search.json", "w") as dest:
     json.dump(plan, dest)
@@ -1142,7 +1142,7 @@ reads its trusted library path only from the command line. Start it with
 ```sh
 RUST_LOG=nxrt_engine=info,nxrt_server=info target/release/nxrt serve \
   --models-config catalog.json --apple-plan placement.json \
-  --drift-metal "$PWD/target/release/libnxrt_ep_drift_plugin.dylib" \
+  --drift-metal "$PWD/target/release/libnxrt_ep_drift.dylib" \
   --addr 127.0.0.1:8080 --cpu-cores 8 --parallel 1 --host-ram-limit 16GiB
 ```
 
@@ -2461,7 +2461,7 @@ Regenerate the plan and restart the same server. Keep the model IDs.
 
 ```json
 {
-  "library": "target/release/libnxrt_ep_drift_plugin.dylib",
+  "library": "target/release/libnxrt_ep_drift.dylib",
   "eligible": [0, 1],
   "max_sessions": 2,
   "max_candidates": 9,
@@ -2605,7 +2605,7 @@ to 24 and `runs` to 3, and add the following field at the root.
 ```json
 {
   "drift_search": {
-    "library": "target/release/libnxrt_ep_drift_plugin.dylib",
+    "library": "target/release/libnxrt_ep_drift.dylib",
     "eligible": [0],
     "max_sessions": 1,
     "max_candidates": 3,
@@ -2659,7 +2659,7 @@ RAYON_NUM_THREADS=8 RUST_LOG=nxrt_engine=info,nxrt_server=info \
 target/release/nxrt serve target/ane-eval/qwen.gguf \
   --addr 127.0.0.1:8080 --cpu-cores 8 --parallel 1 \
   --host-ram-limit 8GiB --ctx-size 512 --fixed-attention \
-  --drift-metal "$PWD/target/release/libnxrt_ep_drift_plugin.dylib" \
+  --drift-metal "$PWD/target/release/libnxrt_ep_drift.dylib" \
   --ane prefill --ane-prefill-min-tokens 2 --calibrate-prefill
 ```
 
@@ -2727,7 +2727,7 @@ with open("serving.json") as source:
 prompt = model["prompt"]
 plan = dict(path=model["path"], context=model["context"],
             host_bytes=model["host_bytes"], runs=5, decode_steps=24,
-            library="target/release/libnxrt_ep_drift_plugin.dylib",
+            library="target/release/libnxrt_ep_drift.dylib",
             prompts=[prompt, prompt.replace(
                 "A small research team has three laptops and one server.",
                 "I have a Mac.")], cuts=[3, 5, 7], min_gain_percent=3,
@@ -2807,7 +2807,7 @@ PY
 target/release/examples/native_checkpoint_probe --pipeline-plan paired.json \
   > paired.jsonl && tail -1 paired.jsonl > placement.json
 target/release/nxrt serve --models-config single.json --apple-plan placement.json \
-  --drift-metal "$PWD/target/release/libnxrt_ep_drift_plugin.dylib" \
+  --drift-metal "$PWD/target/release/libnxrt_ep_drift.dylib" \
   --host-ram-limit 16GiB --addr 127.0.0.1:8080
 ```
 
@@ -3009,7 +3009,7 @@ RAYON_NUM_THREADS=8 RUST_LOG=nxrt_engine=info,nxrt_server=info \
 target/release/nxrt serve target/ane-eval/qwen.gguf \
   --addr 127.0.0.1:8080 --cpu-cores 8 --parallel 2 \
   --host-ram-limit 8GiB --ctx-size 512 --fixed-attention \
-  --drift-metal "$PWD/target/release/libnxrt_ep_drift_plugin.dylib" \
+  --drift-metal "$PWD/target/release/libnxrt_ep_drift.dylib" \
   --ane both --ane-cut 3 --calibrate-pipeline
 ```
 

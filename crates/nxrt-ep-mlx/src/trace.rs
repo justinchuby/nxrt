@@ -353,7 +353,7 @@ impl MlxTracer {
 
         let (ctx, mem) = if trace_on {
             let (ctx, mem) = TraceContext::in_memory();
-            ctx.set_process_name("nxrt-ep-mlx-plugin");
+            ctx.set_process_name("nxrt-ep-mlx");
             (ctx, Some(mem))
         } else {
             (TraceContext::noop(), None)

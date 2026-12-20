@@ -73,12 +73,12 @@ class ReaderTests(unittest.TestCase):
 
     def test_native_reads_use_patch_additions_and_keep_line_numbers(self):
         reads = collect_reads({
-            Path("crates/nxrt-ep-drift-plugin/native/metal.mm"): '''
+            Path("crates/nxrt-ep-drift/native/metal.mm"): '''
                 const auto timing = std::getenv("NXRT_METAL_TIMING");
                 // getenv("NXRT_COMMENT");
                 auto kernel = R"(getenv("NXRT_SHADER"))";
             ''',
-            Path("crates/nxrt-ep-drift-plugin/native/upstream.patch"): '''--- a/x.cc
+            Path("crates/nxrt-ep-drift/native/upstream.patch"): '''--- a/x.cc
 +++ b/x.cc
 -getenv("NXRT_REMOVED");
  getenv("NXRT_UPSTREAM");
@@ -87,10 +87,10 @@ class ReaderTests(unittest.TestCase):
 ''',
         })
         self.assertEqual(reads, {
-            ("NXRT_METAL_TIMING", "nxrt-ep-drift-plugin", "runtime"):
-                {"crates/nxrt-ep-drift-plugin/native/metal.mm:2"},
-            ("NXRT_PATCHED", "nxrt-ep-drift-plugin", "runtime"):
-                {"crates/nxrt-ep-drift-plugin/native/upstream.patch:6"},
+            ("NXRT_METAL_TIMING", "nxrt-ep-drift", "runtime"):
+                {"crates/nxrt-ep-drift/native/metal.mm:2"},
+            ("NXRT_PATCHED", "nxrt-ep-drift", "runtime"):
+                {"crates/nxrt-ep-drift/native/upstream.patch:6"},
         })
 
     def test_packaged_python_reads_but_not_writes(self):

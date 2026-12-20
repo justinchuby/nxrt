@@ -77,7 +77,7 @@ for model in plan["models"][:2]:
     model.update(ane_linear=True, ane_direct_input=True)
 plan["models"][2].update(dynamic_attention=True)
 plan["drift_search"] = dict(
-    library="target/release/libnxrt_ep_drift_plugin.dylib",
+    library="target/release/libnxrt_ep_drift.dylib",
     eligible=[0, 1, 2], max_sessions=3, max_candidates=4,
     include_split=True, require_drift_decode=True, whole_reference=True,
 )

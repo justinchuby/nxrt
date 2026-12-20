@@ -2943,7 +2943,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nxrt-ep-drift-plugin"
+name = "nxrt-ep-drift"
 version = "0.1.0-dev.9"
 dependencies = [
  "anyhow",
@@ -2974,7 +2974,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nxrt-ep-mlx-plugin"
+name = "nxrt-ep-mlx"
 version = "0.1.0-dev.9"
 dependencies = [
  "anyhow",

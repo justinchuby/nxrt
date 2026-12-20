@@ -1,5 +1,5 @@
 [package]
-name = "nxrt-ep-drift-plugin"
+name = "nxrt-ep-drift"
 description = "ML Drift execution provider for nxrt"
 version.workspace = true
 edition.workspace = true

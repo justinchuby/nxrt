@@ -30,7 +30,7 @@ const say = message => { output.textContent += message + '\n'; };
       ++readbacks;
       return mapAsync.apply(this, args);
     };
-    const pluginNames = ['nxrt_drift_browser_backend.wasm', 'nxrt_ep_drift_plugin.wasm'];
+    const pluginNames = ['nxrt_drift_browser_backend.wasm', 'nxrt_ep_drift.wasm'];
     window.Module = {
       nxrtWebGpuDevice: gpuDevice,
       print: say,

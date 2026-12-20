@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-pub(super) use nxrt_ep_drift_plugin::shared_tensor::SharedBackend;
-use nxrt_ep_drift_plugin::shared_tensor::SharedTensor;
+pub(super) use nxrt_ep_drift::shared_tensor::SharedBackend;
+use nxrt_ep_drift::shared_tensor::SharedTensor;
 use nxrt_ir::{DataType, as_static_shape};
 use nxrt_session::{DeviceIoBinding, ExternalMemorySpec, InferenceSession, Tensor};
 

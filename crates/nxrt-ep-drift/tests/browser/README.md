@@ -13,7 +13,7 @@ compiler, and Git are required. Use the following commands from the repository r
 git clone https://github.com/google-ai-edge/ml-drift.git /tmp/ml-drift-browser
 git -C /tmp/ml-drift-browser checkout a575efa02cd528d9e3bbe7f6e1d2d865fcd6cb3a
 mkdir -p /tmp/nxrt-drift-browser-test
-crates/nxrt-ep-drift-plugin/native/build-browser-backend.sh \
+crates/nxrt-ep-drift/native/build-browser-backend.sh \
   /tmp/ml-drift-browser /tmp/nxrt-drift-browser-test/nxrt_drift_browser_backend.wasm \
   /tmp/nxrt-drift-browser-test
 python3 -m http.server 39753 --bind 127.0.0.1 --directory /tmp/nxrt-drift-browser-test
@@ -31,7 +31,7 @@ Emscripten SDK sysroot when generating its C ABI bindings.
 BINDGEN_EXTRA_CLANG_ARGS_wasm32_unknown_emscripten="--sysroot=\"$(em-config CACHE)/sysroot\"" \
 CXXFLAGS_wasm32_unknown_emscripten=-fPIC \
 CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo build --locked --release --target wasm32-unknown-emscripten \
-  -p nxrt-ep-drift-plugin --lib
+  -p nxrt-ep-drift --lib
 ```
 
 ## Strict Session integration
@@ -48,7 +48,7 @@ and use this fixture from the repository root.
 
 ```sh
 rustup +1.98.0 target add wasm32-unknown-emscripten
-crates/nxrt-ep-drift-plugin/tests/browser/build-session.sh \
+crates/nxrt-ep-drift/tests/browser/build-session.sh \
   /tmp/ml-drift-browser /tmp/nxrt-drift-browser-session
 python3 -m http.server 39753 --bind 127.0.0.1 --directory /tmp/nxrt-drift-browser-session
 ```
@@ -110,7 +110,7 @@ onnx.save_model(
     all_tensors_to_one_file=True, location="weights.data", size_threshold=4096,
 )
 PY
-crates/nxrt-ep-drift-plugin/tests/browser/build-session.sh \
+crates/nxrt-ep-drift/tests/browser/build-session.sh \
   /tmp/ml-drift-browser /tmp/nxrt-drift-browser-decoder /tmp/nxrt-smollm2-external
 python3 -m http.server 39753 --bind 127.0.0.1 --directory /tmp/nxrt-drift-browser-decoder
 ```

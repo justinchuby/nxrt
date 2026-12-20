@@ -9,6 +9,7 @@ Use `--debug` for a local development build.
 ```sh
 cargo xtask build-ep cpu --output dist/cpu
 cargo xtask build-ep ane --output dist/ane
+cargo xtask build-ep mlx --output dist/mlx
 cargo xtask build-ep drift --bundle-runtime drift-runtime --output dist/drift
 cargo xtask build-ep cuda --bundle-runtime vendor-runtime --output dist/cuda
 cargo xtask build-ep amdgpu --bundle-runtime vendor-runtime --output dist/amdgpu
@@ -20,9 +21,13 @@ compiles the plugin. When packaging manually, place the files described
 below beside that library. CPU and ANE need no additional runtime payload.
 Operating system frameworks and GPU drivers stay on the host.
 
+On Apple Silicon, [install the scoped MLX SDK](../../crates/nxrt-ep-mlx/README.md)
+and export `MLX_PREFIX` before building MLX. The staged plugin uses that
+SDK path at runtime. Keep it available on the destination Mac.
+
 | Provider | Files under the input directory | Without the bundling option |
 | --- | --- | --- |
-| Drift | [Platform backend libraries and notice](../../crates/nxrt-ep-drift-plugin/README.md) | Set `NXRT_ML_DRIFT_BACKEND_LIBRARY` to the external library |
+| Drift | [Platform backend libraries and notice](../../crates/nxrt-ep-drift/README.md) | Set `NXRT_ML_DRIFT_BACKEND_LIBRARY` to the external library |
 | CUDA | `nvidia/` with CUDA 13 runtime libraries, includes and private dependencies | Installed CUDA libraries or configured NVIDIA package roots |
 | AMD GPU | `rocm/lib/` with HIP, MIGraphX, HIPRTC and their dependencies | System installation under `/opt/rocm/lib` |
 

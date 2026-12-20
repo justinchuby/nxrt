@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 fn session(graph: Graph) -> anyhow::Result<InferenceSession> {
     let library = std::env::var_os("NXRT_MLX_PLUGIN_PATH")
-        .context("set NXRT_MLX_PLUGIN_PATH to the built libnxrt_ep_mlx_plugin.dylib")?;
+        .context("set NXRT_MLX_PLUGIN_PATH to the built libnxrt_ep_mlx.dylib")?;
     let spec = NativePluginSpec::host(
         library.into(),
         None,

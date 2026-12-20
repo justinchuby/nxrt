@@ -9,19 +9,19 @@ if [[ "$(uname -s)-$(uname -m)" != Darwin-arm64 ]]; then
 fi
 : "${MLX_PREFIX:?Set MLX_PREFIX to the absolute path of the scoped MLX SDK}"
 unset ONNXRUNTIME_EP_MLX_NO_COMPILE ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE ONNXRUNTIME_EP_MLX_TRACE
-artifact="$(cargo build --locked -p nxrt-ep-mlx-plugin --message-format=json-render-diagnostics |
+artifact="$(cargo build --locked -p nxrt-ep-mlx --message-format=json-render-diagnostics |
   python3 -c '
 import json, sys
 [plugin] = [f for event in map(json.loads, sys.stdin)
             if event.get("reason") == "compiler-artifact"
-            and event["target"]["name"] == "nxrt_ep_mlx_plugin"
+            and event["target"]["name"] == "nxrt_ep_mlx"
             for f in event["filenames"] if f.endswith(".dylib")]
 print(plugin)')"
 export NXRT_MLX_PLUGIN_PATH="$artifact"
 artifact_dir="$(dirname "$artifact")"
 traces="$(mktemp -d "$artifact_dir/mlx-tests.XXXXXX")"
 echo "MLX traces in $traces"
-ONNXRUNTIME_EP_MLX_TRACE="$traces/strict.json" cargo test --locked -p nxrt-ep-mlx-plugin --test strict_session -- --ignored --test-threads=1
+ONNXRUNTIME_EP_MLX_TRACE="$traces/strict.json" cargo test --locked -p nxrt-ep-mlx --test strict_session -- --ignored --test-threads=1
 
 python3 - "$traces/strict.json" <<'TRACE'
 import json
@@ -50,4 +50,4 @@ session_test mlx_controlflow_semantic_tests::mlx_unselected_rng_branch_and_zero_
 session_test mlx_input_backing_tests::mlx_compiled_session_registered_input_retains_original_funding_and_reads_mutations
 ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE=1 session_test mlx_input_backing_tests::mlx_eager_session_registered_input_retains_original_funding_and_reads_mutations
 
-cargo test --locked -p nxrt-ep-mlx-plugin --lib -- --test-threads=1
+cargo test --locked -p nxrt-ep-mlx --lib -- --test-threads=1

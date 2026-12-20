@@ -5,7 +5,7 @@
 //!
 //! `pkg.nxrt._private` operators are strictly private to native execution
 //! providers (`nxrt-ep-cpu`, `nxrt-ep-cuda`,
-//! `nxrt-ep-drift-plugin`, etc.). Core runtime crates
+//! `nxrt-ep-drift`, etc.). Core runtime crates
 //! (`nxrt-ir`, `nxrt-loader`, `nxrt-shape-inference`,
 //! `nxrt-session`) and model translators (`nxrt-mobius`) keep
 //! graphs in portable ONNX / `pkg.gguf` / `ai.ggml` form and never depend on
