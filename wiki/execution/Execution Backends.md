@@ -68,7 +68,7 @@ EP 负责能力判断、内核编译和设备工作提交。原生 Session 可�
 掩码转换和使用 FP16 KV 缓存的注意力能交给同一个封闭分区，不支持该分区时直接报错。
 
 调用级模式每次执行时录图，不跨调用复用。另有显式启用的保留回放路径：对符合条件的
-共享掩码分区，可在解码步之间复用 HIP Graph，KV 留在设备端，确认完成后才返回主机
+聚合分区，可在解码步之间复用 HIP Graph，KV 留在设备端，确认完成后才返回主机
 输出。两种路径都不捕获整个模型，普通 ROCm 设备选择的默认行为不变。参见
 [AMD GPU 插件加载和 HIP Graph 配置](../../docs/architecture/EP_PLUGIN_ABI.md#runtime-discovery-for-the-amd-gpu-plugin)。
 

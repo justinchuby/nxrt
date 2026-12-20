@@ -123,11 +123,13 @@ uncertain fence quarantines both the graph and its bindings. These two
 per-invocation paths do not retain graph addresses across calls.
 
 Retained replay is a separate Native-private opt-in for eligible symbolic
-strict Device aggregate partitions with a single shared mask conversion. The
-caller prepares a replay from the compiled invocation with maximum symbolic
-extents and the exact compiled past/present port pairs. Two disjoint private
-KV banks carry the last completed state and receive the next result. The
-provider can update and reuse the HIP Graph executable across steps within
+strict Device aggregate partitions. The caller prepares a replay from the
+compiled invocation with maximum symbolic extents and the exact compiled
+past/present port pairs. Independent mask conversions get separate typed
+scratch slots; each slot has a checked logical extent within its reserved
+capacity. Two disjoint private KV banks carry the last completed state and
+receive the next result. The provider can update and reuse the HIP Graph
+executable across steps within
 the declared extents. It exposes no Device buffer handles; Host results and
 new KV state are published only after completion and readback succeed. An
 unconfirmed submission quarantines its graph and backing instead of reusing
