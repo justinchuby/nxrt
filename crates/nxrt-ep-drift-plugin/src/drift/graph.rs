@@ -13283,6 +13283,45 @@ impl Specialization {
 }
 
 impl Specializations {
+    fn device(&self, api: &Api) -> Result<Device> {
+        let kernel = self
+            .current
+            .as_ref()
+            .map(|c| &c.kernel)
+            .or_else(|| self.bucket.as_ref().map(|b| &b.kernel));
+        let Some(kernel) = kernel else {
+            return Device::open_device(api.clone(), 0);
+        };
+        Ok(kernel
+            .execution
+            .lock()
+            .map_err(|_| invalid("whole graph execution lock is poisoned"))?
+            .device
+            .clone())
+    }
+
+    // Only the active profile keeps staging. A bucket can remain compiled
+    // while a prefill uses its weights, and reclaim them on the next token.
+    fn run_bucket(
+        &mut self,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+        past: usize,
+    ) -> Result<()> {
+        if let Some(mut current) = self.current.take() {
+            self.bucket
+                .as_mut()
+                .expect("selected append bucket")
+                .kernel
+                .take_resident_constants(&mut current.kernel)?;
+            self.park(current)?;
+        }
+        self.bucket
+            .as_mut()
+            .expect("selected append bucket")
+            .run(inputs, outputs, past)
+    }
+
     fn take(
         &mut self,
         inputs: &[TensorView<'_>],
@@ -13296,6 +13335,23 @@ impl Specializations {
         }
         let index = self.decode.iter().position(matches)?;
         Some(self.decode.swap_remove(index))
+    }
+
+    fn park(&mut self, mut profile: Specialization) -> Result<()> {
+        // Retain only the compiled geometry. Drop unmatched ports and
+        // invalidate their contents together before this profile can return.
+        let exec = profile
+            .kernel
+            .execution
+            .get_mut()
+            .map_err(|_| invalid("whole graph execution lock is poisoned"))?;
+        exec.inputs.iter_mut().for_each(|slot| *slot = None);
+        exec.outputs.iter_mut().for_each(|slot| *slot = None);
+        exec.resident.fill(false);
+        exec.recurrent.clear();
+        exec.mappings.clear();
+        self.retain(profile);
+        Ok(())
     }
 
     fn retain(&mut self, profile: Specialization) {
@@ -13607,7 +13663,7 @@ impl Kernel for SymbolicGraph {
                 .collect();
             if let Some(p) = b.matches(&md) {
                 self.bindings(&md)?;
-                return b.run(inputs, outputs, p);
+                return cache.run_bucket(inputs, outputs, p);
             }
         }
         if let Some(current) = cache.current.as_ref()
@@ -13656,20 +13712,13 @@ impl Kernel for SymbolicGraph {
             let decode_past = single_query_past(&graph);
             if let Some(p) = decode_past
                 && p > 0
-                && let Some(b) = {
-                    let Specializations {
-                        bucket, current, ..
-                    } = &mut *cache;
-                    let prev = bucket
-                        .as_mut()
-                        .map(|b| &mut b.kernel)
-                        .or_else(|| current.as_mut().map(|c| &mut c.kernel));
-                    append::Bucket::build(self, &graph, p, prev)?
-                }
+                && let Some(mut b) = append::Bucket::build(self, &graph, p, &cache)?
             {
-                cache.current = None;
-                let b = cache.bucket.insert(b);
-                return b.run(inputs, outputs, p);
+                if let Some(previous) = &mut cache.bucket {
+                    b.kernel.take_resident_constants(&mut previous.kernel)?;
+                }
+                cache.bucket = Some(b);
+                return cache.run_bucket(inputs, outputs, p);
             }
             if let Some(new_past) = decode_past
                 && new_past > 0
@@ -13690,16 +13739,7 @@ impl Kernel for SymbolicGraph {
                      set NXRT_DRIFT_ALLOW_DYNAMIC_KV=1 only to debug legacy dynamic KV models."
                 )));
             }
-            let device = match cache.current.as_mut() {
-                Some(profile) => profile
-                    .kernel
-                    .execution
-                    .get_mut()
-                    .map_err(|_| invalid("whole graph execution lock is poisoned"))?
-                    .device
-                    .clone(),
-                None => Device::open_device(self.api.clone(), 0)?,
-            };
+            let device = cache.device(&self.api)?;
             Specialization {
                 inputs: inputs.iter().map(|input| input.shape.to_vec()).collect(),
                 decode_past,
@@ -13718,6 +13758,7 @@ impl Kernel for SymbolicGraph {
             }
         };
         if let Some(mut previous) = cache.current.take() {
+            next.kernel.take_resident_constants(&mut previous.kernel)?;
             let prior = previous
                 .kernel
                 .execution
@@ -13732,17 +13773,16 @@ impl Kernel for SymbolicGraph {
             // live request state, imported weights and compatible staging.
             dest.recurrent = std::mem::take(&mut prior.recurrent);
             dest.mappings = std::mem::take(&mut prior.mappings);
-            // Recycled storage may come from a different input or subrange.
-            dest.resident.fill(false);
+            // Unmatched staging may be reused as storage only.
             reuse_staging(&mut prior.inputs, &mut dest.inputs, &dest.executable.inputs);
             reuse_staging(
                 &mut prior.outputs,
                 &mut dest.outputs,
                 &dest.executable.outputs,
             );
-            prior.inputs.iter_mut().for_each(|slot| *slot = None);
-            prior.outputs.iter_mut().for_each(|slot| *slot = None);
-            cache.retain(previous);
+            cache.park(previous)?;
+        } else if let Some(bucket) = &mut cache.bucket {
+            next.kernel.take_resident_constants(&mut bucket.kernel)?;
         }
         cache
             .current
@@ -14135,9 +14175,10 @@ fn reuse_staging(
     ports: &[Tensor],
 ) {
     for ((previous, next), port) in previous.iter_mut().zip(next).zip(ports) {
-        if previous
-            .as_ref()
-            .is_some_and(|buffer| buffer.bytes == port.bytes)
+        if next.is_none()
+            && previous
+                .as_ref()
+                .is_some_and(|buffer| buffer.bytes == port.bytes)
         {
             *next = previous.take();
         }
@@ -14222,6 +14263,63 @@ fn imported_range(backing: &[u8], data: *const u8, bytes: usize) -> Result<std::
         .and_then(|offset| offset.checked_add(bytes).map(|end| offset..end))
         .filter(|range| range.end <= backing.len())
         .ok_or_else(|| invalid("whole-graph mapped input exceeds its certified backing"))
+}
+
+// Lowering can reorder or split input ports. Prefer the common unchanged
+// order, but require the exact source slot and byte interval in either case.
+fn matching_port(previous: &[InputBinding], port: usize, binding: &InputBinding) -> Option<usize> {
+    if previous.get(port) == Some(binding) {
+        Some(port)
+    } else {
+        previous.iter().position(|b| b == binding)
+    }
+}
+
+#[test]
+fn immutable_port_reuse_requires_exact_source_and_byte_interval() {
+    let previous = [(2, 0..64), (2, 64..128), (3, 0..64)];
+    assert_eq!(matching_port(&previous, 1, &(2, 64..128)), Some(1));
+    assert_eq!(matching_port(&previous, 2, &(2, 0..64)), Some(0));
+    assert_eq!(matching_port(&previous, 1, &(2, 32..96)), None);
+    assert_eq!(matching_port(&previous, 0, &(4, 0..64)), None);
+    assert_eq!(matching_port(&previous, 4, &(3, 0..32)), None);
+}
+
+impl GraphKernel {
+    /// Called only between specializations of the same symbolic graph under
+    /// its lock. A byte count alone does not identify immutable contents.
+    fn take_resident_constants(&mut self, prior: &mut Self) -> Result<()> {
+        let old = prior
+            .execution
+            .get_mut()
+            .map_err(|_| invalid("whole graph execution lock is poisoned"))?;
+        let next = self
+            .execution
+            .get_mut()
+            .map_err(|_| invalid("whole graph execution lock is poisoned"))?;
+        if !std::rc::Rc::ptr_eq(&old.device.0, &next.device.0) {
+            return Ok(());
+        }
+        for (j, binding @ (slot, _)) in self.bindings.iter().enumerate() {
+            if !self.constants[*slot]
+                || prior.constants.get(*slot) != Some(&true)
+                || prior.input_shapes.get(*slot) != Some(&self.input_shapes[*slot])
+            {
+                continue;
+            }
+            if let Some(i) = matching_port(&prior.bindings, j, binding)
+                && old.resident[i]
+                && old.inputs[i]
+                    .as_ref()
+                    .is_some_and(|v| v.bytes == next.executable.inputs[j].bytes)
+            {
+                next.inputs[j] = old.inputs[i].take();
+                next.resident[j] = true;
+                old.resident[i] = false;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Kernel for GraphKernel {
