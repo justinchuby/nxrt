@@ -37,6 +37,7 @@ mod append;
 mod flat_swiglu;
 mod half_attention;
 mod half_projection;
+mod half_rms;
 mod math29;
 mod snake;
 mod transfer;
@@ -708,7 +709,8 @@ fn admits_source_node<'g>(
         return packed_transpose_keeps_element_order(graph, effective);
     }
     if effective.op_type == "RMSNormalization" {
-        return crate::layer_normalization::admits_graph_rms_fp32(effective, graph, version);
+        return half_rms::epsilon(graph, effective).is_some()
+            || crate::layer_normalization::admits_graph_rms_fp32(effective, graph, version);
     }
     if effective.op_type == "Range" && range_needs_value_sized_standalone(graph, effective) {
         // Unlike a shape-derived Range in a larger graph, an isolated Range
@@ -10653,6 +10655,11 @@ fn emit(
             node.is_default_domain() && node.overload.is_empty() && !node.has_runtime_artifact()
         })
         .ok_or_else(|| unsupported(node, "requires a standard ONNX operator"))?;
+    if node.op_type == "RMSNormalization"
+        && let Some(epsilon) = half_rms::epsilon(graph, node)
+    {
+        return half_rms::emit(graph, node, inputs, builder, subgroup, epsilon);
+    }
     if let Some(op) = math29::parse(graph, node, version) {
         return math29::emit(graph, builder, node, inputs, output, op);
     }
@@ -11737,6 +11744,7 @@ pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
     let supported = match node.op_type.as_str() {
         "Gemm" => half_projection::Projection::parse(graph, node).is_some(),
         "Attention" => half_attention::admits(graph, node),
+        "RMSNormalization" => half_rms::epsilon(graph, node).is_some(),
         _ => math29::standalone(graph, node),
     };
     if !supported {
@@ -16127,7 +16135,10 @@ fn whole_graph_rms_admission_proves_scale_broadcast_and_storage() {
     for (dtype, channels, accepted) in [
         (DataType::Float32, 3, true),
         (DataType::Float32, 4, false),
-        (DataType::Float16, 3, false),
+        (DataType::Float16, 3, true),
+        (DataType::Float16, 4, false),
+        (DataType::BFloat16, 3, true),
+        (DataType::BFloat16, 4, false),
     ] {
         let mut graph = Graph::new();
         graph.set_opset_import("", 23);
