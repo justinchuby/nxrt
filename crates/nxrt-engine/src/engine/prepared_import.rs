@@ -1203,7 +1203,6 @@ impl PreparedImport {
         let options = gguf::BuildOptions {
             sequence_source,
             context_limit: config.context_limit,
-
             max_layers: config.onnx_load_limits.expanded_nodes.get(),
             max_tensors: policy.max_fact_values.get(),
             max_nodes: config.onnx_load_limits.expanded_nodes.get(),
@@ -1220,14 +1219,6 @@ impl PreparedImport {
             gguf::resolve(&group, options, decoder_config)
         }
         .context("resolve original GGUF semantic roles once")?;
-        if windowed_peak_kv_bytes.is_some() {
-            ensure!(
-                key.data_type() == nxrt_ir::DataType::Float32
-                    && value == key
-                    && sequence_source == nxrt_metadata::SequenceInputKind::InputsEmbeds,
-                "windowed image execution requires F32 key and value storage with InputsEmbeds. Select both cache types explicitly"
-            );
-        }
         if policy.fixed_attention {
             ensure!(
                 sequence_source == nxrt_metadata::SequenceInputKind::TokenIds

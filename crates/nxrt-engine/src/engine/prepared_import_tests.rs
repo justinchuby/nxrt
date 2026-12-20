@@ -4466,16 +4466,14 @@ fn bare_gguf_mixed_kv_replays_native_and_connector_snapshots() {
         policy.gguf_import.cache_type_k = Some(key);
         policy.gguf_import.cache_type_v = Some(value);
         let mut engine = Engine::from_prepared(prepared.clone(), policy).unwrap();
-        assert!(
-            identities.insert(
-                engine
-                    ._prepared_model
-                    .as_ref()
-                    .unwrap()
-                    .execution_identity()
-                    .unwrap()
-            )
-        );
+        let identity = engine
+            ._prepared_model
+            .as_ref()
+            .unwrap()
+            .execution_identity()
+            .unwrap();
+        assert!(identities.insert(identity));
+        assert!(engine.tiered_prefix_model_hint.ends_with(&identity));
         let model = engine.kv_model.clone().unwrap();
         let session = engine.native_decode_session_mut().unwrap();
         assert!(session.admits_connector(&model), "{model:?}");

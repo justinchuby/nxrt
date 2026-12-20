@@ -2213,10 +2213,10 @@ impl Engine {
                 .and_then(|m| m.vocab_size)
                 .unwrap_or(0) as u64,
         );
-        // A GGUF import's program identity covers import choices that change
-        // cached state, such as packed activation arithmetic.
-        if let Some(imported) = prepared.import() {
-            tiered_prefix_model_hint.extend_from_slice(&imported.identity);
+        // Include packed arithmetic and both physical cache types. A logical
+        // source can back multiple incompatible tiered prefix stores.
+        if let Some(identity) = prepared.execution_identity() {
+            tiered_prefix_model_hint.extend_from_slice(&identity);
         }
         if let Some(ref store) = tiered_prefix_store {
             let s = store.stats();
