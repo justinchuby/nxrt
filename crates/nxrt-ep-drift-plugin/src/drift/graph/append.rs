@@ -3,80 +3,7 @@ use super::*;
 use nxrt_ep_api::{DevicePtr, DevicePtrMut};
 use nxrt_ir::{DeviceId, compute_contiguous_strides, static_shape};
 
-struct HistoryCopy {
-    src: *const u8,
-    dst: *mut u8,
-    rows: usize,
-    bytes: usize,
-    src_stride: usize,
-    dst_stride: usize,
-    tail: Option<*const u8>,
-}
-
-impl HistoryCopy {
-    // SAFETY: each source row and optional delta must be readable and
-    // disjoint from its exclusively writable destination.
-    unsafe fn run(&self) {
-        for i in 0..self.rows {
-            // SAFETY: the caller checked both row layouts and the delta extent.
-            unsafe {
-                let dst = self.dst.add(i * self.dst_stride);
-                std::ptr::copy_nonoverlapping(self.src.add(i * self.src_stride), dst, self.bytes);
-                if let Some(tail) = self.tail {
-                    let n = self.dst_stride - self.bytes;
-                    std::ptr::copy_nonoverlapping(tail.add(i * n), dst.add(self.bytes), n);
-                }
-            }
-        }
-    }
-}
-
-// The overlap check is quadratic, so keep very wide graphs on the ordered
-// path. Below 4 MiB of history the scheduling cost can dominate a copy.
-#[cfg(any(target_vendor = "apple", test))]
-fn independent_transfers(copies: &[HistoryCopy]) -> bool {
-    const MIN_PARALLEL_BYTES: u64 = 4 << 20;
-    const MAX_CHECKED_PORTS: usize = 128;
-    (2..=MAX_CHECKED_PORTS).contains(&copies.len())
-        && copies
-            .iter()
-            .map(|r| (r.bytes * r.rows) as u64)
-            .sum::<u64>()
-            >= MIN_PARALLEL_BYTES
-        && copies.iter().enumerate().all(|(i, job)| {
-            copies[..i].iter().all(|prev| {
-                let (a, b) = (prev.dst.addr(), job.dst.addr());
-                a + prev.rows * prev.dst_stride <= b || b + job.rows * job.dst_stride <= a
-            })
-        })
-}
-
-// SAFETY: source and destination rows and optional tails must have their
-// declared extents and stay live until return. All reads must be disjoint
-// from all writes. Overlapping destinations preserve submission order.
-unsafe fn copy_history(copies: &mut [HistoryCopy]) {
-    #[cfg(target_vendor = "apple")]
-    if independent_transfers(copies) {
-        use std::ffi::c_void;
-        unsafe extern "C-unwind" fn copy(ctx: *mut c_void, index: usize) {
-            // SAFETY: dispatch_apply_f invokes every in-bounds index once.
-            let job = unsafe { &*ctx.cast::<HistoryCopy>().add(index) };
-            // SAFETY: the caller guarantees live regions and we checked
-            // that no two workers write to the same bytes.
-            unsafe { job.run() };
-        }
-        // SAFETY: synchronous dispatch joins all copies before returning.
-        // Only the descriptors and disjoint host ranges cross threads.
-        unsafe {
-            dispatch2::DispatchQueue::apply_f(copies.len(), None, copies.as_mut_ptr().cast(), copy)
-        };
-        return;
-    }
-    for job in copies {
-        // SAFETY: guaranteed by the caller.
-        unsafe { job.run() };
-    }
-}
+use super::transfer::{HostCopy, copy_host};
 
 struct Port {
     input: usize,
@@ -429,7 +356,7 @@ impl Bucket {
                 }
             }
             let dst = storage.as_mut_ptr();
-            copies.push(HistoryCopy {
+            copies.push(HostCopy {
                 src: x.data_ptr(),
                 dst,
                 rows: p.rows,
@@ -455,7 +382,7 @@ impl Bucket {
         }
         // SAFETY: validated contiguous inputs and private padded history.
         // Each input has one port and each history allocation stays live.
-        unsafe { copy_history(&mut copies) };
+        unsafe { copy_host(&mut copies) };
         copies.clear();
         self.populated = past;
 
@@ -492,7 +419,7 @@ impl Bucket {
                 .get_mut(&p.input)
                 .ok_or_else(|| invalid("missing staged Drift KV history"))?
                 .host_bytes()?;
-            copies.push(HistoryCopy {
+            copies.push(HostCopy {
                 src: storage.as_ptr(),
                 dst: y,
                 rows: p.rows,
@@ -503,7 +430,7 @@ impl Bucket {
             });
         }
         // SAFETY: the validated outputs do not alias the private history.
-        unsafe { copy_history(&mut copies) };
+        unsafe { copy_host(&mut copies) };
         if let (Some(stage), Some(run), Some(publish)) = (stage_start, run_start, publish_start) {
             let history_bytes = self
                 .ports
@@ -518,64 +445,6 @@ impl Bucket {
             );
         }
         Ok(())
-    }
-}
-
-#[test]
-fn history_transfers_preserve_padding_and_append_per_head() {
-    for width in [8, 1024 * 1024] {
-        let stride = width + 12;
-        let input: Vec<_> = (0..4 * width).map(|i| (i % 251) as u8).collect();
-        let mut padded = vec![0xff; 4 * stride];
-        let mut output = vec![0; 4 * (width + 4)];
-        let tail = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-        let mut copies = Vec::new();
-        for (src, dst) in input
-            .chunks_exact(2 * width)
-            .zip(padded.chunks_exact_mut(2 * stride))
-        {
-            copies.push(HistoryCopy {
-                src: src.as_ptr(),
-                dst: dst.as_mut_ptr(),
-                rows: 2,
-                bytes: width,
-                src_stride: width,
-                dst_stride: stride,
-                tail: None,
-            });
-        }
-        assert_eq!(independent_transfers(&copies), width == 1024 * 1024);
-        // SAFETY: each pair of rows has its own chunk of padded storage.
-        unsafe { copy_history(&mut copies) };
-        copies.clear();
-        for ((src, dst), delta) in padded
-            .chunks_exact(2 * stride)
-            .zip(output.chunks_exact_mut(2 * (width + 4)))
-            .zip(tail.chunks_exact(8))
-        {
-            copies.push(HistoryCopy {
-                src: src.as_ptr(),
-                dst: dst.as_mut_ptr(),
-                rows: 2,
-                bytes: width,
-                src_stride: stride,
-                dst_stride: width + 4,
-                tail: Some(delta.as_ptr()),
-            });
-        }
-        assert_eq!(independent_transfers(&copies), width == 1024 * 1024);
-        // SAFETY: four readable rows, each with a separate four-byte delta.
-        unsafe { copy_history(&mut copies) };
-        // A second transfer beginning inside the first transfer's final
-        // delta must also be treated as an alias.
-        copies[1].dst = copies[0].dst.wrapping_add(2 * (width + 4) - 1);
-        assert!(!independent_transfers(&copies));
-        for i in 0..4 {
-            let row = &output[i * (width + 4)..(i + 1) * (width + 4)];
-            assert_eq!(&row[..width], &input[i * width..(i + 1) * width]);
-            assert_eq!(&row[width..], &tail[i * 4..(i + 1) * 4]);
-            assert_eq!(&padded[i * stride + width..(i + 1) * stride], &[0xff; 12]);
-        }
     }
 }
 
