@@ -101,9 +101,12 @@ rows for a private FP32 matrix used as the right operand of MatMul. Metal
 can bind an existing shared buffer directly when every row contains whole
 four-word slices. Other consumers, channel tails and backends without this
 entry retain the ordinary input path. This avoids repeated input packing
-for eligible resident matrices. The initial upload and any conversions
-internal to the matrix multiplication are separate. Inspect `shared_inputs`
-and `in_copies` with `NXRT_DRIFT_METAL_TIMING=1` and compare input GPU
+for eligible resident matrices. Shape specializations can also import a
+certified immutable weight mapping directly, avoiding the initial upload.
+Metal checks the physical strides and backing alignment. The cache budget
+still allows for a packed copy if the backend declines direct binding.
+Compare `host_weight_upload_bytes`, `mapped_inputs`, `mapped_fallback_bytes`,
+`shared_inputs` and `in_copies` with `NXRT_DRIFT_METAL_TIMING=1`. Measure input GPU
 time with `NXRT_DRIFT_METAL_TRANSFER_TIMING=1` in the same diagnostic run.
 
 For host inputs requiring layout conversion, `direct_pack_bytes` counts the
