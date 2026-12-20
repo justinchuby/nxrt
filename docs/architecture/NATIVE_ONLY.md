@@ -118,3 +118,14 @@ needs only graph I/O. A runner in `nxrt_decode::recurrent_head` or
 `from_executor`. It owns rollback state and validates outputs before
 committing a step. A reference session supplies `proposal_executor()`
 for a borrow or `owned_proposal_executor()` to retain a shared session.
+
+### Model-independent proposal metadata
+
+The metadata layer validates declared geometry, axes, state, ownership and
+versioned semantics. It cannot infer an architecture from tensor names.
+The Rust proposal variants `RecurrentHead` and `MaskedBlock` describe how
+a proposal is produced. Model-specific exporters in Mobius supply the
+bindings. Existing package discriminators `mtp` and `dflash_flat_block`
+and extension identities remain stable. Consumers that index generated
+schema definitions by name should use `MaskedBlock*` in place of `DFlash*`
+and `MaskedBlockLayout` in place of `DFlashBlockLayout`.

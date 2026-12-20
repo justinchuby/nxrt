@@ -229,8 +229,8 @@ pub const TOKEN_CONTEXT_V1: ExtensionId = ExtensionId::new("onnx-genai.token-con
 pub const AUXILIARY_COMPUTE_V1: ExtensionId =
     ExtensionId::new("onnx-genai.auxiliary-compute", "1.0");
 pub const SPECULATIVE_V1: ExtensionId = ExtensionId::new("onnx-genai.speculative", "1");
-pub const DFLASH_FLAT_BLOCK_V1: ExtensionId = ExtensionId::new("onnx-genai.dflash-flat-block", "1");
-pub const DFLASH_FLAT_BLOCK_V2: ExtensionId = ExtensionId::new("onnx-genai.dflash-flat-block", "2");
+pub const MASKED_BLOCK_V1: ExtensionId = ExtensionId::new("onnx-genai.dflash-flat-block", "1");
+pub const MASKED_BLOCK_V2: ExtensionId = ExtensionId::new("onnx-genai.dflash-flat-block", "2");
 pub const GRAMMAR_GUIDANCE_V1: ExtensionId = ExtensionId::new("onnx-genai.grammar-guidance", "1");
 pub const TELEMETRY_V1: ExtensionId = ExtensionId::new("onnx-genai.telemetry", "1");
 pub const PARAMETER_OVERLAY_V1: ExtensionId = ExtensionId::new("onnx-genai.parameter-overlay", "1");
@@ -452,7 +452,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
         status: SupportStatus::Partial,
     },
     ExtensionDescriptor {
-        id: DFLASH_FLAT_BLOCK_V1,
+        id: MASKED_BLOCK_V1,
         surface: ExtensionSurface::Speculative,
         schema_floor: V1,
         declaration: "speculative.proposal_execution { kind: dflash_flat_block, version }",
@@ -462,7 +462,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
         status: SupportStatus::Partial,
     },
     ExtensionDescriptor {
-        id: DFLASH_FLAT_BLOCK_V2,
+        id: MASKED_BLOCK_V2,
         surface: ExtensionSurface::Speculative,
         schema_floor: V1,
         declaration: "speculative.proposal_execution { kind: dflash_flat_block, version }",

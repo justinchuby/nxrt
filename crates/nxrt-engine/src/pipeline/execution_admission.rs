@@ -1,10 +1,10 @@
 //! Canonical workflow execution-capability admission.
 
 use nxrt_metadata::{
-    CandidateTreeTopology, ComponentImplementation, DFlashStructure, InferenceMetadata,
+    CandidateTreeTopology, ComponentImplementation, InferenceMetadata, MaskedBlockStructure,
     SemanticInputRole, SpeculativeAcceptedPath, SpeculativeContract, SpeculativeProposalExecution,
     StatePortAccess, WorkflowOutputRole, WorkflowSpec, WorkflowStep,
-    extensions::{DFLASH_FLAT_BLOCK_V1, find},
+    extensions::{MASKED_BLOCK_V1, find},
 };
 
 use crate::engine::PackageExecutionError;
@@ -148,16 +148,16 @@ impl WorkflowExecutionAdmission {
                     },
                 }
             }
-            SpeculativeProposalExecution::DflashFlatBlock {
+            SpeculativeProposalExecution::MaskedBlock {
                 version, structure, ..
-            } if version == DFLASH_FLAT_BLOCK_V1.version
-                && matches!(structure.as_ref(), DFlashStructure::Base) =>
+            } if version == MASKED_BLOCK_V1.version
+                && matches!(structure.as_ref(), MaskedBlockStructure::Base) =>
             {
                 Self::Admitted
             }
-            SpeculativeProposalExecution::DflashFlatBlock { version, .. } => {
+            SpeculativeProposalExecution::MaskedBlock { version, .. } => {
                 debug_assert!(
-                    find(DFLASH_FLAT_BLOCK_V1.identity, version).is_some(),
+                    find(MASKED_BLOCK_V1.identity, version).is_some(),
                     "metadata validation must reject an unregistered DFlash extension version"
                 );
                 Self::DFlashUnavailable {
@@ -1576,7 +1576,7 @@ mod tests {
             WorkflowExecutionAdmission::Admitted
         );
         let mut versioned = dflash;
-        let SpeculativeProposalExecution::DflashFlatBlock {
+        let SpeculativeProposalExecution::MaskedBlock {
             version: declared, ..
         } = &mut versioned
             .speculative
