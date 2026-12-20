@@ -2,7 +2,7 @@ use nxrt_engine::{
     DeviceCompatibilityDomain, DeviceMemoryAuthority, Engine, EngineConfig,
     MemoryAuthorityProvider, ProcessMemoryManager, ResourceLimit,
 };
-use nxrt_ort::SessionOptions;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -112,20 +112,6 @@ fn candidate_tree_engine_from_dir_fails_before_component_loading() {
     assert_candidate_tree_refusal(
         Engine::from_dir(&fixture, EngineConfig::default()).map(|_| ()),
         "Engine::from_dir",
-    );
-}
-
-#[test]
-fn candidate_tree_engine_session_options_fails_before_component_loading() {
-    let fixture = staged_missing_component_fixture("engine-session-options");
-    assert_candidate_tree_refusal(
-        Engine::from_dir_with_session_options(
-            &fixture,
-            EngineConfig::default(),
-            SessionOptions::default(),
-        )
-        .map(|_| ()),
-        "Engine::from_dir_with_session_options",
     );
 }
 

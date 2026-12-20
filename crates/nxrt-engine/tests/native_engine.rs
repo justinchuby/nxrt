@@ -1,9 +1,9 @@
+use nxrt_engine::native_decode_device::parse_native_device;
 use nxrt_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
     NATIVE_SESSION_INCREMENTAL_PREFILL_TEST_HITS, NativeDecodeDevice, RewindTokenCount,
     SpeculativeMode,
 };
-use nxrt_ort::{SessionOptions, ep_selection};
 use std::path::Path;
 #[cfg(feature = "native-cuda")]
 use std::path::PathBuf;
@@ -94,26 +94,9 @@ fn native_backend_requires_a_draft_package_but_allows_prompt_lookup() -> anyhow:
 }
 
 #[test]
-fn native_backend_rejects_unsupported_session_device() {
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
-    let error = Engine::from_dir_with_session_options(
-        &fixture,
-        EngineConfig {
-            decode_backend: EngineDecodeBackend::Native,
-            ..EngineConfig::default()
-        },
-        SessionOptions::with_execution_provider(ep_selection("webgpu")),
-    )
-    .err()
-    .expect("native backend must reject unsupported session options");
-    let message = format!("{error:#}");
-    assert!(
-        message.contains("does not support execution provider")
-            && message.contains("webgpu")
-            && message.contains("neither host, CUDA, nor an ORT plugin"),
-        "{message}"
-    );
+fn native_backend_rejects_unsupported_device() {
+    let error = parse_native_device("webgpu").unwrap_err();
+    assert!(error.contains("webgpu"), "{error}");
 }
 
 #[test]
@@ -202,13 +185,12 @@ fn native_sub4_cuda_fallback_generates_coherent_decode() -> anyhow::Result<()> {
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
     let mut explicit = native_cuda_engine(&fixture)?;
-    let mut routed = Engine::from_dir_with_session_options(
+    let mut routed = Engine::from_dir(
         &fixture,
         EngineConfig {
-            decode_backend: EngineDecodeBackend::Native,
-            ..EngineConfig::default()
+            native_device: Some(parse_native_device("cuda").unwrap()),
+            ..Default::default()
         },
-        SessionOptions::with_execution_provider(ep_selection("cuda")),
     )?;
 
     for engine in [&mut explicit, &mut routed] {
@@ -248,21 +230,20 @@ fn engine_native_cuda_matches_cpu_tokens() -> anyhow::Result<()> {
 
     let mut cpu = Engine::from_dir(&fixture, config(NativeDecodeDevice::Cpu))?;
     let mut cuda = native_cuda_engine(&fixture)?;
-    let mut cuda_from_session_options = Engine::from_dir_with_session_options(
+    let mut parsed_cuda = Engine::from_dir(
         &fixture,
         EngineConfig {
-            decode_backend: EngineDecodeBackend::Native,
-            ..EngineConfig::default()
+            native_device: Some(parse_native_device("cuda").unwrap()),
+            ..Default::default()
         },
-        SessionOptions::with_execution_provider(ep_selection("cuda")),
     )?;
     let cpu_tokens = generate(&mut cpu)?;
     let cuda_tokens = generate(&mut cuda)?;
-    let session_options_tokens = generate(&mut cuda_from_session_options)?;
+    let parsed_tokens = generate(&mut parsed_cuda)?;
 
     assert_eq!(cpu_tokens.len(), 16);
     assert_eq!(cuda_tokens, cpu_tokens);
-    assert_eq!(session_options_tokens, cpu_tokens);
+    assert_eq!(parsed_tokens, cpu_tokens);
     assert!(cuda_tokens.iter().all(|&token| token == 1));
     Ok(())
 }

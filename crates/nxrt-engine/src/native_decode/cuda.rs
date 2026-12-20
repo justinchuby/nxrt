@@ -1841,6 +1841,7 @@ impl NativeDecodeSession {
                         Tensor::from_i64(&[rows], &all)?
                     })
                 }
+                NativeStepInputSource::CacheWriteStart|NativeStepInputSource::CacheValidLength=>bail!("fixed TensorScatter decoder ports require Native CPU"),
                 NativeStepInputSource::ValidTokens => {
                     bail!("Native CUDA does not admit the host-bound valid-tokens role");
                 }

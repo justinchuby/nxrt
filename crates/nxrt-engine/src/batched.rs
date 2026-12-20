@@ -441,7 +441,7 @@ impl<'a> ContinuousBatchManager<'a> {
                 .map_err(|e| anyhow::anyhow!("Failed to initialize continuous row {row}: {e}"))?;
         }
         let static_max_len = decode.max_len();
-        let vocabulary = crate::pipeline::token_policy::SelectionVocabulary::for_workflow(
+        let vocabulary = crate::pipeline::token_policy::SelectionVocabulary::for_decoder_workflow(
             runtime.workflow_spec(),
             tokenizer,
             declared_output_width,

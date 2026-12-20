@@ -861,6 +861,12 @@ jobs:
           test -n "$packages" || { echo "::error::lane 'ort-backed' resolved to an empty package set"; exit 1; }
           cargo test --locked $packages -- --test-threads=1
           . ./scripts/test_step.sh
+          run_test_step "ORT greedy score reference" \
+            cargo test --locked -p nxrt-engine --test reference_decode stock_ort_and_native_score_the_same_greedy_rows -- --ignored --exact
+          run_test_step "ORT target against Native MTP" \
+            cargo test --locked -p nxrt-engine --test mtp_full native_mtp_matches_stock_ort_target -- --ignored --exact
+          run_test_step "ORT fixed TensorScatter reference" \
+            cargo test --locked -p nxrt-engine --test model_package fixed_cache_package_matches_stock_ort -- --ignored --exact
           run_test_step "ORT prefix reference" \
             cargo test --locked -p nxrt-bench --no-default-features --features bench-ort --lib ort_reference::tests::reference_append_matches_cold_replay -- --ignored --exact
           run_test_step "ORT package reference" \

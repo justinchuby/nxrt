@@ -1,5 +1,5 @@
 use nxrt_engine::{Engine, EngineConfig, GeneratePrompt, GenerateRequest, SpeculativeMode};
-use nxrt_ort::SessionOptions;
+
 use std::path::{Path, PathBuf};
 
 fn tiny_llm() -> anyhow::Result<PathBuf> {
@@ -12,15 +12,13 @@ fn deterministic_engine(
     fixture: &Path,
     speculative_mode: SpeculativeMode,
 ) -> anyhow::Result<Engine> {
-    Engine::from_dir_with_session_options(
+    Engine::from_dir(
         fixture,
         EngineConfig {
-            decode_backend: nxrt_engine::EngineDecodeBackend::Native,
             native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
             speculative_mode,
             ..Default::default()
         },
-        SessionOptions::default().with_intra_op_threads(1),
     )
 }
 

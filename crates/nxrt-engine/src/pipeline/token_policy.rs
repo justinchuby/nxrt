@@ -24,6 +24,15 @@ use nxrt_model_io::Value;
 pub(crate) fn declared_policies(
     workflow: &WorkflowSpec,
 ) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    policies_for_executor(workflow, false)
+}
+
+// Only a decoder-owned executor can publish its committed logical length.
+// An interpreted policy can see logits but has no authority over cache state.
+fn policies_for_executor(
+    workflow: &WorkflowSpec,
+    owns_cache: bool,
+) -> anyhow::Result<std::collections::BTreeSet<String>> {
     let mut invoked = std::collections::BTreeSet::new();
     invoked_components(&workflow.steps, &mut invoked);
     let mut policies = std::collections::BTreeSet::new();
@@ -71,17 +80,17 @@ pub(crate) fn declared_policies(
             "runtime token-policy '{name}' has no 'token' output; declare the selected-token edge"
         );
         anyhow::ensure!(
-            component
-                .ports
-                .outputs
-                .keys()
-                .all(|p| matches!(p.as_str(), "token" | "active" | "done" | "accepted_len")),
+            component.ports.outputs.keys().all(|p| matches!(
+                p.as_str(),
+                "token" | "active" | "done" | "accepted_len"
+            ) || (owns_cache
+                && matches!(p.as_str(), "cache_lengths" | "lengths"))),
             "runtime token-policy '{name}' requests outputs beyond token/active/done/accepted_len; keep cache-length and other graph state authored in the workflow"
         );
         for (port, contract) in &component.ports.outputs {
             let (dtype, rank) = match port.as_str() {
                 "token" => ("int64", 2),
-                "accepted_len" => ("int64", 1),
+                "accepted_len" | "cache_lengths" | "lengths" => ("int64", 1),
                 "active" | "done" => ("bool", 1),
                 _ => unreachable!("output names checked above"),
             };
@@ -439,12 +448,12 @@ impl SelectionVocabulary {
         vocabulary.validate_tokenizer(tokenizer)?;
         Ok(vocabulary)
     }
-    pub(crate) fn for_workflow(
+    pub(crate) fn for_decoder_workflow(
         workflow: &WorkflowSpec,
         tokenizer: &Tokenizer,
         declared_model_width: Option<usize>,
     ) -> anyhow::Result<Self> {
-        let policies = declared_policies(workflow)?;
+        let policies = policies_for_executor(workflow, true)?;
         let vocabulary = if policies.is_empty() {
             match declared_model_width {
                 Some(width) => Self::fixed(width)?,
@@ -3282,7 +3291,7 @@ graph {name:"actual_post_decoder_target_adapter"
             assert!(tokenizer.inner().id_to_token(63).is_none());
             let workflow: WorkflowSpec =
                 serde_json::from_value(metadata["pipeline"]["workflow"].clone())?;
-            let authority = SelectionVocabulary::for_workflow(&workflow, &tokenizer, None)?;
+            let authority = SelectionVocabulary::for_decoder_workflow(&workflow, &tokenizer, None)?;
             assert_eq!(authority, SelectionVocabulary::fixed(64)?);
             assert!(authority.validate_row(63).is_err());
             assert!(SelectionVocabulary::fixed(7)?.validate_row(8).is_err());

@@ -3,6 +3,8 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Bind indexed static-cache writes to the committed cursor and pass the valid post-write length separately. Never count these complete replacement tensors as paged KV.
+- Compare model outputs through tests/common/reference.rs with a real nxrt-ort reference session. Keep sampling and benchmark loops out of the ORT adapter.
 - Suspend Native priority work only at committed token boundaries. Keep RNG, processors and the pending token with the cursor. Scheduler decisions belong in nxrt-scheduler.
 - Derive continuous batch admission from the loaded Native session. Keep row ownership, rollback and publication independent of the EP.
 - Enable cuda-workflow for dynamic CUDA transfers and logits reduction. Keep reference allocator selection separate from native-cuda.
