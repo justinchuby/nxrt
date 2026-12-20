@@ -448,3 +448,37 @@ fn mtp_conditioning_round_trips_through_model_and_pipeline_loaders() {
     load_metadata(&file).expect("v1 model source parses");
     load_pipeline_spec(&file).expect("v1 pipeline source validates");
 }
+
+#[test]
+fn authoring_examples_validate_in_their_linked_workflows() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let guide = std::fs::read_to_string(root.join("docs/genai/AUTHORING_GUIDE.md")).unwrap();
+    for (name, kind) in [
+        ("MTP", "recurrent_head"),
+        ("EAGLE-3", "chained"),
+        ("DFlash", "masked_block"),
+    ] {
+        let (_, section) = guide.split_once(&format!("#### {name}\n")).unwrap();
+        let (_, link) = section
+            .split_once(&format!("[Full {name} metadata](../../"))
+            .unwrap();
+        let (path, body) = link.split_once(')').unwrap();
+        let example = body
+            .split_once("```yaml\n")
+            .unwrap()
+            .1
+            .split_once("\n```")
+            .unwrap()
+            .0;
+        let source = std::fs::read_to_string(root.join(path)).unwrap();
+        let mut package: serde_yaml::Value = serde_yaml::from_str(&source).unwrap();
+        let snippet: serde_yaml::Value = serde_yaml::from_str(example).unwrap();
+        assert_eq!(snippet["speculative"]["proposal_execution"]["kind"], kind);
+        assert_eq!(snippet["speculative"], package["speculative"], "{name}");
+        package["speculative"] = snippet["speculative"].clone();
+        let metadata =
+            nxrt_metadata::parse_metadata(&serde_yaml::to_string(&package).unwrap(), Some("yaml"))
+                .unwrap();
+        validate_metadata(&metadata).unwrap_or_else(|errors| panic!("{name}: {errors:?}"));
+    }
+}

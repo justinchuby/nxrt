@@ -311,6 +311,168 @@ Always list every state cell that must roll back together in `rollback_state`
 and link coupled hybrid groups (e.g., attention KV + SSM + causal conv) via
 `capabilities.cascade`.
 
+### Choosing a proposal shape
+
+Each example below is the complete top-level `speculative` section from
+a linked metadata file. Keep the matching workflow, component ports,
+initializers and state cells in the same package. The model names in
+the headings help authors choose a shape. Only the declared structure
+determines how a reader interprets it.
+
+#### MTP
+
+The target decoder emits `hidden_states.0`. The runtime feeds that value
+to the head's `hidden_states` port and looks up the current token's embedding
+for `inputs_embeds`. The head returns `mtp_hidden`. The declared decoder
+LM head projects it to token scores. Here the hidden width is 16 and the
+head's private state expires after each proposal. The two decoder KV cells
+must still roll back together on rejection.
+
+[Full MTP metadata](../../tests/fixtures/tiny-mtp-full/inference_metadata.yaml)
+
+```yaml
+speculative:
+  identity: onnx-genai.speculative
+  version: '1'
+  proposer: mtp
+  target: decoder
+  proposal_execution:
+    kind: recurrent_head
+    target_hidden: {component: decoder, output: hidden_states.0}
+    target_hidden_input: hidden_states
+    token_embedding_input: inputs_embeds
+    hidden_output: mtp_hidden
+    hidden_layout: bsh
+    hidden_size: 16
+    hc_mult: 1
+    weights:
+      embedding: {component: decoder, initializer: transformer.wte.weight}
+      lm_head: {component: decoder, initializer: lm_head.weight_t}
+    state: {kind: proposal_local}
+  target_port_bindings: {tokens: input_ids, scores: logits}
+  shared_state: []
+  shared_weights:
+  - {component: decoder, initializer: transformer.wte.weight}
+  - {component: decoder, initializer: lm_head.weight_t}
+  vocabulary: {kind: identical}
+  max_proposal_width: 8
+  distribution_preserving: false
+  verification:
+    target_output: {component: decoder, output: logits}
+    accepted_path: {kind: runtime, binding: accepted_prefix}
+  rollback_state: [decoder_kv.0000, decoder_kv.0001]
+```
+
+#### EAGLE-3
+
+Use `chained` when one draft invocation produces one distribution.
+In this Qwen3 example the proposer consumes the token embedding on
+`inputs_embeds` and the prepared target features on `fused_hidden`.
+The two recurrence bindings feed `next_hidden` and `present_key_values`
+back into the next draft step. A draft token index maps to a target token
+through `draft_to_target.i64`. Rejection restores both recurrent cells
+and the target cache.
+
+The binding `target_hidden_context` names the receiving port. It does
+not select or concatenate target layers. For a three-tap EAGLE-3 export,
+Mobius must resolve the three target outputs in the order expected by
+the head and supply the fused features. Declare separate recurrence
+entries if the export exposes separate K and V ports. This example shows
+the metadata contract with a combined cache port, not a runnable GGUF sidecar.
+
+[Full EAGLE-3 metadata](../../examples/inference_metadata/catalogue/22-qwen3-chained-speculative-decoding.yaml)
+
+```yaml
+speculative:
+  identity: onnx-genai.speculative
+  version: '1'
+  proposer: proposer
+  target: verifier
+  proposal_execution:
+    kind: chained
+    token_embedding_input: inputs_embeds
+    logits_output: draft_logits
+    recurrent:
+    - {state: draft_cache, input: past_key_values, output: present_key_values}
+    - {state: recycled_hidden, input: recycled_hidden, output: next_hidden}
+  port_bindings:
+    target_hidden_context: fused_hidden
+  shared_weights: [{component: verifier, initializer: target_embedding.f32}]
+  vocabulary: {kind: mapped, artifact: draft_to_target.i64}
+  max_proposal_width: 6
+  distribution_preserving: true
+  verification:
+    target_output: {component: verifier, output: logits}
+    accepted_path: {kind: runtime, binding: accepted_prefix}
+  rollback_state: [target_cache, draft_cache, recycled_hidden]
+```
+
+#### DFlash
+
+A single draft invocation predicts all masked positions in parallel.
+Concatenate the five target taps in the listed order along axis 2. Position
+0 holds the anchor and positions 1 through 7 hold the candidate block.
+The target verifies candidates with `logits`. After partial acceptance,
+select the matching recurrent snapshot along axis 1 and keep only the
+accepted history in each sequence cell. The draft history belongs to
+the proposer and still participates in rollback.
+
+[Full DFlash metadata](../../crates/nxrt-engine/tests/fixtures/dflash-session-version/inference_metadata.yaml)
+
+```yaml
+speculative:
+  identity: onnx-genai.speculative
+  version: "1"
+  proposer: proposer_component
+  target: target_component
+  proposal_execution:
+    kind: masked_block
+    version: "1"
+    conditioning:
+      sources:
+        - { component: target_component, output: tap_5 }
+        - { component: target_component, output: tap_19 }
+        - { component: target_component, output: tap_33 }
+        - { component: target_component, output: tap_47 }
+        - { component: target_component, output: tap_61 }
+      proposer_input: target_features
+      combination: { kind: concatenate, axis: 2 }
+    block:
+      noise_embeddings_input: noise_embeddings
+      masked_positions_input: masked_positions
+      position_ids_input: position_ids
+      attention_mask_input: attention_mask
+      anchor_position: 0
+      first_candidate_position: 1
+      mask_token_id: 0
+    outputs:
+      candidate_tokens: candidate_tokens
+      verifier_logits: { component: target_component, output: logits }
+    shared_weights:
+      input_embedding: { component: target_component, table: token_embedding }
+      output_projection:
+        component: target_component
+        initializer: lm_head
+        proposer_input: output_projection
+        layout: hidden_vocabulary
+    accepted_prefix_state:
+      recurrent: { kind: prefix_snapshots, source: { component: target_component, output: recurrent_prefixes }, axis: 1 }
+      token_history: { kind: sequence, source: { component: target_component, output: token_history_out } }
+      draft_history: { kind: sequence, source: { component: proposer_component, output: draft_history_out } }
+    draft_private_state: [draft_history]
+    structure: { kind: base }
+  shared_weights:
+    - { component: target_component, initializer: token_embedding }
+    - { component: target_component, initializer: lm_head }
+  vocabulary: { kind: identical }
+  max_proposal_width: 7
+  distribution_preserving: true
+  verification:
+    target_output: { component: target_component, output: logits }
+    accepted_path: { kind: runtime, binding: accepted_prefix }
+  rollback_state: [recurrent, token_history, draft_history]
+```
+
 ### Supporting Continuous Batching & Speculative Decoding ON/OFF in One Package
 
 One ONNX artifact and one `inference_metadata.yaml` can run with both features
