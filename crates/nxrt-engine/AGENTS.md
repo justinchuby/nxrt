@@ -30,6 +30,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - HTTP/CLI transport concerns or EP-internal kernel implementations.
 
 ## Dependency boundary
+- Load GPU providers through the plugin ABI. Keep `nxrt-ep-cuda` and `nxrt-ep-amdgpu` out of production and build dependencies. Direct Rust kernel tests belong in dev-dependencies.
 - GenAI orchestration layer; coordinates GenAI policy crates (`metadata`, `model-io`, `kv`, `scheduler`, `preprocess`, `decode`) and `nxrt-session`. Keep `PreparedWorkflow` and execution pipelines format-free as legacy ingress is retired.
 
 ### Native KV exchange

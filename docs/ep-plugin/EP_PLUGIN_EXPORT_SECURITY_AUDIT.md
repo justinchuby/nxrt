@@ -7,7 +7,7 @@
 **Milestone 2 audit date:** 2026-08-10T23:09:23Z
 **Branch audited:** `squad/ep-plugin-export` (M1), `squad/ep-plugin-parity-cuda` (M2)
 **Commits reviewed:** `526a883c4` (Nabil's partial remediation), `c92838dba` (Deckard's UAF fix), Leon's N1/N2 fix, Isidore's N3 fix; M2: `2da0c4e7f`, `577047a74`
-**Scope:** `crates/nxrt-ep-plugin/src/{factory,ep,graph_reader,compute,kernel_ctx,status,lib,device}.rs` + `crates/nxrt-ep-cpu-plugin/src/lib.rs` + `crates/nxrt-ep-cpu/src/kernels/mod.rs` + `crates/nxrt-ep-cuda-plugin/`
+**Scope:** `crates/nxrt-ep-plugin/src/{factory,ep,graph_reader,compute,kernel_ctx,status,lib,device}.rs` + `crates/nxrt-ep-cpu-plugin/src/lib.rs` + `crates/nxrt-ep-cpu/src/kernels/mod.rs` + `crates/nxrt-ep-cuda/`
 
 ---
 

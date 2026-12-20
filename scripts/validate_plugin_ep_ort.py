@@ -40,7 +40,7 @@ def build_model() -> bytes:
 
 def main() -> int:
     lib = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else
-                          "target/release/libnxrt_ep_cuda_plugin.so")
+                          "target/release/libnxrt_ep_cuda.so")
     device_index = int(os.environ.get("NXRT_CUDA_DEVICE", "0"))
     reg_name = "nxrt_ep_cuda"
 

@@ -2,7 +2,7 @@ use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use nxrt_ep_amdgpu::AmdGpuExecutionProvider;
+use crate::AmdGpuExecutionProvider;
 use nxrt_ep_api::ExecutionProvider;
 use nxrt_ep_api::abi::GovernedDeviceV1;
 use nxrt_ep_api::abi::extensions::{
@@ -261,7 +261,7 @@ unsafe extern "C" fn retain_model_function(function: *const u8, len: usize, opse
     std::panic::catch_unwind(|| {
         // SAFETY: Host supplies exactly `len` readable bytes for this call.
         let bytes = unsafe { std::slice::from_raw_parts(function, len) };
-        nxrt_ep_amdgpu::classify_packed_function(bytes, opset)
+        crate::classify_packed_function(bytes, opset)
     })
     .unwrap_or(0)
 }

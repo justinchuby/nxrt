@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Build the provider and its plugin registration, device configuration and extension callbacks together through `nxrt-ep-plugin`. Production hosts load the dynamic library. Keep direct Rust dependencies confined to tests.
 - Run `nxrt_ep_ops::optimize::standard` on private native candidates. Retain the separate accelerator weight precomputation opt-in. Keep ORT partition claims scoped to the supplied source graph.
 - Native CUDA Execution Provider: dynamically loaded CUDA/cuBLAS/cuDNN/cuFFT, NVRTC kernels, CUDA graph capture, and CUDA claim/fusion passes.
 - The EP may select graph regions and rewrite, fuse, lower, or compile them in its claim/compile path rather than interpret them op by op. Reuse shared IR/optimizer mechanisms for common patterns; keep provider-specific optimizations out of the generic runtime.

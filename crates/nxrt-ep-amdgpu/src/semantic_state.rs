@@ -56,7 +56,7 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
         let mut flash_contexts = std::collections::HashSet::new();
         let mut sealed = None;
         for (index, entry) in compiled.entries.iter().enumerate() {
-            if let Some(dtype) = nxrt_ep_amdgpu::retained_mask_dtype(entry.kernel.as_ref()) {
+            if let Some(dtype) = crate::retained_mask_dtype(entry.kernel.as_ref()) {
                 let Some(spec) = compiled.replay_scratch_source(index) else {
                     return 0;
                 };
@@ -66,7 +66,7 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 scratch_specs.push(spec);
                 continue;
             }
-            if let Some(width) = nxrt_ep_amdgpu::retained_get_rows_width(entry.kernel.as_ref()) {
+            if let Some(width) = crate::retained_get_rows_width(entry.kernel.as_ref()) {
                 let (Some(seal), Some(spec)) = (
                     compiled.replay_index_seal(index),
                     compiled.replay_scratch_from_input(index, 1, width),
@@ -79,13 +79,10 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 scratch_specs.push(spec);
                 continue;
             }
-            let widths =
-                nxrt_ep_amdgpu::retained_projection_widths(entry.kernel.as_ref()).or_else(|| {
-                    nxrt_ep_amdgpu::retained_bias_add_width(entry.kernel.as_ref())
-                        .map(|width| (width, width))
-                });
-            if let Some(depth) =
-                nxrt_ep_amdgpu::retained_flash_host_projection_depth(entry.kernel.as_ref())
+            let widths = crate::retained_projection_widths(entry.kernel.as_ref()).or_else(|| {
+                crate::retained_bias_add_width(entry.kernel.as_ref()).map(|width| (width, width))
+            });
+            if let Some(depth) = crate::retained_flash_host_projection_depth(entry.kernel.as_ref())
             {
                 let Some(source) =
                     compiled.replay_boundary_source_for_weighted_result(index, &scratch_specs)
@@ -97,7 +94,7 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 }
                 continue;
             }
-            if widths.is_some() || nxrt_ep_amdgpu::is_retained_rms_norm(entry.kernel.as_ref()) {
+            if widths.is_some() || crate::is_retained_rms_norm(entry.kernel.as_ref()) {
                 let Some(spec) = compiled.replay_scratch_from_prior(index, &scratch_specs, widths)
                 else {
                     return 0;
@@ -105,8 +102,7 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 scratch_specs.push(spec);
                 continue;
             }
-            if let Some(width) = nxrt_ep_amdgpu::retained_residual_rms_width(entry.kernel.as_ref())
-            {
+            if let Some(width) = crate::retained_residual_rms_width(entry.kernel.as_ref()) {
                 let Some(pair) = compiled.replay_scratch_pair_from_two_prior_and_weight(
                     index,
                     &scratch_specs,
@@ -117,7 +113,7 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 scratch_specs.extend(pair);
                 continue;
             }
-            if let Some(width) = nxrt_ep_amdgpu::retained_swiglu_width(entry.kernel.as_ref()) {
+            if let Some(width) = crate::retained_swiglu_width(entry.kernel.as_ref()) {
                 let Some(spec) =
                     compiled.replay_scratch_from_equal_prior_pair(index, &scratch_specs, width)
                 else {
@@ -126,9 +122,7 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 scratch_specs.push(spec);
                 continue;
             }
-            if let Some((dtype, width)) =
-                nxrt_ep_amdgpu::retained_rotary_phase_spec(entry.kernel.as_ref())
-            {
+            if let Some((dtype, width)) = crate::retained_rotary_phase_spec(entry.kernel.as_ref()) {
                 let Some([cosine, sine]) =
                     compiled.replay_scratch_pair_from_weighted_input(index, width)
                 else {
@@ -143,9 +137,7 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 scratch_specs.extend([cosine, sine]);
                 continue;
             }
-            if let Some(widths) =
-                nxrt_ep_amdgpu::retained_rotary_embedding_widths(entry.kernel.as_ref())
-            {
+            if let Some(widths) = crate::retained_rotary_embedding_widths(entry.kernel.as_ref()) {
                 let Some((sources, spec)) =
                     compiled.replay_scratch_from_three_prior(index, &scratch_specs)
                 else {
@@ -162,7 +154,7 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 scratch_specs.push(spec);
                 continue;
             }
-            let Some(ports) = nxrt_ep_amdgpu::retained_flash_ports(entry.kernel.as_ref()) else {
+            let Some(ports) = crate::retained_flash_ports(entry.kernel.as_ref()) else {
                 return 0;
             };
             for (input, output) in ports.carry_pairs {
@@ -220,7 +212,7 @@ unsafe extern "C" fn query(
             && info
                 .entries
                 .iter()
-                .all(|entry| nxrt_ep_amdgpu::is_stateless_kernel(entry.kernel.as_ref()));
+                .all(|entry| crate::is_stateless_kernel(entry.kernel.as_ref()));
         unsafe { kind.write(if stateless { STATELESS } else { STATE_UNKNOWN }) };
         Ok(())
     });

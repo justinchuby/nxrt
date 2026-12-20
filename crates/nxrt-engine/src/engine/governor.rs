@@ -100,7 +100,7 @@ pub(crate) fn resolve_native_decode_device(
             // information, not a preference, so probe for a usable device
             // instead. `--device cpu` remains the way to ask for the CPU.
             #[cfg(feature = "native-cuda")]
-            if nxrt_ep_cuda::CudaExecutionProvider::is_available(0) {
+            if nxrt_session::plugin_interop::cuda::probe_cuda_available(0) {
                 let device = NativeDecodeDevice::Cuda { index: Some(0) };
                 log_resolved_native_decode_device(
                     &device,
@@ -294,15 +294,11 @@ pub(super) fn ensure_native_decode_device_available(
             #[cfg(feature = "native-cuda")]
             {
                 let ordinal = index.unwrap_or(0);
-                nxrt_ep_cuda::CudaExecutionProvider::initialized(ordinal)
-                    .map(|_| ())
-                    .with_context(|| {
-                        format!(
-                            "requested CUDA device {ordinal} could not be initialized on this host; \
-                             verify CUDA drivers/libraries and device ordinal or select Native CPU; \
-                             no CPU fallback was performed"
-                        )
-                    })
+                anyhow::ensure!(
+                    nxrt_session::plugin_interop::cuda::probe_cuda_available(ordinal),
+                    "requested CUDA device {ordinal} is unavailable through the CUDA plugin. Check NXRT_CUDA_EP_LIB, the NVIDIA driver and device ordinal. No CPU fallback was performed"
+                );
+                Ok(())
             }
             #[cfg(not(feature = "native-cuda"))]
             {
@@ -1930,7 +1926,7 @@ mod tests {
 
         let resolved = resolve_native_decode_device(None, &LoadOptions::default()).unwrap();
 
-        if nxrt_ep_cuda::CudaExecutionProvider::is_available(0) {
+        if nxrt_session::plugin_interop::cuda::probe_cuda_available(0) {
             assert_eq!(
                 resolved,
                 NativeDecodeDevice::Cuda { index: Some(0) },

@@ -605,7 +605,8 @@ fn native_cuda_loader_materializes_all_governed_state_once() {
         .unwrap_or_else(|error| error.into_inner());
     nxrt_cuda_memory::vmm_allocator::reset_global_vmm_stats();
     let constructions = native_cuda_provider_construction_attempts();
-    let mut session = NativeDecodeSession::load_builtin_cuda_fixture(
+    let mut session = NativeDecodeSession::load_cuda_kernel_fixture(
+        create_cuda_kernel_fixture,
         fixture_dir().join("model.onnx.textproto"),
         Default::default(),
     )
@@ -835,10 +836,14 @@ fn malformed_state_metadata_refuses_before_cuda_provider_and_vmm_construction() 
     {
         let absent = scratch_fixture("absent-legacy-control", None);
         let constructions = native_cuda_provider_construction_attempts();
-        let _ = NativeDecodeSession::load_builtin_cuda_fixture(absent.model(), Default::default());
+        let _ = NativeDecodeSession::load_cuda_kernel_fixture(
+            create_cuda_kernel_fixture,
+            absent.model(),
+            Default::default(),
+        );
         assert!(
             native_cuda_provider_construction_attempts() > constructions,
-            "truly absent legacy metadata must cross into built-in provider construction"
+            "truly absent legacy metadata must cross into kernel fixture construction"
         );
     }
 }
@@ -913,4 +918,13 @@ fn persistent_cpu_request_sets_cover_b1_b2_b3_without_cross_talk() {
             );
         }
     }
+}
+
+#[cfg(feature = "gpu-tests")]
+fn create_cuda_kernel_fixture(
+    ordinal: u32,
+) -> nxrt_ep_api::Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
+    Ok(std::sync::Arc::new(
+        nxrt_ep_cuda::CudaExecutionProvider::initialized(ordinal)?,
+    ))
 }

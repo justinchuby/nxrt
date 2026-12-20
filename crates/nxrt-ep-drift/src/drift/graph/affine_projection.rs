@@ -2,13 +2,14 @@
 //! matrix or per-request staging buffer is needed for the projection.
 use super::*;
 use nxrt_ir::{
-    affine_projection::{self, AffineProjection},
+    affine_projection::{self, AffineEmbedding, AffineProjection},
     gemm::GemmGeometry,
 };
 use std::collections::HashSet;
 
 #[derive(Default)]
 pub(super) struct Plan {
+    pub embeddings: HashMap<NodeId, AffineEmbedding>,
     pub products: HashMap<NodeId, AffineProjection>,
     pub skip: HashSet<NodeId>,
     words: HashSet<ValueId>,
@@ -25,18 +26,27 @@ impl Plan {
             .into_values()
             .flatten()
             .collect();
+        let scalar = |unpack: &Node, slot: usize| {
+            constant_i64_tensor(g, unpack, slot, 0)
+                .ok()?
+                .first()
+                .copied()
+        };
+        for node in g.nodes().values().filter(|n| n.op_type == "Add") {
+            if let Some(p) =
+                affine_projection::recognize_embedding(g, node, scalar, |id| captures.contains(&id))
+                && matches!(p.bits, 2 | 4 | 8)
+                && p.group_width.is_multiple_of(32 / p.bits)
+            {
+                plan.skip.extend(p.decoded);
+                plan.embeddings.insert(node.id(), p);
+                plan.words.insert(p.words);
+            }
+        }
         for node in g.nodes().values().filter(|n| n.op_type == "Gemm") {
-            let Some(p) = affine_projection::recognize(
-                g,
-                node,
-                |unpack, slot| {
-                    constant_i64_tensor(g, unpack, slot, 0)
-                        .ok()?
-                        .first()
-                        .copied()
-                },
-                |id| captures.contains(&id),
-            ) else {
+            let Some(p) =
+                affine_projection::recognize(g, node, scalar, |id| captures.contains(&id))
+            else {
                 continue;
             };
             if !matches!(p.bits, 2 | 4 | 8)
@@ -132,15 +142,7 @@ pub(super) fn emit(
     } else {
         String::new()
     };
-    // Metal fast math can contract float(bfloat(code * scale)) + offset.
-    // Materialize the round-to-nearest-even boundary before applying Add.
-    let multiply = if elem == "bfloat" {
-        r#"uint raw = as_type<uint>(code * scale);
-           uint rounded = (raw + 0x7fffu + ((raw >> 16) & 1u)) & 0xffff0000u;
-           float scaled = as_type<float>((raw & 0x7fffffffu) > 0x7f800000u ? 0x7fc00000u : rounded);"#
-    } else {
-        "half scaled = half(code * scale);"
-    };
+    let multiply = rounded_product(elem);
     let src = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -195,6 +197,110 @@ MAIN_FUNCTION($0) {{
         )
     }?;
     Ok(result[0].clone())
+}
+
+fn rounded_product(elem: &str) -> &'static str {
+    // Metal fast math can contract float(bfloat(code * scale)) + offset.
+    // Materialize the round-to-nearest-even boundary before applying Add.
+    if elem == "bfloat" {
+        r#"uint raw = as_type<uint>(code * scale);
+           uint rounded = (raw + 0x7fffu + ((raw >> 16) & 1u)) & 0xffff0000u;
+           float scaled = as_type<float>((raw & 0x7fffffffu) > 0x7f800000u ? 0x7fc00000u : rounded);"#
+    } else {
+        "half scaled = half(code * scale);"
+    }
+}
+
+pub(super) fn emit_embedding(
+    g: &Graph,
+    node: &Node,
+    p: AffineEmbedding,
+    builder: &mut Builder,
+    values: &mut HashMap<ValueId, Value>,
+) -> Result<(Value, Value)> {
+    let shape = logical_shape(g, p.indices)?;
+    let count = nxrt_ir::checked_numel(&shape)
+        .ok_or_else(|| unsupported(node, "overflow in embedding index count"))?;
+    let width = p.group_width * p.groups;
+    let rows = p.rows;
+    if count == 0
+        || [count, rows]
+            .iter()
+            .any(|r| r.checked_mul(width).is_none_or(|n| n > i32::MAX as usize))
+    {
+        return Err(unsupported(
+            node,
+            "affine lookup requires nonempty input within signed indexing limits",
+        ));
+    }
+    let ids = [p.words, p.scales, p.offsets, p.indices];
+    let mut inputs = ids
+        .into_iter()
+        .map(|id| bind_value(g, builder, values, id))
+        .collect::<Result<Vec<_>>>()?;
+    for (&id, v) in ids[..3].iter().zip(&inputs) {
+        if v.shape() != tensor(g, id)?.shape() {
+            return Err(unsupported(
+                node,
+                "affine lookup requires flat table storage",
+            ));
+        }
+    }
+    inputs[3] = builder.reshape(&inputs[3], [1, 1, 1, (count * 2) as i32])?;
+    let elem = if g.value(p.output).dtype() == DataType::Float16 {
+        "half"
+    } else {
+        "bfloat"
+    };
+    let bits = p.bits;
+    let per_word = 32 / bits;
+    let mask = (1 << bits) - 1;
+    let words = width / per_word;
+    let group_words = p.group_width / per_word;
+    let multiply = rounded_product(elem);
+    let src = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  uint j=ucl::GetGlobalId<0>(), row=ucl::GetGlobalId<1>();
+  if (j >= {words}u || row >= {count}u) return;
+  int4 pair=args.indices.Read(0,0,row/2);
+  uint lane=(row%2)*2;
+  int index=pair[lane];
+  bool valid=pair[lane+1]==(index<0 ? -1 : 0) && index>=-{rows} && index<{rows};
+  if (j==0) args.failed.Write(ucl::Init<float4>(valid ? 0.0f : 1.0f),row,0,0);
+  if (!valid) index=0;
+  if (index<0) index+={rows};
+  uint pos=uint(index)*{words}u+j;
+  uint word_bits=reinterpret_cast<device const uint*>(args.words.GetHandle())[pos];
+  float scale=float(reinterpret_cast<device const {elem}*>(args.scales.GetHandle())[pos/{group_words}u]);
+  float offset=float(reinterpret_cast<device const {elem}*>(args.offsets.GetHandle())[pos/{group_words}u]);
+  device {elem}* y=reinterpret_cast<device {elem}*>(args.output.GetHandle());
+  for (uint d=0;d<{per_word}u;++d) {{
+    float code=float((word_bits>>(d*{bits}u))&{mask}u);
+    {multiply}
+    y[(row*{words}u+j)*{per_word}u+d]={elem}(float(scaled)+offset);
+  }}
+}}
+"#
+    );
+    let ports = [c"words", c"scales", c"offsets", c"indices"]
+        .into_iter()
+        .zip(&inputs)
+        .collect::<Vec<_>>();
+    let status = Tensor::new([1, 1, count as i32, 1], Scalar::F32)?;
+    // SAFETY: complete words partition each destination row. Invalid indices
+    // select a safe row and propagate a failure through the graph status.
+    let result = unsafe {
+        builder.shader(
+            &src,
+            &ports,
+            &[(c"output", tensor(g, p.output)?), (c"failed", status)],
+            Some([words as u32, count as u32, 1]),
+            None,
+        )
+    }?;
+    let failure = builder.reduce(crate::drift::builder::Reduction::Max, &result[1], 1 << 2)?;
+    Ok((result[0].clone(), failure))
 }
 
 #[cfg(test)]
@@ -252,6 +358,85 @@ mod tests {
             g.insert_node(node);
         }
         g
+    }
+
+    fn embedding(dt: DataType, bits: usize) -> Graph {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let ids = g.create_value(DataType::Int64, static_shape([1, 3]));
+        let mut inputs = vec![ids];
+        let mut gather = |dtype, width| {
+            let table = g.create_value(dtype, static_shape([5, 2, width]));
+            inputs.push(table);
+            let selected = g.create_value(dtype, static_shape([1, 3, 2, width]));
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Gather",
+                vec![Some(table), Some(ids)],
+                vec![selected],
+            ));
+            selected
+        };
+        let w = gather(DataType::Uint32, 64 * bits / 32);
+        let scales = gather(dt, 1);
+        let offsets = gather(dt, 1);
+        g.set_inputs(inputs);
+        let count = g.create_value(DataType::Int64, vec![]);
+        g.set_initializer(
+            count,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![], 64i64.to_le_bytes().to_vec()).into(),
+            ),
+        );
+        let raw = g.create_value(DataType::Uint8, static_shape([1, 3, 2, 64]));
+        let [cast, scaled, out] = [(); 3].map(|_| g.create_value(dt, static_shape([1, 3, 2, 64])));
+        for (op, args, value, attr) in [
+            ("Unpack", vec![w, count], raw, Some(("bits", bits as i64))),
+            (
+                "Cast",
+                vec![raw],
+                cast,
+                Some(("to", i64::from(dt.to_onnx()))),
+            ),
+            ("Mul", vec![cast, scales], scaled, None),
+            ("Add", vec![scaled, offsets], out, None),
+        ] {
+            let mut node = Node::new(
+                NodeId(0),
+                op,
+                args.into_iter().map(Some).collect(),
+                vec![value],
+            );
+            if let Some((key, v)) = attr {
+                node.attributes.insert(key.into(), Attribute::Int(v));
+            }
+            g.insert_node(node);
+        }
+        g.set_outputs(vec![out]);
+        g
+    }
+
+    #[test]
+    fn affine_lookup_requires_private_gathers_over_identical_rows() {
+        for bits in [2, 4, 8] {
+            for dt in [DataType::Float16, DataType::BFloat16] {
+                let g = embedding(dt, bits);
+                assert!(admits_source(&g));
+                let plan = Plan::find(&g);
+                assert_eq!(plan.embeddings.len(), 1);
+                assert_eq!(plan.skip.len(), 6);
+                for id in plan.skip {
+                    let mut exposed = g.clone();
+                    exposed.add_output(g.node(id).outputs()[0].unwrap());
+                    assert!(Plan::find(&exposed).embeddings.is_empty());
+                }
+                let mut mixed = g.clone();
+                let other = mixed.create_value(DataType::Int64, static_shape([1, 3]));
+                mixed.add_input(other);
+                mixed.replace_input(NodeId(1), 1, Some(other));
+                assert!(Plan::find(&mixed).embeddings.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -317,6 +502,98 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "additional numerical check with the native Drift Metal backend"]
+    fn metal_affine_embedding() -> anyhow::Result<()> {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+        use nxrt_ir::DeviceId;
+        let path = std::env::var_os(crate::BACKEND_PATH)
+            .ok_or_else(|| anyhow::anyhow!("select a Metal backend"))?;
+        let backend = crate::Backend::load(std::path::Path::new(&path))?;
+        for dt in [DataType::Float16, DataType::BFloat16] {
+            let encode = |v: f32| {
+                if dt == DataType::Float16 {
+                    half::f16::from_f32(v).to_bits()
+                } else {
+                    half::bf16::from_f32(v).to_bits()
+                }
+            };
+            let g = embedding(dt, 4);
+            let mut kernel = prepare_graph_kernel(
+                Device::open_device(backend.primitive_api.clone(), 0)?,
+                &g,
+                crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
+                &[],
+                None,
+            )?;
+            kernel.set_profile_constants(&[false, true, true, true])?;
+            assert!(kernel.constants[1]);
+            let w = [0x76543210u32; 80];
+            let scales = (0..10)
+                .map(|i| encode((i + 1) as f32 / 16.))
+                .collect::<Vec<_>>();
+            let offsets = (0..10)
+                .map(|i| encode(-f32::from(i as u8)))
+                .collect::<Vec<_>>();
+            let cpu = DeviceId::cpu();
+            for first in [-1i64, 0, -5, 5, -6, 1 << 32] {
+                let ids = [first, 2, 4];
+                let mut out = [0u16; 384];
+                let result = kernel.execute(
+                    &[
+                        TensorView::new(
+                            DevicePtr(ids.as_ptr().cast()),
+                            DataType::Int64,
+                            &[1, 3],
+                            &[3, 1],
+                            cpu,
+                        ),
+                        TensorView::new(
+                            DevicePtr(w.as_ptr().cast()),
+                            DataType::Uint32,
+                            &[5, 2, 8],
+                            &[16, 8, 1],
+                            cpu,
+                        ),
+                        TensorView::new(
+                            DevicePtr(scales.as_ptr().cast()),
+                            dt,
+                            &[5, 2, 1],
+                            &[2, 1, 1],
+                            cpu,
+                        ),
+                        TensorView::new(
+                            DevicePtr(offsets.as_ptr().cast()),
+                            dt,
+                            &[5, 2, 1],
+                            &[2, 1, 1],
+                            cpu,
+                        ),
+                    ],
+                    &mut [TensorMut::new(
+                        DevicePtrMut(out.as_mut_ptr().cast()),
+                        dt,
+                        &[1, 3, 2, 64],
+                        &[384, 128, 64, 1],
+                        cpu,
+                    )],
+                );
+                if !(-5..5).contains(&first) {
+                    assert!(result.is_err());
+                    continue;
+                }
+                result?;
+                for (i, &value) in out.iter().enumerate() {
+                    let group = ids[i / 128].rem_euclid(5) * 2 + (i / 64 % 2) as i64;
+                    let expected = (i % 8) as f32 * (group + 1) as f32 / 16. - group as f32;
+                    assert_eq!(value, encode(expected), "index {i} with {ids:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "additional numerical check with the native Drift Metal backend"]
     fn metal_affine_projection() -> anyhow::Result<()> {
         use nxrt_ep_api::{DevicePtr, DevicePtrMut};
         use nxrt_ir::{DeviceId, compute_contiguous_strides};
@@ -350,6 +627,7 @@ mod tests {
                     )?;
                     kernel.set_profile_constants(&[false, true, true, true])?;
                     assert!(kernel.is_mapped_slot[1]);
+                    assert!(kernel.constants[1], "unaligned words must remain resident");
                     let input = |i: usize| ((i * 7 % 11) as f32 - 5.) / 8.;
                     let code = |i: usize| ((i * 3 + i / 7) & ((1 << bits) - 1)) as u32;
                     let scale = |i: usize| (i % 4 + 1) as f32 / 64.;

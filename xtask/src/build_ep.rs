@@ -61,14 +61,14 @@ pub(super) fn run(args: Arguments) -> Result<()> {
                 cfg!(any(target_os = "linux", windows)),
                 "build the CUDA plugin on Linux or Windows"
             );
-            "nxrt-ep-cuda-plugin"
+            "nxrt-ep-cuda"
         }
         Provider::Amdgpu => {
             ensure!(
                 cfg!(target_os = "linux"),
                 "build the AMD GPU plugin on Linux"
             );
-            "nxrt-ep-amdgpu-plugin"
+            "nxrt-ep-amdgpu"
         }
     };
     let filename = library(&package.replace('-', "_"));

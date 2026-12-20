@@ -6,11 +6,19 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+# Native hosts load the cdylib. The rlib supports direct kernel tests.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+bundle-runtime = []
+
 [dependencies]
 nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.9", default-features = false }
 nxrt-ir = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+nxrt-ep-plugin.workspace = true
 nxrt-ep-ops = { workspace = true, features = ["onnx-passes"] }
 libc = "0.2"
 libloading = { workspace = true }

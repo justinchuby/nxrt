@@ -10,8 +10,8 @@ from pathlib import Path
 PROJECT = Path(__file__).resolve().parent
 PLUGIN_DIR = Path("nxrt_plugins")
 BINARIES = {
-    "linux": "libnxrt_ep_cuda_plugin.so",
-    "win32": "nxrt_ep_cuda_plugin.dll",
+    "linux": "libnxrt_ep_cuda.so",
+    "win32": "nxrt_ep_cuda.dll",
 }
 
 
@@ -21,7 +21,7 @@ def stage(binary: str) -> None:
     subprocess.run(
         [
             "cargo", "build", "--locked", "--release", "--target-dir", str(target),
-            "-p", "nxrt-ep-cuda-plugin", "--features", "cuda",
+            "-p", "nxrt-ep-cuda", "--features", "cuda",
         ],
         cwd=root,
         check=True,

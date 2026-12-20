@@ -517,15 +517,15 @@ fn ml_opset_conversion_routes_one_hot_to_the_rocm_plugin() -> Result<(), Box<dyn
         Attribute::Ints(vec![-2, i64::MIN, -2, i64::MAX, 0]),
     );
     let node_id = graph.insert_node(node);
-    let build = |graph| {
-        InferenceSession::builder()
+    let build = |graph| -> Result<_, Box<dyn std::error::Error>> {
+        Ok(InferenceSession::builder()
             .model_graph(graph, Default::default())
             .device(DevicePreference::Explicit {
                 device_type: DeviceType::Rocm,
                 index: 0,
             })
             .option("opset_conversion", "strict")
-            .build()
+            .build()?)
     };
     let mut session = build(graph.clone())?;
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));

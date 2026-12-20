@@ -51,7 +51,7 @@ fn run_cpu(bytes: &[u8], feeds: &[(&str, &Tensor)]) -> Vec<Tensor> {
 fn run_cuda(bytes: &[u8], feeds: &[(&str, &Tensor)]) -> Vec<Tensor> {
     let mut session = InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .device(DevicePreference::Gpu { index: Some(0) })
+        .kernel_device(DevicePreference::Gpu { index: Some(0) })
         .build()
         .expect("build CUDA session");
     session.run(feeds).expect("run CUDA session")
@@ -180,3 +180,7 @@ fn cuda_sequence_at_and_scan_match_cpu_oracles() {
     assert_eq!(cuda_scan[0].to_vec_f32(), cpu_scan[0].to_vec_f32());
     assert_eq!(cuda_scan[1].to_vec_f32(), cpu_scan[1].to_vec_f32());
 }
+
+#[path = "support/kernel_device.rs"]
+mod kernel_device;
+use kernel_device::KernelFixture;

@@ -96,7 +96,8 @@ impl StepOffloadSnapshot {
     fn read() -> Self {
         #[cfg(feature = "native-cuda")]
         {
-            let stats = nxrt_ep_cuda::global_offload_stats();
+            let stats =
+                nxrt_session::plugin_interop::cuda::loaded_cuda_offload_stats().unwrap_or_default();
             Self {
                 materialize_ns: stats.materialize_ns,
                 htod_ns: stats.htod_ns,

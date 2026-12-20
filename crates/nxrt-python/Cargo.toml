@@ -31,7 +31,7 @@ nxrt-eager = { workspace = true, optional = true }
 nxrt-engine = { workspace = true, optional = true }
 # GPU tracing is part of CUDA wheels only. CUPTI remains runtime-loaded, so this
 # dependency does not add a link-time CUDA toolkit requirement. CUDA execution
-# itself is dynamically loaded from `nxrt-ep-cuda-plugin`.
+# itself is dynamically loaded from `nxrt-ep-cuda`.
 nxrt-tracer = { workspace = true, optional = true }
 
 [dependencies.pyo3]

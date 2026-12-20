@@ -23,7 +23,7 @@ Invoke `bazel-bin/xtask` from the checkout root for tasks that launch Cargo.
 
 ```sh
 bazelisk build //:nxrt-ep-cpu //:nxrt-ep-cuda //:nxrt-ep-qnn
-bazelisk build //:nxrt-ep-cpu-plugin-shared //:nxrt-ep-cuda-plugin-shared
+bazelisk build //:nxrt-ep-cpu-plugin-shared //:nxrt-ep-cuda-shared //:nxrt-ep-amdgpu-shared
 bazelisk build //:nxrt-ep-drift-shared //:nxrt-ep-ane-shared
 bazelisk query 'filter("nxrt-ep-", //:*)'
 ```

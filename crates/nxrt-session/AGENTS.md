@@ -13,6 +13,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Upward dependencies on any `onnx-genai-*` crate.
 
 ## Dependency boundary
+- Load GPU providers through the plugin ABI. Keep `nxrt-ep-cuda` and `nxrt-ep-amdgpu` out of production and build dependencies. Direct Rust kernel tests belong in dev-dependencies.
 - Runtime orchestration layer; depends downward on `ir`, `loader`, `shape-inference`, `optimizer`, `onnx-std` (conversion and private graph preparation), `cost-model`, `memory*`, `ep-api`, and registered built-in EPs. Must never depend on `onnx-genai-*`.
 
 ## Graph preparation

@@ -24,7 +24,6 @@ nxrt-operator-selection
 nxrt-ep-cpu
 nxrt-ep-plugin
 nxrt-ep-amdgpu
-nxrt-ep-amdgpu-plugin
 nxrt-tensor
 nxrt-eager
 nxrt-cuda-memory

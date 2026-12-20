@@ -1,5 +1,6 @@
 """Standard ONNX projections over checkpoint storage in its original layout."""
 
+import numpy as np
 import onnx
 import onnx_ir as ir
 
@@ -208,3 +209,50 @@ def use_gated_activations(graph: ir.Graph) -> None:
             node.replace_input_with(1, up)
             graph.remove(act, safe=True)
             break
+
+
+def lower_affine_matrix(graph, value, parts, bits, group_size):
+    """Replace a logical Linear or embedding table with grouped packed operands."""
+    name = value.name
+    width = value.shape[1]
+    if graph.opset_imports.get("") != OPSET or value.is_graph_output():
+        raise ValueError(f"{name}: expected an internal opset-{OPSET} affine table")
+    target = None
+    count = ir.val(f"{name}.count", const_value=ir.tensor(np.array(group_size, dtype=np.int64)))
+    graph.register_initializer(count)
+    for consumer, slot in list(value.uses()):
+        def emit(op, *inputs, **attrs):
+            node = ir.node(op, inputs, attrs)
+            graph.insert_before(consumer, node)
+            return node.outputs[0]
+
+        gather = consumer.op_type == "Gather" and slot == 0
+        if consumer.domain or consumer.overload:
+            raise ValueError(f"{name}: affine matrices require standard ONNX operators")
+        if gather and consumer.attributes.get_int("axis", 0) == 0:
+            # Gather only requested rows. For [batch, sequence] indices
+            # the last two dimensions remain [groups, group_size].
+            words, scales, offsets = (emit("Gather", p, consumer.inputs[1], axis=0) for p in parts)
+        elif consumer.op_type == "Gemm" and slot == 1 and consumer.attributes.get_int("transB", 0) == 1:
+            words, scales, offsets = parts
+        else:
+            raise ValueError(f"{name}: unsupported affine consumer {consumer.op_type} input {slot}")
+        codes = emit("Unpack", words, count, bits=bits)
+        typed = emit("Cast", codes, to=int(value.dtype))
+        decoded = emit("Add", emit("Mul", typed, scales), offsets)
+        if gather:
+            if consumer.inputs[1].shape is None or len(consumer.inputs[1].shape) != 2:
+                raise ValueError(f"{name}: affine embedding requires [batch, sequence] indices")
+            if target is None:
+                target = ir.val(f"{name}.shape", const_value=ir.tensor(np.array([0, 0, width], dtype=np.int64)))
+                graph.register_initializer(target)
+            output = emit("Reshape", decoded, target)
+            before = consumer.outputs[0]
+            output.type, output.shape = before.type, before.shape
+            before.replace_all_uses_with(output, replace_graph_outputs=True)
+            output_name = before.name
+            graph.remove(consumer, safe=True)
+            output.name = output_name
+        else:
+            consumer.replace_input_with(slot, emit("Flatten", decoded, axis=1))
+    graph.initializers.pop(name)

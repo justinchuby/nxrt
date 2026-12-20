@@ -115,7 +115,7 @@ fn run_cuda(bytes: &[u8], feeds: &[(&str, &Tensor)], inline: bool) -> (Vec<Vec<u
     }
     let mut session = InferenceSession::builder()
         .model_bytes(bytes.to_vec())
-        .device(DevicePreference::Gpu { index: Some(0) })
+        .kernel_device(DevicePreference::Gpu { index: Some(0) })
         .build()
         .expect("build CUDA session");
     // SAFETY: serialized by env_lock; restore the prior value now that the flag
@@ -171,3 +171,7 @@ fn cuda_scan_single_trip_inline_is_byte_exact_and_runtime_keyed() {
         "prefill output must be identical flag-on vs flag-off on CUDA"
     );
 }
+
+#[path = "support/kernel_device.rs"]
+mod kernel_device;
+use kernel_device::KernelFixture;

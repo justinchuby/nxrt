@@ -1,8 +1,6 @@
 //! CUDA execution provider exported as an ORT plugin-EP cdylib.
 //!
-//! This crate mirrors `nxrt-ep-cpu-plugin` for the CUDA EP.
-//! Without the `cuda` feature (default), it compiles as a no-op stub so the
-//! workspace builds on hosts without a CUDA toolkit.
+//! The same provider backs Native and external ORT plugin hosts.
 //!
 //! # CUDA Unique path: hardware-validated
 //!
@@ -40,7 +38,7 @@ mod cuda_impl {
     use std::ffi::c_void;
     use std::ptr;
 
-    use nxrt_ep_cuda::CudaExecutionProvider;
+    use crate::CudaExecutionProvider;
     use nxrt_ep_plugin::device::DeviceSupport;
     use nxrt_ep_plugin::ep::KernelRegistryEntry;
     use nxrt_ep_plugin::nxrt_api as ort;
@@ -224,7 +222,7 @@ mod cuda_impl {
     pub(crate) fn build_kernel_registry_entries(
         ep: &CudaExecutionProvider,
     ) -> Vec<KernelRegistryEntry> {
-        let descriptors = nxrt_ep_cuda::build_cuda_registry_descriptors(ep.registry());
+        let descriptors = crate::build_cuda_registry_descriptors(ep.registry());
         descriptors
             .iter()
             .enumerate()
@@ -252,7 +250,7 @@ mod cuda_impl {
             .collect()
     }
 
-    fn schema_end_version(descriptors: &[nxrt_ep_cuda::CudaOpDescriptor], index: usize) -> i32 {
+    fn schema_end_version(descriptors: &[crate::CudaOpDescriptor], index: usize) -> i32 {
         let descriptor = &descriptors[index];
         descriptors
             .get(index + 1)
@@ -327,7 +325,7 @@ mod cuda_impl {
             )
             .map_err(|e| {
                 format!(
-                    "CUDA EP construction (ordinal {configured_ordinal}) failed (no GPU or driver unavailable): {e}"
+                    "CUDA EP construction failed for ordinal {configured_ordinal} (no GPU or driver unavailable). Check the NVIDIA driver and device selection. {e}"
                 )
             }),
         }?;
@@ -445,12 +443,8 @@ mod cuda_impl {
             assert!(ep.get_kernel(&node, &shapes_2d, 11).is_err());
         }
 
-        fn descriptor(
-            op_type: &str,
-            domain: &str,
-            since_version: u64,
-        ) -> nxrt_ep_cuda::CudaOpDescriptor {
-            nxrt_ep_cuda::CudaOpDescriptor {
+        fn descriptor(op_type: &str, domain: &str, since_version: u64) -> crate::CudaOpDescriptor {
+            crate::CudaOpDescriptor {
                 op_type: op_type.into(),
                 domain: domain.into(),
                 since_version,
@@ -587,7 +581,7 @@ unsafe fn create_factories(
                         }
                         return create_status_for_api_base(
                             api_base,
-                            &format!("nxrt-ep-cuda-plugin: {msg}. Zero factories returned."),
+                            &format!("nxrt-ep-cuda: {msg}. Zero factories returned."),
                         );
                     }
                 };
@@ -782,7 +776,7 @@ impl WheelSearch {
                     None
                 };
                 if let Some(root) = root.filter(|path| path.join("nvidia").is_dir()) {
-                    nxrt_ep_cuda::set_wheel_search_paths([root.to_owned()]);
+                    crate::set_wheel_search_paths([root.to_owned()]);
                 }
             }
             *self = Self::ProbedWithoutRoots;
@@ -991,7 +985,7 @@ fn install_wheel_search_paths(paths: Vec<std::path::PathBuf>) -> u32 {
         return 3;
     };
     search.configure(paths, |roots| {
-        nxrt_ep_cuda::set_wheel_search_paths(roots.iter().cloned());
+        crate::set_wheel_search_paths(roots.iter().cloned());
     })
 }
 
@@ -1297,7 +1291,7 @@ pub unsafe extern "C" fn nxrt_ep_cuda_legacy_stream_fence_v1(
             })?
             .begin_probe();
         let range = (address != 0 || bytes != 0).then_some((address, bytes));
-        nxrt_ep_cuda::runtime::fence_legacy_stream(ordinal, range)
+        crate::runtime::fence_legacy_stream(ordinal, range)
     }) {
         Ok(Ok(())) => return std::ptr::null_mut(),
         Ok(Err(error)) => error.to_string(),
@@ -1498,7 +1492,7 @@ pub unsafe extern "C" fn nxrt_ep_probe_device_available_v1(ordinal: u32) -> i32 
             if let Ok(mut search) = WHEEL_SEARCH.lock() {
                 search.begin_probe();
             }
-            i32::from(nxrt_ep_cuda::CudaExecutionProvider::is_available(ordinal))
+            i32::from(crate::CudaExecutionProvider::is_available(ordinal))
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -1576,7 +1570,7 @@ mod cuda_ext_hooks {
             if out.is_null() {
                 return -1;
             }
-            unsafe { out.write(nxrt_ep_cuda::global_offload_stats()) };
+            unsafe { out.write(crate::global_offload_stats()) };
             0
         })
         .unwrap_or(-2)
@@ -1584,7 +1578,7 @@ mod cuda_ext_hooks {
 
     unsafe extern "C" fn reset_offload_stats() -> i32 {
         std::panic::catch_unwind(|| {
-            nxrt_ep_cuda::reset_global_offload_stats();
+            crate::reset_global_offload_stats();
             0
         })
         .unwrap_or(-2)
@@ -1595,7 +1589,7 @@ mod cuda_ext_hooks {
             if keys_out.is_null() || bytes_out.is_null() {
                 return -1;
             }
-            let (keys, bytes) = nxrt_ep_cuda::pinned_hot_set();
+            let (keys, bytes) = crate::pinned_hot_set();
             unsafe {
                 keys_out.write(keys);
                 bytes_out.write(bytes);
@@ -1614,7 +1608,7 @@ mod cuda_ext_hooks {
             if written_out.is_null() {
                 return -1;
             }
-            let rows = nxrt_ep_cuda::weight_paging_key_trace();
+            let rows = crate::weight_paging_key_trace();
             if out.is_null() {
                 unsafe { written_out.write(rows.len()) };
                 return 0;
@@ -2699,7 +2693,7 @@ unsafe extern "C" fn retain_packed_function(function: *const u8, len: usize, ops
         let bytes = unsafe { std::slice::from_raw_parts(function, len) };
         match nxrt_ir::onnx::FunctionProto::decode(bytes) {
             Ok(function) => {
-                nxrt_ep_cuda::CudaExecutionProvider::classify_packed_function(&function, opset)
+                crate::CudaExecutionProvider::classify_packed_function(&function, opset)
             }
             Err(_) => 0,
         }
@@ -2712,7 +2706,7 @@ unsafe extern "C" fn retain_packed_function(function: *const u8, len: usize, ops
 /// on the fail-closed path in [`CreateEpFactories`]; it is defined here (rather
 /// than inline) so tests can assert on the real diagnostic content.
 #[cfg(not(feature = "cuda"))]
-pub(crate) const NO_CUDA_FEATURE_DIAGNOSTIC: &str = "nxrt-ep-cuda-plugin built without `cuda` feature; \
+pub(crate) const NO_CUDA_FEATURE_DIAGNOSTIC: &str = "nxrt-ep-cuda built without `cuda` feature; \
      CUDA EP is not available. Rebuild with --features cuda on a CUDA-capable host.";
 
 /// Return the actionable diagnostic message the plugin emits on its
@@ -2740,9 +2734,7 @@ pub fn fail_closed_diagnostic() -> Option<String> {
     {
         match cuda_impl::construct_ep_with_stream() {
             Ok(_) => None,
-            Err(msg) => Some(format!(
-                "nxrt-ep-cuda-plugin: {msg}. Zero factories returned."
-            )),
+            Err(msg) => Some(format!("nxrt-ep-cuda: {msg}. Zero factories returned.")),
         }
     }
 }
@@ -2784,7 +2776,7 @@ pub extern "C" fn nxrt_ep_reset_executed_node_count() {
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_reset_allocator_teardown_stats() {
-    nxrt_ep_cuda::provider::reset_allocator_release_observation();
+    crate::provider::reset_allocator_release_observation();
     nxrt_cuda_memory::vmm_allocator::reset_global_vmm_stats();
 }
 
@@ -2797,91 +2789,91 @@ pub extern "C" fn nxrt_ep_cuda_committed_bytes() -> u64 {
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_cuda_allocator_quarantined_releases() -> u64 {
-    nxrt_ep_cuda::provider::allocator_release_observation().quarantined
+    crate::provider::allocator_release_observation().quarantined
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_cuda_allocator_retained_releases() -> u64 {
-    nxrt_ep_cuda::provider::allocator_release_observation().retained
+    crate::provider::allocator_release_observation().retained
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_reset_unique_execution_stats() {
-    nxrt_ep_cuda::reset_unique_execution_stats()
+    crate::reset_unique_execution_stats()
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_unique_metadata_launches() -> u64 {
-    nxrt_ep_cuda::unique_execution_stats().metadata_launches
+    crate::unique_execution_stats().metadata_launches
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_unique_materialize_launches() -> u64 {
-    nxrt_ep_cuda::unique_execution_stats().materialize_launches
+    crate::unique_execution_stats().materialize_launches
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_unique_d2h_bytes() -> u64 {
-    nxrt_ep_cuda::unique_execution_stats().d2h_bytes
+    crate::unique_execution_stats().d2h_bytes
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_unique_full_input_d2h_bytes() -> u64 {
-    nxrt_ep_cuda::unique_execution_stats().full_input_d2h_bytes
+    crate::unique_execution_stats().full_input_d2h_bytes
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_unique_workspace_bytes() -> u64 {
-    nxrt_ep_cuda::unique_execution_stats().workspace_bytes
+    crate::unique_execution_stats().workspace_bytes
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_reset_nms_execution_stats() {
-    nxrt_ep_cuda::reset_nms_execution_stats()
+    crate::reset_nms_execution_stats()
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_nms_prepare_launches() -> u64 {
-    nxrt_ep_cuda::nms_execution_stats().prepare_launches
+    crate::nms_execution_stats().prepare_launches
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_nms_count_launches() -> u64 {
-    nxrt_ep_cuda::nms_execution_stats().count_launches
+    crate::nms_execution_stats().count_launches
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_nms_materialize_launches() -> u64 {
-    nxrt_ep_cuda::nms_execution_stats().materialize_launches
+    crate::nms_execution_stats().materialize_launches
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_nms_d2h_bytes() -> u64 {
-    nxrt_ep_cuda::nms_execution_stats().d2h_bytes
+    crate::nms_execution_stats().d2h_bytes
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_nms_full_input_d2h_bytes() -> u64 {
-    nxrt_ep_cuda::nms_execution_stats().full_input_d2h_bytes
+    crate::nms_execution_stats().full_input_d2h_bytes
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_nms_workspace_bytes() -> u64 {
-    nxrt_ep_cuda::nms_execution_stats().workspace_bytes
+    crate::nms_execution_stats().workspace_bytes
 }
 
 /// Number of workspace **placement resolutions** since the last reset.
@@ -2904,37 +2896,37 @@ pub extern "C" fn nxrt_ep_reset_workspace_placement_queries() {
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_cuda_dsa_executions() -> u64 {
-    nxrt_ep_cuda::dsa_launch_stats().executions
+    crate::dsa_launch_stats().executions
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_cuda_dsa_score_launches() -> u64 {
-    nxrt_ep_cuda::dsa_launch_stats().score_launches
+    crate::dsa_launch_stats().score_launches
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_cuda_dsa_selection_launches() -> u64 {
-    nxrt_ep_cuda::dsa_launch_stats().selection_launches
+    crate::dsa_launch_stats().selection_launches
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_cuda_dsa_last_score_grid_x() -> u64 {
-    nxrt_ep_cuda::dsa_launch_stats().last_score_grid_x
+    crate::dsa_launch_stats().last_score_grid_x
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_cuda_dsa_last_selection_grid_x() -> u64 {
-    nxrt_ep_cuda::dsa_launch_stats().last_selection_grid_x
+    crate::dsa_launch_stats().last_selection_grid_x
 }
 
 #[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_cuda_reset_dsa_launch_stats() {
-    nxrt_ep_cuda::reset_dsa_launch_stats()
+    crate::reset_dsa_launch_stats()
 }
 
 #[cfg(test)]
@@ -3002,7 +2994,7 @@ mod tests {
             "catch_unwind must capture the constructor panic"
         );
 
-        let status = crate::panic_to_fail_status(
+        let status = crate::plugin::panic_to_fail_status(
             "CreateEpFactories: constructor panicked; plugin not loaded (fail-closed)",
         );
 
@@ -3014,7 +3006,7 @@ mod tests {
     #[test]
     fn panic_to_fail_status_never_panics() {
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            crate::panic_to_fail_status("N3 sentinel — no ORT loaded")
+            crate::plugin::panic_to_fail_status("N3 sentinel — no ORT loaded")
         }));
         assert!(result.is_ok(), "panic_to_fail_status must not itself panic");
     }

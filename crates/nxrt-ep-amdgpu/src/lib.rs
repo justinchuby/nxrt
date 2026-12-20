@@ -43,6 +43,8 @@ mod pointwise;
 #[cfg(target_os = "linux")]
 mod provider;
 #[cfg(target_os = "linux")]
+mod registration;
+#[cfg(target_os = "linux")]
 mod residual_rms;
 #[cfg(target_os = "linux")]
 mod rms_norm;
@@ -50,6 +52,8 @@ mod rms_norm;
 mod rotary_embedding;
 #[cfg(target_os = "linux")]
 mod rotary_phase;
+#[cfg(target_os = "linux")]
+mod semantic_state;
 #[cfg(target_os = "linux")]
 mod softmax;
 #[cfg(target_os = "linux")]

@@ -13,12 +13,12 @@ categories = ["science", "api-bindings"]
 expert-cost-calibration = ["nxrt-ep-cpu/tracing"]
 staged-kv-tail-test-probe = ["nxrt-executor/staged-kv-tail-test-probe"]
 default = ["cuda-13000"]
-cuda = ["dep:nxrt-ep-cuda", "nxrt-ep-cuda/cuda", "dep:nxrt-cuda-memory", "nxrt-cuda-memory/cudart"]
+cuda = ["dep:nxrt-cuda-memory", "nxrt-cuda-memory/cudart"]
 gpu-tests = ["cuda", "nxrt-ep-cuda/gpu-tests"]
-cuda-12060 = ["cudarc/cuda-12060", "nxrt-ep-cuda?/cuda-12060"]
-cuda-12080 = ["cudarc/cuda-12080", "nxrt-ep-cuda?/cuda-12080"]
-cuda-12090 = ["cudarc/cuda-12090", "nxrt-ep-cuda?/cuda-12090"]
-cuda-13000 = ["cudarc/cuda-13000", "nxrt-ep-cuda?/cuda-13000"]
+cuda-12060 = ["cudarc/cuda-12060", "nxrt-ep-cuda/cuda-12060", "nxrt-cuda-memory?/cuda-12060"]
+cuda-12080 = ["cudarc/cuda-12080", "nxrt-ep-cuda/cuda-12080", "nxrt-cuda-memory?/cuda-12080"]
+cuda-12090 = ["cudarc/cuda-12090", "nxrt-ep-cuda/cuda-12090", "nxrt-cuda-memory?/cuda-12090"]
+cuda-13000 = ["cudarc/cuda-13000", "nxrt-ep-cuda/cuda-13000", "nxrt-cuda-memory?/cuda-13000"]
 
 [dependencies]
 nxrt-cost-model = { workspace = true }
@@ -35,7 +35,6 @@ nxrt-api = { workspace = true }
 nxrt-ep-cpu = { workspace = true }
 nxrt-tensor = { workspace = true }
 nxrt-executor = { workspace = true }
-nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.9", optional = true, default-features = false }
 nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.9", optional = true, default-features = false }
 nxrt-tracer = { workspace = true }
 tracing = { workspace = true }
@@ -53,6 +52,8 @@ prost = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+# Direct kernel fixtures only. Hosts discover the provider at runtime.
+nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.9", default-features = false }
 nxrt-ep-ops = { workspace = true, features = ["onnx-passes"] }
 # Cold benchmark bank provenance only; never part of timed Session.run.
 libc = "0.2"

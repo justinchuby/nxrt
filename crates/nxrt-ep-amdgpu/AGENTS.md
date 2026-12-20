@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md).
 
 ## Owns
+- Build the provider and its plugin registration, device configuration and extension callbacks together through `nxrt-ep-plugin`. Production hosts load the dynamic library. Keep direct Rust dependencies confined to tests.
 - Run `nxrt_ep_ops::optimize::standard` on private native candidates. Retain the separate accelerator weight precomputation opt-in. Preserve the plugin source contract when compiling an ORT partition.
 - The native Linux AMD GPU EP: provider admission, HIP/HIPRTC kernel modules, HIP device memory/stream ownership, and MIGraphX compilation of admitted ONNX operators.
 - Direct bindings for compatible device buffers. Keep transfers explicit when layouts, residency, or ownership require them.

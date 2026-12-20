@@ -82,6 +82,14 @@ python scripts/convert_ace_music_v1_flash_mobius_opset29.py --snapshot "$SNAPSHO
 cargo run --release -p nxrt-engine --no-default-features --example ace_music_v1_flash_render -- "$MODEL" "Warm jazzy piano and brushed drums" 64 out.wav
 ```
 
+For the official affine checkpoint, add `--affine-lm "$SNAPSHOT/lm-mlx-4bit"`
+to the converter command. Keep the original `lm/config.json`, tokenizer and
+loop directory in the snapshot. The converter reads the 4-bit directory’s
+config and SafeTensors file directly. The embedding and both output heads
+reference ranges of the same packed table. Drift fuses row selection and
+projection with decoding. Unaligned immutable inputs use resident staging.
+The resulting opset-29 package runs without an MLX runtime.
+
 The ONNX graphs reference the package-local `lm.safetensors`, `loop.safetensors`,
 `dit.safetensors` and `decoder.safetensors` directly. Keep these files beside
 the graphs when moving the package. All variants share them.
