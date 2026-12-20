@@ -81,8 +81,8 @@ pub unsafe extern "C" fn nxrt_query_retained_device_v3(
                 scratch_specs.push(spec);
                 continue;
             }
-            let widths = nxrt_ep_amdgpu::retained_q5_projection_widths(entry.kernel.as_ref())
-                .or_else(|| {
+            let widths =
+                nxrt_ep_amdgpu::retained_projection_widths(entry.kernel.as_ref()).or_else(|| {
                     nxrt_ep_amdgpu::retained_bias_add_width(entry.kernel.as_ref())
                         .map(|width| (width, width))
                 });
