@@ -35,13 +35,21 @@ impl Activation {
                 let gate = b.addition(&gate, &b.constant(&[1.], [1])?)?;
                 b.multiplication(&b.multiplication(x, &b.constant(&[0.5], [1])?)?, &gate)
             }
-            Self::Silu => {
-                let half = b.constant(&[0.5], [1])?;
-                let gate = b.addition(&b.scaled_tanh(x, 0.5, 0.5)?, &half)?;
-                b.multiplication(x, &gate)
-            }
+            Self::Silu => swish(b, x, 1.0),
         }
     }
+}
+
+// Folding alpha into scaled_tanh avoids a separate scale and the ANE
+// sigmoid approximation. Only the gate argument is scaled.
+pub(super) fn swish(
+    b: &Builder,
+    x: &Tensor,
+    alpha: f32,
+) -> std::result::Result<Tensor, ane::GraphError> {
+    let half = b.constant(&[0.5], [1])?;
+    let gate = b.addition(&b.scaled_tanh(x, 0.5, alpha * 0.5)?, &half)?;
+    b.multiplication(x, &gate)
 }
 
 pub(crate) enum Mask<'a> {

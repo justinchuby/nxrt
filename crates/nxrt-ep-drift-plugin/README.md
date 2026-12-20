@@ -104,6 +104,11 @@ overwrite it. Use a separate `NXRT_DRIFT_METAL_TIMING=1` run to compare
 on the host. The `in_copies` and `out_copies` counters alone cannot
 establish that all weights stayed mapped.
 
+Whole-graph Metal accepts opset 29 Expm1, Log1p and LogCumSumExp on
+matching FP32, FP16 or BF16 ports. Each scan keeps its running maximum
+and sum in FP32. FP16 and BF16 projections can feed GeGLU or SwiGLU
+directly in the same graph, with no intermediate host conversion.
+
 Whole-graph Metal projections accept matching FP16 or BF16 activations,
 weights and outputs. MatMul uses a rank-two right operand. Unscaled
 Gemm-29 also accepts stored [N, K] weights via `transB=1` and an optional

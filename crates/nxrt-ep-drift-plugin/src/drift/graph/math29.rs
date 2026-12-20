@@ -1,0 +1,478 @@
+//! Single-dispatch standard math on BHWC float vectors and packed half ports.
+use super::*;
+use nxrt_ir::standard_math::{Math, gated, unary};
+
+pub(super) fn parse(g: &Graph, node: &Node, version: u64) -> Option<Math> {
+    let math = unary(node, version).or_else(|| gated(node, version))?;
+    let x = g.value(node.input_values().next()?);
+    match x.dtype() {
+        // The vector FP32 GLU shaders and projection fusions are handled separately.
+        DataType::Float32 if math.input_count() == 1 => (),
+        DataType::Float16 | DataType::BFloat16 => (),
+        _ => return None,
+    }
+    let shape = x.tensor_shape()?;
+    math.axis(shape.len()).ok()?;
+    if node.input_values().chain(node.output_values()).any(|id| {
+        let v = g.value(id);
+        v.dtype() != x.dtype() || v.tensor_shape() != Some(shape)
+    }) {
+        return None;
+    }
+    if matches!(math, Math::SwiGlu { alpha } if !alpha.is_finite()) {
+        return None;
+    }
+    Some(math)
+}
+
+// Return (vector steps, vector stride, shared prefix across lanes).
+// A trailing singleton can have inner == 1 without being a channel scan.
+fn vector_scan(length: usize, inner: usize, channels: usize) -> (usize, usize, bool) {
+    let slices = channels.div_ceil(4);
+    if length == 1 {
+        (1, 1, false)
+    } else if inner == 1 && channels > 1 {
+        (slices, 1, true)
+    } else {
+        (length, inner / channels * slices, false)
+    }
+}
+
+pub(super) fn emit(
+    g: &Graph,
+    builder: &mut Builder,
+    node: &Node,
+    inputs: &[Value],
+    output: ValueId,
+    op: Math,
+) -> Result<Value> {
+    let shape = logical_shape(g, output)?;
+    let total = nxrt_ir::checked_numel(&shape)
+        .filter(|&n| n > 0 && n <= i32::MAX as usize)
+        .ok_or_else(|| {
+            unsupported(
+                node,
+                "expected nonempty math tensor within signed index limits",
+            )
+        })?;
+    let target = tensor(g, output)?;
+    if inputs.len() != op.input_count() || inputs.iter().any(|v| v.shape() != target.shape()) {
+        return Err(unsupported(
+            node,
+            "expected matching input and output layouts",
+        ));
+    }
+    let axis = op.axis(shape.len()).map_err(|e| unsupported(node, e))?;
+    let length = axis.map_or(1, |a| shape[a]);
+    let inner = axis.map_or(1, |a| shape[a + 1..].iter().product());
+    let dtype = g.value(output).dtype();
+    let mut ports = vec![(c"src", &inputs[0])];
+    if let [_, up] = inputs {
+        ports.push((c"up", up));
+    }
+
+    // For a channel scan, one thread carries its prefix across all four lanes
+    // and the following slices. Other axes have four independent prefixes.
+    let scan = axis.is_some();
+    let (bindings, read, write, steps, stride, workers, lanes, shared) = if dtype
+        == DataType::Float32
+    {
+        let [_, h, w, c] = target.shape().map(|x| x as usize);
+        let slices = c.div_ceil(4);
+        let rows = total / c;
+        let (steps, stride, channel) = vector_scan(length, inner, c);
+        let read = format!(
+            r#"
+    uint slice = idx % {slices}u;
+    uint row = idx / {slices}u;
+    uint x = row % {w}u;
+    uint y = row / {w}u % {h}u;
+    uint b = row / {w}u / {h}u;
+    float4 values = args.src.Read(x, y, slice, b);
+    float4 results = float4(0.0f);
+"#
+        );
+        (
+            String::new(),
+            read,
+            "args.output.Write(results, x, y, slice, b);".to_owned(),
+            steps,
+            stride,
+            rows * slices / steps,
+            4,
+            channel,
+        )
+    } else {
+        let elem = if dtype == DataType::Float16 {
+            "half"
+        } else {
+            "bfloat"
+        };
+        let mut bindings = format!(
+            r#"
+  device const {elem}* data = reinterpret_cast<device const {elem}*>(args.src.GetHandle());
+  device {elem}* dest = reinterpret_cast<device {elem}*>(args.output.GetHandle());"#
+        );
+        if inputs.len() == 2 {
+            bindings.push_str(&format!("\n  device const {elem}* up = reinterpret_cast<device const {elem}*>(args.up.GetHandle());"));
+        }
+        if total % 2 == 1 {
+            bindings.push_str(&format!("\n  if (tid == 0) dest[{total}] = {elem}(0);"));
+        }
+        (
+            bindings,
+            "float4 values = float4(float(data[idx])); float4 results;".to_owned(),
+            format!("dest[idx] = {elem}(results.x);"),
+            length,
+            inner,
+            total / length,
+            1,
+            false,
+        )
+    };
+    // Metal fast math can fold floating-point infinity/NaN comparisons.
+    // Use bit tests for the empty prefix and non-finite inputs.
+    let state = if scan {
+        "float4 peak = float4(as_type<float>(0xff800000u)); float4 rest = float4(0.0f);"
+    } else {
+        ""
+    };
+    let carry = if shared { "0" } else { "lane" };
+    let channels = target.shape()[3];
+    let mask = if dtype == DataType::Float32 && channels % 4 != 0 {
+        format!("if (4u * slice + lane >= {channels}u) break;")
+    } else {
+        String::new()
+    };
+    let body = expression(op, carry);
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  uint tid = ucl::GetGlobalId<0>();
+  if (tid >= {workers}u) return;
+  {bindings}
+  {state}
+  uint base = (tid / {stride}u) * {steps}u * {stride}u + tid % {stride}u;
+  for (uint step = 0; step < {steps}u; ++step) {{
+    uint idx = base + step * {stride}u;
+    {read}
+    for (uint lane = 0; lane < {lanes}u; ++lane) {{
+      {mask}
+      float v = values[lane];
+      {body}
+      results[lane] = result;
+    }}
+    {write}
+  }}
+}}
+"#
+    );
+    // SAFETY: shape equality and checked element counts bound every pass.
+    // Each thread owns an entire scan line or one disjoint vector. Odd half
+    // ports have one final padding lane in the last transport word.
+    let result = unsafe {
+        builder.shader(
+            &source,
+            &ports,
+            &[(c"output", target)],
+            Some([workers as u32, 1, 1]),
+            None,
+        )
+    }?;
+    Ok(result[0].clone())
+}
+
+fn expression(op: Math, carry: &str) -> String {
+    use crate::stable_unary::Operation;
+    match op {
+        Math::Expm1 => format!("float x = v; {}", Operation::Expm1.scalar()),
+        Math::Log1p => format!("float x = v; {}", Operation::Log1p.scalar()),
+        Math::LogCumSumExp { .. } => format!(
+            r#"
+      float m = peak[{carry}], r = rest[{carry}];
+      uint mv = as_type<uint>(m), xv = as_type<uint>(v);
+      uint ma = mv & 0x7fffffffu, xa = xv & 0x7fffffffu;
+      if (ma <= 0x7f800000u) {{
+        if (xa > 0x7f800000u || xv == 0x7f800000u || mv == 0xff800000u) m = v;
+        else if (xa < 0x7f800000u && ma < 0x7f800000u) {{
+          if (v > m) {{ r = (1.0f + r) * exp(m - v); m = v; }}
+          else r += exp(v - m);
+        }}
+      }}
+      peak[{carry}] = m;
+      rest[{carry}] = r;
+      float x = r;
+      {log1p}
+      result = (as_type<uint>(m) & 0x7fffffffu) < 0x7f800000u ? m + result : m;
+"#,
+            log1p = Operation::Log1p.scalar()
+        ),
+        Math::SwiGlu { alpha } => format!(
+            r#"
+      float s = v * as_type<float>({}u);
+      float e = exp(-fabs(s));
+      float result = v * ((s >= 0.0f ? 1.0f : e) / (1.0f + e)) * float(up[idx]);
+"#,
+            alpha.to_bits()
+        ),
+        Math::GeGlu { tanh } => {
+            let gate = if tanh {
+                "float gate = tanh(0.7978845608f * (v + 0.044715f * v * v * v));"
+            } else {
+                r#"float z = fabs(v) * 0.7071067812f;
+      float t = 1.0f / (1.0f + 0.3275911f * z);
+      float p = t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f + t * (-1.453152027f + t * 1.061405429f))));
+      float gate = copysign(1.0f - p * exp(-z*z), v);"#
+            };
+            format!(
+                "{gate}\n      float result = (as_type<uint>(v) == 0xff800000u ? 0.0f : 0.5f * v * (1.0f + gate)) * float(up[idx]);"
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ir::{Attribute, static_shape};
+
+    fn graph(name: &str, dtype: DataType, axis: Option<i64>) -> Graph {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let [x, up, y] =
+            std::array::from_fn(|_| graph.create_value(dtype, static_shape([3, 3, 5])));
+        let ids = if matches!(name, "SwiGLU" | "GeGLU") {
+            vec![x, up]
+        } else {
+            vec![x]
+        };
+        let mut node = Node::new(
+            NodeId(0),
+            name,
+            ids.iter().copied().map(Some).collect(),
+            vec![y],
+        );
+        if let Some(axis) = axis {
+            node.attributes.insert("axis".into(), Attribute::Int(axis));
+        }
+        graph.set_inputs(ids);
+        graph.set_outputs(vec![y]);
+        graph.insert_node(node);
+        graph
+    }
+
+    #[test]
+    fn scan_covers_each_logical_prefix_in_order() {
+        for shape in [
+            &[3, 5, 1][..],
+            &[2, 3, 5],
+            &[2, 3, 5, 2, 7, 1],
+            &[1, 1, 1, 1],
+        ] {
+            let c = wire_shape(shape).unwrap()[3] as usize;
+            let slices = c.div_ceil(4);
+            let total = shape.iter().product::<usize>();
+            for (axis, &len) in shape.iter().enumerate() {
+                let inner = shape[axis + 1..].iter().product();
+                let (steps, stride, shared) = vector_scan(len, inner, c);
+                let mut seen = vec![false; total];
+                for tid in 0..total / c * slices / steps {
+                    let mut prev = [None; 4];
+                    for step in 0..steps {
+                        let idx = (tid / stride * steps + step) * stride + tid % stride;
+                        for lane in 0..4 {
+                            let ch = idx % slices * 4 + lane;
+                            if ch >= c {
+                                continue;
+                            }
+                            let i = idx / slices * c + ch;
+                            assert!(!std::mem::replace(&mut seen[i], true));
+                            let last = &mut prev[if shared { 0 } else { lane }];
+                            assert_eq!(
+                                *last,
+                                (!(i / inner).is_multiple_of(len)).then(|| i - inner)
+                            );
+                            *last = Some(i);
+                        }
+                    }
+                }
+                assert!(seen.into_iter().all(|v| v));
+            }
+        }
+    }
+
+    #[test]
+    fn validates_math29_before_claim() {
+        for (op, _) in nxrt_ir::standard_math::OPS {
+            for dt in [DataType::Float16, DataType::BFloat16, DataType::Float32] {
+                let mut g = graph(op, dt, None);
+                assert!(
+                    admits_source(&g) && admits_default_whole_partition(&g),
+                    "{op} {dt:?}"
+                );
+                g.set_opset_import("", 27);
+                assert!(!admits_source(&g));
+            }
+            assert!(!admits_source(&graph(op, DataType::Float64, None)));
+        }
+        for (op, axis) in [
+            ("LogCumSumExp", -4),
+            ("LogCumSumExp", 3),
+            ("Expm1", 0),
+            ("Log1p", 1),
+        ] {
+            assert!(!admits_source(&graph(op, DataType::Float32, Some(axis))));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the native Drift Metal backend"]
+    fn metal_math29() -> anyhow::Result<()> {
+        let input: Vec<_> = (0..45)
+            .map(|i| [1e-7_f32, -1e-7, -0.5, 0.25, 2.0][i % 5])
+            .collect();
+        for name in ["Expm1", "Log1p"] {
+            let out = run_static_metal(&graph(name, DataType::Float32, None), &[&input])?;
+            for (&x, &v) in input.iter().zip(&out) {
+                let expected = if name == "Log1p" {
+                    x.ln_1p()
+                } else {
+                    x.exp_m1()
+                };
+                assert!(
+                    (v - expected).abs() < expected.abs() * 2e-5,
+                    "{name}({x}): {v} vs {expected}"
+                );
+            }
+        }
+        let limits = [-1.0, -2.0, f32::NEG_INFINITY, f32::INFINITY, f32::NAN].repeat(9);
+        let logs = run_static_metal(&graph("Log1p", DataType::Float32, None), &[&limits])?;
+        let exps = run_static_metal(&graph("Expm1", DataType::Float32, None), &[&limits])?;
+        assert_eq!(logs[0], f32::NEG_INFINITY);
+        assert!(logs[1].is_nan() && logs[2].is_nan() && logs[4].is_nan());
+        assert_eq!(logs[3], f32::INFINITY);
+        assert_eq!(&exps[2..4], &[-1., f32::INFINITY]);
+        assert!(exps[4].is_nan());
+        let data: Vec<_> = (0..45)
+            .map(|i| ((i * 17 % 23) as f32 - 11.) * 100.)
+            .collect();
+        for (axis, stride, steps) in [(None, 15, 3), (Some(1), 5, 3), (Some(-1), 1, 5)] {
+            let out = run_static_metal(&graph("LogCumSumExp", DataType::Float32, axis), &[&data])?;
+            for (i, &v) in out.iter().enumerate() {
+                let start = i - (i / stride % steps) * stride;
+                let line = (start..=i).step_by(stride).map(|j| data[j]);
+                let m = line.clone().fold(f32::NEG_INFINITY, f32::max);
+                let expected = m + line.map(|x| (x - m).exp()).sum::<f32>().ln();
+                assert!(
+                    (v - expected).abs() < 1e-4,
+                    "{axis:?} at {i}: {v} vs {expected}"
+                );
+            }
+        }
+        let data = [
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            1.,
+            f32::INFINITY,
+            f32::NAN,
+        ]
+        .repeat(9);
+        let out = run_static_metal(
+            &graph("LogCumSumExp", DataType::Float32, Some(-1)),
+            &[&data],
+        )?;
+        for row in out.chunks_exact(5) {
+            assert_eq!(row[..4], data[..4]);
+            assert!(row[4].is_nan());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the native Drift Metal backend"]
+    fn metal_math29_half() -> anyhow::Result<()> {
+        for dt in [DataType::Float16, DataType::BFloat16] {
+            let fp16 = dt == DataType::Float16;
+            let bits = |v| {
+                if fp16 {
+                    half::f16::from_f32(v).to_bits()
+                } else {
+                    half::bf16::from_f32(v).to_bits()
+                }
+            };
+            let decode = |v| {
+                if fp16 {
+                    half::f16::from_bits(v).to_f32()
+                } else {
+                    half::bf16::from_bits(v).to_f32()
+                }
+            };
+            let data = [-0.5, -0.25, 0., 0.25, 1.].map(bits).repeat(9);
+            let up = [2., -1., 1.5, 0.5, -2.].map(bits).repeat(9);
+            for name in ["Expm1", "Log1p", "LogCumSumExp", "SwiGLU", "GeGLU", "tanh"] {
+                let mut g = graph(if name == "tanh" { "GeGLU" } else { name }, dt, None);
+                let mut inputs = vec![data.as_slice()];
+                if g.inputs().len() == 2 {
+                    inputs.push(&up);
+                }
+                if name == "SwiGLU" {
+                    g.node_mut(NodeId(0))
+                        .attributes_mut()
+                        .insert("alpha".into(), Attribute::Float(1.702));
+                }
+                if name == "tanh" {
+                    g.node_mut(NodeId(0))
+                        .attributes_mut()
+                        .insert("approximate".into(), Attribute::String(b"tanh".to_vec()));
+                }
+                let out = run_typed_metal(&g, &inputs, dt, bits(f32::NAN))?;
+                for (i, &v) in out.iter().enumerate() {
+                    let x = decode(data[i]);
+                    let y = decode(up[i]);
+                    let expected = match name {
+                        "Expm1" => x.exp_m1(),
+                        "Log1p" => x.ln_1p(),
+                        "LogCumSumExp" => x + ((i / 15 + 1) as f32).ln(),
+                        "SwiGLU" => x * y / (1. + (-1.702 * x).exp()),
+                        "tanh" => {
+                            0.5 * x * y * (1. + (0.7978846 * (x + 0.044715 * x.powi(3))).tanh())
+                        }
+                        _ => [-0.15426877, -0.10032342, 0., 0.14967659, 0.841_344_7][i % 5] * y,
+                    };
+                    let tol = if fp16 { 0.001 } else { 0.008 };
+                    assert!(
+                        (decode(v) - expected).abs() <= tol * expected.abs().max(0.1),
+                        "{dt:?} {name} at {i}: {} vs {expected}",
+                        decode(v)
+                    );
+                }
+                if name == "GeGLU" {
+                    let mut chain = Graph::new();
+                    chain.set_opset_import("", 29);
+                    let [a, gate, u, y] =
+                        std::array::from_fn(|_| chain.create_value(dt, static_shape([3, 3, 5])));
+                    let w = chain.create_value(dt, static_shape([5, 5]));
+                    chain.set_inputs(vec![a, w, u]);
+                    chain.set_outputs(vec![y]);
+                    let mut gemm = Node::new(NodeId(0), "Gemm", vec![Some(a), Some(w)], vec![gate]);
+                    gemm.attributes.insert("transB".into(), Attribute::Int(1));
+                    chain.insert_node(gemm);
+                    chain.insert_node(Node::new(
+                        NodeId(1),
+                        "GeGLU",
+                        vec![Some(gate), Some(u)],
+                        vec![y],
+                    ));
+                    let eye: Vec<_> = (0..25)
+                        .map(|i| bits(if i % 6 == 0 { 1. } else { 0. }))
+                        .collect();
+                    assert_eq!(
+                        run_typed_metal(&chain, &[&data, &eye, &up], dt, bits(f32::NAN))?,
+                        out
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}

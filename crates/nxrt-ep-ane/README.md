@@ -81,6 +81,8 @@ The in-process compiler needs full immutable weight payloads for Conv and
 constant projections. It does not obtain them through plugin shape metadata.
 
 The FP32 compiler accepts supported signatures through opset 29.
+Swish and SwiGLU support finite FP16-range alpha values. The gate folds
+alpha into scaled tanh, leaving the value input unchanged.
 Clip accepts finite immutable scalar bounds, checks their order and maps
 the interval [0, 6] to ReLU6. The one-sided DFT region reads the
 axis input at opset 20 and later. The convolutional subset also
