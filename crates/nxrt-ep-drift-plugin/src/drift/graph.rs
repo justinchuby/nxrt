@@ -11841,6 +11841,52 @@ fn emit_graph_conv_or_transpose(
     }
 }
 
+// A full tile exchanges the four width lanes of four input channels for
+// four channel vectors. Flatten the spatial axes as we write the GEMM input.
+fn patch_input_matrix(
+    builder: &mut Builder,
+    x: &Value,
+    [batch, ic, ih, iw]: [i32; 4],
+) -> Result<Value> {
+    if x.shape() != [batch, ic, ih, iw] || ic % 4 != 0 || iw % 4 != 0 {
+        let x = builder.reshape(x, [1, batch, ic, ih * iw])?;
+        return builder.transpose(&x, [0, 1, 3, 2]);
+    }
+    let target = Tensor::new([1, batch, ih * iw, ic], Scalar::F32)?;
+    let source = r#"
+MAIN_FUNCTION($0) {
+  int s = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  int z = ucl::GetGlobalId<2>();
+  int b = z / args.output.Slices();
+  int c = z % args.output.Slices();
+  if (s >= args.src.Slices() || y >= args.src.Width() || b >= args.output.Height()) return;
+  float4 r0 = args.src.Read(y, 4*c, s, b);
+  float4 r1 = args.src.Read(y, 4*c+1, s, b);
+  float4 r2 = args.src.Read(y, 4*c+2, s, b);
+  float4 r3 = args.src.Read(y, 4*c+3, s, b);
+  int offset = 4*(y*args.src.Slices()+s);
+  for (int i=0; i<4; ++i) {
+    float4 v;
+    v.x = r0[i]; v.y = r1[i]; v.z = r2[i]; v.w = r3[i];
+    args.output.Write(v, offset+i, b, c, 0);
+  }
+}
+"#;
+    // SAFETY: both vectorized axes are multiples of four. Each (s,y,z)
+    // owns four unique spatial positions in a single batch and channel slice.
+    let result = unsafe {
+        builder.shader(
+            source,
+            &[(c"src", x)],
+            &[(c"output", target)],
+            Some([(iw / 4) as u32, ih as u32, (batch * (ic / 4)) as u32]),
+            None,
+        )
+    }?;
+    Ok(result[0].clone())
+}
+
 /// Form the patch matrix as [batch, input spatial, output channel * taps].
 /// Keeping batch on the left lets every image share the same filter matrix.
 fn emit_transpose_patches(
@@ -11911,8 +11957,7 @@ fn emit_transpose_patches(
             "ConvTranspose patch matrix exceeds i32 indexing",
         ));
     }
-    let x = builder.reshape(x, [1, batch, ic, ih * iw])?;
-    let x = builder.transpose(&x, [0, 1, 3, 2])?;
+    let x = patch_input_matrix(builder, x, [batch, ic, ih, iw])?;
     let w = builder.reshape(w, [1, 1, ic, width])?;
     let patches = builder.matmul(&x, &w)?;
     let bias = rest
@@ -16310,6 +16355,43 @@ fn metal_conv1d_bias_links_into_residual_add() -> anyhow::Result<()> {
     ));
     let actual = run_static_metal(&g, &[&[1., 2., 3., 4., 5.], &[2.], &[-1.], &[3.; 5]])?;
     assert_eq!(actual, [4., 6., 8., 10., 12.]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_transpose_patch_input_preserves_channel_and_spatial_order() -> anyhow::Result<()> {
+    use nxrt_ir::static_shape;
+    // An identity filter exposes every packed lane, including batch strides.
+    for (batch, channels, height, width) in
+        [(1, 4, 3, 8), (3, 8, 5, 12), (2, 5, 3, 8), (2, 8, 3, 7)]
+    {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let shape = [batch, channels, height, width];
+        let [x, w, y] = [shape, [channels, channels, 1, 1], shape]
+            .map(|s| g.create_value(DataType::Float32, static_shape(s)));
+        g.set_inputs(vec![x, w]);
+        g.set_outputs(vec![y]);
+        g.insert_node(Node::new(
+            NodeId(0),
+            "ConvTranspose",
+            vec![Some(x), Some(w)],
+            vec![y],
+        ));
+        let input: Vec<_> = (0..shape.into_iter().product::<usize>())
+            .map(|i| i as f32 - 7.)
+            .collect();
+        let mut filter = vec![0.; channels * channels];
+        for i in 0..channels {
+            filter[i * channels + i] = 1.;
+        }
+        assert_eq!(
+            run_static_metal(&g, &[&input, &filter])?,
+            input,
+            "{shape:?}"
+        );
+    }
     Ok(())
 }
 
