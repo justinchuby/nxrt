@@ -175,39 +175,10 @@ impl Drop for DeviceValidationSubmission {
 }
 
 fn profile_ops_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("NXRT_PROFILE_OPS").is_ok_and(|value| {
-            value == "1"
-                || value.eq_ignore_ascii_case("true")
-                || value.eq_ignore_ascii_case("sync")
-                || value.eq_ignore_ascii_case("shapes")
-        })
-    })
+    nxrt_tracer::profile::probes().ops != nxrt_tracer::profile::OpTiming::Off
 }
 
-/// `NXRT_PROFILE_OPS=sync` drains the execution provider after every
-/// node, so each op's time covers its device execution rather than only its
-/// host dispatch. Use with graph capture disabled; it serializes the device.
-/// `NXRT_PROFILE_OPS=shapes` also drains and additionally keys each
-/// entry by the node's first output shape.
-fn profile_ops_sync() -> bool {
-    static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SYNC.get_or_init(|| {
-        std::env::var("NXRT_PROFILE_OPS").is_ok_and(|value| {
-            value.eq_ignore_ascii_case("sync") || value.eq_ignore_ascii_case("shapes")
-        })
-    })
-}
-
-fn profile_ops_by_shape() -> bool {
-    static SHAPES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SHAPES.get_or_init(|| {
-        std::env::var("NXRT_PROFILE_OPS").is_ok_and(|value| value.eq_ignore_ascii_case("shapes"))
-    })
-}
-
-/// Low-overhead, env-gated (`NXRT_EXEC_PHASE_PROFILE=1`) phase profiler for the
+/// Low-overhead, env-gated (`NXRT_PROFILE=phases`) phase profiler for the
 /// executor's control-flow / subgraph-dispatch machinery. When disabled every
 /// entry point is a single relaxed-atomic load and an early return, so the
 /// production decode hot path pays no measurable cost. When enabled it
@@ -261,8 +232,7 @@ mod phase_profile {
             OFF => false,
             ON => true,
             _ => {
-                let on = std::env::var("NXRT_EXEC_PHASE_PROFILE")
-                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                let on = nxrt_tracer::profile::probes().phases;
                 publish_env_derived(&STATE, on)
             }
         }
@@ -287,21 +257,15 @@ mod phase_profile {
     /// from 0.065ms to 0.063ms, median of 15 interleaved repetitions - about
     /// 3%, in line with the span.
     ///
-    /// Reading the environment directly, rather than `enabled()`, is what
-    /// separates the two: `enable_for_process()` (what `--phase-profile` calls)
-    /// no longer switches the planner on, while anyone who set
-    /// `NXRT_EXEC_PHASE_PROFILE=1` in the environment - the CLI memory report's
-    /// path to these stats - keeps getting them.
+    /// Enable the planner independently with `NXRT_ACTIVATION_MEMORY_PLAN=1`
+    /// or the programmatic opt-in. Phase timing alone never runs it.
     pub fn activation_plan_enabled() -> bool {
         match PLAN_STATE.load(Ordering::Relaxed) {
             OFF => false,
             ON => true,
             _ => {
-                let on = ["NXRT_ACTIVATION_MEMORY_PLAN", "NXRT_EXEC_PHASE_PROFILE"]
-                    .iter()
-                    .any(|key| {
-                        std::env::var(key).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                    });
+                let on = std::env::var("NXRT_ACTIVATION_MEMORY_PLAN")
+                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
                 publish_env_derived(&PLAN_STATE, on)
             }
         }
@@ -517,14 +481,9 @@ fn trace_span(name: &'static str, cat: &'static str) -> Option<SpanGuard> {
         .map(|trace| trace.span(name, cat))
 }
 
-/// Public re-export so the bench/profile harness can dump the phase table.
 /// Accumulated executor phase costs as `(phase, total_ns, calls)`, most
-/// expensive first.
-///
-/// Empty unless `NXRT_EXEC_PHASE_PROFILE` is set. Kept separate from the
-/// process-wide stage profiler because this crate cannot depend on it without
-/// pointing the native runtime at the ONNX Runtime crate; the caller that
-/// depends on both merges the two.
+/// expensive first. Enable with `NXRT_PROFILE=phases` or
+/// [`enable_exec_phase_profile_for_process`].
 pub fn exec_phase_stats() -> Vec<(&'static str, u128, u64)> {
     phase_profile::all_stats()
 }

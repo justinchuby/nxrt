@@ -12,7 +12,7 @@
 //!   fill/drain (c) — versus the essential work (weight/KV DRAM + MACs) a
 //!   megakernel must still do?
 //!
-//! Muse-Glimmer-30B decode op mix (measured, eager, `NXRT_PROFILE_OPS=1`):
+//! Muse-Glimmer-30B decode op mix (measured, eager, `NXRT_PROFILE=ops`):
 //! MatMulNBits 417, GroupQueryAttention 52, Mul 210, Add 311,
 //! SimplifiedLayerNormalization 312, Sigmoid 104, Reshape 208 — hidden H=6656.
 //! The elementwise/norm "glue" (Mul/Add/Norm/Sigmoid/Reshape) is 70% of the node

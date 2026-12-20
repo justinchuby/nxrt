@@ -761,12 +761,6 @@ fn dynamic_shared_memory_optin(
 /// request — which is what to set when bisecting a suspected reuse bug.
 pub const CUDA_RAW_POOL_BYTES_ENV: &str = "NXRT_CUDA_RAW_POOL_BYTES";
 
-/// Enable source-attributed profiling for [`CudaRuntime::alloc_raw`].
-///
-/// The disabled path performs no map lookup or locking. This is intentionally
-/// opt-in because pool hits may occur on kernel dispatch paths.
-pub const CUDA_RAW_ALLOCATION_PROFILE_ENV: &str = "NXRT_PROFILE_CUDA_RAW_ALLOCATIONS";
-
 /// Default bound on device bytes held in the `alloc_raw` pool.
 ///
 /// Sized for the transient scratch one prefill chunk holds rather than for the
@@ -779,15 +773,6 @@ fn raw_pool_limit_bytes() -> u64 {
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_RAW_POOL_BYTES)
-}
-
-fn raw_allocation_profile_enabled() -> bool {
-    std::env::var_os(CUDA_RAW_ALLOCATION_PROFILE_ENV).is_some_and(|value| {
-        matches!(
-            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1408,7 +1393,9 @@ impl CudaRuntime {
             runtime_id: NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
             interleave: crate::interleave_cache::InterleaveCache::default(),
             weights_may_be_paged: std::sync::atomic::AtomicBool::new(false),
-            raw_allocation_profile: RawAllocationProfile::new(raw_allocation_profile_enabled()),
+            raw_allocation_profile: RawAllocationProfile::new(
+                nxrt_tracer::profile::probes().cuda_alloc,
+            ),
             host_to_device_copies: AtomicU64::new(0),
             device_to_host_copies: AtomicU64::new(0),
             async_host_to_device_copies: AtomicU64::new(0),

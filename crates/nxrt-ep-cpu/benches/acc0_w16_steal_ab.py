@@ -33,7 +33,7 @@ that is a default-selection question, which is mine.
 WHY THIS IS NOT THE PROFILED INSTRUMENT
 ---------------------------------------
 Every result quoted above came from the worker-split instrument with
-`NXRT_CPU_DECODE_WORKER_PROFILE=1`, which is diagnostic-only: two clock
+`NXRT_PROFILE=workers`, which is diagnostic-only: two clock
 reads per worker per op, and it is already known to dissolve the width-16
 bimodality. It also cannot score this arm on its own terms -- under stealing
 `ops_spread` is non-zero *by design*, so `work_skew` stops being comparable

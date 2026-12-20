@@ -198,15 +198,8 @@ pub use nxrt_memory_governor::ProcessMemoryManager;
 
 /// Executor phase costs from the native runtime, as `(phase, total_ns, calls)`.
 ///
-/// The native executor keeps its own profiler — it attributes control-flow
-/// overhead (`exec_if`, `run_subgraph`, child setup) that the stage profiler
-/// folds into one bucket — and cannot report through the shared registry
-/// without depending on the ONNX Runtime crate. This engine depends on both, so
-/// it is where the two are joined.
-///
-/// Empty unless the native backend is compiled in *and* `NXRT_EXEC_PHASE_PROFILE`
-/// is set. It stays behind its own switch because the per-phase timing is
-/// deliberately fine-grained enough to perturb what it measures.
+/// Use `NXRT_PROFILE=phases` to split out control-flow costs such as
+/// `exec_if` and child setup. Activation planning is a separate opt-in.
 pub fn executor_phase_stats() -> Vec<(&'static str, u128, u64)> {
     nxrt_session::diagnostics::exec_phase_stats()
 }

@@ -227,7 +227,7 @@ Any AVX-512, VNNI, or AMX candidate **cannot be validated on this machine**. Thi
 
 3. **Should we pivot to non-kernel contributions?** The most impactful CPU int4 work might be at the graph/session level (better threading defaults, MatMulNBits session config guidance) rather than kernel-level — which is where issue #23004's real problem lay.
 
-4. **Is there value in upstreaming our benchmark harness** (`NXRT_PROFILE_MM` split timing) as a diagnostic tool for ORT's MatMulNBits path? That's not kernel code but could help the community diagnose issues like #23004.
+4. **Is there value in upstreaming our benchmark harness** (`NXRT_PROFILE=mm` split timing) as a diagnostic tool for ORT's MatMulNBits path? That's not kernel code but could help the community diagnose issues like #23004.
 
 ---
 

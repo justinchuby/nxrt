@@ -128,7 +128,7 @@ launch limits; a launch-limit check must never reject a shape the old path accep
   host copy once to prove the test fails.
 - **Both phases:** check the decode and the prefill peak against llama.cpp.
 - **Speed:** a paired A/B on an unthrottled GPU (`clocks.sm` above 1500 MHz).
-  Per-op time (`NXRT_PROFILE_OPS=1` with `NXRT_CUDA_GRAPH=0`) bounds
+  Per-op time (`NXRT_PROFILE=ops` with `NXRT_CUDA_GRAPH=0`) bounds
   the cost of the moved operator when the whole-model A/B is noisy.
 
 ## Anti-patterns

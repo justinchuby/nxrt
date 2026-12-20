@@ -32,7 +32,7 @@ struct Args {
     /// after the measured runs. Warmups are excluded: the accumulator is reset
     /// once warmup finishes, so every printed total covers exactly `--runs`
     /// native runs. This is the only way to attribute the part of a run that
-    /// the per-op profiler (`NXRT_PROFILE_OPS=1`) leaves undifferentiated,
+    /// the per-op profiler (`NXRT_PROFILE=ops`) leaves undifferentiated,
     /// because that one times node execution and nothing around it.
     ///
     /// Does not enable the activation-memory planner. That planner re-plans
@@ -1238,7 +1238,7 @@ fn main() -> Result<()> {
             );
         }
         // Turn the executor's phase accounting on programmatically rather than
-        // through `NXRT_EXEC_PHASE_PROFILE`, so the flag works on its own and
+        // through `NXRT_PROFILE=phases`, so the flag works on its own and
         // cannot be half-set by an inherited environment.
         nxrt_session::diagnostics::enable_exec_phase_profile_for_process();
     }

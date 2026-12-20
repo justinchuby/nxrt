@@ -37,7 +37,7 @@ every one of those ops*.  This is detectable long before it is visible in
 
 PROFILED RUNS ARE DIAGNOSTICS, NOT TIMINGS
 ------------------------------------------
-`NXRT_CPU_DECODE_WORKER_PROFILE` costs two clock reads per worker per op
+`NXRT_PROFILE=workers` costs two clock reads per worker per op
 (~4% at width 12 by the in-tree estimate).  Both widths here are profiled, so
 the *comparison* is fair, but no throughput number from this harness may be
 quoted against an unprofiled arm.  The harness refuses to print a tps ratio for
@@ -323,7 +323,7 @@ def run_width(args, w):
         "PROBE_SESSIONS": SESSIONS, "PROBE_TOKENS": args.tokens,
         "PROBE_REPS": args.reps,
         "NXRT_CPU_DECODE_THREADS": w,
-        "NXRT_CPU_DECODE_WORKER_PROFILE": "1",
+        "NXRT_PROFILE": "workers",
         "NXRT_CPU_DECODE_BLOCKTIME_US": args.blocktime,
     }
     r = H.sh(f"taskset -c {H.PIN} {args.binary}", env)

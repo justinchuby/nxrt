@@ -144,12 +144,18 @@ RETIRED_CPU_CONTROLS = {
 
 
 def historical_setting(name: str, path: Path, in_code: dict[str, set[str]]) -> bool:
-    if not name.startswith("ONNX_GENAI_"):
-        return False
     if not (path.parts[0] in {"archive", "research", "validation"}
             or (path.parts[0] == "benchmarks" and len(path.parts) > 2)
             or path.as_posix() == "performance/CPU_MATMUL_ASSIGNMENT.md"
             or re.search(r"\b20\d\d-\d\d-\d\d", path.as_posix())):
+        return False
+    # These spellings are part of recorded commands, not current aliases.
+    if name in {"NXRT_EXEC_PHASE_PROFILE", "ONNX_GENAI_PROFILE_OPS",
+                "ONNX_GENAI_PROFILE_CUDA_DECODE_STEPS", "ONNX_GENAI_CPU_DECODE_WORKER_PROFILE"}:
+        return "NXRT_PROFILE" in in_code
+    if name == "ONNX_GENAI_DOWN_COLS":
+        return True  # The recorded CUDA grid sweep predates automatic column selection.
+    if not name.startswith("ONNX_GENAI_"):
         return False
     return name in RETIRED_CPU_CONTROLS or "NXRT_" + name.removeprefix("ONNX_GENAI_") in in_code
 

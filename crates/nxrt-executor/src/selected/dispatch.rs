@@ -418,9 +418,11 @@ impl Executor {
         elided: Option<&HashSet<usize>>,
     ) -> Result<()> {
         let elided = elided.filter(|set| !set.is_empty());
-        if profile_ops_enabled() {
-            let sync = profile_ops_sync();
-            let by_shape = profile_ops_by_shape();
+        use nxrt_tracer::profile::OpTiming;
+        let timing = nxrt_tracer::profile::probes().ops;
+        if timing != OpTiming::Off {
+            let sync = timing >= OpTiming::Sync;
+            let by_shape = timing == OpTiming::Shapes;
             let run_start = Instant::now();
             let mut timings: HashMap<String, (Duration, usize)> = HashMap::new();
             for pi in 0..self.plan.len() {

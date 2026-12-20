@@ -158,7 +158,7 @@ GGUF MTP 将配套侧车加载到与主干相同的执行设备。它在主干�
   - 部分接受：重置 `zero_streak`，且当 `ema < 0.35` 降一级、`ema > 0.75` 升一级。
 - **确定性消融与阶段剖析**：设置 `NXRT_SPEC_DYNAMIC_K=0`（或 `false`）可固定使用
   `max_k`（剩余硬上限 `hard_cap == 0` 时返回 `0` 跳过草稿，`0 < hard_cap < max_k` 时退回
-  `1`），方便固定宽度基准对照；设置 `NXRT_PROFILE_SPEC_PHASES`（按存在性触发）可在
+  `1`），方便固定宽度基准对照；设置 `NXRT_PROFILE=spec` 可在
   Native 全量生成驱动（非流式 cursor 路径）结束时向 stderr 输出 `base / propose / verify / commit`
   阶段耗时汇总。
 

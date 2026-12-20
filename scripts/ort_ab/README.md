@@ -192,7 +192,7 @@ arms within one run, never across sessions.
 * The driver **raises** if a cell produces no result line, rather than silently
   dropping it. Under heavy host contention a cell can fail this way; re-run it
   standalone before concluding anything.
-* Under `NXRT_PROFILE_OPS=1` the GQA fusion decision inverts, so the
+* Under `NXRT_PROFILE=ops` the GQA fusion decision inverts, so the
   op-level profiler is not trustworthy for measuring scheduling changes. Use it
   to *locate* a hot op, then measure the op in isolation with these graphs.
 * `Softmax`/`RotaryEmbedding`/`Transpose`/`Concat` graphs are single-node, so
