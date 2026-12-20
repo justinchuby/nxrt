@@ -489,6 +489,34 @@ interleaved signed little-endian PCM16 at 48 kHz in stereo for this export.
 Read sample counts from the byte stream. HTTP chunk boundaries may change in
 transit.
 
+To check time to first audio and continuous playback, run the
+[streaming PCM benchmark](../../scripts/bench_streaming_pcm.py) from the
+repository root. It reads the request body from standard input. The nine
+second example above should return 432000 sample frames per channel.
+
+```sh
+python3 scripts/bench_streaming_pcm.py http://127.0.0.1:8080/v1/audio/speech --expected-frames 432000 <<'JSON'
+{"model":"ace","input":"Warm piano trio","max_output_units":225,"response_format":"pcm","stream":true}
+JSON
+```
+
+For a three-minute test of this export, use 4500 units and 8640000 expected
+frames. For other packages, obtain the duration contract from their metadata.
+If duration varies, omit the frame count or pass `--reference song.pcm` to
+compare a deterministic stream byte for byte against an existing raw file.
+Without either check a stream ending cleanly on a frame boundary can still
+be shorter than intended.
+
+The JSON report times the request through the end of the HTTP body, including
+connection setup and any reference reads. `real_time_factor` divides that time
+by audio duration. A value below one alone does not guarantee uninterrupted
+playback. `first_frame_s` measures the first complete sample across all
+channels. `playback_stall_s` estimates cumulative starvation if playback
+begins immediately at that frame. It accounts for buffered audio between
+reads and excludes sound device latency. `max_frame_gap_s` is the longest
+gap between client reads delivering complete frames, which can reflect
+transport buffering as well as generation time.
+
 The workflow manifest's `window_edges` describes the final sequence of
 counted loops. The source loop commits one row per iteration into a tensor
 with the requested total extent along axis zero. Each edge names a carried
