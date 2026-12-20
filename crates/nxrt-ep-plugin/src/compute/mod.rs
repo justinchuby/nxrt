@@ -2027,6 +2027,7 @@ unsafe extern "C" fn compute_execute(
                 };
                 let mut value = std::ptr::null();
                 let mut address = std::ptr::null();
+                crate::dispatch_probe::ort_call();
                 // SAFETY: These are the live KernelContext, compiled input
                 // slot and writable pointer slots from the current callback.
                 let status = unsafe { get_input(kernel_context, seal.input, &mut value) };
@@ -2038,6 +2039,8 @@ unsafe extern "C" fn compute_execute(
                         "Compute: the compiled sealed Host index input is absent; bind exact retained indices",
                     );
                 }
+                crate::dispatch_probe::ort_call();
+                // SAFETY: get_input returned a non-null value for this live callback.
                 let status = unsafe { get_data(value, &mut address) };
                 if !status.is_null() {
                     return status;

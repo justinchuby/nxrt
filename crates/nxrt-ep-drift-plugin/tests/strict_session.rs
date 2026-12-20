@@ -20169,6 +20169,7 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
     for (from, to) in [
         (DataType::Bool, DataType::Int64),
         (DataType::Int32, DataType::Int64),
+        (DataType::Float32, DataType::Bool),
         (DataType::Float32, DataType::Float32),
         (DataType::Float32, DataType::Float16),
         (DataType::Float32, DataType::BFloat16),
@@ -24761,6 +24762,57 @@ fn strict_session() -> anyhow::Result<()> {
     check_conv_transpose(build)?;
     check_trilu(build)?;
 
+    let mut dynamic = Graph::new();
+    dynamic.set_opset_import(String::new(), 29);
+    let n = Dim::Symbolic(dynamic.intern_symbol("bound_count"));
+    let data = dynamic.create_named_value("tokens", DataType::Int64, static_shape([2, 4]));
+    let starts = dynamic.create_named_value("starts", DataType::Int64, vec![n]);
+    let ends = dynamic.create_named_value("ends", DataType::Int64, vec![n]);
+    let result = dynamic.create_named_value("out", DataType::Int64, static_shape([1, 4]));
+    for input in [data, starts, ends] {
+        dynamic.add_input(input);
+    }
+    dynamic.add_output(result);
+    dynamic.insert_node(Node::new(
+        NodeId(0),
+        "Slice",
+        vec![Some(data), Some(starts), Some(ends)],
+        vec![result],
+    ));
+    let template = dynamic.create_named_value("template", DataType::Int64, static_shape([1, 2]));
+    let mut literal = Node::new(NodeId(1), "Constant", vec![], vec![template]);
+    literal.attributes.insert(
+        "value".into(),
+        Attribute::Tensor(TensorData::from_raw(
+            DataType::Int64,
+            vec![1, 2],
+            [3_i64, -4].map(i64::to_le_bytes).concat(),
+        )),
+    );
+    dynamic.insert_node(literal);
+    dynamic.add_output(template);
+    let mut dynamic = build(dynamic)?;
+    let tokens = Tensor::from_i64(&[2, 4], &[1, 2, 3, 4, 5, 6, 7, 8])?;
+    for (starts, ends, expected) in [
+        (vec![0], vec![1], [1, 2, 3, 4]),
+        (vec![-1, 0], vec![2, 4], [5, 6, 7, 8]),
+        (vec![1], vec![2], [5, 6, 7, 8]),
+    ] {
+        let starts = Tensor::from_i64(&[starts.len()], &starts)?;
+        let ends = Tensor::from_i64(&[ends.len()], &ends)?;
+        let out = dynamic.run(&[("tokens", &tokens), ("starts", &starts), ("ends", &ends)])?;
+        anyhow::ensure!(
+            out[1].to_vec_i64() == [3, -4],
+            "strict Constant template changed: {:?}",
+            out[1].to_vec_i64()
+        );
+        anyhow::ensure!(
+            out[0].to_vec_i64() == expected,
+            "dynamic Slice expected {expected:?}, got {:?}",
+            out[0].to_vec_i64()
+        );
+    }
+
     let mut slice = Graph::new();
     slice.set_opset_import(String::new(), 14);
     let rows = nxrt_ir::Dim::Symbolic(nxrt_ir::SymbolId(0));
@@ -25665,48 +25717,125 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_int64_mask_cast() -> anyhow::Result<()> {
-    let mut graph = Graph::new();
-    graph.set_opset_import("", 18);
     let words = [0i64, 1, -1, 1i64 << 32, i64::MIN, i64::MAX, 0];
-    let dims = static_shape([1, words.len()]);
-    let input = graph.create_named_value("input", DataType::Int64, dims.clone());
-    let mask = graph.create_named_value("mask", DataType::Bool, dims.clone());
-    // Include a compute consumer so default whole-partition placement admits the graph.
-    let casted = graph.create_named_value("casted", DataType::Float32, dims.clone());
-    let matrix = graph.create_named_value(
-        "matrix",
-        DataType::Float32,
-        static_shape([words.len(), words.len()]),
-    );
-    graph.add_input(matrix);
-    let output = graph.create_named_value("output", DataType::Float32, dims);
-    graph.add_input(input);
-    graph.add_output(output);
-    for (src, dst, to) in [
-        (input, mask, DataType::Bool),
-        (mask, casted, DataType::Float32),
+    let floats = [
+        0.0,
+        f32::from_bits(1),
+        -1.,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        -0.0,
+    ];
+    for (dtype, data) in [
+        (
+            DataType::Int64,
+            Tensor::from_i64(&[1, words.len()], &words)?,
+        ),
+        (
+            DataType::Float32,
+            Tensor::from_f32(&[1, floats.len()], &floats)?,
+        ),
     ] {
-        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(src)], vec![dst]);
-        cast.attributes
-            .insert("to".into(), Attribute::Int(to as i64));
-        graph.insert_node(cast);
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 18);
+
+        let dims = static_shape([1, words.len()]);
+        let input = graph.create_named_value("input", dtype, dims.clone());
+        let mask = graph.create_named_value("mask", DataType::Bool, dims.clone());
+        // Include a compute consumer so default whole-partition placement admits the graph.
+        let casted = graph.create_named_value("casted", DataType::Float32, dims.clone());
+        let matrix = graph.create_named_value(
+            "matrix",
+            DataType::Float32,
+            static_shape([words.len(), words.len()]),
+        );
+        graph.add_input(matrix);
+        let output = graph.create_named_value("output", DataType::Float32, dims);
+        graph.add_input(input);
+        graph.add_output(output);
+        for (src, dst, to) in [
+            (input, mask, DataType::Bool),
+            (mask, casted, DataType::Float32),
+        ] {
+            let mut cast = Node::new(NodeId(0), "Cast", vec![Some(src)], vec![dst]);
+            cast.attributes
+                .insert("to".into(), Attribute::Int(to as i64));
+            graph.insert_node(cast);
+        }
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(casted), Some(matrix)],
+            vec![output],
+        ));
+        let mut eye = vec![0f32; words.len() * words.len()];
+        for i in 0..words.len() {
+            eye[i * (words.len() + 1)] = 1.;
+        }
+        let identity = Tensor::from_f32(&[words.len(), words.len()], &eye)?;
+        let mut session = strict_test_builder()?(graph)?;
+
+        assert_eq!(
+            session.run(&[("input", &data), ("matrix", &identity)])?[0].to_vec_f32(),
+            [0., 1., 1., 1., 1., 1., 0.]
+        );
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_int64_clip_projection() -> anyhow::Result<()> {
+    let values = [
+        i64::MIN,
+        -(1i64 << 32),
+        -1,
+        0,
+        1,
+        i64::from(u32::MAX),
+        i64::MAX,
+    ];
+    let n = values.len();
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let dims = static_shape([1, n]);
+    let x = graph.create_named_value("x", DataType::Int64, dims.clone());
+    let lo = graph.create_named_value("lo", DataType::Int64, vec![]);
+    let hi = graph.create_named_value("hi", DataType::Int64, vec![]);
+    let clipped = graph.create_named_value("clipped", DataType::Int64, dims.clone());
+    let casted = graph.create_named_value("casted", DataType::Float32, dims);
+    let w = graph.create_named_value("w", DataType::Float32, static_shape([n, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 1]));
+    for v in [x, lo, hi, w] {
+        graph.add_input(v);
+    }
+    graph.add_output(clipped);
+    graph.add_output(y);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Clip",
+        vec![Some(x), Some(lo), Some(hi)],
+        vec![clipped],
+    ));
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(clipped)], vec![casted]);
+    cast.attributes
+        .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+    graph.insert_node(cast);
     graph.insert_node(Node::new(
         NodeId(0),
         "MatMul",
-        vec![Some(casted), Some(matrix)],
-        vec![output],
+        vec![Some(casted), Some(w)],
+        vec![y],
     ));
-    let mut eye = vec![0f32; words.len() * words.len()];
-    for i in 0..words.len() {
-        eye[i * (words.len() + 1)] = 1.;
-    }
-    let identity = Tensor::from_f32(&[words.len(), words.len()], &eye)?;
     let mut session = strict_test_builder()?(graph)?;
-    let data = Tensor::from_i64(&[1, words.len()], &words)?;
-    assert_eq!(
-        session.run(&[("input", &data), ("matrix", &identity)])?[0].to_vec_f32(),
-        [0., 1., 1., 1., 1., 1., 0.]
-    );
+    let x = Tensor::from_i64(&[1, n], &values)?;
+    let w = Tensor::from_f32(&[n, 1], &[1.; 7])?;
+    for (lo, hi) in [(-3, 1i64 << 31), (7, -2), (i64::MIN, i64::MAX)] {
+        let lower = Tensor::from_i64(&[], &[lo])?;
+        let upper = Tensor::from_i64(&[], &[hi])?;
+        let outputs = session.run(&[("x", &x), ("lo", &lower), ("hi", &upper), ("w", &w)])?;
+        assert_eq!(outputs[0].to_vec_i64(), values.map(|v| v.max(lo).min(hi)));
+    }
     Ok(())
 }
