@@ -219,9 +219,14 @@ pub(crate) fn emit_unit_i64_graph(
     limit: &crate::drift::builder::Value,
     target: crate::drift::builder::Tensor,
     count: i32,
+    descending: bool,
 ) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
     use crate::drift::builder::{Scalar, Tensor};
 
+    // Bitwise complement reverses signed order and maps x - i to
+    // !(!x + i). Reflect both endpoints so the carry and overflow checks
+    // also cover descending ranges, including those starting at i64::MIN.
+    let reflect = if descending { "~" } else { "" };
     let [x, y, z] = crate::region::builder::word_grid(2 * count as usize);
     let source = format!(
         r#"
@@ -231,7 +236,7 @@ MAIN_FUNCTION($0) {{
   if (gx >= {x} || gy >= {y}) return;
   int slice = (ucl::GetGlobalId<2>() * {y} + gy) * {x} + gx;
   if (slice >= args.output.Slices()) return;
-  int4 first = args.start.Read(0, 0, 0);
+  int4 first = {reflect}args.start.Read(0, 0, 0);
   uint lo = ucl::Reinterpret<int, uint>(first.x);
   uint hi = ucl::Reinterpret<int, uint>(first.y);
   int4 packed_range = ucl::Init<int4>(0);
@@ -240,12 +245,12 @@ MAIN_FUNCTION($0) {{
     if (index >= {count}) break;
     uint next_lo = lo + ucl::Convert<uint>(index);
     uint next_hi = hi + (next_lo < lo ? 1u : 0u);
-    packed_range[lane * 2] = ucl::Reinterpret<uint, int>(next_lo);
-    packed_range[lane * 2 + 1] = ucl::Reinterpret<uint, int>(next_hi);
+    packed_range[lane * 2] = {reflect}ucl::Reinterpret<uint, int>(next_lo);
+    packed_range[lane * 2 + 1] = {reflect}ucl::Reinterpret<uint, int>(next_hi);
   }}
   args.output.Write(packed_range, 0, 0, slice);
   if (slice == 0) {{
-    int4 end = args.limit.Read(0, 0, 0);
+    int4 end = {reflect}args.limit.Read(0, 0, 0);
     uint limit_lo = lo + {count}u;
     uint limit_hi = hi + (limit_lo < lo ? 1u : 0u);
     bool overflow = first.y >= 0 && ucl::Reinterpret<uint, int>(limit_hi) < 0;
