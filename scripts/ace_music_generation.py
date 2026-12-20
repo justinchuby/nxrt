@@ -208,6 +208,7 @@ def write_package(
     steps=16,
     stream_first_frames=None,
     stream_chunk_frames=None,
+    stream_prevent_clipping=False,
     cache_encoders=False,
     group_denoising=False,
 ):
@@ -322,6 +323,7 @@ def write_package(
         decoder,
         stream_first_frames,
         stream_chunk_frames=stream_chunk_frames,
+        stream_prevent_clipping=stream_prevent_clipping,
         cache_encoders=cache_encoders,
     )
 
@@ -439,6 +441,7 @@ def _publish_variants(
     stream_first_frames=None,
     *,
     stream_chunk_frames=None,
+    stream_prevent_clipping=False,
     cache_encoders=False,
 ):
     """Keep one copy of every model graph and vary only the orchestration."""
@@ -535,6 +538,8 @@ def _publish_variants(
             "audio": {**pcm, "media": {**pcm["media"], "delivery": "streaming"}},
         },
     }
+    if stream_prevent_clipping:
+        stream["outputs"]["audio"]["media"]["prevent_clipping"] = True
     audio.pipeline_windows(
         stream, out_dir, decoder, stream_first_frames, stream_chunk=stream_chunk_frames
     )

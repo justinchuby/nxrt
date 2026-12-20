@@ -3357,7 +3357,7 @@
           "$ref": "#/$defs/MediaEncoding"
         },
         "prevent_clipping": {
-          "description": "Attenuate overloaded buffered samples with one shared gain before PCM16 conversion.\nFloat PCM remains unscaled.",
+          "description": "Protect PCM16 conversion using one gain per buffered waveform or a soft limiter\nlinked across channels per streaming frame. Float PCM remains unscaled.",
           "type": "boolean"
         },
         "sample_rate_hz": {

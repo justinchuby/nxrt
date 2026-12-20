@@ -252,11 +252,20 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
             }
             if media.prevent_clipping
                 && (output.stage != crate::schema::OutputStage::PreAdapter
-                    || media.delivery != crate::schema::MediaDelivery::Buffered
-                    || media.container != crate::schema::MediaContainer::Wav
-                    || media.encoding != crate::schema::MediaEncoding::PcmS16Le)
+                    || !matches!(
+                        (media.delivery, media.container, media.encoding),
+                        (
+                            crate::schema::MediaDelivery::Buffered,
+                            crate::schema::MediaContainer::Wav,
+                            crate::schema::MediaEncoding::PcmS16Le
+                        ) | (
+                            crate::schema::MediaDelivery::Streaming,
+                            crate::schema::MediaContainer::Raw,
+                            crate::schema::MediaEncoding::PcmF32Le
+                        )
+                    ))
             {
-                errors.push(format!("workflow output '{name}' media.prevent_clipping requires buffered pre-adapter PCM16 WAV delivery. Disable it or provide the complete float waveform before encoding"));
+                errors.push(format!("workflow output '{name}' media.prevent_clipping requires pre-adapter audio with buffered WAV/pcm_s16_le or streaming raw/pcm_f32_le delivery. Disable it or supply a compatible waveform"));
             }
             if media.channels == Some(0) {
                 errors.push(format!(

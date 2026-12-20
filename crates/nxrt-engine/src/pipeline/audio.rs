@@ -148,6 +148,7 @@ pub(crate) struct StreamingPcmOutput {
     sample_rate: u32,
     channels: u16,
     format: AudioOutputFormat,
+    prevent_clipping: bool,
 }
 impl StreamingPcmOutput {
     pub(crate) fn resolve(
@@ -218,6 +219,7 @@ impl StreamingPcmOutput {
             sample_rate: rate,
             channels,
             format,
+            prevent_clipping: media.prevent_clipping,
         })
     }
 
@@ -241,14 +243,30 @@ impl StreamingPcmOutput {
             value.dtype(),
             self.channels
         );
-        let planar = value.to_vec_f32_lossy()?;
-        let bytes = encode_planar_pcm(&planar, usize::from(self.channels), self.format)
+        // Borrow aligned Host storage. Foreign tensors may be byte aligned
+        // only, in which case the model I/O reader realigns the samples.
+        let planar = value
+            .as_slice_f32()
+            .map(std::borrow::Cow::Borrowed)
+            .or_else(|_| value.to_vec_f32().map(std::borrow::Cow::Owned))
             .with_context(|| {
                 format!(
-                    "encode selected streaming audio output '{}' before Native quantum commit",
+                    "read streaming audio output '{}' as planar float32",
                     self.name
                 )
             })?;
+        let bytes = encode_planar_pcm_with_peaks(
+            &planar,
+            usize::from(self.channels),
+            self.format,
+            self.prevent_clipping,
+        )
+        .with_context(|| {
+            format!(
+                "encode selected streaming audio output '{}' before Native quantum commit",
+                self.name
+            )
+        })?;
         Ok(EncodedAudio {
             bytes,
             content_type: self.format.content_type(self.sample_rate, self.channels),
@@ -576,6 +594,28 @@ fn encode_planar_pcm(
     channels: usize,
     format: AudioOutputFormat,
 ) -> anyhow::Result<Vec<u8>> {
+    encode_planar_pcm_with_peaks(planar, channels, format, false)
+}
+
+// A shared frame gain preserves channel ratios without depending on the
+// response chunking. The curve joins the identity with unit slope and
+// approaches full scale asymptotically. Use the reciprocal form even for
+// very large finite samples.
+fn streaming_gain(peak: f32) -> f32 {
+    const HEADROOM: f32 = 0.125;
+    const KNEE: f32 = 1.0 - HEADROOM;
+    if peak <= KNEE {
+        return 1.0;
+    }
+    (1.0 - HEADROOM * HEADROOM / (peak - KNEE + HEADROOM)) / peak
+}
+
+fn encode_planar_pcm_with_peaks(
+    planar: &[f32],
+    channels: usize,
+    format: AudioOutputFormat,
+    prevent_clipping: bool,
+) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(
         channels > 0 && channels <= u16::MAX as usize,
         "PCM channel count must be between 1 and {}",
@@ -610,12 +650,20 @@ fn encode_planar_pcm(
         .context("reserve interleaved PCM output bytes")?;
     let samples = planar.len() / channels;
     for sample in 0..samples {
+        let gain = if prevent_clipping && format == AudioOutputFormat::PcmS16Le {
+            let peak = (0..channels)
+                .map(|channel| planar[channel * samples + sample].abs())
+                .fold(0.0_f32, f32::max);
+            streaming_gain(peak)
+        } else {
+            1.0
+        };
         for channel in 0..channels {
             let value = planar[channel * samples + sample];
             if format == AudioOutputFormat::PcmF32Le {
                 bytes.extend_from_slice(&value.to_le_bytes());
             } else {
-                let value = nxrt_preprocess::audio::quantize_pcm16(value);
+                let value = nxrt_preprocess::audio::quantize_pcm16(value * gain);
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
         }
@@ -917,6 +965,49 @@ mod tests {
             AudioOutputFormat::PcmS16Le.content_type(44100, 1),
             "audio/pcm;rate=44100;encoding=signed-int;bits=16"
         );
+    }
+
+    #[test]
+    fn streaming_peak_protection_is_linked_chunk_invariant_and_pcm16_only() {
+        let media = INCOMPATIBLE_MEDIA.replace("buffered", "streaming");
+        let protected = format!("{media}\n          prevent_clipping: true");
+        let workflow = workflow_with_two_outputs(&protected, &media);
+        let encode = |name, format, samples: &[f32]| {
+            let source =
+                nxrt_model_io::Value::from_slice_f32(samples, &[1, 2, (samples.len() / 2) as i64])
+                    .unwrap();
+            StreamingPcmOutput::resolve(&workflow, name, format)
+                .unwrap()
+                .encode(&source)
+                .unwrap()
+                .bytes
+        };
+        let pcm = AudioOutputFormat::PcmS16Le;
+        let float = AudioOutputFormat::PcmF32Le;
+        let input = [0.875, -1.25, 0.25, 0.625];
+        let actual = encode("alpha", pcm, &input);
+        let plain = encode("omega", pcm, &input);
+        assert_eq!(&actual[..4], &plain[..4]);
+        assert_eq!(
+            actual,
+            [
+                encode("alpha", pcm, &[0.875, 0.25]),
+                encode("alpha", pcm, &[-1.25, 0.625])
+            ]
+            .concat()
+        );
+        assert_eq!(
+            encode("alpha", float, &input),
+            encode("omega", float, &input)
+        );
+        let left = i16::from_le_bytes(actual[4..6].try_into().unwrap()) as i32;
+        let right = i16::from_le_bytes(actual[6..8].try_into().unwrap()) as i32;
+        assert!((-32767..-30000).contains(&left));
+        assert!((left + right * 2).abs() <= 1);
+        assert_eq!(streaming_gain(0.875), 1.0);
+        assert_eq!(streaming_gain(1.0), 0.9375);
+        assert!(streaming_gain(f32::MAX).is_finite());
+        assert!(encode_planar_pcm_with_peaks(&[f32::NAN], 1, pcm, true).is_err());
     }
 
     #[test]
