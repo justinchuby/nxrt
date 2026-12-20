@@ -14,8 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use nxrt_engine::{
-    Engine, EngineConfig, EngineDecodeBackend, FinishReason, GenerateOptions, GeneratePrompt,
-    GenerateRequest,
+    Engine, EngineConfig, FinishReason, GenerateOptions, GeneratePrompt, GenerateRequest,
 };
 
 fn decoder_package() -> PathBuf {
@@ -74,13 +73,13 @@ fn a_single_decoder_is_an_authored_workflow() -> anyhow::Result<()> {
 }
 
 /// Prefill and cached decode both run through the canonical loop, and a second
-/// turn on the same ORT session appends to the first turn's KV.
+/// turn on the same Native session appends to the first turn's KV.
 #[test]
 fn prefill_and_cached_decode_run_through_the_canonical_loop() -> anyhow::Result<()> {
     let mut engine = Engine::from_dir(
         &decoder_package(),
         EngineConfig {
-            decode_backend: EngineDecodeBackend::Ort,
+            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
             ..EngineConfig::default()
         },
     )?;
@@ -183,19 +182,17 @@ fn seeded_sampling_runs_through_the_canonical_loop() -> anyhow::Result<()> {
 /// so it must be refused just the same when no canonical workflow exists.
 /// Asserting only the token counts would leave batching a silent hole.
 ///
-/// Skipped with a reason on a decode path that cannot batch, rather than
-/// asserting a capability the fixture does not have.
 #[test]
 fn batched_generation_is_held_to_the_canonical_precondition() -> anyhow::Result<()> {
-    let mut engine = engine()?;
-    let capability = engine.batching_capability();
-    if !capability.supports_batching() {
-        eprintln!(
-            "skipping canonical batching case: this decode path reports no batching ({})",
-            capability.reason()
-        );
-        return Ok(());
-    }
+    let mut engine = Engine::from_dir(
+        &decoder_package(),
+        EngineConfig {
+            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
+            native_decode_batch: Some(2),
+            ..Default::default()
+        },
+    )?;
+    assert!(engine.batching_capability().allows(2));
     let results = engine.generate_batched_static(vec![greedy(4), greedy(4)])?;
     assert_eq!(results.len(), 2);
     for result in &results {

@@ -19,12 +19,8 @@
 //! `ContinuousBatchManager` row loop over a scripted decode and requires the row
 //! to end at a *non-first* declared id.
 //!
-//! It is deliberately not asserted end-to-end here. Batching needs a shared KV
-//! buffer, which needs an execution provider reporting fixed-capacity present
-//! binding — no CPU fixture in this repository can batch, and the existing
-//! `batching_capability` suite asserts precisely that absence. An end-to-end
-//! case pointed at a CPU fixture would skip, and a skipped test that reports
-//! success is worse than no test.
+//! The Native slot test below verifies that package defaults also reach
+//! both live rows when no request-level EOS override is supplied.
 
 use std::path::{Path, PathBuf};
 
@@ -211,5 +207,30 @@ fn declared_end_tokens_apply_across_a_session() -> anyhow::Result<()> {
     let result = engine.generate_in_session(session, request(32))?;
     assert_eq!(result.finish_reason, FinishReason::EosToken, "{result:?}");
     assert_eq!(result.token_ids.len(), 2, "{result:?}");
+    Ok(())
+}
+
+#[test]
+fn native_slots_stop_on_second_package_eos() -> anyhow::Result<()> {
+    let prefix = greedy_prefix(6)?;
+    let stop = prefix[2];
+    let expected = prefix.iter().position(|&id| id == stop).unwrap() + 1;
+    let unused = (0..32).find(|id| !prefix.contains(id)).unwrap();
+    let staged = package_declaring_eos(&[i64::from(unused), i64::from(stop)])?;
+    let mut engine = Engine::from_dir(
+        staged.path(),
+        EngineConfig {
+            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
+            native_decode_batch: Some(2),
+            ..Default::default()
+        },
+    )?;
+    assert!(engine.batching_capability().allows(2));
+    let results = engine.run_continuous_batch(vec![request(6), request(6)], 2)?;
+    assert_eq!(results.len(), 2);
+    for result in results {
+        assert_eq!(result.finish_reason, FinishReason::EosToken);
+        assert_eq!(result.token_ids, prefix[..expected].to_vec());
+    }
     Ok(())
 }

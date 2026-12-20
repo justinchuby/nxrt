@@ -1,12 +1,10 @@
-//! Batched static-cache generation path.
+//! Native continuous batching and fixed request groups.
 
 use crate::LogitsRow;
 
 use crate::config::{
-    EngineDecodeBackend, FinishReason, GenerateOptions, GeneratePrompt, GenerateRequest,
-    GenerateResult,
+    FinishReason, GenerateOptions, GeneratePrompt, GenerateRequest, GenerateResult,
 };
-use crate::decode::ModelDecodePath;
 use crate::decode_loop::{
     DecodeLoopState, ProbabilitySnapshot, commit_selected_token, finish_result,
     reached_context_limit,
@@ -21,8 +19,6 @@ use nxrt_metadata::decoder_workflow::{CONTINUOUS_BATCH_CONTRACT, IterationPolicy
 use nxrt_model_io::DataType;
 use nxrt_model_io::Tokenizer;
 use nxrt_model_io::Value;
-use nxrt_ort::decode::{BatchedSharedBufferDecodeSession, SharedBufferBatchOptions};
-use nxrt_ort::{BatchedStaticCacheDecodeSession, StaticCacheDecodeOptions};
 use nxrt_scheduler::{PreemptionPolicy, Priority, PriorityPolicy, Scheduler};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -169,19 +165,8 @@ impl ContinuousBatchTurn {
     }
 }
 
-/// Operator-facing description of how many sequences the engine's decode path
-/// can advance in a single shared forward pass.
-///
-/// This is sourced from the decode path itself — the resolved
-/// [`EngineDecodeBackend`](crate::EngineDecodeBackend) plus the model-I/O
-/// [`ModelDecodePath`] selection — **not** from whether an ORT decoder session
-/// happens to be present. Before this type existed, the only signal an operator
-/// had was [`Engine::continuous_batch_manager`] returning `Err`, which the
-/// server swallowed into a debug/info-level "using per-request engine path" log
-/// line. On the native backend that `Err` is structural and permanent (batch and
-/// query-seq are pinned to 1 in `native_decode/cuda.rs`), so reporting it as a
-/// first-class capability lets `--max-batch` and `/v1/resources` tell the truth
-/// instead of accepting a batch width that silently has no effect.
+/// Maximum live sequences for the loaded decoder, including both persistent
+/// device batches and interleaved Native slots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchingCapability {
     /// Maximum number of sequences that can be decoded concurrently in one
@@ -230,7 +215,7 @@ impl BatchingCapability {
     }
 }
 
-/// Synchronous continuous-batch manager for STATIC-CACHE models.
+/// Synchronous continuous-batch manager for persistent device batches and interleaved slots.
 ///
 /// Requests are submitted into a FIFO queue and admitted into a fixed number of
 /// physical decode rows. Each `step` samples one token for rows that have
@@ -1107,10 +1092,7 @@ impl<'a> ContinuousBatchManager<'a> {
     /// router owns the transfers and this returns the router's accounting: full
     /// vocabulary copies charged only to host-required rows, plus the 4-byte
     /// token ids read back for device-sampled rows. Otherwise it reports the
-    /// backend's own cost — the native host-logits seam round-trips every row
-    /// each step, and the ORT backends keep logits host-side and report `None`,
-    /// so a caller can quote the manager's honest D2H cost or tell that the
-    /// backend pays none.
+    /// measured readback cost. Host-only slots have no D2H traffic.
     pub fn logits_d2h_stats(&self) -> Option<nxrt_decode::batch::LogitsD2hStats> {
         if self.used_device_routing {
             Some(self.routed_stats)
@@ -1858,24 +1840,8 @@ impl Engine {
     /// declares `onnx-genai.continuous-batch` — through the same executor,
     /// admitting every request up front and never backfilling.
     ///
-    /// Expressing it this way is what removes the second token policy: before,
-    /// this method selected, committed and stopped with its own copy of the
-    /// per-row rules, which is exactly the kind of duplicate that drifts.
-    ///
-    /// Two deliberate consequences of sharing the route:
-    ///
-    /// * It now serves every batchable decode path, not only a fixed-capacity
-    ///   cache. The old refusal named STATIC-CACHE because this method built
-    ///   that session itself; the shared route asks
-    ///   [`Self::continuous_batch_manager`], which has served shared-buffer
-    ///   past/present packages since they became batchable. A package that used
-    ///   to be refused here now runs, and reports the same tokens a single-row
-    ///   generation would.
-    /// * A physical row is reserved per request, including a request whose
-    ///   prompt already fills the context and therefore finishes at submission
-    ///   without occupying its row. Reserving the caller's own batch width is
-    ///   the honest bound; narrowing it would mean tokenizing every prompt twice
-    ///   to find out.
+    /// Reserve one physical row per request, including prompts which
+    /// already fill the context and finish at submission.
     pub fn generate_batched_static(
         &mut self,
         requests: Vec<GenerateRequest>,
@@ -1887,114 +1853,45 @@ impl Engine {
         self.run_continuous_batch(requests, max_batch)
     }
 
-    /// Report how many sequences this engine's decode path can advance in a
-    /// single shared forward pass, and why.
-    ///
-    /// The answer is derived from the resolved decode backend, the model-I/O
-    /// [`ModelDecodePath`], and — on the native backend — the actually-bound CUDA
-    /// persistent batch extent, **not** from whether an ORT decoder session
-    /// happens to be present. On the native backend the answer stays consistent
-    /// with what [`Self::continuous_batch_manager`] will build: batch 1 pins to a
-    /// single sequence (a structural invariant of `native_decode/cuda.rs`), while
-    /// a session pinned to batch >= 2 reports that many concurrent sequences.
+    /// Report the width supported by the loaded Native session.
     pub fn batching_capability(&self) -> BatchingCapability {
-        // The native decode path advances one sequence per step *unless* it is
-        // running a CUDA persistent batch session pinned to batch >= 2 (via
-        // `ONNX_GENAI_NATIVE_DECODE_BATCH`), in which case #750 wired the
-        // continuous-batch manager onto it and it advances that many sequences per
-        // fused forward. Without such a session the batch and query-seq axes are
-        // pinned to 1 as a structural decode invariant (`native_decode/cuda.rs`),
-        // which is not a tunable — so the answer is derived from the actual bound
-        // session, not the model's KV I/O shape, and it stays consistent with what
-        // `continuous_batch_manager` will actually build.
-        if self.decode_backend == EngineDecodeBackend::Native {
-            if let Some(batch) = self
-                .native_session
-                .as_ref()
-                .map(crate::native_decode::NativeDecodeSession::native_decode_batch)
-                .filter(|&batch| batch >= 2)
-            {
-                return BatchingCapability {
-                    max_concurrent_sequences: Some(batch),
-                    reason: format!(
-                        "the native CUDA persistent decode session is pinned to batch {batch}: \
+        if let Some(batch) = self
+            .native_session
+            .as_ref()
+            .map(crate::native_decode::NativeDecodeSession::native_decode_batch)
+            .filter(|&batch| batch >= 2)
+        {
+            return BatchingCapability {
+                max_concurrent_sequences: Some(batch),
+                reason: format!(
+                    "the native CUDA persistent decode session is pinned to batch {batch}: \
                          the continuous-batch manager advances up to {batch} sequences per fused \
                          forward (ONNX_GENAI_NATIVE_DECODE_BATCH)"
-                    ),
-                };
-            }
-            if let Some(batch) = self
-                .native_session
-                .as_ref()
-                .map(crate::native_decode::NativeDecodeSession::slot_continuous_batch_limit)
-                .filter(|&batch| batch >= 2)
-            {
-                return BatchingCapability {
-                    max_concurrent_sequences: Some(batch),
-                    reason: format!(
-                        "the native decoder supports multi-slot interleaved continuous batching \
-                         with chunked prefill and decode-repay pacing for up to {batch} \
-                         concurrent sequences (--max-batch {batch})"
-                    ),
-                };
-            }
-            return BatchingCapability {
-                max_concurrent_sequences: Some(1),
-                reason: "the native decode backend advances exactly one sequence \
-                         per step: batch and query-seq are pinned to 1 as a \
-                         structural decode invariant (native_decode/cuda.rs), so \
-                         continuous batching is unavailable"
-                    .to_string(),
+                ),
             };
         }
-        match self.decode_path {
-            ModelDecodePath::StaticCache { .. } => BatchingCapability {
-                max_concurrent_sequences: None,
-                reason: "ONNX Runtime static-cache decode advances a shared batch \
-                         of sequences per step; concurrency is bounded only by \
-                         memory and the configured maximum batch size"
-                    .to_string(),
-            },
-            ModelDecodePath::PastPresent {
-                shared_buffer: true,
-                ..
-            } => BatchingCapability {
-                max_concurrent_sequences: None,
-                reason: "shared-KV-buffer past/present decode advances a shared \
-                         batch of sequences per step; concurrency is bounded only \
-                         by memory and the configured maximum batch size"
-                    .to_string(),
-            },
-            ModelDecodePath::PastPresent { .. } => BatchingCapability {
-                max_concurrent_sequences: Some(1),
-                reason: "this past/present model is not using a shared KV buffer, \
-                         so only one sequence can be decoded at a time. A shared \
-                         buffer needs three things to agree: the package must \
-                         declare `aliasing` as `permitted` or `required` \
-                         (silence means forbidden), the package must declare \
-                         `model.max_sequence_length` to size the reservation, and \
-                         the execution provider must report fixed-capacity \
-                         present binding"
-                    .to_string(),
-            },
-            ModelDecodePath::Generic => BatchingCapability {
-                max_concurrent_sequences: Some(1),
-                reason: "this generic graph-I/O decode path has no declared \
-                         batchable KV service and cannot batch"
-                    .to_string(),
-            },
+        if let Some(batch) = self
+            .native_session
+            .as_ref()
+            .map(crate::native_decode::NativeDecodeSession::slot_continuous_batch_limit)
+            .filter(|&batch| batch >= 2)
+        {
+            return BatchingCapability {
+                max_concurrent_sequences: Some(batch),
+                reason: format!(
+                    "the native decoder supports multi-slot interleaved continuous batching \
+                         with chunked prefill and decode-repay pacing for up to {batch} \
+                         concurrent sequences (--max-batch {batch})"
+                ),
+            };
+        }
+        BatchingCapability {
+            max_concurrent_sequences: Some(1),
+            reason: "the native decoder has no multiple-slot or persistent device batch configured; use a supported decoder with --max-batch >= 2".to_string(),
         }
     }
 
-    /// Create a lower-level continuous-batch manager for incremental serving.
-    ///
-    /// Takes `&mut self` because the native backend drives the manager over a
-    /// `&mut NativeDecodeSession` — every decode step mutates the persistent
-    /// device bindings — while the ORT backends only need `&self.session`; a
-    /// single `&mut self` entry point serves both without disadvantaging either
-    /// (the ORT branch takes a shared borrow of `self.session` out of the `&mut`,
-    /// the native branch a mutable borrow of `self.native_session`, disjoint from
-    /// the shared borrow of `self.tokenizer`).
+    /// Borrow the Native session exclusively for the lifetime of the batch.
     pub fn continuous_batch_manager(
         &mut self,
         max_batch: usize,
@@ -2018,162 +1915,53 @@ impl Engine {
         // the single-row path uses: the manager cannot reach the package's
         // workflow once it holds a mutable session borrow.
         let end_tokens = self.default_end_token_policy()?;
-        // Native backend (#750 stage 4): wire the manager onto the native CUDA
-        // persistent batch path. Stage 3a made the fused forward ragged (per-row
-        // `row_lens`/`position_ids`/mask window) and stage 3b built the two seams
-        // this needs — host `[B, 1, vocab]` logits via
-        // `decode_greedy_batch_ragged_logits` (the device-argmax fast path is
-        // untouched and stays the greedy default) and mid-flight
-        // `assign_batch_row`/`deactivate_batch_row` backfill that leaves peers'
-        // captured graph intact. The remaining gap was purely the trait shape:
-        // `BatchedDecodeSession::step_*` used to return an ORT `Value`, whereas
-        // the native seam returns host `Vec<Vec<f32>>`. That is now reconciled by
-        // `BatchStepLogits`, whose `HostRows` variant carries the native seam's
-        // per-row logits and is *moved* out by `take_row` — so the throughput path
-        // adds no logits copy on top of its single D2H read — while the ORT
-        // `Value` variant keeps the exact previous demux. `NativeBatchedDecodeSession`
-        // adapts the `&mut NativeDecodeSession` seams to the trait.
-        if self.decode_backend == EngineDecodeBackend::Native {
-            let metadata_max_context = self
-                .metadata
-                .model
-                .as_ref()
-                .and_then(|model| model.max_sequence_length);
-            let tiered_prefix_store = if self.tiered_prefix_reuse_permitted() {
-                self.tiered_prefix_store.clone()
-            } else {
-                None
-            };
-            let tiered_prefix_model_hint = self.tiered_prefix_model_hint.clone();
-            let use_slot_batch = self.native_session.as_ref().is_some_and(|s| {
-                s.native_decode_batch() < 2 && s.slot_continuous_batch_limit() >= 2
-            });
-            if use_slot_batch && self.native_active_session.is_some() {
-                // Preserve any active conversation's materialized boundary
-                // before multi-slot batching resets the shared decoder.
-                self.retain_active_native_owner()?;
-                self.native_active_session = None;
-            }
-            let tokenizer = self.tokenizer.as_ref().context(
-                "continuous batching requires a tokenizer, which this package does not declare",
-            )?;
-            let session = self.native_session.as_mut().context(
-                "continuous batching on the native backend requires an engine-owned native \
-                 decode session; none is loaded",
-            )?;
-            let decode: Box<dyn BatchedDecodeSession<'_> + '_> =
-                if session.native_decode_batch() >= 2 {
-                    Box::new(NativeBatchedDecodeSession::new(session, max_batch)?)
-                } else if use_slot_batch {
-                    Box::new(NativeSlotBatchedDecodeSession::new(
-                        session,
-                        max_batch,
-                        tiered_prefix_store,
-                        tiered_prefix_model_hint,
-                    )?)
-                } else {
-                    Box::new(NativeBatchedDecodeSession::new(session, max_batch)?)
-                };
-            return ContinuousBatchManager::new(
-                decode,
-                tokenizer,
-                end_tokens,
-                metadata_max_context,
-                self.metadata
-                    .model
-                    .as_ref()
-                    .and_then(|model| model.vocab_size)
-                    .map(usize::try_from)
-                    .transpose()
-                    .context("declared batch output vocabulary is not addressable")?,
-                max_batch,
-                runtime,
-                allocation_scope.clone(),
-            );
-        }
-        let session = self
-            .session
-            .as_deref()
-            .context("ORT decoder session is unavailable")?;
-        let batch_size = i64::try_from(max_batch).context("batch size exceeds i64")?;
-        let decode: Box<dyn BatchedDecodeSession<'_> + '_> = match self.decode_path {
-            ModelDecodePath::StaticCache { .. } => {
-                let io = self.metadata.decoder_io();
-                Box::new(
-                    BatchedStaticCacheDecodeSession::new(
-                        session,
-                        StaticCacheDecodeOptions { batch_size },
-                        io,
-                    )
-                    .map_err(|e| {
-                        anyhow::anyhow!("Failed to create continuous static-cache session: {e}")
-                    })?,
-                )
-            }
-            ModelDecodePath::PastPresent {
-                shared_buffer: true,
-                max_len,
-                ..
-            } => {
-                let max_len = max_len
-                    .context("shared-buffer continuous batching requires a known max_len")?;
-                let io = self.metadata.decoder_io();
-                Box::new(
-                    BatchedSharedBufferDecodeSession::new_with_io(
-                        session,
-                        SharedBufferBatchOptions {
-                            batch_size,
-                            max_len,
-                        },
-                        io,
-                    )
-                    .map_err(|e| {
-                        anyhow::anyhow!("Failed to create continuous shared-buffer session: {e}")
-                    })?,
-                )
-            }
-            // These two refusals are reported separately because they have
-            // OPPOSITE operator remedies. A past/present model reaching here has
-            // `shared_buffer: false`, which is decided jointly by the PACKAGE
-            // (`aliasing`, plus a declared `model.max_sequence_length`
-            // to size the reservation) and by the DEPLOYMENT
-            // (`supports_fixed_capacity_present_binding()`), so the same model
-            // may batch or not depending on both the package's declaration and
-            // the execution provider. A legacy model cannot batch under any
-            // launch. Collapsing them emits one sentence that tells an operator
-            // to change the model when the real fix may be the provider, and
-            // vice versa.
-            ModelDecodePath::PastPresent { .. } => {
-                anyhow::bail!(
-                    "continuous batching requires a shared KV buffer, and this \
-                     past/present model is not using one: the package must declare \
-                     `aliasing: permitted` (silence means forbidden) and a \
-                     `model.max_sequence_length`, and the execution provider must \
-                     report fixed-capacity present binding"
-                );
-            }
-            ModelDecodePath::Generic => {
-                // This string is pinned CHARACTER BY CHARACTER by the README, by
-                // check-perf-claims.test.js, and by batch_driver.rs's test. It
-                // stays on one line and byte-identical: an operator matches a
-                // quoted error against their own terminal, and reflowing it onto
-                // a continuation would break every one of those without changing
-                // a single thing a reader sees.
-                anyhow::bail!(
-                    "continuous batching requires a STATIC-CACHE or shared-buffer past/present model"
-                );
-            }
-        };
         let metadata_max_context = self
             .metadata
             .model
             .as_ref()
             .and_then(|model| model.max_sequence_length);
+        let tiered_prefix_store = if self.tiered_prefix_reuse_permitted() {
+            self.tiered_prefix_store.clone()
+        } else {
+            None
+        };
+        let tiered_prefix_model_hint = self.tiered_prefix_model_hint.clone();
+        let use_slot_batch = self
+            .native_session
+            .as_ref()
+            .is_some_and(|s| s.native_decode_batch() < 2 && s.slot_continuous_batch_limit() >= 2);
+        if use_slot_batch && !self.batching_capability().allows(max_batch) {
+            anyhow::bail!(
+                "requested width {max_batch} exceeds the Native slot limit; {}",
+                self.batching_capability().reason()
+            );
+        }
+        if use_slot_batch && self.native_active_session.is_some() {
+            // Preserve any active conversation's materialized boundary
+            // before multi-slot batching resets the shared decoder.
+            self.retain_active_native_owner()?;
+            self.native_active_session = None;
+        }
+        let tokenizer = self.tokenizer.as_ref().context(
+            "continuous batching requires a tokenizer, which this package does not declare",
+        )?;
+        let session = self.native_session.as_mut().context(
+            "continuous batching on the native backend requires an engine-owned native \
+                 decode session; none is loaded",
+        )?;
+        let decode: Box<dyn BatchedDecodeSession<'_> + '_> = if use_slot_batch {
+            Box::new(NativeSlotBatchedDecodeSession::new(
+                session,
+                max_batch,
+                tiered_prefix_store,
+                tiered_prefix_model_hint,
+            )?)
+        } else {
+            Box::new(NativeBatchedDecodeSession::new(session, max_batch)?)
+        };
         ContinuousBatchManager::new(
             decode,
-            self.tokenizer.as_ref().context(
-                "continuous batching requires a tokenizer, which this package does not declare",
-            )?,
+            tokenizer,
             end_tokens,
             metadata_max_context,
             self.metadata
@@ -2185,7 +1973,7 @@ impl Engine {
                 .context("declared batch output vocabulary is not addressable")?,
             max_batch,
             runtime,
-            allocation_scope.clone(),
+            allocation_scope,
         )
     }
 
@@ -2480,11 +2268,7 @@ fn collect_finished_events(
     Ok(())
 }
 
-/// Extract one row's logits from a [`BatchStepLogits`] produced by the batched
-/// decode trait. This is a copy on the ORT path (unchanged demux cost) and a
-/// move on the native host-logits path, so wiring the manager onto the native
-/// backend adds no logits copy beyond the single device→host read the seam
-/// already performs.
+/// Move the selected host row out of the per-step logits buffer.
 fn take_row_logits(
     logits: &mut nxrt_decode::batch::BatchStepLogits,
     row: usize,
@@ -2521,7 +2305,7 @@ fn device_sample_row(
 /// (`NativeDecodeSession::decode_greedy_batch_ragged_logits`,
 /// `assign_batch_row`/`deactivate_batch_row`, `active_batch_rows`,
 /// `batch_row_len`) to [`BatchedDecodeSession`] so a [`ContinuousBatchManager`]
-/// can drive the native backend exactly as it drives the ORT sessions.
+/// can assign, advance and retire rows without owning the session.
 ///
 /// The per-row host logits the seam already reads back are handed to the manager
 /// as [`nxrt_decode::batch::BatchStepLogits::HostRows`], which `take_row`
@@ -4222,13 +4006,7 @@ mod tests {
     /// A continuous-batch row stops on a declared end token that is not the
     /// first.
     ///
-    /// No CPU fixture can batch — a shared KV buffer needs an execution provider
-    /// that reports fixed-capacity present binding — so an end-to-end batched
-    /// test on this machine would skip, and a skipped test that reports success
-    /// is exactly the evidence this must not be. The scripted decode gives the
-    /// manager a real row loop with a known token stream, so the assertion is
-    /// about the manager's own stop policy rather than about a backend.
-    ///
+    /// Scripted logits isolate stop policy from the fixture weights.
     /// The unreachable id is declared *first*: a manager that kept only `ids[0]`
     /// would never stop and would run to the budget.
     #[test]
@@ -4974,7 +4752,6 @@ mod tests {
         let mut default_engine = Engine::from_dir(
             &fixture,
             crate::EngineConfig {
-                decode_backend: EngineDecodeBackend::Native,
                 native_device: Some(crate::NativeDecodeDevice::Cpu),
                 ..Default::default()
             },
@@ -5015,7 +4792,6 @@ mod tests {
         let mut engine = Engine::from_dir(
             &fixture,
             crate::EngineConfig {
-                decode_backend: EngineDecodeBackend::Native,
                 native_device: Some(crate::NativeDecodeDevice::Cpu),
                 native_decode_batch: Some(3),
                 ..Default::default()

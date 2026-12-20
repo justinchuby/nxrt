@@ -49,15 +49,13 @@ fn greedy(tokens: usize) -> GenerateRequest {
 fn a_continuous_batch_row_stops_on_a_non_first_declared_end_token() -> anyhow::Result<()> {
     let mut engine = Engine::from_dir(
         &fixture("tests/fixtures/tiny-llm-batched"),
-        EngineConfig::default(),
+        EngineConfig {
+            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
+            native_decode_batch: Some(2),
+            ..Default::default()
+        },
     )?;
-    if !engine.batching_capability().supports_batching() {
-        eprintln!(
-            "skipping: this decode path reports no batching ({})",
-            engine.batching_capability().reason()
-        );
-        return Ok(());
-    }
+    assert!(engine.batching_capability().allows(2));
 
     let baseline = engine.generate(greedy(4))?;
     assert_eq!(baseline.token_ids.len(), 4);
@@ -108,15 +106,13 @@ fn a_continuous_batch_row_stops_on_a_non_first_declared_end_token() -> anyhow::R
 fn rows_with_different_budgets_finish_independently() -> anyhow::Result<()> {
     let mut engine = Engine::from_dir(
         &fixture("tests/fixtures/tiny-llm-batched"),
-        EngineConfig::default(),
+        EngineConfig {
+            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
+            native_decode_batch: Some(2),
+            ..Default::default()
+        },
     )?;
-    if !engine.batching_capability().supports_batching() {
-        eprintln!(
-            "skipping: this decode path reports no batching ({})",
-            engine.batching_capability().reason()
-        );
-        return Ok(());
-    }
+    assert!(engine.batching_capability().allows(2));
     let baseline = engine.generate(greedy(5))?;
     let results = engine.run_continuous_batch(vec![greedy(2), greedy(5)], 2)?;
     assert_eq!(results[0].token_ids, baseline.token_ids[..2].to_vec());
