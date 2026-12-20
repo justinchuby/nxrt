@@ -14354,12 +14354,16 @@ fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Re
 }
 
 fn snake_graph(batch: i32) -> nxrt_ir::Graph {
+    snake_with_scales(batch, 1)
+}
+
+fn snake_with_scales(batch: i32, scale_batch: i32) -> nxrt_ir::Graph {
     use nxrt_ir::{Node, NodeId};
     let mut g = ir();
     g.set_opset_import(String::new(), 29);
     let x = value(&mut g, 0, [batch, 2, 3, 5]);
-    let a = value(&mut g, 1, [1, 1, 1, 5]);
-    let gain = value(&mut g, 2, [1, 1, 1, 5]);
+    let a = value(&mut g, 1, [scale_batch, 1, 1, 5]);
+    let gain = value(&mut g, 2, [scale_batch, 1, 1, 5]);
     for id in [x, a, gain] {
         g.add_input(id);
     }
@@ -14385,7 +14389,8 @@ fn snake_graph(batch: i32) -> nxrt_ir::Graph {
 #[cfg(target_os = "macos")]
 #[test]
 fn snake_activation_is_one_dispatch() -> anyhow::Result<()> {
-    super::assert_single_shader(&snake_graph(1))
+    super::assert_single_shader(&snake_graph(1))?;
+    super::assert_single_shader(&snake_graph(2))
 }
 
 #[test]
@@ -14427,6 +14432,51 @@ fn metal_snake_activation_preserves_tails_and_shared_sine() -> anyhow::Result<()
             if shared {
                 assert!((v[4][i] - wave).abs() < 2e-6);
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_batched_snake_feeds_convolution() -> anyhow::Result<()> {
+    use nxrt_ir::{Node, NodeId};
+    let device = metal_device()?;
+    for scales in [1, 3] {
+        let mut g = snake_with_scales(3, scales);
+        let activation = g.outputs()[0];
+        let filter = value(&mut g, 8, [1, 2, 1, 1]);
+        let output = value(&mut g, 9, [3, 1, 3, 5]);
+        g.add_input(filter);
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Conv",
+            vec![Some(activation), Some(filter)],
+            vec![output],
+        ));
+        g.set_outputs(vec![output]);
+        let exe = crate::drift::graph::compile(&device, &g)?;
+        let mut v = vec![
+            (0..90).map(|i| (i as f32 - 45.) / 16.).collect(),
+            (0..5 * scales).map(|i| 0.25 + i as f32 / 8.).collect(),
+            (0..5 * scales).map(|i| 1. - i as f32 / 20.).collect(),
+            vec![1., -0.5],
+            vec![0.; 45],
+        ];
+        host_run(&exe, &mut v, &[0, 1, 2, 3], &[4])?;
+        for i in 0..45 {
+            let batch = i / 15;
+            let j = (batch % scales as usize) * 5 + i % 5;
+            let snake = |channel: usize| {
+                let x = v[0][batch * 30 + channel * 15 + i % 15];
+                x + (x * v[1][j]).sin().powi(2) * v[2][j]
+            };
+            let want = snake(0) - 0.5 * snake(1);
+            assert!(
+                (v[4][i] - want).abs() < 2e-6,
+                "scales={scales} i={i}: {} vs {want}",
+                v[4][i]
+            );
         }
     }
     Ok(())
