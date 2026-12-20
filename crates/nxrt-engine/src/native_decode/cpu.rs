@@ -2314,7 +2314,7 @@ impl NativeDecodeSession {
             .with_context(|| format!("native decoder omitted logits output '{}'", self.logits))?;
         let result = match selection {
             NativeCpuSelection::Greedy => {
-                let _sampling_span = nxrt_decode::prof_span!("native.sampling");
+                let _sampling_span = nxrt_tracer::prof_span!("native.sampling");
                 let token = if let Some(sampler) = self.device_sampler.as_ref()
                     && let Some(token) = sampler.try_sample(&logits, None)?
                 {
@@ -2325,7 +2325,7 @@ impl NativeDecodeSession {
                 NativeCpuDecodeResult::Token(token)
             }
             NativeCpuSelection::Sampled(params) => {
-                let _sampling_span = nxrt_decode::prof_span!("native.sampling");
+                let _sampling_span = nxrt_tracer::prof_span!("native.sampling");
                 let token = if let Some(sampler) = self.device_sampler.as_ref()
                     && let Some(token) = sampler.try_sample(&logits, Some(params))?
                 {
@@ -2913,7 +2913,7 @@ impl NativeDecodeSession {
         let total_len = past_len
             .checked_add(sequence_rows)
             .context("native decode context length overflow")?;
-        let prepare_span = nxrt_decode::prof_span!("native.prepare_inputs");
+        let prepare_span = nxrt_tracer::prof_span!("native.prepare_inputs");
         let logits_rows = if last_logits
             && self
                 .step_input_name(NativeStepInputSource::LogitsIndices)
@@ -3129,7 +3129,7 @@ impl NativeDecodeSession {
                 call.split = _prefix_slot.is_some();
                 tracing::debug!(model=%peer.model, sequence_rows, past_len, split=call.split, "guarded pipeline prefill");
             }
-            let _run_span = nxrt_decode::prof_span!("native.session_run");
+            let _run_span = nxrt_tracer::prof_span!("native.session_run");
             let _active = self.prefill_load.as_deref().map(|group| {
                 group
                     .load
@@ -3220,7 +3220,7 @@ impl NativeDecodeSession {
             pipeline.observe(call);
         }
         execution.completed();
-        let fetch_span = nxrt_decode::prof_span!("native.logits_fetch");
+        let fetch_span = nxrt_tracer::prof_span!("native.logits_fetch");
         if outputs.len() != self.session.outputs().len() {
             bail!(
                 "native decoder returned {} outputs, but the graph declares {}",
@@ -3487,7 +3487,7 @@ impl NativeDecodeSession {
         )?;
         drop(fetch_span);
 
-        let _kv_span = nxrt_decode::prof_span!("native.kv_update");
+        let _kv_span = nxrt_tracer::prof_span!("native.kv_update");
         drop(bindings);
         if use_step_cache {
             self.reclaim_cpu_step_inputs(owned);
@@ -3618,7 +3618,7 @@ impl NativeDecodeSession {
             }
         }
 
-        let prepare_span = nxrt_decode::prof_span!("native.prepare_inputs");
+        let prepare_span = nxrt_tracer::prof_span!("native.prepare_inputs");
         // The KV ports bound in `cpu_kv` are device-bound (present==past), so
         // only generated/routed step inputs plus any non-bound replacement
         // states (hybrid ShortConv / bounded SWA caches) are fed as host inputs.
@@ -3690,7 +3690,7 @@ impl NativeDecodeSession {
             crate::execution_metrics::ForwardRows(1),
         );
         let run_result: anyhow::Result<_> = {
-            let _run_span = nxrt_decode::prof_span!("native.session_run");
+            let _run_span = nxrt_tracer::prof_span!("native.session_run");
             if let NativeCpuForwardPurpose::HistoricalReplay(ticket) = purpose {
                 let inputs = scoped_inputs.as_ref().context(
                     "historical in-place Native decode needs its complete borrowed Host inputs",
@@ -3762,7 +3762,7 @@ impl NativeDecodeSession {
         // all succeed so a failed step never leaves `cpu_kv` ahead of `self.past`.
         state.validate_logical_len(total_len)?;
 
-        let fetch_span = nxrt_decode::prof_span!("native.logits_fetch");
+        let fetch_span = nxrt_tracer::prof_span!("native.logits_fetch");
         if outputs.len() != self.session.outputs().len() {
             bail!(
                 "native in-place decoder returned {} outputs, but the graph declares {}",

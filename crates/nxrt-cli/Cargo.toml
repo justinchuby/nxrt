@@ -58,7 +58,7 @@ cuda-12090 = ["nxrt-engine/cuda-12090"]
 cuda-13000 = ["nxrt-engine/cuda-13000"]
 
 [dependencies]
-nxrt-decode = { workspace = true }
+nxrt-tracer = { workspace = true }
 onnx-torch-importer = { workspace = true, optional = true }
 nxrt-ir = { workspace = true, optional = true }
 nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.9", default-features = false, optional = true }

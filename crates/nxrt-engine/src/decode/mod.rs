@@ -249,7 +249,7 @@ impl DecodeBackend for DecodeSession<'static> {
         let logits = observed_provider_step(token_ids.len(), total_len, || {
             self.step(&input_ids, &attention_mask, &position_ids)
         })?;
-        let _extract = nxrt_decode::prof_span!("engine.logits_to_vec");
+        let _extract = nxrt_tracer::prof_span!("engine.logits_to_vec");
         extract_logits_value_sequence(&logits).map(LogitsBatch::from_host_rows)
     }
 
@@ -258,7 +258,7 @@ impl DecodeBackend for DecodeSession<'static> {
         token_ids: &[TokenId],
         past_len: usize,
     ) -> anyhow::Result<Option<u32>> {
-        let prepare_span = nxrt_decode::prof_span!("engine.ort_prepare_inputs");
+        let prepare_span = nxrt_tracer::prof_span!("engine.ort_prepare_inputs");
         let total_len = past_len + token_ids.len();
         let input_ids = token_ids
             .iter()

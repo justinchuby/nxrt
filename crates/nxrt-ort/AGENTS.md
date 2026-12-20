@@ -12,9 +12,9 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Batch protocols, proposal port defaults or draft state. Adapt reference sessions to the shared execution traits.
 - Proposal head graph recognition. Use Mobius port contracts for reference runs.
 - Package selection or discovery. Ingress clients use `onnx-model-package` directly.
-- Stage timing and trace storage. Use the shared `nxrt-decode` registry so reference and Native instrumentation have identical semantics.
+- Stage timing and trace storage. Use the shared `nxrt-tracer` registry so reference and Native instrumentation have identical semantics.
 - New GenAI product logic that duplicates `nxrt-engine` (sampling, speculative policies, memory governance should converge in shared crates rather than forking here).
 - Native nxrt execution or graph optimization logic.
 
 ## Dependency boundary
-- GenAI backend adapter; depends on `nxrt-ort-sys`, `nxrt-decode`, `nxrt-mobius`, `nxrt-metadata`, `nxrt-model-io`, and memory APIs. Must not depend on `nxrt-engine`.
+- GenAI backend adapter; depends on `nxrt-ort-sys`, `nxrt-tracer`, `nxrt-decode`, `nxrt-mobius`, `nxrt-metadata`, `nxrt-model-io`, and memory APIs. Must not depend on `nxrt-engine`.

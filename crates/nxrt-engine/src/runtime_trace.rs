@@ -1,24 +1,6 @@
-//! One timeline for the engine and everything an execution provider does inside it.
-//!
-//! The engine records its own spans (`loop.step`, `native.session_run`, …)
-//! through [`nxrt_decode::profile`], while the native runtime and its
-//! execution providers record theirs — per-operator spans, and the per-kernel
-//! device/bytes/flops annotations the EPs attach — through
-//! [`nxrt_tracer`]. Those are two sinks, and the Perfetto export only
-//! ever read the first, so a native run showed `native.session_run` as one
-//! opaque block with nothing inside it.
-//!
-//! This installs a collector on the second sink and hands its events to the
-//! first, so both land on one timeline.
-//!
-//! # Why a collector rather than a call into the profiler
-//!
-//! Every execution provider is becoming a plugin, so the set of things that
-//! record spans is open-ended and none of them can be expected to depend on the
-//! engine's profiler. [`nxrt_tracer`] is the foundational crate they all
-//! already share: an EP annotates through it, and whatever the host installed
-//! collects the result. Bridging at that seam means a new plugin needs no
-//! bridging code of its own — it is already on the timeline.
+//! Combine stage timings and per-operator events on the tracer's shared clock.
+//! Runtime sessions keep a separate context so worker verbosity and operator
+//! capture can change independently of the process-wide stage profiler.
 
 use std::sync::{Arc, OnceLock};
 
@@ -66,7 +48,7 @@ pub fn context() -> Option<TraceContext> {
             // operator spans in it — and an interactive session is exactly
             // where someone decides they want a timeline only after seeing
             // something odd. A disabled context costs one relaxed atomic load.
-            context.set_enabled(nxrt_decode::profile::tracing_enabled());
+            context.set_enabled(nxrt_tracer::profile::tracing_enabled());
             // Publish it as the ambient context so provider worker threads —
             // which have neither an active span nor a handle to pass one
             // through — can open spans on their own lanes.
@@ -85,6 +67,16 @@ pub fn collected_events() -> Vec<nxrt_tracer::TraceEvent> {
         .get()
         .map(|collector| collector.events())
         .unwrap_or_default()
+}
+
+/// Export stage and operator events once for both CLI and server clients.
+pub fn trace_document() -> serde_json::Value {
+    nxrt_tracer::profile::trace_document_with(COLLECTOR.get().map(Arc::as_ref))
+}
+
+/// Count the same events as the timeline export without serializing them.
+pub fn trace_event_count() -> usize {
+    nxrt_tracer::profile::trace_event_count() + COLLECTOR.get().map_or(0, |events| events.len())
 }
 
 /// Start or stop recording, and choose how much detail to record.

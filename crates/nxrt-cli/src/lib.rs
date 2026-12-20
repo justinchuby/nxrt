@@ -236,7 +236,7 @@ impl ProfileArgs {
 
     /// Turn on the engine's stage profiler and timeline tracer.
     ///
-    /// Both are read once from the environment by the runtime config, so this
+    /// The tracer reads both from the environment on first use, so this
     /// must run before any engine call. It is called from `run` before the
     /// command dispatches, while the process is still single-threaded.
     fn install(&self) {
@@ -267,7 +267,7 @@ impl ProfileArgs {
     /// startup. The timeline does not: a session can pick a destination later
     /// with `/profile trace`, and having asked for one *is* the request.
     fn emit_when(&self, show_text: bool, profile: &mut RunProfile) -> anyhow::Result<()> {
-        let trace = nxrt_decode::profile::trace_destination();
+        let trace = nxrt_tracer::profile::trace_destination();
         if !self.requested() && !show_text && trace.is_none() {
             return Ok(());
         }

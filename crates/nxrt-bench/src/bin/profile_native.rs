@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use nxrt_bench::{fixture_path, synthetic_decoder};
-use nxrt_decode::profile;
 use nxrt_engine::execution_metrics::{
     CudaOffloadSnapshot, cuda_offload_stats, cuda_pinned_hot_set, cuda_weight_paging_key_trace,
     reset_cuda_offload_stats,
@@ -25,6 +24,7 @@ use nxrt_model_io::Tokenizer;
 use nxrt_model_io::Value;
 use nxrt_ort::available_execution_providers;
 use nxrt_session::InferenceSession;
+use nxrt_tracer::profile;
 
 /// Honor `ONNX_GENAI_VRAM_LIMIT` in the profiler, mirroring the server CLI.
 ///
@@ -541,7 +541,7 @@ fn native_session_generate(
             // Matches `decode_loop::select_and_commit_step`'s `loop.sampling`
             // span: the token-selection step, timed apart from the forward
             // pass that produced the logits it selects from.
-            let _span = nxrt_decode::prof_span!("loop.sampling");
+            let _span = nxrt_tracer::prof_span!("loop.sampling");
             argmax_lowest_index(&logits)
         };
         token_ids.push(token)?;
@@ -552,7 +552,7 @@ fn native_session_generate(
         logits = {
             // Matches `decode_loop::forward_step`'s `loop.next_logits` span:
             // the forward pass that computes the next step's logits.
-            let _span = nxrt_decode::prof_span!("loop.next_logits");
+            let _span = nxrt_tracer::prof_span!("loop.next_logits");
             session
                 .decode(&[token], past)?
                 .pop()

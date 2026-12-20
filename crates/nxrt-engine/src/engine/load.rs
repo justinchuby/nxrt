@@ -868,7 +868,7 @@ impl Engine {
             }
         };
         let decode_backend = {
-            let _span = nxrt_decode::prof_span!("engine.resolve_decode_backend");
+            let _span = nxrt_tracer::prof_span!("engine.resolve_decode_backend");
             if prepared.is_imported() {
                 EngineDecodeBackend::Native
             } else {
@@ -1082,12 +1082,12 @@ impl Engine {
         )?;
 
         let environment = Arc::new({
-            let _span = nxrt_decode::prof_span!("engine.ort_environment");
+            let _span = nxrt_tracer::prof_span!("engine.ort_environment");
             Environment::new("nxrt-engine")
                 .map_err(|e| anyhow::anyhow!("Failed to create ORT environment: {e}"))?
         });
         let session = Arc::new({
-            let _span = nxrt_decode::prof_span!("engine.ort_session_load");
+            let _span = nxrt_tracer::prof_span!("engine.ort_session_load");
             augment_backend_error(
                 Session::new(
                     &environment,
@@ -1112,7 +1112,7 @@ impl Engine {
         } = resolve_metadata_and_decode_path(metadata, shared_kv, session.graph_capture())?;
 
         let tokenizer = {
-            let _span = nxrt_decode::prof_span!("engine.tokenizer_load");
+            let _span = nxrt_tracer::prof_span!("engine.tokenizer_load");
             model_directory
                 .tokenizer_asset
                 .load()
@@ -1195,7 +1195,7 @@ impl Engine {
             load_eagle3_model(&speculative_mode, &session, &environment, &session_options)?;
 
         let connector = {
-            let _span = nxrt_decode::prof_span!("engine.connector_bridge");
+            let _span = nxrt_tracer::prof_span!("engine.connector_bridge");
             build_connector_bridge(&config.kv_connector, &model_directory, kv_model.as_ref())?
         };
 
@@ -1367,7 +1367,7 @@ impl Engine {
             load_fim_config_from_model_dir(&model_directory.root, &metadata, &tokenizer)?
         };
         let kv_model = {
-            let _span = nxrt_decode::prof_span!("engine.native_kv_model_info");
+            let _span = nxrt_tracer::prof_span!("engine.native_kv_model_info");
             let decoder_abi = metadata.decoder_io();
             let kv_inputs = decoder_abi
                 .and_then(|io| io.kv_inputs.clone())
@@ -1713,7 +1713,7 @@ impl Engine {
             governor_kv_config.page_size_bytes,
         );
         let governor = Arc::new({
-            let _span = nxrt_decode::prof_span!("engine.resource_governor");
+            let _span = nxrt_tracer::prof_span!("engine.resource_governor");
             EngineResourceGovernor::new_with_shared_cpu_derived_weights(
                 config.limits.clone(),
                 config.allow_runtime_override,
@@ -1783,10 +1783,10 @@ impl Engine {
         let native_kv_pages = BOOKKEEPING_POOL_PAGES;
         populate_scheduler_bytes_per_token(&mut scheduler_config, governor_kv_config)?;
         let connector = {
-            let _span = nxrt_decode::prof_span!("engine.connector_bridge");
+            let _span = nxrt_tracer::prof_span!("engine.connector_bridge");
             build_connector_bridge(&config.kv_connector, &model_directory, kv_model.as_ref())?
         };
-        let startup_trace = nxrt_decode::profile::tracing_enabled()
+        let startup_trace = nxrt_tracer::profile::tracing_enabled()
             .then(crate::runtime_trace::context)
             .flatten();
         let resolved_native_proposer =
@@ -1834,7 +1834,7 @@ impl Engine {
             .windowed_cuda_image_max_peak_kv_bytes
             .is_some();
         let (native_session, prefill_session, pipeline) = {
-            let _span = nxrt_decode::prof_span!("engine.native_session_load");
+            let _span = nxrt_tracer::prof_span!("engine.native_session_load");
             let decoder_source = shared_decoder_source.unwrap_or_else(|| prepared.native_source());
             let options = crate::native_decode::NativeDecodeLoadOptions {
                 onnx_load_limits: &config.onnx_load_limits,
@@ -2714,7 +2714,7 @@ struct MetadataResolution {
 pub(super) fn load_inference_metadata(
     model_directory: &ModelDirectory,
 ) -> anyhow::Result<InferenceMetadata> {
-    let _span = nxrt_decode::prof_span!("engine.metadata_load");
+    let _span = nxrt_tracer::prof_span!("engine.metadata_load");
     if let Some(metadata_path) = &model_directory.metadata_path {
         return nxrt_metadata::load_metadata(metadata_path)
             .map_err(|e| anyhow::anyhow!("Failed to load metadata: {e}"));
@@ -2822,7 +2822,7 @@ fn resolve_metadata_and_decode_path(
     let sliding_window = crate::decode::sliding_window_from_metadata(&metadata)?;
     let sink_tokens = crate::decode::sink_tokens_from_metadata(&metadata);
     let decode_path = {
-        let _span = nxrt_decode::prof_span!("engine.detect_decode_path");
+        let _span = nxrt_tracer::prof_span!("engine.detect_decode_path");
         detect_model_decode_path(
             metadata.decoder_io(),
             sliding_window,
@@ -2928,7 +2928,7 @@ fn build_governor_and_scheduler(
         _ => governor_kv_config(kv_model, config)?,
     };
     let governor = Arc::new({
-        let _span = nxrt_decode::prof_span!("engine.resource_governor");
+        let _span = nxrt_tracer::prof_span!("engine.resource_governor");
         EngineResourceGovernor::new_with_authority(
             config.limits.clone(),
             config.allow_runtime_override,
@@ -3663,7 +3663,7 @@ fn allocate_kv_cache(
             kv_model.tensor_config.dtype,
             &kv_model.layer_configs,
         );
-        let mut span = nxrt_decode::prof_span!("engine.kv_cache_alloc");
+        let mut span = nxrt_tracer::prof_span!("engine.kv_cache_alloc");
         span.set_arg("page_size", kv_model.tensor_config.page_size as u64);
         span.set_arg("num_gpu_pages", num_pages as u64);
         span.set_arg("kv_budget_bytes", budget.kv_bytes);
@@ -3691,7 +3691,7 @@ fn allocate_kv_cache(
             )
         })
     } else {
-        let mut span = nxrt_decode::prof_span!("engine.kv_cache_alloc");
+        let mut span = nxrt_tracer::prof_span!("engine.kv_cache_alloc");
         span.set_arg("page_size", config.page_size as u64);
         span.set_arg("num_gpu_pages", BOOKKEEPING_POOL_PAGES as u64);
         Ok(PagedKvCache::new(config.page_size, BOOKKEEPING_POOL_PAGES))

@@ -943,7 +943,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             Option<&dyn WorkflowNodeHost>,
         ) -> anyhow::Result<()>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
-        let _pass_span = nxrt_decode::profile::Span::new("workflow.pass");
+        let _pass_span = nxrt_tracer::profile::Span::new("workflow.pass");
         {
             let mut component_turn = None;
             let result =
