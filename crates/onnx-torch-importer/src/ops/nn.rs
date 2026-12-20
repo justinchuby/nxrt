@@ -699,8 +699,14 @@ fn expand_n(vals: &[i64], n: usize, default: i64) -> Vec<i64> {
     }
 }
 
+enum AttentionMask {
+    Input,
+    Causal,
+    UpperLeft,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn can_use_native_attention(
+fn native_attention_mask(
     ctx: &LoweringCtx<'_, '_>,
     q: ValueId,
     k: ValueId,
@@ -711,22 +717,22 @@ fn can_use_native_attention(
     is_causal: bool,
     enable_gqa: bool,
     need_logsumexp: bool,
-) -> bool {
+) -> Option<AttentionMask> {
     // Route zero, negative, and non-finite `scale` away from native `Attention` (the native CPU
     // kernel treats `scale == 0` as "use default scale" and uses `sqrt(scale)`).
     if need_logsumexp || dropout_p != 0.0 || scale.is_some_and(|s| !(s > 0.0 && s.is_finite())) {
-        return false;
+        return None;
     }
     let (Some(qs), Some(ks), Some(vs)) = (
         ctx.builder.known_shape(q),
         ctx.builder.known_shape(k),
         ctx.builder.known_shape(v),
     ) else {
-        return false;
+        return None;
     };
     let rank = qs.len();
     if !matches!(rank, 3 | 4) || ks.len() != rank || vs.len() != rank {
-        return false;
+        return None;
     }
     let seq = rank - 2;
     // Torch SDPA uses an upper-left causal triangle. ONNX Attention
@@ -735,46 +741,54 @@ fn can_use_native_attention(
         || ks[0] != vs[0]
         || ks[seq] != vs[seq]
         || qs[seq + 1] != ks[seq + 1]
-        || (is_causal && qs[seq] != ks[seq])
+        || (is_causal && attn_mask.is_some() && qs[seq] != ks[seq])
     {
-        return false;
+        return None;
     }
+    let mask = if !is_causal {
+        AttentionMask::Input
+    } else if qs[seq] == ks[seq] {
+        AttentionMask::Causal
+    } else {
+        AttentionMask::UpperLeft
+    };
     if rank == 3 {
         // Each leading slice is an independent single-head attention.
         // A per-slice mask would align with the ONNX head axis instead.
-        return !enable_gqa
-            && attn_mask.is_none_or(|m| ctx.builder.rank(m).is_some_and(|r| r <= 2));
+        return (!enable_gqa
+            && attn_mask.is_none_or(|m| ctx.builder.rank(m).is_some_and(|r| r <= 2)))
+        .then_some(mask);
     }
     // Head geometry: K and V must have identical head counts; Q heads must match (MHA) or be a
     // positive multiple of KV heads (GQA/MQA when enable_gqa=true).
     if ks[1] != vs[1] {
-        return false;
+        return None;
     }
     match (qs[1].as_static(), ks[1].as_static()) {
         (Some(qh), Some(kvh)) => {
             if kvh == 0 || qh == 0 {
-                return false;
+                return None;
             }
             if enable_gqa {
                 if qh < kvh || qh % kvh != 0 {
-                    return false;
+                    return None;
                 }
             } else if qh != kvh {
-                return false;
+                return None;
             }
         }
         _ => {
             if !enable_gqa && qs[1] != ks[1] {
-                return false;
+                return None;
             }
         }
     }
     if let Some(mask) = attn_mask
         && ctx.builder.rank(mask).is_some_and(|r| r > 4)
     {
-        return false;
+        return None;
     }
-    true
+    Some(mask)
 }
 
 fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
@@ -846,7 +860,7 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
 
     // Emit native Attention for independent 3D slices and 4D MHA/GQA/MQA
     // (without repeating K/V for GQA).
-    if can_use_native_attention(
+    if let Some(mask) = native_attention_mask(
         ctx,
         q,
         k,
@@ -858,7 +872,19 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
         enable_gqa,
         need_logsumexp,
     ) {
-        let mut attrs = vec![("is_causal", Attribute::Int(i64::from(is_causal)))];
+        let attn_mask = if matches!(mask, AttentionMask::UpperLeft) {
+            let rows = ctx.builder.shape(q, Some(-2), Some(-1));
+            let cols = ctx.builder.shape(k, Some(-2), Some(-1));
+            let shape = ctx.builder.concat(&[rows, cols], 0);
+            let ones = ctx.builder.constant_of_shape(shape, 1.0, DataType::Bool)?;
+            Some(ctx.builder.trilu(ones, None, false))
+        } else {
+            attn_mask
+        };
+        let mut attrs = vec![(
+            "is_causal",
+            Attribute::Int(i64::from(matches!(mask, AttentionMask::Causal))),
+        )];
         if ctx.builder.rank(q) == Some(3) {
             attrs.extend([
                 ("q_num_heads", Attribute::Int(1)),

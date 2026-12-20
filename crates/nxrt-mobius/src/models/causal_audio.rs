@@ -150,18 +150,10 @@ impl CausalAudio {
             }
             x = op.unary("Swish", &x)?;
         }
-        let shape = op.shape(&x)?;
-        let length = op.onnx(
-            "Gather",
-            &[(&shape).into(), Input::Ints(&[3])],
-            &[("axis", Attribute::Int(0))],
-        )?;
-        let prefix = op.onnx(
-            "Concat",
-            &[Input::Ints(&[1, -1]), (&length).into()],
-            &[("axis", Attribute::Int(0))],
-        )?;
-        x = op.reshape(&x, &prefix)?;
+        // The source projection validates channels * frequency. Only the
+        // time extent varies between streamed chunks.
+        let features = self.downsample_output.input_width() as i64;
+        x = op.reshape_to(&x, &[1, features, -1])?;
         x = op.transpose(&x, &[0, 2, 1])?;
         x = self.downsample_output.forward(&mut op, x)?;
         let (encoded, present, layer_groups) = layers.forward(&mut op, x, &positions)?;

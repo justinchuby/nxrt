@@ -1309,6 +1309,20 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                 .rank(x)
                 .ok_or_else(|| ctx.err("aten.unflatten requires known input rank"))?;
             let d = ctx.normalize_axis(dim, rank)?;
+            // Reshape copies the leading extents, including zeros, without
+            // materializing the shape. A literal zero in sizes instead needs
+            // allowzero=1, and trailing axes would no longer line up.
+            if d as usize + 1 == rank
+                && !sizes.is_empty()
+                && sizes
+                    .iter()
+                    .all(|v| matches!(v, ShapeElement::Static(n) if *n > 0))
+            {
+                let mut target = vec![ShapeElement::Static(0); d as usize];
+                target.extend(sizes);
+                let shape = ctx.builder.build_shape_tensor(&target);
+                return Ok(vec![ctx.builder.reshape(x, shape, false)]);
+            }
             let mut parts = Vec::new();
             if d > 0 {
                 parts.push(ctx.builder.shape(x, Some(0), Some(d)));

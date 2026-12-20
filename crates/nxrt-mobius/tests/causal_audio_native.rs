@@ -146,6 +146,16 @@ fn run(path: &std::path::Path, packed: bool) {
         options(),
     )
     .unwrap();
+    let graph = &built.artifact.graph;
+    assert!(graph.nodes().values().any(|node| {
+        node.op_type == "Reshape"
+            && node.inputs()[0]
+                .and_then(|id| graph.value(id).producer())
+                .is_some_and(|producer| graph.node(producer).op_type == "Swish")
+            && node.inputs()[1]
+                .and_then(|id| graph.initializer(id))
+                .is_some()
+    }));
     let frame_count = 35;
     let mel: Vec<_> = (0..built.mel_bins * frame_count)
         .map(|n| (n as f32 * 0.39).sin() * 0.7)

@@ -22,54 +22,6 @@ use nxrt_ir::{Attribute, DataType};
 use nxrt_metadata::{SequenceInputKind, StatePortRole};
 use std::collections::BTreeSet;
 
-/// Build an additive 2D attention mask `[T_q, T_kv]` for a KV-shared Gemma 4
-/// layer attending to an earlier layer's already-updated `[B, H_kv, T_kv, D]`
-/// `present_k` / `present_v` cache. Query row `i` sits at key position
-/// `T_kv - T_q + i + shift`; `shift` is the [`OutputRowBlock::shift`] of a
-/// pruned row block and zero otherwise.
-fn shared_kv_causal_mask(
-    op: &mut OpBuilder<'_>,
-    q_4d: &Value,
-    k_4d: &Value,
-    window: Option<usize>,
-    shift: Option<&Value>,
-) -> Result<Value> {
-    let q_shape = op.shape(q_4d)?;
-    let k_shape = op.shape(k_4d)?;
-    let t_q = op.onnx("Gather", &[(&q_shape).into(), Input::I64(2)], &[])?;
-    let t_kv = op.onnx("Gather", &[(&k_shape).into(), Input::I64(2)], &[])?;
-    let mut past_len = op.sub(&t_kv, &t_q)?;
-    if let Some(shift) = shift {
-        past_len = op.add(&past_len, shift)?;
-    }
-    let q_idx = op.onnx("Range", &[Input::I64(0), (&t_q).into(), Input::I64(1)], &[])?;
-    let q_pos = op.add(&q_idx, &past_len)?;
-    let k_pos = op.onnx(
-        "Range",
-        &[Input::I64(0), (&t_kv).into(), Input::I64(1)],
-        &[],
-    )?;
-    let q_col = op.onnx("Unsqueeze", &[(&q_pos).into(), Input::Ints(&[1])], &[])?;
-    let k_row = op.onnx("Unsqueeze", &[(&k_pos).into(), Input::Ints(&[0])], &[])?;
-    // Visible iff k_pos <= q_pos (i.e. NOT (k_pos > q_pos))
-    let future = op.onnx("Greater", &[(&k_row).into(), (&q_col).into()], &[])?;
-    let mut visible = op.unary("Not", &future)?;
-    if let Some(w) = window {
-        let diff = op.sub(&q_col, &k_row)?;
-        let within = op.onnx("Less", &[(&diff).into(), Input::I64(w as i64)], &[])?;
-        visible = op.onnx("And", &[(&visible).into(), (&within).into()], &[])?;
-    }
-    op.onnx(
-        "Where",
-        &[
-            (&visible).into(),
-            Input::F32(0.0),
-            Input::F32(f32::NEG_INFINITY),
-        ],
-        &[],
-    )
-}
-
 /// The contiguous query rows that layers after the last KV-producing layer
 /// still compute once `logits_indices` selects the output rows: those layers
 /// feed no cache, so only rows that reach the vocabulary projection matter.
@@ -503,65 +455,51 @@ impl Gemma4 {
                                 let q_4d = op.transpose(&q_4d, &[0, 2, 1, 3])?;
                                 let k_4d = src.key.clone();
                                 let v_4d = src.value.clone();
-                                let ctx_4d = if let Some(valid_len) = valid_len_1d.as_ref() {
-                                    // A negative shifted length means every block row
-                                    // already has an empty causal window.
-                                    let valid_len = match &row_shift {
-                                        Some(shift) => {
-                                            let shifted = op.add(valid_len, shift)?;
-                                            op.onnx(
-                                                "Max",
-                                                &[(&shifted).into(), Input::I64(0)],
-                                                &[],
-                                            )?
-                                        }
-                                        None => valid_len.clone(),
-                                    };
-                                    let mut attrs = vec![
-                                        ("is_causal", Attribute::Int(1)),
-                                        ("scale", Attribute::Float(1.0)),
-                                    ];
-                                    if let Some(window) = &a.window {
-                                        attrs.push((
-                                            "left_window_size",
-                                            Attribute::Int(window.left_extent()),
-                                        ));
-                                    }
-                                    op.onnx(
-                                        "Attention",
-                                        &[
-                                            (&q_4d).into(),
-                                            (&k_4d).into(),
-                                            (&v_4d).into(),
-                                            Input::Missing,
-                                            Input::Missing,
-                                            Input::Missing,
-                                            (&valid_len).into(),
-                                        ],
-                                        &attrs,
-                                    )?
-                                } else {
-                                    let mask = shared_kv_causal_mask(
-                                        op,
-                                        &q_4d,
-                                        &k_4d,
-                                        a.window.as_ref().map(SlidingWindowMask::width),
-                                        row_shift.as_ref(),
-                                    )?;
-                                    op.onnx(
-                                        "Attention",
-                                        &[
-                                            (&q_4d).into(),
-                                            (&k_4d).into(),
-                                            (&v_4d).into(),
-                                            (&mask).into(),
-                                        ],
-                                        &[
-                                            ("is_causal", Attribute::Int(0)),
-                                            ("scale", Attribute::Float(1.0)),
-                                        ],
-                                    )?
+                                // The external KV cache is batch one. Shape returns its
+                                // actual retained length as an int64 vector, including
+                                // when a local cache is shorter than the global history.
+                                let valid_len = match &valid_len_1d {
+                                    Some(length) => length.clone(),
+                                    None => op.onnx("Shape", &[(&k_4d).into()], &[
+                                        ("start", Attribute::Int(2)), ("end", Attribute::Int(3))
+                                    ])?,
                                 };
+                                // A negative shifted length means every block row
+                                // already has an empty causal window.
+                                let valid_len = match &row_shift {
+                                    Some(shift) => {
+                                        let shifted = op.add(&valid_len, shift)?;
+                                        op.onnx(
+                                            "Max",
+                                            &[(&shifted).into(), Input::I64(0)],
+                                            &[],
+                                        )?
+                                    }
+                                    None => valid_len,
+                                };
+                                let mut attrs = vec![
+                                    ("is_causal", Attribute::Int(1)),
+                                    ("scale", Attribute::Float(1.0)),
+                                ];
+                                if let Some(window) = &a.window {
+                                    attrs.push((
+                                        "left_window_size",
+                                        Attribute::Int(window.left_extent()),
+                                    ));
+                                }
+                                let ctx_4d = op.onnx(
+                                    "Attention",
+                                    &[
+                                        (&q_4d).into(),
+                                        (&k_4d).into(),
+                                        (&v_4d).into(),
+                                        Input::Missing,
+                                        Input::Missing,
+                                        Input::Missing,
+                                        (&valid_len).into(),
+                                    ],
+                                    &attrs,
+                                )?;
                                 let ctx_bthd = op.transpose(&ctx_4d, &[0, 2, 1, 3])?;
                                 let context = op.reshape_to(&ctx_bthd, &[0, 0, -1])?;
                                 let out = op.with_scope("o_proj", |op| a.out.forward(op, context))?;
