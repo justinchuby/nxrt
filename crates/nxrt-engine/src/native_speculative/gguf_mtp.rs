@@ -90,7 +90,7 @@ impl GgufMtpRunner {
             max_nodes: onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: policy.graph_bytes.get(),
         };
-        let product = crate::engine::gguf_sources::build_mtp_sidecar(
+        let (product, hidden_width) = crate::engine::gguf_sources::build_mtp_sidecar(
             &group,
             target_sources,
             options,
@@ -98,20 +98,6 @@ impl GgufMtpRunner {
             matches!(&device, crate::NativeDecodeDevice::Plugin { .. }),
         )
         .with_context(|| format!("build MTP sidecar graph from '{}'", path.display()))?;
-
-        // Infer `hidden_width` (`streams * hidden`, 8192 for Qwen4-35B-A3B)
-        // directly from the graph's `hidden_states` input shape `[1, S, W]`.
-        let hidden_width = product
-            .graph
-            .inputs()
-            .iter()
-            .find_map(|&vid| {
-                let v = product.graph.value(vid);
-                (v.name.as_deref() == Some("hidden_states"))
-                    .then(|| v.shape().get(2).and_then(|d| d.as_static()))
-                    .flatten()
-            })
-            .context("MTP sidecar graph missing static hidden_states width")?;
 
         let keyed_files = group.keyed_files();
         let ordered_sources = group

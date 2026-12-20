@@ -474,3 +474,158 @@ impl Eagle3Facts {
         by_name.into_values().collect()
     }
 }
+
+/// The caller only opens the trunk group if a decoder weight is shared.
+pub fn needs_trunk(index: &GgufIndex<'_>) -> bool {
+    !index.tensors.contains_key("token_embd.weight") || !index.tensors.contains_key("output.weight")
+}
+
+fn tap_slots(required: &[usize], exported: &[usize]) -> Result<[usize; 3]> {
+    if required.len() != 3 {
+        return Err(invalid("target_layers", "expected three layers"));
+    }
+    let mut slots = [0; 3];
+    for (slot, layer) in slots.iter_mut().zip(required) {
+        *slot = exported.iter().position(|l| l == layer).ok_or_else(|| {
+            invalid(
+                "target_layers",
+                format!("required layer {layer} missing from exported taps {exported:?}"),
+            )
+        })?;
+    }
+    Ok(slots)
+}
+
+/// Validate byte size before allocation and never truncate a target token ID.
+fn decode_table(dtype: DataType, data: &[u8], draft: usize, target: usize) -> Result<Vec<u32>> {
+    let width = match dtype {
+        DataType::Int32 => 4,
+        DataType::Int64 => 8,
+        _ => return Err(invalid("d2t", format!("unsupported dtype {dtype:?}"))),
+    };
+    if draft == 0 || draft.checked_mul(width) != Some(data.len()) {
+        return Err(invalid(
+            "d2t",
+            "table length does not match draft vocabulary",
+        ));
+    }
+    data.chunks_exact(width)
+        .enumerate()
+        .map(|(idx, chunk)| {
+            let raw = if width == 4 {
+                i64::from(i32::from_le_bytes(
+                    chunk.try_into().expect("four-byte chunk"),
+                ))
+            } else {
+                i64::from_le_bytes(chunk.try_into().expect("eight-byte chunk"))
+            };
+            u32::try_from(raw)
+                .ok()
+                .filter(|&v| (v as usize) < target)
+                .ok_or_else(|| {
+                    invalid(
+                        "d2t",
+                        format!("entry {idx} = {raw} outside target vocabulary {target}"),
+                    )
+                })
+        })
+        .collect()
+}
+
+impl Eagle3Metadata {
+    /// Map the encoder concatenation order to the trunk's union layout.
+    pub fn trunk_slots(&self, exported: &[usize]) -> Result<[usize; 3]> {
+        tap_slots(&self.target_layers, exported)
+    }
+
+    /// Resolve optional draft-to-target IDs from the admitted sidecar.
+    pub fn draft_to_target(
+        &self,
+        group: &nxrt_loader::AdmittedGgufGroup<'_>,
+    ) -> Result<Option<Vec<u32>>> {
+        if !self.has_d2t {
+            return Ok(None);
+        }
+        let view = group.tensor_view("d2t").map_err(|e| invalid("d2t", e))?;
+        decode_table(
+            view.dtype,
+            view.data,
+            self.draft_vocab_size,
+            self.target_vocab_size,
+        )
+        .map(Some)
+    }
+}
+
+impl crate::models::eagle3::BuiltEagle3Models {
+    /// Resolve decoder aliases in the same shard order as the admitted sources.
+    pub fn decoder_files(
+        &self,
+        eagle_group: &nxrt_loader::AdmittedGgufGroup<'_>,
+        trunk_group: Option<&nxrt_loader::AdmittedGgufGroup<'_>>,
+    ) -> Vec<nxrt_loader::KeyedWeightFile> {
+        let dec_binding_names: BTreeSet<&str> = self
+            .decoder_bindings
+            .iter()
+            .map(|b| b.name.as_str())
+            .collect();
+        let mut dec_keyed = Vec::new();
+        for (pos, mut kf) in eagle_group.keyed_files().into_iter().enumerate() {
+            let member_ordinal = eagle_group.index().source_order[pos];
+            for (name, &ord) in &eagle_group.index().tensor_sources {
+                if ord == member_ordinal && dec_binding_names.contains(name.as_str()) {
+                    kf = kf.rename(name.clone(), name.clone());
+                }
+            }
+            dec_keyed.push(kf);
+        }
+        if let Some(tg) = trunk_group {
+            let tied_ord = if self.metadata.shared_tied_output_head {
+                tg.index().tensor_sources.get("token_embd.weight").copied()
+            } else {
+                None
+            };
+            for (pos, mut kf) in tg.keyed_files().into_iter().enumerate() {
+                let member_ordinal = tg.index().source_order[pos];
+                if tied_ord == Some(member_ordinal) {
+                    kf = kf.rename("token_embd.weight", "trunk.tied_output.weight");
+                }
+                dec_keyed.push(kf);
+            }
+        }
+
+        dec_keyed
+    }
+}
+
+#[cfg(test)]
+mod companion_tests {
+    use super::*;
+    #[test]
+    fn tap_order_and_missing_layer() {
+        assert_eq!(tap_slots(&[7, 2, 4], &[2, 4, 6, 7]).unwrap(), [3, 0, 1]);
+        assert!(tap_slots(&[7, 2, 4], &[2, 4, 6]).is_err());
+        assert!(tap_slots(&[2], &[2]).is_err());
+    }
+    #[test]
+    fn map_both_integer_widths_and_reject_bad_entries() {
+        let data = [3i32, 0, 1]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decode_table(DataType::Int32, &data, 3, 4).unwrap(),
+            [3, 0, 1]
+        );
+        assert_eq!(
+            decode_table(DataType::Int64, &1i64.to_le_bytes(), 1, 2).unwrap(),
+            [1]
+        );
+        for bad in [-1i64, 4, i64::MAX] {
+            assert!(decode_table(DataType::Int64, &bad.to_le_bytes(), 1, 4).is_err());
+        }
+        assert!(decode_table(DataType::Int32, &data, usize::MAX, 4).is_err());
+        assert!(decode_table(DataType::Int32, &data[..11], 3, 4).is_err());
+        assert!(decode_table(DataType::Float32, &data, 3, 4).is_err());
+    }
+}

@@ -2423,7 +2423,7 @@ impl Engine {
                 .import()
                 .map(|imp| imp.exported_tap_layers.clone())
                 .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| super::prepared_import::QWEN4_DFLASH2_DEFAULT_TAPS.to_vec())
+                .unwrap_or_else(|| nxrt_mobius::gguf::speculative::DEFAULT_TAPS.to_vec())
         } else {
             Vec::new()
         };

@@ -797,10 +797,6 @@ impl PreparedModel {
     }
 }
 
-/// Standard DFlash2 / EAGLE-3 target tap layers exported on 40-layer Qwen4Exp
-/// hybrid trunks under the Union Tap Plan.
-pub(crate) const QWEN4_DFLASH2_DEFAULT_TAPS: &[usize] = &[20, 24, 28, 32, 36];
-
 struct AdmittedConfig {
     selection: std::path::PathBuf,
     source: nxrt_loader::AdmittedWeightSource,
@@ -1377,10 +1373,7 @@ impl PreparedImport {
                 || config.draft_model.is_some()
                 || config.speculative_pool.needs_verify_traces()
                 || std::env::var_os("ONNX_GENAI_EXPORT_VERIFY_TRACES").is_some());
-        // Union tap plan: collect any tap layers declared by startup DFlash2 /
-        // EAGLE-3 sidecars alongside the default Qwen4 DFlash2 taps
-        // `[20, 24, 28, 32, 36]` so switching or hot-attaching requires zero
-        // trunk reload.
+        use nxrt_mobius::gguf::speculative;
         let mut union_taps: Vec<usize> = Vec::new();
         if valid_tokens.is_some()
             && let Some(trunk_layers) = module.hybrid_trunk_layers()
@@ -1393,9 +1386,7 @@ impl PreparedImport {
                         | crate::SpeculativeMode::GgufEagle3 { .. }
                 );
             if want_taps {
-                if trunk_layers > 36 {
-                    union_taps.extend_from_slice(QWEN4_DFLASH2_DEFAULT_TAPS);
-                }
+                union_taps = speculative::default_taps(trunk_layers);
                 for sidecar_path in [
                     config.speculative_pool.dflash_sidecar.as_deref(),
                     config.speculative_pool.eagle3_sidecar.as_deref(),
@@ -1411,39 +1402,7 @@ impl PreparedImport {
                         let mut buf = Vec::new();
                         let _ = file.take(cap as u64).read_to_end(&mut buf);
                         if let Ok(hdr) = nxrt_loader::gguf_index(&buf, file_len) {
-                            for key in [
-                                "dflash.target_layers",
-                                "eagle3.target_layers",
-                                "eagle3.extract_layers",
-                            ] {
-                                if let Some(nxrt_loader::GgufMetadataValue::Array(arr)) =
-                                    hdr.metadata.get(key)
-                                {
-                                    for item in arr.iter().flatten() {
-                                        let idx = match item {
-                                            nxrt_loader::GgufMetadataValue::Uint32(v) => {
-                                                Some(v as usize)
-                                            }
-                                            nxrt_loader::GgufMetadataValue::Uint64(v) => {
-                                                usize::try_from(v).ok()
-                                            }
-                                            nxrt_loader::GgufMetadataValue::Int32(v) if v >= 0 => {
-                                                Some(v as usize)
-                                            }
-                                            nxrt_loader::GgufMetadataValue::Int64(v) if v >= 0 => {
-                                                usize::try_from(v).ok()
-                                            }
-                                            _ => None,
-                                        };
-                                        if let Some(layer) = idx
-                                            && layer < trunk_layers
-                                            && !union_taps.contains(&layer)
-                                        {
-                                            union_taps.push(layer);
-                                        }
-                                    }
-                                }
-                            }
+                            speculative::extend_taps(&mut union_taps, trunk_layers, &hdr);
                         }
                     }
                 }
