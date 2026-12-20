@@ -36,6 +36,7 @@ use super::{
 mod append;
 mod flat_swiglu;
 mod snake;
+mod transfer;
 
 static L2_NORMALIZATION_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     compile_pattern(
@@ -14696,7 +14697,11 @@ impl Kernel for GraphKernel {
                 }
             };
             let (data, padding) = buffer.host_bytes()?.split_at_mut(bytes.len());
-            data.copy_from_slice(bytes);
+            if self.constants[*slot] && self.weight_inputs[*slot] {
+                transfer::stage_weight(data, bytes);
+            } else {
+                data.copy_from_slice(bytes);
+            }
             padding.fill(0);
             constant_resident[port] = self.constants[*slot] && !compact_inputs.contains_key(&port);
         }
