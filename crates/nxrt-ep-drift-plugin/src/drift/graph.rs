@@ -36,6 +36,7 @@ use super::{
 mod append;
 mod flat_swiglu;
 mod half_projection;
+mod math29;
 mod snake;
 mod transfer;
 
@@ -706,6 +707,9 @@ fn admits_source_node<'g>(
         // with an unbound extent needs the per-node runtime scalar sizing path.
         return false;
     }
+    if math29::parse(graph, effective, version).is_some() {
+        return true;
+    }
     if matches!(effective.op_type.as_str(), "SwiGLU" | "GeGLU") {
         return nxrt_ir::standard_math::gated(effective, version).is_some()
             && effective
@@ -917,6 +921,7 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
             || crate::scatter::is_tensor_scatter(effective, version)
             || crate::causal_conv::matches(effective, version)
             || crate::linear_attention::matches(effective, version)
+            || math29::parse(graph, effective, version).is_some()
             || nxrt_ir::standard_math::gated(effective, version).is_some()
             || half_projection::Projection::parse(graph, effective).is_some()
             || direct_gemm(graph, effective)
@@ -10542,6 +10547,9 @@ fn emit(
             node.is_default_domain() && node.overload.is_empty() && !node.has_runtime_artifact()
         })
         .ok_or_else(|| unsupported(node, "requires a standard ONNX operator"))?;
+    if let Some(op) = math29::parse(graph, node, version) {
+        return math29::emit(graph, builder, node, inputs, output, op);
+    }
     if let Some(target) = crate::cast::cast_target(node, version)
         && let ([input], [Some(source)]) = (inputs, node.inputs())
     {
@@ -16268,6 +16276,29 @@ fn whole_graph_requires_matching_outer_product_axes() {
 
 #[cfg(test)]
 fn run_static_metal(g: &Graph, data: &[&[f32]]) -> anyhow::Result<Vec<f32>> {
+    run_typed_metal(g, data, DataType::Float32, f32::NAN)
+}
+
+#[cfg(test)]
+fn run_typed_metal<T: Copy + 'static>(
+    g: &Graph,
+    data: &[&[T]],
+    dtype: DataType,
+    sentinel: T,
+) -> anyhow::Result<Vec<T>> {
+    assert!(
+        g.inputs()
+            .iter()
+            .chain(g.outputs())
+            .all(|&id| g.value(id).dtype() == dtype)
+    );
+    use std::any::TypeId;
+    let storage = match dtype {
+        DataType::Float32 => TypeId::of::<f32>(),
+        DataType::Float16 | DataType::BFloat16 => TypeId::of::<u16>(),
+        _ => panic!("unsupported Metal test dtype {dtype:?}"),
+    };
+    assert_eq!(TypeId::of::<T>(), storage);
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};
     use nxrt_ir::{DeviceId, compute_contiguous_strides};
     assert!(admits_source(g));
@@ -16289,7 +16320,7 @@ fn run_static_metal(g: &Graph, data: &[&[f32]]) -> anyhow::Result<Vec<f32>> {
             assert_eq!(values.len(), dims.iter().product::<usize>());
             TensorView::new(
                 DevicePtr(values.as_ptr().cast()),
-                DataType::Float32,
+                dtype,
                 dims,
                 strides,
                 DeviceId::cpu(),
@@ -16297,12 +16328,12 @@ fn run_static_metal(g: &Graph, data: &[&[f32]]) -> anyhow::Result<Vec<f32>> {
         })
         .collect::<Vec<_>>();
     let (dims, strides) = layout(&g.outputs()[0]);
-    let mut result = vec![f32::NAN; dims.iter().product()];
+    let mut result = vec![sentinel; dims.iter().product()];
     kernel.execute(
         &feeds,
         &mut [TensorMut::new(
             DevicePtrMut(result.as_mut_ptr().cast()),
-            DataType::Float32,
+            dtype,
             &dims,
             &strides,
             DeviceId::cpu(),

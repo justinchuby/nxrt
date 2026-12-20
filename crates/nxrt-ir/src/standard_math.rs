@@ -50,6 +50,25 @@ pub fn gated(node: &Node, version: u64) -> Option<Math> {
     Math::from_node(node).ok()
 }
 
+/// Exact single-input signatures. Axes are validated against the input rank.
+pub fn unary(node: &Node, version: u64) -> Option<Math> {
+    if version < 29
+        || !node.is_default_domain()
+        || !node.overload.is_empty()
+        || node.has_runtime_artifact()
+        || !matches!(node.inputs(), [Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
+    {
+        return None;
+    }
+    match node.op_type.as_str() {
+        "Expm1" | "Log1p" if node.attributes.is_empty() => (),
+        "LogCumSumExp" if node.attributes.keys().all(|k| k == "axis") => (),
+        _ => return None,
+    }
+    Math::from_node(node).ok()
+}
+
 /// Only unit-alpha SwiGLU can use an unscaled SiLU projection kernel.
 pub fn is_unit_swiglu(graph: &crate::Graph, node: &Node) -> bool {
     node.op_type == "SwiGLU"

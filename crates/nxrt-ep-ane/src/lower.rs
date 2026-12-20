@@ -484,14 +484,13 @@ pub(super) fn op(
     match (n.op_type.as_str(), args) {
         ("SwiGLU" | "GeGLU", [x, up]) if x.shape() == up.shape() => {
             use nxrt_ir::standard_math::{Math, gated};
-            let mode = match gated(n, version) {
-                Some(Math::SwiGlu { alpha: 1.0 }) => Activation::Silu,
-                Some(Math::GeGlu { tanh: true }) => Activation::GeluTanh,
-                Some(Math::GeGlu { tanh: false }) => Activation::Gelu,
+            let activated = match gated(n, version) {
+                Some(Math::SwiGlu { .. }) => transformer::swish(b, x, parameter("alpha", 1.)?),
+                Some(Math::GeGlu { tanh: true }) => Activation::GeluTanh.apply(b, x),
+                Some(Math::GeGlu { tanh: false }) => Activation::Gelu.apply(b, x),
                 _ => return Err(unsupported()),
             };
-            mode.apply(b, x)
-                .and_then(|gate| b.multiplication(&gate, up))
+            activated.and_then(|gate| b.multiplication(&gate, up))
         }
         ("Gelu", [x]) if version >= 20 && only(&["approximate"]) => {
             let mode = match n.attr("approximate").map(|a| a.as_str()) {
@@ -601,12 +600,8 @@ pub(super) fn op(
         ("Mul", [x, y]) if only(&[]) => b.multiplication(x, y),
         ("Relu", [x]) if only(&[]) => b.relu(x),
         ("Sigmoid", [x]) if only(&[]) => b.sigmoid(x),
-        ("Swish", [x])
-            if version >= 24
-                && only(&["alpha"])
-                && n.attr("alpha").is_none_or(|a| a.as_float() == Some(1.0)) =>
-        {
-            Activation::Silu.apply(b, x)
+        ("Swish", [x]) if version >= 24 && only(&["alpha"]) => {
+            transformer::swish(b, x, parameter("alpha", 1.)?)
         }
         ("Softmax", [x]) if only(&["axis"]) => b.soft_max(x, axis()?),
         ("Transpose", [x]) if only(&["perm"]) => {
@@ -906,6 +901,9 @@ mod tests {
             assert!(op(&b, &n, since - 1, &[x, up], true).is_err());
             assert!(op(&b, &n, 29, &[x, narrow], true).is_err());
             n.attributes.insert("alpha".into(), Attribute::Float(2.0));
+            assert_eq!(op(&b, &n, 29, &[x, up], true).is_ok(), kind == "SwiGLU");
+            n.attributes
+                .insert("alpha".into(), Attribute::Float(f32::INFINITY));
             assert!(op(&b, &n, 29, &[x, up], true).is_err());
         }
     }
@@ -923,7 +921,13 @@ mod tests {
         let up = (0..8192)
             .map(|i| (i % 13) as f32 / 8. - 0.5)
             .collect::<Vec<_>>();
-        for kind in ["SwiGLU", "GeGLU"] {
+        for (kind, alpha) in [
+            ("SwiGLU", 1.0),
+            ("SwiGLU", 1.702),
+            ("SwiGLU", 0.0),
+            ("SwiGLU", -1.0),
+            ("GeGLU", 1.0),
+        ] {
             let mut g = Graph::new();
             g.set_opset_import("", 29);
             let [a, b, y] =
@@ -931,6 +935,9 @@ mod tests {
             g.set_inputs(vec![a, b]);
             g.set_outputs(vec![y]);
             let mut n = Node::new(NodeId(0), kind, vec![Some(a), Some(b)], vec![y]);
+            if kind == "SwiGLU" && alpha != 1.0 {
+                n.attributes.insert("alpha".into(), Attribute::Float(alpha));
+            }
             if kind == "GeGLU" {
                 n.attributes
                     .insert("approximate".into(), Attribute::String(b"tanh".to_vec()));
@@ -959,7 +966,7 @@ mod tests {
             kernel.execute(&inputs, &mut [output]).unwrap();
             for (i, &x) in gate.iter().enumerate() {
                 let act = if kind == "SwiGLU" {
-                    x / (1. + (-x).exp())
+                    x / (1. + (-alpha * x).exp())
                 } else {
                     0.5 * x * (1. + (0.7978846 * (x + 0.044715 * x * x * x)).tanh())
                 };
@@ -973,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn fp16_sigmoid_and_unit_swish_lower_at_opset_29() {
+    fn fp16_sigmoid_and_scaled_swish_lower_at_opset_29() {
         let b = Builder::new();
         let x = b.placeholder([1, 16], Float16).unwrap();
         for kind in ["Sigmoid", "Swish"] {
@@ -990,6 +997,8 @@ mod tests {
             if kind == "Swish" {
                 assert!(op(&b, &n, 23, &[x], true).is_err());
                 n.attributes.insert("alpha".into(), Attribute::Float(2.0));
+                assert_eq!(op(&b, &n, 29, &[x], true).unwrap().shape(), x.shape());
+                n.attributes.insert("alpha".into(), Attribute::Float(1e20));
                 assert!(op(&b, &n, 29, &[x], true).is_err());
             }
         }
