@@ -99,6 +99,10 @@ ordered operands, types and packed extent before claim and again before
 compilation. This is packed operator support for authored graphs, not bare
 GGUF support or a change to external ORT admission.
 
+Configured Native CUDA accepts Bool and supported floating-point masks on
+standard ONNX `Attention`; Q, K, and V still need matching floating types.
+External ORT admission is unchanged.
+
 ### Runtime discovery for the AMD GPU plugin
 
 On Linux, build `nxrt-ep-amdgpu` and install

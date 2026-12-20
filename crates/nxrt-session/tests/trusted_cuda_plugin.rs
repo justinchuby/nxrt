@@ -74,6 +74,192 @@ fn cuda_plugin_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn configured_cuda_standard_attention_preserves_mask_semantics()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::GovernedDeviceMemory;
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+
+    const SHAPE: [usize; 4] = [1, 1, 2, 2];
+    let graph = |mask: Option<DataType>, value_dtype| {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let q = graph.create_named_value("q", DataType::Float32, static_shape(SHAPE));
+        let k = graph.create_named_value("k", DataType::Float32, static_shape(SHAPE));
+        let v = graph.create_named_value("v", value_dtype, static_shape(SHAPE));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape(SHAPE));
+        graph.add_input(q);
+        graph.add_input(v);
+        graph.add_output(y);
+        graph.set_initializer(
+            k,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                SHAPE.to_vec(),
+                [1_f32, 0., 0., 1.]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            ))),
+        );
+        let mut inputs = vec![Some(q), Some(k), Some(v)];
+        if let Some(dtype) = mask {
+            let mask = graph.create_named_value("mask", dtype, static_shape(SHAPE));
+            graph.add_input(mask);
+            inputs.push(Some(mask));
+        }
+        graph.insert_node(Node::new(NodeId(0), "Attention", inputs, vec![y]));
+        graph
+    };
+    let library = cuda_plugin_path()?;
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let configured = |mask, value_dtype, budget| -> SessionResult {
+        let memory = GovernedDeviceMemory::new(
+            0,
+            Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                DeviceKey::device(0),
+                budget,
+                0,
+                0,
+            ))),
+        )?;
+        // SAFETY: the runner supplies the CUDA plugin built from this checkout.
+        let spec = unsafe {
+            nxrt_session::plugin_interop::cuda::configured_device_spec(
+                library.clone(),
+                memory,
+                PluginDeviceGeometry::Static,
+            )
+        }?;
+        let plugin = Arc::new(PluginExecutionProvider::new(spec, cpu.clone())?);
+        Ok(InferenceSession::builder()
+            .model_graph(graph(mask, value_dtype), Default::default())
+            .execution_provider(plugin)
+            .cpu_fallback_provider(cpu.clone())
+            .option("optimization", "none")
+            .build()?)
+    };
+    let q = Tensor::from_f32(&SHAPE, &[0.; 4])?;
+    let v = Tensor::from_f32(&SHAPE, &[2., 4., 10., 14.])?;
+    for dtype in [
+        None,
+        Some(DataType::Bool),
+        Some(DataType::Float32),
+        Some(DataType::Float16),
+        Some(DataType::BFloat16),
+    ] {
+        let mut device = configured(dtype, DataType::Float32, 64 << 20).map_err(|error| {
+            format!("configured CUDA Attention failed to compile mask {dtype:?}: {error:#}")
+        })?;
+        assert!(device.execution_provider_fallback_report().is_none());
+        assert_eq!(device.graph().num_nodes(), 1);
+        let artifact = device
+            .graph()
+            .nodes()
+            .values()
+            .next()
+            .unwrap()
+            .runtime_artifact::<PluginPartitionArtifact>()
+            .expect("configured CUDA must compile Attention on the selected device");
+        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+        assert_eq!(artifact.shape_graph().num_nodes(), 1);
+        assert_eq!(
+            artifact.shape_graph().inputs().len(),
+            2 + usize::from(dtype.is_some()),
+            "K must stay Compile-owned, not become a runtime input"
+        );
+        let mut host = InferenceSession::builder()
+            .model_graph(graph(dtype, DataType::Float32), Default::default())
+            .execution_provider(cpu.clone())
+            .option("optimization", "none")
+            .build()?;
+        for (keep, expected) in [
+            ([true, false, false, true], [2., 4., 10., 14.]),
+            ([false, true, true, false], [10., 14., 2., 4.]),
+        ] {
+            let mut inputs = vec![("q", &q), ("v", &v)];
+            let mask;
+            let expected = if let Some(dtype) = dtype {
+                let raw = match dtype {
+                    DataType::Bool => keep.into_iter().map(u8::from).collect::<Vec<_>>(),
+                    DataType::Float32 => keep
+                        .into_iter()
+                        .flat_map(|keep| if keep { 0_f32 } else { f32::NEG_INFINITY }.to_le_bytes())
+                        .collect(),
+                    DataType::Float16 | DataType::BFloat16 => {
+                        let infinity: u16 = if dtype == DataType::Float16 {
+                            0xfc00
+                        } else {
+                            0xff80
+                        };
+                        keep.into_iter()
+                            .flat_map(|keep| if keep { 0 } else { infinity }.to_le_bytes())
+                            .collect()
+                    }
+                    _ => unreachable!(),
+                };
+                mask = Tensor::from_raw(dtype, SHAPE.to_vec(), &raw)?;
+                inputs.push(("mask", &mask));
+                expected
+            } else {
+                // Equal QK scores give the exact average when no mask is supplied.
+                [6., 9., 6., 9.]
+            };
+            let actual = device.run(&inputs)?;
+            let control = host.run(&inputs)?;
+            assert_eq!(actual[0].to_vec_f32(), expected, "mask={dtype:?}");
+            assert_eq!(
+                actual[0].to_vec_f32(),
+                control[0].to_vec_f32(),
+                "mask={dtype:?}"
+            );
+        }
+        if dtype == Some(DataType::Bool) {
+            let integers = Tensor::from_i64(&SHAPE, &[1, 0, 0, 1])?;
+            let error = device
+                .run(&[("q", &q), ("v", &v), ("mask", &integers)])
+                .expect_err("the compiled Bool port must reject an Int64 binding");
+            let reason = format!("{error:#}");
+            assert!(
+                reason.contains("mask") && reason.contains("Bool"),
+                "{reason}"
+            );
+        }
+    }
+
+    let Err(unfunded) = configured(Some(DataType::Bool), DataType::Float32, 0) else {
+        panic!("an unfunded K initializer must fail at Compile, before Run");
+    };
+    assert!(
+        format!("{unfunded:#}").contains("governed initializer"),
+        "{unfunded:#}"
+    );
+    for (mask, value_dtype) in [
+        (DataType::Int64, DataType::Float32),
+        (DataType::Undefined, DataType::Float32),
+        (DataType::Bool, DataType::Float16),
+    ] {
+        let Err(error) = configured(Some(mask), value_dtype, 0) else {
+            panic!("malformed Attention was admitted: mask={mask:?}, V={value_dtype:?}");
+        };
+        let reason = format!("{error:#}");
+        assert!(
+            !reason.contains("governed initializer"),
+            "unsupported types must be refused before Compile tries to fund K: {reason}"
+        );
+        assert!(
+            reason.contains("one complete claim")
+                || mask == DataType::Undefined && reason.contains("Undefined"),
+            "expected an admission refusal for mask={mask:?}, V={value_dtype:?}: {reason}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::GovernedDeviceMemory;
     use nxrt_ir::{ModelFunctionKey, dequantize_packed::Format, gguf_functions};
