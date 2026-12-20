@@ -279,12 +279,15 @@ def _invoke(name, inputs, outputs):
     return {"kind": "invoke", "component": name, "inputs": inputs, "outputs": outputs}
 
 
-def _loop(name, limit, steps, carried=()):
+def _loop(name, limit, steps, carried=(), *, locality_group=None):
+    iteration = {"value": name, "contract": _contract(COUNT)}
+    if locality_group:
+        iteration["locality_group"] = locality_group
     return {
         "kind": "loop",
         "continue_when": "package.run",
         "max_iterations": limit,
-        "iteration": {"value": name, "contract": _contract(COUNT)},
+        "iteration": iteration,
         "carried": list(carried),
         "steps": steps,
     }
@@ -299,7 +302,7 @@ def _state(spec, initializer):
     }
 
 
-def audio_workflow(evaluations=SOLVER_EVALUATIONS):
+def audio_workflow(evaluations=SOLVER_EVALUATIONS, *, group_denoising=False):
     """Return a named workflow that accepts codebook IDs and explicit flow noise."""
 
     def app(name, spec):
@@ -439,6 +442,7 @@ def audio_workflow(evaluations=SOLVER_EVALUATIONS):
                             ),
                         ],
                         [{"cell": "solver", "next": "flow.next"}],
+                        locality_group="denoise" if group_denoising else None,
                     ),
                     _invoke(
                         "commit_denoise_window",

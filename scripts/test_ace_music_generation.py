@@ -273,6 +273,14 @@ class PackageTest(unittest.TestCase):
             ):
                 audio.pipeline_windows({}, None, {}, first)
 
+    def test_grouping_only_changes_the_inner_flow_schedule(self):
+        import ace_music_audio_workflow as audio
+
+        grouped = audio.audio_workflow(group_denoising=True)
+        solver = grouped["steps"][3]["steps"][2]
+        self.assertEqual(solver["iteration"].pop("locality_group"), "denoise")
+        self.assertEqual(grouped, audio.audio_workflow())
+
     def test_encoder_cache_only_declared_for_rendering_programs(self):
         import json
 

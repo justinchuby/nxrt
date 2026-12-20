@@ -208,6 +208,7 @@ def write_package(
     steps=16,
     stream_first_frames=None,
     cache_encoders=False,
+    group_denoising=False,
 ):
     if not 0 <= seed < 2**64:
         raise ValueError("use an unsigned 64-bit seed for music sampling")
@@ -253,7 +254,7 @@ def write_package(
     inputs = root["inputs"]
     capacity = _lm_capacity(out_dir)
     inputs["package.sequence_capacity"]["default"] = capacity
-    program = audio.audio_workflow(steps)
+    program = audio.audio_workflow(steps, group_denoising=group_denoising)
     package["pipeline"]["additional_workflows"] = {"render_audio": program}
     for name in ("package.run", "package.solver_evaluations"):
         inputs[name] = program["inputs"][name]

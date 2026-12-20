@@ -838,6 +838,7 @@ fn decoder_workflow_impl(
             carried,
             carried_groups: Vec::new(),
             iteration: Some(Box::new(crate::schema::WorkflowLoopIteration {
+                locality_group: None,
                 value: LOOP_ITERATION.to_string(),
                 contract: scalar_contract(),
             })),

@@ -359,6 +359,7 @@ pub(super) enum NativeHostInvocationStorage {
 /// for the life of the [`WorkflowRuntime`], so a component invoked once per loop
 /// iteration reuses one session.
 pub(crate) struct NativeComponentSet {
+    pub(super) loop_locality: Arc<nxrt_scheduler::locality::LoopLocality>,
     pub(super) component_cache: Option<Arc<super::component_cache::ComponentCache>>,
     reload: crate::native_model_source::NativeExecutorContext,
     execution_state_origin: Arc<()>,
@@ -429,6 +430,7 @@ impl NativeComponentSet {
             reload: self.reload.clone(),
             execution_state_origin: self.execution_state_origin.clone(),
             portable_identity: self.portable_identity,
+            loop_locality: self.loop_locality.clone(),
             component_cache: self.component_cache.clone(),
             semantic_owners: state::ComponentSemanticOwners::new(false),
             semantic_payload_scope: self.semantic_payload_scope.clone(),
@@ -647,6 +649,7 @@ impl NativeComponentSet {
             },
             execution_state_origin: Arc::new(()),
             portable_identity: None,
+            loop_locality: Arc::default(),
             component_cache: None,
             semantic_owners: state::ComponentSemanticOwners::new(matches!(
                 device,
@@ -3503,6 +3506,7 @@ mod kv_policy_tests {
             },
             execution_state_origin: Arc::new(()),
             portable_identity: None,
+            loop_locality: Arc::default(),
             component_cache: None,
             semantic_owners: state::ComponentSemanticOwners::new(false),
             components: HashMap::new(),

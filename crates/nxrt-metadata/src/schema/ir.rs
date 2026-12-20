@@ -1474,6 +1474,11 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowLoopIteration {
+    /// Best-effort scheduling hint for flat graph loops. Native workers
+    /// sharing this model prefer to finish a loop body sequence before
+    /// another worker starts a loop in the same named group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locality_group: Option<String>,
     /// SSA value containing the current zero-based iteration.
     pub value: String,
     /// `int64` scalar or rank-one broadcast contract.

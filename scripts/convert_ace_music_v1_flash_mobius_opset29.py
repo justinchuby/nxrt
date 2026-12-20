@@ -1432,7 +1432,11 @@ def main() -> None:
                         help="First streaming decoder window in latent frames (default full decoder chunk)")
     parser.add_argument("--cache-encoders", action="store_true",
                         help="Declare exact prompt and lyric encoder reuse for repeated inputs")
+    parser.add_argument("--group-denoising", action="store_true",
+                        help="Prefer finishing each flow solver loop before another worker starts one")
     args = parser.parse_args()
+    if args.group_denoising and args.only and "metadata" not in args.only:
+        parser.error("--group-denoising requires metadata export")
     if args.cache_encoders and args.only and "metadata" not in args.only:
         parser.error("--cache-encoders requires metadata export")
     if args.stream_first_frames is not None:
@@ -1447,7 +1451,7 @@ def main() -> None:
         parser.error(f"--lm-positions must fit the initial-state table (1..{ace_music_generation.INITIAL_STATE_ROWS})")
     if args.only and "lm" not in args.only and args.lm_positions != ace_music_generation.LM_POSITIONS:
         parser.error("--lm-positions requires exporting the LM. Use --only lm metadata")
-    convert_all(args.snapshot, args.output_dir, only=set(args.only) if args.only else None, lm_positions=args.lm_positions, bpm=args.bpm, key=args.key, seed=args.seed, steps=args.steps, stream_first_frames=args.stream_first_frames, cache_encoders=args.cache_encoders)
+    convert_all(args.snapshot, args.output_dir, only=set(args.only) if args.only else None, lm_positions=args.lm_positions, bpm=args.bpm, key=args.key, seed=args.seed, steps=args.steps, stream_first_frames=args.stream_first_frames, cache_encoders=args.cache_encoders, group_denoising=args.group_denoising)
     print(f"Done converting ACE-Music-V1-Flash to opset {OPSET} in {args.output_dir}")
 
 

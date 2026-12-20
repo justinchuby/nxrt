@@ -26,24 +26,15 @@ impl WorkflowNodeHost for StageHost<'_> {
     }
 
     fn observe_boundary(&mut self, _: GenerationBoundary) -> anyhow::Result<()> {
+        self.check_wait()
+    }
+
+    fn check_wait(&self) -> anyhow::Result<()> {
         if self.0.load(Ordering::Relaxed) {
             return Err(StageStopped.into());
         }
         Ok(())
     }
-}
-
-fn check_wait(host: &Option<&mut dyn WorkflowNodeHost>) -> anyhow::Result<()> {
-    if host
-        .as_deref()
-        .is_some_and(WorkflowNodeHost::cancellation_requested)
-    {
-        return Err(GenerationCancelled {
-            boundary: GenerationBoundary::BeforeWorkflowNode,
-        }
-        .into());
-    }
-    Ok(())
 }
 
 fn receive_output(
@@ -54,7 +45,9 @@ fn receive_output(
         return Ok(rx.recv().ok());
     }
     loop {
-        check_wait(host)?;
+        if let Some(host) = host.as_deref() {
+            host.check_wait()?;
+        }
         match rx.recv_timeout(Duration::from_millis(10)) {
             Ok(packet) => return Ok(Some(packet)),
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -344,7 +337,9 @@ impl WorkflowRuntime {
                                     anyhow::bail!("pipeline consumer stopped")
                                 }
                                 Err(TrySendError::Full(p)) => {
-                                    check_wait(host)?;
+                                    if let Some(host) = host.as_deref() {
+                                        host.check_wait()?;
+                                    }
                                     packet = p;
                                     if let Ok(p) =
                                         rx.recv_timeout(std::time::Duration::from_millis(2))

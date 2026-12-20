@@ -62,8 +62,14 @@ impl WorkflowNodeHost for ControlledWorkflowHost<'_, '_> {
         Ok(())
     }
 
-    fn cancellation_requested(&self) -> bool {
-        self.control.cancellation_requested()
+    fn check_wait(&self) -> anyhow::Result<()> {
+        if self.control.cancellation_requested() {
+            return Err(GenerationCancelled {
+                boundary: GenerationBoundary::BeforeWorkflowNode,
+            }
+            .into());
+        }
+        Ok(())
     }
 
     fn observe_boundary(&mut self, boundary: GenerationBoundary) -> anyhow::Result<()> {
@@ -733,6 +739,24 @@ impl WorkflowRuntime {
                 if let Some(host) = host.as_deref_mut() {
                     host.observe_boundary(GenerationBoundary::AfterLoopSetup)?;
                 }
+                // Only the inner compute loop participates. No session borrow,
+                // scheduler mutex or window channel is held while waiting.
+                let group = iteration.as_ref().and_then(|i| i.locality_group.as_deref());
+                let locality = group.and_then(|_| {
+                    self.backend
+                        .native_components
+                        .as_ref()
+                        .map(|set| set.borrow().loop_locality.clone())
+                });
+                let _lease = if let (Some(group), Some(locality)) = (group, locality.as_ref())
+                    && limit > 1
+                {
+                    locality.enter(group, || {
+                        host.as_deref().map_or(Ok(()), WorkflowNodeHost::check_wait)
+                    })?
+                } else {
+                    None
+                };
                 for index in 0..limit {
                     if !self.advance_workflow_loop(
                         &plan,
