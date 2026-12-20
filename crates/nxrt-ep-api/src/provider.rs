@@ -1632,7 +1632,8 @@ impl WorkspaceUpgradeAttempts {
 pub trait ExecutionProvider: Send + Sync {
     /// Rewrite this private native candidate before kernel selection. The
     /// default preserves the source. Providers run their own passes here,
-    /// respecting the caller's opset constraints and the source boundary.
+    /// respecting the source boundary and the caller's constraints. When
+    /// `ctx.folding_only()` holds, only fold constants and remove dead nodes.
     fn optimize_graph(
         &self,
         _graph: &mut Graph,
