@@ -637,6 +637,30 @@ pub(super) fn op(
             transformer::swish(b, x, parameter("alpha", 1.)?)
         }
         ("Softmax", [x]) if only(&["axis"]) => b.soft_max(x, axis()?),
+        ("DepthToSpace" | "SpaceToDepth", [x]) if only(&["blocksize", "mode"]) => {
+            use nxrt_ir::space_depth::{Direction, Order, SpaceDepth};
+            let spec = SpaceDepth::parse(n, version).map_err(error)?;
+            let output = spec.output_shape(x.shape()).map_err(error)?;
+            let block = spec.blocksize() as usize;
+            match (spec.direction, spec.order) {
+                (Direction::DepthToSpace, Order::Dcr) => b.depth_to_space(x, block),
+                (Direction::DepthToSpace, Order::Crd) => b.pixel_shuffle(x, block),
+                (Direction::SpaceToDepth, Order::Dcr) => b.space_to_depth(x, block),
+                (Direction::SpaceToDepth, Order::Crd) => {
+                    // With one channel per image MIL's DCR and ONNX CRD coincide.
+                    let [batch, channels, h, w] = x.shape() else {
+                        return Err(unsupported());
+                    };
+                    let planes = batch
+                        .checked_mul(*channels)
+                        .filter(|&n| n <= i32::MAX as usize)
+                        .ok_or_else(unsupported)?;
+                    let planes = b.reshape(x, [planes, 1, *h, *w]).map_err(error)?;
+                    let packed = b.space_to_depth(&planes, block).map_err(error)?;
+                    b.reshape(&packed, output)
+                }
+            }
+        }
         ("Transpose", [x]) if only(&["perm"]) => {
             let perm = match n.attr("perm") {
                 None => (0..x.shape().len()).rev().collect::<Vec<_>>(),
@@ -1052,6 +1076,95 @@ mod tests {
         kernel.execute(&[input], &mut [output]).unwrap();
         for (v, actual) in data.into_iter().zip(out) {
             assert!((v.ln_1p() - actual).abs() < 0.002, "Log1p({v}) = {actual}");
+        }
+    }
+
+    fn shuffle_node(kind: &str, mode: &str, x: ValueId, y: ValueId) -> Node {
+        let mut node = Node::new(NodeId(0), kind, vec![Some(x)], vec![y]);
+        node.attributes
+            .insert("blocksize".into(), Attribute::Int(2));
+        node.attributes
+            .insert("mode".into(), Attribute::String(mode.as_bytes().to_vec()));
+        node
+    }
+
+    #[test]
+    fn spatial_shuffle_respects_revisions_and_geometry() {
+        let b = Builder::new();
+        let x = b.placeholder([2, 3, 16, 24], Float16).unwrap();
+        let odd = b.placeholder([2, 3, 15, 24], Float16).unwrap();
+        for mode in ["DCR", "CRD"] {
+            let pack = shuffle_node("SpaceToDepth", mode, ValueId(0), ValueId(1));
+            let unpack = shuffle_node("DepthToSpace", mode, ValueId(1), ValueId(2));
+            assert!(op(&b, &pack, 27, &[x], true).is_err());
+            assert!(op(&b, &pack, 28, &[odd], true).is_err());
+            assert!(op(&b, &unpack, 29, &[x], true).is_err());
+            let packed = op(&b, &pack, 28, &[x], true).unwrap();
+            assert_eq!(packed.shape(), &[2, 12, 8, 12]);
+            let y = op(&b, &unpack, 29, &[packed], true).unwrap();
+            assert_eq!(y.shape(), x.shape());
+            b.program(&[y], &[Float16]).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Apple Neural Engine"]
+    fn spatial_shuffle_on_ane_matches_channel_order() {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+        use nxrt_ir::{DeviceId, compute_contiguous_strides};
+        let image = [2, 4, 32, 64];
+        let packed = [2, 16, 16, 32];
+        let data = (0..image.iter().product::<usize>())
+            .map(|v| (v % 997) as f32)
+            .collect::<Vec<_>>();
+        for mode in ["DCR", "CRD"] {
+            let mut reference = vec![0.; data.len()];
+            for (i, value) in data.iter().enumerate() {
+                let (n, c, h, w) = (i / 8192, i / 2048 % 4, i / 64 % 32, i % 64);
+                let offset = (h % 2) * 2 + w % 2;
+                let k = if mode == "CRD" {
+                    c * 4 + offset
+                } else {
+                    offset * 4 + c
+                };
+                reference[((n * 16 + k) * 16 + h / 2) * 32 + w / 2] = *value;
+            }
+            for (kind, src, dst, input, expected) in [
+                ("SpaceToDepth", image, packed, &data, &reference),
+                ("DepthToSpace", packed, image, &reference, &data),
+            ] {
+                let mut g = Graph::new();
+                g.set_opset_import("", 29);
+                let x = g.create_value(DataType::Float32, static_shape(src));
+                let y = g.create_value(DataType::Float32, static_shape(dst));
+                g.set_inputs(vec![x]);
+                g.set_outputs(vec![y]);
+                g.insert_node(shuffle_node(kind, mode, x, y));
+                let kernel = crate::AneExecutionProvider
+                    .compile_fp32_with_fp16_compute(&g)
+                    .unwrap();
+                let mut out = vec![0f32; data.len()];
+                let strides = compute_contiguous_strides(&src).unwrap();
+                let out_strides = compute_contiguous_strides(&dst).unwrap();
+                let input = TensorView::new(
+                    DevicePtr(input.as_ptr().cast()),
+                    DataType::Float32,
+                    &src,
+                    &strides,
+                    DeviceId::cpu(),
+                );
+                let output = TensorMut::new(
+                    DevicePtrMut(out.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &dst,
+                    &out_strides,
+                    DeviceId::cpu(),
+                );
+                kernel.execute(&[input], &mut [output]).unwrap();
+                for (i, (actual, expected)) in out.iter().zip(expected).enumerate() {
+                    assert_eq!(actual, expected, "{kind} {mode} at {i}");
+                }
+            }
         }
     }
 

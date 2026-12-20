@@ -1010,6 +1010,10 @@ impl RuntimeGrid {
     }
 }
 
+fn batch_shape(op: &mut OpBuilder<'_>, input: &Value) -> Result<Value> {
+    op.onnx("Shape", &[input.into()], &[("end", Attribute::Int(1))])
+}
+
 fn make_shape(op: &mut OpBuilder<'_>, scalars: &[Input<'_>]) -> Result<Value> {
     let vectors = scalars
         .iter()
@@ -1684,16 +1688,7 @@ impl ClipEncoder {
             ClsModule::Prefix(cls_param) | ClsModule::Suffix(cls_param) => {
                 let cls = nn::read_parameter(op, cls_param, DataType::Float32)?;
                 let cls = op.reshape_to(&cls, &[1, 1, self.hidden])?;
-                let patch_shape = op.shape(&patches)?;
-                let batch = op.onnx(
-                    "Slice",
-                    &[
-                        Input::Value(&patch_shape),
-                        Input::Ints(&[0]),
-                        Input::Ints(&[1]),
-                    ],
-                    &[],
-                )?;
+                let batch = batch_shape(op, &patches)?;
                 let cls_shape = op.onnx(
                     "Concat",
                     &[Input::Value(&batch), Input::Ints(&[1, self.hidden])],
@@ -2267,16 +2262,7 @@ impl ProjectorModule {
                 let q_raw = nn::read_parameter(op, query, DataType::Float32)?;
                 let q_raw =
                     op.onnx("Unsqueeze", &[Input::Value(&q_raw), Input::Ints(&[0])], &[])?;
-                let kv_shape = op.shape(&kv)?;
-                let batch = op.onnx(
-                    "Slice",
-                    &[
-                        Input::Value(&kv_shape),
-                        Input::Ints(&[0]),
-                        Input::Ints(&[1]),
-                    ],
-                    &[],
-                )?;
+                let batch = batch_shape(op, &kv)?;
                 let num_q = query.binding().logical_shape[0] as i64;
                 let q_shape = op.onnx(
                     "Concat",
@@ -2870,12 +2856,7 @@ impl ClipModel {
             } else {
                 op.reshape_to(&projected, &[0, rows, cols, d])?
             };
-            let shape = op.shape(&grid)?;
-            let batch = op.onnx(
-                "Slice",
-                &[Input::Value(&shape), Input::Ints(&[0]), Input::Ints(&[1])],
-                &[],
-            )?;
+            let batch = batch_shape(op, &grid)?;
             let variable_tail = merged
                 .as_ref()
                 .map(|g| make_shape(op, &[(&g.height).into(), 1.into(), d.into()]))

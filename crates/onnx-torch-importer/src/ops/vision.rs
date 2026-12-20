@@ -78,8 +78,10 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         t if t.starts_with("aten.upsample_") || t.starts_with("aten._upsample_") => {
             lower_upsample(ctx, target)
         }
-        "aten.pixel_shuffle.default" => lower_pixel_shuffle(ctx),
-        "aten.pixel_unshuffle.default" => lower_pixel_unshuffle(ctx),
+        "aten.pixel_shuffle.default" => lower_pixel_shuffle(ctx, "DepthToSpace", "upscale_factor"),
+        "aten.pixel_unshuffle.default" => {
+            lower_pixel_shuffle(ctx, "SpaceToDepth", "downscale_factor")
+        }
         "torchvision.deform_conv2d.default" | "torchvision.deform_conv2d" => {
             lower_deform_conv2d(ctx)
         }
@@ -585,66 +587,39 @@ fn lower_upsample(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<Val
     Ok(vec![out])
 }
 
-/// Lower `aten.pixel_shuffle(self, upscale_factor)` -> `DepthToSpace(mode="CRD")`.
-fn lower_pixel_shuffle(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
+/// Both pixel permutations use CRD channel order at opset 29.
+fn lower_pixel_shuffle(
+    ctx: &mut LoweringCtx<'_, '_>,
+    op: &str,
+    factor: &str,
+) -> Result<Vec<ValueId>> {
     let x = ctx.tensor_arg("self", 0)?;
-    let r = ctx.int_arg("upscale_factor", 1, None)?;
+    let r = ctx.int_arg(factor, 1, None)?;
     let dt = ctx.builder.dtype(x);
     let attrs = vec![
         ("blocksize", Attribute::Int(r)),
         ("mode", Attribute::String(b"CRD".to_vec())),
     ];
 
-    if ctx.builder.rank(x) == Some(4) || ctx.builder.rank(x).is_none() {
-        return Ok(vec![ctx.builder.emit1(
-            "DepthToSpace",
-            vec![Some(x)],
-            dt,
-            attrs,
-        )]);
+    // An unbatched CHW tensor only needs a singleton batch axis.
+    let rank = ctx.builder.rank(x);
+    if rank == Some(3) {
+        let batched = ctx.builder.unsqueeze(x, &[0]);
+        let result = ctx.builder.emit1(op, vec![Some(batched)], dt, attrs);
+        let axes = ctx.builder.const_i64_vec(&[0]);
+        return Ok(vec![ctx.builder.squeeze(result, Some(axes))]);
+    }
+    if matches!(rank, Some(4) | None) {
+        return Ok(vec![ctx.builder.emit1(op, vec![Some(x)], dt, attrs)]);
     }
 
-    // Collapse leading batch dimensions to 4-D, apply DepthToSpace, then restore leading dims.
+    // Collapse leading batch dimensions to 4-D, apply the shuffle, then restore leading dims.
     let batch_dims = ctx.builder.shape(x, Some(0), Some(-3));
     let chw_dims = ctx.builder.shape(x, Some(-3), None);
     let neg1 = ctx.builder.const_i64_vec(&[-1]);
     let sh_4d = ctx.builder.concat(&[neg1, chw_dims], 0);
     let x_4d = ctx.builder.reshape(x, sh_4d, false);
-    let y_4d = ctx
-        .builder
-        .emit1("DepthToSpace", vec![Some(x_4d)], dt, attrs);
-    let out_chw = ctx.builder.shape(y_4d, Some(1), None);
-    let out_sh = ctx.builder.concat(&[batch_dims, out_chw], 0);
-    Ok(vec![ctx.builder.reshape(y_4d, out_sh, true)])
-}
-
-/// Lower `aten.pixel_unshuffle(self, downscale_factor)` -> opset 28/29 native `SpaceToDepth(mode="CRD")`.
-fn lower_pixel_unshuffle(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
-    let x = ctx.tensor_arg("self", 0)?;
-    let r = ctx.int_arg("downscale_factor", 1, None)?;
-    let dt = ctx.builder.dtype(x);
-    let attrs = vec![
-        ("blocksize", Attribute::Int(r)),
-        ("mode", Attribute::String(b"CRD".to_vec())),
-    ];
-
-    if ctx.builder.rank(x) == Some(4) || ctx.builder.rank(x).is_none() {
-        return Ok(vec![ctx.builder.emit1(
-            "SpaceToDepth",
-            vec![Some(x)],
-            dt,
-            attrs,
-        )]);
-    }
-
-    let batch_dims = ctx.builder.shape(x, Some(0), Some(-3));
-    let chw_dims = ctx.builder.shape(x, Some(-3), None);
-    let neg1 = ctx.builder.const_i64_vec(&[-1]);
-    let sh_4d = ctx.builder.concat(&[neg1, chw_dims], 0);
-    let x_4d = ctx.builder.reshape(x, sh_4d, false);
-    let y_4d = ctx
-        .builder
-        .emit1("SpaceToDepth", vec![Some(x_4d)], dt, attrs);
+    let y_4d = ctx.builder.emit1(op, vec![Some(x_4d)], dt, attrs);
     let out_chw = ctx.builder.shape(y_4d, Some(1), None);
     let out_sh = ctx.builder.concat(&[batch_dims, out_chw], 0);
     Ok(vec![ctx.builder.reshape(y_4d, out_sh, true)])
