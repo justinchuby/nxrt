@@ -38,12 +38,12 @@ version = "0.4.25"
 
 [dependencies.nxrt-metadata]
 path = "../nxrt-metadata"
-version = "=0.1.0-dev.8"
+version = "=0.1.0-dev.9"
 default-features = false
 
 [dependencies.nxrt-model-io]
 path = "../nxrt-model-io"
-version = "=0.1.0-dev.8"
+version = "=0.1.0-dev.9"
 default-features = false
 
 [dependencies.toktrie]

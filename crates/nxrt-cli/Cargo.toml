@@ -72,14 +72,14 @@ cuda-13000 = ["nxrt-engine/cuda-13000"]
 nxrt-decode = { workspace = true }
 onnx-torch-importer = { workspace = true, optional = true }
 nxrt-ir = { workspace = true, optional = true }
-nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.8", default-features = false, optional = true }
+nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.9", default-features = false, optional = true }
 nxrt-model-io = { workspace = true }
 nxrt-kv = { workspace = true }
 nxrt-metadata = { workspace = true }
 nxrt-preprocess = { workspace = true }
 serde_json = { workspace = true }
-nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false }
-nxrt-server = { path = "../nxrt-server", version = "=0.1.0-dev.8", default-features = false }
+nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.9", default-features = false }
+nxrt-server = { path = "../nxrt-server", version = "=0.1.0-dev.9", default-features = false }
 clap = { workspace = true }
 ctrlc = { workspace = true }
 anyhow = { workspace = true }

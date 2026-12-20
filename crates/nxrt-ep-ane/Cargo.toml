@@ -10,7 +10,7 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-ane = { package = "nxrt-ane-bindings", path = "../../vendor/ane", version = "=0.1.0-dev.8" }
+ane = { package = "nxrt-ane-bindings", path = "../../vendor/ane", version = "=0.1.0-dev.9" }
 nxrt-ep-api.workspace = true
 nxrt-ep-ops.workspace = true
 nxrt-ep-plugin.workspace = true

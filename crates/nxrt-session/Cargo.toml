@@ -34,7 +34,7 @@ nxrt-ep-api = { workspace = true }
 nxrt-ep-cpu = { workspace = true }
 nxrt-tensor = { workspace = true }
 nxrt-executor = { workspace = true }
-nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.8", optional = true, default-features = false }
+nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.9", optional = true, default-features = false }
 nxrt-tracer = { workspace = true }
 tracing = { workspace = true }
 # Shared with `nxrt-ep-cpu`, which already depends on it: the view
@@ -56,7 +56,7 @@ nxrt-ep-ops = { workspace = true, features = ["onnx-passes"] }
 libc = "0.2"
 nxrt-hostmon = { workspace = true }
 nxrt-ort-testkit = { workspace = true }
-nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.8", default-features = false }
+nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.9", default-features = false }
 # Test-only: the CUDA driver-path WAR regression test (cuda feature) launches a
 # custom slow-read consumer kernel on the compute stream to open a write-after-
 # read window across double-buffer reuse. Same dynamic-loading spec as
