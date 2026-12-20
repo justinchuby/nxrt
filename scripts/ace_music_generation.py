@@ -1,4 +1,4 @@
-"""Author the instrumental caption -> codes -> stereo workflow for ACE-Music."""
+"""Author the song caption -> codes -> stereo workflow for ACE-Music."""
 
 import copy
 import json
@@ -13,12 +13,13 @@ from tokenizers import Tokenizer
 
 if __package__:
     from . import ace_music_audio_workflow as audio, onnx_verify
-    from .prepare_ace_music_v1_flash import conditions
+    from .prepare_ace_music_v1_flash import RESERVED, conditions
 else:
     import ace_music_audio_workflow as audio
     import onnx_verify
-    from prepare_ace_music_v1_flash import conditions
+    from prepare_ace_music_v1_flash import RESERVED, conditions
 
+TEXT_POSITIONS = 2048
 LM_POSITIONS = 8192
 INITIAL_STATE_ROWS = 24576
 MAX_PLAN_SECONDS = 600
@@ -39,15 +40,33 @@ def _draws(seed, count):
         yield (x >> 40) / (1 << 24)
 
 
-def _conditioning(tokenizer, bpm, key, seed, capacity):
+FIELD_SEPARATOR = "<|im_end|>"
+
+
+def _conditioning(tokenizer, bpm, key, seed, capacity, *, lyrics_language=None, score=None, lm_tokenizer=None):
     capacity = min(capacity, MAX_PLAN_SECONDS * FPS)
     max_seconds = (capacity + FPS - 1) // FPS
 
     def encode(text):
         return tokenizer.encode(text, add_special_tokens=False).ids
 
-    lm, prompt, lyric = conditions("CAPTION_SLOT", bpm, key, max_seconds)
-    before, middle, after = lm.split("CAPTION_SLOT")
+    def lm_encode(text):
+        return (lm_tokenizer or tokenizer).encode(text, add_special_tokens=False).ids
+
+    has_lyrics = lyrics_language is not None
+    vocal = has_lyrics and lyrics_language != "zxx"
+    lm, prompt, lyric = conditions(
+        "CAPTION_SLOT", bpm, key, max_seconds,
+        language=lyrics_language, lyrics="LYRIC_SLOT" if has_lyrics else None, score=score,
+    )
+    before, middle, after = lm.split("CAPTION_SLOT", 2)
+    if has_lyrics:
+        delimiter = encode(FIELD_SEPARATOR)
+        if len(delimiter) != 1:
+            raise ValueError("the song tokenizer must encode the field separator as one special token")
+        if vocal:
+            user_head, user_tail = middle.split("LYRIC_SLOT")
+        lyric_head, lyric_tail = lyric.split("LYRIC_SLOT")
     # Leading spaces in the YAML caption may form one BPE token with the first word.
     vocab = tokenizer.get_vocab()
     spaced = [
@@ -65,7 +84,14 @@ def _conditioning(tokenizer, bpm, key, seed, capacity):
     draws = np.fromiter(_draws(seed, capacity), dtype=np.float32)
 
     def build(op, tokens, frames):
-        caption = op.Squeeze(tokens, [0])
+        text = op.Squeeze(tokens, [0])
+        if has_lyrics:
+            matches = op.Equal(text, delimiter)
+            split = op.ArgMax(op.Cast(matches, to=ir.DataType.INT64), axis=0, keepdims=1)
+            caption = op.Slice(text, [0], split, [0])
+            words = op.Slice(text, op.Add(split, [1]), op.Shape(text), [0])
+        else:
+            caption = text
         head = op.Gather(spaced, op.Slice(caption, [0], [1], [0]))
         joined = op.GreaterOrEqual(head, [0])
         first = op.Where(joined, head, encode(" "))
@@ -80,19 +106,28 @@ def _conditioning(tokenizer, bpm, key, seed, capacity):
         def row(*items):
             return op.Unsqueeze(op.Concat(*items, axis=0), [0])
 
-        plan, end = after.split(f"duration: {max_seconds}")
-        prefix, suffix = prompt.split("CAPTION_SLOT")
-        metadata, tail = suffix.split(f"duration: {max_seconds}")
+        user = (
+            [lm_encode(user_head), words, lm_encode(user_tail.rstrip(" "))]
+            if vocal else [lm_encode(middle.rstrip(" "))]
+        )
+        if has_lyrics:
+            lyric_ids = row(encode(lyric_head), words, encode(lyric_tail))
+        else:
+            lyric_ids = op.Constant(value=ir.tensor(np.array([encode(lyric)], dtype=np.int64)))
+
+        plan, end = after.split(f"duration: {max_seconds}", 1)
+        prefix, suffix = prompt.split("CAPTION_SLOT", 1)
+        metadata, tail = suffix.rsplit(f"duration: {max_seconds}", 1)
         return (
             row(
-                encode(before),
+                lm_encode(before),
                 caption,
-                encode(middle.rstrip(" ")),
+                *user,
                 first,
                 rest,
-                encode(plan + "duration: "),
+                lm_encode(plan + "duration: "),
                 duration,
-                encode(end),
+                lm_encode(end),
             ),
             row(
                 encode(prefix),
@@ -101,13 +136,39 @@ def _conditioning(tokenizer, bpm, key, seed, capacity):
                 duration,
                 encode(tail),
             ),
-            op.Constant(value=ir.tensor(np.array([encode(lyric)], dtype=np.int64))),
+            lyric_ids,
             op.Slice(op.Constant(value=ir.tensor(noise)), [0], frames, [0]),
             op.Slice(op.Constant(value=ir.tensor(draws)), [0], frames, [0]),
             op.Expand([0], frames),
         )
 
     return build
+
+
+def _speech_processor(capacity, tokenizer, bpm, key, lyrics_language, score):
+    # The caption occurs twice in the chat. Lyrics occur once. Reserve the
+    # worst case so every admitted request fits the same position tables.
+    lm, prompt, lyrics = conditions(
+        "x", bpm, key, MAX_PLAN_SECONDS,
+        language=lyrics_language, lyrics="x" if lyrics_language else None, score=score,
+    )
+
+    def count(text):
+        return len(tokenizer.encode(text, add_special_tokens=False).ids)
+
+    available = capacity - count(lm) - 2
+    prompt_limit = min(TEXT_POSITIONS - max(count(prompt), count(lyrics)), available // 4)
+    if prompt_limit < (3 if lyrics_language else 1):
+        raise ValueError("song conditions exceed the text or LM position tables. Shorten the score or increase --lm-positions")
+    field = {"field": "input", "required": True, "forbidden": list(RESERVED)}
+    segments = [field]
+    if lyrics_language:
+        segments.extend([{"literal": FIELD_SEPARATOR}, {**field, "field": "instructions"}])
+    return {
+        "max_input_tokens": prompt_limit,
+        "max_output_units": min(MAX_PLAN_SECONDS * FPS, available - 2 * prompt_limit),
+        "segments": segments,
+    }
 
 
 def _nucleus(op, scores, factors, *, block=False):
@@ -289,6 +350,8 @@ def write_package(
     source,
     *,
     bpm=104,
+    lyrics_language=None,
+    score=None,
     key="C major",
     seed=42,
     steps=16,
@@ -361,7 +424,8 @@ def write_package(
     audio._save_helper(
         out_dir,
         "condition",
-        _conditioning(tokenizer, bpm, key, seed, capacity),
+        _conditioning(tokenizer, bpm, key, seed, capacity, lyrics_language=lyrics_language,
+                      score=score, lm_tokenizer=lm),
         first_inputs,
         first_outputs,
     )
@@ -419,6 +483,8 @@ def write_package(
         stream_prevent_clipping=stream_prevent_clipping,
         cache_encoders=cache_encoders,
         draft_depth=draft_depth,
+        speech_processor=_speech_processor(capacity, lm, bpm, key, lyrics_language, score)
+        if lyrics_language is not None or score is not None else None,
     )
 
 
@@ -572,6 +638,7 @@ def _publish_variants(
     stream_prevent_clipping=False,
     cache_encoders=False,
     draft_depth=None,
+    speech_processor=None,
 ):
     """Keep one copy of every model graph and vary only the orchestration."""
     root = package["pipeline"]["workflow"]
@@ -688,7 +755,7 @@ def _publish_variants(
     artifact = "speech_processor.json"
     capacity = inputs["package.sequence_capacity"]["default"]
     prompt_limit = min(1024, capacity // 4)
-    processor = {
+    processor = speech_processor or {
         "max_input_tokens": max(1, prompt_limit),
         "max_output_units": max(
             1, min(MAX_PLAN_SECONDS * FPS, capacity - prompt_limit - 256)

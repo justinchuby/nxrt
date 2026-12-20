@@ -216,17 +216,17 @@ class PackageTest(FloatWorkflowTest):
         from ace_music_generation import _conditioning
         from prepare_ace_music_v1_flash import conditions
 
-        class AsciiTokenizer:
+        class ByteTokenizer:
             def encode(self, text, *, add_special_tokens):
                 from types import SimpleNamespace
 
-                return SimpleNamespace(ids=list(text.encode("ascii")))
+                return SimpleNamespace(ids=[256] if text == "<|im_end|>" else list(text.encode()))
 
             def get_vocab(self):
-                return {chr(i): i for i in range(128)}
+                return {chr(i): i for i in range(257)}
 
             def get_vocab_size(self):
-                return 128
+                return 257
 
             def id_to_token(self, i):
                 return chr(i)
@@ -244,7 +244,7 @@ class PackageTest(FloatWorkflowTest):
             audio._save_helper(
                 Path(directory),
                 "condition",
-                _conditioning(AsciiTokenizer(), 104, "C major", 42, 8192),
+                _conditioning(ByteTokenizer(), 104, "C major", 42, 8192),
                 inputs,
                 outputs,
             )
@@ -274,6 +274,33 @@ class PackageTest(FloatWorkflowTest):
             long = run(4500)
             for a, b in zip(short, long, strict=True):
                 np.testing.assert_array_equal(a, b[:64])
+
+            from ace_music_generation import FIELD_SEPARATOR, _speech_processor
+
+            score = "X:1\nK:C\nC D E F|"
+            for language, words in [("zh", "[Verse]\n春天"), ("zxx", "[Intro]\n[Outro]")]:
+                processor = _speech_processor(8192, ByteTokenizer(), 104, "C major", language, score)
+                first, separator, last = processor["segments"]
+                self.assertTrue(first["required"] and last["required"])
+                self.assertEqual(separator["literal"], FIELD_SEPARATOR)
+                self.assertEqual(last["field"], "instructions")
+                self.assertIn("<|", last["forbidden"])
+                audio._save_helper(
+                    Path(directory), "song",
+                    _conditioning(ByteTokenizer(), 104, "C major", 42, 8192,
+                                  lyrics_language=language, score=score),
+                    inputs, outputs,
+                )
+                song = ReferenceEvaluator(str(Path(directory) / "song.onnx"))
+                ids = [*caption.encode(), 256, *words.encode()]
+                result = song.run(None, {"tokens": np.asarray([ids], np.int64),
+                                         "frames": np.asarray([64], np.int64)})
+                expected = conditions(caption, 104, "C major", 64 / 25,
+                                      lyrics=words, language=language, score=score)
+                for tensor, text in zip(result[:3], expected, strict=True):
+                    self.assertEqual(bytes(tensor[0].tolist()).decode(), text)
+            with self.assertRaisesRegex(ValueError, "position tables"):
+                _speech_processor(64, ByteTokenizer(), 104, "C major", "en", score)
 
     def publish(
         self, root, first=None, *, chunk=None, hops=1, startup=0, cache_encoders=False, protect=False

@@ -540,7 +540,7 @@ def export_text_encoder(
     prefix: str,
     out_path: Path,
     *,
-    max_pos: int = 2048,
+    max_pos: int = ace_music_generation.TEXT_POSITIONS,
 ) -> Path:
     """Export prompt_encoder or lyrics_encoder (24-layer causal Qwen3.5-1024) via mobius."""
     print(f"  Exporting {out_path.name} (24-layer causal Qwen3.5-1024 via mobius, opset 29)...")
@@ -1491,6 +1491,8 @@ def main() -> None:
                         help="Export DSpark proposal and all-row target verification graphs alongside the ordinary LM")
     parser.add_argument("--draft-width", type=int,
                         help="Maximum proposals per verification round (default checkpoint block size)")
+    parser.add_argument("--lyrics-language", help="Require request lyrics in instructions using this language code, e.g. en, zh or zxx for instrumental section tags")
+    parser.add_argument("--abc-file", type=Path, help="UTF-8 ABC score without wrapper tags for the music prompt")
     parser.add_argument("--bpm", type=int, default=104)
     parser.add_argument("--key", default="C major")
     parser.add_argument("--seed", type=int, default=42)
@@ -1550,6 +1552,14 @@ def main() -> None:
         parser.error("--drafter requires exporting the LM. Use --only lm")
     if args.only and "lm" not in args.only and args.lm_positions != ace_music_generation.LM_POSITIONS:
         parser.error("--lm-positions requires exporting the LM. Use --only lm metadata")
+    if (args.lyrics_language is not None or args.abc_file is not None) and args.only and "metadata" not in args.only:
+        parser.error("--lyrics-language and --abc-file require metadata export")
+    try:
+        score = args.abc_file.read_text(encoding="utf-8-sig") if args.abc_file else None
+        ace_music_generation.conditions("x", args.bpm, args.key, 1, lyrics="x" if args.lyrics_language else None,
+                                        language=args.lyrics_language, score=score)
+    except (OSError, ValueError) as exc:
+        parser.error(f"Check --abc-file and the song conditions: {exc}")
     convert_all(
         args.snapshot,
         args.output_dir,
@@ -1559,6 +1569,8 @@ def main() -> None:
         drafter=args.drafter,
         draft_width=args.draft_width,
         bpm=args.bpm,
+        lyrics_language=args.lyrics_language,
+        score=score,
         key=args.key,
         seed=args.seed,
         steps=args.steps,

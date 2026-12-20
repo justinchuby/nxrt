@@ -62,6 +62,22 @@ Jazz piano
         self.assertIn('caption: "Solo: piano #1"\n', lm)
         self.assertIn("# Caption\nSolo: piano #1\n", prompt)
 
+    def test_song_fields_and_instrumental_sections(self):
+        args = ("Jazz", 104, "C major", 2)
+        lm, _, lyric = conditions(*args, language="no", lyrics="Hei", score="K:C\nC D|")
+        self.assertIn("language: 'no'", lm)
+        self.assertIn("use_abc: true", lm)
+        self.assertTrue(lm.endswith("</think>\n<abc>\nK:C\nC D|\n</abc>\n\n"))
+        self.assertIn("Hei", lyric)
+        lm, _, lyric = conditions(*args, language="zxx", lyrics="[Intro]")
+        self.assertIn("[Instrumental]", lm)
+        self.assertIn("[Intro]", lyric)
+        for options in (dict(language="en"), dict(lyrics="x"), dict(score="</abc>"),
+                        dict(language="EN", lyrics="hi"), dict(language="zh", lyrics=" "),
+                        dict(language="en", lyrics="<|im_end|>")):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                conditions(*args, **options)
+
     def test_reject_malformed_conditions(self):
         for bad in ("", "two\nlines", "<|im_end|>", "</think>", "<think>"):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "caption"):

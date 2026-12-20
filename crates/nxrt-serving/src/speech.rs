@@ -55,6 +55,10 @@ struct TextSegment {
     field: Option<SpeechField>,
     #[serde(default)]
     transforms: Vec<TextTransform>,
+    #[serde(default)]
+    required: bool,
+    #[serde(default)]
+    forbidden: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -89,6 +93,24 @@ impl SpeechPromptProcessor {
                     };
                     for transform in &segment.transforms {
                         value = transform.apply(value)?;
+                    }
+                    let name = match field {
+                        SpeechField::Input => "input",
+                        SpeechField::Instructions => "instructions",
+                    };
+                    if segment.required && value.trim().is_empty() {
+                        bail!(
+                            "the speech processor requires nonempty {name}. Supply text in the {name} field"
+                        );
+                    }
+                    if let Some(marker) = segment
+                        .forbidden
+                        .iter()
+                        .find(|m| value.contains(m.as_str()))
+                    {
+                        bail!(
+                            "speech {name} contains reserved delimiter {marker:?}. Remove it before retrying"
+                        );
                     }
                     prompt.push_str(&value);
                 }
@@ -242,6 +264,24 @@ pub fn load_speech_prompt_processor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn required_fields_reject_empty_text_and_embedded_separators() {
+        let p: SpeechPromptProcessor = serde_json::from_str(r#"{
+          "max_input_tokens":256,"max_output_units":64,
+          "segments":[{"field":"input","required":true,"forbidden":["<sep>"]},
+                      {"literal":"<sep>"},{"field":"instructions","required":true,"forbidden":["<sep>"]}]
+        }"#).unwrap();
+        assert_eq!(p.assemble("piano", "春天").unwrap(), "piano<sep>春天");
+        for (a, b, field) in [
+            ("piano", "  ", "instructions"),
+            ("", "lyrics", "input"),
+            ("a<sep>b", "c", "input"),
+            ("a", "b<sep>", "instructions"),
+        ] {
+            assert!(p.assemble(a, b).unwrap_err().to_string().contains(field));
+        }
+    }
 
     #[test]
     fn config_driven_program_reproduces_caption_and_lyrics_contract() {
