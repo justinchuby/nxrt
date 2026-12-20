@@ -86,7 +86,31 @@ The ONNX graphs reference the package-local `lm.safetensors`, `loop.safetensors`
 `dit.safetensors` and `decoder.safetensors` directly. Keep these files beside
 the graphs when moving the package. All variants share them.
 
-For lyrics, add `--lyrics-language en` (or another lowercase language
+To generate the plan and ABC score from the model, add `--planning`
+and `--lm-positions 24576` at export. The `plan` and `abc` variants
+share a text projection that reads the rows before the music codebook
+in the original embedding. The `planned` variant takes the completed
+chat as prompt tokens plus two int64 application tensors `prompt_ids`
+and `lyric_ids` of shape `[1, length]` for the DiT. Its output budget
+counts music frames. All three variants use `lm_tokenizer.json` for
+the LM. Use `tokenizer.json` for the two DiT inputs.
+
+```shell
+cargo build --release -p nxrt-engine --no-default-features --example run_workflow_package
+python scripts/run_ace_music_planned.py "$MODEL" "A gentle solo piano waltz" out
+```
+
+The reference runner launches a fresh Native CPU process per variant
+by default. For a plugin with mapped weight support, append
+`--mapped-plugin PROVIDER LIBRARY`, e.g.
+`--mapped-plugin ml_drift:metal "$DRIFT_PLUGIN"`.
+It writes the generated plan, score, raw tensors, stage timings and
+`song.wav` under the output directory. It uses the score header to
+resolve the tempo, key and metre. Supply `--lyrics lyrics.txt` and
+`--lyrics-language en` for vocals. This path rejects incomplete stages
+and uses the exported seed. It does not reuse KV between processes.
+
+For lyrics with a fixed plan, add `--lyrics-language en` (or another lowercase language
 code) at export. Send the caption in `input` and lyrics in `instructions`
 to the speech endpoint. Both fields are required in this mode. For
 instrumentals with section labels use `--lyrics-language zxx`. The LM

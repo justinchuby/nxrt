@@ -43,6 +43,22 @@ def _draws(seed, count):
 FIELD_SEPARATOR = "<|im_end|>"
 
 
+def _song_inputs(capacity, seed):
+    noise = np.random.default_rng(seed).standard_normal(
+        (capacity, audio.LATENT_WIDTH)
+    ).astype("float32")
+    draws = np.fromiter(_draws(seed, capacity), dtype=np.float32)
+
+    def build(op, frames):
+        return (
+            op.Slice(op.Constant(value=ir.tensor(noise)), [0], frames, [0]),
+            op.Slice(op.Constant(value=ir.tensor(draws)), [0], frames, [0]),
+            op.Expand([0], frames),
+        )
+
+    return build
+
+
 def _conditioning(tokenizer, bpm, key, seed, capacity, *, lyrics_language=None, score=None, lm_tokenizer=None):
     capacity = min(capacity, MAX_PLAN_SECONDS * FPS)
     max_seconds = (capacity + FPS - 1) // FPS
@@ -76,12 +92,7 @@ def _conditioning(tokenizer, bpm, key, seed, capacity, *, lyrics_language=None, 
     sizes = [encode(str(i)) for i in range(max_seconds + 1)]
     offsets = np.cumsum([0] + [len(row) for row in sizes])
     digits = [token for row in sizes for token in row]
-    noise = (
-        np.random.default_rng(seed)
-        .standard_normal((capacity, audio.LATENT_WIDTH))
-        .astype("float32")
-    )
-    draws = np.fromiter(_draws(seed, capacity), dtype=np.float32)
+    sample_inputs = _song_inputs(capacity, seed)
 
     def build(op, tokens, frames):
         text = op.Squeeze(tokens, [0])
@@ -137,9 +148,7 @@ def _conditioning(tokenizer, bpm, key, seed, capacity, *, lyrics_language=None, 
                 encode(tail),
             ),
             lyric_ids,
-            op.Slice(op.Constant(value=ir.tensor(noise)), [0], frames, [0]),
-            op.Slice(op.Constant(value=ir.tensor(draws)), [0], frames, [0]),
-            op.Expand([0], frames),
+            *sample_inputs(op, frames),
         )
 
     return build
@@ -171,14 +180,14 @@ def _speech_processor(capacity, tokenizer, bpm, key, lyrics_language, score):
     }
 
 
-def _nucleus(op, scores, factors, *, block=False):
+def _nucleus(op, scores, factors, *, block=False, k=TOP_K, p=0.95, temperature=1.0):
     """Shared single-row and block sampling, with the codebook on the last axis."""
-    adjusted = op.Where(
+    adjusted = scores if factors is None else op.Where(
         op.Greater(scores, 0.0), op.Div(scores, factors), op.Mul(scores, factors)
     )
     axis = 1 if block else 0
-    top, ids = op.TopK(adjusted, [TOP_K], axis=axis, largest=1, sorted=1, _outputs=2)
-    probs = op.Softmax(top, axis=axis)
+    top, ids = op.TopK(adjusted, [k], axis=axis, largest=1, sorted=1, _outputs=2)
+    probs = op.Softmax(top if temperature == 1.0 else op.Div(top, temperature), axis=axis)
     cumulative = op.CumSum(probs, axis)
 
     def rank(threshold):
@@ -193,7 +202,7 @@ def _nucleus(op, scores, factors, *, block=False):
             return op.GatherElements(data, indices, axis=axis)
         return op.Gather(data, indices)
 
-    cutoff = rank(0.95)
+    cutoff = rank(p)
     limit = pick(cumulative, cutoff)
     return ids, probs, cumulative, cutoff, limit
 
@@ -246,6 +255,15 @@ def write_verify_policy(out_dir, first_music, *, seed=42):
     })
 
 
+def _draw_token(op, ids, cumulative, limit, draws, index):
+    threshold = op.Mul(op.Gather(draws, index), limit)
+    rank = op.ArgMax(
+        op.Cast(op.GreaterOrEqual(cumulative, threshold), to=ir.DataType.FLOAT),
+        axis=0, keepdims=1,
+    )
+    return op.Gather(ids, rank)
+
+
 def proposal_sampler(first_music, width, *, distribution=True):
     def build(op, logits, codes, index, draws):
         scores = op.Reshape(logits, [-1])
@@ -260,12 +278,7 @@ def proposal_sampler(first_music, width, *, distribution=True):
             reduction="mul",
         )
         ids, probs, cumulative, cutoff, limit = _nucleus(op, scores, factors)
-        threshold = op.Mul(op.Gather(draws, index), limit)
-        rank = op.ArgMax(
-            op.Cast(op.GreaterOrEqual(cumulative, threshold), to=ir.DataType.FLOAT),
-            axis=0, keepdims=1,
-        )
-        selected = op.Gather(ids, rank)
+        selected = _draw_token(op, ids, cumulative, limit, draws, index)
         result = (
             op.Unsqueeze(op.Add(selected, [first_music]), [0]),
             op.ScatterElements(codes, index, selected),
@@ -303,6 +316,10 @@ def codebook(tokenizer):
 
 
 def _write_policy(out_dir, first, width):
+    return _policy_graph(out_dir, "token_policy", width, _sample(first, width))
+
+
+def _policy_graph(out_dir, name, width, build):
     policy_inputs = {
         "logits": (audio.F, [1, 1, width]),
         "codes": audio.IDS,
@@ -317,15 +334,125 @@ def _write_policy(out_dir, first, width):
         "accepted_len": audio.COUNT,
     }
     audio._save_helper(
-        out_dir, "token_policy", _sample(first, width), policy_inputs, policy_outputs
+        out_dir, name, build, policy_inputs, policy_outputs
     )
-    component = audio._component("token_policy", policy_inputs, policy_outputs)
-    return component
+    return audio._component(name, policy_inputs, policy_outputs)
 
 
-def _lm_capacity(out_dir):
+def _text_sampler(width, stop, eos, *, score):
+    """Sample text rows and include the closing delimiter in emitted IDs."""
+    if width < 30 or not stop or any(i is None or not 0 <= i < width for i in [*stop, *eos]):
+        raise ValueError("Use the LM tokenizer with valid plan, ABC and end tokens before the music rows")
+
+    def build(op, logits, codes, index, draws):
+        factors = None
+        if score:
+            recent = op.Slice(codes, op.Max([0], op.Sub(index, [100])), index, [0])
+            factors = op.ScatterElements(
+                op.Expand([1.0], [width]), recent,
+                op.Expand([1.005], op.Shape(recent)), reduction="mul",
+            )
+        ids, _, cumulative, _, limit = _nucleus(
+            op, op.Reshape(logits, [-1]), factors, k=30, p=0.9,
+            temperature=0.7 if score else 1.0,
+        )
+        selected = _draw_token(op, ids, cumulative, limit, draws, index)
+        updated = op.ScatterElements(codes, index, selected)
+        cursor = op.Add(index, [1])
+        done = op.Equal(cursor, op.Shape(codes))
+        for token in eos:
+            done = op.Or(done, op.Equal(selected, [token]))
+        matched = op.Equal(selected, stop[-1:])
+        for offset, token in enumerate(reversed(stop[:-1]), 1):
+            pos = op.Sub(index, [offset])
+            previous = op.Gather(codes, op.Max(pos, [0]))
+            matched = op.And(matched, op.Equal(previous, [token]))
+        if len(stop) > 1:
+            matched = op.And(matched, op.GreaterOrEqual(cursor, [len(stop)]))
+        done = op.Or(done, matched)
+        return op.Unsqueeze(selected, [0]), updated, op.Not(done), done, op.Identity([1])
+
+    return build
+
+
+def _bind_prefix(out_dir, workflow, name, build, outputs):
+    # Caller-supplied IDs are already model-ready. Bind them directly instead
+    # of copying them through an identity graph during prompt preparation.
+    sequence = workflow["state"]["sequence"]
+    sequence["initializer"] = "request.input_ids"
+    workflow["inputs"]["request.input_ids"]["contract"] = sequence["contract"]
+    inputs = {"frames": audio.COUNT}
+    audio._save_helper(out_dir, name, build, inputs, outputs)
+    workflow["components"]["condition"] = audio._component(name, inputs, outputs)
+    workflow["steps"][0] = audio._invoke(
+        "condition", {"frames": "request.max_iterations"}, {k: k for k in outputs},
+    )
+
+
+def _text_workflows(out_dir, codes, tokenizer, seed):
+    width = codebook(tokenizer).start
+    path = out_dir / "text_coda.onnx"
+    if not path.is_file():
+        raise ValueError(f"{path} missing. Export --planning --only lm metadata together.")
+    graph = onnx.load(path, load_external_data=False).graph
+    if not any(v.name == "logits" and v.type.tensor_type.shape.dim[-1].dim_value == width
+               for v in graph.output):
+        raise ValueError(f"{path} must project the first {width} tokenizer rows. Re-export --planning --only lm metadata.")
+    eos = [tokenizer.token_to_id(t) for t in ("<|im_end|>", "<|endoftext|>")]
+    for name, marker, budget in (("plan", "</think>", 1024), ("abc", "</abc>", 8192)):
+        workflow = copy.deepcopy(codes)
+        components = workflow["components"]
+        del components["code_row"]
+        del workflow["outputs"]["music_codes"]
+        workflow["steps"] = workflow["steps"][:2]
+        coda = components["lm_coda"]
+        coda["implementation"]["artifact"] = path.name
+        coda["ports"]["outputs"]["logits"]["shape"][-1] = width
+        policy = components["token_policy"]
+        policy["ports"]["inputs"]["logits"]["shape"][-1] = width
+        policy["implementation"]["artifact"] = f"{name}_policy.onnx"
+        stop = tokenizer.encode(marker, add_special_tokens=False).ids
+        _policy_graph(out_dir, f"{name}_policy", width,
+                      _text_sampler(width, stop, eos, score=name == "abc"))
+
+        def prepare(op, frames):
+            draws = np.fromiter(_draws(seed, budget), dtype=np.float32)
+            length = op.Min(frames, [budget])
+            return op.Slice(op.Constant(value=ir.tensor(draws)), [0], length, [0]), op.Expand([0], length)
+
+        _bind_prefix(out_dir, workflow, f"{name}_prefix", prepare, {
+            "draws": (audio.F, ["frames"]), "empty_codes": audio.IDS,
+        })
+        yield name, workflow, "lm_prelude"
+
+
+def _planned_song(out_dir, root, seed):
+    """Use a completed LM prefix and independent DiT token rows supplied by the caller."""
+    workflow = copy.deepcopy(root)
+    capacity = workflow["inputs"]["package.sequence_capacity"]["default"]
+    # The music sampler starts one seed after the planning and score stages.
+    samples = _song_inputs(min(capacity, MAX_PLAN_SECONDS * FPS), seed + 1)
+
+    outputs = workflow["components"]["condition"]["ports"]["outputs"]
+    for port in ("prompt_ids", "lyric_ids"):
+        workflow["inputs"][port] = {
+            "contract": outputs[port], "role": {"kind": "opaque"},
+            "source": {"kind": "application", "name": port},
+        }
+    _bind_prefix(out_dir, workflow, "planned_condition", samples, {
+        "noise": audio.SONG, "draws": (audio.F, ["frames"]), "empty_codes": audio.IDS,
+    })
+    return workflow
+
+
+def _lm_capacity(out_dir, *, planning=False):
     lengths = set()
-    for stage in ("lm_prelude", "lm_recurrent_block", "lm_coda"):
+    stages = ["lm_prelude", "lm_recurrent_block", "lm_coda"]
+    if planning:
+        stages.append("text_coda")
+    for stage in stages:
+        if not (out_dir / f"{stage}.onnx").is_file():
+            raise ValueError(f"Missing {stage}.onnx in {out_dir}. Export all requested LM stages with --only lm metadata.")
         model = onnx.load(out_dir / f"{stage}.onnx", load_external_data=False)
         tables = {v.name: v for v in model.graph.initializer}
         required = ["rope_cos_cache", "rope_sin_cache"]
@@ -351,6 +478,7 @@ def write_package(
     *,
     bpm=104,
     lyrics_language=None,
+    planning=False,
     score=None,
     key="C major",
     seed=42,
@@ -364,6 +492,8 @@ def write_package(
     group_denoising=False,
     draft_depth=None,
 ):
+    if planning and seed == 2**64 - 1:
+        raise ValueError("Choose --seed below 2**64 - 1 to reserve seed + 1 for music sampling")
     if not 0 <= seed < 2**64:
         raise ValueError("use an unsigned 64-bit seed for music sampling")
     path = snapshot / "dit/tokenizer/tokenizer.json"
@@ -406,7 +536,7 @@ def write_package(
         )
     )
     inputs = root["inputs"]
-    capacity = _lm_capacity(out_dir)
+    capacity = _lm_capacity(out_dir, planning=planning)
     inputs["package.sequence_capacity"]["default"] = capacity
     program = audio.audio_workflow(steps, group_denoising=group_denoising)
     package["pipeline"]["additional_workflows"] = {"render_audio": program}
@@ -471,6 +601,8 @@ def write_package(
     ]
     if draft_depth is not None:
         write_verify_policy(out_dir, first, seed=seed)
+    if planning:
+        shutil.copyfile(snapshot / "lm/tokenizer.json", out_dir / "lm_tokenizer.json")
     _publish_variants(
         out_dir,
         package,
@@ -483,6 +615,7 @@ def write_package(
         stream_prevent_clipping=stream_prevent_clipping,
         cache_encoders=cache_encoders,
         draft_depth=draft_depth,
+        text_variants=(lm, seed) if planning else None,
         speech_processor=_speech_processor(capacity, lm, bpm, key, lyrics_language, score)
         if lyrics_language is not None or score is not None else None,
     )
@@ -639,6 +772,7 @@ def _publish_variants(
     cache_encoders=False,
     draft_depth=None,
     speech_processor=None,
+    text_variants=None,
 ):
     """Keep one copy of every model graph and vary only the orchestration."""
     root = package["pipeline"]["workflow"]
@@ -746,10 +880,13 @@ def _publish_variants(
         "lm_recurrent_block",
         "lm_coda",
     }
-    ranges = {
-        key: _weight_ranges(out_dir / components[key]["implementation"]["artifact"])
-        for key in learned
-    }
+    ranges = {}
+
+    def weight_ranges(component):
+        path = out_dir / component["implementation"]["artifact"]
+        if path not in ranges:
+            ranges[path] = _weight_ranges(path)
+        return ranges[path]
     # Text-only HTTP requests have no application tensor for the render entry.
     abi = "onnx-genai.text-assembly"
     artifact = "speech_processor.json"
@@ -771,6 +908,9 @@ def _publish_variants(
         ("stream", stream, "lm_prelude"),
         ("continue_codes", _continuation(out_dir, codes), "lm_prelude"),
     ]
+    if text_variants is not None:
+        entries.extend(_text_workflows(out_dir, codes, *text_variants))
+        entries.append(("planned", _planned_song(out_dir, root, text_variants[1]), "lm_prelude"))
     if draft_depth is not None:
         if __package__:
             from . import ace_music_speculative
@@ -781,7 +921,6 @@ def _publish_variants(
         for key, component in speculative["components"].items():
             if key.startswith(("prefill_", "verify_", "draft_")):
                 learned.add(key)
-                ranges[key] = _weight_ranges(out_dir / component["implementation"]["artifact"])
     for name, workflow, entry in entries:
         filename = "inference_metadata.yaml" if name == "generate" else f"{name}.yaml"
         doc = (
@@ -789,6 +928,12 @@ def _publish_variants(
             if name == "generate"
             else {**package, "pipeline": {"workflow": workflow}}
         )
+        if name in ("plan", "abc", "planned"):
+            doc["package"] = {"tokenizer": {
+                **package["package"]["tokenizer"],
+                "vocab_size": text_variants[0].get_vocab_size(),
+                "artifacts": [{"location": "lm_tokenizer.json"}],
+            }}
         if name in ("generate", "stream", "dspark"):
             adapter = {
                 "implementation": {
@@ -866,7 +1011,10 @@ def _publish_variants(
                 ]
             if manifest:
                 spec["manifest"] = manifest
-        weights = [ranges[key] for key in learned.intersection(workflow["components"])]
+        weights = [
+            weight_ranges(workflow["components"][key])
+            for key in learned.intersection(workflow["components"])
+        ]
         hardware = dict(package["hardware_requirements"])
         if all(group is not None for group in weights):
             hardware["weight_memory_mb"] = _unique_weight_bytes(

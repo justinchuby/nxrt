@@ -238,7 +238,7 @@ class CheckpointPrecisionTest(unittest.TestCase):
                     path = Path(directory) / f"{stage}.onnx"
                     ace._build_lm_stage(
                         stage, arch, range(2), weights, loop, 1e-6, path,
-                        music_ids=slice(8, 32), stage=stage, max_pos=16,
+                        projection_rows=slice(8, 32), stage=stage, max_pos=16,
                     )
                     graph = onnx.load(path, load_external_data=False).graph
                     external = {
@@ -253,6 +253,18 @@ class CheckpointPrecisionTest(unittest.TestCase):
                         self.assertEqual(head["location"], table["location"])
                         self.assertEqual(int(head["offset"]), int(table["offset"]) + 8 * 32 * 2)
                         self.assertEqual(int(head["length"]), 24 * 32 * 2)
+                        text = base / "text_coda.onnx"
+                        ace._build_lm_stage(
+                            "text_coda", arch, range(2), weights, loop, 1e-6, text,
+                            projection_rows=slice(0, 8), stage="coda", max_pos=16,
+                        )
+                        graph_text = onnx.load(text, load_external_data=False).graph
+                        projection = next(t for t in graph_text.initializer if t.name == "lm_head.weight")
+                        span = {item.key: item.value for item in projection.external_data}
+                        self.assertEqual(span["location"], table["location"])
+                        self.assertEqual(span["offset"], table["offset"])
+                        self.assertEqual(int(span["offset"]) + int(span["length"]), int(head["offset"]))
+                        self.assertEqual(projection.dims, [8, 32])
                     types = {t.name: t.data_type for t in graph.initializer}
                     self.assertIn("SwiGLU", {node.op_type for node in graph.node})
                     norms = {n.output[0] for n in graph.node if n.op_type == "RMSNormalization"}
@@ -274,7 +286,7 @@ class CheckpointPrecisionTest(unittest.TestCase):
                     verify = base / f"verify_{stage}.onnx"
                     ace._build_lm_stage(
                         f"verify_{stage}", arch, range(2), weights, loop, 1e-6, verify,
-                        music_ids=slice(8, 32), stage=stage, max_pos=16, tap_ports={"tap.0"}, verify=True,
+                        projection_rows=slice(8, 32), stage=stage, max_pos=16, tap_ports={"tap.0"}, verify=True,
                     )
                     checked = onnx.load(verify, load_external_data=False).graph
                     self.assertEqual(external, {
