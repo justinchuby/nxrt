@@ -35,6 +35,7 @@ use super::{
 
 mod append;
 mod flat_swiglu;
+mod half_attention;
 mod half_projection;
 mod math29;
 mod snake;
@@ -688,6 +689,9 @@ fn admits_source_node<'g>(
     if effective.op_type == "Pad" {
         return matches!(effective.outputs(), [Some(output)] if constant_pad_schema(graph,effective,*output,version));
     }
+    if half_attention::is_half(graph, effective) {
+        return half_attention::admits(graph, effective);
+    }
     if half_projection::is_product(graph, effective) {
         return half_projection::Projection::parse(graph, effective).is_some()
             || (effective.op_type == "MatMul" && matmul_result_is_shape_only(graph, effective));
@@ -787,9 +791,12 @@ fn admits_source_node<'g>(
         || crate::cast::is_cast_like(effective, version)
         || crate::SelectOp::for_node(effective, version).is_some()
         || crate::attention::AttentionSpec::parse(effective, version).is_some()
-        || crate::rotary::Rotary::accepts_graph_node(effective, version)
-        || (crate::causal_conv::matches(effective, version)
-            && crate::causal_conv::Spec::parse(effective, version).is_ok())
+        || ((crate::rotary::Rotary::accepts_graph_node(effective, version)
+            || (crate::causal_conv::matches(effective, version)
+                && crate::causal_conv::Spec::parse(effective, version).is_ok()))
+            && recurrence_ports_have_dtype(graph, effective, |dt| {
+                matches!(dt, DataType::Float32 | DataType::Undefined)
+            }))
         || crate::gather_elements::is_gather_elements(effective, version)
         || crate::scatter::is_scatter_elements(effective, version)
         || crate::scatter::is_tensor_scatter(effective, version)
@@ -7005,6 +7012,23 @@ MAIN_FUNCTION($0) {{
                         .map(|shape| shape.unwrap_or_default())
                 })
                 .collect::<Result<Vec<_>>>()?;
+            if half_attention::is_half(graph, node) {
+                let inputs = node
+                    .input_values()
+                    .map(|arg| bind_value(graph, &mut builder, &mut values, arg))
+                    .collect::<Result<Vec<_>>>()?;
+                let result = half_attention::emit(
+                    graph,
+                    node,
+                    &attention,
+                    &shapes,
+                    &inputs,
+                    &mut builder,
+                    subgroup,
+                )?;
+                values.insert(node.output_values().next().unwrap(), result);
+                continue;
+            }
             let sparse_source = sparse_attention_indices.remove(&id);
             let inputs = node
                 .inputs()
@@ -11707,10 +11731,15 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
     })
 }
 
-/// Standalone projections use the same packed primitive as whole graphs.
+/// Standalone operations share the whole-graph compiler.
 /// Require a complete, non-aliased boundary so the plugin input order is exact.
-pub(crate) fn standalone_projection(graph: &Graph, node: &Node) -> bool {
-    if node.op_type != "Gemm" || half_projection::Projection::parse(graph, node).is_none() {
+pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
+    let supported = match node.op_type.as_str() {
+        "Gemm" => half_projection::Projection::parse(graph, node).is_some(),
+        "Attention" => half_attention::admits(graph, node),
+        _ => math29::standalone(graph, node),
+    };
+    if !supported {
         return false;
     }
     let slots = node.inputs();
@@ -11720,15 +11749,15 @@ pub(crate) fn standalone_projection(graph: &Graph, node: &Node) -> bool {
         .all(|(i, slot)| slot.is_some() && !slots[..i].contains(slot))
 }
 
-pub(crate) fn prepare_projection(api: Api, graph: &Graph, node: &Node) -> Result<Box<dyn Kernel>> {
+pub(crate) fn prepare_graph_op(api: Api, graph: &Graph, node: &Node) -> Result<Box<dyn Kernel>> {
     let inputs = node.input_values().collect::<Vec<_>>();
     let outputs = node.output_values().collect::<Vec<_>>();
-    let mut projection = graph
+    let mut region = graph
         .isolate_region(&[node.id()], &inputs, &outputs)
-        .map_err(|e| invalid(format!("isolate Drift projection {}: {e}", node.name)))?;
+        .map_err(|e| invalid(format!("isolate Drift operation {}: {e}", node.name)))?;
     // The standalone ABI binds weights through its input slots on each run.
-    projection.clear_initializers();
-    prepare(api, &projection)
+    region.clear_initializers();
+    prepare(api, &region)
 }
 
 pub(crate) fn prepare(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {

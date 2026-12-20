@@ -1,14 +1,25 @@
 use super::*;
 
+// round_mode affects only float8e8m0. Schema canonicalization also
+// materializes its default for ordinary half and float conversions.
+fn cast_attributes(node: &Node, opset: u64, like: bool) -> bool {
+    node.attributes
+        .iter()
+        .all(|(name, attr)| match name.as_str() {
+            "to" => !like,
+            "saturate" => opset >= 19 && matches!(attr.as_int(), Some(0 | 1)),
+            "round_mode" => opset >= 24 && matches!(attr.as_str(), Some("up" | "down" | "nearest")),
+            _ => false,
+        })
+}
+
 pub(crate) fn is_cast_like(node: &Node, opset: u64) -> bool {
     node.is_default_domain()
         && node.op_type == "CastLike"
         && opset >= 15
         && matches!(node.inputs(), [Some(_), Some(_)])
         && matches!(node.outputs(), [Some(_)])
-        && node.attributes.iter().all(|(name, attr)| {
-            opset >= 19 && name == "saturate" && matches!(attr.as_int(), Some(0 | 1))
-        })
+        && cast_attributes(node, opset, true)
 }
 
 pub(super) struct CastLikeKernel {
@@ -34,12 +45,7 @@ impl Kernel for CastLikeKernel {
         if source.dtype == target.dtype {
             return self.copy.execute(input, outputs);
         }
-        if !cfg!(target_endian = "little")
-            || !matches!(
-                (source.dtype, target.dtype),
-                (DataType::Int64 | DataType::Bool, DataType::Float32)
-            )
-        {
+        if !cfg!(target_endian = "little") || !cast_supported(source.dtype, target.dtype) {
             return Err(EpError::KernelFailed(format!(
                 "ML Drift CastLike does not support converting {:?} to {:?}",
                 source.dtype, target.dtype
@@ -48,13 +54,12 @@ impl Kernel for CastLikeKernel {
         let mut cached = self.convert.lock().map_err(|_| {
             EpError::KernelFailed("ML Drift CastLike conversion cache lock is poisoned".into())
         })?;
-        let shape = &self.input_shape;
         let kernel = match cached.as_ref() {
             Some(kernel) => kernel,
-            None => cached.insert(CastF32Kernel::compile(
-                &self.copy.backend,
-                std::slice::from_ref(shape),
-                shape.clone(),
+            None => cached.insert(prepare_conversion(
+                Arc::clone(&self.copy.backend),
+                target.dtype,
+                std::slice::from_ref(&self.input_shape),
             )?),
         };
         kernel.execute(input, outputs)
@@ -68,10 +73,7 @@ pub(super) fn cast_target(node: &Node, opset: u64) -> Option<DataType> {
         || opset < 6
         || !matches!(node.inputs(), [Some(_)])
         || node.outputs().len() != 1
-        || !node.attributes.iter().all(|(name, attr)| {
-            name == "to"
-                || (opset >= 19 && name == "saturate" && matches!(attr.as_int(), Some(0 | 1)))
-        })
+        || !cast_attributes(node, opset, false)
     {
         return None;
     }

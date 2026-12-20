@@ -1167,7 +1167,7 @@ impl ExecutionProvider for DriftProvider {
                     )
                     || reduction::collapsible(graph, node).is_some()
                     || causal_conv::claims_dilated(node, graph)
-                    || (drift::graph::standalone_projection(graph, node)
+                    || (drift::graph::standalone_graph_op(graph, node)
                         && self.backend.supports_whole_graph())
                     || fused_matmul::claims_private(graph, node)
                     || fused_matmul::claims_onnx_matrix_product(graph, node)
@@ -1294,10 +1294,10 @@ impl ExecutionProvider for DriftProvider {
             })?;
             return compiler.compile(request, Arc::new(self.control_flow_leaf()), shapes, opset);
         }
-        if drift::graph::standalone_projection(request.graph, request.node)
+        if drift::graph::standalone_graph_op(request.graph, request.node)
             && self.backend.supports_whole_graph()
         {
-            return drift::graph::prepare_projection(
+            return drift::graph::prepare_graph_op(
                 self.backend.primitive_api.clone(),
                 request.graph,
                 request.node,
@@ -1446,8 +1446,8 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
-        if rotary::indexed(node, opset) {
-            if let Err(error) = rotary::admit_indexed(node, opset, shapes, dtypes) {
+        if rotary::dynamic(node, opset) {
+            if let Err(error) = rotary::admit_dynamic(node, opset, shapes, dtypes) {
                 return KernelMatch::unsupported(error.to_string());
             }
             return KernelMatch::Supported {
@@ -2131,6 +2131,32 @@ impl ExecutionProvider for DriftProvider {
                 elementwise::supports(2, shapes, dtypes),
                 "ML Drift FP32 pointwise arithmetic needs compatible broadcast shapes",
             ))
+        } else if node.is_default_domain() && node.op_type == "Split" {
+            let admitted = nxrt_ir::split::Split::parse(node, opset).is_ok_and(|spec| {
+                let Some(data) = shapes.first() else {
+                    return false;
+                };
+                let Some(axis) = nxrt_ir::try_resolve_axis(spec.axis, data.len()) else {
+                    return false;
+                };
+                if !data[axis].is_static() && !matches!(spec.parts, nxrt_ir::split::Parts::Input) {
+                    return false;
+                }
+                let concrete = shapes
+                    .iter()
+                    .map(|shape| {
+                        shape
+                            .iter()
+                            .map(|dim| dim.as_static().unwrap_or(1))
+                            .collect()
+                    })
+                    .collect::<Vec<_>>();
+                region::SplitKernel::admits(&spec, &concrete, dtypes)
+            });
+            Some((
+                admitted,
+                "ML Drift Split needs a rank 1–4 FP32 tensor with valid split sizes",
+            ))
         } else if slice::is_slice(node, opset) {
             Some((
                 slice::supports(node, shapes, dtypes),
@@ -2239,6 +2265,26 @@ impl ExecutionProvider for DriftProvider {
                     .ok()
                     .is_some_and(|spec| region::PadKernel::supports(&spec, shapes, dtypes)),
                 "ML Drift Pad needs rank at most four FP32 data and valid padding inputs",
+            ))
+        } else if is_cast_like(node, opset) {
+            // Only the type of the second operand matters. Its dimensions
+            // may depend on the prompt even when the source is a scalar.
+            let supported = match (shapes, dtypes) {
+                ([data, _], [from, to]) => {
+                    let dims = [data.iter().map(|d| d.as_static().unwrap_or(1)).collect()];
+                    if from == to {
+                        WordLayout::Identity.word_count(&dims, *from).is_some()
+                    } else {
+                        cfg!(target_endian = "little")
+                            && cast_supported(*from, *to)
+                            && cast_elements_or_empty(&dims).is_some()
+                    }
+                }
+                _ => false,
+            };
+            Some((
+                supported,
+                "ML Drift CastLike needs a supported data conversion and type template",
             ))
         } else if let Some(target) = cast_target(node, opset) {
             Some((
@@ -2366,18 +2412,6 @@ impl ExecutionProvider for DriftProvider {
                         |(geometry, dtype)| trilu.storage_bytes(geometry, *dtype).is_some(),
                     );
             }
-            if is_cast_like(node, opset) {
-                return match (shapes, dtypes) {
-                    ([data, _], [from, to]) if from == to => WordLayout::Identity
-                        .word_count(std::slice::from_ref(data), *from)
-                        .is_some(),
-                    ([data, _], [DataType::Int64 | DataType::Bool, DataType::Float32]) => {
-                        cfg!(target_endian = "little")
-                            && cast_elements(std::slice::from_ref(data)).is_some()
-                    }
-                    _ => false,
-                };
-            }
             if node.op_type == "GroupQueryAttention" {
                 return group_query_attention::GroupQueryAttention::parse(node, opset, shapes)
                     .is_some_and(|spec| spec.supports(dtypes));
@@ -2465,11 +2499,6 @@ impl ExecutionProvider for DriftProvider {
             }
             if matches!(node.op_type.as_str(), "AveragePool" | "MaxPool" | "LpPool") {
                 return float_inputs && region::WindowPool::new(node, opset, shapes).is_some();
-            }
-            if node.op_type == "Split" {
-                return nxrt_ir::split::Split::parse(node, opset)
-                    .ok()
-                    .is_some_and(|spec| region::SplitKernel::admits(&spec, shapes, dtypes));
             }
             if node.op_type == "CenterCropPad" {
                 return dtypes == [DataType::Float32, DataType::Int64]
@@ -2879,19 +2908,30 @@ impl ExecutionProvider for DriftProvider {
             }));
         }
         if is_cast_like(node, opset) {
-            let [data, _] = shapes else {
-                return Err(EpError::KernelFailed(
-                    "ML Drift CastLike requires two input shapes".into(),
-                ));
-            };
-            return Ok(Box::new(CastLikeKernel {
-                input_shape: data.clone(),
-                copy: WordLayoutKernel {
-                    backend: Arc::clone(&self.backend),
-                    compiled: Mutex::new(None),
-                    layout: WordLayout::Identity,
-                },
-                convert: Mutex::new(None),
+            let backend = Arc::clone(&self.backend);
+            return Ok(runtime_geometry::prepare("CastLike", move |shapes| {
+                let [data, _] = shapes else {
+                    return Err(EpError::KernelFailed(
+                        "ML Drift CastLike requires two input shapes".into(),
+                    ));
+                };
+                Ok(Box::new(CastLikeKernel {
+                    input_shape: data.clone(),
+                    copy: WordLayoutKernel {
+                        backend: Arc::clone(&backend),
+                        compiled: Mutex::new(None),
+                        layout: WordLayout::Identity,
+                    },
+                    convert: Mutex::new(None),
+                }))
+            }));
+        }
+        if node.is_default_domain() && node.op_type == "Split" {
+            let spec = nxrt_ir::split::Split::parse(node, opset)
+                .map_err(|reason| EpError::KernelFailed(reason.into()))?;
+            let backend = Arc::clone(&self.backend);
+            return Ok(runtime_geometry::prepare("Split", move |shapes| {
+                region::SplitKernel::prepare(Arc::clone(&backend), spec.clone(), shapes)
             }));
         }
         if let Some(target) = cast_target(node, opset) {
@@ -2937,8 +2977,8 @@ impl ExecutionProvider for DriftProvider {
         if packed_attention::matches(node, opset) {
             return packed_attention::prepare(node, Arc::clone(&self.backend));
         }
-        if rotary::indexed(node, opset) {
-            return Ok(rotary::prepare_indexed(
+        if rotary::dynamic(node, opset) {
+            return Ok(rotary::prepare_dynamic(
                 node,
                 opset,
                 Arc::clone(&self.backend),
@@ -3062,11 +3102,6 @@ impl ExecutionProvider for DriftProvider {
                     })?
                     .compile(&backend, shapes)
             }));
-        }
-        if node.op_type == "Split" {
-            let spec = nxrt_ir::split::Split::parse(node, opset)
-                .map_err(|reason| EpError::KernelFailed(reason.into()))?;
-            return region::SplitKernel::prepare(Arc::clone(&self.backend), spec, shapes);
         }
         if let Some(crop) = region::CenterCropPad::parse(node, opset, shapes) {
             return Ok(crop.prepare(Arc::clone(&self.backend)));
@@ -3572,6 +3607,33 @@ mod tests {
         assert!(bundled_backend(dir, None).unwrap_err().contains("Multiple"));
         assert_eq!(bundled_backend(dir, Some(b"opencl")).unwrap(), cl);
         assert_eq!(bundled_backend(dir, Some(b"metal")).unwrap(), metal);
+    }
+
+    #[test]
+    fn canonical_cast_round_mode_keeps_half_conversion_available() {
+        use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+        for version in [25, 28, 29] {
+            let mut g = nxrt_ir::Graph::new();
+            g.set_opset_import("", version);
+            let x = g.create_value(DataType::BFloat16, nxrt_ir::static_shape([7]));
+            let y = g.create_value(DataType::Float32, nxrt_ir::static_shape([7]));
+            g.set_inputs(vec![x]);
+            g.set_outputs(vec![y]);
+            let mut node = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![y]);
+            node.attributes.insert("to".into(), Attribute::Int(1));
+            let id = g.insert_node(node);
+            region_defaults().run(&mut g, &PassContext::new()).unwrap();
+            assert_eq!(
+                g.node(id).attr("round_mode").and_then(Attribute::as_str),
+                Some("up")
+            );
+            assert_eq!(cast_target(g.node(id), version), Some(DataType::Float32));
+            assert_eq!(cast_target(g.node(id), 23), None);
+            g.node_mut(id)
+                .attributes_mut()
+                .insert("round_mode".into(), Attribute::String(b"invalid".to_vec()));
+            assert_eq!(cast_target(g.node(id), version), None);
+        }
     }
 
     #[test]

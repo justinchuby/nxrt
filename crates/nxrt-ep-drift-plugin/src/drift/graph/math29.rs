@@ -2,27 +2,91 @@
 use super::*;
 use nxrt_ir::standard_math::{Math, gated, unary};
 
-pub(super) fn parse(g: &Graph, node: &Node, version: u64) -> Option<Math> {
-    let math = unary(node, version).or_else(|| gated(node, version))?;
+#[derive(Clone, Copy)]
+pub(super) enum Operation {
+    Standard(Math),
+    Softplus,
+    Exp,
+}
+
+impl Operation {
+    fn input_count(self) -> usize {
+        match self {
+            Self::Standard(math) => math.input_count(),
+            Self::Softplus | Self::Exp => 1,
+        }
+    }
+
+    fn axis(self, rank: usize) -> std::result::Result<Option<usize>, String> {
+        match self {
+            Self::Standard(math) => math.axis(rank),
+            Self::Softplus | Self::Exp => Ok(None),
+        }
+    }
+}
+
+pub(super) fn parse(g: &Graph, node: &Node, version: u64) -> Option<Operation> {
+    let (math, dtype) = checked_math(g, node, version)?;
+    // The vector FP32 GLU shaders and projection fusions are handled separately.
+    (dtype != DataType::Float32 || math.input_count() == 1).then_some(math)
+}
+
+pub(super) fn standalone(g: &Graph, node: &Node) -> bool {
+    checked_math(g, node, g.effective_opset(node).unwrap_or(0))
+        .is_some_and(|(math, dtype)| dtype != DataType::Float32 || math.input_count() == 2)
+}
+
+fn checked_math(g: &Graph, node: &Node, version: u64) -> Option<(Operation, DataType)> {
     let x = g.value(node.input_values().next()?);
-    match x.dtype() {
-        // The vector FP32 GLU shaders and projection fusions are handled separately.
-        DataType::Float32 if math.input_count() == 1 => (),
-        DataType::Float16 | DataType::BFloat16 => (),
-        _ => return None,
+    let math = if matches!(node.op_type.as_str(), "Softplus" | "Exp")
+        && version >= 6
+        && node.is_default_domain()
+        && node.overload.is_empty()
+        && !node.has_runtime_artifact()
+        && node.attributes.is_empty()
+        && matches!(node.inputs(), [Some(_)])
+        && matches!(node.outputs(), [Some(_)])
+        && matches!(x.dtype(), DataType::Float16 | DataType::BFloat16)
+    {
+        if node.op_type == "Exp" {
+            Operation::Exp
+        } else {
+            Operation::Softplus
+        }
+    } else {
+        Operation::Standard(unary(node, version).or_else(|| gated(node, version))?)
+    };
+    if !matches!(
+        x.dtype(),
+        DataType::Float32 | DataType::Float16 | DataType::BFloat16
+    ) {
+        return None;
     }
     let shape = x.tensor_shape()?;
+    if shape.contains(&nxrt_ir::Dim::Static(0))
+        || (x.dtype() == DataType::Float32 && math.input_count() == 2 && shape.len() > 4)
+    {
+        return None;
+    }
     math.axis(shape.len()).ok()?;
     if node.input_values().chain(node.output_values()).any(|id| {
         let v = g.value(id);
-        v.dtype() != x.dtype() || v.tensor_shape() != Some(shape)
+        // Independently inferred projections may name the same dynamic
+        // sequence differently. Concrete specialization checks every extent.
+        v.dtype() != x.dtype()
+            || v.tensor_shape().is_none_or(|dims| {
+                !dims
+                    .iter()
+                    .map(|d| d.as_static())
+                    .eq(shape.iter().map(|d| d.as_static()))
+            })
     }) {
         return None;
     }
-    if matches!(math, Math::SwiGlu { alpha } if !alpha.is_finite()) {
+    if matches!(math, Operation::Standard(Math::SwiGlu { alpha }) if !alpha.is_finite()) {
         return None;
     }
-    Some(math)
+    Some((math, x.dtype()))
 }
 
 // Return (vector steps, vector stride, shared prefix across lanes).
@@ -44,7 +108,7 @@ pub(super) fn emit(
     node: &Node,
     inputs: &[Value],
     output: ValueId,
-    op: Math,
+    op: Operation,
 ) -> Result<Value> {
     let shape = logical_shape(g, output)?;
     let total = nxrt_ir::checked_numel(&shape)
@@ -144,7 +208,14 @@ pub(super) fn emit(
     } else {
         String::new()
     };
-    let body = expression(op, carry);
+    let body = match op {
+        Operation::Standard(math) => expression(math, carry),
+        Operation::Exp => "float result = exp(v);".into(),
+        Operation::Softplus => format!(
+            "float value = v; {} float result = value;",
+            crate::unary_shader::SOFTPLUS
+        ),
+    };
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -310,7 +381,12 @@ mod tests {
                     admits_source(&g) && admits_default_whole_partition(&g),
                     "{op} {dt:?}"
                 );
+                assert_eq!(
+                    standalone_graph_op(&g, g.node(NodeId(0))),
+                    dt != DataType::Float32 || matches!(op, "SwiGLU" | "GeGLU")
+                );
                 g.set_opset_import("", 27);
+                assert!(!standalone_graph_op(&g, g.node(NodeId(0))));
                 assert!(!admits_source(&g));
             }
             assert!(!admits_source(&graph(op, DataType::Float64, None)));
@@ -409,7 +485,16 @@ mod tests {
             };
             let data = [-0.5, -0.25, 0., 0.25, 1.].map(bits).repeat(9);
             let up = [2., -1., 1.5, 0.5, -2.].map(bits).repeat(9);
-            for name in ["Expm1", "Log1p", "LogCumSumExp", "SwiGLU", "GeGLU", "tanh"] {
+            for name in [
+                "Softplus",
+                "Exp",
+                "Expm1",
+                "Log1p",
+                "LogCumSumExp",
+                "SwiGLU",
+                "GeGLU",
+                "tanh",
+            ] {
                 let mut g = graph(if name == "tanh" { "GeGLU" } else { name }, dt, None);
                 let mut inputs = vec![data.as_slice()];
                 if g.inputs().len() == 2 {
@@ -430,6 +515,8 @@ mod tests {
                     let x = decode(data[i]);
                     let y = decode(up[i]);
                     let expected = match name {
+                        "Softplus" => x.exp().ln_1p(),
+                        "Exp" => x.exp(),
                         "Expm1" => x.exp_m1(),
                         "Log1p" => x.ln_1p(),
                         "LogCumSumExp" => x + ((i / 15 + 1) as f32).ln(),

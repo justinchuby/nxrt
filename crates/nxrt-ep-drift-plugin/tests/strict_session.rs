@@ -2913,6 +2913,39 @@ fn check_bit_cast(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> 
     Ok(())
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_cast_like_dynamic_template() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    check_cast_like(&build)?;
+    for dtype in [DataType::Float32, DataType::BFloat16, DataType::Float16] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let seq = Dim::Symbolic(graph.intern_symbol("seq"));
+        let x = graph.create_named_value("x", dtype, static_shape([3]));
+        let target =
+            graph.create_named_value("template", DataType::Float32, vec![seq, Dim::Static(3)]);
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([3]));
+        graph.set_inputs(vec![x, target]);
+        graph.set_outputs(vec![y]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "CastLike",
+            vec![Some(x), Some(target)],
+            vec![y],
+        ));
+        let mut session = build(graph)?;
+        let values = [1.0, 0.25, -2.5];
+        let x = elementary_contrib_tensor(dtype, &[3], &values)?;
+        for rows in [1, 5] {
+            let template = Tensor::from_f32(&[rows, 3], &vec![0.; rows * 3])?;
+            let out = session.run(&[("x", &x), ("template", &template)])?;
+            assert_eq!(out[0].to_vec_f32(), values);
+        }
+    }
+    Ok(())
+}
+
 fn check_cast_like(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -7001,6 +7034,7 @@ fn check_causal_conv_with_state(
         (DataType::Float32, 29, false, 2, false, false),
         (DataType::Float16, 27, false, 1, true, true),
         (DataType::BFloat16, 27, false, 1, false, false),
+        (DataType::BFloat16, 29, false, 2, false, true),
         (DataType::Float32, 18, true, 1, true, true),
     ] {
         let history = (kernel - 1) * dilation;
@@ -7046,6 +7080,12 @@ fn check_causal_conv_with_state(
                 slots.push(state);
             }
             let y = graph.create_named_value("y", dtype, static_shape([batch, channels, chunk]));
+            if opset == 29 && dtype == DataType::BFloat16 {
+                let seq = Dim::Symbolic(graph.intern_symbol("chunk"));
+                let shape = vec![Dim::Static(batch), Dim::Static(channels), seq];
+                graph.value_mut(x).set_shape(shape.clone());
+                graph.value_mut(y).set_shape(shape);
+            }
             graph.add_output(y);
             let mut outputs = vec![y];
             if present {
@@ -15679,6 +15719,48 @@ fn strict_narrow_add() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_dynamic_half_attention() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let seq = Dim::Symbolic(graph.intern_symbol("keys"));
+        let q = graph.create_named_value("q", dtype, static_shape([1, 4, 2, 8]));
+        let kv_shape = vec![Dim::Static(1), Dim::Static(2), seq, Dim::Static(8)];
+        let k = graph.create_named_value("k", dtype, kv_shape.clone());
+        let v = graph.create_named_value("v", dtype, kv_shape);
+        let y = graph.create_named_value("y", dtype, static_shape([1, 4, 2, 8]));
+        graph.set_inputs(vec![q, k, v]);
+        graph.set_outputs(vec![y]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v)],
+            vec![y],
+        ));
+        let mut session = build(graph)?;
+        let tensor = elementary_contrib_tensor;
+        let query = tensor(dtype, &[1, 4, 2, 8], &[0.; 64])?;
+        for keys in [3, 9, 3] {
+            let shape = [1, 2, keys, 8];
+            let key = tensor(dtype, &shape, &vec![1.; 16 * keys])?;
+            let values = (0..16 * keys).map(|i| (i / 8) as f32).collect::<Vec<_>>();
+            let value = tensor(dtype, &shape, &values)?;
+            let actual = session.run(&[("q", &query), ("k", &key), ("v", &value)])?;
+            let expected = (0..64)
+                .map(|i| (i / 32 * keys + keys / 2) as f32)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual[0].as_bytes(),
+                tensor(dtype, &[1, 4, 2, 8], &expected)?.as_bytes()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_narrow_add_refuses_unbounded_caller_output() -> anyhow::Result<()> {
     use nxrt_memory_api::{
         AllocationReleaseOutcome, DeviceAllocator, DeviceKey, HostAllocator, MemoryError,
@@ -19862,6 +19944,39 @@ fn check_window_pool(
             "strict {op} include_pad={include_pad}: expected {expected:?}, got {actual:?}"
         );
         println!("PASS: strict FP32 {op} with asymmetric padding and include_pad={include_pad}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_symbolic_split_changes_sequence_length() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let seq = Dim::Symbolic(graph.intern_symbol("seq"));
+    let mut data = |name, width| {
+        graph.create_named_value(
+            name,
+            DataType::Float32,
+            vec![Dim::Static(1), seq, Dim::Static(width)],
+        )
+    };
+    let x = data("x", 5);
+    let a = data("a", 2);
+    let b = data("b", 3);
+    let sizes = graph.create_named_value("sizes", DataType::Int64, static_shape([2]));
+    graph.set_inputs(vec![x, sizes]);
+    graph.set_outputs(vec![a, b]);
+    let mut node = Node::new(NodeId(0), "Split", vec![Some(x), Some(sizes)], vec![a, b]);
+    node.attributes.insert("axis".into(), Attribute::Int(-1));
+    graph.insert_node(node);
+    let mut session = strict_test_builder()?(graph)?;
+    let sizes = Tensor::from_i64(&[2], &[2, 3])?;
+    for rows in [2, 1, 7] {
+        let data = Tensor::from_f32(&[1, rows, 5], &[1., 2., 3., 4., 5.].repeat(rows))?;
+        let outputs = session.run(&[("x", &data), ("sizes", &sizes)])?;
+        assert_eq!(outputs[0].to_vec_f32(), [1., 2.].repeat(rows));
+        assert_eq!(outputs[1].to_vec_f32(), [3., 4., 5.].repeat(rows));
     }
     Ok(())
 }

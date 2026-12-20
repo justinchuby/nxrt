@@ -324,7 +324,7 @@ mod tests {
             let mut shape = static_shape([1, 2, 16]);
             shape[2] = Dim::Symbolic(SymbolId(0));
             g.value_mut(x).set_shape(shape);
-            assert!(standalone_projection(&g, g.node(NodeId(0))));
+            assert!(standalone_graph_op(&g, g.node(NodeId(0))));
             let y = g.outputs()[0];
             let mut input = static_shape([1, 2, 16]);
             let mut output = static_shape([1, 2, 8]);
@@ -332,10 +332,10 @@ mod tests {
             output[1] = Dim::Symbolic(SymbolId(2));
             g.value_mut(x).set_shape(input);
             g.value_mut(y).set_shape(output);
-            assert!(standalone_projection(&g, g.node(NodeId(0))));
+            assert!(standalone_graph_op(&g, g.node(NodeId(0))));
             g.value_mut(y).set_shape(static_shape([1, 2, 8]));
             g.value_mut(x).set_shape(static_shape([1, 2, 17]));
-            assert!(!standalone_projection(&g, g.node(NodeId(0))));
+            assert!(!standalone_graph_op(&g, g.node(NodeId(0))));
         }
     }
 

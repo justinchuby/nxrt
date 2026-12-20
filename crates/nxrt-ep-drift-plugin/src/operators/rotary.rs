@@ -86,20 +86,27 @@ fn storage(dtype: DataType) -> Option<i32> {
     }
 }
 
-pub(super) fn indexed(node: &Node, opset: u64) -> bool {
+pub(super) fn dynamic(node: &Node, opset: u64) -> bool {
     is_multimodal(node, opset)
         || (node.is_default_domain()
             && node.op_type == "RotaryEmbedding"
             && opset >= 23
-            && matches!(node.inputs(), [Some(_), Some(_), Some(_), Some(_)]))
+            && matches!(
+                node.inputs(),
+                [Some(_), Some(_), Some(_)] | [Some(_), Some(_), Some(_), Some(_)]
+            ))
 }
 
-fn operands<T>(values: &[T], multi: bool) -> Option<(&T, &T, &T, &T)> {
-    let [x, a, b, c] = values else { return None };
-    Some(if multi { (x, a, b, c) } else { (x, c, a, b) })
+fn operands<T>(values: &[T], multi: bool) -> Option<(&T, Option<&T>, &T, &T)> {
+    match values {
+        [x, pos, cos, sin] if multi => Some((x, Some(pos), cos, sin)),
+        [x, cos, sin, pos] => Some((x, Some(pos), cos, sin)),
+        [x, cos, sin] if !multi => Some((x, None, cos, sin)),
+        _ => None,
+    }
 }
 
-pub(super) fn admit_indexed(
+pub(super) fn admit_dynamic(
     node: &Node,
     opset: u64,
     shapes: &[Shape],
@@ -108,24 +115,28 @@ pub(super) fn admit_indexed(
     let multi = is_multimodal(node, opset);
     let failure = || {
         EpError::KernelFailed(format!(
-            "ML Drift {} requires rank-3 or rank-4 FP32, FP16 or BF16 activations, INT64 {} positions and matching rank-2 caches covering the rotary dimension",
+            "ML Drift {} requires matching FP32, FP16 or BF16 activation and caches. Use rank-3 caches for preselected positions or rank-2 caches with INT64 position IDs",
             node.op_type,
-            if multi { "[3,B,S]" } else { "[B,S]" }
         ))
     };
     let (activation, positions, cos, sin) = operands(shapes, multi).ok_or_else(failure)?;
     let (dtype, pos, cos_dtype, sin_dtype) = operands(dtypes, multi).ok_or_else(failure)?;
     let attrs = RotaryAttributes::parse(node, multi).ok_or_else(failure)?;
+    let cache_rank = if positions.is_some() { 2 } else { 3 };
     if storage(*dtype).is_none()
-        || *pos != DataType::Int64
+        || pos.is_some_and(|ty| *ty != DataType::Int64)
         || dtype != cos_dtype
         || dtype != sin_dtype
-        || !matches!(node.inputs(), [Some(_), Some(_), Some(_), Some(_)])
+        || shapes.len() != node.inputs().len()
+        || dtypes.len() != shapes.len()
+        || node.inputs().iter().any(Option::is_none)
         || !matches!(node.outputs(), [Some(_)])
-        || positions.len() != 2 + usize::from(multi)
-        || cos.len() != 2
-        || sin.len() != 2
-        || (multi && positions[0].as_static().is_some_and(|extent| extent != 3))
+        || cos.len() != cache_rank
+        || sin.len() != cache_rank
+        || positions.is_some_and(|p| {
+            p.len() != 2 + usize::from(multi)
+                || (multi && p[0].as_static().is_some_and(|extent| extent != 3))
+        })
         || !(activation.len() == 4 || (activation.len() == 3 && attrs.heads > 0))
     {
         return Err(failure());
@@ -140,8 +151,8 @@ pub(super) fn admit_indexed(
     Ok(())
 }
 
-pub(super) fn prepare_indexed(node: &Node, opset: u64, backend: Arc<Backend>) -> Box<dyn Kernel> {
-    Box::new(IndexedDispatch {
+pub(super) fn prepare_dynamic(node: &Node, opset: u64, backend: Arc<Backend>) -> Box<dyn Kernel> {
+    Box::new(RotaryDispatch {
         opset,
         node: node.clone(),
         backend,
@@ -151,14 +162,14 @@ pub(super) fn prepare_indexed(node: &Node, opset: u64, backend: Arc<Backend>) ->
 
 type CompiledRotary = (Vec<Vec<usize>>, DataType, Box<dyn Kernel>);
 
-struct IndexedDispatch {
+struct RotaryDispatch {
     opset: u64,
     node: Node,
     backend: Arc<Backend>,
     compiled: Mutex<Option<CompiledRotary>>,
 }
 
-impl Kernel for IndexedDispatch {
+impl Kernel for RotaryDispatch {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let shapes = inputs
             .iter()
@@ -168,21 +179,21 @@ impl Kernel for IndexedDispatch {
             operands(inputs, is_multimodal(&self.node, self.opset))
         else {
             return Err(EpError::KernelFailed(
-                "ML Drift indexed rotary requires four inputs".into(),
+                "ML Drift rotary requires activation, cosine and sine caches and optional positions".into(),
             ));
         };
         let dtype = activation.dtype;
         if storage(dtype).is_none()
-            || positions.dtype != DataType::Int64
+            || positions.is_some_and(|p| p.dtype != DataType::Int64)
             || cos.dtype != dtype
             || sin.dtype != dtype
         {
             return Err(EpError::KernelFailed(
-                "ML Drift indexed rotary requires matching FP32, FP16, or BF16 activation and caches with INT64 positions".into(),
+                "ML Drift rotary requires matching FP32, FP16, or BF16 activation and caches with optional INT64 positions".into(),
             ));
         }
         let mut compiled = self.compiled.lock().map_err(|_| {
-            EpError::KernelFailed("ML Drift indexed rotary graph cache lock was poisoned".into())
+            EpError::KernelFailed("ML Drift rotary graph cache lock was poisoned".into())
         })?;
         let kernel = match compiled.as_ref() {
             Some((cached, cached_dtype, kernel)) if cached == &shapes && *cached_dtype == dtype => {
@@ -191,7 +202,7 @@ impl Kernel for IndexedDispatch {
             _ => {
                 let plan = Rotary::parse(&self.node, self.opset, &shapes).ok_or_else(|| {
                     EpError::KernelFailed(format!(
-                        "ML Drift indexed rotary input and cache dimensions do not agree with the position streams and rotary sections: {shapes:?}"
+                        "ML Drift rotary input and cache dimensions do not agree with the position streams and rotary sections: {shapes:?}"
                     ))
                 })?;
                 let kernel = plan.compile_dtype(Arc::clone(&self.backend), dtype)?;
@@ -951,6 +962,12 @@ fn indexed_rotary_checks_cache_types_and_position_order() {
         (0..4).map(|i| Some(ValueId(i))).collect(),
         vec![ValueId(4)],
     );
+    let preselected = Node::new(
+        NodeId(1),
+        "RotaryEmbedding",
+        (0..3).map(|i| Some(ValueId(i))).collect(),
+        vec![ValueId(5)],
+    );
     let shapes = [
         static_shape([1, 4, 2, 16]),
         static_shape([12, 8]),
@@ -959,10 +976,17 @@ fn indexed_rotary_checks_cache_types_and_position_order() {
     ];
     for dtype in [DataType::Float16, DataType::BFloat16, DataType::Float32] {
         let mut types = [dtype, dtype, dtype, DataType::Int64];
-        assert!(indexed(&node, 29));
-        assert!(!indexed(&node, 22));
-        admit_indexed(&node, 29, &shapes, &types).unwrap();
+        assert!(dynamic(&node, 29));
+        assert!(!dynamic(&node, 22));
+        admit_dynamic(&node, 29, &shapes, &types).unwrap();
+        let caches = [
+            shapes[0].clone(),
+            static_shape([1, 2, 8]),
+            static_shape([1, 2, 8]),
+        ];
+        admit_dynamic(&preselected, 29, &caches, &types[..3]).unwrap();
+        assert!(admit_dynamic(&preselected, 29, &shapes[..3], &types[..3]).is_err());
         types.swap(1, 3);
-        assert!(admit_indexed(&node, 29, &shapes, &types).is_err());
+        assert!(admit_dynamic(&node, 29, &shapes, &types).is_err());
     }
 }
