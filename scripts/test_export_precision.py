@@ -11,6 +11,7 @@ import onnx
 import onnx_ir as ir
 
 import export_precision as precision
+from onnx_projections import use_transposed_gemm
 
 
 def model_with_weight(dtype):
@@ -18,6 +19,49 @@ def model_with_weight(dtype):
     weight = ir.val("projection", const_value=tensor)
     graph = ir.Graph([], [weight], nodes=[], initializers=[weight], name="tower")
     return ir.Model(graph, ir_version=10)
+
+
+class ProjectionTest(unittest.TestCase):
+    def test_gemm_29_preserves_leading_dimensions_and_weight_bytes(self):
+        from onnx.reference import ReferenceEvaluator
+
+        matrix = np.arange(15, dtype=np.float32).reshape(5, 3)
+        for shape in ((3,), (2, 3), (2, 4, 3), (2, 1, 4, 3)):
+            with self.subTest(shape=shape):
+                x = ir.val("x", ir.DataType.FLOAT, shape=shape)
+                w = ir.val("weight", const_value=ir.tensor(matrix))
+                transpose = ir.node("Transpose", [w], {"perm": [1, 0]})
+                y = ir.val("y", ir.DataType.FLOAT, shape=(*shape[:-1], 5))
+                projection = ir.node("MatMul", [x, transpose.outputs[0]], outputs=[y])
+                graph = ir.Graph([x], [y], nodes=[transpose, projection],
+                                 initializers=[w], opset_imports={"": 29}, name="projection")
+                use_transposed_gemm(graph)
+                model = ir.to_proto(ir.Model(graph, ir_version=14))
+                onnx.checker.check_model(model, full_check=True)
+                self.assertEqual([n.op_type for n in model.graph.node], ["Gemm"])
+                self.assertEqual(model.graph.initializer[0].raw_data, matrix.tobytes())
+                values = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+                actual, = ReferenceEvaluator(model).run(None, {"x": values})
+                np.testing.assert_array_equal(actual, values @ matrix.T)
+
+    def test_shared_transpose_and_unsupported_layouts(self):
+        for opset, shape, perm in (
+            (28, (5, 3), [1, 0]),
+            (29, (3, 5), [0, 1]),
+            (29, (2, 5, 3), [0, 2, 1]),
+            (29, (5, 3), None),
+        ):
+            with self.subTest(opset=opset, shape=shape, perm=perm):
+                x = ir.val("x", ir.DataType.FLOAT, shape=[2, 3])
+                w = ir.val("weight", const_value=ir.tensor(np.ones(shape, np.float32)))
+                t = ir.node("Transpose", [w], {"perm": perm} if perm else {})
+                mm = ir.node("MatMul", [x, t.outputs[0]])
+                graph = ir.Graph([x], [mm.outputs[0], t.outputs[0]], nodes=[t, mm],
+                                 initializers=[w], opset_imports={"": opset})
+                use_transposed_gemm(graph)
+                self.assertEqual(list(graph), [t, mm])
+                self.assertEqual(mm.op_type, "Gemm" if perm is None else "MatMul")
+                self.assertIs(mm.inputs[1], w if perm is None else t.outputs[0])
 
 
 class ExportPrecisionTest(unittest.TestCase):
