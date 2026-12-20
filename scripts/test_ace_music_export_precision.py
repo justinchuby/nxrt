@@ -202,6 +202,55 @@ class CheckpointPrecisionTest(unittest.TestCase):
         self.assertEqual(sum(n.op_type == "Cast" for n in graph), 3)
         self.assertTrue(all(v.dtype == ir.DataType.FLOAT for v in graph.outputs))
 
+    def test_affine_tied_embedding_and_projection_keep_packed_row_ranges(self):
+        import json
+        import torch
+        from safetensors.torch import save_file
+
+        import convert_ace_music_v1_flash_mobius_opset29 as ace
+
+        with tempfile.TemporaryDirectory() as directory, export_precision.export_scope("FP32 activation ports"):
+            base = Path(directory)
+            (base / "config.json").write_text(json.dumps({
+                "quantization": {"mode": "affine", "group_size": 32, "bits": 4}
+            }))
+            prefix = "language_model.model.embed_tokens"
+            raw = {
+                prefix + ".weight": torch.full((12, 8), 0x76543210, dtype=torch.uint32),
+                prefix + ".scales": torch.ones(12, 2, dtype=torch.bfloat16),
+                prefix + ".biases": torch.zeros(12, 2, dtype=torch.bfloat16),
+                "language_model.model.layers.0.linear_attn.conv1d.weight": torch.ones(4, 3, 1, dtype=torch.bfloat16),
+            }
+            source = base / "model.safetensors"
+            save_file(raw, source)
+            weights = ace._affine_lm_weights(base, base / "lm.safetensors")
+            self.assertEqual((base / "lm.safetensors").read_bytes(), source.read_bytes())
+            self.assertEqual(weights["model.language_model.layers.0.linear_attn.conv1d.weight"].shape, (4, 1, 3))
+            table = weights["model.language_model.embed_tokens.weight"]
+            gb, op = ace._start_builder("tied")
+            ids = ace._add_input(gb, "ids", ace.ir.DataType.INT64, ["batch", "sequence"])
+            x = op.Gather(ace._initializer(gb, "embed", table), ids, axis=0)
+            y = ace._linear(gb, x, "head", table[3:9])
+            y.name = "logits"
+            y.type = ace.ir.TensorType(ace.ir.DataType.FLOAT)
+            y.shape = ace.ir.Shape(["batch", "sequence", 6])
+            path = base / "tied.onnx"
+            ace._save_model_external(ace._finish_model(gb, [y]), path)
+            graph = onnx.load(path, load_external_data=False).graph
+            nodes = [node.op_type for node in graph.node]
+            self.assertEqual(nodes.count("Unpack"), 2)
+            self.assertEqual(nodes.count("Gather"), 3)
+            self.assertLess(max(i for i, op in enumerate(nodes) if op == "Gather"), nodes.index("Unpack"))
+            self.assertEqual(nodes[-3:], ["Flatten", "Gemm", "Cast"])
+            spans = {v.name: {kv.key: kv.value for kv in v.external_data} for v in graph.initializer}
+            for part, stride in (("words", 32), ("scales", 4), ("offsets", 4)):
+                full, head = spans["embed." + part], spans["head.weight." + part]
+                self.assertEqual(head["location"], "lm.safetensors")
+                self.assertEqual(int(head["offset"]), int(full["offset"]) + 3 * stride)
+                self.assertEqual(int(head["length"]), 6 * stride)
+            with self.assertRaisesRegex(ValueError, "whole UINT32"):
+                ace.AffineMatrix(table.words, table.scales, table.offsets, 4, 31)
+
     def test_looped_lm_preserves_each_stage(self):
         import torch
         from safetensors.torch import save_file

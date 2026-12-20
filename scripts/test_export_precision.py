@@ -22,6 +22,39 @@ def model_with_weight(dtype):
 
 
 class ProjectionTest(unittest.TestCase):
+    def test_grouped_affine_embedding_and_gemm_match_dense_weights(self):
+        from onnx.reference import ReferenceEvaluator
+        from onnx_projections import lower_affine_matrix
+
+        for bits in (2, 4, 8):
+            codes = np.arange(4 * 64, dtype=np.uint32).reshape(4, 2, 32) % (1 << bits)
+            per_word = 32 // bits
+            shifts = np.arange(per_word, dtype=np.uint32) * bits
+            words = np.bitwise_or.reduce(codes.reshape(4, 2, -1, per_word) << shifts, axis=-1)
+            scales = np.arange(1, 9, dtype=np.float16).reshape(4, 2, 1) / np.float16(64)
+            offsets = np.arange(-4, 4, dtype=np.float16).reshape(4, 2, 1) / np.float16(8)
+            dense = (codes.astype(np.float16) * scales + offsets).reshape(4, 64)
+            table = ir.val("table", const_value=ir.tensor(dense))
+            parts = [ir.val(name, const_value=ir.tensor(data)) for name, data in
+                     zip(("words", "scales", "offsets"), (words, scales, offsets))]
+            ids = ir.val("indices", ir.DataType.INT64, shape=(1, 3))
+            x = ir.val("x", ir.DataType.FLOAT16, shape=(1, 64))
+            y = ir.val("y", ir.DataType.FLOAT16, shape=(1, 4))
+            rows = ir.val("rows", ir.DataType.FLOAT16, shape=(1, 3, 64))
+            gather = ir.node("Gather", [table, ids], outputs=[rows])
+            product = ir.node("Gemm", [x, table], {"transB": 1}, outputs=[y])
+            graph = ir.Graph([x, ids], [rows, y], nodes=[gather, product], initializers=[table, *parts],
+                             name="affine", opset_imports={"": 29})
+            lower_affine_matrix(graph, table, parts, bits, 32)
+            self.assertNotIn("table", graph.initializers)
+            proto = ir.to_proto(ir.Model(graph, ir_version=14))
+            onnx.checker.check_model(proto, full_check=True)
+            indices = np.array([[3, -2, 0]], dtype=np.int64)
+            a = np.eye(1, 64, k=35, dtype=np.float16)
+            selected, projected = ReferenceEvaluator(proto).run(["rows", "y"], {"x": a, "indices": indices})
+            np.testing.assert_array_equal(selected, dense[indices])
+            np.testing.assert_array_equal(projected, a @ dense.T)
+
     def test_identity_casts_follow_schema_types_and_keep_rounding(self):
         for dtype in (ir.DataType.FLOAT16, ir.DataType.BFLOAT16):
             with self.subTest(dtype=dtype):
