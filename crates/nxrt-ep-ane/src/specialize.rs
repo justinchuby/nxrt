@@ -360,6 +360,20 @@ impl Compiler<'_> {
                 Ok(b.squeeze(&b.slice(&x, begin, size)?, &[axis])?)
             }
             "Reshape" => reshape(b, &x, &target),
+            "Squeeze"
+                if n.inputs().len() == 2
+                    && n.attributes.is_empty()
+                    && g.effective_opset(n).is_some_and(|v| v >= 13) =>
+            {
+                let axes = param(1)?;
+                // Restoring just the removed singleton axes must recover the input.
+                if dims(g, input(n, 1)?)? != [axes.len()]
+                    || nxrt_ir::shape_transform::unsqueeze(&target, &axes, 1)? != x.shape()
+                {
+                    return Err(format!("Squeeze axes {axes:?} cannot remove singleton dimensions from {:?} to produce {target:?}", x.shape()).into());
+                }
+                reshape(b, &x, &target)
+            }
             "Unsqueeze" => reshape(
                 b,
                 &x,

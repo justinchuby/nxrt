@@ -182,6 +182,18 @@ fn run_vision_case(
         "{name} projected width"
     );
 
+    if name == "internvl" {
+        assert!(
+            built
+                .model
+                .artifact
+                .graph
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "Shape"
+                    && matches!(n.attr("end"), Some(nxrt_ir::Attribute::Int(1))))
+        );
+    }
     check_attention_graph(name, &built.model.artifact.graph);
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(

@@ -1355,3 +1355,29 @@ fn channels_last_filter_matches_ane_output() {
         }
     }
 }
+
+#[test]
+fn unbatched_spatial_shuffle_checks_the_removed_axis() {
+    for axis in [0i64, -4, 1] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([3, 16, 24]));
+        g.add_input(x);
+        let batch = weight(&mut g, DataType::Int64, &[1], &[0i64]);
+        let batched = op(&mut g, "Unsqueeze", &[x, batch], &[1, 3, 16, 24], &[]);
+        let packed = op(
+            &mut g,
+            "SpaceToDepth",
+            &[batched],
+            &[1, 12, 8, 12],
+            &[
+                ("blocksize", Attribute::Int(2)),
+                ("mode", Attribute::String(b"CRD".to_vec())),
+            ],
+        );
+        let remove = weight(&mut g, DataType::Int64, &[1], &[axis]);
+        let y = op(&mut g, "Squeeze", &[packed, remove], &[12, 8, 12], &[]);
+        g.add_output(y);
+        assert_eq!(build(&g).is_ok(), axis != 1, "axis {axis}");
+    }
+}

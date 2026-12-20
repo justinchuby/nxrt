@@ -2180,6 +2180,43 @@ fn static_fast_paths_emit_minimal_opset29_graphs() {
     let pu_imp = import_pt2_bytes(&pu_pt2, &ImportOptions::default()).unwrap();
     assert_eq!(non_const_ops(&pu_imp.graph), vec!["SpaceToDepth"]);
 
+    for (target, factor, op, input, output) in [
+        (
+            "pixel_shuffle",
+            "upscale_factor",
+            "DepthToSpace",
+            [8, 2, 3],
+            [2, 4, 6],
+        ),
+        (
+            "pixel_unshuffle",
+            "downscale_factor",
+            "SpaceToDepth",
+            [2, 4, 6],
+            [8, 2, 3],
+        ),
+    ] {
+        let pt2 = build_stateless_pt2(
+            &[("x", 7, &input)],
+            &["y"],
+            json!([{
+                "target": format!("torch.ops.aten.{target}.default"),
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "x"}}},
+                    {"name": factor, "arg": {"as_int": 2}}
+                ],
+                "outputs": [{"as_tensor": {"name": "y"}}],
+                "name": target
+            }]),
+            vec![("y", 7, &output)],
+        );
+        let imported = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
+        assert_eq!(
+            non_const_ops(&imported.graph),
+            vec!["Unsqueeze", op, "Squeeze"]
+        );
+    }
+
     // 6. logcumsumexp -> single opset 29 LogCumSumExp
     let lcse_pt2 = build_stateless_pt2(
         &[("x", 7, &[4])],
