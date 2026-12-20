@@ -1125,7 +1125,11 @@ steps:
             workflow,
             backend,
             crate::MemoryStrategyPlan::unknown(0, None, "batch admission test"),
-            nxrt_ort::PipelineModels::hosted(directory, nxrt_ort::SessionOptions::default(), None),
+            crate::pipeline::WorkflowModels::hosted(
+                directory,
+                crate::engine::LoadOptions::default(),
+                None,
+            ),
             None,
             crate::ProcessorAllocationScope::standalone(16 * 1024 * 1024),
         )

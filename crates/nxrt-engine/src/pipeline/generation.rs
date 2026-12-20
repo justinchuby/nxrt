@@ -2184,9 +2184,9 @@ fn test_decoder_runtime_inner(shape: TestSessionShape) -> anyhow::Result<Workflo
         workflow,
         crate::EngineDecodeBackend::Ort,
         crate::MemoryStrategyPlan::unknown(0, None, "hosted test interpreter"),
-        nxrt_ort::PipelineModels::hosted(
+        crate::pipeline::WorkflowModels::hosted(
             directory,
-            nxrt_ort::SessionOptions::default(),
+            crate::engine::LoadOptions::default(),
             // This fixture delegates token selection to the runtime. Supply
             // the real vocabulary before admission, exactly as a loaded
             // hostable package must; its intentionally missing KV producer
@@ -2698,9 +2698,9 @@ mod canonical_sequence_execution_tests {
             workflow,
             crate::EngineDecodeBackend::Native,
             crate::MemoryStrategyPlan::unknown(0, None, "actual canonical interpreter carry test"),
-            nxrt_ort::PipelineModels::hosted(
+            crate::pipeline::WorkflowModels::hosted(
                 directory,
-                nxrt_ort::SessionOptions::default(),
+                crate::engine::LoadOptions::default(),
                 Some(tokenizer.clone()),
             ),
             None,

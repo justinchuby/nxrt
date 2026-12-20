@@ -2386,13 +2386,7 @@ pipeline:
 
 #[test]
 fn workflow_combines_speculation_grammar_and_adaptive_budget() -> anyhow::Result<()> {
-    for backend in [
-        EngineConfig::default().decode_backend,
-        nxrt_engine::EngineDecodeBackend::Ort,
-    ] {
-        combined_speculation_grammar_case(backend)?;
-    }
-    Ok(())
+    combined_speculation_grammar_case(EngineConfig::default().decode_backend)
 }
 
 fn combined_speculation_grammar_case(

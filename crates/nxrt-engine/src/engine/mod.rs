@@ -16,7 +16,7 @@ pub(crate) use nxrt_metadata::InferenceMetadata;
 use nxrt_model_io::DataType;
 use nxrt_model_io::ModelDirectory;
 use nxrt_model_io::Tokenizer;
-pub(crate) use nxrt_ort::SessionOptions;
+mod options;
 #[cfg(test)]
 use nxrt_ort::{Environment, Session};
 pub(crate) use nxrt_scheduler::{
@@ -25,6 +25,7 @@ pub(crate) use nxrt_scheduler::{
     ResourceLimits, ScheduledBudgetCap, ScheduledRequest, Scheduler, VramBreakdown,
 };
 pub(crate) use onnx_std::{MetadataHints, MetadataWarning, PlacementStrength};
+pub(crate) use options::LoadOptions;
 pub(crate) use std::collections::HashMap;
 pub(crate) use std::path::Path;
 pub(crate) use std::sync::Arc;
@@ -946,7 +947,8 @@ mod tests {
     #[test]
     fn ort_cuda_graph_configuration_is_opt_in() {
         let model = write_scan_model(&[("", "MatMul")]);
-        let mut options = SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cuda"));
+        let mut options =
+            nxrt_ort::SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cuda"));
 
         options.graph_capture = false;
         configure_ort_cuda_graph(
@@ -1093,12 +1095,11 @@ mod tests {
             EngineConfig::default().decode_backend,
             EngineDecodeBackend::Native
         );
-        assert_eq!("ORT".parse(), Ok(EngineDecodeBackend::Ort));
         assert_eq!("nAtIvE".parse(), Ok(EngineDecodeBackend::Native));
-        for value in ["auto", "cuda"] {
+        for value in ["auto", "cuda", "ort"] {
             let error = value.parse::<EngineDecodeBackend>().unwrap_err();
             assert!(
-                error.contains(value) && error.contains("native, ort"),
+                error.contains(value) && error.contains("expected native"),
                 "{error}"
             );
         }
@@ -1799,7 +1800,7 @@ mod tests {
         let mut engine = Engine::from_dir_with_session_options(
             &fixture,
             crate::fixture_engine_config(),
-            SessionOptions::default().with_intra_op_threads(1),
+            LoadOptions::default(),
         )?;
         let mut request = GenerateRequest::new("hello");
         request.options.max_new_tokens = 3;

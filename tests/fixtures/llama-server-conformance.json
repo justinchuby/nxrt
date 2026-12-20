@@ -9297,9 +9297,9 @@
       "package_manifest": "crates/nxrt-engine/Cargo.toml",
       "source": "crates/nxrt-engine/tests/workflow_session_continuation.rs",
       "target": "test:workflow_session_continuation",
-      "test": "workflow_file_policy_refuses_disabled_and_ort_without_reading_or_changing_streams",
+      "test": "workflow_file_policy_refuses_disabled_without_reading_or_changing_streams",
       "execution_contract": "Source definition requiring positive discovery and exact revision-bound execution receipts. Synthetic ordinary Native CPU fixtures with explicit ORT reference only where stated; not all-model/device/RSS acceptance.",
-      "assertions": "Disabled Native files refuse before reading/writing and leave actual next RNG outputs unchanged. Required ORT reference loading rejects unavailable Native participants explicitly.",
+      "assertions": "Disabled Native files refuse before reading/writing and leave actual next RNG outputs unchanged.",
       "source_markers": []
     },
     "workflow_file_nested_inventory": {
@@ -9319,9 +9319,9 @@
       "package_manifest": "crates/nxrt-engine/Cargo.toml",
       "source": "crates/nxrt-engine/tests/workflow_session_continuation.rs",
       "target": "test:workflow_session_continuation",
-      "test": "workflow_file_schema_refuses_absent_unsupported_carriers_and_ort_when_supported_infers",
+      "test": "workflow_file_schema_refuses_absent_unsupported_carriers",
       "execution_contract": "Source definition requiring positive discovery and exact revision-bound execution receipts. Synthetic ordinary Native CPU fixtures with explicit ORT reference only where stated; not all-model/device/RSS acceptance.",
-      "assertions": "All file policies retain authoritative tensor-schema rejection of a declared absent String output. A valid ORT reference under WhenSupported really infers and refuses Native workflow file operations before reading the header.",
+      "assertions": "All file policies retain authoritative tensor-schema rejection of a declared absent String output.",
       "source_markers": []
     },
     "workflow_file_effect_output_protocol": {

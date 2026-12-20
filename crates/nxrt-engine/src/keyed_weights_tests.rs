@@ -304,8 +304,8 @@ fn keyed_containers_refuse_ort_and_shape_coercion() -> Result<()> {
 
 #[test]
 fn keyed_containers_execute_through_the_workflow_component_loader() -> Result<()> {
+    use crate::engine::LoadOptions;
     use crate::pipeline::{PipelineGenerateRequest, WorkflowRuntime};
-    use nxrt_ort::SessionOptions;
     for format in ["gguf", "safetensors"] {
         let package = package(format)?;
         let path = package.root.path().join("model.onnx");
@@ -349,7 +349,7 @@ fn keyed_containers_execute_through_the_workflow_component_loader() -> Result<()
                 native_device: Some(crate::NativeDecodeDevice::Cpu),
                 ..Default::default()
             },
-            SessionOptions::default(),
+            LoadOptions::default(),
         )?;
         let outputs = workflow.run_pipeline(PipelineGenerateRequest::new(request(vec![0], 1)))?;
         let scores = outputs.get("scores").context("workflow scores output")?;

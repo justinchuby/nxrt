@@ -1479,7 +1479,7 @@ impl WorkflowRuntime {
                 let set = self.backend.native_components.as_ref().with_context(|| {
                     format!(
                         "native workflow backend selected but ONNX component \
-                             '{selected_component}' has no native session"
+                             '{selected_component}' for '{component}' has no native session"
                     )
                 })?;
                 set.borrow_mut().run_component(
@@ -1495,6 +1495,7 @@ impl WorkflowRuntime {
                     },
                 )
             }
+            #[cfg(test)]
             EngineDecodeBackend::Ort => {
                 let _ = output_shapes;
                 let session = self.backend.models.sessions.get(selected_component).with_context(|| {

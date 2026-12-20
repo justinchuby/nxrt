@@ -2771,7 +2771,6 @@ dependencies = [
  "rand 0.9.5",
  "regex",
  "regex-syntax",
- "same-file",
  "serde",
  "serde_json",
  "serde_yaml",

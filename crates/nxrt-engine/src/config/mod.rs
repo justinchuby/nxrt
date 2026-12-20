@@ -311,6 +311,7 @@ impl Default for KvConnectorConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EngineDecodeBackend {
     /// Explicit ONNX Runtime reference backend for tests and comparisons.
+    #[cfg(test)]
     Ort,
     /// Always use the native runtime.
     #[default]
@@ -322,6 +323,7 @@ impl EngineDecodeBackend {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            #[cfg(test)]
             Self::Ort => "ort",
             Self::Native => "native",
         }
@@ -333,11 +335,8 @@ impl std::str::FromStr for EngineDecodeBackend {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "ort" => Ok(Self::Ort),
             "native" => Ok(Self::Native),
-            _ => Err(format!(
-                "invalid decode backend {value:?}; expected one of: native, ort"
-            )),
+            _ => Err(format!("invalid decode backend {value:?}; expected native")),
         }
     }
 }
@@ -817,7 +816,7 @@ pub struct EngineConfig {
     #[doc(hidden)]
     pub __test_hooks: EngineTestHooks,
 
-    /// Native by default. Reference callers must explicitly select ORT.
+    /// Native execution. Only differential tests can select a reference interpreter.
     /// Library configuration never consults the caller's environment for a backend.
     pub decode_backend: EngineDecodeBackend,
     /// Explicit authored model-package variant. Flat directories reject a selector.
@@ -831,7 +830,7 @@ pub struct EngineConfig {
     /// Optional layer partition competing with the whole fixed decoder.
     pub fixed_pipeline: Option<crate::engine::FixedPipeline>,
     /// Native decoder device override. `None` follows the execution provider in
-    /// [`nxrt_ort::SessionOptions`], including `NXRT_EP`.
+    /// the process provider configuration, including `NXRT_EP`.
     pub native_device: Option<crate::native_decode_device::NativeDecodeDevice>,
     /// Varying ONNX port axes for device-owned KV on standard text generation.
     /// When set, package load requires a strict native plugin with a shared
@@ -932,15 +931,11 @@ pub struct EngineConfig {
 
 /// Typed backend and native-execution selection for [`EngineConfig::with_backend_config`].
 ///
-/// Groups the decoder backend choice with the native-only device/batch/precision
-/// settings that apply exclusively to [`EngineDecodeBackend::Native`], so callers
-/// cannot accidentally pair ORT with native-only knobs.
+/// Groups Native device, batch and precision settings.
 #[non_exhaustive]
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendConfig {
-    /// Explicit ONNX Runtime reference backend.
-    Ort,
     /// Native execution backend with its applicable device, batch, and precision settings.
     Native {
         device: Option<crate::NativeDecodeDevice>,
@@ -950,32 +945,18 @@ pub enum BackendConfig {
 }
 
 impl EngineConfig {
-    /// Apply a typed [`BackendConfig`], clearing native-only settings when
-    /// selecting non-native backends.
+    /// Apply a group of Native device and decode settings.
     #[must_use]
     pub fn with_backend_config(mut self, backend: BackendConfig) -> Self {
-        match backend {
-            BackendConfig::Ort => {
-                self.decode_backend = EngineDecodeBackend::Ort;
-                self.native_device = None;
-                self.native_decode_batch = None;
-                {
-                    self.native_shared_kv_axes = None;
-                    self.native_shared_kv_profile_cache = None;
-                    self.decode_precision = nxrt_session::DecodePrecision::Model;
-                }
-            }
-            BackendConfig::Native {
-                device,
-                decode_batch,
-                decode_precision,
-            } => {
-                self.decode_backend = EngineDecodeBackend::Native;
-                self.native_device = device;
-                self.native_decode_batch = decode_batch;
-                self.decode_precision = decode_precision;
-            }
-        }
+        let BackendConfig::Native {
+            device,
+            decode_batch,
+            decode_precision,
+        } = backend;
+        self.decode_backend = EngineDecodeBackend::Native;
+        self.native_device = device;
+        self.native_decode_batch = decode_batch;
+        self.decode_precision = decode_precision;
         self
     }
 
