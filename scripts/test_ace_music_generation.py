@@ -591,3 +591,103 @@ class PackageFixtureTest(unittest.TestCase):
                         contents(DEST / path.name),
                         "Regenerate with python scripts/build_ace_music_package_fixture.py",
                     )
+
+
+class DraftGraphTest(FloatWorkflowTest):
+    def test_taps_distinguish_repeated_visits(self):
+        from ace_music_dspark import target_taps
+
+        spec = {"target_layer_ids": [1, 2, 4, 6, 7], "num_target_layers": 8}
+        self.assertEqual(target_taps(spec, [2, 2, 2], 2), [
+            ("prelude", 0, "tap.1"), ("recurrent", 0, "tap.0"),
+            ("recurrent", 1, "tap.0"), ("coda", 0, "tap.0"), ("coda", 0, "tap.1"),
+        ])
+        with self.assertRaisesRegex(ValueError, "target visits"):
+            target_taps(spec, [2, 2, 2], 1)
+        spec["target_layer_ids_by_depth"] = {"1": [0, 1, 3, 4, 5]}
+        self.assertEqual(target_taps(spec, [2, 2, 2], 1)[2], ("recurrent", 0, "hidden"))
+        for bad in [[1], [1, 2, 3, 4, 6], [1, 2, 3, 4, 4], [False, 1, 2, 3, 4]]:
+            spec["target_layer_ids_by_depth"]["1"] = bad
+            with self.assertRaisesRegex(ValueError, "target_layer_ids"):
+                target_taps(spec, [2, 2, 2], 1)
+
+    def test_parallel_block_matches_dense_reference(self):
+        import ace_music_dspark as draft
+        import onnx_ir as ir
+
+        cfg = dict(
+            hidden_size=4, intermediate_size=5, num_attention_heads=2, num_key_value_heads=1,
+            head_dim=2, num_hidden_layers=1, block_size=3, mask_token_id=7, markov_rank=2,
+            vocab_size=11, rms_norm_eps=1e-6, attention_bias=False, hidden_act="silu",
+            rope_parameters={"rope_theta": 10000, "rope_type": "default"},
+            layer_types=["full_attention"], markov_head_type="vanilla",
+        )
+        rng = np.random.default_rng(42)
+        layer = "layers.0."
+        a = layer + "self_attn."
+        m = layer + "mlp."
+        weights = {
+            "fc": (4, 8), "hidden_norm": (4,), "norm": (4,),
+            "embed_tokens": (11, 4), "lm_head": (11, 4),
+            "markov_head.markov_w1": (11, 2), "markov_head.markov_w2": (11, 2),
+            layer + "input_layernorm": (4,), layer + "post_attention_layernorm": (4,),
+            a + "k_proj": (2, 4), a + "v_proj": (2, 4), a + "q_proj": (4, 4),
+            a + "o_proj": (4, 4), a + "q_norm": (2,), a + "k_norm": (2,),
+            m + "gate_proj": (5, 4), m + "up_proj": (5, 4), m + "down_proj": (4, 5),
+        }
+        w = {name: rng.normal(0, 0.3, size).astype("f") for name, size in weights.items()}
+
+        def tensor(name, rows):
+            x = w[name.removesuffix(".weight")]
+            return ir.tensor(x if rows is None else x[rows])
+
+        def norm(x, name):
+            return x / np.sqrt(np.mean(x**2, axis=-1, keepdims=True) + 1e-6) * (w[name] + 1)
+
+        def rotary(x, pos, kind):
+            x = norm(x, a + kind + "_norm")
+            phase = pos[:, None, :, None]
+            other = np.stack([-x[..., 1], x[..., 0]], axis=-1)
+            return x * np.cos(phase) + other * np.sin(phase)
+
+        with tempfile.TemporaryDirectory() as directory:
+            taps = [("prelude", 0, "tap.0"), ("recurrent", 1, "hidden")]
+            draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor)
+
+            def run(name, **inputs):
+                return ReferenceEvaluator(str(Path(directory) / f"draft_{name}.onnx")).run(None, inputs)
+
+            features = rng.normal(size=(2, 2, 8)).astype("f")
+            pos = np.array([[0, 1], [2, 3]], np.int64)
+            k, v = run("append", positions=pos, **{
+                "prelude.0.tap.0": features[..., :4], "recurrent.1.hidden": features[..., 4:]
+            })
+            h = norm(norm(features @ w["fc"].T, "hidden_norm"), layer + "input_layernorm")
+            expected_k = rotary((h @ w[a + "k_proj"].T)[:, None], pos, "k")
+            expected_v = (h @ w[a + "v_proj"].T)[:, None]
+            np.testing.assert_allclose(k, expected_k, atol=2e-6)
+            np.testing.assert_allclose(v, expected_v, atol=2e-6)
+
+            ids = np.array([[2, 7, 7], [3, 7, 7]], np.int64)
+            positions = np.array([[2, 3, 4], [4, 5, 6]], np.int64)
+            base, = run("block", anchor=ids[:, :1], positions=positions, **{"key.0": k, "value.0": v})
+            hidden = norm(w["embed_tokens"][ids], "hidden_norm")
+            x = norm(hidden, layer + "input_layernorm")
+            q = rotary((x @ w[a + "q_proj"].T).reshape(2, 3, 2, 2).swapaxes(1, 2), positions, "q")
+            key = rotary((x[:, :1] @ w[a + "k_proj"].T)[:, None], positions[:, :1], "k")
+            value = (x[:, :1] @ w[a + "v_proj"].T)[:, None]
+            scores = q @ np.concatenate([expected_k, key], axis=2).swapaxes(-1, -2) / np.sqrt(2)
+            probs = np.exp(scores) / np.exp(scores).sum(axis=-1, keepdims=True)
+            context = probs @ np.concatenate([expected_v, value], axis=2)
+            hidden += context.swapaxes(1, 2).reshape(2, 3, 4) @ w[a + "o_proj"].T
+            x = norm(hidden, layer + "post_attention_layernorm")
+            gate = x @ w[m + "gate_proj"].T
+            hidden += (gate / (1 + np.exp(-gate)) * (x @ w[m + "up_proj"].T)) @ w[m + "down_proj"].T
+            expected = norm(hidden, "norm") @ w["lm_head"][4:9].T
+            np.testing.assert_allclose(base, expected, atol=3e-6)
+            previous = ids[:, :1]
+            for i in range(3):
+                scores, = run("condition", previous=previous, base=base[:, i:i+1])
+                bias = w["markov_head.markov_w1"][previous] @ w["markov_head.markov_w2"][4:9].T
+                np.testing.assert_allclose(scores, expected[:, i:i+1] + bias, atol=3e-6)
+                previous = scores.argmax(axis=-1) + 4

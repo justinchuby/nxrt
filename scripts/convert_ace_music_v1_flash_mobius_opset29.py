@@ -47,11 +47,11 @@ from mobius.components._rotary_embedding import (  # noqa: E402
 from mobius.models.qwen35 import Qwen35DecoderLayer
 
 if __package__:
-    from . import ace_music_generation, export_precision, safetensor_export
+    from . import ace_music_dspark, ace_music_generation, export_precision, safetensor_export
     from .onnx_projections import OPSET, use_gated_activations, use_linear_gemm, use_optional_state_inputs
     from .safetensor_export import map_safetensors
 else:
-    import ace_music_generation, export_precision, safetensor_export
+    import ace_music_dspark, ace_music_generation, export_precision, safetensor_export
     from onnx_projections import OPSET, use_gated_activations, use_linear_gemm, use_optional_state_inputs
     from safetensor_export import map_safetensors
 
@@ -938,6 +938,7 @@ def _build_lm_stage(
     *,
     music_ids: slice,
     stage: str,  # "prelude" | "recurrent" | "coda"
+    verify_ports: set[str] | None = None,
     max_pos: int = 2048,
 ) -> Path:
     print(f"  Exporting {out_path.name} (layers {layer_range.start}..{layer_range.stop}, stage={stage}, opset 29)...")
@@ -1010,10 +1011,16 @@ def _build_lm_stage(
         pos_ids = op.Unsqueeze(pos_1d, op.Constant(value_ints=[0]))
         pos_emb = get_rotary_pos_emb(op, pos_ids, cos_cache, sin_cache)
 
+        tapped = []
         present_outputs: list[ir.Value] = []
         for local_i, (layer, pkv) in enumerate(zip(layers, past_states)):
             # Unpadded batch=1 causal decoding: attention_bias=None lets ONNX Attention(is_causal=1) mask causally.
             h, present = layer(op, h, None, pos_emb, pkv)
+            if verify_ports and f"tap.{local_i}" in verify_ports:
+                h.name = f"tap.{local_i}"
+                h.type = ir.TensorType(ir.DataType.FLOAT)
+                h.shape = ir.Shape(["batch", "sequence", hidden_dim])
+                tapped.append(h)
             if layer.layer_type == "linear_attention":
                 c_out, s_out = present
                 c_out.name = f"conv_out.{local_i}"
@@ -1060,7 +1067,7 @@ def _build_lm_stage(
             final_norm = OffsetRMSNorm(hidden_dim, eps=arch.rms_norm_eps)
             _bind_module_weights(final_norm, lm_tensors, prefix="model.language_model.norm.")
             _register_module_params(gb, final_norm)
-            h_last = op.Slice(
+            h_last = h if verify_ports is not None else op.Slice(
                 h,
                 op.Constant(value_ints=[-1]),
                 op.Constant(value_ints=[2**31 - 1]),
@@ -1070,16 +1077,16 @@ def _build_lm_stage(
             logits = _linear(gb, h_norm, "lm_head", lm_tensors["model.language_model.embed_tokens.weight"][music_ids])
             logits.name = "logits"
             logits.type = ir.TensorType(ir.DataType.FLOAT)
-            logits.shape = ir.Shape(["batch", 1, music_ids.stop - music_ids.start])
+            logits.shape = ir.Shape(["batch", "sequence" if verify_ports is not None else 1, music_ids.stop - music_ids.start])
             primary_outputs = [logits]
 
-        model = _finish_model(gb, primary_outputs + present_outputs)
+        model = _finish_model(gb, primary_outputs + present_outputs + tapped)
     _save_model_external(model, out_path, check=True)
     print(f"  saved {out_path}")
     return out_path
 
 
-def export_lm(snapshot: Path, out_dir: Path, *, max_pos: int = ace_music_generation.LM_POSITIONS) -> None:
+def export_lm(snapshot: Path, out_dir: Path, *, drafter: Path | None = None, max_pos: int = ace_music_generation.LM_POSITIONS) -> None:
     print("[4/5] Exporting Looped Qwen3.5-2B LM (prelude + shared recurrent_block + coda via mobius, opset 29)...")
     from tokenizers import Tokenizer
 
@@ -1096,9 +1103,37 @@ def export_lm(snapshot: Path, out_dir: Path, *, max_pos: int = ace_music_generat
     lm_tensors = map_safetensors(lm_dir / "model.safetensors", destination=out_dir / "lm.safetensors")
     loop_tensors = map_safetensors(lm_dir / "loop" / "weights.safetensors", destination=out_dir / "loop.safetensors")
 
-    _build_lm_stage("lm_prelude", arch, range(0, 8), lm_tensors, loop_tensors, ortho_eps, out_dir / "lm_prelude.onnx", music_ids=music_ids, stage="prelude", max_pos=max_pos)
-    _build_lm_stage("lm_recurrent_block", arch, range(8, 16), lm_tensors, loop_tensors, ortho_eps, out_dir / "lm_recurrent_block.onnx", music_ids=music_ids, stage="recurrent", max_pos=max_pos)
-    _build_lm_stage("lm_coda", arch, range(16, 24), lm_tensors, loop_tensors, ortho_eps, out_dir / "lm_coda.onnx", music_ids=music_ids, stage="coda", max_pos=max_pos)
+    layout = loop_cfg["layout"]
+    if len(layout) != 3 or any(type(n) is not int or n <= 0 for n in layout) or sum(layout) != len(arch.layer_types):
+        raise ValueError(f"LM loop.layout {layout} must partition {len(arch.layer_types)} layers into three stages")
+    taps = []
+    if drafter is not None:
+        config = json.loads((drafter / "config.json").read_text())
+        if config["hidden_size"] != arch.hidden_size or config["vocab_size"] != text_cfg["vocab_size"]:
+            raise ValueError("Use a DSpark checkpoint with the target hidden width and vocabulary")
+        taps = ace_music_dspark.target_taps(config, layout, loop_cfg["depth"])
+        table = map_safetensors(drafter / "model.safetensors", destination=out_dir / "drafter.safetensors")
+
+        def tensor(name, rows):
+            if name not in table:
+                raise ValueError(f"Missing {name} in {drafter}. Use the full DSpark checkpoint.")
+            value = table[name]
+            return safetensor_export.external_tensor(name, value if rows is None else value[rows])
+
+        ace_music_dspark.export_graphs(out_dir, config, taps, music_ids, max_pos, tensor)
+
+    start = 0
+    for stage, suffix, size in zip(("prelude", "recurrent", "coda"),
+                                   ("prelude", "recurrent_block", "coda"), layout, strict=True):
+        for prefix in (("lm", "verify") if drafter else ("lm",)):
+            name = f"{prefix}_{suffix}"
+            ports = {port for owner, _, port in taps if owner == stage} if prefix == "verify" else None
+            _build_lm_stage(
+                name, arch, range(start, start + size), lm_tensors, loop_tensors, ortho_eps,
+                out_dir / f"{name}.onnx", music_ids=music_ids, stage=stage,
+                max_pos=max_pos, verify_ports=ports,
+            )
+        start += size
     del lm_tensors, loop_tensors
     gc.collect()
 
@@ -1365,7 +1400,7 @@ def convert_all(snapshot: Path, out_dir: Path, *, allow_fp32: str | None = None,
         _convert_all(snapshot, out_dir, **options)
 
 
-def _convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None, lm_positions: int = ace_music_generation.LM_POSITIONS, **plan) -> None:
+def _convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None, lm_positions: int = ace_music_generation.LM_POSITIONS, drafter: Path | None = None, **plan) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     want = lambda k: (only is None) or (k in only)
 
@@ -1385,7 +1420,7 @@ def _convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None,
         del dit_tensors
         gc.collect()
     if want("lm"):
-        export_lm(snapshot, out_dir, max_pos=lm_positions)
+        export_lm(snapshot, out_dir, max_pos=lm_positions, drafter=drafter)
     if want("metadata"):
         write_real_metadata(out_dir, snapshot, **plan)
 
@@ -1400,6 +1435,8 @@ def main() -> None:
         choices=["decoder", "text", "dit", "lm", "metadata"],
         default=None,
     )
+    parser.add_argument("--drafter", type=Path,
+                        help="Export DSpark proposal and all-row target verification graphs alongside the ordinary LM")
     parser.add_argument("--bpm", type=int, default=104)
     parser.add_argument("--key", default="C major")
     parser.add_argument("--seed", type=int, default=42)
@@ -1453,6 +1490,8 @@ def main() -> None:
             parser.error(f"Cannot plan streaming windows from {config}: {exc}")
     if not 1 <= args.lm_positions <= ace_music_generation.INITIAL_STATE_ROWS:
         parser.error(f"--lm-positions must fit the initial-state table (1..{ace_music_generation.INITIAL_STATE_ROWS})")
+    if args.drafter and args.only and "lm" not in args.only:
+        parser.error("--drafter requires exporting the LM. Use --only lm")
     if args.only and "lm" not in args.only and args.lm_positions != ace_music_generation.LM_POSITIONS:
         parser.error("--lm-positions requires exporting the LM. Use --only lm metadata")
     convert_all(
@@ -1461,6 +1500,7 @@ def main() -> None:
         allow_fp32=args.allow_fp32,
         only=set(args.only) if args.only else None,
         lm_positions=args.lm_positions,
+        drafter=args.drafter,
         bpm=args.bpm,
         key=args.key,
         seed=args.seed,

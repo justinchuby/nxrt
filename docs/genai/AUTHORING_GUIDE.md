@@ -1031,6 +1031,21 @@ validation checks the declaration and its admission, not the contents of
 opaque `config`. The consuming code must validate that payload, implement the
 contract, and apply it only on an execution path that supports it.
 
+**Exporting DSpark graphs.** Pass `--only lm --drafter /path/to/drafter`
+to `scripts/convert_ace_music_v1_flash_mobius_opset29.py` alongside the
+snapshot, output directory and explicit FP32 state declaration. The drafter
+directory must contain its config and full SafeTensors checkpoint. Ordinary
+`lm_*` and `verify_*` graphs share the same target weight ranges. Verification
+exposes the selected residuals and returns one logits row per input token.
+
+Use `draft_append` on committed target visits to extend the feature cache.
+`draft_block` takes the next anchor, positions and that cache. Feed one
+base-logits row and the preceding global token ID to `draft_condition` for
+each proposal. Verify the anchor and proposals together. On rejection,
+discard speculative state and replay the anchor and accepted prefix from
+the committed state. This includes convolution and recurrent state as well
+as KV. Exporting these graphs does not activate speculative HTTP generation.
+
 **Example: ACE-Music V1 Flash DSpark settings.** The top-level entry below
 shows a subset of the optional settings for a drafter that works with the
 target model. It does not activate speculation or imply that stock `nxrt`
