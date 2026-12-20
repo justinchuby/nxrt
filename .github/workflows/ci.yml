@@ -861,10 +861,13 @@ jobs:
           packages="$(python .github/scripts/workspace_test_packages.py cargo-args ort-backed)"
           test -n "$packages" || { echo "::error::lane 'ort-backed' resolved to an empty package set"; exit 1; }
           cargo test --locked $packages -- --test-threads=1
-          cargo test --locked -p nxrt-serving --lib -- --ignored --exact model_hub::package::tests::ort_reference_package_lifecycle | tee ort-package.log
-          grep -F '1 passed; 0 failed' ort-package.log
-          cargo test --locked -p nxrt-engine --test priority_preemption -- --ignored --exact ort_preemption_evicts_kv_and_preserves_output | tee ort-priority.log
-          grep -F "1 passed; 0 failed" ort-priority.log
+          . ./scripts/test_step.sh
+          run_test_step "ORT package reference" \
+            cargo test --locked -p nxrt-serving --lib model_hub::package::tests::ort_reference_package_lifecycle -- --ignored --exact
+          run_test_step "ORT priority reference" \
+            cargo test --locked -p nxrt-engine --test priority_preemption ort_preemption_evicts_kv_and_preserves_output -- --ignored --exact
+          run_test_step "ORT embedding reference" \
+            cargo test --locked -p nxrt-engine --lib embedding::tests::pools_fixture_hidden_states_with_mean_last_and_normalization -- --ignored --exact
 
       # Validate the native plugin cdylib on this platform.
       - name: Build the native CPU plugin cdylib
