@@ -34,6 +34,7 @@ use super::{
 };
 
 mod append;
+mod flat_swiglu;
 mod snake;
 
 static L2_NORMALIZATION_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
@@ -5191,6 +5192,24 @@ fn compile_graph(
             );
         }
     }
+    let mut flat_pairs = HashMap::new();
+    if !ordered_weight_layouts.is_empty() && subgroup && builder.supports_x_workgroup(32)? {
+        for &id in &order {
+            if let Some(pair) = flat_swiglu::recognize(
+                graph,
+                &matcher,
+                graph.node(id),
+                &ordered_weight_layouts,
+                &skipped_views,
+            ) {
+                skipped_views.extend(pair.private);
+                flat_pairs.insert(id, pair);
+            }
+        }
+        if graph_timer().is_some() && !flat_pairs.is_empty() {
+            eprintln!("drift-flat-swiglu count={}", flat_pairs.len());
+        }
+    }
     for id in order {
         let node = graph.node(id);
         if fused_visibility_bound
@@ -5712,6 +5731,15 @@ MAIN_FUNCTION($0) {{
                         || half_conv_casts.contains_key(output)
             )
         {
+            continue;
+        }
+        if let Some(pair) = flat_pairs.remove(&id) {
+            let x = bind_value(graph, &mut builder, &mut values, pair.activation)?;
+            let gate = bind_value(graph, &mut builder, &mut values, pair.gate)?.storage_view()?;
+            let up = bind_value(graph, &mut builder, &mut values, pair.up)?.storage_view()?;
+            let out = flat_swiglu::emit(&mut builder, &x, &gate, &up, tensor(graph, pair.output)?)
+                .map_err(|error| unsupported(node, error))?;
+            values.insert(pair.output, out);
             continue;
         }
         if crate::sample_logits::matches(node) {
