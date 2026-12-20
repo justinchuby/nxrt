@@ -342,8 +342,8 @@ impl<'a> Rotary<'a> {
             && node.overload.is_empty()
             && !node.has_runtime_artifact()
             && matches!(node.outputs(), [Some(_)])
-            // Decline 4-input indexed RotaryEmbedding until whole-graph
-            // lowering validates full 64-bit position_ids bounds before dispatch.
+            // This FP32 lane has no status output. Indexed half storage
+            // uses emit_packed_indexed with device-side INT64 validation.
             && matches!(
                 node.inputs(),
                 [Some(_), Some(_), Some(_)] | [Some(_), Some(_), Some(_), None]
@@ -401,7 +401,14 @@ impl<'a> Rotary<'a> {
         if indexed {
             parts.push(&pos_lookup);
         }
-        parts.extend([ROTATE, READ_PARTNER, FP32_START, FP32_ARITHMETIC, FINISH]);
+        parts.extend([
+            ROTATE,
+            ROTATE_CHANNELS,
+            READ_PARTNER,
+            FP32_START,
+            FP32_ARITHMETIC,
+            FINISH,
+        ]);
         let mut code = parts.concat();
         for (name, value) in [
             ("sequence", sequence),
@@ -614,6 +621,9 @@ const POSITION: &str = r#"
 const ROTATE: &str = r#"
   float4 current = args.src.Read(row, 0, slice, 0);
   float4 rotated = current;
+"#;
+
+const ROTATE_CHANNELS: &str = r#"
   int half_width = args.rotary / 2;
   for (int lane = 0; lane < 4; ++lane) {
     int channel = slice * 4 + lane;
@@ -854,7 +864,7 @@ fn compile_graph(
     if indexed && !multimodal {
         parts.push(POSITION);
     }
-    parts.push(ROTATE);
+    parts.extend([ROTATE, ROTATE_CHANNELS]);
     if multimodal {
         parts.extend([
             if layout == 0 {
@@ -989,4 +999,143 @@ fn indexed_rotary_checks_cache_types_and_position_order() {
         types.swap(1, 3);
         assert!(admit_dynamic(&node, 29, &shapes, &types).is_err());
     }
+}
+
+/// Indexed RoPE over packed half buffers. A private BSHD -> BHSD view can
+/// be read in source order without materializing a transposed activation.
+pub(crate) fn emit_packed_indexed(
+    builder: &mut crate::drift::builder::Builder,
+    node: &Node,
+    opset: u64,
+    inputs: &[crate::drift::builder::Value],
+    shapes: &[Vec<usize>],
+    dtype: DataType,
+    sequence_first: bool,
+) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
+    use crate::drift::builder::{Reduction, Scalar, Tensor};
+    let fail = || {
+        EpError::KernelFailed(format!(
+            "expected dense half RotaryEmbedding, matching [rows, rotary/2] caches and INT64 [batch, sequence] positions, got {shapes:?}"
+        ))
+    };
+    let spec = Rotary::parse(node, opset, shapes).ok_or_else(fail)?;
+    let [batch, seq, heads, width, rotary, rows, flags, ..] = spec.geometry;
+    let [x, cos, sin, positions] = inputs else {
+        return Err(fail());
+    };
+    let tokens = batch * seq;
+    let n = tokens * heads * width;
+    let words = |count: i32| [1, 1, 1, (count + 1) / 2];
+    if spec.position != Some(3)
+        || x.shape() != words(n)
+        || cos.shape() != words(rows * (rotary / 2))
+        || sin.shape() != cos.shape()
+        || (sequence_first && flags & 1 == 0)
+    {
+        return Err(fail());
+    }
+    let positions = builder.reshape(
+        positions,
+        [1, 1, 1, tokens.checked_mul(2).ok_or_else(fail)?],
+    )?;
+    let token = if flags & 1 != 0 {
+        format!("(row / ({seq} * {heads})) * {seq} + row % {seq}")
+    } else {
+        format!("row / {heads}")
+    };
+    let input_row = if sequence_first {
+        format!("token * {heads} + head")
+    } else {
+        "row".into()
+    };
+    let head = if flags & 1 != 0 {
+        format!("(row / {seq}) % {heads}")
+    } else {
+        format!("row % {heads}")
+    };
+    let arithmetic = if dtype == DataType::BFloat16 {
+        [BFLOAT_START, BFLOAT_FAST, BFLOAT_ARITHMETIC]
+            .concat()
+            .replace("args.scale_mantissa", "1.0f")
+            .replace("args.scale_exponent", "0")
+    } else {
+        [FP32_START, FP32_ARITHMETIC].concat()
+    };
+    let elem = if dtype == DataType::BFloat16 {
+        "bfloat"
+    } else {
+        "half"
+    };
+    let padding = if n % 2 == 1 {
+        format!("if (row==0 && slice==0) dst[{n}]=0;")
+    } else {
+        String::new()
+    };
+    let slices = (width + 3) / 4;
+    let code = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int slice = ucl::GetGlobalId<0>();
+  int row = ucl::GetGlobalId<1>();
+  if (slice >= {slices} || row >= {nrows}) return;
+  int token = {token};
+  int head = {head};
+  int base = ({input_row}) * {width};
+  int4 ids = args.position.Read(0, 0, token / 2);
+  int slot = (token % 2) * 2;
+  int pos = ids[slot];
+  bool valid = ids[slot+1] == 0 && pos >= 0 && pos < {rows};
+  if (head==0 && slice==0) args.failed.Write(ucl::Init<float4>(valid ? 0.0f : 1.0f), token, 0, 0);
+  int offset = (valid ? pos : 0) * {half_width};
+  device const ushort* src = reinterpret_cast<device const ushort*>(args.src.GetHandle());
+  device const {elem}* cosine = reinterpret_cast<device const {elem}*>(args.cosine.GetHandle());
+  device const {elem}* sine = reinterpret_cast<device const {elem}*>(args.sine.GetHandle());
+  device ushort* dst = reinterpret_cast<device ushort*>(args.output.GetHandle());
+  float4 rotated = float4(0.0f);
+  float4 current = float4(0.0f);
+  float4 partner = float4(0.0f);
+  {rotate}
+      current[lane] = float(as_type<{elem}>(src[base+channel]));
+      partner[other%4] = float(as_type<{elem}>(src[base+other]));
+      float c = float(cosine[offset+pair]);
+      float s = float(sine[offset+pair]);
+      {arithmetic}
+    }}
+  }}
+  for (int i=0; i<4; ++i) {{
+    int channel = slice*4+i;
+    if (channel < {width}) dst[row*{width}+channel] = channel < {rotary}
+      ? as_type<ushort>({elem}(rotated[i])) : src[base+channel];
+  }}
+  {padding}
+}}
+"#,
+        nrows = tokens * heads,
+        half_width = rotary / 2,
+        rotate = ROTATE_CHANNELS
+            .replace("args.rotary", &rotary.to_string())
+            .replace("args.interleaved", &i32::from(flags & 2 != 0).to_string())
+    );
+    let status = Tensor::new([1, 1, tokens, 1], Scalar::F32)?;
+    // SAFETY: The parsed geometry bounds partner channels, cache width and
+    // all row offsets. Both INT64 words are checked before indexing caches.
+    let values = unsafe {
+        builder.shader(
+            &code,
+            &[
+                (c"src", x),
+                (c"cosine", cos),
+                (c"sine", sin),
+                (c"position", &positions),
+            ],
+            &[
+                (c"output", Tensor::new(words(n), Scalar::I32)?),
+                (c"failed", status),
+            ],
+            Some([slices as u32, (tokens * heads) as u32, 1]),
+            None,
+        )
+    }?;
+    let failed = builder.reduce(Reduction::Max, &values[1], 1 << 2)?;
+    Ok((values[0].clone(), failed))
 }
