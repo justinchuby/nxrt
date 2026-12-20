@@ -1111,6 +1111,10 @@ pub(super) unsafe extern "C" fn host_get_tensor_mutable_data(
         HostOrtValueStorage::Retained(_)
             | HostOrtValueStorage::Strings(_)
             | HostOrtValueStorage::Resident(_)
+            | HostOrtValueStorage::Replay {
+                writable: false,
+                ..
+            }
             | HostOrtValueStorage::ExternalDevice { .. }
     ) {
         return status_error(
@@ -2105,7 +2109,10 @@ pub(super) unsafe extern "C" fn host_kernel_context_get_output(
     if let Some(bound_dims) = value.tensor.dims.as_deref()
         && bound_dims != dims
     {
-        if matches!(value.storage, HostOrtValueStorage::Device(_)) {
+        if matches!(
+            value.storage,
+            HostOrtValueStorage::Device(_) | HostOrtValueStorage::Replay { .. }
+        ) {
             return status_with_code(
                 ort::ORT_INVALID_ARGUMENT,
                 &format!(

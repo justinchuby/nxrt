@@ -595,6 +595,11 @@ pub(super) unsafe extern "C" fn get_api(
                 super::input_backing::api_ptr()
             }
             super::device_submission::API_NAME
+                if version == super::device_submission::REPLAY_VERSION =>
+            {
+                super::device_submission::replay_api_ptr()
+            }
+            super::device_submission::API_NAME
                 if version == 0 || version == super::device_submission::API_VERSION =>
             {
                 super::device_submission::api_ptr()

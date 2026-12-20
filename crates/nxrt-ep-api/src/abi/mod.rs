@@ -73,6 +73,8 @@ mod partition_artifact;
 pub mod shared_tensor;
 mod weights;
 
+#[doc(hidden)]
+pub use device::PreparedDeviceReplay;
 pub use device::{
     PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor, PluginHardwareDevice,
     PluginOutputDisposition,

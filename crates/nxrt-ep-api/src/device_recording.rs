@@ -2,15 +2,47 @@
 
 use std::{any::Any, num::NonZeroUsize};
 
-use crate::{Result, TensorMut, TensorView};
+use crate::{EpError, Result, TensorMut, TensorView};
+
+/// Native-private identity of a single retained recording attempt.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplaySubmission {
+    pub stream: usize,
+    pub plan: usize,
+    pub slot: u64,
+    pub generation: u64,
+}
+
+/// One compiled read-only past port and its writable present result.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ReplayStatePair {
+    pub past: usize,
+    pub present: usize,
+}
 
 /// Unsubmitted or pending recording. Its owner retains the graph, loaded
 /// command code and private resources until the issuing submission completes.
 pub trait DeviceRecording: Any + Send {
+    /// Resume validation and parameter recording on this slot, after the
+    /// preceding attempt has been fenced by the Native host.
+    ///
     /// # Safety
-    /// Call exactly once, after every entry was successfully recorded. The
-    /// caller must retain this object and all operand backing until the
-    /// certified stream completes or quarantine them, including on error.
+    /// The identity must come from the current retained submission. All
+    /// backing used by the previous executable remains owned by that slot.
+    unsafe fn begin_replay(&mut self, _submission: ReplaySubmission) -> Result<()> {
+        Err(EpError::KernelFailed(
+            "this graph recording cannot be reused; select an explicitly supported retained Device plan".into(),
+        ))
+    }
+
+    /// # Safety
+    /// Call once per certified attempt, after every entry has been recorded.
+    /// An invocation-local recording is one-shot. A retained recording must
+    /// be fenced on its exact stream and enter `begin_replay` for a new
+    /// generation before another enqueue. Keep this object and every operand
+    /// alive until the fence or quarantine them, including on error.
     unsafe fn enqueue(&mut self) -> Result<()>;
 }
 

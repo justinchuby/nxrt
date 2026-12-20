@@ -161,26 +161,34 @@ fn half_cache_graph(key: usize, value: usize) -> (Graph, [SymbolId; 3], ValueId)
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_masked_flash_graph_matches_cpu_with_growing_cache()
 -> Result<(), Box<dyn std::error::Error>> {
-    run_masked_flash_with_growing_cache(false, false)
+    run_masked_flash_with_growing_cache(false, false, false)
 }
 
 #[test]
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_shared_mask_flash_graph_matches_cpu_with_growing_cache()
 -> Result<(), Box<dyn std::error::Error>> {
-    run_masked_flash_with_growing_cache(true, false)
+    run_masked_flash_with_growing_cache(true, false, false)
 }
 
 #[test]
 #[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
 fn symbolic_rocm_aggregate_masked_flash_matches_cpu_with_growing_cache()
 -> Result<(), Box<dyn std::error::Error>> {
-    run_masked_flash_with_growing_cache(true, true)
+    run_masked_flash_with_growing_cache(true, true, false)
+}
+
+#[test]
+#[ignore = "requires gfx942, HIPRTC and the stage-matched AMD plugin cdylib"]
+fn symbolic_rocm_retained_masked_flash_replays_growing_device_kv()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_masked_flash_with_growing_cache(true, true, true)
 }
 
 fn run_masked_flash_with_growing_cache(
     shared: bool,
     aggregate: bool,
+    retained: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // SAFETY: Use the trusted local plugin in Native strict Device mode,
     // which owns each invocation's buffers until completion or quarantine.
@@ -202,7 +210,7 @@ fn run_masked_flash_with_growing_cache(
         spec,
         Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
     )?);
-    for s in [1, 17] {
+    for &s in if retained { &[1][..] } else { &[1, 17] } {
         let (mut graph, [seq, past, present], _) = half_cache_graph(64, 64);
         let attn = graph
             .nodes()
@@ -338,10 +346,33 @@ fn run_masked_flash_with_growing_cache(
             &gpu,
             &vec![PluginOutputDisposition::Host; branches * 3],
         )?;
+        let steps = if retained { 7 } else { 3 };
+        let mut replay = if retained {
+            let ceilings =
+                HashMap::from([(seq, s), (past, (steps - 1) * s), (present, steps * s + 1)]);
+            for wrong in [
+                &[(3, 2), (4, 1), (8, 4), (9, 5)][..],
+                &[(3, 4), (4, 5), (8, 1), (9, 2)],
+                &[(3, 1), (4, 2), (8, 4)],
+            ] {
+                let error = invoke
+                    .prepare_replay(&ceilings, wrong)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(
+                    error.contains("exact compiled past/present ports"),
+                    "{error}"
+                );
+            }
+            Some(invoke.prepare_replay(&ceilings, &[(3, 1), (4, 2), (8, 4), (9, 5)])?)
+        } else {
+            None
+        };
         let mut cpu = build(graph).device(DevicePreference::Cpu).build()?;
         let empty = Tensor::zeros(DataType::Float16, vec![1, 1, 0, 64])?;
         let mut state = vec![[empty.clone(), empty]; branches];
-        for p in [0, s, 2 * s] {
+        for p in (0..steps).map(|step| step * s) {
             let q = data([1, s, 128], 7);
             let input = |salt| {
                 let mut values = data([1, s, 64], salt).to_vec_f32();
@@ -378,7 +409,21 @@ fn run_masked_flash_with_growing_cache(
             }
             binding.push(("mask", &mask));
             let extents = HashMap::from([(seq, s), (past, p), (present, p + s)]);
-            if aggregate && p == 0 {
+            if let Some(replay) = &mut replay
+                && p == 3 * s
+            {
+                let mut mismatched = extents.clone();
+                mismatched.insert(present, p + s + 1);
+                let wrong_length = Tensor::from_i64(&[1, p + s + 1], &vec![1; p + s + 1])?;
+                let mut bad = binding
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, x))| (!matches!(index, 3 | 4 | 8 | 9)).then(|| x.as_bytes()))
+                    .collect::<Vec<_>>();
+                *bad.last_mut().unwrap() = Some(wrong_length.as_bytes());
+                let error = replay.run(&bad, &mismatched).err().unwrap().to_string();
+                assert!(error.contains("current logical KV length"), "{error}");
+            } else if aggregate && !retained && p == 0 {
                 let mut mismatched = extents.clone();
                 mismatched.insert(present, p + s + 1);
                 let wrong_length = Tensor::from_i64(&[1, p + s + 1], &vec![1; p + s + 1])?;
@@ -395,13 +440,26 @@ fn run_masked_flash_with_growing_cache(
                 assert!(error.contains("current logical KV length"), "{error}");
             }
             let expected = cpu.run(&binding)?;
-            let actual = invoke.run(
-                binding
+            let actual = if let Some(replay) = &mut replay {
+                let seeds = binding
                     .iter()
-                    .map(|(_, x)| PluginDeviceInput::Host(x.as_bytes()))
-                    .collect(),
-                Some(&extents),
-            )?;
+                    .enumerate()
+                    .map(|(index, (_, x))| (!matches!(index, 3 | 4 | 8 | 9)).then(|| x.as_bytes()))
+                    .collect::<Vec<_>>();
+                replay
+                    .run(&seeds, &extents)?
+                    .into_iter()
+                    .map(|value| PluginDeviceOutput::Host(value.expect("Host dispositions")))
+                    .collect()
+            } else {
+                invoke.run(
+                    binding
+                        .iter()
+                        .map(|(_, x)| PluginDeviceInput::Host(x.as_bytes()))
+                        .collect(),
+                    Some(&extents),
+                )?
+            };
             assert_eq!(actual.len(), 3 * branches);
             for (branch, ((actual, expected), state)) in actual
                 .chunks_exact(3)

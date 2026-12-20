@@ -116,6 +116,41 @@ typedef struct NxrtDeviceSubmissionApi {
   uint32_t version;
   OrtStatus* (*active_stream)(const OrtKernelContext*, uintptr_t*);
 } NxrtDeviceSubmissionApi;
+
+/* v2 (query the same name with version 2 only) certifies the active retained
+ * slot in its originating compiled plan and on its exact stream. No members
+ * may be reused to certify another call. A zero descriptor is ordinary v1.
+ * The host keeps both banks and the two Compute states until retirement,
+ * and quarantines them together if completion is unknown. */
+typedef struct NxrtDeviceReplaySubmission {
+  uintptr_t stream;
+  uintptr_t plan;
+  uint64_t slot;
+  uint64_t generation;
+} NxrtDeviceReplaySubmission;
+typedef struct NxrtDeviceReplayApi {
+  uint32_t struct_size;
+  uint32_t version;
+  OrtStatus* (*active_slot)(const OrtKernelContext*, NxrtDeviceReplaySubmission*);
+} NxrtDeviceReplayApi;
+
+typedef struct NxrtDeviceReplayStatePair {
+  size_t past;
+  size_t present;
+} NxrtDeviceReplayStatePair;
+
+/* An optional export from the compiled plugin image:
+ * uint8_t nxrt_query_retained_device_v1(const OrtNodeComputeInfo*,
+ *                                      const NxrtDeviceReplayStatePair*,
+ *                                      size_t pair_count,
+ *                                      size_t* scratch_input,
+ *                                      size_t* scratch_divisor);
+ * Return 1 only for the exact compiled graph-only plan, with one internal
+ * scratch allocation bounded by the ceiling bytes of the designated input
+ * divided by the nonzero divisor. The requested pairs must match the entire
+ * compiled carry boundary. No retained allocations or Compute call
+ * may precede this authorization.
+ */
 #ifdef __cplusplus
 }
 #endif

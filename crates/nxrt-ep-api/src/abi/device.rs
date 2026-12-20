@@ -471,6 +471,10 @@ pub(super) struct DeviceBuffer {
     allocator: Rc<DeviceAllocator>,
 }
 
+mod replay;
+pub use replay::PreparedDeviceReplay;
+pub(super) use replay::prepare_replay;
+
 /// An opaque, completed allocation from a Native plugin invocation.
 /// It is thread-local and can only be rebound to its originating runtime.
 pub struct PluginDeviceTensor(HostOrtValue);
@@ -508,6 +512,7 @@ pub(super) struct DeviceScratch {
     info: *const ort::OrtMemoryInfo,
     live: HashSet<*mut c_void>,
     buffers: Vec<DeviceBuffer>,
+    replay: Option<(Rc<DeviceBuffer>, bool)>,
 }
 
 impl DeviceScratch {
@@ -522,6 +527,16 @@ impl DeviceScratch {
             return Err(kernel_error(
                 "scratch memory descriptor differs from the registered device; request scratch on this invocation's device",
             ));
+        }
+        if let Some((storage, used)) = &mut self.replay {
+            if *used || bytes > storage.len || !self.live.insert(storage.token) {
+                return Err(kernel_error(format!(
+                    "retained scratch request of {bytes} bytes is not the single distinct allocation within its {}-byte budget; recreate the plan with a supported route and sufficient logical capacity",
+                    storage.len
+                )));
+            }
+            *used = true;
+            return Ok(storage.token);
         }
         let buffer = self.allocator.allocate(
             &TensorSpec {
@@ -1271,13 +1286,15 @@ fn compute_and_flush(
             reason = "OrtErrorCode is platform-dependent"
         )]
         const INVALID_ARGUMENT: u32 = ort::ORT_INVALID_ARGUMENT as u32;
-        if matches!(
-            &error,
-            EpError::PluginExecutionFailed {
-                code: INVALID_ARGUMENT,
-                ..
-            }
-        ) && let Some(stream) = &context.stream
+        if (context.device_replay.is_some()
+            || matches!(
+                &error,
+                EpError::PluginExecutionFailed {
+                    code: INVALID_ARGUMENT,
+                    ..
+                }
+            ))
+            && let Some(stream) = &context.stream
         {
             return match stream.flush(index) {
                 Ok(()) => Err(ComputeFailure {
@@ -1445,6 +1462,7 @@ fn submit(
             info: boundary.info,
             live,
             buffers: Vec::new(),
+            replay: None,
         }));
     }
     let state = State::create(shared)?;
@@ -2069,7 +2087,18 @@ mod tests {
                 if !status.is_null() {
                     return status;
                 }
-                *dst_data.cast::<u32>() = *src_data.cast::<u32>();
+                let source = super::super::ffi_helpers::ort_value_from_ptr(*src);
+                let destination = super::super::ffi_helpers::ort_value_from_ptr(*dst);
+                if source.byte_len() != destination.byte_len() || source.byte_len() > 4 {
+                    return status_error(
+                        "fake transfer needs a checked logical view of at most four bytes",
+                    );
+                }
+                ptr::copy_nonoverlapping(
+                    src_data.cast::<u8>(),
+                    dst_data.cast::<u8>(),
+                    source.byte_len(),
+                );
             }
             let counter = if streams.is_null() {
                 &SYNCHRONOUS_COPIES
@@ -2206,6 +2235,104 @@ mod tests {
                     (*stream.cast::<Stream>()).pending[1] = second_data.cast();
                 }
             }
+            ptr::null_mut()
+        }
+        thread_local! {
+            static REPLAY_CALLS: std::cell::RefCell<Vec<(crate::device_recording::ReplaySubmission, usize, usize, usize)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn compute_replay(
+            info: *mut ort::OrtNodeComputeInfo,
+            state: *mut c_void,
+            ctx: *mut ort::OrtKernelContext,
+        ) -> ort::OrtStatusPtr {
+            let api = unsafe { &*host::ort_api() };
+            let Ok(Some(binding)) =
+                (unsafe { super::super::device_submission::certified_replay(api, ctx) })
+            else {
+                return status_error("mock replay requires the live retained context");
+            };
+            if binding.plan != info.addr() {
+                return status_error("mock replay received another compiled plan");
+            }
+            let mut stream = ptr::null_mut();
+            let status =
+                unsafe { api.KernelContext_GetGPUComputeStream.unwrap()(ctx, &mut stream) };
+            if !status.is_null() {
+                return status;
+            }
+            if stream.addr() != binding.stream {
+                return status_error("mock replay token does not identify the exact stream");
+            }
+            let stream = stream.cast::<Stream>();
+            let (mut seed, mut prior, mut host_output, mut successor) =
+                (ptr::null(), ptr::null(), ptr::null_mut(), ptr::null_mut());
+            let (mut seed_data, mut prior_data, mut host_data, mut successor_data) =
+                (ptr::null(), ptr::null(), ptr::null_mut(), ptr::null_mut());
+            unsafe {
+                for status in [
+                    api.KernelContext_GetInput.unwrap()(ctx, 0, &mut seed),
+                    api.KernelContext_GetInput.unwrap()(ctx, 1, &mut prior),
+                    api.GetTensorData.unwrap()(seed, &mut seed_data),
+                    api.GetTensorData.unwrap()(prior, &mut prior_data),
+                    api.KernelContext_GetOutput.unwrap()(
+                        ctx,
+                        0,
+                        [1_i64].as_ptr(),
+                        1,
+                        &mut host_output,
+                    ),
+                    api.GetTensorMutableData.unwrap()(host_output, &mut host_data),
+                ] {
+                    if !status.is_null() {
+                        return status;
+                    }
+                }
+                let mut descriptor = ptr::null();
+                let status = api.GetTensorMemoryInfo.unwrap()(host_output, &mut descriptor);
+                if !status.is_null() {
+                    return status;
+                }
+                let mut scratch = ptr::null_mut();
+                let status =
+                    api.KernelContext_GetScratchBuffer.unwrap()(ctx, descriptor, 4, &mut scratch);
+                if !status.is_null() {
+                    return status;
+                }
+                *scratch.cast::<u32>() = SCRATCH_MARKER;
+                *host_data.cast::<u32>() = *seed_data.cast::<u32>();
+                (*stream).recording = state.cast();
+                (*stream).scratch = scratch.cast();
+                (*stream).pending = [host_data.cast(), ptr::null_mut()];
+                if *seed_data.cast::<u32>() == 99 {
+                    return status_error("fake retained Compute failed after partial recording");
+                }
+                let len = super::super::ffi_helpers::ort_value_from_ptr(prior).byte_len();
+                let status = api.KernelContext_GetOutput.unwrap()(
+                    ctx,
+                    1,
+                    [(len + 1) as i64].as_ptr(),
+                    1,
+                    &mut successor,
+                );
+                if !status.is_null() {
+                    return status;
+                }
+                let status = api.GetTensorMutableData.unwrap()(successor, &mut successor_data);
+                if !status.is_null() {
+                    return status;
+                }
+                ptr::copy_nonoverlapping(prior_data.cast::<u8>(), successor_data.cast::<u8>(), len);
+                *successor_data.cast::<u8>().add(len) = *seed_data.cast::<u32>() as u8;
+            }
+            REPLAY_CALLS.with_borrow_mut(|calls| {
+                calls.push((
+                    binding,
+                    prior_data.addr(),
+                    successor_data.addr(),
+                    state.addr(),
+                ))
+            });
             ptr::null_mut()
         }
         let mut memory = ptr::null_mut();
@@ -2593,6 +2720,122 @@ mod tests {
         drop(first);
         assert_eq!(weak.strong_count(), 1, "quarantine retains the allocation");
         drop((multi, kernel, other, owner));
+        let replay_runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
+        let mut compiled = shared(replay_runtime, 1);
+        let past = SymbolId(0);
+        let present = SymbolId(1);
+        let shape = |name, dtype, dims| TensorShape {
+            name: Some(name),
+            dtype,
+            dims,
+        };
+        let scalar = shape("token".into(), DataType::Uint32, vec![1.into()]);
+        let inner = Arc::get_mut(&mut compiled).unwrap();
+        inner.compute = compute_replay;
+        inner.device_contract = Some(DeviceContract::Explicit(PartitionTemplate {
+            inputs: vec![
+                scalar.clone(),
+                shape("past".into(), DataType::Uint8, vec![Dim::Symbolic(past)]),
+            ],
+            outputs: vec![
+                scalar,
+                shape(
+                    "present".into(),
+                    DataType::Uint8,
+                    vec![Dim::Symbolic(present)],
+                ),
+            ],
+        }));
+        let bindings = |p, t| HashMap::from([(past, p), (present, t)]);
+        let capacity = bindings(3, 4);
+        let error = prepare_replay(&compiled, &[0, 1], &capacity, &[(1, 1)])
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("does not authorize retained replay"),
+            "{error}"
+        );
+        let mut replay =
+            replay::prepare_authorized(&compiled, &[0, 1], &capacity, &[(1, 1)], 0, 1).unwrap();
+        let input = |value: u32| value.to_ne_bytes();
+        assert!(
+            replay
+                .run(&[Some(&input(9)), None], &bindings(1, 2))
+                .is_err()
+        );
+        assert!(
+            replay
+                .run(&[Some(&input(9)), Some(&[])], &bindings(0, 1))
+                .is_err()
+        );
+        REPLAY_CALLS.with_borrow(|calls| assert!(calls.is_empty()));
+        for p in 0..3 {
+            let bytes = input(p as u32 + 1);
+            let result = replay
+                .run(&[Some(&bytes), None], &bindings(p, p + 1))
+                .unwrap();
+            assert_eq!(result[1].as_deref().unwrap(), &([1, 2, 3][..p + 1]));
+        }
+        REPLAY_CALLS.with_borrow(|calls| {
+            let [
+                (first, old0, new0, state0),
+                (second, old1, new1, _),
+                (third, old2, new2, state2),
+            ] = calls.as_slice()
+            else {
+                panic!("three replay calls");
+            };
+            assert_eq!(first.stream, second.stream);
+            assert_eq!(first.stream, third.stream);
+            assert_ne!(first.slot, second.slot);
+            assert_eq!(
+                (first.slot, old0, new0, state0),
+                (third.slot, old2, new2, state2)
+            );
+            assert_eq!((old0, new0), (new1, old1));
+            assert!(first.generation < second.generation && second.generation < third.generation);
+        });
+        let releases = STATE_RELEASES.load(std::sync::atomic::Ordering::Relaxed);
+        let rejected = replay
+            .run(&[Some(&input(99)), None], &bindings(3, 4))
+            .unwrap_err();
+        assert!(
+            rejected
+                .to_string()
+                .contains("fake retained Compute failed")
+        );
+        assert_eq!(
+            STATE_RELEASES.load(std::sync::atomic::Ordering::Relaxed),
+            releases + 1,
+            "a successfully fenced error retires only the failed slot"
+        );
+        let releases = releases + 1;
+        let frees = SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed);
+        FAIL_FLUSH.store(true, std::sync::atomic::Ordering::Relaxed);
+        let failed = replay.run(&[Some(&input(99)), None], &bindings(3, 4));
+        FAIL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(failed.unwrap_err().to_string().contains("quarantined"));
+        assert!(
+            replay
+                .run(&[Some(&input(4)), None], &bindings(3, 4))
+                .unwrap_err()
+                .to_string()
+                .contains("quarantined")
+        );
+        assert_eq!(compiled.calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+        drop(replay);
+        assert_eq!(
+            STATE_RELEASES.load(std::sync::atomic::Ordering::Relaxed),
+            releases,
+            "both recording states stay pinned on unknown completion"
+        );
+        assert_eq!(
+            SCRATCH_FREES.load(std::sync::atomic::Ordering::Relaxed),
+            frees,
+            "both scratch banks stay pinned on unknown completion"
+        );
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
