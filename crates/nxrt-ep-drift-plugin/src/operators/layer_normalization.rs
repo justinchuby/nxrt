@@ -77,6 +77,31 @@ pub(super) struct Spec {
 }
 
 impl Spec {
+    fn statistics_shape(&self, shape: &[usize]) -> Result<Vec<usize>> {
+        let mut stats = shape.to_vec();
+        stats
+            .get_mut(self.axis..)
+            .ok_or_else(|| self.failure("runtime rank cannot resolve axis"))?
+            .fill(1);
+        Ok(stats)
+    }
+
+    fn output_shapes(&self, shape: &[usize]) -> Result<Vec<Vec<usize>>> {
+        self.outputs
+            .iter()
+            .enumerate()
+            .map(|(slot, &live)| {
+                if !live {
+                    Ok(Vec::new())
+                } else if slot == 0 {
+                    Ok(shape.to_vec())
+                } else {
+                    self.statistics_shape(shape)
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn epsilon_value(&self) -> f32 {
         self.epsilon
     }
@@ -844,6 +869,24 @@ struct Normalization {
 }
 
 impl Kernel for Normalization {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        true
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        let x = inputs
+            .first()
+            .filter(|input| input.present)
+            .ok_or_else(|| {
+                self.spec
+                    .failure("bind X before resolving normalization outputs")
+            })?;
+        self.spec.output_shapes(x.shape).map(Some)
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let [x, scale, tail @ ..] = inputs else {
             return Err(self.spec.failure("bind X and Scale"));
@@ -899,11 +942,7 @@ impl Kernel for Normalization {
             }
             input.validate()?;
         }
-        let mut stats_shape = x.shape.to_vec();
-        stats_shape
-            .get_mut(self.spec.axis..)
-            .ok_or_else(|| self.spec.failure("runtime rank cannot resolve axis"))?
-            .fill(1);
+        let stats_shape = self.spec.statistics_shape(x.shape)?;
         for (slot, (output, &requested)) in outputs.iter_mut().zip(&self.spec.outputs).enumerate() {
             if !requested {
                 if !output.is_absent() {
@@ -1316,4 +1355,22 @@ fn compile(api: &Api, kind: &Kind, g: &Descriptor) -> Result<crate::drift::HostE
         }
     }
     builder.finish(&outputs)
+}
+
+#[test]
+fn normalization_metadata_preserves_optional_statistic_slots() {
+    let spec = Spec {
+        axis: 2,
+        outputs: vec![true, false, true],
+        kind: Kind::Layer,
+        epsilon: 1e-5,
+        bias: false,
+    };
+    for rows in [1, 9] {
+        assert_eq!(
+            spec.output_shapes(&[2, rows, 16, 4]).unwrap(),
+            [vec![2, rows, 16, 4], vec![], vec![2, rows, 1, 1]]
+        );
+    }
+    assert!(spec.output_shapes(&[2]).is_err());
 }

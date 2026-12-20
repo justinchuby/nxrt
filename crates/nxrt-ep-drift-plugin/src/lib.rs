@@ -1167,6 +1167,8 @@ impl ExecutionProvider for DriftProvider {
                     )
                     || reduction::collapsible(graph, node).is_some()
                     || causal_conv::claims_dilated(node, graph)
+                    || (drift::graph::standalone_projection(graph, node)
+                        && self.backend.supports_whole_graph())
                     || fused_matmul::claims_private(graph, node)
                     || fused_matmul::claims_onnx_matrix_product(graph, node)
                     || nonzero::claims(node, graph, graph.effective_opset(node).unwrap_or(0))
@@ -1291,6 +1293,15 @@ impl ExecutionProvider for DriftProvider {
                 ))
             })?;
             return compiler.compile(request, Arc::new(self.control_flow_leaf()), shapes, opset);
+        }
+        if drift::graph::standalone_projection(request.graph, request.node)
+            && self.backend.supports_whole_graph()
+        {
+            return drift::graph::prepare_projection(
+                self.backend.primitive_api.clone(),
+                request.graph,
+                request.node,
+            );
         }
         if fused_matmul::is_private(request.node, opset) {
             return fused_matmul::prepare(request.node, Arc::clone(&self.backend));
@@ -1435,8 +1446,8 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
-        if rotary::is_multimodal(node, opset) {
-            if let Err(error) = rotary::admit_multimodal(node, shapes, dtypes) {
+        if rotary::indexed(node, opset) {
+            if let Err(error) = rotary::admit_indexed(node, opset, shapes, dtypes) {
                 return KernelMatch::unsupported(error.to_string());
             }
             return KernelMatch::Supported {
@@ -2123,7 +2134,7 @@ impl ExecutionProvider for DriftProvider {
         } else if slice::is_slice(node, opset) {
             Some((
                 slice::supports(node, shapes, dtypes),
-                "ML Drift Slice needs rank 1–4 FP32 or INT64 data and equally sized INT64 bound vectors",
+                "ML Drift Slice needs rank 1–4 FP16, BF16, FP32 or INT64 data and equally sized INT64 bound vectors",
             ))
         } else if gather_elements::is_gather_elements(node, opset) {
             Some((
@@ -2148,7 +2159,7 @@ impl ExecutionProvider for DriftProvider {
         } else if matches!(opcode(node, opset), Some(Lowering::Concat)) {
             Some((
                 concat::supports(node, shapes, dtypes),
-                "ML Drift Concat needs compatible rank 1–4 FP32 or INT64 inputs",
+                "ML Drift Concat needs compatible rank 1–4 FP16, BF16, FP32 or INT64 inputs",
             ))
         } else if node.is_default_domain() && node.op_type == "RMSNormalization" {
             Some((
@@ -2926,8 +2937,12 @@ impl ExecutionProvider for DriftProvider {
         if packed_attention::matches(node, opset) {
             return packed_attention::prepare(node, Arc::clone(&self.backend));
         }
-        if rotary::is_multimodal(node, opset) {
-            return Ok(rotary::prepare_multimodal(node, Arc::clone(&self.backend)));
+        if rotary::indexed(node, opset) {
+            return Ok(rotary::prepare_indexed(
+                node,
+                opset,
+                Arc::clone(&self.backend),
+            ));
         }
         if let Some(spec) = rotary::Rotary::parse(node, opset, shapes) {
             return spec.compile(Arc::clone(&self.backend));
