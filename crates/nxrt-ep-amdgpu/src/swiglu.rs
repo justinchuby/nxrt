@@ -82,25 +82,50 @@ impl OptimizationPass for Fuse {
             {
                 continue;
             }
-            let mut replacement = Node::new(
-                graph
-                    .value(y)
-                    .producer()
-                    .expect("pattern output has a producer"),
-                OP,
-                vec![Some(gate), Some(up)],
-                vec![y],
-            );
-            replacement.set_domain(DOMAIN);
-            replacement.version = Some(1);
-            replacement.set_required_runtime_artifact(std::sync::Arc::new(Slots { gate, up, y }));
             claimed.extend(matched.nodes().iter().copied());
-            replacements.push(ClosedReplacement {
-                source_nodes: matched.nodes().to_vec(),
-                replacement,
-            });
+            replacements.push(replace(graph, gate, up, y, matched.nodes().to_vec()));
+        }
+        for node in graph.nodes().values() {
+            if !nxrt_ir::standard_math::is_unit_swiglu(graph, node)
+                || graph.effective_opset(node) != Some(crate::ONNX_OPSET)
+            {
+                continue;
+            }
+            let ([Some(gate), Some(up)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+                continue;
+            };
+            if (graph.value(*y).is_graph_output() || !graph.uses(*y).is_empty())
+                && check_metadata(graph, [*gate, *up, *y])
+            {
+                replacements.push(replace(graph, *gate, *up, *y, vec![node.id()]));
+            }
         }
         Ok(replacements)
+    }
+}
+
+fn replace(
+    graph: &Graph,
+    gate: ValueId,
+    up: ValueId,
+    y: ValueId,
+    source_nodes: Vec<nxrt_ir::NodeId>,
+) -> ClosedReplacement {
+    let mut replacement = Node::new(
+        graph
+            .value(y)
+            .producer()
+            .expect("matched product has a producer"),
+        OP,
+        vec![Some(gate), Some(up)],
+        vec![y],
+    );
+    replacement.set_domain(DOMAIN);
+    replacement.version = Some(1);
+    replacement.set_required_runtime_artifact(std::sync::Arc::new(Slots { gate, up, y }));
+    ClosedReplacement {
+        source_nodes,
+        replacement,
     }
 }
 
@@ -188,6 +213,34 @@ mod tests {
             vec![y],
         ));
         graph
+    }
+
+    #[test]
+    fn native_swiglu_has_the_same_ordered_proof() {
+        for (alpha, bad_shape, expected) in [(1., false, 1), (0.5, false, 0), (1., true, 0)] {
+            let mut graph = fixture(false, None, bad_shape, false);
+            let id = graph.value(graph.outputs()[0]).producer().unwrap();
+            let activation = graph
+                .value(graph.node(id).inputs()[0].unwrap())
+                .producer()
+                .unwrap();
+            graph.set_node_inputs(id, graph.inputs().iter().copied().map(Some).collect());
+            graph.remove_node(activation);
+            graph.node_mut(id).set_op_type("SwiGLU");
+            graph
+                .node_mut(id)
+                .attributes_mut()
+                .insert("alpha".into(), Attribute::Float(alpha));
+            let proposals = Fuse.closed_replacements(&graph).unwrap();
+            assert_eq!(proposals.len(), expected);
+            if let Some(proposal) = proposals.first() {
+                assert_eq!(
+                    proposal.replacement.input_values().collect::<Vec<_>>(),
+                    graph.inputs()
+                );
+                assert_eq!(proposal.source_nodes, [id]);
+            }
+        }
     }
 
     #[test]

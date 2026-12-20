@@ -1505,9 +1505,8 @@ impl BlockFfn {
                 activation,
             } => {
                 let g = gate.forward(op, input.clone())?;
-                let g = activation.forward(op, g)?;
                 let u = up.forward(op, input)?;
-                let h = op.mul(&g, &u)?;
+                let h = activation.gated(op, g, u)?;
                 down.forward(op, h)
             }
         }
@@ -2242,11 +2241,9 @@ impl ProjectorModule {
                     &[],
                 )?;
                 let gated = if *swapped {
-                    let g = Activation::Silu.forward(op, b)?;
-                    op.mul(&g, &a)?
+                    Activation::Silu.gated(op, b, a)?
                 } else {
-                    let g = Activation::Silu.forward(op, a)?;
-                    op.mul(&g, &b)?
+                    Activation::Silu.gated(op, a, b)?
                 };
                 down.forward(op, gated)
             }

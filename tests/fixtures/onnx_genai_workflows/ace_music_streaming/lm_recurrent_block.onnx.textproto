@@ -321,19 +321,6 @@ graph {
     op_type: "Gemm"
   }
   node {
-    input: "gate"
-    output: "tmp_4"
-    name: "n29"
-    op_type: "Sigmoid"
-  }
-  node {
-    input: "gate"
-    input: "tmp_4"
-    output: "silu_gate"
-    name: "n30"
-    op_type: "Mul"
-  }
-  node {
     input: "h_norm"
     input: "uw"
     output: "tmp_5"
@@ -341,11 +328,11 @@ graph {
     op_type: "Gemm"
   }
   node {
-    input: "silu_gate"
+    input: "gate"
     input: "tmp_5"
     output: "tmp_6"
     name: "n32"
-    op_type: "Mul"
+    op_type: "SwiGLU"
   }
   node {
     input: "tmp_6"

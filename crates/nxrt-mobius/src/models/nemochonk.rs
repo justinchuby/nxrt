@@ -589,8 +589,7 @@ impl NemoChonk {
         )?;
         let y = op.reshape_to(&y, &[1, -1, h * v])?;
         let gate = self.linear(&m.gate)?.forward(op, x.clone())?;
-        let gate = op.unary("Swish", &gate)?;
-        let y = op.mul(&y, &gate)?;
+        let y = nn::Activation::Silu.gated(op, gate, y)?;
         let y = op.reshape_to(&y, &[1, -1, h, v])?;
         let ones = op.onnx(
             "ConstantOfShape",

@@ -830,9 +830,8 @@ impl DsaMhcDecoder {
                 activation,
             } => {
                 let g_lin = self.make_linear(gate)?.forward(op, x.clone())?;
-                let g = activation.forward(op, g_lin)?;
                 let u = self.make_linear(up)?.forward(op, x)?;
-                let gu = op.mul(&g, &u)?;
+                let gu = activation.gated(op, g_lin, u)?;
                 self.make_linear(down)?.forward(op, gu)
             }
             DsaLayerFfn::Moe(spec) => {
@@ -907,9 +906,8 @@ impl DsaMhcDecoder {
                 let mut out = moe.forward(op, x.clone())?;
                 if let Some((sg, su, sd)) = shared {
                     let g_lin = self.make_linear(sg)?.forward(op, x.clone())?;
-                    let g = Activation::Silu.forward(op, g_lin)?;
                     let u = self.make_linear(su)?.forward(op, x)?;
-                    let gu = op.mul(&g, &u)?;
+                    let gu = Activation::Silu.gated(op, g_lin, u)?;
                     let sh = self.make_linear(sd)?.forward(op, gu)?;
                     out = op.add(&out, &sh)?;
                 }

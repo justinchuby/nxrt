@@ -214,7 +214,7 @@ static GATE_UP_SWIGLU: LazyLock<RecognitionRule> = LazyLock::new(|| {
         "(x, gs:slots[0:*], us:slots[0:*]) => {
             gate = com.microsoft.MatMulNBits(x, ...gs)
             up = com.microsoft.MatMulNBits(x, ...us)
-            out = Mul(gate, up)
+            out = Mul(gate, up) | SwiGLU(gate, up)
             return out
         }",
         "out",
@@ -3769,12 +3769,13 @@ impl OptimizationPass for CudaGateUpSwiGluFusion {
             graph,
             |graph, matched| {
                 let mul_id = capture_node(matched, "out")?;
-                if graph
-                    .node(mul_id)
-                    .attr(SILU_MUL_FUSION_ATTR)
-                    .and_then(Attribute::as_int)
-                    != Some(1)
-                {
+                let product = graph.node(mul_id);
+                let fused_mul = product.op_type == "Mul"
+                    && product
+                        .attr(SILU_MUL_FUSION_ATTR)
+                        .and_then(Attribute::as_int)
+                        == Some(1);
+                if !fused_mul && !nxrt_ir::standard_math::is_unit_swiglu(graph, product) {
                     return Ok(None);
                 }
                 Ok(self.plan_fuse(
@@ -7041,6 +7042,24 @@ mod tests {
             .run(&mut graph, &PassContext::new())
             .unwrap();
         asserts_not_fused(&graph);
+    }
+
+    #[test]
+    fn native_swiglu_projections_require_unit_alpha() {
+        for (alpha, expected) in [(1., 1), (1.702, 3)] {
+            let mut graph = gate_up_graph(QWEN_GATE_UP_K, QWEN_GATE_UP_N, true);
+            graph.set_opset_import("", 29);
+            let id = graph.value(graph.outputs()[0]).producer().unwrap();
+            let mut node = graph.node_mut(id);
+            node.set_op_type("SwiGLU");
+            node.attributes_mut().clear();
+            node.attributes_mut()
+                .insert("alpha".into(), Attribute::Float(alpha));
+            CudaGateUpSwiGluFusion
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert_eq!(graph.num_nodes(), expected);
+        }
     }
 
     #[test]

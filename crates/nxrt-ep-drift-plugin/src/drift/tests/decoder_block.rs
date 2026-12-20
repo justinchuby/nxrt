@@ -3309,18 +3309,27 @@ fn packed_grouped_graph(
         project.set_inputs(vec![Some(x), Some(up_decoded), Some(routes)]);
         project.set_outputs(vec![Some(up)]);
         graph.insert_node(project);
-        graph.insert_node(Node::new(
-            NodeId(4),
-            "Swish",
-            vec![Some(gate)],
-            vec![activated],
-        ));
-        graph.insert_node(Node::new(
-            NodeId(5),
-            "Mul",
-            vec![Some(activated), Some(up)],
-            vec![output],
-        ));
+        if local_topk {
+            graph.insert_node(Node::new(
+                NodeId(4),
+                "SwiGLU",
+                vec![Some(gate), Some(up)],
+                vec![output],
+            ));
+        } else {
+            graph.insert_node(Node::new(
+                NodeId(4),
+                "Swish",
+                vec![Some(gate)],
+                vec![activated],
+            ));
+            graph.insert_node(Node::new(
+                NodeId(5),
+                "Mul",
+                vec![Some(activated), Some(up)],
+                vec![output],
+            ));
+        }
     }
     graph
 }
@@ -6466,13 +6475,22 @@ fn check_swiglu_router(
     };
     add_q8(&mut g, 5, wg, mg);
     add_q8(&mut g, 6, wu, mu);
-    g.insert_node(Node::new(NodeId(7), "Swish", vec![Some(mg)], vec![sw_g]));
-    g.insert_node(Node::new(
-        NodeId(8),
-        "Mul",
-        vec![Some(sw_g), Some(mu)],
-        vec![sw_out],
-    ));
+    if transpose {
+        g.insert_node(Node::new(NodeId(7), "Swish", vec![Some(mg)], vec![sw_g]));
+        g.insert_node(Node::new(
+            NodeId(8),
+            "Mul",
+            vec![Some(sw_g), Some(mu)],
+            vec![sw_out],
+        ));
+    } else {
+        g.insert_node(Node::new(
+            NodeId(8),
+            "SwiGLU",
+            vec![Some(mg), Some(mu)],
+            vec![sw_out],
+        ));
+    }
     for o in [sw_out, rt_out, sc_sig] {
         g.add_output(o);
     }

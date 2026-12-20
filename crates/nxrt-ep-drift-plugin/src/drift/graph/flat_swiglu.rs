@@ -2,6 +2,17 @@
 //! and the product before publishing the reduced output.
 use super::*;
 
+static NATIVE_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_pattern(
+        "(x, gw, uw) => {
+            gate_proj = MatMul(x, gw)
+            up_proj = MatMul(x, uw)
+            out = SwiGLU(gate_proj, up_proj)
+            return out
+        }",
+    )
+});
+
 static PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     compile_pattern(
         "(x, gw, uw) => {
@@ -19,7 +30,8 @@ pub(super) struct Pair {
     pub gate: ValueId,
     pub up: ValueId,
     pub output: ValueId,
-    pub private: [NodeId; 3],
+    pub private: [NodeId; 2],
+    pub swish: Option<NodeId>,
 }
 
 pub(super) fn recognize(
@@ -29,73 +41,90 @@ pub(super) fn recognize(
     layouts: &HashMap<ValueId, Tensor>,
     skipped: &std::collections::HashSet<NodeId>,
 ) -> Option<Pair> {
-    if mul.op_type != "Mul"
-        || !mul.is_default_domain()
-        || !mul.attributes.is_empty()
-        || graph.effective_opset(mul)? < 7
+    let native = nxrt_ir::standard_math::is_unit_swiglu(graph, mul);
+    if !native
+        && (mul.op_type != "Mul"
+            || !mul.is_default_domain()
+            || !mul.attributes.is_empty()
+            || graph.effective_opset(mul)? < 7)
     {
         return None;
     }
     let mut found = None;
-    let _ = matcher.visit_at(&PATTERN, mul.id(), closed_options(), |matched| {
-        if !no_artifacts_or_overload(graph, &matched)
-            || matched.nodes().iter().any(|id| skipped.contains(id))
-        {
-            return Ok(true);
-        }
-        let gate = capture_node(&matched, "gate_proj")?;
-        let up = capture_node(&matched, "up_proj")?;
-        let sw = capture_node(&matched, "swish")?;
-        let swish = graph.node(sw);
-        if gate == up
-            || crate::elementwise::swish_alpha(swish, graph.effective_opset(swish).unwrap_or(0))
-                != Some(1.0)
-            || ![gate, up]
-                .iter()
-                .all(|&n| graph_float_matmul_fits_primitive(graph, graph.node(n)))
-        {
-            return Ok(true);
-        }
-        let x = capture_value(&matched, "x")?;
-        let gw = capture_value(&matched, "gw")?;
-        let uw = capture_value(&matched, "uw")?;
-        let y = capture_value(&matched, "out")?;
-        // Single-use K × N banks must already qualify for direct flat binding.
-        let shape = |v| tensor(graph, v).ok().map(|t| t.shape());
-        let Some([1, 1, k, n]) = shape(gw) else {
-            return Ok(true);
-        };
-        let Some(words) = k.checked_mul(n) else {
-            return Ok(true);
-        };
-        if k < 256
-            || k % 64 != 0
-            || n < 128
-            || n % 128 != 0
-            || shape(uw) != shape(gw)
-            || shape(x) != Some([1, 1, 1, k])
-            || ![gw, uw].iter().all(|w| {
-                layouts
-                    .get(w)
-                    .is_some_and(|t| t.shape() == [1, 1, 1, words])
-            })
-            || !matched.nodes().iter().all(|&id| {
-                graph.node(id).output_values().all(|v| {
-                    graph.value(v).dtype() == DataType::Float32 && shape(v) == Some([1, 1, 1, n])
+    let _ = matcher.visit_at(
+        if native { &NATIVE_PATTERN } else { &PATTERN },
+        mul.id(),
+        closed_options(),
+        |matched| {
+            if !no_artifacts_or_overload(graph, &matched)
+                || matched.nodes().iter().any(|id| skipped.contains(id))
+            {
+                return Ok(true);
+            }
+            let gate = capture_node(&matched, "gate_proj")?;
+            let up = capture_node(&matched, "up_proj")?;
+            let sw = if native {
+                None
+            } else {
+                let id = capture_node(&matched, "swish")?;
+                let swish = graph.node(id);
+                if crate::elementwise::swish_alpha(swish, graph.effective_opset(swish).unwrap_or(0))
+                    != Some(1.0)
+                {
+                    return Ok(true);
+                }
+                Some(id)
+            };
+            if gate == up
+                || ![gate, up]
+                    .iter()
+                    .all(|&n| graph_float_matmul_fits_primitive(graph, graph.node(n)))
+            {
+                return Ok(true);
+            }
+            let x = capture_value(&matched, "x")?;
+            let gw = capture_value(&matched, "gw")?;
+            let uw = capture_value(&matched, "uw")?;
+            let y = capture_value(&matched, "out")?;
+            // Single-use K × N banks must already qualify for direct flat binding.
+            let shape = |v| tensor(graph, v).ok().map(|t| t.shape());
+            let Some([1, 1, k, n]) = shape(gw) else {
+                return Ok(true);
+            };
+            let Some(words) = k.checked_mul(n) else {
+                return Ok(true);
+            };
+            if k < 256
+                || k % 64 != 0
+                || n < 128
+                || n % 128 != 0
+                || shape(uw) != shape(gw)
+                || shape(x) != Some([1, 1, 1, k])
+                || ![gw, uw].iter().all(|w| {
+                    layouts
+                        .get(w)
+                        .is_some_and(|t| t.shape() == [1, 1, 1, words])
                 })
-            })
-        {
-            return Ok(true);
-        }
-        found = Some(Pair {
-            activation: x,
-            gate: gw,
-            up: uw,
-            output: y,
-            private: [gate, up, sw],
-        });
-        Ok(false)
-    });
+                || !matched.nodes().iter().all(|&id| {
+                    graph.node(id).output_values().all(|v| {
+                        graph.value(v).dtype() == DataType::Float32
+                            && shape(v) == Some([1, 1, 1, n])
+                    })
+                })
+            {
+                return Ok(true);
+            }
+            found = Some(Pair {
+                activation: x,
+                gate: gw,
+                up: uw,
+                output: y,
+                private: [gate, up],
+                swish: sw,
+            });
+            Ok(false)
+        },
+    );
     found
 }
 
@@ -244,6 +273,19 @@ mod tests {
         g
     }
 
+    fn native_graph(k: usize, n: usize, alpha: f32) -> Graph {
+        let mut g = graph(k, n, false, 1.);
+        let gate = g.node(NodeId(2)).inputs()[0];
+        g.replace_input(NodeId(3), 0, gate);
+        g.remove_node(NodeId(2));
+        let mut node = g.node_mut(NodeId(3));
+        node.set_op_type("SwiGLU");
+        node.attributes_mut()
+            .insert("alpha".into(), Attribute::Float(alpha));
+        g.validate().unwrap();
+        g
+    }
+
     #[test]
     fn only_closed_flat_unit_swish_pairs_fuse() {
         let flat = Tensor::new([1, 1, 1, 320 * 384], Scalar::F32).unwrap();
@@ -258,6 +300,8 @@ mod tests {
             )
             .is_some()
         };
+        assert!(matches(&native_graph(320, 384, 1.), flat));
+        assert!(!matches(&native_graph(320, 384, 0.5), flat));
         for reverse in [false, true] {
             let g = graph(320, 384, reverse, 1.);
             assert!(matches(&g, flat));
@@ -279,7 +323,11 @@ mod tests {
     #[ignore = "requires the native Drift Metal backend"]
     fn metal_flat_swiglu_matches_dense_reference() -> anyhow::Result<()> {
         for (k, n, reverse) in [(320, 384, false), (2112, 128, true)] {
-            let g = graph(k, n, reverse, 1.);
+            let g = if reverse {
+                graph(k, n, reverse, 1.)
+            } else {
+                native_graph(k, n, 1.)
+            };
             let data = |len: usize, modulus: usize| {
                 (0..len)
                     .map(|i| ((i % modulus) as f32 - (modulus / 2) as f32) / 16.)

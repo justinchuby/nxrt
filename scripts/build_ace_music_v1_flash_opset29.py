@@ -223,8 +223,7 @@ def build_lm_recurrent_block(rng: np.random.Generator, out_dir: Path) -> None:
         # RMSNorm + SwiGLU MLP + residual.
         h_norm = op.RMSNormalization(injected, nw, axis=-1, epsilon=1e-6)
         gate = op.Gemm(h_norm, gw)
-        silu_gate = op.Mul(gate, op.Sigmoid(gate))
-        mlp_out = op.Gemm(op.Mul(silu_gate, op.Gemm(h_norm, uw)), dw)
+        mlp_out = op.Gemm(op.SwiGLU(gate, op.Gemm(h_norm, uw)), dw)
         hidden_base = op.Add(injected, mlp_out)
 
         # Per-pass hybrid state updates (KV + SSM + conv) folded back into hidden

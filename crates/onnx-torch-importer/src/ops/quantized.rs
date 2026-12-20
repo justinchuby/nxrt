@@ -1339,26 +1339,23 @@ fn lower_int8pack_mm(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     ])
 }
 
-/// Unpack a `Uint8` tensor of packed low/high 4-bit nibbles into `[..., 2]` `Uint8` values.
-fn unpack_u8_nibbles(ctx: &mut LoweringCtx<'_, '_>, packed: ValueId) -> Result<ValueId> {
-    let p_u8 = ctx.builder.cast(packed, DataType::Uint8);
-    let mask_0f = ctx.builder.const_int_scalar(0x0F, DataType::Uint8)?;
-    let shift_4 = ctx.builder.const_int_scalar(4, DataType::Uint8)?;
-    let lo = ctx.builder.emit1(
-        "BitwiseAnd",
-        vec![Some(p_u8), Some(mask_0f)],
+/// Keep padding local to each row, including odd group counts in zero points.
+fn unpack_u8_nibbles(
+    ctx: &mut LoweringCtx<'_, '_>,
+    packed: ValueId,
+    rows: i64,
+    count: i64,
+) -> Result<ValueId> {
+    let packed = ctx.builder.cast(packed, DataType::Uint8);
+    let shape = ctx.builder.const_i64_vec(&[rows, count / 2 + count % 2]);
+    let words = ctx.builder.reshape(packed, shape, false);
+    let count = ctx.builder.const_int_scalar(count, DataType::Int64)?;
+    Ok(ctx.builder.emit1(
+        "Unpack",
+        vec![Some(words), Some(count)],
         DataType::Uint8,
-        Vec::new(),
-    );
-    let hi = ctx.builder.emit1(
-        "BitShift",
-        vec![Some(p_u8), Some(shift_4)],
-        DataType::Uint8,
-        vec![("direction", Attribute::String(b"RIGHT".to_vec()))],
-    );
-    let lo_u = ctx.builder.unsqueeze(lo, &[-1]);
-    let hi_u = ctx.builder.unsqueeze(hi, &[-1]);
-    Ok(ctx.builder.concat(&[lo_u, hi_u], -1))
+        vec![("bits", Attribute::Int(4)), ("axis", Attribute::Int(1))],
+    ))
 }
 
 /// Lower `torchao.int4_weight_only`.
@@ -1443,9 +1440,8 @@ fn lower_int4_weight_only(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>>
         )));
     }
 
-    let pairs = unpack_u8_nibbles(ctx, b)?;
+    let unpacked_u8 = unpack_u8_nibbles(ctx, b, n, padded_k)?;
     let nk_padded_sh = ctx.builder.const_i64_vec(&[n, padded_k]);
-    let unpacked_u8 = ctx.builder.reshape(pairs, nk_padded_sh, false);
     let ng_sh = ctx.builder.const_i64_vec(&[n, n_groups]);
 
     // Extract scales `[N, G]` and zero points `[N, G]` from `qScaleAndZeros`:
@@ -1504,19 +1500,7 @@ fn lower_int4_weight_only(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>>
                         }
                     });
                 if is_packed_nibbles {
-                    let z_2d_sh = ctx.builder.const_i64_vec(&[n, packed_g]);
-                    let z_2d = ctx.builder.reshape(z, z_2d_sh, false);
-                    let z_pairs = unpack_u8_nibbles(ctx, z_2d)?;
-                    let even_sh = ctx.builder.const_i64_vec(&[n, packed_g * 2]);
-                    let full = ctx.builder.reshape(z_pairs, even_sh, false);
-                    if packed_g * 2 == n_groups {
-                        full
-                    } else {
-                        let s = ctx.builder.const_i64_vec(&[0]);
-                        let e = ctx.builder.const_i64_vec(&[n_groups]);
-                        let ax = ctx.builder.const_i64_vec(&[1]);
-                        ctx.builder.slice(full, s, e, Some(ax), None)
-                    }
+                    unpack_u8_nibbles(ctx, z, n, n_groups)?
                 } else {
                     let z_cast = ctx.builder.cast(z, DataType::Uint8);
                     ctx.builder.reshape(z_cast, ng_sh, false)

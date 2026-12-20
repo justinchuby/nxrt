@@ -29,6 +29,36 @@ pub enum Math {
     LogCumSumExp { axis: i64 },
 }
 
+/// Standard GLU with an exact signature, suitable for single-dispatch lowering.
+pub fn gated(node: &Node, version: u64) -> Option<Math> {
+    if !node.is_default_domain()
+        || !node.overload.is_empty()
+        || node.has_runtime_artifact()
+        || !matches!(node.inputs(), [Some(_), Some(_)])
+        || !matches!(node.outputs(), [Some(_)])
+    {
+        return None;
+    }
+    let attr = match node.op_type.as_str() {
+        "SwiGLU" if version >= 28 => "alpha",
+        "GeGLU" if version >= 29 => "approximate",
+        _ => return None,
+    };
+    if node.attributes.keys().any(|key| key != attr) {
+        return None;
+    }
+    Math::from_node(node).ok()
+}
+
+/// Only unit-alpha SwiGLU can use an unscaled SiLU projection kernel.
+pub fn is_unit_swiglu(graph: &crate::Graph, node: &Node) -> bool {
+    node.op_type == "SwiGLU"
+        && matches!(
+            gated(node, graph.effective_opset(node).unwrap_or(0)),
+            Some(Math::SwiGlu { alpha: 1.0 })
+        )
+}
+
 impl Math {
     pub fn from_node(node: &Node) -> Result<Self, String> {
         let op = match node.op_type.as_str() {

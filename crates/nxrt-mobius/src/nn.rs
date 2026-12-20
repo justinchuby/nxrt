@@ -256,6 +256,53 @@ pub enum Activation {
     QuickGelu,
     ReluSquared,
 }
+impl Activation {
+    /// Gate two projections of the same shape. GLU inputs are ordered, gate first.
+    pub(crate) fn gated(self, op: &mut OpBuilder<'_>, gate: Value, up: Value) -> Result<Value> {
+        let inputs = [Input::Value(&gate), Input::Value(&up)];
+        match self {
+            Self::Silu => op.onnx("SwiGLU", &inputs, &[]),
+            Self::QuickGelu => op.onnx("SwiGLU", &inputs, &[("alpha", Attribute::Float(1.702))]),
+            Self::GeluErf => op.onnx("GeGLU", &inputs, &[]),
+            Self::GeluTanh => op.onnx(
+                "GeGLU",
+                &inputs,
+                &[("approximate", Attribute::String(b"tanh".to_vec()))],
+            ),
+            Self::Relu | Self::ReluSquared => {
+                let activated = self.forward(op, gate)?;
+                op.mul(&activated, &up)
+            }
+        }
+    }
+
+    fn clamped_gate(
+        self,
+        op: &mut OpBuilder<'_>,
+        gate: Value,
+        up: Value,
+        limit: f32,
+        after: bool,
+    ) -> Result<Value> {
+        let up = op.onnx(
+            "Clip",
+            &[Input::Value(&up), Input::F32(-limit), Input::F32(limit)],
+            &[],
+        )?;
+        let gate = if after { self.forward(op, gate)? } else { gate };
+        let gate = op.onnx(
+            "Clip",
+            &[Input::Value(&gate), Input::Missing, Input::F32(limit)],
+            &[],
+        )?;
+        if after {
+            op.mul(&gate, &up)
+        } else {
+            self.gated(op, gate, up)
+        }
+    }
+}
+
 impl Module for Activation {
     type Inputs = Value;
     type Outputs = Value;
@@ -543,30 +590,10 @@ impl Module for GatedMlp {
         op.type_info(&input)?;
         let (gate, up) = self.pair.forward(op, input)?;
         let mut product = if let Some((limit, clamp_after_silu)) = self.swiglu_clamp {
-            let up = op.onnx(
-                "Clip",
-                &[Input::Value(&up), Input::F32(-limit), Input::F32(limit)],
-                &[],
-            )?;
-            let gate_act = if clamp_after_silu {
-                let act = self.activation.forward(op, gate)?;
-                op.onnx(
-                    "Clip",
-                    &[Input::Value(&act), Input::Missing, Input::F32(limit)],
-                    &[],
-                )?
-            } else {
-                let clamped = op.onnx(
-                    "Clip",
-                    &[Input::Value(&gate), Input::Missing, Input::F32(limit)],
-                    &[],
-                )?;
-                self.activation.forward(op, clamped)?
-            };
-            op.mul(&gate_act, &up)?
+            self.activation
+                .clamped_gate(op, gate, up, limit, clamp_after_silu)?
         } else {
-            let gate = self.activation.forward(op, gate)?;
-            op.mul(&gate, &up)?
+            self.activation.gated(op, gate, up)?
         };
         if let Some(sub_norm) = &self.sub_norm {
             product = op.with_scope("ffn_sub_norm", |op| sub_norm.forward(op, product))?;

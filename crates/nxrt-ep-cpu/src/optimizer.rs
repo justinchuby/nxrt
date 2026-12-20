@@ -10,6 +10,20 @@ use nxrt_optimizer::recognition::{
 };
 use std::sync::LazyLock;
 
+static NATIVE_GATE_UP: LazyLock<RecognitionRule> = LazyLock::new(|| {
+    RecognitionRule::parse(
+        "CPU SwiGLU projections",
+        "(x, gs:slots[0:*], us:slots[0:*]) => {
+            gate = com.microsoft.MatMulNBits(x, ...gs)
+            up = com.microsoft.MatMulNBits(x, ...us)
+            out = SwiGLU(gate, up)
+            return out
+        }",
+        "out",
+    )
+    .expect("built-in CPU SwiGLU pattern must compile")
+});
+
 static GATE_UP: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
         "CPU gate/up",
@@ -247,25 +261,31 @@ impl OptimizationPass for ProjectionFusion {
             return Ok(());
         }
 
-        let changed = GATE_UP.rewrite(
-            graph,
-            |graph, matched| {
-                let activation_id = capture_node(matched, "activation")?;
-                let gate_output = capture_value(matched, "gate")?;
-                let up_output = capture_value(matched, "up")?;
-                let mul_id = capture_node(matched, "out")?;
-                Ok(GateUpCandidate::prepare(
-                    graph,
-                    activation_id,
-                    gate_output,
-                    up_output,
-                    mul_id,
-                    ctx,
-                ))
-            },
-            |graph, candidate| candidate.apply(graph),
-        )?;
-
+        let mut changed = false;
+        for (rule, native) in [(&*GATE_UP, false), (&*NATIVE_GATE_UP, true)] {
+            changed |= rule.rewrite(
+                graph,
+                |graph, matched| {
+                    let activation_id = if native {
+                        None
+                    } else {
+                        Some(capture_node(matched, "activation")?)
+                    };
+                    let gate_output = capture_value(matched, "gate")?;
+                    let up_output = capture_value(matched, "up")?;
+                    let mul_id = capture_node(matched, "out")?;
+                    Ok(GateUpCandidate::prepare(
+                        graph,
+                        activation_id,
+                        gate_output,
+                        up_output,
+                        mul_id,
+                        ctx,
+                    ))
+                },
+                |graph, candidate| candidate.apply(graph),
+            )?;
+        }
         if changed {
             graph.validate().map_err(OptimizerError::from)?;
         }
@@ -546,25 +566,27 @@ struct GateUpCandidate {
 impl GateUpCandidate {
     fn prepare(
         graph: &Graph,
-        activation_id: NodeId,
+        activation_id: Option<NodeId>,
         gate_output: ValueId,
         up_output: ValueId,
         mul_id: NodeId,
         ctx: &PassContext,
     ) -> Option<Self> {
-        let activation = graph.try_node(activation_id)?;
-        if !is_silu_like_activation(activation) {
+        if let Some(id) = activation_id {
+            let activation = graph.try_node(id)?;
+            if !is_silu_like_activation(activation) {
+                return None;
+            }
+            let output = activation.outputs()[0]?;
+            if graph.outputs().contains(&output) || graph.consumers(output) != [mul_id] {
+                return None;
+            }
+        } else if !nxrt_ir::standard_math::is_unit_swiglu(graph, graph.try_node(mul_id)?) {
             return None;
         }
-        let activation_output = activation.outputs()[0]?;
         if graph.outputs().contains(&gate_output)
-            || graph.outputs().contains(&activation_output)
-            || graph.consumers(gate_output) != [activation_id]
+            || graph.consumers(gate_output) != [activation_id.unwrap_or(mul_id)]
         {
-            return None;
-        }
-
-        if graph.consumers(activation_output) != [mul_id] {
             return None;
         }
         if up_output == gate_output

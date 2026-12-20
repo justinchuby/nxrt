@@ -197,6 +197,7 @@ class CheckpointPrecisionTest(unittest.TestCase):
                         self.assertEqual(int(head["offset"]), int(table["offset"]) + 8 * 32 * 2)
                         self.assertEqual(int(head["length"]), 24 * 32 * 2)
                     types = {t.name: t.data_type for t in graph.initializer}
+                    self.assertIn("SwiGLU", {node.op_type for node in graph.node})
                     matrices = []
                     for node in graph.node:
                         if node.op_type == "Transpose" and node.input[0] in external:
