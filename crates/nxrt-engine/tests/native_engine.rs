@@ -292,10 +292,7 @@ fn engine_native_scalar_gqa_runs_without_metadata_permission() -> anyhow::Result
     };
 
     let mut cpu = Engine::from_dir(&fixture, config(NativeDecodeDevice::Cpu))?;
-    let mut cuda = Engine::from_dir(
-        &fixture,
-        config(NativeDecodeDevice::Cuda { index: Some(0) }),
-    )?;
+    let mut cuda = native_cuda_engine(&fixture)?;
     let cpu_tokens = generate(&mut cpu)?;
     let cuda_tokens = generate(&mut cuda)?;
     assert_eq!(cpu_tokens, vec![1, 1, 1, 1]);
