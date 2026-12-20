@@ -108,14 +108,14 @@ launch limits; a launch-limit check must never reject a shape the old path accep
   once the *distinct bytes read per step* exceed about 0.44 GB. Reading a few
   kilobytes from a 1.5 GiB registered table is far below that. Streaming cold
   matmul weights through zero copy is not, and stays capped by
-  `ONNX_GENAI_ZERO_COPY_HYBRID_BUDGET_BYTES`. Prove safety by token identity on
+  `NXRT_ZERO_COPY_HYBRID_BUDGET_BYTES`. Prove safety by token identity on
   real models, not by reasoning.
 - **Module loading:** lazy loading is already the driver default. Forcing
   `CUDA_MODULE_LOADING=EAGER` added 136 MiB on Llama-3.2-3B. Never set it for
   memory runs.
 - **KV:** CUDA KV is committed on demand (`cuda_kv: committed_len=`) and stored
   in FP16 by default, so short runs aren't over-reserved. Cap the logical
-  maximum with `ONNX_GENAI_CUDA_KV_MAX_LEN` only when a request needs it.
+  maximum with `NXRT_CUDA_KV_MAX_LEN` only when a request needs it.
 
 ## 6. Validate a placement change
 
@@ -128,7 +128,7 @@ launch limits; a launch-limit check must never reject a shape the old path accep
   host copy once to prove the test fails.
 - **Both phases:** check the decode and the prefill peak against llama.cpp.
 - **Speed:** a paired A/B on an unthrottled GPU (`clocks.sm` above 1500 MHz).
-  Per-op time (`ONNX_GENAI_PROFILE_OPS=1` with `ONNX_GENAI_CUDA_GRAPH=0`) bounds
+  Per-op time (`NXRT_PROFILE_OPS=1` with `NXRT_CUDA_GRAPH=0`) bounds
   the cost of the moved operator when the whole-model A/B is noisy.
 
 ## Anti-patterns
@@ -142,5 +142,5 @@ launch limits; a launch-limit check must never reject a shape the old path accep
   specializations, which duplicates it per specialization.
 - Recording a mapped or sealed address during capture without
   `require_captured_address_owner`.
-- Treating `ONNX_GENAI_ZERO_COPY_HYBRID` as a general VRAM knob. It is a budgeted
+- Treating `NXRT_ZERO_COPY_HYBRID` as a general VRAM knob. It is a budgeted
   overflow path for weights that don't fit, not a placement policy.

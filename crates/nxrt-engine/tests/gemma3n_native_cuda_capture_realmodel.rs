@@ -1,5 +1,5 @@
 //! Inc3c real-model validation (issue #384): prove the Inc3c captured
-//! step-inputs decode path (`ONNX_GENAI_NATIVE_DECODER_CAPTURE_STEP_INPUTS`)
+//! step-inputs decode path (`NXRT_NATIVE_DECODER_CAPTURE_STEP_INPUTS`)
 //! actually ENGAGES on a *real* multi-component `inputs_embeds`/routed decoder —
 //! not just the synthetic `tiny-gqa-embeds-cuda` fixture — and that the perf
 //! optimization is token-for-token free.
@@ -21,7 +21,7 @@
 //! ```bash
 //! source .cudaenv.sh
 //! export CUDA_VISIBLE_DEVICES=4
-//! export ONNX_GENAI_ORT_LIB=$ORT_ROOT/lib/libonnxruntime.so.1.27.0
+//! export NXRT_ORT_LIB=$ORT_ROOT/lib/libonnxruntime.so.1.27.0
 //! GEMMA3N_DIR=/home/justinchu/mobius/.scratch/gemma4-e2b-native \
 //! cargo test -p nxrt-engine --features native-cuda \
 //!   --test gemma3n_native_cuda_capture_realmodel -- --ignored --nocapture
@@ -40,9 +40,9 @@ use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
 
 const DEFAULT_DIR: &str = "/home/justinchu/mobius/.scratch/gemma4-e2b-native";
-const NATIVE_DECODER_ENV: &str = "ONNX_GENAI_PIPELINE_NATIVE_DECODER";
-const NATIVE_DECODER_DEVICE_ENV: &str = "ONNX_GENAI_PIPELINE_NATIVE_DECODER_DEVICE";
-const CAPTURE_ENV: &str = "ONNX_GENAI_NATIVE_DECODER_CAPTURE_STEP_INPUTS";
+const NATIVE_DECODER_ENV: &str = "NXRT_PIPELINE_NATIVE_DECODER";
+const NATIVE_DECODER_DEVICE_ENV: &str = "NXRT_PIPELINE_NATIVE_DECODER_DEVICE";
+const CAPTURE_ENV: &str = "NXRT_NATIVE_DECODER_CAPTURE_STEP_INPUTS";
 /// Gemma text prompt: BOS + a few text tokens; no image/audio tokens.
 const PROMPT: &[u32] = &[2, 651, 6996, 576, 8698, 603];
 const MAX_NEW_TOKENS: usize = 8;

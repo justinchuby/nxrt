@@ -29,7 +29,7 @@ impl DecodeCudaState {
         anyhow::anyhow!(
             "CUDA KV capacity growth failed while growing from {old_capacity} to {new_capacity} tokens: {error}. \
              The attempted new KV allocation is approximately {new_bytes} bytes and the transient peak is approximately {transient_bytes} bytes because growth keeps the old bucket live until the new bucket and valid-prefix copy are complete. \
-             {memory}; KV bytes/token: {}. The session state was left unchanged; reset or retry with a shorter prompt/max_new_tokens, set ONNX_GENAI_CUDA_KV_MAX_LEN/load_with_cuda_kv_max_len to an explicit smaller cap, or free VRAM used by other processes.",
+             {memory}; KV bytes/token: {}. The session state was left unchanged; reset or retry with a shorter prompt/max_new_tokens, set NXRT_CUDA_KV_MAX_LEN/load_with_cuda_kv_max_len to an explicit smaller cap, or free VRAM used by other processes.",
             self.capacity.bytes_per_token
         )
     }
@@ -655,7 +655,7 @@ impl DecodeCudaState {
                 "cannot size the VMM-backed CUDA KV reservation for a model with no \
                  max_sequence_length metadata ({}): the device free-memory query is \
                  unavailable, so there is no bound to reserve up front. Set \
-                 ONNX_GENAI_CUDA_KV_MAX_LEN or load_with_cuda_kv_max_len to a concrete \
+                 NXRT_CUDA_KV_MAX_LEN or load_with_cuda_kv_max_len to a concrete \
                  length. VMM is the CUDA provider's sole built-in allocator, so there is \
                  no allocator-selection flag to disable.",
                 capacity.source

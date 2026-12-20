@@ -2,7 +2,7 @@ use super::*;
 
 /// Print, to stderr, how the capture pass split a claimed subgraph into captured
 /// device-graph segments and eager seam nodes, and why each seam exists. Gated
-/// by `ONNX_GENAI_LOG_CAPTURE_SEGMENTS` for transparency into segmentation.
+/// by `NXRT_LOG_CAPTURE_SEGMENTS` for transparency into segmentation.
 pub(super) fn log_capture_segmentation(schedule: &CaptureSchedule) {
     let captured = schedule.captured_segments();
     let seams = schedule.segments.len() - captured;
@@ -291,7 +291,7 @@ pub(super) fn structural_capture_decline(
 pub(super) fn capture_segmentation_logging_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("ONNX_GENAI_LOG_CAPTURE_SEGMENTS")
+        std::env::var("NXRT_LOG_CAPTURE_SEGMENTS")
             .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
     })
 }

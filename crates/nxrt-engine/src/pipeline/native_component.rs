@@ -638,9 +638,7 @@ impl NativeComponentSet {
         ) {
             return Ok(());
         }
-        if std::env::var_os("ONNX_GENAI_ALLOW_DYNAMIC_KV").as_deref()
-            == Some(std::ffi::OsStr::new("1"))
-        {
+        if std::env::var_os("NXRT_ALLOW_DYNAMIC_KV").as_deref() == Some(std::ffi::OsStr::new("1")) {
             return Ok(());
         }
         for (cell, state) in &workflow.state {
@@ -666,7 +664,7 @@ impl NativeComponentSet {
                 anyhow::bail!(
                     "workflow KV cache state '{cell}' declares growing dynamic recurrence on Native plugin EP '{}'. \
                      Export fixed-capacity in-place KV (recurrence: invariant, ScatterElements along axis 2 with a LessOrEqual position mask) \
-                     to avoid per-step graph recompilation and full-cache copies; set ONNX_GENAI_ALLOW_DYNAMIC_KV=1 only to debug legacy dynamic KV packages.",
+                     to avoid per-step graph recompilation and full-cache copies; set NXRT_ALLOW_DYNAMIC_KV=1 only to debug legacy dynamic KV packages.",
                     self.device_label
                 );
             }
@@ -3137,7 +3135,7 @@ onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),component_name:"mtp_he
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "pipeline::native_component::mtp_execution_tests::native_mtp_head_matches_reference_and_runs_without_ort", "--nocapture"])
-                .env(CHILD, "1").env("ONNX_GENAI_ORT_LIB", "/missing/nxrt-native-mtp-head/onnxruntime")
+                .env(CHILD, "1").env("NXRT_ORT_LIB", "/missing/nxrt-native-mtp-head/onnxruntime")
                 .output()?;
             anyhow::ensure!(
                 output.status.success(),
@@ -3269,7 +3267,7 @@ onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),component_name:"mtp_he
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "pipeline::native_component::mtp_execution_tests::native_mtp_engine_uses_declared_head_without_ort", "--nocapture"])
-                .env(CHILD, "1").env_remove("ONNX_GENAI_BACKEND").env("ONNX_GENAI_ORT_LIB", "/missing/nxrt-native-mtp-engine/onnxruntime")
+                .env(CHILD, "1").env("NXRT_ORT_LIB", "/missing/nxrt-native-mtp-engine/onnxruntime")
                 .output()?;
             anyhow::ensure!(
                 output.status.success(),
@@ -3480,7 +3478,7 @@ mod kv_policy_tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("growing dynamic recurrence"), "{msg}");
         assert!(msg.contains("ScatterElements"), "{msg}");
-        assert!(msg.contains("ONNX_GENAI_ALLOW_DYNAMIC_KV=1"), "{msg}");
+        assert!(msg.contains("NXRT_ALLOW_DYNAMIC_KV=1"), "{msg}");
 
         let invariant = workflow_with_state(nxrt_metadata::ShapeRecurrence::Invariant);
         plugin_set

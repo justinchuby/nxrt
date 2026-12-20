@@ -90,7 +90,7 @@ fn deepseek_r1_1_5b_benchprompt_native_cuda_matches_fp32_cpu_oracle() -> anyhow:
     // The graph's absent accuracy_level attributes select the same fp32
     // MatMulNBits CPU path as an explicit level-1 oracle rewrite.
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cpu");
+        std::env::set_var("NXRT_EP", "cpu");
     }
     let cpu_oracle = oracle_lock::generate(&dir, PROMPT, EXPECTED_TOKENS.len(), None)?;
     oracle_lock::assert_oracle_argmax(

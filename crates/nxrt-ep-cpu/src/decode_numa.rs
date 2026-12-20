@@ -19,7 +19,7 @@
 //! combine) instead of a flat N-way cross-socket barrier.
 //!
 //! Topology is queried at runtime (never hardcoded) and the whole layout is
-//! opt-in behind `ONNX_GENAI_CPU_DECODE_AFFINITY=numa-split`; a single-node or
+//! opt-in behind `NXRT_CPU_DECODE_AFFINITY=numa-split`; a single-node or
 //! non-Linux host, an opted-out pool, or a topology that cannot be split falls
 //! back (logged once) to the flat single-node decode path.
 
@@ -293,7 +293,7 @@ pub fn build_from_env(threads: Option<usize>) -> Option<NumaDecodePools> {
     }
     let Some(total) = threads else {
         report_numa_fallback(
-            "ONNX_GENAI_CPU_DECODE_THREADS=0 opts out of the bounded pool; \
+            "NXRT_CPU_DECODE_THREADS=0 opts out of the bounded pool; \
              numa-split needs a bounded worker count -- using the global pool",
         );
         return None;

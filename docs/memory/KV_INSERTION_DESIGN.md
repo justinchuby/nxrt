@@ -485,7 +485,7 @@ Option 1 flip and the Option 3 promotion:
 - **Where it lives:** the existing `profile_decode` harness —
   `crates/nxrt-bench/src/bin/profile_decode.rs` (built with
   `--features bench-ort[,nxrt-ort/cuda] --bin profile_decode`, env-gated by
-  `ONNX_GENAI_PROFILE`; see `docs/benchmarks/2026-07-13-foundry-local-analysis.md:36-59`
+  `NXRT_PROFILE`; see `docs/benchmarks/2026-07-13-foundry-local-analysis.md:36-59`
   for the interleaved-run methodology already in use).
 - **Bar:** M=1 p50 **and** p99 decode latency for the functional/paged path must be within
   noise of the `SharedBuffer` GQA baseline on the same model, **plus** passing correctness

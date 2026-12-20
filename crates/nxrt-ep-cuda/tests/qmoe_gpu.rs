@@ -1660,10 +1660,10 @@ fn qmoe_deepseek_decode_bench() {
     }
     samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let median = samples[samples.len() / 2];
-    let flag = std::env::var("ONNX_GENAI_QMOE_OCC").unwrap_or_else(|_| "unset".into());
+    let flag = std::env::var("NXRT_QMOE_OCC").unwrap_or_else(|_| "unset".into());
     eprintln!(
         "QMOE_BENCH deepseek-v2-lite decode: median_e2e={median:.4} ms (iters={iters}, \
-         ONNX_GENAI_QMOE_OCC={flag}, dtype={dtype:?})"
+         NXRT_QMOE_OCC={flag}, dtype={dtype:?})"
     );
 }
 
@@ -1703,7 +1703,7 @@ fn qmoe_deepseek_decode_bench() {
 // non-capturing path; see `src/kernels/qmoe.rs`) changed the numbers below by
 // <0.1%, run to run -- i.e. within measurement noise, not a regression fix.
 // The reason: `CudaRuntime::synchronize` has been a conditional, deferred
-// no-op by default since #1383 (`ONNX_GENAI_DEFER_EAGER_SYNC`, on by
+// no-op by default since #1383 (`NXRT_DEFER_EAGER_SYNC`, on by
 // default) -- *before* this probe existed -- so that call was never actually
 // blocking in the default configuration this probe (and #1383's own
 // production default) runs under.
@@ -2876,7 +2876,7 @@ fn qmoe_grouped_capture_replay_bandwidth_probe() {
 )]
 #[test]
 fn qmoe_occ_is_bit_identical() {
-    // Byte-identity gate for the `ONNX_GENAI_QMOE_OCC` expert-GEMV variant:
+    // Byte-identity gate for the `NXRT_QMOE_OCC` expert-GEMV variant:
     // the `_occ` (`__launch_bounds__`) path must reproduce the default path
     // bit-for-bit (0 differing bits) across dtypes and shapes.
     //
@@ -2892,11 +2892,11 @@ fn qmoe_occ_is_bit_identical() {
         for &dtype in &[DataType::Float16, DataType::BFloat16, DataType::Float32] {
             let inputs = case_inputs(case, dtype);
             // SAFETY: single-threaded test; the flag only selects a kernel entry.
-            unsafe { std::env::set_var("ONNX_GENAI_QMOE_OCC", "0") };
+            unsafe { std::env::set_var("NXRT_QMOE_OCC", "0") };
             let base = run_gpu(&ep, case, &inputs, dtype).unwrap();
-            unsafe { std::env::set_var("ONNX_GENAI_QMOE_OCC", "1") };
+            unsafe { std::env::set_var("NXRT_QMOE_OCC", "1") };
             let vec_path = run_gpu(&ep, case, &inputs, dtype).unwrap();
-            unsafe { std::env::remove_var("ONNX_GENAI_QMOE_OCC") };
+            unsafe { std::env::remove_var("NXRT_QMOE_OCC") };
             assert_eq!(base.len(), vec_path.len());
             let mismatches = base
                 .iter()
@@ -2906,7 +2906,7 @@ fn qmoe_occ_is_bit_identical() {
             assert_eq!(
                 mismatches,
                 0,
-                "ONNX_GENAI_QMOE_OCC diverged from default: {mismatches} of {} elements \
+                "NXRT_QMOE_OCC diverged from default: {mismatches} of {} elements \
                  differ (rows={rows}, dtype={dtype:?})",
                 base.len()
             );
@@ -3560,7 +3560,7 @@ fn qmoe_grouped_capture_never_syncs_even_with_deferral_disabled() {
     // Regression test for the "no host sync/drain in captured region"
     // taxonomy category: `execute_in_context()`'s trailing `synchronize()` call is
     // gated `if !capturing` (`src/kernels/qmoe.rs`), but under the DEFAULT
-    // `ONNX_GENAI_DEFER_EAGER_SYNC=1` config, `CudaRuntime::synchronize` is
+    // `NXRT_DEFER_EAGER_SYNC=1` config, `CudaRuntime::synchronize` is
     // ALSO already a no-op regardless of `capturing` (#1383) -- so exercising
     // capture only under the default config could never distinguish "the
     // capturing gate works" from "synchronize() never blocks anyway". Force

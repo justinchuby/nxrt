@@ -16,7 +16,9 @@ environment aliases with zero code references.
 
 # The rule
 
-Every `ONNX_GENAI_*` or `NXRT_*` name appearing in `docs/` must either
+Current configuration uses `NXRT_*`. Historical reports keep their original
+spellings. A renamed setting in a report must still have a corresponding
+reader. Every name appearing in `docs/` must either
 
 * appear somewhere in `crates/**/*.rs`, or
 * appear in a repository script (`scripts/**/*.{py,sh,ps1}`), or
@@ -131,6 +133,27 @@ def collect_patch_additions(root: Path) -> dict[str, set[str]]:
     return found
 
 
+# These controls existed only in the revisions measured by the CPU reports.
+# Restrict the exception to records so it cannot hide a broken current guide.
+RETIRED_CPU_CONTROLS = {
+    "ONNX_GENAI_CPU_MM_HALF_GEBP", "ONNX_GENAI_CPU_MM_HALF_GEMV",
+    "ONNX_GENAI_CPU_MM_INT4_GEBP", "ONNX_GENAI_CPU_MM_INT4_NBLK",
+    "ONNX_GENAI_CPU_MM_INT4_PREFILL", "ONNX_GENAI_CPU_MM_INT8_GEBP",
+    "ONNX_GENAI_CPU_QGEMM_FUSED_ROWS", "ONNX_GENAI_MOE_GROUPED_MIN_WORK",
+}
+
+
+def historical_setting(name: str, path: Path, in_code: dict[str, set[str]]) -> bool:
+    if not name.startswith("ONNX_GENAI_"):
+        return False
+    if not (path.parts[0] in {"archive", "research", "validation"}
+            or (path.parts[0] == "benchmarks" and len(path.parts) > 2)
+            or path.as_posix() == "performance/CPU_MATMUL_ASSIGNMENT.md"
+            or re.search(r"\b20\d\d-\d\d-\d\d", path.as_posix())):
+        return False
+    return name in RETIRED_CPU_CONTROLS or "NXRT_" + name.removeprefix("ONNX_GENAI_") in in_code
+
+
 def verify_documentation(repo: Path) -> int:
     documented = collect(repo / "docs", "*.md")
     in_code = collect(repo / "crates", "*.rs")
@@ -143,11 +166,14 @@ def verify_documentation(repo: Path) -> int:
         for name, where in collect(repo / "scripts", pattern).items():
             in_code.setdefault(name, set()).update(where)
 
-    missing = {
-        name: sorted(where)
-        for name, where in documented.items()
-        if name not in in_code and name not in KNOWN_UNIMPLEMENTED
-    }
+    missing = {}
+    for name, where in documented.items():
+        if name in in_code or name in KNOWN_UNIMPLEMENTED:
+            continue
+        unknown = [p for p in where
+                   if not historical_setting(name, Path(p).relative_to(repo / "docs"), in_code)]
+        if unknown:
+            missing[name] = sorted(unknown)
 
     # An allowlisted name that has since been implemented
     # should leave the allowlist, or the list rots into a permanent excuse.

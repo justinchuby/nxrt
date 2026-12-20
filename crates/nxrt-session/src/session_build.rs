@@ -102,9 +102,9 @@ fn heterogeneous_api_error_for_test() -> SessionError {
 }
 
 /// Whether to opt into heterogeneous placement beyond CUDA graphs with
-/// managed string operations (`ONNX_GENAI_HETERO`).
+/// managed string operations (`NXRT_HETERO`).
 pub(super) fn hetero_placement_env_enabled() -> bool {
-    match std::env::var("ONNX_GENAI_HETERO") {
+    match std::env::var("NXRT_HETERO") {
         Ok(value) => matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "on"

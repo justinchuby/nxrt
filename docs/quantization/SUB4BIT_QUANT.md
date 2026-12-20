@@ -266,7 +266,7 @@ strided weights materialize only compressed bytes. Bias, arbitrary leading
 activation dimensions and f32/f16/bf16 output storage retain their contracts.
 For a fitting constant `packed_B`, the dense expansion is stored in a
 per-kernel bounded LRU cache
-(`ONNX_GENAI_CPU_DENSE_WEIGHT_CACHE_BYTES`, default 256 MiB), so repeated decode
+(`NXRT_CPU_DENSE_WEIGHT_CACHE_BYTES`, default 256 MiB), so repeated decode
 does not expand the same immutable weight every token. This is explicitly
 cached-dense reuse, not direct quantized-domain compute. MXFP4 and IQ4_NL,
 IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_S, and IQ1_M are implemented

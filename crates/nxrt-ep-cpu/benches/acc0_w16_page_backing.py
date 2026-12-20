@@ -110,7 +110,7 @@ def launch(binary, tokens, reps):
         "PROBE_MODEL": MODEL, "PROBE_BLOCK": str(BLOCK),
         "PROBE_ACCURACY": str(ACC), "PROBE_SESSIONS": str(SESSIONS),
         "PROBE_TOKENS": str(tokens), "PROBE_REPS": str(reps),
-        "ONNX_GENAI_CPU_DECODE_THREADS": str(WIDTH),
+        "NXRT_CPU_DECODE_THREADS": str(WIDTH),
     })
     # `cwd=H.HERE` is not cosmetic: the bench resolves its model fixtures
     # relative to the benches directory, and run from anywhere else it exits

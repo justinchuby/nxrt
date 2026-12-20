@@ -25,7 +25,7 @@ use crate::offload::{
 use crate::{ArgmaxTieBreak, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken, EpError, Result};
 
 /// Explicit path override pointing directly to the CUDA plugin `cdylib`.
-pub const CUDA_EP_LIB_ENV: &str = "ONNX_GENAI_CUDA_EP_LIB";
+pub const CUDA_EP_LIB_ENV: &str = "NXRT_CUDA_EP_LIB";
 
 /// Platform shared-library filename for `nxrt-ep-cuda-plugin`.
 #[must_use]
@@ -120,7 +120,7 @@ fn cuda_plugin_pre_factory_pairs_with(
 }
 
 /// Discover the CUDA EP plugin shared library using a deterministic search order:
-/// 1. Explicit `ONNX_GENAI_CUDA_EP_LIB` environment variable (must exist; fails
+/// 1. Explicit `NXRT_CUDA_EP_LIB` environment variable (must exist; fails
 ///    closed if set to a missing path rather than silently loading another copy).
 /// 2. Registered search roots (`set_cuda_plugin_search_paths`), checking
 ///    `<root>/<lib>`, `<root>/nxrt/<lib>`, and `<root>/nxrt_ep_cuda/<lib>`.

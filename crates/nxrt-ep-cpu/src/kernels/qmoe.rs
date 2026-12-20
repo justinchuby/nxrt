@@ -9,7 +9,7 @@
 //! `[experts, out_features, ceil(blocks / pack_size)]`.
 //!
 //! By default this preserves the resident baseline. With
-//! `ONNX_GENAI_WEIGHT_OFFLOAD=1`, external mmap-backed expert tensors are
+//! `NXRT_WEIGHT_OFFLOAD=1`, external mmap-backed expert tensors are
 //! validated as expert-major, routes are computed first, and only the batch's
 //! unique selected expert slices are dequantized one at a time and released
 //! after all routed tokens consume them. Non-pageable layouts fall back to the
@@ -769,7 +769,7 @@ impl QMoEKernel {
             // Investigation probe (default-OFF): mirror of the CUDA route dump so
             // a CPU-vs-CUDA run can be diffed for benign borderline-argmax
             // reassociation vs a real router top-k divergence.
-            if std::env::var_os("ONNX_GENAI_QMOE_ROUTE_DUMP").is_some() {
+            if std::env::var_os("NXRT_QMOE_ROUTE_DUMP").is_some() {
                 static CALL: AtomicU64 = AtomicU64::new(0);
                 let call = CALL.fetch_add(1, Ordering::Relaxed);
                 let row_logits = &router[checked_range(row, experts, "router row")?];

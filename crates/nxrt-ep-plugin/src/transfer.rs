@@ -141,7 +141,7 @@ fn memory_device_id(ep_api: &ort::OrtEpApi, dev: *const ort::OrtMemoryDevice) ->
     }
 }
 
-/// `true` when `ONNX_GENAI_PLUGIN_TRANSFER_TRACE=1` asks every boundary copy to
+/// `true` when `NXRT_PLUGIN_TRANSFER_TRACE=1` asks every boundary copy to
 /// print its classified direction, endpoint device types/ids, byte length and
 /// stream presence *before* the copy is issued. Off by default, read once.
 ///
@@ -150,11 +150,11 @@ fn memory_device_id(ep_api: &ort::OrtEpApi, dev: *const ort::OrtMemoryDevice) ->
 /// to print the call's parameters on the host before control enters the driver.
 fn transfer_trace_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("ONNX_GENAI_PLUGIN_TRANSFER_TRACE").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| std::env::var("NXRT_PLUGIN_TRANSFER_TRACE").as_deref() == Ok("1"))
 }
 
 /// Emit one transfer-trace line to stderr and, when
-/// `ONNX_GENAI_PLUGIN_TRANSFER_TRACE_FILE` is set, append it to that file with an
+/// `NXRT_PLUGIN_TRANSFER_TRACE_FILE` is set, append it to that file with an
 /// immediate flush. The file copy is the only trace that survives a driver hang
 /// (piped stderr buffers and is lost when the process never returns). No-op
 /// unless the trace is enabled.
@@ -165,7 +165,7 @@ pub(crate) fn transfer_log(msg: &str) {
     eprintln!("{msg}");
     use std::io::Write as _;
     let _ = std::io::stderr().flush();
-    if let Ok(path) = std::env::var("ONNX_GENAI_PLUGIN_TRANSFER_TRACE_FILE")
+    if let Ok(path) = std::env::var("NXRT_PLUGIN_TRANSFER_TRACE_FILE")
         && let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -713,7 +713,7 @@ unsafe extern "C" fn transfer_full_copy_tensors(
 
             // #982 diagnostic: emit the exact shape of every boundary copy
             // *before* it is issued, so the last line printed before a hang names
-            // the call that hung. Gated on ONNX_GENAI_PLUGIN_TRANSFER_TRACE=1 and
+            // the call that hung. Gated on NXRT_PLUGIN_TRANSFER_TRACE=1 and
             // off by default. stderr is unbuffered in Rust, so the pre-copy line
             // survives even when the driver copy never returns.
             if transfer_trace_enabled() {

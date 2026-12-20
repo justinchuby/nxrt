@@ -2601,13 +2601,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires ONNX_GENAI_FIM_MODEL_DIR to point at a FIM-capable coder model"]
+    #[ignore = "requires NXRT_FIM_MODEL_DIR to point at a FIM-capable coder model"]
     fn fim_generation_runs_with_fim_capable_model() -> anyhow::Result<()> {
-        let Some(model_dir) = std::env::var("ONNX_GENAI_FIM_MODEL_DIR")
+        let Some(model_dir) = std::env::var("NXRT_FIM_MODEL_DIR")
             .ok()
             .map(std::path::PathBuf::from)
         else {
-            eprintln!("set ONNX_GENAI_FIM_MODEL_DIR to a Qwen2.5-Coder/StarCoder-style model");
+            eprintln!("set NXRT_FIM_MODEL_DIR to a Qwen2.5-Coder/StarCoder-style model");
             return Ok(());
         };
         let mut engine = Engine::from_dir(&model_dir, EngineConfig::default())?;

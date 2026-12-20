@@ -5,7 +5,7 @@
 //! lock rather than a merely self-consistent backend comparison.
 //!
 //! ```bash
-//! ONNX_GENAI_PHI4_MINI_CUDA_DIR=/path/to/model CUDA_VISIBLE_DEVICES=0 \
+//! NXRT_PHI4_MINI_CUDA_DIR=/path/to/model CUDA_VISIBLE_DEVICES=0 \
 //! cargo test -p nxrt-engine --features native-cuda \
 //!   --test phi4_mini_divergence -- --ignored --nocapture
 //! ```
@@ -26,7 +26,7 @@ const EXPECTED_TOKENS: &[u32] = &[
 #[ignore = "requires the real Phi-4-mini int4 export and a CUDA device"]
 fn phi4_mini_native_matches_ort_greedy() -> anyhow::Result<()> {
     decode_lock::assert_native_matches_ort_greedy(
-        "ONNX_GENAI_PHI4_MINI_CUDA_DIR",
+        "NXRT_PHI4_MINI_CUDA_DIR",
         PROMPT,
         EXPECTED_TOKENS,
     )

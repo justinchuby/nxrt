@@ -850,7 +850,6 @@ jobs:
           reference_dir="$RUNNER_TEMP/nxrt-ort-reference"
           cargo run --locked -p nxrt-ort-sys --example provision_runtime -- "$reference_dir"
           reference_lib="$reference_dir/lib"
-          echo "ONNX_GENAI_ORT_LIB_DIR=$reference_lib" >> "$GITHUB_ENV"
           echo "NXRT_ORT_LIB_DIR=$reference_lib" >> "$GITHUB_ENV"
           echo "$reference_lib" >> "$GITHUB_PATH"
       - name: Test ORT-backed workspace crates
@@ -1259,7 +1258,6 @@ jobs:
           reference_dir="$RUNNER_TEMP/nxrt-ort-reference"
           cargo run --locked -p nxrt-ort-sys --example provision_runtime -- "$reference_dir"
           reference_lib="$reference_dir/lib"
-          echo "ONNX_GENAI_ORT_LIB_DIR=$reference_lib" >> "$GITHUB_ENV"
           echo "NXRT_ORT_LIB_DIR=$reference_lib" >> "$GITHUB_ENV"
           echo "$reference_lib" >> "$GITHUB_PATH"
       - name: Test nxrt-cli with coverage

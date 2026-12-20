@@ -3256,15 +3256,9 @@ mod half_decode_route_tests {
     }
 }
 
-/// Production-path A/B for the `m == 1` f16 `Gemm` decode route.
-///
-/// Both arms come out of one build, selected by environment, because
-/// `half_prefill_gebp_enabled` is a process-wide `OnceLock` -- so one arm per
-/// process, exactly as `benches/half_decode_gemv_ab.rs` does it for `MatMul`:
+/// Measure the shipped `m == 1` f16 `Gemm` decode route.
 ///
 /// ```text
-/// ONNX_GENAI_CPU_MM_HALF_GEBP=0 cargo test -p nxrt-ep-cpu --release --lib \
-///     bench_gemm_half_decode_route -- --ignored --nocapture   # GEMV (pre-change)
 /// cargo test -p nxrt-ep-cpu --release --lib \
 ///     bench_gemm_half_decode_route -- --ignored --nocapture   # shipped routing
 /// ```

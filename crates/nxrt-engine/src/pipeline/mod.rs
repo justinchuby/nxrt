@@ -2196,7 +2196,7 @@ impl WorkflowRuntime {
                 anyhow::anyhow!(
                     "the native backend reports CUDA device ordinal {ordinal}, which does not fit \
                      in the i32 a CUDA device id is; select a device in 0..={} with \
-                     ONNX_GENAI_CUDA_DEVICE",
+                     NXRT_CUDA_DEVICE",
                     i32::MAX
                 )
             })?;

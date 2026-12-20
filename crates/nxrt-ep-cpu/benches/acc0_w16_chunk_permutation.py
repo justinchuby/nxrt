@@ -16,7 +16,7 @@ observations in every dataset collected to date. They score ~0.208 against a 0.5
 bar only because they are the same number. This is structural: no number of
 repetitions separates them.
 
-`ONNX_GENAI_CPU_DECODE_CHUNK_PERMUTATION` (#2030, `1c7d0be36`) permutes
+`NXRT_CPU_DECODE_CHUNK_PERMUTATION` (#2030, `1c7d0be36`) permutes
 lane->chunk while holding lane->cpu fixed, which breaks the tie. With
 `rotate:k`, lane `i` computes canonical chunk `(i + k) mod w`, so canonical
 chunk `c` is computed by lane `(c - k) mod w`.
@@ -30,7 +30,7 @@ concentrate, so this is a genuine discriminator rather than a confirmation test.
 
 PROFILED RUNS ARE DIAGNOSTICS, NOT TIMINGS
 ------------------------------------------
-`ONNX_GENAI_CPU_DECODE_WORKER_PROFILE=1` is required to read `last_arrivals` at
+`NXRT_CPU_DECODE_WORKER_PROFILE=1` is required to read `last_arrivals` at
 all, and it is separately known to dissolve the width-16 *bimodality*. No
 throughput number from this harness may be quoted against an unprofiled arm.
 This probe deliberately reports no ms/token comparison: the question is which
@@ -208,10 +208,10 @@ def run_arm(args, k):
         "PROBE_MODEL": W.MODEL, "PROBE_BLOCK": W.BLOCK, "PROBE_ACCURACY": W.ACC,
         "PROBE_SESSIONS": W.SESSIONS, "PROBE_TOKENS": args.tokens,
         "PROBE_REPS": args.reps,
-        "ONNX_GENAI_CPU_DECODE_THREADS": WIDTH,
-        "ONNX_GENAI_CPU_DECODE_WORKER_PROFILE": "1",
-        "ONNX_GENAI_CPU_DECODE_BLOCKTIME_US": args.blocktime,
-        "ONNX_GENAI_CPU_DECODE_CHUNK_PERMUTATION": arm_label(k),
+        "NXRT_CPU_DECODE_THREADS": WIDTH,
+        "NXRT_CPU_DECODE_WORKER_PROFILE": "1",
+        "NXRT_CPU_DECODE_BLOCKTIME_US": args.blocktime,
+        "NXRT_CPU_DECODE_CHUNK_PERMUTATION": arm_label(k),
     }
     r = H.sh(f"taskset -c {H.PIN} {args.binary}", env)
     return r.stdout + "\n" + r.stderr

@@ -31,7 +31,7 @@ That is checked, not asserted:
 | Real folded carry seed | requires the declared seed value to exist in the verification pass with a per-position shape over the context |
 | Table read once per residency | `embedding_table_loads <= 2` |
 | Device residency (#1861) preserved | `host_staging == 0`, readback `<=` one token id per proposer invocation |
-| No vacuous run | a missing package, a non-directory path, or fewer widths covered than declared all fail under `ONNX_GENAI_REQUIRE_SPECULATIVE_EVIDENCE=1` |
+| No vacuous run | a missing package, a non-directory path, or fewer widths covered than declared all fail under `NXRT_REQUIRE_SPECULATIVE_EVIDENCE=1` |
 
 ### What the token stream does and does not prove
 
@@ -48,20 +48,20 @@ cache and embedding-normalizer fixes below the target confirmed a first draft in
 
 ```bash
 export ORT=<onnxruntime-linux-x64-gpu_cuda13-1.29.0>
-export ONNX_GENAI_ORT_LIB_DIR=$ORT/lib
+export NXRT_ORT_LIB_DIR=$ORT/lib
 export LD_LIBRARY_PATH=$ORT/lib:<dir with libcudnn.so and libcublas*.so>:$LD_LIBRARY_PATH
-export ONNX_GENAI_EP=cuda
-export ONNX_GENAI_EP_FALLBACK=1     # the exports keep a few shape ops on CPU
+export NXRT_EP=cuda
+export NXRT_EP_FALLBACK=1     # the exports keep a few shape ops on CPU
 
-export ONNX_GENAI_REQUIRE_SPECULATIVE_EVIDENCE=1
-export ONNX_GENAI_CHAINED_WORKFLOW_PACKAGE=<composite package dir>
-export ONNX_GENAI_SPECULATIVE_TARGET_PACKAGE=<target-only package dir>
+export NXRT_REQUIRE_SPECULATIVE_EVIDENCE=1
+export NXRT_CHAINED_WORKFLOW_PACKAGE=<composite package dir>
+export NXRT_SPECULATIVE_TARGET_PACKAGE=<target-only package dir>
 
 cargo test -p nxrt-engine --features native-cuda \
   --test chained_speculative_real_evidence -- --nocapture
 ```
 
-Without `ONNX_GENAI_REQUIRE_SPECULATIVE_EVIDENCE` the case skips when a package
+Without `NXRT_REQUIRE_SPECULATIVE_EVIDENCE` the case skips when a package
 is unset, so a developer machine without 20 GB of weights still runs the suite.
 With it, skipping is a failure.
 

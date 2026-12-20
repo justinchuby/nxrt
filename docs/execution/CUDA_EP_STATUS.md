@@ -71,7 +71,7 @@ PR #832 ran the native CUDA EP and the ORT plugin-EP on an **NVIDIA H200**
 
 - **Native EP.** Muse-Glimmer-30B int4 (bf16 activations, KV cache and scales;
   52 layers) runs embedding + decoder entirely on the CUDA EP with
-  `ONNX_GENAI_REQUIRE_CUDA=1` and zero CPU fallbacks, producing coherent text.
+  `NXRT_REQUIRE_CUDA=1` and zero CPU fallbacks, producing coherent text.
   Eager decode: median **11.08 tok/s** (~90 ms/token), up from 5.87 tok/s after
   a bf16 `MatMulNBits` path plus a cached grow-only per-kernel scratch arena
   that removed per-call `cuMemAlloc`/`cuMemFree` device syncs. Capture-safe.

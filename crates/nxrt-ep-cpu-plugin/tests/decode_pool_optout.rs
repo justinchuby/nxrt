@@ -19,7 +19,7 @@
 #[test]
 fn the_plugin_ep_does_not_build_the_persistent_decode_pool() {
     assert!(
-        std::env::var("ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL").is_err(),
+        std::env::var("NXRT_CPU_DECODE_PERSISTENT_POOL").is_err(),
         "this test describes the unset default; the environment overrides it"
     );
 

@@ -157,7 +157,7 @@ pub const MAX_CACHED_BYTES: usize = 1024 * 1024 * 1024;
 ///
 /// Sized to hold the working set of one decode loop (a few large activations and
 /// the present-KV outputs) without turning the cache into a second heap. Tune
-/// with `ONNX_GENAI_HOST_ALLOC_CACHE_BYTES`; `0` disables retention entirely.
+/// with `NXRT_HOST_ALLOC_CACHE_BYTES`; `0` disables retention entirely.
 ///
 /// This is a *cap*, not the budget: [`default_budget_bytes`] takes the smaller
 /// of this and a fraction of the memory the process is actually allowed, because
@@ -331,13 +331,13 @@ fn resolve_cgroup_limit(
 
 /// The retention budget to use when the caller did not pick one.
 ///
-/// `ONNX_GENAI_HOST_ALLOC_CACHE_BYTES` wins outright when set — including `0`,
+/// `NXRT_HOST_ALLOC_CACHE_BYTES` wins outright when set — including `0`,
 /// which disables retention and is the control arm for A/B measurement.
 /// Otherwise the budget is the smaller of [`DEFAULT_CACHE_BUDGET_BYTES`] and a
 /// share (`BUDGET_SHARE_DENOMINATOR`) of what the process is allowed, so the
 /// same binary is not a 2 GiB squatter inside a 1 GiB container.
 pub fn default_budget_bytes() -> usize {
-    if let Ok(raw) = std::env::var("ONNX_GENAI_HOST_ALLOC_CACHE_BYTES")
+    if let Ok(raw) = std::env::var("NXRT_HOST_ALLOC_CACHE_BYTES")
         && let Ok(explicit) = raw.trim().parse::<usize>()
     {
         return explicit;
@@ -548,11 +548,11 @@ impl Default for LargeAllocCache {
 
 /// Capture an explicit retention floor now; leave automatic measurement pending.
 ///
-/// `ONNX_GENAI_HOST_ALLOC_CACHE_FLOOR_BYTES` overrides the probe outright, for a
+/// `NXRT_HOST_ALLOC_CACHE_FLOOR_BYTES` overrides the probe outright, for a
 /// deployment whose allocator this crate guesses wrong or which wants the old
 /// behaviour back verbatim.
 fn floor_from_env() -> Option<usize> {
-    if let Ok(raw) = std::env::var("ONNX_GENAI_HOST_ALLOC_CACHE_FLOOR_BYTES")
+    if let Ok(raw) = std::env::var("NXRT_HOST_ALLOC_CACHE_FLOOR_BYTES")
         && let Ok(explicit) = raw.trim().parse::<usize>()
     {
         return Some(explicit);
@@ -1178,7 +1178,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn resident_memory_stays_bounded_across_a_long_allocation_loop() {
-        const WORKER_VAR: &str = "ONNX_GENAI_RSS_PROBE_WORKER";
+        const WORKER_VAR: &str = "NXRT_RSS_PROBE_WORKER";
         const BUDGET: usize = 8 * 1024 * 1024;
 
         if std::env::var(WORKER_VAR).is_ok() {

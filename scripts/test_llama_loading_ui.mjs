@@ -150,7 +150,7 @@ async function scenario() {
     if (++observation.requests > observation.limit) { observationFailure = new Error('static-host request observation overflow'); return; }
     if (!request.asset || !['GET', 'HEAD'].includes(request.method)) observation.staticUnknown++;
   } });
-  const env = { ...process.env, ONNX_GENAI_EP: 'cpu', ONNX_GENAI_CPU_DECODE_THREADS: '1', ONNX_GENAI_ORT_LIB: '/nxrt-deliberately-missing-ort/libonnxruntime.dylib' };
+  const env = { ...process.env, NXRT_EP: 'cpu', NXRT_CPU_DECODE_THREADS: '1', NXRT_ORT_LIB: '/nxrt-deliberately-missing-ort/libonnxruntime.dylib' };
   for (const name of Object.keys(env)) if (name.startsWith('LLAMA_ARG_CORS_') || ['LLAMA_ARG_NO_CORS_CREDENTIALS', 'LLAMA_API_KEY', 'LLAMA_ARG_API_KEY_FILE'].includes(name)) delete env[name];
   child = spawn(binary, ['serve', '--models-config', configuration, '--enable-admin-endpoints', '--metrics', '--addr', new URL(backend).host, '--api-key', key, '--cors-origins', ui.origin, '--max-output-tokens', '8'], { env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
   child.on('error', error => { diagnostics += String(error); });

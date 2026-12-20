@@ -3067,7 +3067,7 @@ class AssignmentIsNotExecution(unittest.TestCase):
 
     `taskset` is not a bound: it is one `sched_setaffinity` call, and the
     process it pinned may make another. Sebastian's #1812 measured the live
-    version of this -- `ONNX_GENAI_CPU_DECODE_THREADS=N` confines the process
+    version of this -- `NXRT_CPU_DECODE_THREADS=N` confines the process
     to N cpus of the pool's choosing -- which means a pinned row can be
     labelled `cpu4` and measured somewhere else entirely, and the co-tenant arm
     can be injecting load next to a core nothing is running on.

@@ -2,13 +2,13 @@
 
 The runtime uses one KV capacity policy for ORT shared-buffer KV and native CUDA
 KV: `nxrt_kv::kv_capacity_bucket(required, hard_max)`. The policy rounds
-demand to a power-of-two bucket, applies the `ONNX_GENAI_KV_MIN_BUCKET` floor,
+demand to a power-of-two bucket, applies the `NXRT_KV_MIN_BUCKET` floor,
 and clamps only to factual limits: model metadata or an explicit user cap.
 
 ## Hard maximum
 
 The hard maximum is not a VRAM prediction. It comes from explicit caller
-configuration first (`load_with_cuda_kv_max_len`, `ONNX_GENAI_CUDA_KV_MAX_LEN`,
+configuration first (`load_with_cuda_kv_max_len`, `NXRT_CUDA_KV_MAX_LEN`,
 or the ORT shared-buffer cap), otherwise from `model.max_sequence_length`. Those
 are facts: the user asked for a cap, or the model cannot attend beyond its
 declared context. Native CUDA does not derive a ceiling from a free-memory
@@ -18,7 +18,7 @@ until allocation fails and reports that failure transactionally.
 ## Growth
 
 Both ORT shared-buffer KV and native CUDA pre-allocate at the minimum bucket
-(256 tokens by default, overridden by `ONNX_GENAI_KV_MIN_BUCKET`) and grow on
+(256 tokens by default, overridden by `NXRT_KV_MIN_BUCKET`) and grow on
 demand by the shared bucket policy up to the hard maximum, never pre-allocating
 the full declared context length. The orchestration lives in
 `nxrt_kv::ensure_kv_capacity` over the `KvCapacityGrowthBackend` trait:
@@ -51,7 +51,7 @@ so the recapture cost is amortized.
 
 The remaining limitation is CI coverage, not capability: the grow-and-recapture
 path was exercised manually on an RTX 4060 Laptop GPU by forcing early buckets
-with `ONNX_GENAI_KV_MIN_BUCKET=4`, observing native CUDA growth from 4→8→16
+with `NXRT_KV_MIN_BUCKET=4`, observing native CUDA growth from 4→8→16
 with graph recapture at each bucket and coherent continued generation. Automated
 CUDA coverage still depends on a GPU runner and model fixtures being available.
 

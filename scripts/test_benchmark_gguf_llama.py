@@ -5,10 +5,15 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from benchmark_gguf_llama import model_shards, parser, read_probe, run, validate
+from benchmark_gguf_llama import model_shards, native_overrides, parser, read_probe, run, validate
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_native_override_namespace(self):
+        self.assertEqual(native_overrides(["NXRT_TRACE=run.json"]), {"NXRT_TRACE": "run.json"})
+        with self.assertRaisesRegex(ValueError, "NXRT_"):
+            native_overrides(["ONNX_GENAI_TRACE=run.json"])
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -32,7 +37,7 @@ class BenchmarkTests(unittest.TestCase):
         native = kind == "native"
         self.assertEqual(command[-2:], ["1", "3"])
         self.assertEqual(command[1:5], ["--benchmark", "1", "2", "2"])
-        self.assertEqual(env["ONNX_GENAI_CPU_DECODE_THREADS"], "2")
+        self.assertEqual(env["NXRT_CPU_DECODE_THREADS"], "2")
         self.assertNotIn("--gpu-layers", command)
         if self.args.kv_storage:
             position = command.index("--kv-storage")
@@ -134,7 +139,7 @@ class BenchmarkTests(unittest.TestCase):
     def test_rejects_bad_cache_history(self):
         log = self.root / "native.stdout"
         self.fake_probe([str(self.native), "--benchmark", "1", "2", "2", "1", "3"],
-                        log, {"ONNX_GENAI_CPU_DECODE_THREADS": "2"})
+                        log, {"NXRT_CPU_DECODE_THREADS": "2"})
         events = [json.loads(line) for line in log.read_text().splitlines()]
         events[2]["past"] = 2
         log.write_text("".join(json.dumps(event) + "\n" for event in events))

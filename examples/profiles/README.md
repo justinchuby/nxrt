@@ -25,26 +25,26 @@ depend on host load — see the **Load sensitivity** section below.
 cargo build --release -p nxrt-cli
 
 # ORT CPU FP32
-ONNX_GENAI_EP=cpu ./target/release/nxrt --profile \
+NXRT_EP=cpu ./target/release/nxrt --profile \
   generate models/qwen2.5-0.5b \
   --prompt "Write a short Rust function that reverses a string." \
   --max-new-tokens 200 --temperature 0
 
 # ORT CPU FP16
-ONNX_GENAI_EP=cpu ./target/release/nxrt --profile \
+NXRT_EP=cpu ./target/release/nxrt --profile \
   generate models/qwen2.5-0.5b-f16 \
   --prompt "Write a short Rust function that reverses a string." \
   --max-new-tokens 200 --temperature 0
 
 # native CPU FP32 (the SPMD pool is the default; no env var needed)
-ONNX_GENAI_EP=cpu \
+NXRT_EP=cpu \
   ./target/release/nxrt --profile \
   generate models/qwen2.5-0.5b \
   --prompt "Write a short Rust function that reverses a string." \
   --max-new-tokens 200 --temperature 0
 
 # native CPU FP16
-ONNX_GENAI_EP=cpu \
+NXRT_EP=cpu \
   ./target/release/nxrt --profile \
   generate models/qwen2.5-0.5b-f16 \
   --prompt "Write a short Rust function that reverses a string." \
@@ -55,7 +55,7 @@ For the Metal run, point at the MLX plugin the Python packages ship. It is then
 auto-selected on macOS:
 
 ```bash
-ONNX_GENAI_METAL_EP_LIB=$(python -c 'import onnxruntime_mlx, os;
+NXRT_METAL_EP_LIB=$(python -c 'import onnxruntime_mlx, os;
 print(os.path.join(os.path.dirname(onnxruntime_mlx.__file__), "libonnxruntime_mlx_ep.dylib"))') \
 ./target/release/nxrt --profile generate models/qwen2.5-0.5b ...
 ```
@@ -230,7 +230,7 @@ on a persistent SPMD worker pool.
 The native CPU profiles use the persistent SPMD decode pool, which is the
 default. The pool is deterministically selected — no host probing or
 load-adaptive calibration runs unless explicitly requested via
-`ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL=auto`.
+`NXRT_CPU_DECODE_PERSISTENT_POOL=auto`.
 
 The native backend loads an order of magnitude faster than ONNX Runtime (44–278 ms
 vs 145–1745 ms) because it memory-maps weights instead of building a session graph.

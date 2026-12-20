@@ -2411,12 +2411,8 @@ async fn native_http_generation_does_not_load_ort() {
                 "--nocapture",
             ])
             .env(CHILD, "1")
-            .env_remove("ONNX_GENAI_BACKEND")
-            .env("ONNX_GENAI_EP", "cpu")
-            .env(
-                "ONNX_GENAI_ORT_LIB",
-                "/missing/nxrt-native-http-test/onnxruntime",
-            )
+            .env("NXRT_EP", "cpu")
+            .env("NXRT_ORT_LIB", "/missing/nxrt-native-http-test/onnxruntime")
             .output()
             .unwrap();
         assert!(

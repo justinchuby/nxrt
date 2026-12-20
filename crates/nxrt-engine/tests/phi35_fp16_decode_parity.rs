@@ -92,7 +92,7 @@ fn model_dir() -> Option<std::path::PathBuf> {
         eprintln!("skipping fp16 decode probe: CUDA unavailable: {error}");
         return None;
     }
-    unsafe { std::env::set_var("ONNX_GENAI_EP", "cuda") };
+    unsafe { std::env::set_var("NXRT_EP", "cuda") };
     Some(dir)
 }
 

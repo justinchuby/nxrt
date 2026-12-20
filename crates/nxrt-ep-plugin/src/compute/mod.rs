@@ -1137,13 +1137,13 @@ unsafe fn alloc_scratch(
 // Host→device boundary-input staging (#982)
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// `true` when `ONNX_GENAI_PLUGIN_TRANSFER_TRACE=1` asks the input-staging path
+/// `true` when `NXRT_PLUGIN_TRANSFER_TRACE=1` asks the input-staging path
 /// to print, *before* each synchronous host→device upload, which operand it is
 /// staging, the memory-info source it resolved, and the destination pointer —
 /// so a hang inside the driver memcpy can be named to the exact call (#982).
 fn staging_trace_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("ONNX_GENAI_PLUGIN_TRANSFER_TRACE").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| std::env::var("NXRT_PLUGIN_TRANSFER_TRACE").as_deref() == Ok("1"))
 }
 
 /// Emit one staging-trace line, formatting the arguments only when the trace is
@@ -1161,7 +1161,7 @@ macro_rules! staging_log {
 }
 
 /// Emit one staging-trace line. Goes to stderr (buffered by pipes, so it can be
-/// lost when the process hangs) *and*, when `ONNX_GENAI_PLUGIN_TRANSFER_TRACE_FILE`
+/// lost when the process hangs) *and*, when `NXRT_PLUGIN_TRANSFER_TRACE_FILE`
 /// is set, is appended to that file with an immediate flush — the file path is
 /// the only trace that survives a boundary hang. No-op unless the trace is on.
 ///
@@ -1173,7 +1173,7 @@ fn staging_log(msg: &str) {
     eprintln!("{msg}");
     use std::io::Write as _;
     let _ = std::io::stderr().flush();
-    if let Ok(path) = std::env::var("ONNX_GENAI_PLUGIN_TRANSFER_TRACE_FILE")
+    if let Ok(path) = std::env::var("NXRT_PLUGIN_TRANSFER_TRACE_FILE")
         && let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

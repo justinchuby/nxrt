@@ -418,7 +418,7 @@ Guarded routes keep their own list of prompt lengths. Warmup resets the
 worker, skips the handoff to the live decoder and leaves adaptive trials
 untouched. Forward failures are logged. Reset failures stop startup.
 Whole Drift and unfunded splits receive no additional warmup request.
-`ONNX_GENAI_SKIP_WARMUP=1` disables plugin warmup, including the Host worker.
+`NXRT_SKIP_WARMUP=1` disables plugin warmup, including the Host worker.
 
 ## Selecting prefill projections
 

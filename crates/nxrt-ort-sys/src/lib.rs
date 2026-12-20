@@ -55,7 +55,7 @@ struct Candidate {
 ///
 /// This intentionally replaces bindgen's link-time `OrtGetApiBase` binding. The
 /// Rust binary no longer has a loader-time dependency on `onnxruntime`, which
-/// lets `ONNX_GENAI_ORT_LIB` / `ONNX_GENAI_ORT_LIB_DIR` select the exact shared
+/// lets `NXRT_ORT_LIB` / `NXRT_ORT_LIB_DIR` select the exact shared
 /// library before the first ORT API call.
 ///
 /// # Safety
@@ -138,8 +138,8 @@ impl OrtSearchEnv {
                 .map(PathBuf::from)
         };
         Self {
-            ort_lib: non_empty_path("ONNX_GENAI_ORT_LIB", &mut lookup),
-            ort_lib_dir: non_empty_path("ONNX_GENAI_ORT_LIB_DIR", &mut lookup),
+            ort_lib: non_empty_path("NXRT_ORT_LIB", &mut lookup),
+            ort_lib_dir: non_empty_path("NXRT_ORT_LIB_DIR", &mut lookup),
             conda_prefix: non_empty_path("CONDA_PREFIX", &mut lookup),
             virtual_env: non_empty_path("VIRTUAL_ENV", &mut lookup),
         }
@@ -154,7 +154,7 @@ fn load_onnxruntime() -> LoadState {
     if let Some(path) = &config.ort_lib {
         let candidate = Candidate {
             path: path.clone(),
-            reason: "ONNX_GENAI_ORT_LIB".to_owned(),
+            reason: "NXRT_ORT_LIB".to_owned(),
             report_selection: true,
         };
         return match try_load_candidate(&candidate) {
@@ -169,7 +169,7 @@ fn load_onnxruntime() -> LoadState {
     }
     if let Some(dir) = &config.ort_lib_dir {
         let mut dir_attempts = Vec::new();
-        for candidate in candidates_from_dir(dir, "ONNX_GENAI_ORT_LIB_DIR", true, true) {
+        for candidate in candidates_from_dir(dir, "NXRT_ORT_LIB_DIR", true, true) {
             match try_load_candidate(&candidate) {
                 Ok(loaded) => {
                     report_loaded_library(&loaded);
@@ -213,7 +213,7 @@ fn load_onnxruntime() -> LoadState {
         message: format!(
             "Failed to load ONNX Runtime.\n\
              Attempted:\n- {}\n\
-             Fix: set ONNX_GENAI_ORT_LIB to the full library path, set ONNX_GENAI_ORT_LIB_DIR \
+             Fix: set NXRT_ORT_LIB to the full library path, set NXRT_ORT_LIB_DIR \
              to a directory containing {}, activate the conda environment that contains ONNX Runtime, \
              or explicitly install an ORT {ORT_VERSION} runtime.",
             attempts.join("\n- "),
@@ -226,8 +226,8 @@ fn explicit_selection_error(attempts: String) -> String {
     format!(
         "Failed to load ONNX Runtime from explicit runtime selection.\n\
          Attempted:\n- {attempts}\n\
-         Fix: set ONNX_GENAI_ORT_LIB to the full ONNX Runtime library file, \
-         set ONNX_GENAI_ORT_LIB_DIR to its containing directory, or unset them \
+         Fix: set NXRT_ORT_LIB to the full ONNX Runtime library file, \
+         set NXRT_ORT_LIB_DIR to its containing directory, or unset them \
          and ensure the library is discoverable through PATH/LD_LIBRARY_PATH/DYLD_LIBRARY_PATH."
     )
 }
@@ -298,8 +298,8 @@ fn api_version_mismatch_message(
     format!(
         "ONNX Runtime API version mismatch: loaded {} ({reason}), ORT version {}, API {}; \
          nxrt was built against API {} (ORT {ORT_VERSION}). \
-         Fix: set ONNX_GENAI_ORT_LIB to the full path of an ORT {ORT_VERSION} library, \
-         set ONNX_GENAI_ORT_LIB_DIR to its containing directory, activate the conda \
+         Fix: set NXRT_ORT_LIB to the full path of an ORT {ORT_VERSION} library, \
+         set NXRT_ORT_LIB_DIR to its containing directory, activate the conda \
          environment that contains ORT {ORT_VERSION} and put its library directory first on \
          PATH/LD_LIBRARY_PATH/DYLD_LIBRARY_PATH, or explicitly install an ORT {ORT_VERSION} runtime.",
         loaded_path.display(),
@@ -556,8 +556,8 @@ mod search_env_tests {
     #[test]
     fn ort_search_env_parses_non_empty_paths_and_ignores_empty_values() {
         let populated = OrtSearchEnv::from_lookup(lookup(&[
-            ("ONNX_GENAI_ORT_LIB", "/opt/ort/lib/libonnxruntime.so.1"),
-            ("ONNX_GENAI_ORT_LIB_DIR", "/opt/ort/lib"),
+            ("NXRT_ORT_LIB", "/opt/ort/lib/libonnxruntime.so.1"),
+            ("NXRT_ORT_LIB_DIR", "/opt/ort/lib"),
             ("CONDA_PREFIX", "/opt/conda/envs/ort"),
             ("VIRTUAL_ENV", "/opt/venv"),
         ]));
@@ -573,8 +573,8 @@ mod search_env_tests {
         assert_eq!(populated.virtual_env, Some(PathBuf::from("/opt/venv")));
 
         let empty = OrtSearchEnv::from_lookup(lookup(&[
-            ("ONNX_GENAI_ORT_LIB", ""),
-            ("ONNX_GENAI_ORT_LIB_DIR", ""),
+            ("NXRT_ORT_LIB", ""),
+            ("NXRT_ORT_LIB_DIR", ""),
             ("CONDA_PREFIX", ""),
             ("VIRTUAL_ENV", ""),
         ]));

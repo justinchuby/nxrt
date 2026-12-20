@@ -798,7 +798,11 @@ fn activation(code: &mut String, value: &str, a: Activation, clip: Option<f32>) 
     let alpha = literal(a.alpha);
     let beta = literal(a.beta);
     let shader = match a.kind {
-        ActivationKind::Tanh => format!("{value} = tanh({value});"),
+        // FP32 tanh rounds to ±1 here. Some GPU implementations
+        // produce NaN for large finite arguments, poisoning later states.
+        ActivationKind::Tanh => format!(
+            "{value} = {value} > 10.0f ? 1.0f : ({value} < -10.0f ? -1.0f : tanh({value}));"
+        ),
         ActivationKind::Relu => format!("if ({value} < 0.0f) {{ {value} = 0.0f; }}"),
         ActivationKind::Sigmoid => format!("{value} = 1.0f / (1.0f + exp(-{value}));"),
         ActivationKind::Affine => format!("{value} = {alpha} * {value} + {beta};"),

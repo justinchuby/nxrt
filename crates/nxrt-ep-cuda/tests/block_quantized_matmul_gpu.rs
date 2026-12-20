@@ -1827,10 +1827,10 @@ fn block_quantized_prefill_preserves_fp32_range_and_handles_unaligned_bias() {
 }
 
 #[test]
-#[ignore = "opt-in real-checkpoint test; set ONNX_GENAI_GLM52_UD_IQ1S_CHECKPOINT"]
+#[ignore = "opt-in real-checkpoint test; set NXRT_GLM52_UD_IQ1S_CHECKPOINT"]
 fn glm52_ud_iq1s_real_blocks_match_cpu_on_cuda() {
-    let root = std::env::var("ONNX_GENAI_GLM52_UD_IQ1S_CHECKPOINT")
-        .expect("set ONNX_GENAI_GLM52_UD_IQ1S_CHECKPOINT to the official checkpoint directory");
+    let root = std::env::var("NXRT_GLM52_UD_IQ1S_CHECKPOINT")
+        .expect("set NXRT_GLM52_UD_IQ1S_CHECKPOINT to the official checkpoint directory");
     let ep = require_cuda();
     let cases = [
         (

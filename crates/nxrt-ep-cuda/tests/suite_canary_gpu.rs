@@ -45,10 +45,12 @@ use nxrt_ep_cuda::CudaExecutionProvider;
 
 /// Whether the caller declared that this machine has a GPU.
 fn cuda_is_required() -> bool {
-    matches!(
-        std::env::var("NXRT_REQUIRE_CUDA").as_deref(),
-        Ok("1") | Ok("true") | Ok("TRUE")
-    )
+    std::env::var("NXRT_REQUIRE_CUDA").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 #[test]

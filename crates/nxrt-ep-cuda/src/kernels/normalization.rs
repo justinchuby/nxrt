@@ -391,7 +391,7 @@ extern "C" __global__ __launch_bounds__(1024) void residual_rmsnorm_f32_exact(
     rmsnorm_f32_body<true>(x, scale, y, nullptr, skip, sum, red, num_groups, norm_size, epsilon);
 }
 
-// Strict left-to-right serial f32 RMSNorm kept for ONNX_GENAI_CUDA_DISABLE_NORM_CAST_FOLD=1
+// Strict left-to-right serial f32 RMSNorm kept for NXRT_CUDA_DISABLE_NORM_CAST_FOLD=1
 // parity debugging/rollback (matches the original unfused cast->f32-norm->cast rounding).
 extern "C" __global__ void rmsnorm_f32_strict(
     const float* __restrict__ x,
@@ -506,7 +506,7 @@ extern "C" __global__ void rmsnorm_bf16(
     // rounding boundary, so greedy token ids stay byte-exact for the first ~38
     // steps then exhibit expected sub-ulp greedy sensitivity. The strict
     // CPU-order serial path remains available via
-    // ONNX_GENAI_CUDA_DISABLE_NORM_CAST_FOLD=1 (routes back to rmsnorm_f32).
+    // NXRT_CUDA_DISABLE_NORM_CAST_FOLD=1 (routes back to rmsnorm_f32).
     float ss = 0.0f;
     for (int j = tid; j < norm_size; j += nt) {
         const float xv = __bfloat162float(x[base + j]);
@@ -1547,7 +1547,7 @@ const SKIP_RMSNORM_BLOCK_THREADS: u32 = 1024;
 /// Environment opt-out for the decode multi-warp block skip-RMSNorm, mirroring
 /// the other CUDA A/B switches. Any value other than unset/empty/`0` forces the
 /// one-warp half4 kernel even at decode (for A/B measurement or rollback).
-const SKIP_RMSNORM_BLOCK_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_SKIP_RMSNORM_BLOCK";
+const SKIP_RMSNORM_BLOCK_DISABLE_ENV: &str = "NXRT_CUDA_DISABLE_SKIP_RMSNORM_BLOCK";
 
 fn skip_rmsnorm_block_disabled() -> bool {
     crate::bench_tuning::var_os(SKIP_RMSNORM_BLOCK_DISABLE_ENV)
@@ -1625,7 +1625,7 @@ struct SkipRmsnormSelection {
 /// CUDA A/B switches. Any value other than unset/empty/`0` forces an fp16
 /// activation norm with an fp32 gamma back onto the generic warp kernel (for
 /// A/B measurement or rollback); an fp16 gamma is unaffected.
-const FP32_GAMMA_WARP_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_FP32_GAMMA_WARP_NORM";
+const FP32_GAMMA_WARP_DISABLE_ENV: &str = "NXRT_CUDA_DISABLE_FP32_GAMMA_WARP_NORM";
 
 fn fp32_gamma_warp_disabled() -> bool {
     crate::bench_tuning::var_os(FP32_GAMMA_WARP_DISABLE_ENV)

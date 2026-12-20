@@ -176,5 +176,5 @@ echo "host: L3#0=$L3_0  L3#1=$L3_1  siblings(cpu0)=$SIB0"
 echo "binary: $BIN"
 echo
 run "default (no taskset, no THREADS env)" ""
-run "THREADS=16 under even mask" "$PIN" ONNX_GENAI_CPU_DECODE_THREADS=16
-run "THREADS=8 under even mask"  "$PIN" ONNX_GENAI_CPU_DECODE_THREADS=8
+run "THREADS=16 under even mask" "$PIN" NXRT_CPU_DECODE_THREADS=16
+run "THREADS=8 under even mask"  "$PIN" NXRT_CPU_DECODE_THREADS=8

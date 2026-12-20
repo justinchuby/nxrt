@@ -46,6 +46,45 @@ fn plan<D: EinsumDimensionValue>(node: &Node, shapes: &[Vec<D>], opset: u64) -> 
     EinsumPlan::build_for_opset(equation, &inputs, opset).map_err(failure)
 }
 
+/// A pair of distinct vector axes, preserved in operand order, is a
+/// broadcast product with no reduction or output permutation.
+pub(super) fn vector_outer_product(graph: &nxrt_ir::Graph, node: &Node, opset: u64) -> bool {
+    if !node.is_default_domain() || node.op_type != "Einsum" || node.attributes.len() != 1 {
+        return false;
+    }
+    let ([Some(a), Some(b)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+        return false;
+    };
+    if ![*a, *b, *y]
+        .into_iter()
+        .all(|id| graph.value(id).dtype() == DataType::Float32)
+    {
+        return false;
+    }
+    let (Some(left), Some(right)) = (
+        graph.value(*a).tensor_shape(),
+        graph.value(*b).tensor_shape(),
+    ) else {
+        return false;
+    };
+    if left.len() != 1
+        || right.len() != 1
+        || !graph.value(*y).tensor_shape().is_some_and(|s| s.len() == 2)
+    {
+        return false;
+    }
+    let Ok(plan) = plan(node, &[left.to_vec(), right.to_vec()], opset) else {
+        return false;
+    };
+    let [left, right] = plan.operands() else {
+        return false;
+    };
+    let ([i], [j]) = (left.axes(), right.axes()) else {
+        return false;
+    };
+    i != j && plan.output_axes() == [*i, *j]
+}
+
 pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType], opset: u64) -> Result<()> {
     if dtypes.len() != shapes.len() || dtypes.iter().any(|&dtype| dtype != DataType::Float32) {
         return Err(failure("all operands must have FP32 dtype"));

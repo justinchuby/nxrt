@@ -56,7 +56,7 @@ worker. Workers stay warm and steal-ready across all 121 projections.
     rayon runs the installed closure on a pool worker, and the sequential
     executor then runs all 121 ops on that same worker — so the inner
     `with_decode_pool` calls observe the flag and go inline.
-  * `Ok(None)` (opt-out, `ONNX_GENAI_CPU_DECODE_THREADS=0`) → run `f()` inline
+  * `Ok(None)` (opt-out, `NXRT_CPU_DECODE_THREADS=0`) → run `f()` inline
     with the flag left `false`; inner `with_decode_pool` keeps its existing
     global-pool behaviour.
   * `Err(_)` (pool build failed) → run `f()` inline, flag `false`; the inner
@@ -108,7 +108,7 @@ Why this seam:
   guard sets/restores per worker. Two sessions decoding on two different threads
   each `install` into the shared pool and each mark residency on their own
   worker; work-stealing correctness is width-independent.
-* **Opt-out respected** — `ONNX_GENAI_CPU_DECODE_THREADS=0` → `DECODE_POOL` is
+* **Opt-out respected** — `NXRT_CPU_DECODE_THREADS=0` → `DECODE_POOL` is
   `None` → scope runs `f()` inline (flag `false`), inner `with_decode_pool` uses
   the global pool. Verified coherent.
 * **Global-pool-width caveat (flagged by Deckard)** — while inside the scope,
@@ -131,7 +131,7 @@ Why this seam:
   `[12095, 13, 1084, 374, 279, 7772, 3283, 304, 279, 3146, 323, 279, 6722, 315,
   9625, 13, 1084, 374, 1083, 279, 1429, 94451, 3283, 304, 279, 3146, 13, 1084,
   374, 279, 7772, 3283]`.
-* **Opt-out** (`ONNX_GENAI_CPU_DECODE_THREADS=0`, `--tokens 64`) — coherent,
+* **Opt-out** (`NXRT_CPU_DECODE_THREADS=0`, `--tokens 64`) — coherent,
   same greedy continuation, global-pool path.
 * **Prefill not regressed** — 40-token prompt (M>1 prefill via global pool):
   baseline 14.82 tok/s vs changed 15.93 tok/s (not slowed).

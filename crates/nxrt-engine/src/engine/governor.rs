@@ -555,7 +555,7 @@ impl EngineResourceGovernor {
         // the provisional constants below.
         let limits = limits_with_env_os_reserve(&limits).map_err(|err| {
             ResourceError::initialization(
-                "parsing ONNX_GENAI_OS_MEMORY_RESERVE",
+                "parsing NXRT_OS_MEMORY_RESERVE",
                 err.into_boxed_dyn_error(),
             )
         })?;
@@ -1208,7 +1208,7 @@ pub(crate) fn capacity_providers_for_device(
 
 /// Environment override for the combined mapped-physical safe fraction (#1295).
 /// A finite value in `(0, 1]`; anything else is ignored with a warning.
-pub(crate) const VMM_MAPPED_FRACTION_ENV: &str = "ONNX_GENAI_VMM_MAPPED_FRACTION";
+pub(crate) const VMM_MAPPED_FRACTION_ENV: &str = "NXRT_VMM_MAPPED_FRACTION";
 
 /// Default fraction of *usable* (measured-free) device VRAM the combined mapped
 /// physical ceiling — weights + KV + activations — is held to (#1295).

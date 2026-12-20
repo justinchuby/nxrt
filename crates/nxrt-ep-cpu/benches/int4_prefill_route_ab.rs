@@ -5,13 +5,11 @@
 //! `Kernel::execute`, so what is timed is the path production takes — the
 //! dispatch decision included — rather than a kernel function called directly.
 //!
-//! Three arms, selected by environment so a single build measures all of them
-//! (no cross-build comparison, no rebuild between arms):
+//! Compare the shipped route with the dense reference.
 //!
 //! | arm | how | route |
 //! |---|---|---|
 //! | fused GEBP | default | dequant fused into the packed-panel GEMM (#1117) |
-//! | row-serial | `ONNX_GENAI_CPU_MM_INT4_GEBP=0` | the previous borrowed path |
 //! | dense f32 | `PROBE_ACC=1` | dequantize to a resident f32 weight, then SGEMM |
 //!
 //! The dense arm is the *ceiling* reference, not a candidate: it reaches GEMM

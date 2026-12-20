@@ -29,7 +29,7 @@ mod oracle {
 fn generate(model: &Path, raw: bool, stream: bool) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_nxrt"));
     for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("ONNX_GENAI_") {
+        if name.to_string_lossy().starts_with("NXRT_") {
             command.env_remove(name);
         }
     }

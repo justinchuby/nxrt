@@ -2774,7 +2774,7 @@ fn observer_reset_finish_drop_and_panic_consume_pending_validation() {
 
 #[cfg(feature = "gpu-tests")]
 #[test]
-#[ignore = "opt-in official GLM-5.2 checkpoint proof; set ONNX_GENAI_GLM52_UD_IQ1S_CHECKPOINT"]
+#[ignore = "opt-in official GLM-5.2 checkpoint proof; set NXRT_GLM52_UD_IQ1S_CHECKPOINT"]
 fn glm52_real_gated_top8_runs_through_production_session_with_f64_oracle() {
     use nxrt_ep_cpu::kernels::block_quantized_moe::{
         BLOCK_QUANT_MOE_DENSE_EXPANSIONS, decode_expert_projection_f64,
@@ -2995,8 +2995,8 @@ fn glm52_real_gated_top8_runs_through_production_session_with_f64_oracle() {
     }
 
     let root = std::path::PathBuf::from(
-        std::env::var("ONNX_GENAI_GLM52_UD_IQ1S_CHECKPOINT")
-            .expect("set ONNX_GENAI_GLM52_UD_IQ1S_CHECKPOINT"),
+        std::env::var("NXRT_GLM52_UD_IQ1S_CHECKPOINT")
+            .expect("set NXRT_GLM52_UD_IQ1S_CHECKPOINT"),
     );
     let cases = [
         Case {
@@ -3045,7 +3045,7 @@ fn glm52_real_gated_top8_runs_through_production_session_with_f64_oracle() {
         .collect::<Vec<_>>();
     let low = [0, 1, 2, 3, 4, 5, 6, 7];
     let high = [248, 249, 250, 251, 252, 253, 254, 255];
-    let case_filter = std::env::var("ONNX_GENAI_GLM52_CASE").ok();
+    let case_filter = std::env::var("NXRT_GLM52_CASE").ok();
 
     for case in cases {
         if case_filter

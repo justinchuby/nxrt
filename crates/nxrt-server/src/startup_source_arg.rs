@@ -20,9 +20,9 @@ impl StartupSourceArgs {
     fn augment(command: clap::Command, required: bool) -> clap::Command {
         use clap::{Arg, ArgGroup, value_parser};
         command
-            .arg(Arg::new("model").value_name("MODEL").env(required.then_some("ONNX_GENAI_MODEL")).value_parser(value_parser!(PathBuf)).help("Original GGUF file (including complete split sources) or authored model directory"))
-            .arg(Arg::new("models_dir").long("models-dir").value_name("MODELS_DIR").env(required.then_some("ONNX_GENAI_MODELS_DIR")).value_parser(value_parser!(PathBuf)).help("Parent directory whose immediate subdirectories are model packages"))
-            .arg(Arg::new("models_config").long("models-config").value_name("MODELS_CONFIG").env(required.then_some("ONNX_GENAI_MODELS_CONFIG")).value_parser(value_parser!(PathBuf)).help("TOML or JSON model catalog"))
+            .arg(Arg::new("model").value_name("MODEL").env(required.then_some("NXRT_MODEL")).value_parser(value_parser!(PathBuf)).help("Original GGUF file (including complete split sources) or authored model directory"))
+            .arg(Arg::new("models_dir").long("models-dir").value_name("MODELS_DIR").env(required.then_some("NXRT_MODELS_DIR")).value_parser(value_parser!(PathBuf)).help("Parent directory whose immediate subdirectories are model packages"))
+            .arg(Arg::new("models_config").long("models-config").value_name("MODELS_CONFIG").env(required.then_some("NXRT_MODELS_CONFIG")).value_parser(value_parser!(PathBuf)).help("TOML or JSON model catalog"))
             .arg(Arg::new("hf_repo").long("hf-repo").value_name("HF_REPO").env(required.then_some("LLAMA_ARG_HF_REPO")).help("Download a pinned Hub source before binding HTTP; requires --model-cache-dir"))
             .arg(Arg::new("models_preset").long("models-preset").value_name("MODELS_PRESET").env(required.then_some("LLAMA_ARG_MODELS_PRESET")).value_parser(value_parser!(PathBuf)).conflicts_with("hf_repo").help("llama-server INI router presets; paths use server CWD"))
             .arg(Arg::new("model_cache_dir").long("model-cache-dir").value_name("MODEL_CACHE_DIR").env(required.then_some("NXRT_MODEL_CACHE_DIR")).value_parser(value_parser!(PathBuf)).help("Operator-owned resumable Hub cache; may start an empty catalog"))

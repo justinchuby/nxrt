@@ -80,7 +80,7 @@ ids (as FreeToken does, §5) breaks this ABI and is rejected.**
 `router_probs` to the host with blocking `dtoh` (`qmoe.rs:2053`, `qmoe.rs:2064`).
 It is:
 
-- **off by default** (`ONNX_GENAI_QMOE_ROUTE_DUMP`, `qmoe.rs:1874`),
+- **off by default** (`NXRT_QMOE_ROUTE_DUMP`, `qmoe.rs:1874`),
 - **guarded `!capturing`** — a `dtoh` during capture is illegal, and
 - a **full host sync** on the decode critical path.
 

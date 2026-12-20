@@ -116,7 +116,7 @@ required. This corrects an earlier mistaken claim that regime 3 was "unvalidatab
 on this hardware."
 
 Recipe (measured, RTX 4060 8 GB / WDDM, native CUDA decode):
-`ONNX_GENAI_WEIGHT_OFFLOAD=1` + `ONNX_GENAI_WEIGHT_OFFLOAD_DEVICE_BYTES=<budget>`
+`NXRT_WEIGHT_OFFLOAD=1` + `NXRT_WEIGHT_OFFLOAD_DEVICE_BYTES=<budget>`
 below the bank. Model **granite-3.0-1b-a400m** (`granite-1b-a400m-f16-mobius`, 2.64 GB
 `model.onnx.data`, 32 experts top-8, 24 layers, real trained router). The paging path
 was genuinely exercised — not a run that never pages: at a 512 MiB budget,

@@ -116,18 +116,18 @@ pub fn device_supports_marlin(compute_capability: (u32, u32)) -> bool {
 /// Defaulting this ON therefore trades bit-identical logprobs for a large
 /// prefill win, which matters to anything that consumes the *distribution*
 /// rather than the selected token (a logprobs API, beam search, spec-decode
-/// acceptance ratios). Those callers should set `ONNX_GENAI_MARLIN_M_GT_1=0`.
+/// acceptance ratios). Those callers should set `NXRT_MARLIN_M_GT_1=0`.
 ///
 /// This gate only *offers* Marlin; every eligibility check still applies at the
 /// call site (SM80+, int4, no `g_idx`, no fused SwiGLU/RMSNorm epilogue) and any
 /// runtime ineligibility or launch error falls through to the portable tiled
 /// GEMM (Rule 11 fallback contract). Opt out with
-/// `ONNX_GENAI_MARLIN_M_GT_1=0` (or `false`/`off`) to force the tiled path for
+/// `NXRT_MARLIN_M_GT_1=0` (or `false`/`off`) to force the tiled path for
 /// A/B measurement or to bisect a suspected Marlin regression.
 #[must_use]
 pub fn marlin_m_gt_1_enabled() -> bool {
     !matches!(
-        std::env::var("ONNX_GENAI_MARLIN_M_GT_1").ok().as_deref(),
+        std::env::var("NXRT_MARLIN_M_GT_1").ok().as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
@@ -156,11 +156,11 @@ pub fn marlin_m_gt_1_enabled() -> bool {
 /// are M<=32 — speculative verify, where it was the measured lever (capture B*
 /// 5.10x -> 2.69x at M=8 on glm-4-9b). Turning it off is acceptable only
 /// because that workload is separately shelved; enable with
-/// `ONNX_GENAI_MARLIN_SPLITK=1` (or `true`/`on`) to get it back.
+/// `NXRT_MARLIN_SPLITK=1` (or `true`/`on`) to get it back.
 #[must_use]
 pub fn marlin_splitk_enabled() -> bool {
     matches!(
-        std::env::var("ONNX_GENAI_MARLIN_SPLITK").ok().as_deref(),
+        std::env::var("NXRT_MARLIN_SPLITK").ok().as_deref(),
         Some("1") | Some("true") | Some("on")
     )
 }

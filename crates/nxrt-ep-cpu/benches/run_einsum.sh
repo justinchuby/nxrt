@@ -52,7 +52,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$root"
 
 mkdir -p "$target_dir"
-export ONNX_GENAI_CPU_DECODE_THREADS="$physical_cores"
+export NXRT_CPU_DECODE_THREADS="$physical_cores"
 export CARGO_TARGET_DIR="$target_dir"
 
 log="$target_dir/einsum-$mode.log"

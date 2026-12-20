@@ -100,7 +100,7 @@ Output is 820 MB and contains 121 symmetric block-32 int4 `MatMulNBits`, 24
 GQA, 48 skip-RMSNorm, and no uncovered graph op. A native CUDA smoke passed:
 
 ```bash
-ONNX_GENAI_CUDA_KV_MAX_LEN=64 ONNX_GENAI_CUDA_GRAPH=0 \
+NXRT_CUDA_KV_MAX_LEN=64 NXRT_CUDA_GRAPH=0 \
 cargo run -q -p nxrt-bench --features native-cuda \
   --bin profile_native -- \
   --model /home/justinchu/glm-e2e-artifacts/deepseek-coder-1.3b-int4-cuda \

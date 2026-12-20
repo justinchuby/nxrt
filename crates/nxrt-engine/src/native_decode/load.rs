@@ -111,7 +111,7 @@ pub(crate) struct NativeDecodeLoadOptions<'a> {
     pub(crate) key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy,
     pub(crate) decode_precision: DecodePrecision,
     /// Persistent decode batch extent requested by the caller (`--max-batch`),
-    /// or `None` to defer to `ONNX_GENAI_NATIVE_DECODE_BATCH` (#1064).
+    /// or `None` to defer to `NXRT_NATIVE_DECODE_BATCH` (#1064).
     pub(crate) decode_batch: Option<usize>,
 }
 
@@ -766,7 +766,7 @@ impl NativeDecodeSession {
     }
 
     /// Load with an explicit CUDA KV capacity. `None` resolves in order:
-    /// `ONNX_GENAI_CUDA_KV_MAX_LEN`, then `model.max_sequence_length` from
+    /// `NXRT_CUDA_KV_MAX_LEN`, then `model.max_sequence_length` from
     /// inference metadata, then unbounded growth until the device refuses
     /// allocation. No free-memory ceiling is derived; the hard maximum comes
     /// only from an explicit override or the model's declared context limit.
@@ -801,10 +801,10 @@ impl NativeDecodeSession {
     }
 
     /// Load with explicit native-CUDA decode options. When graph capture is
-    /// unspecified (`None`) and `ONNX_GENAI_CUDA_GRAPH` is unset, capture is
+    /// unspecified (`None`) and `NXRT_CUDA_GRAPH` is unset, capture is
     /// auto-enabled whenever the decode topology is structurally graph-safe
     /// (CUDA device with owned, device-resident KV), and transparently declines
-    /// to eager execution otherwise. An explicit `ONNX_GENAI_CUDA_GRAPH=0`/`=1`
+    /// to eager execution otherwise. An explicit `NXRT_CUDA_GRAPH=0`/`=1`
     /// or a programmatic `graph_capture` value always overrides the
     /// auto-decision.
     pub fn load_with_cuda_options(

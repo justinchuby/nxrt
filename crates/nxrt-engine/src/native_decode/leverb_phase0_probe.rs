@@ -17,8 +17,8 @@
 //!
 //! ```bash
 //! source .cudaenv.sh
-//! CUDA_VISIBLE_DEVICES=7 ONNX_GENAI_RUN_CUDA_SMOKE=1 \
-//!   ONNX_GENAI_LEVERB_MODEL=/home/justinchu/glm-e2e-artifacts/glm-4-9b-int4-cuda \
+//! CUDA_VISIBLE_DEVICES=7 NXRT_RUN_CUDA_SMOKE=1 \
+//!   NXRT_LEVERB_MODEL=/home/justinchu/glm-e2e-artifacts/glm-4-9b-int4-cuda \
 //!   cargo test -p nxrt-engine --features native-cuda \
 //!   --release leverb_phase0 -- --ignored --nocapture
 //! ```
@@ -30,14 +30,14 @@
 use super::*;
 
 fn leverb_model_dir() -> Option<std::path::PathBuf> {
-    let model_dir = std::env::var_os("ONNX_GENAI_LEVERB_MODEL")
+    let model_dir = std::env::var_os("NXRT_LEVERB_MODEL")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             std::path::PathBuf::from("/home/justinchu/glm-e2e-artifacts/glm-4-9b-int4-cuda")
         });
     if !model_dir.join("model.onnx").is_file() {
         eprintln!(
-            "skipping Lever-B phase0 probe; model is not installed (set ONNX_GENAI_LEVERB_MODEL to its directory)"
+            "skipping Lever-B phase0 probe; model is not installed (set NXRT_LEVERB_MODEL to its directory)"
         );
         return None;
     }
@@ -101,8 +101,8 @@ fn load(model_dir: &std::path::Path, graph_capture: bool, kv_max: usize) -> Nati
 #[test]
 #[ignore = "Lever-B phase0 GPU probe; run deliberately with --ignored on a verified-idle H200"]
 fn leverb_phase0_capture_probe() -> anyhow::Result<()> {
-    if std::env::var_os("ONNX_GENAI_RUN_CUDA_SMOKE").is_none() {
-        eprintln!("skipping Lever-B phase0 probe; set ONNX_GENAI_RUN_CUDA_SMOKE=1 to run");
+    if std::env::var_os("NXRT_RUN_CUDA_SMOKE").is_none() {
+        eprintln!("skipping Lever-B phase0 probe; set NXRT_RUN_CUDA_SMOKE=1 to run");
         return Ok(());
     }
     let Some(model_dir) = leverb_model_dir() else {

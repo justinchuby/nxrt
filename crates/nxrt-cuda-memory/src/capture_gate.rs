@@ -606,7 +606,7 @@ mod tests {
 
     #[test]
     fn nested_run_or_defer_reuses_a_section_while_capture_waits() {
-        const MARKER: &str = "ONNX_GENAI_CAPTURE_GATE_NESTED_RUN_CHILD";
+        const MARKER: &str = "NXRT_CAPTURE_GATE_NESTED_RUN_CHILD";
         if std::env::var_os(MARKER).is_none() {
             assert_child_does_not_deadlock(
                 "nested_run_or_defer_reuses_a_section_while_capture_waits",
@@ -635,7 +635,7 @@ mod tests {
 
     #[test]
     fn recursive_deferred_action_reuses_the_drain_synchronizer() {
-        const MARKER: &str = "ONNX_GENAI_CAPTURE_GATE_RECURSIVE_DRAIN_CHILD";
+        const MARKER: &str = "NXRT_CAPTURE_GATE_RECURSIVE_DRAIN_CHILD";
         if std::env::var_os(MARKER).is_none() {
             assert_child_does_not_deadlock(
                 "recursive_deferred_action_reuses_the_drain_synchronizer",

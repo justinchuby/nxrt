@@ -345,24 +345,21 @@ impl std::str::FromStr for EngineDecodeBackend {
 /// Resolve the persistent native decode batch extent.
 ///
 /// An explicit `configured` value (such as `EngineConfig::native_decode_batch`
-/// or `--max-batch`) takes precedence over `ONNX_GENAI_NATIVE_DECODE_BATCH`.
+/// or `--max-batch`) takes precedence over `NXRT_NATIVE_DECODE_BATCH`.
 /// When neither is set, resolves to `1`. Zero is rejected from either source.
 pub fn resolve_native_decode_batch(configured: Option<usize>) -> anyhow::Result<usize> {
     if let Some(batch) = configured {
         anyhow::ensure!(batch > 0, "native decode batch must be > 0, got 0");
         return Ok(batch);
     }
-    match std::env::var("ONNX_GENAI_NATIVE_DECODE_BATCH") {
+    match std::env::var("NXRT_NATIVE_DECODE_BATCH") {
         Ok(raw) if !raw.trim().is_empty() => {
             let batch: usize = raw.trim().parse().map_err(|error| {
                 anyhow::anyhow!(
-                    "ONNX_GENAI_NATIVE_DECODE_BATCH must be a positive integer, got '{raw}': {error}"
+                    "NXRT_NATIVE_DECODE_BATCH must be a positive integer, got '{raw}': {error}"
                 )
             })?;
-            anyhow::ensure!(
-                batch > 0,
-                "ONNX_GENAI_NATIVE_DECODE_BATCH must be > 0, got 0"
-            );
+            anyhow::ensure!(batch > 0, "NXRT_NATIVE_DECODE_BATCH must be > 0, got 0");
             Ok(batch)
         }
         _ => Ok(1),
@@ -834,7 +831,7 @@ pub struct EngineConfig {
     /// Optional layer partition competing with the whole fixed decoder.
     pub fixed_pipeline: Option<crate::engine::FixedPipeline>,
     /// Native decoder device override. `None` follows the execution provider in
-    /// [`nxrt_ort::SessionOptions`], including `ONNX_GENAI_EP`.
+    /// [`nxrt_ort::SessionOptions`], including `NXRT_EP`.
     pub native_device: Option<crate::native_decode_device::NativeDecodeDevice>,
     /// Varying ONNX port axes for device-owned KV on standard text generation.
     /// When set, package load requires a strict native plugin with a shared
@@ -845,7 +842,7 @@ pub struct EngineConfig {
     pub native_shared_kv_profile_cache: Option<std::num::NonZeroUsize>,
     /// Persistent native decode batch extent: how many sequences one fused
     /// forward advances (#750). `None` defers to
-    /// `ONNX_GENAI_NATIVE_DECODE_BATCH`, which defaults to `1`.
+    /// `NXRT_NATIVE_DECODE_BATCH`, which defaults to `1`.
     ///
     /// Setting it is what makes batch-N *requestable* rather than only
     /// environment-enabled. The server's `--max-batch` sets it, so a caller who
@@ -889,20 +886,20 @@ pub struct EngineConfig {
     /// dequantises internally.  Defaults to `KvDType::F16` (IEEE binary16).
     pub kv_cache_dtype: KvDType,
     /// Optional tiered RAM+SSD block-chained prefix & recurrent-sidecar cache
-    /// directory. When set (or via `ONNX_GENAI_KV_CACHE_DIR`), Native decoders
+    /// directory. When set (or via `NXRT_KV_CACHE_DIR`), Native decoders
     /// persist SHA-256 chained prefix checkpoints (active-trimmed KV +
     /// exact-boundary GDN/Conv/PLE sidecars) across requests and restarts.
     pub kv_cache_dir: Option<PathBuf>,
     /// Maximum hot RAM bytes for the tiered prefix block cache (`None` reads
-    /// `ONNX_GENAI_KV_CACHE_RAM_BYTES` or defaults to 2 GiB when `kv_cache_dir`
+    /// `NXRT_KV_CACHE_RAM_BYTES` or defaults to 2 GiB when `kv_cache_dir`
     /// is enabled).
     pub kv_cache_ram_bytes: Option<u64>,
     /// Maximum cold SSD bytes for the tiered prefix block cache (`None` reads
-    /// `ONNX_GENAI_KV_CACHE_DISK_BYTES` or defaults to 16 GiB when
+    /// `NXRT_KV_CACHE_DISK_BYTES` or defaults to 16 GiB when
     /// `kv_cache_dir` is enabled).
     pub kv_cache_disk_bytes: Option<u64>,
     /// Token alignment width per chained prefix block (`None` reads
-    /// `ONNX_GENAI_KV_CACHE_BLOCK_TOKENS` or defaults to 256).
+    /// `NXRT_KV_CACHE_BLOCK_TOKENS` or defaults to 256).
     pub kv_cache_block_tokens: Option<usize>,
     /// Optional distributed KV connector (DESIGN §38). Defaults to
     /// [`KvConnectorBackend::Null`], which preserves in-process-only behavior.
@@ -1033,12 +1030,12 @@ impl EngineConfig {
 
 impl EngineConfig {
     /// Open the configured two-tier RAM+SSD prefix block store, if enabled via
-    /// explicit fields or `ONNX_GENAI_KV_CACHE_DIR` / `ONNX_GENAI_KV_CACHE_RAM_BYTES`.
+    /// explicit fields or `NXRT_KV_CACHE_DIR` / `NXRT_KV_CACHE_RAM_BYTES`.
     pub fn open_tiered_prefix_store(
         &self,
     ) -> anyhow::Result<Option<std::sync::Arc<nxrt_kv::TieredPrefixStore>>> {
         let cache_dir = self.kv_cache_dir.clone().or_else(|| {
-            std::env::var_os("ONNX_GENAI_KV_CACHE_DIR")
+            std::env::var_os("NXRT_KV_CACHE_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         });
@@ -1059,20 +1056,20 @@ impl EngineConfig {
         };
         let ram_bytes = match self.kv_cache_ram_bytes {
             Some(v) => Some(v),
-            None => parse_env_bytes("ONNX_GENAI_KV_CACHE_RAM_BYTES")?,
+            None => parse_env_bytes("NXRT_KV_CACHE_RAM_BYTES")?,
         };
         let disk_bytes = match self.kv_cache_disk_bytes {
             Some(v) => Some(v),
-            None => parse_env_bytes("ONNX_GENAI_KV_CACHE_DISK_BYTES")?,
+            None => parse_env_bytes("NXRT_KV_CACHE_DISK_BYTES")?,
         };
         let block_tokens = match self.kv_cache_block_tokens {
             Some(v) => Some(v),
-            None => match std::env::var("ONNX_GENAI_KV_CACHE_BLOCK_TOKENS") {
+            None => match std::env::var("NXRT_KV_CACHE_BLOCK_TOKENS") {
                 Ok(raw) if !raw.trim().is_empty() => Some(
                     raw.trim()
                         .parse::<usize>()
                         .map_err(|e| {
-                            anyhow::anyhow!("invalid ONNX_GENAI_KV_CACHE_BLOCK_TOKENS={raw:?}: {e}")
+                            anyhow::anyhow!("invalid NXRT_KV_CACHE_BLOCK_TOKENS={raw:?}: {e}")
                         })?
                         .max(1),
                 ),

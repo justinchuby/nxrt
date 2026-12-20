@@ -34,14 +34,14 @@ pub(crate) const PREFILL_QUERY_WIDTH_STEPS: usize = 3;
 /// The authoritative source is the model's [`DecoderAbi::kv_layout`] descriptor
 /// (a seq-major descriptor selects [`KvCommitLayout::SeqMajor`]). Absent metadata
 /// means head-major, preserving the historical behavior exactly. The
-/// `ONNX_GENAI_CUDA_KV_LAYOUT` environment variable (`seq_major` / `bsnh` vs
+/// `NXRT_CUDA_KV_LAYOUT` environment variable (`seq_major` / `bsnh` vs
 /// `head_major` / `bnsh`) overrides the descriptor for residency diagnostics; it
 /// never changes which kernels run, only how the binding layer accounts for and
 /// commits residency.
 pub(crate) fn resolve_cuda_kv_layout(
     metadata: Option<&nxrt_metadata::KvCacheLayout>,
 ) -> KvCommitLayout {
-    if let Ok(value) = std::env::var("ONNX_GENAI_CUDA_KV_LAYOUT") {
+    if let Ok(value) = std::env::var("NXRT_CUDA_KV_LAYOUT") {
         match value.trim().to_ascii_lowercase().as_str() {
             "seq_major" | "seq-major" | "bsnh" => return KvCommitLayout::SeqMajor,
             "head_major" | "head-major" | "bnsh" => return KvCommitLayout::HeadMajor,
@@ -123,7 +123,7 @@ impl GraphCaptureDecision {
 /// auto-decision.
 ///
 /// Precedence:
-/// 0. Live weight offload (`ONNX_GENAI_WEIGHT_OFFLOAD=1`) forces capture OFF
+/// 0. Live weight offload (`NXRT_WEIGHT_OFFLOAD=1`) forces capture OFF
 ///    **only when its paging path is not stable-VA**. The legacy pager's
 ///    alloc/copy/free ops return a different device pointer per page-in, and a
 ///    captured graph bakes pointers into its recorded nodes, so the two are
@@ -133,7 +133,7 @@ impl GraphCaptureDecision {
 ///    granules are remapped underneath, which is capture-safe, so this no longer
 ///    forces capture OFF and the normal precedence below applies.
 /// 1. Programmatic `NativeDecodeCudaOptions::graph_capture` (`Some`) wins next.
-/// 2. An explicitly-set `ONNX_GENAI_CUDA_GRAPH` env var (`=0` forces OFF, `=1`
+/// 2. An explicitly-set `NXRT_CUDA_GRAPH` env var (`=0` forces OFF, `=1`
 ///    forces ON) is honored next.
 /// 3. When neither is set, auto-decide from `structural` safety: attempt capture
 ///    only when the decode topology is structurally graph-safe.
@@ -175,7 +175,7 @@ pub(crate) fn resolve_graph_capture_decision(
             GraphCaptureDecision::enabled()
         } else {
             GraphCaptureDecision::declined(
-                "ONNX_GENAI_CUDA_GRAPH",
+                "NXRT_CUDA_GRAPH",
                 "the process-wide runtime configuration captured an explicit value of 0 on first use",
             )
         };
@@ -280,18 +280,18 @@ pub(crate) struct CudaKvCapacity {
 }
 
 pub(crate) fn cuda_kv_max_len_from_env() -> anyhow::Result<Option<usize>> {
-    match std::env::var("ONNX_GENAI_CUDA_KV_MAX_LEN") {
+    match std::env::var("NXRT_CUDA_KV_MAX_LEN") {
         Ok(value) => {
             let parsed = value.trim().parse::<usize>().with_context(|| {
-                format!("invalid ONNX_GENAI_CUDA_KV_MAX_LEN={value:?}: expected a positive integer")
+                format!("invalid NXRT_CUDA_KV_MAX_LEN={value:?}: expected a positive integer")
             })?;
             if parsed == 0 {
-                bail!("ONNX_GENAI_CUDA_KV_MAX_LEN must be greater than zero");
+                bail!("NXRT_CUDA_KV_MAX_LEN must be greater than zero");
             }
             Ok(Some(parsed))
         }
         Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(error) => Err(error).context("read ONNX_GENAI_CUDA_KV_MAX_LEN"),
+        Err(error) => Err(error).context("read NXRT_CUDA_KV_MAX_LEN"),
     }
 }
 
@@ -332,11 +332,11 @@ pub(crate) fn resolve_cuda_kv_capacity(
             (
                 metadata_len,
                 format!(
-                    "ONNX_GENAI_CUDA_KV_MAX_LEN clamped by model.max_sequence_length ({metadata_len})"
+                    "NXRT_CUDA_KV_MAX_LEN clamped by model.max_sequence_length ({metadata_len})"
                 ),
             )
         } else {
-            (max_len, "ONNX_GENAI_CUDA_KV_MAX_LEN".to_owned())
+            (max_len, "NXRT_CUDA_KV_MAX_LEN".to_owned())
         }
     } else if let Some(max_len) = metadata_max_len {
         (max_len, "model.max_sequence_length".to_owned())
@@ -348,7 +348,7 @@ pub(crate) fn resolve_cuda_kv_capacity(
     };
     if configured == 0 {
         bail!(
-            "derived CUDA KV max length is zero from {source}; free more device memory or set a smaller ONNX_GENAI_CUDA_KV_MAX_LEN/load_with_cuda_kv_max_len value"
+            "derived CUDA KV max length is zero from {source}; free more device memory or set a smaller NXRT_CUDA_KV_MAX_LEN/load_with_cuda_kv_max_len value"
         );
     }
     Ok(CudaKvCapacity {
@@ -378,7 +378,7 @@ pub(crate) fn cuda_kv_capacity_exceeded_message(
         })
         .unwrap_or_else(|| "CUDA free-memory query unavailable".to_owned());
     format!(
-        "CUDA KV capacity exceeded: requested context length {requested}, configured max_len {} (source: {}; model.max_sequence_length: {metadata}; {memory}; KV bytes/token: {}). Increase the limit with ONNX_GENAI_CUDA_KV_MAX_LEN or load_with_cuda_kv_max_len if the device has enough VRAM, or reduce prompt/max_new_tokens.",
+        "CUDA KV capacity exceeded: requested context length {requested}, configured max_len {} (source: {}; model.max_sequence_length: {metadata}; {memory}; KV bytes/token: {}). Increase the limit with NXRT_CUDA_KV_MAX_LEN or load_with_cuda_kv_max_len if the device has enough VRAM, or reduce prompt/max_new_tokens.",
         capacity.max_len, capacity.source, capacity.bytes_per_token
     )
 }

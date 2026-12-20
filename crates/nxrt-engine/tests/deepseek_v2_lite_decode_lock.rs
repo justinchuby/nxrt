@@ -28,7 +28,7 @@ const PROMPT: &str = "Hello";
 //
 // This sequence differs from the old CPU golden only at generated indices 5..
 // (CPU: ...207, 17, 15, 1012...  ->  CUDA: ...207, 16, 24, 1012...). Root cause,
-// evidenced by the token-5 router-selection dump (ONNX_GENAI_QMOE_ROUTE_DUMP, see
+// evidenced by the token-5 router-selection dump (NXRT_QMOE_ROUTE_DUMP, see
 // .squad/decisions/inbox/luv-v2lite-cpu-cuda-divergence.md): a single top-k
 // *boundary* swap in the forward that emits token 5. At layer 25 the 6th of 6
 // selected experts is a near-tie -- CPU keeps expert 61 (logit 2.94246e-2), CUDA

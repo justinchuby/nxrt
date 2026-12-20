@@ -70,7 +70,7 @@ mod decode_batch_resolution_tests {
     fn nothing_requested_and_no_env_resolves_to_one() {
         // Guard against a stray environment on the test host: this assertion is
         // only meaningful when the variable is genuinely absent.
-        if std::env::var("ONNX_GENAI_NATIVE_DECODE_BATCH").is_ok() {
+        if std::env::var("NXRT_NATIVE_DECODE_BATCH").is_ok() {
             return;
         }
         assert_eq!(resolve_native_decode_batch(None).unwrap(), 1);

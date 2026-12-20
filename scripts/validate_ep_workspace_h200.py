@@ -946,7 +946,7 @@ def main() -> int:
     parser.add_argument("--ep-name", default="cuda_ep")
     parser.add_argument("--registration-name", default="nxrt_ep_under_test")
     parser.add_argument("--model", choices=["attention", "addmul"], default="attention")
-    parser.add_argument("--device-index", type=int, default=int(os.environ.get("ONNX_GENAI_CUDA_DEVICE", "0")))
+    parser.add_argument("--device-index", type=int, default=int(os.environ.get("NXRT_CUDA_DEVICE", "0")))
     parser.add_argument("--steps", type=int, default=64, help="steady-state runs")
     parser.add_argument("--warmup", type=int, default=4)
     parser.add_argument("--numel", type=int, default=1024, help="addmul element count")

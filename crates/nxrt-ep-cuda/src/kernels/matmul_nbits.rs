@@ -225,7 +225,7 @@ const GEMV_F16_SCALES_F16_ZP_ENTRY: &str = "matmul_nbits_gemv_f16_scales_f16_zp"
 /// Long-Scoreboard global-load latency that dominates the single-warp kernel
 /// (ncu: ~75% of warp cycles stalled on the one in-flight 32-bit load). Selected
 /// by [`use_scales_f16_pipeline`] (default-on for the single-warp block-32 int4
-/// path; `ONNX_GENAI_GEMV_PIPELINE=0` forces the original entry for A/B).
+/// path; `NXRT_GEMV_PIPELINE=0` forces the original entry for A/B).
 const GEMV_F16_SCALES_F16_PIPE_ENTRY: &str = "matmul_nbits_gemv_f16_scales_f16_pipe";
 const GEMV_F16_SCALES_F16_ZP_PIPE_ENTRY: &str = "matmul_nbits_gemv_f16_scales_f16_zp_pipe";
 const GEMV_F16_SCALES_F16_SPLITK_ENTRY: &str = "matmul_nbits_gemv_f16_scales_f16_splitk";
@@ -245,7 +245,7 @@ const GEMV_F16_SCALES_F16_ZP_SPLITK_ENTRY: &str = "matmul_nbits_gemv_f16_scales_
 /// is that each lane keeps `PF` weight-word loads in flight (a register-resident
 /// shift register) to hide the Long-Scoreboard weight-load latency that the
 /// split-K loop otherwise stalls on. Selected by [`use_scales_f16_zp_splitk_pf`]
-/// (default-on; `ONNX_GENAI_ZP_SPLITK_PREFETCH=0` forces the plain split-K entry
+/// (default-on; `NXRT_ZP_SPLITK_PREFETCH=0` forces the plain split-K entry
 /// for A/B).
 const GEMV_F16_SCALES_F16_SPLITK_PF_ENTRY: &str = "matmul_nbits_gemv_f16_scales_f16_splitk_pf";
 const GEMV_F16_SCALES_F16_ZP_SPLITK_PF_ENTRY: &str =
@@ -260,7 +260,7 @@ const GEMV_F16_SCALES_F16_ZP_SPLITK: usize = 2;
 /// [`scales_f16_zp_split_factor`] for when it is chosen.
 const GEMV_F16_SCALES_F16_ZP_SPLITK8_ENTRY: &str = "matmul_nbits_gemv_f16_scales_f16_zp_splitk8";
 /// Prefetch-pipelined sibling of [`GEMV_F16_SCALES_F16_ZP_SPLITK8_ENTRY`]
-/// (default-on; `ONNX_GENAI_ZP_SPLITK_PREFETCH=0` forces the plain deep-split
+/// (default-on; `NXRT_ZP_SPLITK_PREFETCH=0` forces the plain deep-split
 /// entry for A/B).
 const GEMV_F16_SCALES_F16_ZP_SPLITK8_PF_ENTRY: &str =
     "matmul_nbits_gemv_f16_scales_f16_zp_splitk8_pf";
@@ -326,7 +326,7 @@ const GEMM_F16_TILE: usize = 16;
 /// conservatively below that measured crossover; the ratio is a kernel-efficiency
 /// property (both paths are weight-bandwidth bound on the same weights) so it is
 /// approximately model-independent, but it IS hardware-dependent — retune per
-/// #1261 via `ONNX_GENAI_DECODE_GEMV_LOOP_MAX_M` rather than trusting this number
+/// #1261 via `NXRT_DECODE_GEMV_LOOP_MAX_M` rather than trusting this number
 /// on a different GPU.
 const DECODE_GEMV_LOOP_MAX_M_DEFAULT: usize = 8;
 /// The decode GEMVs load activation chunks as `uint4` (8 fp16 values). The base
@@ -730,13 +730,13 @@ fn marlin_weight_inputs_are_constant(constant_inputs: &[bool], gate_up_swiglu: b
 }
 
 /// Resolve the looped-decode-GEMV batch bound, honoring the
-/// `ONNX_GENAI_DECODE_GEMV_LOOP_MAX_M` override (read once per process). Setting
+/// `NXRT_DECODE_GEMV_LOOP_MAX_M` override (read once per process). Setting
 /// it to `1` disables the loop (all `M>1` go to the tiled GEMM), which is the
 /// byte-identical A/B baseline for measuring the change.
 fn decode_gemv_loop_max_m() -> usize {
     static CACHE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CACHE.get_or_init(|| {
-        std::env::var("ONNX_GENAI_DECODE_GEMV_LOOP_MAX_M")
+        std::env::var("NXRT_DECODE_GEMV_LOOP_MAX_M")
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
             .filter(|&value| value >= 1)
@@ -768,13 +768,13 @@ const GATE_UP_DECOMPOSED_SWIGLU_ZP_ENTRY: &str =
 const GATE_UP_SWIGLU_RMSNORM_ZP_ENTRY: &str = "matmul_nbits_gemv_f16_gate_up_swiglu_rmsnorm_zp";
 const GATE_UP_DECOMPOSED_SWIGLU_RMSNORM_ZP_ENTRY: &str =
     "matmul_nbits_gemv_f16_gate_up_decomposed_swiglu_rmsnorm_zp";
-/// Fused-symmetric (`ONNX_GENAI_GATEUP_VEC`) specializations of the four
+/// Fused-symmetric (`NXRT_GATEUP_VEC`) specializations of the four
 /// SYMMETRIC paired gate/up SwiGLU entries. Byte-identical to the entries above
 /// — the dequant folds the `- 8` symmetric zero point into the magic-bias
 /// constants (see `int4x8_to_half2x4_sym8`), issuing four fewer `f16x2` ops per
 /// weight word to relieve the issue-bound decode GEMV. Selected by
 /// [`gate_up_vec_enabled`] (default-ON, byte-identical magic-bias-fold;
-/// `ONNX_GENAI_GATEUP_VEC=0` forces scalar for A/B). The asymmetric `_zp` entries
+/// `NXRT_GATEUP_VEC=0` forces scalar for A/B). The asymmetric `_zp` entries
 /// have no `_vec` sibling: their per-block zero point cannot fold to a constant.
 const GATE_UP_SWIGLU_VEC_ENTRY: &str = "matmul_nbits_gemv_f16_gate_up_swiglu_vec";
 const GATE_UP_DECOMPOSED_SWIGLU_VEC_ENTRY: &str =
@@ -782,7 +782,7 @@ const GATE_UP_DECOMPOSED_SWIGLU_VEC_ENTRY: &str =
 const GATE_UP_SWIGLU_RMSNORM_VEC_ENTRY: &str = "matmul_nbits_gemv_f16_gate_up_swiglu_rmsnorm_vec";
 const GATE_UP_DECOMPOSED_SWIGLU_RMSNORM_VEC_ENTRY: &str =
     "matmul_nbits_gemv_f16_gate_up_decomposed_swiglu_rmsnorm_vec";
-/// Occupancy-raised (`ONNX_GENAI_GATEUP_OCC`) siblings of the two SYMMETRIC
+/// Occupancy-raised (`NXRT_GATEUP_OCC`) siblings of the two SYMMETRIC
 /// RMS-norm-fused `_vec` entries. Same kernel body + `__launch_bounds__(256, 8)`
 /// (32 regs → 8 blocks/SM, 100% theoretical vs 75% register-limited) to hide the
 /// Short-Scoreboard shared-load latency of the staged activation. Byte-identical
@@ -2198,7 +2198,7 @@ __device__ __forceinline__ float dot_int4x8_f16_sub_act(
 // ---------------------------------------------------------------------------
 // TRT-LLM-style interleaved + biased int4 -> fp16 decode (OPT-IN, symmetric).
 //
-// This is the runtime half of the `ONNX_GENAI_INTERLEAVE_DEQUANT` lever. It
+// This is the runtime half of the `NXRT_INTERLEAVE_DEQUANT` lever. It
 // consumes weights that were **offline-interleaved** (nibbles of each 32-bit
 // word rearranged from natural [e7 e6 e5 e4 | e3 e2 e1 e0] to the TRT-LLM
 // [e7 e5 e3 e1 | e6 e4 e2 e0] order — even elements in the low four nibble
@@ -4849,7 +4849,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_gate_up_decomposed_swiglu_zp(
     matmul_nbits_gemv_f16_gate_up_swiglu_tpl<true, true>(activation, packed_gate, scales_gate, packed_up, scales_up, zero_points_gate, zero_points_up, output, k, n, k_blocks, blob_size, zp_row_bytes);
 }
 
-// Fused-symmetric (`ONNX_GENAI_GATEUP_VEC`) siblings of the two SYMMETRIC
+// Fused-symmetric (`NXRT_GATEUP_VEC`) siblings of the two SYMMETRIC
 // gate/up SwiGLU entries above. Byte-identical — only the dequant folds the
 // `- 8` symmetric zero point into the bias constants (see
 // `int4x8_to_half2x4_sym8`), issuing four fewer f16x2 ops per weight word to
@@ -5171,7 +5171,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_gate_up_decomposed_swiglu_rmsno
     matmul_nbits_gemv_f16_gate_up_swiglu_rmsnorm_tpl<false, true>(activation, packed_gate, scales_gate, packed_up, scales_up, zero_points_gate, zero_points_up, gamma, output, k, n, k_blocks, blob_size, zp_row_bytes, gamma_is_half, epsilon);
 }
 
-// Fused-symmetric (`ONNX_GENAI_GATEUP_VEC`) siblings of the two SYMMETRIC
+// Fused-symmetric (`NXRT_GATEUP_VEC`) siblings of the two SYMMETRIC
 // RMS-norm-fused gate/up SwiGLU entries — the dominant qwen2.5-14b decode
 // kernel is `..decomposed_swiglu_rmsnorm`. Byte-identical (folds the `- 8`
 // symmetric zero point into the dequant bias constants; see
@@ -5218,7 +5218,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_gate_up_decomposed_swiglu_rmsno
     matmul_nbits_gemv_f16_gate_up_swiglu_rmsnorm_tpl<false, true, true>(activation, packed_gate, scales_gate, packed_up, scales_up, zero_points_gate, zero_points_up, gamma, output, k, n, k_blocks, blob_size, zp_row_bytes, gamma_is_half, epsilon);
 }
 
-// Occupancy-raised (`ONNX_GENAI_GATEUP_OCC`) siblings of the two SYMMETRIC
+// Occupancy-raised (`NXRT_GATEUP_OCC`) siblings of the two SYMMETRIC
 // RMS-norm-fused `_vec` entries. IDENTICAL kernel body and math — the only
 // change is `__launch_bounds__(256, 8)`, which caps the register allocation at
 // 32 regs/thread so the SM can co-resident 8 blocks (100% theoretical vs 75%
@@ -6098,7 +6098,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_general_bs_wide_multicol_interl
 }
 
 // Offline (once-per-weight) int4 nibble-interleave pass for the
-// `ONNX_GENAI_INTERLEAVE_DEQUANT` lever. Reads the packed weight buffer as
+// `NXRT_INTERLEAVE_DEQUANT` lever. Reads the packed weight buffer as
 // 32-bit words and rewrites each word from natural nibble order
 // [e7 e6 e5 e4 | e3 e2 e1 e0] to TRT-LLM order [e7 e5 e3 e1 | e6 e4 e2 e0]
 // (even elements to the low four nibble slots, odd to the high four). This is a
@@ -6410,7 +6410,7 @@ const GENERAL_BS_SPLITK_TARGET_CTAS_PER_SM: usize = 16;
 /// ([`GEMV_F16_GENERAL_BS_SPLITK_ENTRY`]) instead of the single-warp
 /// [`GEMV_F16_GENERAL_BS_ENTRY`]. Enabled only for grid-starved int4
 /// projections so the well-occupied wide GEMVs (fused gate_up) keep the
-/// single-warp path. `ONNX_GENAI_GENERAL_SPLITK=0|1` forces off/on for A/B
+/// single-warp path. `NXRT_GENERAL_SPLITK=0|1` forces off/on for A/B
 /// measurement; unset uses the device-derived heuristic.
 fn use_general_bs_splitk(k: usize, n: usize, bits: usize, multiprocessor_count: u32) -> bool {
     if let Some(forced) = general_bs_splitk_override() {
@@ -6432,7 +6432,7 @@ fn use_general_bs_splitk(k: usize, n: usize, bits: usize, multiprocessor_count: 
 /// forces the split-K entry, `0`/`false`/`off` forces the single-warp entry,
 /// and any other/unset value defers to the device-derived heuristic.
 fn general_bs_splitk_override() -> Option<bool> {
-    match std::env::var("ONNX_GENAI_GENERAL_SPLITK").ok().as_deref() {
+    match std::env::var("NXRT_GENERAL_SPLITK").ok().as_deref() {
         Some("1") | Some("true") | Some("on") => Some(true),
         Some("0") | Some("false") | Some("off") => Some(false),
         _ => None,
@@ -6451,14 +6451,14 @@ fn general_bs_splitk_override() -> Option<bool> {
 /// decode); the block-32 (`scales_f16` / fused gate_up) path was measured a
 /// NO-GO — those kernels are compute/SM-bound, not DRAM-bound, so the wide
 /// fp32 path is flat-to-negative there (see the decode decision drop), and they
-/// keep their tuned fp16-accumulate narrow entries. `ONNX_GENAI_GEMV_WIDELOAD=0`
+/// keep their tuned fp16-accumulate narrow entries. `NXRT_GEMV_WIDELOAD=0`
 /// forces the narrow entry for A/B measurement, `1` forces wide where permitted.
 fn use_gemv_wideload(bits: usize, block_size: usize, k: usize) -> bool {
     if bits != 4 || !block_size.is_multiple_of(32) || !k.is_multiple_of(32) {
         return false;
     }
     !matches!(
-        crate::bench_tuning::var("ONNX_GENAI_GEMV_WIDELOAD").as_deref(),
+        crate::bench_tuning::var("NXRT_GEMV_WIDELOAD").as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
@@ -6471,11 +6471,11 @@ fn use_gemv_wideload(bits: usize, block_size: usize, k: usize) -> bool {
 /// The multicol kernel decodes each activation sub-word once and reuses it
 /// across [`GEMV_F16_WIDE_MULTICOL_NC`] columns; out-of-range columns are skipped
 /// in-kernel, so any `n` is safe, and the result is byte-identical to the
-/// single-column wide entry. `ONNX_GENAI_GEMV_WIDE_MULTICOL=0` forces the
+/// single-column wide entry. `NXRT_GEMV_WIDE_MULTICOL=0` forces the
 /// single-column wide entry for A/B measurement.
 fn use_gemv_wide_multicol() -> bool {
     !matches!(
-        crate::bench_tuning::var("ONNX_GENAI_GEMV_WIDE_MULTICOL").as_deref(),
+        crate::bench_tuning::var("NXRT_GEMV_WIDE_MULTICOL").as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
@@ -6488,11 +6488,11 @@ fn use_gemv_wide_multicol() -> bool {
 /// hybrid register-blocks [`GEMV_F16_WIDE_MULTICOL_NC`] columns/warp to restore
 /// the memory-level parallelism the single-column split-K kernel lacks, while
 /// keeping K_SPLIT grid-fill; it is byte-identical to the single-column split-K
-/// wide entry. Default-on; `ONNX_GENAI_GEMV_SPLITK_MULTICOL=0` forces the
+/// wide entry. Default-on; `NXRT_GEMV_SPLITK_MULTICOL=0` forces the
 /// single-column split-K wide entry for A/B measurement.
 fn use_gemv_splitk_multicol() -> bool {
     !matches!(
-        crate::bench_tuning::var("ONNX_GENAI_GEMV_SPLITK_MULTICOL").as_deref(),
+        crate::bench_tuning::var("NXRT_GEMV_SPLITK_MULTICOL").as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
@@ -6526,9 +6526,9 @@ fn use_gemv_splitk_multicol() -> bool {
 /// multiprocessor_count` — i.e. below ~1 CTA/SM from the column dimension. This
 /// is shape/device-derived (narrow-N + SM count), not model-specific, so it
 /// helps every GQA/MLA int4 model's narrow k/v projection. `unset` uses the
-/// heuristic; `ONNX_GENAI_GEMV_SPLITK_SMALLN_SINGLECOL=0|1` forces off/on.
+/// heuristic; `NXRT_GEMV_SPLITK_SMALLN_SINGLECOL=0|1` forces off/on.
 fn splitk_smalln_prefers_single_column(n: usize, multiprocessor_count: u32) -> bool {
-    match crate::bench_tuning::var("ONNX_GENAI_GEMV_SPLITK_SMALLN_SINGLECOL").as_deref() {
+    match crate::bench_tuning::var("NXRT_GEMV_SPLITK_SMALLN_SINGLECOL").as_deref() {
         Some("1") | Some("true") | Some("on") => return true,
         Some("0") | Some("false") | Some("off") => return false,
         _ => {}
@@ -6546,17 +6546,17 @@ fn splitk_smalln_prefers_single_column(n: usize, multiprocessor_count: u32) -> b
 /// runs the per-chunk MAC in `__hfma2` (matching ORT's fp16 arithmetic, the
 /// equal-conditions fp16-vs-fp16 path) at the cost of NOT being byte-identical
 /// to the fp32 path — so it is OPT-IN during the accuracy-validation phase via
-/// `ONNX_GENAI_GEMV_FP16=1` and gated on accuracy (error <= ORT vs an f64
+/// `NXRT_GEMV_FP16=1` and gated on accuracy (error <= ORT vs an f64
 /// oracle), not bit-identity. It becomes default-on only after passing that gate.
 fn use_gemv_fp16() -> bool {
     matches!(
-        crate::bench_tuning::var("ONNX_GENAI_GEMV_FP16").as_deref(),
+        crate::bench_tuning::var("NXRT_GEMV_FP16").as_deref(),
         Some("1") | Some("true") | Some("on")
     )
 }
 
 /// Whether the M>1 half-precision path dequantizes to fp16 and runs the GEMM on
-/// cuBLASLt tensor cores (`ONNX_GENAI_DEQUANT_F16_GEMM`, default ON).
+/// cuBLASLt tensor cores (`NXRT_DEQUANT_F16_GEMM`, default ON).
 ///
 /// Prefill on this shape is otherwise a choice between two slow kernels: the
 /// `matmul_nbits_marlin_gemm_f16` int4 GEMM, which stages nothing in shared
@@ -6568,20 +6568,20 @@ fn use_gemv_fp16() -> bool {
 /// Set to `0`/`false`/`off` to force the previous behaviour.
 fn dequant_f16_gemm_enabled() -> bool {
     !matches!(
-        std::env::var("ONNX_GENAI_DEQUANT_F16_GEMM").ok().as_deref(),
+        std::env::var("NXRT_DEQUANT_F16_GEMM").ok().as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
 
 /// Smallest M that takes the dequantize + fp16 cuBLASLt GEMM
-/// (`ONNX_GENAI_DEQUANT_F16_GEMM_MIN_M`, default 8).
+/// (`NXRT_DEQUANT_F16_GEMM_MIN_M`, default 8).
 ///
 /// The dequantize pass costs a fixed K*N of bandwidth regardless of M, so it
 /// only pays for itself once the GEMM has enough rows to amortize it. Below the
 /// threshold the existing kernels, which read the weights in their packed form,
 /// stay ahead.
 fn dequant_f16_gemm_min_m() -> usize {
-    std::env::var("ONNX_GENAI_DEQUANT_F16_GEMM_MIN_M")
+    std::env::var("NXRT_DEQUANT_F16_GEMM_MIN_M")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|min_m| *min_m > 1)
@@ -6589,13 +6589,13 @@ fn dequant_f16_gemm_min_m() -> usize {
 }
 
 /// Largest dequantized fp16 weight this path will materialize, in bytes
-/// (`ONNX_GENAI_DEQUANT_F16_GEMM_MAX_SCRATCH`, default 1 GiB).
+/// (`NXRT_DEQUANT_F16_GEMM_MAX_SCRATCH`, default 1 GiB).
 ///
 /// The scratch is transient, but a vocabulary projection is far larger than any
 /// other node in the graph, and expanding one to fp16 would dwarf the GEMM it
 /// feeds. Oversized nodes fall through rather than allocate.
 fn dequant_f16_gemm_max_scratch_bytes() -> usize {
-    std::env::var("ONNX_GENAI_DEQUANT_F16_GEMM_MAX_SCRATCH")
+    std::env::var("NXRT_DEQUANT_F16_GEMM_MAX_SCRATCH")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(1 << 30)
@@ -6655,7 +6655,7 @@ fn take_bf16_direct_out(staging: CUdeviceptr, elements: usize) -> Option<CUdevic
 }
 
 /// Opt-in gate for the TRT-LLM-style interleaved + biased int4 decode dequant
-/// (`ONNX_GENAI_INTERLEAVE_DEQUANT`). Default OFF: the lever bakes an offline
+/// (`NXRT_INTERLEAVE_DEQUANT`). Default OFF: the lever bakes an offline
 /// nibble-interleave into the packed weights and folds the symmetric `-8` bias
 /// into the LOP3 converter, dropping the per-block zero-point `sub.f16x2` and the
 /// `prmt.b32` activation reorder from the decode inner loop. Byte-identical to the
@@ -6674,9 +6674,7 @@ fn take_bf16_direct_out(staging: CUdeviceptr, elements: usize) -> Option<CUdevic
 /// otherwise benefit most from the instruction-count win.
 fn interleave_dequant_enabled() -> bool {
     matches!(
-        std::env::var("ONNX_GENAI_INTERLEAVE_DEQUANT")
-            .ok()
-            .as_deref(),
+        std::env::var("NXRT_INTERLEAVE_DEQUANT").ok().as_deref(),
         Some("1") | Some("true") | Some("on")
     )
 }
@@ -6686,12 +6684,10 @@ fn interleave_dequant_enabled() -> bool {
 /// entries (same launch geometry and accumulation order), differing only in that
 /// each lane keeps several weight-word loads in flight to hide the
 /// Long-Scoreboard weight-load latency the split-K loop otherwise stalls on.
-/// `ONNX_GENAI_ZP_SPLITK_PREFETCH=0` forces the plain entry for A/B measurement.
+/// `NXRT_ZP_SPLITK_PREFETCH=0` forces the plain entry for A/B measurement.
 fn use_scales_f16_zp_splitk_pf() -> bool {
     !matches!(
-        std::env::var("ONNX_GENAI_ZP_SPLITK_PREFETCH")
-            .ok()
-            .as_deref(),
+        std::env::var("NXRT_ZP_SPLITK_PREFETCH").ok().as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
@@ -6826,12 +6822,9 @@ fn use_f16_symmetric_splitk(
 /// and was checked end to end: 96 greedy tokens of the 26B model are unchanged.
 ///
 /// Keys only on K, N and the live SM count -- no model constants.
-/// `ONNX_GENAI_SCALES_F16_ZP_SPLITK=0|1` forces off/on for A/B measurement.
+/// `NXRT_SCALES_F16_ZP_SPLITK=0|1` forces off/on for A/B measurement.
 fn use_scales_f16_zp_splitk_gate(k: usize, n: usize, multiprocessor_count: u32) -> bool {
-    match std::env::var("ONNX_GENAI_SCALES_F16_ZP_SPLITK")
-        .ok()
-        .as_deref()
-    {
+    match std::env::var("NXRT_SCALES_F16_ZP_SPLITK").ok().as_deref() {
         Some("1") | Some("true") | Some("on") => return true,
         Some("0") | Some("false") | Some("off") => return false,
         _ => {}
@@ -6884,7 +6877,7 @@ const ZP_SPLITK_BANDWIDTH_MIN_K: usize = 6656;
 /// Keying only on `N` and the SM count keeps the choice a launch-time constant
 /// that is stable across CUDA-graph replays and never hard-codes a GPU.
 fn select_accuracy4_gemv_warps(n: usize, multiprocessor_count: u32) -> u32 {
-    if let Some(forced) = std::env::var("ONNX_GENAI_ACC4_WARPS")
+    if let Some(forced) = std::env::var("NXRT_ACC4_WARPS")
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|warps| matches!(warps, 1 | 2 | 4 | 8))
@@ -6926,10 +6919,10 @@ fn use_accuracy4_stage64(
 }
 
 /// Optional developer override for the down-projection columns-per-CTA, used to
-/// A/B the grid-fill variants. `ONNX_GENAI_DOWN_COLS=8|4|2` forces that width;
+/// A/B the grid-fill variants. `NXRT_DOWN_COLS=8|4|2` forces that width;
 /// any other/unset value keeps the device-driven [`select_down_columns`] choice.
 fn down_columns_override() -> Option<(usize, &'static str)> {
-    match std::env::var("ONNX_GENAI_DOWN_COLS").ok()?.as_str() {
+    match std::env::var("NXRT_DOWN_COLS").ok()?.as_str() {
         "8" => Some((GEMV_F16_DOWN_COLUMNS_PER_BLOCK, GEMV_F16_DOWN_ENTRY)),
         "4" => Some((4, GEMV_F16_DOWN_C4_ENTRY)),
         "2" => Some((2, GEMV_F16_DOWN_C2_ENTRY)),
@@ -6940,11 +6933,11 @@ fn down_columns_override() -> Option<(usize, &'static str)> {
 /// Whether the single-warp block-32 scales-fp16 int4 decode GEMV takes the
 /// prefetch-pipelined entry (4 weight loads in flight per lane to hide the
 /// Long-Scoreboard global-load latency). Byte-identical to the original entry,
-/// so it is default-on; `ONNX_GENAI_GEMV_PIPELINE=0` (or `false`/`off`) forces
+/// so it is default-on; `NXRT_GEMV_PIPELINE=0` (or `false`/`off`) forces
 /// the original single-load entry for A/B measurement.
 fn scales_f16_pipeline_enabled() -> bool {
     !matches!(
-        crate::bench_tuning::var("ONNX_GENAI_GEMV_PIPELINE").as_deref(),
+        crate::bench_tuning::var("NXRT_GEMV_PIPELINE").as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
@@ -6959,10 +6952,10 @@ fn scales_f16_pipeline_enabled() -> bool {
 /// same trade already shipped for the symmetric int4 split-K
 /// ([`use_f16_symmetric_splitk`]) — the symmetric int8 path may take the same
 /// grid-fill split-K on the grid-starved projections. Default-on; set
-/// `ONNX_GENAI_CUDA_DISABLE_INT8_SYMMETRIC_SPLITK=1` (or `true`/`on`) to force
+/// `NXRT_CUDA_DISABLE_INT8_SYMMETRIC_SPLITK=1` (or `true`/`on`) to force
 /// the byte-identical single-warp entry for A/B measurement or de-risking.
 fn int8_symmetric_splitk_enabled() -> bool {
-    !crate::bench_tuning::var_os("ONNX_GENAI_CUDA_DISABLE_INT8_SYMMETRIC_SPLITK")
+    !crate::bench_tuning::var_os("NXRT_CUDA_DISABLE_INT8_SYMMETRIC_SPLITK")
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
@@ -6978,15 +6971,15 @@ fn int8_symmetric_splitk_enabled() -> bool {
 /// wide LM-head projection), the pipe entry's lower occupancy makes it a net
 /// loss and the plain entry wins. Keys only on `N`, the launch width and the
 /// live SM count (no per-model magic); returns a launch-time constant stable
-/// across CUDA-graph replays. `ONNX_GENAI_GEMV_PIPELINE=0` still forces the
-/// plain entry everywhere for A/B; `ONNX_GENAI_GEMV_PIPE_WELLOCC=0` forces the
+/// across CUDA-graph replays. `NXRT_GEMV_PIPELINE=0` still forces the
+/// plain entry everywhere for A/B; `NXRT_GEMV_PIPE_WELLOCC=0` forces the
 /// pipe entry even on well-occupied launches (restores the pre-gate behavior).
 fn scales_f16_pipe_well_occupied(
     n: usize,
     columns_per_block: usize,
     multiprocessor_count: u32,
 ) -> bool {
-    match crate::bench_tuning::var("ONNX_GENAI_GEMV_PIPE_WELLOCC").as_deref() {
+    match crate::bench_tuning::var("NXRT_GEMV_PIPE_WELLOCC").as_deref() {
         Some("0") | Some("false") | Some("off") => return false,
         Some("1") | Some("true") | Some("on") => return true,
         _ => {}
@@ -7007,11 +7000,11 @@ fn scales_f16_pipe_well_occupied(
 /// entry is BYTE-IDENTICAL to the default entry — every dequant intermediate is
 /// an exactly-representable fp16 integer, so folding the two constant
 /// subtractions changes no rounding — so it is default-on;
-/// `ONNX_GENAI_GATEUP_VEC=0` (or `false`/`off`) forces the scalar entry for A/B
+/// `NXRT_GATEUP_VEC=0` (or `false`/`off`) forces the scalar entry for A/B
 /// measurement.
 fn gate_up_vec_enabled() -> bool {
     !matches!(
-        std::env::var("ONNX_GENAI_GATEUP_VEC").ok().as_deref(),
+        std::env::var("NXRT_GATEUP_VEC").ok().as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
@@ -7023,11 +7016,11 @@ fn gate_up_vec_enabled() -> bool {
 /// stall cycles wait on the staged-activation shared load); the extra resident
 /// warps hide the latency (isolated ncu: 57.5 -> 54.0us, occupancy 62 -> 82%;
 /// E2E +2.6% on 14b). Byte-identical to the `_vec` entry — `__launch_bounds__`
-/// only constrains register allocation. DEFAULT-ON; `ONNX_GENAI_GATEUP_OCC=0`
+/// only constrains register allocation. DEFAULT-ON; `NXRT_GATEUP_OCC=0`
 /// (or `false`/`off`) forces the non-occ path for A/B.
 fn gate_up_occ_enabled() -> bool {
     !matches!(
-        std::env::var("ONNX_GENAI_GATEUP_OCC").ok().as_deref(),
+        std::env::var("NXRT_GATEUP_OCC").ok().as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
@@ -8652,7 +8645,7 @@ impl MatMulNBitsKernel {
             // Opt-in Marlin int4 tensor-core GEMM for the M>1 path. Gated on
             // SM80+, int4, immutable initializer weights, no g_idx (checked
             // above), no fused SwiGLU/RMSNorm epilogue yet, and
-            // `ONNX_GENAI_MARLIN_M_GT_1`. Runtime weights cannot use Marlin:
+            // `NXRT_MARLIN_M_GT_1`. Runtime weights cannot use Marlin:
             // the kernel-owned address key is valid only while an immutable
             // constant remains bound to this kernel. On any ineligibility or
             // runtime error it falls through to the byte-identical portable
@@ -10203,7 +10196,7 @@ impl MatMulNBitsKernel {
             .require_nvrtc_half_headers("MatMulNBits fp16 gate/up SwiGLU GEMV")?;
         // Symmetric weights launch the `HasZp == false` entry, whose PTX drops the
         // per-block zero-point load entirely; only asymmetric weights pay for it.
-        // When `ONNX_GENAI_GATEUP_VEC` is armed, the symmetric entries reroute to
+        // When `NXRT_GATEUP_VEC` is armed, the symmetric entries reroute to
         // their byte-identical fused-symmetric `_vec` sibling (fewer issued ops).
         let has_zp = zp_gate.is_some() || zp_up.is_some();
         let vec = !has_zp && gate_up_vec_enabled();
@@ -10293,9 +10286,9 @@ impl MatMulNBitsKernel {
     ) -> Result<()> {
         self.runtime
             .require_nvrtc_half_headers("MatMulNBits fp16 gate/up SwiGLU RMS-norm GEMV")?;
-        // `ONNX_GENAI_GATEUP_VEC` reroutes the symmetric RMS-norm-fused entries to
+        // `NXRT_GATEUP_VEC` reroutes the symmetric RMS-norm-fused entries to
         // their byte-identical fused-symmetric `_vec` sibling (fewer issued ops);
-        // `ONNX_GENAI_GATEUP_OCC` further reroutes them to the `_vec_occ` sibling
+        // `NXRT_GATEUP_OCC` further reroutes them to the `_vec_occ` sibling
         // (same body + `__launch_bounds__(256, 8)` to raise occupancy 62->83% and
         // hide the Short-Scoreboard shared-load latency). Both are byte-identical.
         let has_zp = zp_gate.is_some() || zp_up.is_some();
@@ -10556,7 +10549,7 @@ impl MatMulNBitsKernel {
         // GEMV (the entry taken when split-K is not selected). Byte-identical to
         // the original entry (same mapping/math/order) but keeps 2 weight loads
         // in flight per lane to hide the Long-Scoreboard latency that dominates
-        // the grid-starved projections. Default-on; `ONNX_GENAI_GEMV_PIPELINE=0`
+        // the grid-starved projections. Default-on; `NXRT_GEMV_PIPELINE=0`
         // forces the original entry.
         //
         // Occupancy gate: the pipe entry's extra registers are a net LOSS once
@@ -10773,7 +10766,7 @@ impl MatMulNBitsKernel {
         // drop-ins (same K_SPLIT geometry, ABI and accumulation order) that keep
         // several weight-word loads in flight per lane to hide the weight-load
         // latency the plain split-K loop stalls on. Default-on;
-        // `ONNX_GENAI_ZP_SPLITK_PREFETCH=0` keeps the plain entry for A/B.
+        // `NXRT_ZP_SPLITK_PREFETCH=0` keeps the plain entry for A/B.
         let entry = if use_scales_f16_zp_splitk_pf() {
             if entry == GEMV_F16_SCALES_F16_ZP_SPLITK_ENTRY {
                 GEMV_F16_SCALES_F16_ZP_SPLITK_PF_ENTRY
@@ -12390,10 +12383,10 @@ mod tests {
     struct TiledMarlinRoute(std::option::Option<std::ffi::OsString>);
     impl TiledMarlinRoute {
         fn select() -> Self {
-            let old = std::env::var_os("ONNX_GENAI_DEQUANT_F16_GEMM");
+            let old = std::env::var_os("NXRT_DEQUANT_F16_GEMM");
             // SAFETY: only serial, explicitly ignored device probes select this arm.
             unsafe {
-                std::env::set_var("ONNX_GENAI_DEQUANT_F16_GEMM", "0");
+                std::env::set_var("NXRT_DEQUANT_F16_GEMM", "0");
             }
             Self(old)
         }
@@ -12403,8 +12396,8 @@ mod tests {
             // SAFETY: restore before leaving the serial device probe, including unwind.
             unsafe {
                 match &self.0 {
-                    Some(value) => std::env::set_var("ONNX_GENAI_DEQUANT_F16_GEMM", value),
-                    None => std::env::remove_var("ONNX_GENAI_DEQUANT_F16_GEMM"),
+                    Some(value) => std::env::set_var("NXRT_DEQUANT_F16_GEMM", value),
+                    None => std::env::remove_var("NXRT_DEQUANT_F16_GEMM"),
                 }
             }
         }
@@ -13389,7 +13382,7 @@ mod tests {
         assert!(marlin_weight_inputs_are_constant(&constant_inputs, true));
     }
 
-    /// Guards the `ONNX_GENAI_INTERLEAVE_DEQUANT` / `ONNX_GENAI_GEMV_PIPELINE`
+    /// Guards the `NXRT_INTERLEAVE_DEQUANT` / `NXRT_GEMV_PIPELINE`
     /// levers, which the interleaved-dequant byte-identity test flips by writing
     /// the PROCESS environment.
     ///
@@ -13433,11 +13426,11 @@ mod tests {
             // SAFETY: still inside the exclusive section, so no other thread is
             // reading the environment concurrently.
             unsafe {
-                std::env::remove_var("ONNX_GENAI_INTERLEAVE_DEQUANT");
-                std::env::remove_var("ONNX_GENAI_GENERAL_SPLITK");
-                std::env::remove_var("ONNX_GENAI_GEMV_PIPELINE");
-                std::env::remove_var("ONNX_GENAI_GATEUP_VEC");
-                std::env::remove_var("ONNX_GENAI_GATEUP_OCC");
+                std::env::remove_var("NXRT_INTERLEAVE_DEQUANT");
+                std::env::remove_var("NXRT_GENERAL_SPLITK");
+                std::env::remove_var("NXRT_GEMV_PIPELINE");
+                std::env::remove_var("NXRT_GATEUP_VEC");
+                std::env::remove_var("NXRT_GATEUP_OCC");
             }
         }
     }
@@ -13758,11 +13751,11 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
             // SAFETY: serial ignored bench; flag toggling is race-free here.
             // Marlin M>1 is default-ON, so the tiled arm opts out explicitly.
             unsafe {
-                std::env::set_var("ONNX_GENAI_MARLIN_M_GT_1", "0");
+                std::env::set_var("NXRT_MARLIN_M_GT_1", "0");
             }
             let tiled = time_path(&kernel, m);
             unsafe {
-                std::env::set_var("ONNX_GENAI_MARLIN_M_GT_1", "1");
+                std::env::set_var("NXRT_MARLIN_M_GT_1", "1");
             }
             let marlin = time_path(&kernel, m);
             let marlin_used = m > 1;
@@ -13778,7 +13771,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
         }
         // SAFETY: clear the flag so it cannot leak into other tests.
         unsafe {
-            std::env::remove_var("ONNX_GENAI_MARLIN_M_GT_1");
+            std::env::remove_var("NXRT_MARLIN_M_GT_1");
         }
 
         // SAFETY: every pointer came from this runtime's alloc_raw, freed once.
@@ -13944,11 +13937,11 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
             // SAFETY: serial ignored GPU test; flag toggling is race-free here.
             unsafe {
                 if want_marlin {
-                    std::env::set_var("ONNX_GENAI_MARLIN_M_GT_1", "1");
+                    std::env::set_var("NXRT_MARLIN_M_GT_1", "1");
                 } else {
                     // Marlin M>1 is default-ON, so the tiled arm must opt out
                     // explicitly; unsetting the variable would select Marlin.
-                    std::env::set_var("ONNX_GENAI_MARLIN_M_GT_1", "0");
+                    std::env::set_var("NXRT_MARLIN_M_GT_1", "0");
                 }
             }
             let mut outputs = [TensorMut::new(
@@ -13972,7 +13965,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
         let marlin = run(true);
         // SAFETY: reset the flag so it cannot leak into other tests.
         unsafe {
-            std::env::remove_var("ONNX_GENAI_MARLIN_M_GT_1");
+            std::env::remove_var("NXRT_MARLIN_M_GT_1");
         }
 
         // SAFETY: every pointer came from this runtime's alloc_raw, freed once.
@@ -14028,8 +14021,8 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
                 // SAFETY: these ignored environment probes run serially.
                 unsafe {
                     for (name, original) in [
-                        ("ONNX_GENAI_MARLIN_SPLITK", &self.split_k),
-                        ("ONNX_GENAI_MARLIN_M_GT_1", &self.enabled),
+                        ("NXRT_MARLIN_SPLITK", &self.split_k),
+                        ("NXRT_MARLIN_M_GT_1", &self.enabled),
                     ] {
                         match original {
                             Some(value) => std::env::set_var(name, value),
@@ -14040,12 +14033,12 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
             }
         }
         let _settings = MarlinSettings {
-            split_k: std::env::var_os("ONNX_GENAI_MARLIN_SPLITK"),
-            enabled: std::env::var_os("ONNX_GENAI_MARLIN_M_GT_1"),
+            split_k: std::env::var_os("NXRT_MARLIN_SPLITK"),
+            enabled: std::env::var_os("NXRT_MARLIN_M_GT_1"),
         };
         // SAFETY: the ignored Marlin probes run with --test-threads=1.
         unsafe {
-            std::env::set_var("ONNX_GENAI_MARLIN_SPLITK", if split_k { "1" } else { "0" });
+            std::env::set_var("NXRT_MARLIN_SPLITK", if split_k { "1" } else { "0" });
         }
         let Ok(ep) = crate::CudaExecutionProvider::new_default() else {
             eprintln!("skipping Marlin gate/up parity: CUDA runtime unavailable");
@@ -14228,7 +14221,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
 
         // SAFETY: serial ignored probe; prepare the upper bound with Marlin enabled.
         unsafe {
-            std::env::set_var("ONNX_GENAI_MARLIN_M_GT_1", "1");
+            std::env::set_var("NXRT_MARLIN_M_GT_1", "1");
         }
         let metadata = inputs
             .iter()
@@ -14257,11 +14250,11 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
             // SAFETY: serial ignored GPU test; flag toggling is race-free here.
             unsafe {
                 if want_marlin {
-                    std::env::set_var("ONNX_GENAI_MARLIN_M_GT_1", "1");
+                    std::env::set_var("NXRT_MARLIN_M_GT_1", "1");
                 } else {
                     // Marlin M>1 is default-ON, so the tiled arm must opt out
                     // explicitly; unsetting the variable would select Marlin.
-                    std::env::set_var("ONNX_GENAI_MARLIN_M_GT_1", "0");
+                    std::env::set_var("NXRT_MARLIN_M_GT_1", "0");
                 }
             }
             let mut outputs = [TensorMut::new(
@@ -14716,7 +14709,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
         };
         // The default decode GEMV launch is a static grid that allocates
         // nothing, so it is capture-safe on the very first call. That only holds
-        // with the dispatch levers OFF: `ONNX_GENAI_INTERLEAVE_DEQUANT` routes
+        // with the dispatch levers OFF: `NXRT_INTERLEAVE_DEQUANT` routes
         // through `ensure_interleaved`, which allocates and interleaves the
         // packed weights on first sight and correctly reports that call
         // capture-unsafe. Hold the shared guard so the env-mutating interleave
@@ -14769,7 +14762,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
 
     /// Raw fp16 output of a symmetric (no zero-point, no bias) int4 decode GEMV
     /// at an explicit `block_size`, used by the interleaved-dequant byte-identity
-    /// test. `interleave` toggles `ONNX_GENAI_INTERLEAVE_DEQUANT`; the general
+    /// test. `interleave` toggles `NXRT_INTERLEAVE_DEQUANT`; the general
     /// split-K heuristic is pinned OFF so the non-interleaved reference always
     /// takes the wide-load multicol kernel that the interleaved path replaces.
     /// Returns `None` when no CUDA device / fp16 NVRTC headers are available.
@@ -14928,24 +14921,24 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
         let _guard = LeverEnvGuard::acquire();
         unsafe {
             match general_splitk {
-                Some(true) => std::env::set_var("ONNX_GENAI_GENERAL_SPLITK", "on"),
-                Some(false) => std::env::set_var("ONNX_GENAI_GENERAL_SPLITK", "off"),
-                None => std::env::remove_var("ONNX_GENAI_GENERAL_SPLITK"),
+                Some(true) => std::env::set_var("NXRT_GENERAL_SPLITK", "on"),
+                Some(false) => std::env::set_var("NXRT_GENERAL_SPLITK", "off"),
+                None => std::env::remove_var("NXRT_GENERAL_SPLITK"),
             }
             if interleave {
-                std::env::set_var("ONNX_GENAI_INTERLEAVE_DEQUANT", "1");
+                std::env::set_var("NXRT_INTERLEAVE_DEQUANT", "1");
             } else {
-                std::env::remove_var("ONNX_GENAI_INTERLEAVE_DEQUANT");
+                std::env::remove_var("NXRT_INTERLEAVE_DEQUANT");
             }
             match pipeline {
-                Some(true) => std::env::set_var("ONNX_GENAI_GEMV_PIPELINE", "1"),
-                Some(false) => std::env::set_var("ONNX_GENAI_GEMV_PIPELINE", "0"),
-                None => std::env::remove_var("ONNX_GENAI_GEMV_PIPELINE"),
+                Some(true) => std::env::set_var("NXRT_GEMV_PIPELINE", "1"),
+                Some(false) => std::env::set_var("NXRT_GEMV_PIPELINE", "0"),
+                None => std::env::remove_var("NXRT_GEMV_PIPELINE"),
             }
             match prefetch {
-                Some(true) => std::env::set_var("ONNX_GENAI_ZP_SPLITK_PREFETCH", "1"),
-                Some(false) => std::env::set_var("ONNX_GENAI_ZP_SPLITK_PREFETCH", "0"),
-                None => std::env::remove_var("ONNX_GENAI_ZP_SPLITK_PREFETCH"),
+                Some(true) => std::env::set_var("NXRT_ZP_SPLITK_PREFETCH", "1"),
+                Some(false) => std::env::set_var("NXRT_ZP_SPLITK_PREFETCH", "0"),
+                None => std::env::remove_var("NXRT_ZP_SPLITK_PREFETCH"),
             }
         }
         run_with_prepared_workspace(&kernel, &inputs, &mut outputs).unwrap();
@@ -14969,7 +14962,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
     }
 
     /// The opt-in TRT-LLM interleaved + biased int4 dequant
-    /// (`ONNX_GENAI_INTERLEAVE_DEQUANT`) must be BYTE-IDENTICAL to the fp32
+    /// (`NXRT_INTERLEAVE_DEQUANT`) must be BYTE-IDENTICAL to the fp32
     /// wide-load multicol decode GEMV it replaces, on symmetric weights. The
     /// converter yields `(code - 8)` in fp16 exactly as the reference path, the
     /// eight products accumulate in the same ascending element order, and the
@@ -15032,7 +15025,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
     }
 
     /// The opt-in interleaved+biased lever must also be BYTE-IDENTICAL on the
-    /// grid-starved split-K WIDE path (`ONNX_GENAI_GENERAL_SPLITK=on`), which
+    /// grid-starved split-K WIDE path (`NXRT_GENERAL_SPLITK=on`), which
     /// serves glm's narrow-N qkv/down projections. The offline nibble-interleave
     /// leaves each lane's fp32 partial bit-identical to the non-interleaved
     /// split-K wide kernel, and the K_SPLIT shared-memory reduction order is
@@ -15191,7 +15184,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
     /// The prefetch-pipelined single-warp block-32 scales-fp16 int4 decode GEMV
     /// (`matmul_nbits_gemv_f16_scales_f16_pipe`, default-on, `use_scales_f16_pipeline`)
     /// must be BYTE-IDENTICAL to the original single-load entry it replaces
-    /// (`ONNX_GENAI_GEMV_PIPELINE=0`). The pipe variant only keeps extra weight
+    /// (`NXRT_GEMV_PIPELINE=0`). The pipe variant only keeps extra weight
     /// loads in flight per lane (memory-level parallelism to hide the Long
     /// Scoreboard stall); it preserves the EXACT lane→nibble mapping, the same
     /// `accumulate_int4x8_f16_zp` calls with the same fp16 arguments in the same
@@ -15251,7 +15244,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
     }
 
     /// The prefetch-pipelined block-32 scales-fp16 split-K int4 GEMV
-    /// (`ONNX_GENAI_ZP_SPLITK_PREFETCH`, default-on) keeps several weight-word
+    /// (`NXRT_ZP_SPLITK_PREFETCH`, default-on) keeps several weight-word
     /// loads in flight per lane to hide the Long-Scoreboard weight-load latency,
     /// but keeps the EXACT lane->nibble mapping, per-split accumulation order and
     /// K_SPLIT shared-memory reduction of the plain split-K kernel — so every
@@ -15309,7 +15302,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
     }
 
     /// GEMM. Drives the real `MatMulNBitsKernel::run` dispatch with
-    /// `ONNX_GENAI_MARLIN_M_GT_1=1` so the `m > 1` seam routes to Marlin,
+    /// `NXRT_MARLIN_M_GT_1=1` so the `m > 1` seam routes to Marlin,
     /// exercising eligibility gating, the device repack + kernel-owned cache, and
     /// the launch. Validates the output against an f64 dequant→GEMM oracle
     /// (asymmetric zero points) within the relayout tolerance, and asserts the
@@ -15505,7 +15498,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
         // SAFETY: this ignored GPU test runs serially; no other thread reads the
         // flag concurrently.
         unsafe {
-            std::env::set_var("ONNX_GENAI_MARLIN_M_GT_1", "1");
+            std::env::set_var("NXRT_MARLIN_M_GT_1", "1");
         }
 
         let run_once = |capture_expectation: &str| -> Vec<f16> {
@@ -15551,7 +15544,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
 
         // SAFETY: reset the process-global flag so it cannot leak into other tests.
         unsafe {
-            std::env::remove_var("ONNX_GENAI_MARLIN_M_GT_1");
+            std::env::remove_var("NXRT_MARLIN_M_GT_1");
         }
 
         // SAFETY: each pointer came from this runtime's `alloc_raw`, freed once.
@@ -15766,14 +15759,8 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
             // SAFETY: this ignored GPU test runs serially; no other thread reads
             // these flags concurrently.
             unsafe {
-                std::env::set_var(
-                    "ONNX_GENAI_DEQUANT_F16_GEMM",
-                    if dequant_f16 { "1" } else { "0" },
-                );
-                std::env::set_var(
-                    "ONNX_GENAI_MARLIN_M_GT_1",
-                    if dequant_f16 { "0" } else { "1" },
-                );
+                std::env::set_var("NXRT_DEQUANT_F16_GEMM", if dequant_f16 { "1" } else { "0" });
+                std::env::set_var("NXRT_MARLIN_M_GT_1", if dequant_f16 { "0" } else { "1" });
             }
             let mut outputs = [TensorMut::new(
                 device_ptr_mut(output_dev),
@@ -15807,8 +15794,8 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
 
         // SAFETY: reset the process-global flags so they cannot leak.
         unsafe {
-            std::env::remove_var("ONNX_GENAI_DEQUANT_F16_GEMM");
-            std::env::remove_var("ONNX_GENAI_MARLIN_M_GT_1");
+            std::env::remove_var("NXRT_DEQUANT_F16_GEMM");
+            std::env::remove_var("NXRT_MARLIN_M_GT_1");
         }
         // SAFETY: each pointer came from this runtime's `alloc_raw`, freed once.
         unsafe {
@@ -17081,7 +17068,7 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
         // The opt-out flag is default-on (enabled) when unset.
         // (Env-driven; asserted here only for the unset default to avoid racing
         // other tests that may set process-wide env.)
-        if std::env::var_os("ONNX_GENAI_CUDA_DISABLE_INT8_SYMMETRIC_SPLITK").is_none() {
+        if std::env::var_os("NXRT_CUDA_DISABLE_INT8_SYMMETRIC_SPLITK").is_none() {
             assert!(int8_symmetric_splitk_enabled());
         }
     }
@@ -17125,15 +17112,15 @@ extern "C" __global__ void matmul_nbits_gemv_f16_scales_f16_down_staged_referenc
         // SAFETY: serial logic test (--test-threads=1); the flag is cleared below
         // so it cannot leak into other tests.
         unsafe {
-            std::env::set_var("ONNX_GENAI_GEMV_SPLITK_SMALLN_SINGLECOL", "1");
+            std::env::set_var("NXRT_GEMV_SPLITK_SMALLN_SINGLECOL", "1");
         }
         assert!(splitk_smalln_prefers_single_column(4096, 132));
         unsafe {
-            std::env::set_var("ONNX_GENAI_GEMV_SPLITK_SMALLN_SINGLECOL", "0");
+            std::env::set_var("NXRT_GEMV_SPLITK_SMALLN_SINGLECOL", "0");
         }
         assert!(!splitk_smalln_prefers_single_column(256, 132));
         unsafe {
-            std::env::remove_var("ONNX_GENAI_GEMV_SPLITK_SMALLN_SINGLECOL");
+            std::env::remove_var("NXRT_GEMV_SPLITK_SMALLN_SINGLECOL");
         }
     }
 
@@ -19742,7 +19729,7 @@ extern "C" __global__ void ref_silu_mul_f16(
     /// Restricted to M==1 on purpose. With the plain path no longer looped, the
     /// plain M>1 fused gate/up runs through the direct Marlin int4 tensor-core
     /// GEMM (`marlin_m_gt_1_enabled()`, default **ON**; split-K
-    /// `ONNX_GENAI_MARLIN_SPLITK` is a separate, default-OFF, deterministic
+    /// `NXRT_MARLIN_SPLITK` is a separate, default-OFF, deterministic
     /// path and does not engage here). That direct kernel accumulates in a
     /// different order than the tiled two-op reference and is documented
     /// *non-byte-identical* to it (its parity tests assert a `2e-2 * max_out`
@@ -19751,7 +19738,7 @@ extern "C" __global__ void ref_silu_mul_f16(
     /// node's decode-vs-two-op bound. It is also why `main` does not actually
     /// hold "M>1 is bit-exact to the two-op reference" under the default config:
     /// `fp16_gate_up_swiglu_is_bit_exact_to_two_op_path` reds at M=5 with Marlin
-    /// default-on and only passes under `ONNX_GENAI_MARLIN_M_GT_1=0` (tiled).
+    /// default-on and only passes under `NXRT_MARLIN_M_GT_1=0` (tiled).
     #[test]
     fn fp16_gate_up_swiglu_two_op_ulp_bound_sweep() {
         let Some((_provider, runtime)) = runtime() else {
@@ -20837,7 +20824,7 @@ extern "C" __global__ void ref_silu_mul_f16(
     }
 
     /// The fused-symmetric gate/up SwiGLU decode entries (`..gate_up*_vec`,
-    /// opt-in via `ONNX_GENAI_GATEUP_VEC=1`) must be RAW-16-BIT IDENTICAL to the
+    /// opt-in via `NXRT_GATEUP_VEC=1`) must be RAW-16-BIT IDENTICAL to the
     /// default symmetric entries. The `_vec` entries only fold the `- 8`
     /// symmetric zero point into the dequant bias constants (see
     /// `int4x8_to_half2x4_sym8`); every `q[i]` value is unchanged, so the fp16
@@ -20847,7 +20834,7 @@ extern "C" __global__ void ref_silu_mul_f16(
     /// would start here. Covers plain + RMS-norm-fused, decomposed +
     /// non-decomposed SiLU, fp16 AND fp32 gamma, the real Qwen2.5-14b gate/up
     /// dims (K=5120, N=13824), and M in {1,4,6,8}. Also asserts the
-    /// occupancy-raised `_vec_occ` path (`ONNX_GENAI_GATEUP_OCC`,
+    /// occupancy-raised `_vec_occ` path (`NXRT_GATEUP_OCC`,
     /// `__launch_bounds__(256, 8)`) is bit-identical to the scalar reference for
     /// the symmetric RMS-norm-fused kernels it applies to (it is a no-op for the
     /// non-RMS launch) — `__launch_bounds__` only constrains register
@@ -21043,11 +21030,11 @@ extern "C" __global__ void ref_silu_mul_f16(
                             // SAFETY: confined to the exclusive section.
                             unsafe {
                                 std::env::set_var(
-                                    "ONNX_GENAI_GATEUP_VEC",
+                                    "NXRT_GATEUP_VEC",
                                     if vec_on { "1" } else { "0" },
                                 );
                                 std::env::set_var(
-                                    "ONNX_GENAI_GATEUP_OCC",
+                                    "NXRT_GATEUP_OCC",
                                     if occ_on { "1" } else { "0" },
                                 );
                             }
@@ -21083,8 +21070,8 @@ extern "C" __global__ void ref_silu_mul_f16(
                             }
                             runtime.synchronize().unwrap();
                             unsafe {
-                                std::env::remove_var("ONNX_GENAI_GATEUP_VEC");
-                                std::env::remove_var("ONNX_GENAI_GATEUP_OCC");
+                                std::env::remove_var("NXRT_GATEUP_VEC");
+                                std::env::remove_var("NXRT_GATEUP_OCC");
                             }
                             drop(_guard);
 
@@ -21102,7 +21089,7 @@ extern "C" __global__ void ref_silu_mul_f16(
                         // Occupancy-raised `_vec_occ` path. The `_vec_occ` entries
                         // exist ONLY for the two symmetric RMS-norm-fused kernels,
                         // so this actually exercises `_vec_occ` when rmsnorm==true;
-                        // for the non-rmsnorm launch `ONNX_GENAI_GATEUP_OCC` is a
+                        // for the non-rmsnorm launch `NXRT_GATEUP_OCC` is a
                         // no-op and this simply re-checks the `_vec` path. Either
                         // way the result must stay bit-identical to the reference.
                         let occ = run_once(true, true);

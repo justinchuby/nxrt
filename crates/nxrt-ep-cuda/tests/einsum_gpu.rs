@@ -3985,16 +3985,15 @@ fn physical_gpu() -> String {
         !visible.is_empty() && !visible.contains(','),
         "benchmark requires exactly one CUDA_VISIBLE_DEVICES selector, got `{visible}`"
     );
-    let physical =
-        std::env::var("ONNX_GENAI_CUDA_PHYSICAL_DEVICE").unwrap_or_else(|_| visible.clone());
+    let physical = std::env::var("NXRT_CUDA_PHYSICAL_DEVICE").unwrap_or_else(|_| visible.clone());
     assert_eq!(
         physical, visible,
-        "ONNX_GENAI_CUDA_PHYSICAL_DEVICE must identify the one CUDA_VISIBLE_DEVICES device"
+        "NXRT_CUDA_PHYSICAL_DEVICE must identify the one CUDA_VISIBLE_DEVICES device"
     );
     assert_eq!(
-        std::env::var("ONNX_GENAI_CUDA_DEVICE").as_deref(),
+        std::env::var("NXRT_CUDA_DEVICE").as_deref(),
         Ok("0"),
-        "logical CUDA mapping must be pinned with ONNX_GENAI_CUDA_DEVICE=0"
+        "logical CUDA mapping must be pinned with NXRT_CUDA_DEVICE=0"
     );
     physical
 }

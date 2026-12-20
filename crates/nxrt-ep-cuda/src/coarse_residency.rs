@@ -19,7 +19,7 @@
 //! # Feature gate
 //!
 //! Off by default. Enable by setting
-//! [`COARSE_RESIDENCY_ENABLE_ENV`] (`ONNX_GENAI_WEIGHT_OFFLOAD_COARSE_RESIDENCY_ENABLE`)
+//! [`COARSE_RESIDENCY_ENABLE_ENV`] (`NXRT_WEIGHT_OFFLOAD_COARSE_RESIDENCY_ENABLE`)
 //! to `1`, `true`, or `on`. When off, this function returns immediately with
 //! `fallback_reason = Some("feature gate disabled")` and touches no state.
 //!
@@ -104,7 +104,7 @@ use crate::runtime::CudaRuntime;
 ///
 /// Named `..._ENABLE` (not `..._PROFILE`): this is a hard on/off gate for
 /// whether the plan is *applied at all*, not a diagnostics/profiling toggle.
-pub const COARSE_RESIDENCY_ENABLE_ENV: &str = "ONNX_GENAI_WEIGHT_OFFLOAD_COARSE_RESIDENCY_ENABLE";
+pub const COARSE_RESIDENCY_ENABLE_ENV: &str = "NXRT_WEIGHT_OFFLOAD_COARSE_RESIDENCY_ENABLE";
 
 /// Deterministic test-only rendezvous immediately before the rollback
 /// safe-point recheck. The worker announces that a real forward member

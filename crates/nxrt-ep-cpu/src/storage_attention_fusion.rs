@@ -5,7 +5,7 @@ use nxrt_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext, Resu
 use nxrt_ir::pattern::MatchSession;
 use nxrt_ir::storage_attention::{KvComputePrecision, Recognition, recognize};
 
-const COMPUTE_ENV: &str = "ONNX_GENAI_ATTENTION_KV_COMPUTE_DTYPE";
+const COMPUTE_ENV: &str = "NXRT_ATTENTION_KV_COMPUTE_DTYPE";
 
 pub struct StorageAttentionFusion {
     precision: std::result::Result<KvComputePrecision, String>,

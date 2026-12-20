@@ -817,9 +817,8 @@ mod tests {
             rayon::current_num_threads() > 1,
             "set RAYON_NUM_THREADS=2 before running this exact test"
         );
-        let spmd = crate::decode_spmd::pools().expect(
-            "set ONNX_GENAI_CPU_DECODE_THREADS=2 and ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL=1",
-        );
+        let spmd = crate::decode_spmd::pools()
+            .expect("set NXRT_CPU_DECODE_THREADS=2 and NXRT_CPU_DECODE_PERSISTENT_POOL=1");
         struct StopPools;
         impl Drop for StopPools {
             fn drop(&mut self) {

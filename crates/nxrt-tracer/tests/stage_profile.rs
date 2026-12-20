@@ -11,13 +11,13 @@ fn stage_profile_modes() {
             command
                 .args(["--exact", "stage_profile_modes"])
                 .env(MODE, mode)
-                .env_remove("ONNX_GENAI_PROFILE")
-                .env_remove("ONNX_GENAI_TRACE");
+                .env_remove("NXRT_PROFILE")
+                .env_remove("NXRT_TRACE");
             if matches!(mode, "aggregate" | "both") {
-                command.env("ONNX_GENAI_PROFILE", "1");
+                command.env("NXRT_PROFILE", "1");
             }
             if matches!(mode, "timeline" | "both") {
-                command.env("ONNX_GENAI_TRACE", "startup.json");
+                command.env("NXRT_TRACE", "startup.json");
             }
             let output = command.output().unwrap();
             assert!(

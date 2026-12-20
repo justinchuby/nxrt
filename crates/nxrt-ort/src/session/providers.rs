@@ -154,9 +154,9 @@ pub(super) fn append_execution_provider(
             )
         }
         AppendStrategy::UnsupportedName { name } => Err(OrtError::InvalidArgument(format!(
-            "Unrecognized ONNX_GENAI_EP value '{name}'. Known values are: {}. \
+            "Unrecognized NXRT_EP value '{name}'. Known values are: {}. \
              To use an EP outside this table, configure it as an explicit plugin \
-             with ONNX_GENAI_EP=plugin:<library>|name=<registration>|device=<CPU|GPU|NPU>|opt.<key>=<value>.",
+             with NXRT_EP=plugin:<library>|name=<registration>|device=<CPU|GPU|NPU>|opt.<key>=<value>.",
             ep_compat::known_execution_provider_values()
         ))),
         AppendStrategy::InvalidConfiguration { message } => {
@@ -253,8 +253,8 @@ fn append_named_execution_provider(
         Err(err) => Err(OrtError::SessionCreation(format!(
             "failed to initialize requested ONNX Runtime execution provider {provider_name} \
              ({api_name}): {err}. Available providers: {available:?}. \
-             To intentionally run on CPU, request it explicitly with ONNX_GENAI_EP=cpu; \
-             to opt into a visible CPU retry for this request, set ONNX_GENAI_EP_FALLBACK=1"
+             To intentionally run on CPU, request it explicitly with NXRT_EP=cpu; \
+             to opt into a visible CPU retry for this request, set NXRT_EP_FALLBACK=1"
         ))),
     }
 }
@@ -268,8 +268,8 @@ fn named_provider_unavailable_error(
         "ONNX Runtime execution provider {provider_name} ({api_name}) was requested, \
          but the linked ONNX Runtime build does not report it. Available providers: {available:?}. \
          Install or load an ONNX Runtime build that includes {provider_name}; \
-         to intentionally run on CPU, request it explicitly with ONNX_GENAI_EP=cpu; \
-         to opt into a visible CPU retry for this request, set ONNX_GENAI_EP_FALLBACK=1"
+         to intentionally run on CPU, request it explicitly with NXRT_EP=cpu; \
+         to opt into a visible CPU retry for this request, set NXRT_EP_FALLBACK=1"
     ))
 }
 

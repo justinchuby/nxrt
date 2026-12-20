@@ -3138,7 +3138,12 @@ impl ExecutionProvider for DriftProvider {
             }
             return Ok(Box::new(compile_matmul(&self.backend, shapes)?));
         };
-        if shapes.iter().flatten().any(|&extent| extent == 0) {
+        // Empty dimensions can denote a scalar or an unresolved rank in
+        // a dynamic partition. Bind the actual broadcast shape at execution.
+        if shapes
+            .iter()
+            .any(|shape| shape.is_empty() || shape.contains(&0))
+        {
             return Ok(elementwise::prepare(
                 Arc::clone(&self.backend),
                 node.op_type.clone(),

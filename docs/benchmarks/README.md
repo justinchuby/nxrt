@@ -167,7 +167,7 @@ Before benchmarking, start the Q4 ONNX model with WebGPU:
 
 ```bash
 cd /Users/justinc/Documents/GitHub/nxrt
-ONNX_GENAI_EP=webgpu cargo run --release -p nxrt-server -- \
+NXRT_EP=webgpu cargo run --release -p nxrt-server -- \
   --model models/qwen2.5-0.5b-q4-onnx \
   --model-id qwen2.5-0.5b-q4-webgpu \
   --addr 127.0.0.1:8080
@@ -194,7 +194,7 @@ fp16 graph with boundary casts while leaving all weights and internal matmuls
 fp16; the exact Python command is recorded in the dated report. Start it with:
 
 ```bash
-ONNX_GENAI_EP=webgpu cargo run --release -p nxrt-server -- \
+NXRT_EP=webgpu cargo run --release -p nxrt-server -- \
   --model models/qwen2.5-0.5b-f16-webgpu \
   --model-id qwen2.5-0.5b-f16-webgpu \
   --addr 127.0.0.1:8080

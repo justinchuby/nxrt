@@ -4,11 +4,11 @@
 //! Runtime — doing greedy autoregressive decode with a growing KV cache.
 //!
 //! This validates real op coverage on hardware and measures steady-state decode
-//! throughput. With `ONNX_GENAI_REQUIRE_CUDA=1` any unclaimed op aborts session
+//! throughput. With `NXRT_REQUIRE_CUDA=1` any unclaimed op aborts session
 //! build, naming the offending nodes.
 //!
 //! Usage:
-//!   CUDA_VISIBLE_DEVICES=0 ONNX_GENAI_CUDA_DEVICE=0 \
+//!   CUDA_VISIBLE_DEVICES=0 NXRT_CUDA_DEVICE=0 \
 //!     cargo run --release -p nxrt-bench --features cuda,bench-native \
 //!     --bin muse_decode -- --model <native-metadata-model-dir> \
 //!     --tokens 128 --warmups 2 --runs 3 --decode-skip 8 --prompt "..."

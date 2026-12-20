@@ -3,7 +3,7 @@
 //! Prefill runs the `com.microsoft::MatMulNBits` op at M = prompt length (M>1),
 //! so a prompt of several tokens exercises the Marlin path while decode stays on
 //! the M=1 GEMV. This locks that enabling the Marlin M>1 GEMM
-//! (`ONNX_GENAI_MARLIN_M_GT_1=1`) does not change the greedy token stream versus
+//! (`NXRT_MARLIN_M_GT_1=1`) does not change the greedy token stream versus
 //! the portable tiled GEMM on real int4 models with asymmetric zero points
 //! (glm-4-9b, qwen2.5-14b).
 //!
@@ -170,22 +170,22 @@ fn classify_parity<P: AsRef<[u32]>>(tiled: &[u32], marlin: &[u32], probes: &[P])
 fn assert_marlin_matches_tiled(dir: &Path, label: &str) -> anyhow::Result<()> {
     // SAFETY: ignored e2e test runs serially; no concurrent readers of the flag.
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cuda");
+        std::env::set_var("NXRT_EP", "cuda");
         // Marlin M>1 is default-ON, so the tiled reference arm opts out
         // explicitly; unsetting the variable would select Marlin for both arms.
-        std::env::set_var("ONNX_GENAI_MARLIN_M_GT_1", "0");
+        std::env::set_var("NXRT_MARLIN_M_GT_1", "0");
     }
     let tiled = generate(dir)?;
 
     // SAFETY: see above.
     unsafe {
-        std::env::set_var("ONNX_GENAI_MARLIN_M_GT_1", "1");
+        std::env::set_var("NXRT_MARLIN_M_GT_1", "1");
     }
     let marlin = generate(dir);
 
     // SAFETY: clear the flag regardless of the result so it cannot leak.
     unsafe {
-        std::env::remove_var("ONNX_GENAI_MARLIN_M_GT_1");
+        std::env::remove_var("NXRT_MARLIN_M_GT_1");
     }
     let marlin = marlin?;
 
@@ -207,14 +207,14 @@ fn assert_marlin_matches_tiled(dir: &Path, label: &str) -> anyhow::Result<()> {
         // path for the duration of the loop.
         // SAFETY: ignored e2e test runs serially; no concurrent readers.
         unsafe {
-            std::env::set_var("ONNX_GENAI_MARLIN_M_GT_1", "0");
+            std::env::set_var("NXRT_MARLIN_M_GT_1", "0");
         }
         let collected = (0..TIE_PROBE_RUNS)
             .map(|_| generate(dir).map(|run| run.token_ids))
             .collect::<anyhow::Result<Vec<_>>>();
         // SAFETY: clear regardless of the result so it cannot leak.
         unsafe {
-            std::env::remove_var("ONNX_GENAI_MARLIN_M_GT_1");
+            std::env::remove_var("NXRT_MARLIN_M_GT_1");
         }
         probes = collected?;
     }
@@ -327,7 +327,7 @@ fn classify_parity_near_tie_when_prefix_never_reproduced() {
 }
 
 /// The M>1 tiled-fallback kernel variants. Every one of these fires only inside
-/// the `if m > 1` dispatch arms, so seeing any of them under `ONNX_GENAI_MARLIN_M_GT_1=1`
+/// the `if m > 1` dispatch arms, so seeing any of them under `NXRT_MARLIN_M_GT_1=1`
 /// means a MatMulNBits node still escaped the Marlin path at M>1 — which would keep
 /// that node declaring `KernelCaptureUnsupported` and keep the captured forward segmented.
 const TILED_M_GT_1_VARIANTS: &[&str] = &[
@@ -355,8 +355,8 @@ fn audit_marlin_coverage(dir: &Path, label: &str) -> anyhow::Result<()> {
 
     // SAFETY: ignored e2e test runs serially; no concurrent readers of the flag.
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cuda");
-        std::env::set_var("ONNX_GENAI_MARLIN_M_GT_1", "1");
+        std::env::set_var("NXRT_EP", "cuda");
+        std::env::set_var("NXRT_MARLIN_M_GT_1", "1");
     }
 
     nxrt_engine::runtime_trace::reset();
@@ -369,7 +369,7 @@ fn audit_marlin_coverage(dir: &Path, label: &str) -> anyhow::Result<()> {
 
     // SAFETY: clear the flag regardless of the result so it cannot leak.
     unsafe {
-        std::env::remove_var("ONNX_GENAI_MARLIN_M_GT_1");
+        std::env::remove_var("NXRT_MARLIN_M_GT_1");
     }
     result?;
 

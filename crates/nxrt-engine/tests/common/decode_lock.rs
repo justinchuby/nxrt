@@ -114,7 +114,7 @@ pub fn assert_native_matches_golden(
 }
 
 /// Like [`assert_native_matches_golden`], but pins CUDA-graph capture OFF
-/// (`ONNX_GENAI_CUDA_GRAPH=0`) so the golden is captured/checked on the eager
+/// (`NXRT_CUDA_GRAPH=0`) so the golden is captured/checked on the eager
 /// native CUDA decode path. Used by exports whose graph shape cannot yet be
 /// capture-planned (e.g. the composed Gemma-3n text export, whose merged
 /// present-KV sequence axis is an opaque symbol the prefill workspace planner
@@ -132,7 +132,7 @@ pub fn assert_native_matches_golden_eager(
         return Ok(());
     };
     unsafe {
-        std::env::set_var("ONNX_GENAI_CUDA_GRAPH", "0");
+        std::env::set_var("NXRT_CUDA_GRAPH", "0");
     }
     let native = generate(
         &model_dir,
@@ -159,7 +159,7 @@ pub fn assert_native_long_context_eager_and_capture_match_prefix(
         return Ok(());
     };
     unsafe {
-        std::env::set_var("ONNX_GENAI_CUDA_GRAPH", "0");
+        std::env::set_var("NXRT_CUDA_GRAPH", "0");
     }
     let eager = generate(
         &model_dir,
@@ -180,7 +180,7 @@ pub fn assert_native_long_context_eager_and_capture_match_prefix(
     );
 
     unsafe {
-        std::env::set_var("ONNX_GENAI_CUDA_GRAPH", "1");
+        std::env::set_var("NXRT_CUDA_GRAPH", "1");
     }
     let captured = generate(
         &model_dir,
@@ -259,7 +259,7 @@ fn cuda_model_dir(model_dir_env: &str) -> Option<PathBuf> {
         return None;
     }
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cuda");
+        std::env::set_var("NXRT_EP", "cuda");
     }
     Some(model_dir)
 }

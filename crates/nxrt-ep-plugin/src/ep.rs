@@ -2004,25 +2004,13 @@ fn node_inputs_all_routable(view: &nxrt_ir::GraphView<'_>, node: NodeIndex) -> b
         .all(|&input| view.producer(input).is_some() || view.value(input).is_graph_input())
 }
 
-/// Environment variables that opt a GPU EP into partial (interspersed CPU/GPU)
-/// claiming. Off by default because such partitions currently hang (#982).
-///
-/// The second name is the one proposed in the review thread; both are accepted
-/// so either spelling enables the path.
-const PARTIAL_GPU_CLAIM_ENV: [&str; 2] = [
-    "ONNX_GENAI_PLUGIN_PARTIAL_GPU_CLAIM",
-    "ONNX_GENAI_PLUGIN_CLAIM_MS_DOMAIN",
-];
-
-/// Whether partial (interspersed CPU/GPU) claiming is enabled for GPU EPs.
-///
-/// Off by default (see the partial-GPU-claim gate in
-/// [`ep_get_capability_inner`]). Enabled when either environment variable in
-/// [`PARTIAL_GPU_CLAIM_ENV`] is set to a truthy value.
+/// Keep interspersed CPU/GPU partitions opt-in while they can hang (#982).
 fn partial_gpu_claim_enabled() -> bool {
-    PARTIAL_GPU_CLAIM_ENV
-        .iter()
-        .any(|k| parse_bool_flag(std::env::var(k).ok().as_deref()))
+    parse_bool_flag(
+        std::env::var("NXRT_PLUGIN_PARTIAL_GPU_CLAIM")
+            .ok()
+            .as_deref(),
+    )
 }
 
 /// Parse a boolean environment flag: truthy for `1`, `true`, `yes`, or `on`
@@ -4401,7 +4389,7 @@ mod tests {
 
     /// Partial-GPU-claim gate: the flag is OFF unless explicitly set to a truthy
     /// value, so a GPU EP does not form an interspersed CPU/GPU partition (which
-    /// currently hangs, #982) by default. Both accepted env names enable it.
+    /// currently hangs, #982) by default.
     #[test]
     fn partial_gpu_claim_flag_parsing() {
         // Off for unset / empty / explicit falsy / unrecognized values.
@@ -4418,8 +4406,5 @@ mod tests {
         assert!(super::parse_bool_flag(Some("true")));
         assert!(super::parse_bool_flag(Some("  On ")));
         assert!(super::parse_bool_flag(Some("YES")));
-        // Both env names are wired into the gate.
-        assert_eq!(super::PARTIAL_GPU_CLAIM_ENV.len(), 2);
-        assert!(super::PARTIAL_GPU_CLAIM_ENV.contains(&"ONNX_GENAI_PLUGIN_CLAIM_MS_DOMAIN"));
     }
 }

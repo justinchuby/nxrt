@@ -78,8 +78,8 @@ pub(crate) fn api() -> Result<&'static nxrt_ort_sys::OrtApi> {
                 "ONNX Runtime API version mismatch: loaded {loaded_path} ({reason}), \
                  ORT version {loaded_version}, API {loaded_api}; nxrt was built \
                  against API {} (ORT {ort_version}).\n\
-                 Fix: set ONNX_GENAI_ORT_LIB to the full path of the ORT {ort_version} library \
-                 (for example a conda env's onnxruntime.dll), set ONNX_GENAI_ORT_LIB_DIR \
+                 Fix: set NXRT_ORT_LIB to the full path of the ORT {ort_version} library \
+                 (for example a conda env's onnxruntime.dll), set NXRT_ORT_LIB_DIR \
                  to its containing directory, activate that conda env and put its library \
                  directory first on PATH/LD_LIBRARY_PATH/DYLD_LIBRARY_PATH, or explicitly \
                  install an ORT {ort_version} runtime.",

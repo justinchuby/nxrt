@@ -113,7 +113,7 @@ pub struct EngineArgs {
     pub gguf_source_config: Vec<(String, std::path::PathBuf)>,
     /// Attention KV storage in bare GGUF graphs. Defaults to f16.
     /// --kv-cache-dtype independently controls the paged mirror.
-    #[arg(long, value_name = "f32|f16|bf16|fp8", env = "ONNX_GENAI_GGUF_KV_STORAGE", value_parser = parse_gguf_kv_storage)]
+    #[arg(long, value_name = "f32|f16|bf16|fp8", env = "NXRT_GGUF_KV_STORAGE", value_parser = parse_gguf_kv_storage)]
     pub gguf_kv_storage: Option<ImportedKvStorage>,
     /// Original GGUF multimodal companion for the selected decoder.
     /// The Engine validates its complete graph and source contract at load time.
@@ -161,30 +161,22 @@ pub struct EngineArgs {
 
     /// Path to the matching standalone Native MTP sidecar GGUF (Qwen4Exp or NemoChonk).
     /// loaded into the zero-reload hot-switchable proposer pool.
-    #[arg(long = "mtp-model", env = "ONNX_GENAI_MTP_MODEL", value_name = "FILE")]
+    #[arg(long = "mtp-model", env = "NXRT_MTP_MODEL", value_name = "FILE")]
     pub mtp_model: Option<std::path::PathBuf>,
     /// Path to a DFlash2 sidecar GGUF (e.g. `dflash-Qwen4-35B-A3B-Q8_0.gguf`)
     /// loaded into the zero-reload hot-switchable proposer pool.
-    #[arg(
-        long = "dflash-model",
-        env = "ONNX_GENAI_DFLASH_MODEL",
-        value_name = "FILE"
-    )]
+    #[arg(long = "dflash-model", env = "NXRT_DFLASH_MODEL", value_name = "FILE")]
     pub dflash_model: Option<std::path::PathBuf>,
     /// Path to an EAGLE-3 sidecar GGUF loaded into the proposer pool.
-    #[arg(
-        long = "eagle3-model",
-        env = "ONNX_GENAI_EAGLE3_MODEL",
-        value_name = "FILE"
-    )]
+    #[arg(long = "eagle3-model", env = "NXRT_EAGLE3_MODEL", value_name = "FILE")]
     pub eagle3_model: Option<std::path::PathBuf>,
     /// Maximum draft tokens proposed per verification step for MTP/DFlash2/DMTP/EAGLE-3.
-    #[arg(long = "spec-draft-max", env = "ONNX_GENAI_SPEC_DRAFT_MAX", value_parser = clap::value_parser!(u16).range(1..=11))]
+    #[arg(long = "spec-draft-max", env = "NXRT_SPEC_DRAFT_MAX", value_parser = clap::value_parser!(u16).range(1..=11))]
     pub spec_draft_max: Option<u16>,
     /// Expose virtual `<model>@plain`, `<model>@ngram`, `<model>@mtp`, etc.
     /// aliases in `/v1/models` backed by the single loaded Engine for one-click
     /// hot-switching in Open WebUI and other OpenAI clients.
-    #[arg(long = "speculative-aliases", env = "ONNX_GENAI_SPECULATIVE_ALIASES")]
+    #[arg(long = "speculative-aliases", env = "NXRT_SPECULATIVE_ALIASES")]
     pub speculative_aliases: bool,
 
     /// Memory ceiling the engine may use for weights and KV cache: a byte count
@@ -194,17 +186,17 @@ pub struct EngineArgs {
     /// probe is still provisional, so this is how you tell it what is really
     /// available. Raising it enlarges the KV cache, and therefore the context
     /// that fits.
-    #[arg(long, value_name = "LIMIT", env = "ONNX_GENAI_VRAM_LIMIT", value_parser = parse_limit)]
+    #[arg(long, value_name = "LIMIT", env = "NXRT_VRAM_LIMIT", value_parser = parse_limit)]
     pub vram_limit: Option<ResourceLimit>,
 
     /// Host RAM ceiling: a byte count (`48GiB`), a fraction (`0.85`), or `auto`
     /// (the default: detected host/cgroup RAM minus `--os-memory-reserve`).
-    #[arg(long, value_name = "LIMIT", env = "ONNX_GENAI_HOST_RAM_LIMIT", value_parser = parse_limit)]
+    #[arg(long, value_name = "LIMIT", env = "NXRT_HOST_RAM_LIMIT", value_parser = parse_limit)]
     pub host_ram_limit: Option<ResourceLimit>,
 
     /// Explicit OS safety memory reserve in bytes (e.g. `4GiB`, `8GB`, or `0`)
     /// subtracted from detected host/cgroup RAM when `--host-ram-limit` or
-    /// `--max-loaded-memory` is `auto`. Falls back to `ONNX_GENAI_OS_MEMORY_RESERVE`
+    /// `--max-loaded-memory` is `auto`. Falls back to `NXRT_OS_MEMORY_RESERVE`
     /// when omitted; if neither is set, uses a platform-adaptive default
     /// (4–16 GiB on macOS unified memory, 512 MiB–4 GiB on headless Linux,
     /// 2–8 GiB on Linux desktop, 3–12 GiB on Windows desktop).
@@ -213,24 +205,24 @@ pub struct EngineArgs {
 
     /// nxrt Disk capacity for offload. Disabled unless explicitly authorized;
     /// bare GGUF graph construction is in memory and needs no Disk allowance.
-    #[arg(long, value_name = "LIMIT", env = "ONNX_GENAI_DISK_SPILL_LIMIT", value_parser = parse_limit)]
+    #[arg(long, value_name = "LIMIT", env = "NXRT_DISK_SPILL_LIMIT", value_parser = parse_limit)]
     pub disk_spill_limit: Option<ResourceLimit>,
 
     /// Directory for two-tier RAM+SSD SHA-256 block-chained prefix & recurrent
     /// sidecar KV caching (persists warm prefixes across requests and restarts).
-    #[arg(long, value_name = "DIR", env = "ONNX_GENAI_KV_CACHE_DIR")]
+    #[arg(long, value_name = "DIR", env = "NXRT_KV_CACHE_DIR")]
     pub kv_cache_dir: Option<std::path::PathBuf>,
 
     /// Hot RAM tier byte budget for tiered prefix block caching (e.g. `2GiB`).
-    #[arg(long, value_name = "BYTES", env = "ONNX_GENAI_KV_CACHE_RAM_BYTES", value_parser = parse_limit)]
+    #[arg(long, value_name = "BYTES", env = "NXRT_KV_CACHE_RAM_BYTES", value_parser = parse_limit)]
     pub kv_cache_ram_bytes: Option<ResourceLimit>,
 
     /// Cold SSD tier byte budget for tiered prefix block caching (e.g. `16GiB`).
-    #[arg(long, value_name = "BYTES", env = "ONNX_GENAI_KV_CACHE_DISK_BYTES", value_parser = parse_limit)]
+    #[arg(long, value_name = "BYTES", env = "NXRT_KV_CACHE_DISK_BYTES", value_parser = parse_limit)]
     pub kv_cache_disk_bytes: Option<ResourceLimit>,
 
     /// Token alignment width per SHA-256 chained prefix block (default: `256`).
-    #[arg(long, value_name = "TOKENS", env = "ONNX_GENAI_KV_CACHE_BLOCK_TOKENS")]
+    #[arg(long, value_name = "TOKENS", env = "NXRT_KV_CACHE_BLOCK_TOKENS")]
     pub kv_cache_block_tokens: Option<NonZeroUsize>,
 
     /// Device the native decode backend runs on: `cpu`, `cuda`, `cuda:N`, or
@@ -244,7 +236,7 @@ pub struct EngineArgs {
     #[arg(
         long,
         value_name = "auto|cpu|cuda[:N]",
-        env = "ONNX_GENAI_DEVICE",
+        env = "NXRT_DEVICE",
         value_parser = parse_device
     )]
     pub device: Option<DeviceChoice>,
@@ -549,14 +541,14 @@ impl EngineArgs {
 #[derive(Debug, Args, Default, Clone)]
 pub struct CpuArgs {
     /// Cap native CPU decode to N worker cores. Overrides
-    /// ONNX_GENAI_CPU_DECODE_THREADS; when neither is set, automatic sizing is
+    /// NXRT_CPU_DECODE_THREADS; when neither is set, automatic sizing is
     /// unchanged. Setting N now also bounds prefill/MLAS: the global Rayon pool
     /// is built with N workers (not all logical CPUs) and, on Linux, the process
     /// is pinned to N CPUs (packed on one NUMA node where possible), so
     /// `--cpu-cores N` alone makes the engine coexist with other programs -- no
-    /// external `taskset` needed. An explicit ONNX_GENAI_CPU_DECODE_AFFINITY
+    /// external `taskset` needed. An explicit NXRT_CPU_DECODE_AFFINITY
     /// still wins over the automatic pinning.
-    #[arg(long, value_name = "N", env = "ONNX_GENAI_CPU_CORES")]
+    #[arg(long, value_name = "N", env = "NXRT_CPU_CORES")]
     pub cpu_cores: Option<NonZeroUsize>,
 }
 

@@ -193,16 +193,16 @@ pub struct ServeArgs {
 
     /// Node-level identifier reported by GET /v1/status for the cluster router (§34.8).
     /// Model-agnostic: it names this server process, not any model.
-    /// Falls back to ONNX_GENAI_NODE_ID, then to the hostname or a generated id.
-    #[arg(long, env = "ONNX_GENAI_NODE_ID")]
+    /// Falls back to NXRT_NODE_ID, then to the hostname or a generated id.
+    #[arg(long, env = "NXRT_NODE_ID")]
     pub node_id: Option<String>,
 
     /// Socket address to bind.
     #[arg(long, default_value = "127.0.0.1:8080")]
     pub addr: SocketAddr,
 
-    /// Maximum decoded output tokens per completion or file transcription. Falls back to ONNX_GENAI_MAX_OUTPUT_TOKENS.
-    #[arg(long, env = "ONNX_GENAI_MAX_OUTPUT_TOKENS", default_value_t = 4096)]
+    /// Maximum decoded output tokens per completion or file transcription. Falls back to NXRT_MAX_OUTPUT_TOKENS.
+    #[arg(long, env = "NXRT_MAX_OUTPUT_TOKENS", default_value_t = 4096)]
     pub max_output_tokens: usize,
     /// Maximum tokens in a generative transcription decoder prompt.
     #[arg(long, default_value_t = nxrt_engine::transcription::generative::PromptLimits::default().max_input_tokens)]
@@ -298,8 +298,8 @@ pub struct ServeArgs {
     /// never send the field at all, so the model can spend an entire token
     /// budget thinking and emit no answer. Setting this gives the operator a
     /// floor without overriding clients that do ask. Unset leaves the model's
-    /// own default in place. Falls back to ONNX_GENAI_DEFAULT_REASONING_EFFORT.
-    #[arg(long, env = "ONNX_GENAI_DEFAULT_REASONING_EFFORT")]
+    /// own default in place. Falls back to NXRT_DEFAULT_REASONING_EFFORT.
+    #[arg(long, env = "NXRT_DEFAULT_REASONING_EFFORT")]
     pub default_reasoning_effort: Option<ReasoningEffort>,
     /// Default thinking token budget: -1 unrestricted, 0 immediate close, N>0 limited.
     #[arg(
@@ -313,12 +313,12 @@ pub struct ServeArgs {
     #[arg(long, env = "LLAMA_ARG_THINK_BUDGET_MESSAGE", default_value = "")]
     pub reasoning_budget_message: String,
 
-    /// Maximum concurrent server sessions before least-recently-used eviction. Falls back to ONNX_GENAI_MAX_SESSIONS.
-    #[arg(long, env = "ONNX_GENAI_MAX_SESSIONS", default_value_t = 256)]
+    /// Maximum concurrent server sessions before least-recently-used eviction. Falls back to NXRT_MAX_SESSIONS.
+    #[arg(long, env = "NXRT_MAX_SESSIONS", default_value_t = 256)]
     pub max_sessions: usize,
 
-    /// Maximum active plus queued generation requests. Falls back to ONNX_GENAI_MAX_QUEUE_DEPTH.
-    #[arg(long, env = "ONNX_GENAI_MAX_QUEUE_DEPTH", default_value_t = 256)]
+    /// Maximum active plus queued generation requests. Falls back to NXRT_MAX_QUEUE_DEPTH.
+    #[arg(long, env = "NXRT_MAX_QUEUE_DEPTH", default_value_t = 256)]
     pub max_queue_depth: usize,
 
     /// Physical owner-thread slots. Negative values select up to four owners by the
@@ -340,28 +340,28 @@ pub struct ServeArgs {
     /// decode path can honor. Setting a value greater than 1 on a backend that
     /// cannot batch (the native runtime, or a legacy / non-shared-buffer ONNX
     /// Runtime model) is refused at startup rather than silently ignored.
-    /// Falls back to ONNX_GENAI_MAX_BATCH.
-    #[arg(long, env = "ONNX_GENAI_MAX_BATCH")]
+    /// Falls back to NXRT_MAX_BATCH.
+    #[arg(long, env = "NXRT_MAX_BATCH")]
     pub max_batch: Option<usize>,
 
     /// Enable /v1/debug/* introspection endpoints. Off by default. Use only on loopback-bound
-    /// servers or with API keys/an authenticated proxy. Falls back to ONNX_GENAI_DEBUG_ENDPOINTS=1.
-    #[arg(long, env = "ONNX_GENAI_DEBUG_ENDPOINTS")]
+    /// servers or with API keys/an authenticated proxy. Falls back to NXRT_DEBUG_ENDPOINTS=1.
+    #[arg(long, env = "NXRT_DEBUG_ENDPOINTS")]
     pub enable_debug_endpoints: bool,
 
     /// Enable /v1/admin/models/* runtime model-management endpoints (load, unload, list).
     /// Off by default. Use only on loopback-bound servers or with API keys/an authenticated proxy.
-    /// Falls back to ONNX_GENAI_ADMIN_ENDPOINTS=1.
-    #[arg(long, env = "ONNX_GENAI_ADMIN_ENDPOINTS")]
+    /// Falls back to NXRT_ADMIN_ENDPOINTS=1.
+    #[arg(long, env = "NXRT_ADMIN_ENDPOINTS")]
     pub enable_admin_endpoints: bool,
 
     /// Enable llama.cpp-compatible /models/load and /models/unload endpoints
     /// without enabling the full /v1/admin/* surface. Off by default unless
     /// --enable-admin-endpoints is set or --model-cache-dir is configured.
-    /// Falls back to ONNX_GENAI_MODEL_MANAGEMENT_ENDPOINTS=1.
+    /// Falls back to NXRT_MODEL_MANAGEMENT_ENDPOINTS=1.
     #[arg(
         long,
-        env = "ONNX_GENAI_MODEL_MANAGEMENT_ENDPOINTS",
+        env = "NXRT_MODEL_MANAGEMENT_ENDPOINTS",
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     pub enable_model_management_endpoints: bool,
@@ -398,30 +398,30 @@ pub struct ServeArgs {
 
     /// Maximum number of models kept loaded in memory at once. When exceeded, loading
     /// another model evicts the least-recently-used one (never below one model).
-    /// Omit for unlimited. Falls back to ONNX_GENAI_MAX_LOADED_MODELS.
-    #[arg(long, env = "ONNX_GENAI_MAX_LOADED_MODELS")]
+    /// Omit for unlimited. Falls back to NXRT_MAX_LOADED_MODELS.
+    #[arg(long, env = "NXRT_MAX_LOADED_MODELS")]
     pub max_loaded_models: Option<usize>,
 
     /// Maximum combined memory budget across loaded models: an explicit byte
     /// size (`32GiB`, `48GB`), a host-RAM fraction (`0.85`), or `auto`
     /// (detected host/cgroup RAM minus `--os-memory-reserve`).
     /// Idle unpinned models are evicted in LRU order before loading a new model.
-    /// Omit for unlimited. Falls back to ONNX_GENAI_MAX_LOADED_MEMORY.
+    /// Omit for unlimited. Falls back to NXRT_MAX_LOADED_MEMORY.
     #[arg(
         long,
         value_name = "LIMIT",
-        env = "ONNX_GENAI_MAX_LOADED_MEMORY",
+        env = "NXRT_MAX_LOADED_MEMORY",
         value_parser = crate::runtime_args::parse_limit
     )]
     pub max_loaded_memory: Option<nxrt_engine::ResourceLimit>,
 
     /// Storage dtype for the host-side paged KV cache mirror.
     /// Accepted values: f16, f32, int8, fp8_e4m3fn, fp8_e5m2.
-    /// Falls back to ONNX_GENAI_KV_CACHE_DTYPE. Defaults to f16.
+    /// Falls back to NXRT_KV_CACHE_DTYPE. Defaults to f16.
     /// Bare GGUF accepts f16 or f32 here. Select its graph KV storage with --gguf-kv-storage.
     #[arg(
         long,
-        env = "ONNX_GENAI_KV_CACHE_DTYPE",
+        env = "NXRT_KV_CACHE_DTYPE",
         value_parser = parse_kv_cache_dtype,
         default_value = "f16"
     )]
@@ -488,7 +488,7 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
     engine_config.kv_cache_dtype = args.kv_cache_dtype;
     // #1064: `--max-batch N` requests the native persistent decode batch
     // extent. Forward any explicit `--max-batch` (including `1`) so CLI wins
-    // over `ONNX_GENAI_NATIVE_DECODE_BATCH`; leaving `--max-batch` unset keeps
+    // over `NXRT_NATIVE_DECODE_BATCH`; leaving `--max-batch` unset keeps
     // `None` so env/default resolution runs at the engine config boundary.
     if let Some(max_batch) = args.max_batch {
         engine_config.native_decode_batch = Some(max_batch);
@@ -2090,13 +2090,13 @@ mod tests {
                 .env("NXRT_SOURCE_PROVENANCE_CHILD", mode)
                 .env("LLAMA_ARG_HF_REPO", "owner/environment")
                 .env("LLAMA_ARG_HF_FILE", "dir/Env.gguf")
-                .env_remove("ONNX_GENAI_MODEL")
-                .env_remove("ONNX_GENAI_MODELS_DIR")
-                .env_remove("ONNX_GENAI_MODELS_CONFIG")
+                .env_remove("NXRT_MODEL")
+                .env_remove("NXRT_MODELS_DIR")
+                .env_remove("NXRT_MODELS_CONFIG")
                 .env_remove("LLAMA_ARG_MODELS_PRESET")
-                .env_remove("ONNX_GENAI_DEVICE");
+                .env_remove("NXRT_DEVICE");
             if mode == "env" {
-                command.env("ONNX_GENAI_DEVICE", "auto");
+                command.env("NXRT_DEVICE", "auto");
             }
             let output = command.output().unwrap();
             assert!(
@@ -2612,7 +2612,7 @@ mod tests {
 
     /// #1064: `--max-batch N` must *shape the decode session*, not merely be    /// checked against a capability derived from a session built for one
     /// sequence. Before this, batch-N could only be enabled by
-    /// `ONNX_GENAI_NATIVE_DECODE_BATCH`, so `--max-batch 4` was refused at
+    /// `NXRT_NATIVE_DECODE_BATCH`, so `--max-batch 4` was refused at
     /// startup with "this backend decodes at most 1 sequence(s) concurrently".
     #[test]
     fn serve_max_batch_requests_the_native_decode_batch_extent() {
@@ -2629,7 +2629,7 @@ mod tests {
 
     /// Omitting `--max-batch` defers to engine config/env resolution (`None`),
     /// while an explicit `--max-batch 1` pins `Some(1)` so CLI overrides any
-    /// ambient `ONNX_GENAI_NATIVE_DECODE_BATCH`.
+    /// ambient `NXRT_NATIVE_DECODE_BATCH`.
     #[test]
     fn serve_leaves_single_sequence_decode_untouched() {
         let omitted = TestCli::parse_from(["test", "model-dir"]);

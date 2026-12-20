@@ -1632,7 +1632,7 @@ fn vmm_retained_weight_key_keeps_a_stable_virtual_address_across_repage() {
 /// A locally chosen budget becomes a claim the rest of the system can see.
 ///
 /// This cache used to carry its own budget -- 4 GiB by default, or whatever
-/// `ONNX_GENAI_WEIGHT_OFFLOAD_DEVICE_BYTES` said -- reconciled with nothing.
+/// `NXRT_WEIGHT_OFFLOAD_DEVICE_BYTES` said -- reconciled with nothing.
 /// Grant the KV pool most of an 8 GiB card and let this default to 4 GiB and
 /// both are individually satisfied while the card is oversubscribed. Nobody
 /// finds out until an allocation fails somewhere unrelated.

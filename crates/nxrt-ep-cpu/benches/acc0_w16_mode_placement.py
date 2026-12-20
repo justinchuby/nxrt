@@ -111,7 +111,7 @@ def launch(binary, tokens, reps):
         "PROBE_MODEL": "llama", "PROBE_BLOCK": "32", "PROBE_ACCURACY": "0",
         "PROBE_SESSIONS": "1", "PROBE_TOKENS": str(tokens),
         "PROBE_REPS": str(reps),
-        "ONNX_GENAI_CPU_DECODE_THREADS": str(WIDTH),
+        "NXRT_CPU_DECODE_THREADS": str(WIDTH),
     })
     proc = subprocess.Popen(["taskset", "-c", H.PIN, os.path.abspath(binary)],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

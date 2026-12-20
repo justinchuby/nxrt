@@ -23,8 +23,8 @@
 //! ```bash
 //! python3 scripts/qwen_q4_f32_oracle.py --case qwen2.5-1.5b \
 //!   --rewrite-acc1-dir target/qwen15b-acc1
-//! ONNX_GENAI_QWEN15B_CUDA_DIR=/path/to/deployed/model \
-//! ONNX_GENAI_QWEN15B_ACC1_DIR=target/qwen15b-acc1 \
+//! NXRT_QWEN15B_CUDA_DIR=/path/to/deployed/model \
+//! NXRT_QWEN15B_ACC1_DIR=target/qwen15b-acc1 \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
 //!   --features native-cuda --test qwen2_5_1_5b_divergence \
 //!   -- --ignored --nocapture
@@ -162,12 +162,11 @@ fn assert_bench_oracle_token(label: &str, result: &scored::Observation) -> f32 {
 #[test]
 #[ignore = "requires the deployed and accuracy-level-1 Qwen2.5-1.5B models plus CUDA"]
 fn qwen2_5_1_5b_native_cuda_matches_acc1_fp32_oracle() -> anyhow::Result<()> {
-    let deployed_dir = std::env::var_os("ONNX_GENAI_QWEN15B_CUDA_DIR")
+    let deployed_dir = std::env::var_os("NXRT_QWEN15B_CUDA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_MODEL_DIR));
-    let Some(oracle_dir) = std::env::var_os("ONNX_GENAI_QWEN15B_ACC1_DIR").map(PathBuf::from)
-    else {
-        eprintln!("skipping Qwen2.5-1.5B divergence lock: set ONNX_GENAI_QWEN15B_ACC1_DIR");
+    let Some(oracle_dir) = std::env::var_os("NXRT_QWEN15B_ACC1_DIR").map(PathBuf::from) else {
+        eprintln!("skipping Qwen2.5-1.5B divergence lock: set NXRT_QWEN15B_ACC1_DIR");
         return Ok(());
     };
     if !deployed_dir.is_dir() || !oracle_dir.is_dir() {
@@ -184,7 +183,7 @@ fn qwen2_5_1_5b_native_cuda_matches_acc1_fp32_oracle() -> anyhow::Result<()> {
     }
 
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cpu");
+        std::env::set_var("NXRT_EP", "cpu");
     }
     let fp32_oracle = next_token(&oracle_dir, None)?;
     assert_oracle_token("ORT CPU accuracy-level-1 oracle", &fp32_oracle);
@@ -206,14 +205,11 @@ fn qwen2_5_1_5b_native_cuda_matches_acc1_fp32_oracle() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires the deployed and accuracy-level-1 Qwen2.5-1.5B models plus CUDA"]
 fn qwen2_5_1_5b_benchmark_prompt_native_cuda_matches_acc1_fp32_oracle() -> anyhow::Result<()> {
-    let deployed_dir = std::env::var_os("ONNX_GENAI_QWEN15B_CUDA_DIR")
+    let deployed_dir = std::env::var_os("NXRT_QWEN15B_CUDA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_MODEL_DIR));
-    let Some(oracle_dir) = std::env::var_os("ONNX_GENAI_QWEN15B_ACC1_DIR").map(PathBuf::from)
-    else {
-        eprintln!(
-            "skipping Qwen2.5-1.5B benchmark divergence lock: set ONNX_GENAI_QWEN15B_ACC1_DIR"
-        );
+    let Some(oracle_dir) = std::env::var_os("NXRT_QWEN15B_ACC1_DIR").map(PathBuf::from) else {
+        eprintln!("skipping Qwen2.5-1.5B benchmark divergence lock: set NXRT_QWEN15B_ACC1_DIR");
         return Ok(());
     };
     if !deployed_dir.is_dir() || !oracle_dir.is_dir() {
@@ -230,13 +226,13 @@ fn qwen2_5_1_5b_benchmark_prompt_native_cuda_matches_acc1_fp32_oracle() -> anyho
     }
 
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cpu");
+        std::env::set_var("NXRT_EP", "cpu");
     }
     let fp32_oracle = generate_benchmark_prompt(&oracle_dir, None, Some(8))?;
     let oracle_margin = assert_bench_oracle_token("ORT CPU accuracy-level-1 oracle", &fp32_oracle);
 
     unsafe {
-        std::env::set_var("ONNX_GENAI_EP", "cuda");
+        std::env::set_var("NXRT_EP", "cuda");
     }
     let ort_cuda_logits = generate_benchmark_prompt(&deployed_dir, None, Some(8))?;
     let ort_logits_margin = assert_bench_oracle_token("ORT CUDA acc-4 logits", &ort_cuda_logits);
