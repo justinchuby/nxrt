@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Callable
 
 MAGIC = b"NXRTCF01"
+# Keep first-party graph headers independent of the installed ONNX version.
+AUTHORED_IR_VERSION = 14
 TENSOR_DTYPES = {1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 16}
 CPU_OPS = [
     "MatMul",
@@ -367,11 +369,11 @@ def manual_model(op: str) -> onnx.ModelProto:
         raise KeyError(op)
     # Older MVN revisions expand during conversion and never run the CPU kernel.
     if op == "MeanVarianceNormalization":
-        opset, ir_version = 29, 11
+        opset = 29
     else:
-        opset, ir_version = (12 if op in {"ReduceMean", "Unsqueeze"} else 17), 9
+        opset = 12 if op in {"ReduceMean", "Unsqueeze"} else 17
     return helper.make_model(
-        graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=ir_version
+        graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=AUTHORED_IR_VERSION
     )
 
 
@@ -403,7 +405,7 @@ def smoke_model(case: str) -> onnx.ModelProto:
     else:
         raise KeyError(case)
     return helper.make_model(
-        graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9
+        graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=AUTHORED_IR_VERSION
     )
 
 

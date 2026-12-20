@@ -135,7 +135,6 @@ impl GraphBuilder {
     }
     pub fn with_registry(limits: Limits, registry: InferenceRegistry) -> Self {
         let mut graph = Graph::new();
-        graph.ir_version = Some(11);
         graph.set_opset_import(String::new(), ONNX_OPSET);
         Self {
             graph,
@@ -1296,6 +1295,20 @@ mod tests {
             max_inline_bytes: 4096,
         })
     }
+    #[test]
+    fn built_graph_gets_ir14_only_at_onnx_export() -> Result<()> {
+        let mut builder = builder();
+        let x = builder.input("x", DataType::Float32, vec![3.into()])?;
+        let y = builder.ops().unary("Neg", &x)?;
+        builder.output("y", &y)?;
+        let graph = builder.finish()?;
+        assert_eq!(graph.ir_version, None);
+        let model = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&graph))?;
+        assert_eq!(model.ir_version, 14);
+        assert_eq!(graph.opset_import(""), Some(29));
+        Ok(())
+    }
+
     #[test]
     fn known_f32_cast_reuses_edge_and_preserves_narrowing_round_trip() -> Result<()> {
         let mut graph = builder();

@@ -3,11 +3,11 @@
 
 use nxrt_ir::{Attribute, DataType, Graph, ValueId};
 
+use crate::DEFAULT_IMPORT_OPSET_VERSION;
 use crate::builder::IrBuilder;
 use crate::error::Result;
 use crate::ops::{DispatchOutcome, LoweringCtx};
 use crate::promotion::PromotionKind;
-use crate::{DEFAULT_IMPORT_IR_VERSION, DEFAULT_IMPORT_OPSET_VERSION};
 
 pub fn supports(target: &str) -> bool {
     matches!(
@@ -921,7 +921,6 @@ fn lower_gcd_lcm(ctx: &mut LoweringCtx<'_, '_>, is_lcm: bool) -> Result<Vec<Valu
 
     let mut body = Graph::new();
     body.name = ctx.builder.fresh_name("gcd_loop_body");
-    body.ir_version = Some(DEFAULT_IMPORT_IR_VERSION);
     body.set_opset_import("", DEFAULT_IMPORT_OPSET_VERSION);
 
     let visible = ctx.builder.visible_value_names();

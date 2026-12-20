@@ -16,7 +16,7 @@
 //! 3. **Signature & Stateful I/O Analysis** ([`signature`]): Maps parameters, buffers, and tensor
 //!    constants to initializers; promotes mutated buffers and mutated parameters to paired
 //!    `(state_input, state_output)` graph ports where each `state_input` is **both** a graph
-//!    input and an ONNX IR >= 4 overridable initializer (`graph.ir_version = Some(14)`).
+//!    input and an overridable initializer, exported with ONNX IR 14 by default.
 //! 4. **ATen / Prims / SymOps Lowering** ([`ops`], [`builder`], [`promotion`]): Lowers
 //!    PyTorch operators directly onto ONNX opset 29 (and `pkg.torch.aten` opset 1 with portable
 //!    model-local `FunctionProto` fallbacks for matrix decompositions) with PyTorch dtype
@@ -53,7 +53,7 @@ use nxrt_optimizer::{default_passes, run_passes, standard_fusion_passes};
 use nxrt_shape_inference::{InferenceRegistry, MergePolicy};
 
 /// Default ONNX IR version emitted by `onnx-torch-importer` (IR version 14).
-pub const DEFAULT_IMPORT_IR_VERSION: i64 = 14;
+pub const DEFAULT_IMPORT_IR_VERSION: i64 = nxrt_loader::DEFAULT_IR_VERSION;
 
 /// Single target ONNX `ai.onnx` opset version emitted by `onnx-torch-importer` (opset 29).
 pub const DEFAULT_IMPORT_OPSET_VERSION: u64 = 29;

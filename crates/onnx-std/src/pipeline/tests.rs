@@ -111,26 +111,27 @@ fn old_constant_inputs_do_not_become_overridable() {
     let k = g.inputs()[0];
     let data = TensorData::from_raw(DataType::Float32, vec![2, 3, 4], vec![0; 96]);
     g.set_initializer(k, WeightRef::Inline(data.into()));
-    assert!(GraphPipeline::new(&g).upgrade_ir(13).is_err());
+    assert!(GraphPipeline::new(&g).upgrade_ir(14).is_err());
     g.ir_version = Some(3);
     let ready = GraphPipeline::new(&g)
-        .upgrade_ir(13)
+        .upgrade_ir(14)
         .unwrap()
         .finish()
         .unwrap();
-    assert_eq!(ready.graph().ir_version, Some(13));
+    assert_eq!(ready.graph().ir_version, Some(14));
     assert!(ready.graph().inputs().is_empty());
     assert!(ready.graph().is_constant_initializer(k));
     assert_eq!(g.inputs(), &[k]);
     g.ir_version = Some(4);
     let modern = GraphPipeline::new(&g)
-        .upgrade_ir(13)
+        .upgrade_ir(14)
         .unwrap()
         .finish()
         .unwrap();
     assert!(!modern.graph().is_constant_initializer(k));
     assert_eq!(modern.graph().inputs(), &[k]);
     assert!(GraphPipeline::new(&g).upgrade_ir(3).is_err());
+    assert!(GraphPipeline::new(&g).upgrade_ir(15).is_err());
 }
 
 struct Opaque;

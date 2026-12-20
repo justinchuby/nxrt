@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use nxrt_ir::{Attribute, DataType, Graph, ValueId};
 
+use crate::DEFAULT_IMPORT_OPSET_VERSION;
 use crate::builder::IrBuilder;
 use crate::error::Result;
 use crate::ops::{
@@ -17,7 +18,6 @@ use crate::schema::{
     TensorMeta,
 };
 use crate::signature::tensor_meta_to_ir;
-use crate::{DEFAULT_IMPORT_IR_VERSION, DEFAULT_IMPORT_OPSET_VERSION};
 
 pub fn supports(target: &str) -> bool {
     matches!(
@@ -391,11 +391,10 @@ fn lower_fx_nodes_into(
     Ok(out_vals)
 }
 
-/// Prepare a fresh child ONNX [`Graph`] inheriting opset 29 and IR version 14.
+/// Prepare a fresh child [`Graph`] with ONNX opset 29.
 fn new_subgraph(name: String) -> Graph {
     let mut g = Graph::new();
     g.name = name;
-    g.ir_version = Some(DEFAULT_IMPORT_IR_VERSION);
     g.set_opset_import("", DEFAULT_IMPORT_OPSET_VERSION);
     g
 }

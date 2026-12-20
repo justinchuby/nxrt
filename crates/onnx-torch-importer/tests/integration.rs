@@ -251,7 +251,7 @@ fn archive_prefix_multi_model_and_selection_errors() {
     assert!(matches!(err, ImportError::ModelNotFound { .. }));
     assert!(err.to_string().contains("missing"));
 
-    // Explicit model selection succeeds and stamps IR 14 / opset 29.
+    // Explicit model selection uses opset 29 and assigns an IR version only on export.
     let imported = import_pt2_bytes(
         &bytes,
         &ImportOptions {
@@ -261,7 +261,11 @@ fn archive_prefix_multi_model_and_selection_errors() {
     )
     .unwrap();
     assert_eq!(imported.model_name, "encoder");
-    assert_eq!(imported.graph.ir_version, Some(DEFAULT_IMPORT_IR_VERSION));
+    assert_eq!(imported.graph.ir_version, None);
+    assert_eq!(
+        imported.to_onnx_model().metadata.ir_version,
+        DEFAULT_IMPORT_IR_VERSION
+    );
     assert_eq!(
         imported.graph.opset_imports().get(""),
         Some(&DEFAULT_IMPORT_OPSET_VERSION)
@@ -560,7 +564,7 @@ fn stateless_mlp_conv_and_transformer_sdpa_execute_with_ir14_opset29_roundtrip()
     let bytes = b.build();
 
     let imported = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
-    assert_eq!(imported.graph.ir_version, Some(14));
+    assert_eq!(imported.graph.ir_version, None);
     assert_eq!(imported.graph.opset_imports().get(""), Some(&29));
     assert!(imported.stateful_io.is_empty());
     assert!(imported.inference_metadata.is_none());
@@ -871,8 +875,8 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
 
     let imported = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
 
-    // 1. Verify IR 14, opset 29, and IR >= 4 overridable initializer contract.
-    assert_eq!(imported.graph.ir_version, Some(14));
+    // 1. Verify opset 29 and overridable initializers without an ONNX IR header.
+    assert_eq!(imported.graph.ir_version, None);
     assert_eq!(imported.graph.opset_imports().get(""), Some(&29));
     assert_eq!(imported.stateful_io.len(), 1);
     let pair = &imported.stateful_io[0];

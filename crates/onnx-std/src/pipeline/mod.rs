@@ -111,9 +111,10 @@ impl<'a> GraphPipeline<'a> {
             .graph
             .ir_version
             .ok_or_else(|| Incompatible("missing source IR version".into()))?;
-        if source < 3 || target < source || target > 13 {
+        let supported = nxrt_loader::DEFAULT_IR_VERSION;
+        if source < 3 || target < source || target > supported {
             return Err(Incompatible(format!(
-                "unsupported IR upgrade {source} to {target}, expected 3 <= source <= target <= 13"
+                "unsupported IR upgrade {source} to {target}, expected 3 <= source <= target <= {supported}"
             )));
         }
         if source != target {

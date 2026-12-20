@@ -1,15 +1,17 @@
 # `onnx-std` ONNX IR v13 specification coverage
 
-This audit binds `onnx-std` to **ONNX v1.20.0 / IR version 13**. The vendored
-schema declares IR 13 and the `UINT2`/`INT2` additions
-([`onnx.proto3:115-125`](../../crates/nxrt-ir/proto/onnx.proto3#L115-L125)).
-The authoritative comparison inputs are:
+This audit uses **ONNX v1.20.0 / IR version 13** as its reference baseline.
+The current [vendored schema](../../crates/nxrt-ir/proto/onnx.proto3) includes
+the IR 14 types `FLOAT6E2M3` and `FLOAT6E3M2`. The checker requires a positive
+IR version and checks the minimum revision for known features; it does not
+reject models solely for declaring a newer version.
+The authoritative comparison inputs for the IR 13 audit are:
 
 - `onnx/onnx.proto` and `onnx/onnx.proto3` at tag `v1.20.0`;
 - `onnx/onnx-ml.proto` and `onnx/onnx-ml.proto3` at tag `v1.20.0`;
 - the normative multi-device section of `docs/IR.md` at tag `v1.20.0`.
 
-The vendored proto has the same standard-ONNX fields and numbers as v1.20.0
+The audited schema had the same standard-ONNX fields and numbers as v1.20.0
 (with proto3 presence semantics and updated IR-13 publication comments).
 The bound schema includes the ONNX-ML type delta:
 `TypeProto.Opaque { domain = 1; name = 2; }` and `opaque_type = 7`.
@@ -75,7 +77,7 @@ tensors/types/functions
 | `ShardedDimProto` | `axis`(1), `simple_sharding`(2) | ✅ | ✅ axis when rank is known; ⚠️ unknown-rank tensors cannot be range-checked | ⚠️ extension | ✅ | ✅ |
 | `SimpleShardedDimProto` | oneof `dim_value`(1)/`dim_param`(2), `num_shards`(3) | ✅ | ✅ optional dimension oneof and required positive shard count | ⚠️ extension | ✅ | ✅ |
 | `TrainingInfoProto` | `initialization`(1), `algorithm`(2), `initialization_binding`(3), `update_binding`(4) | ✅ | ❌ training graph combination/binding semantics | ⚠️ extension | ✅ | ✅ |
-| `ModelProto` | `ir_version`(1), `producer_name`(2), `producer_version`(3), `domain`(4), `model_version`(5), `doc_string`(6), `graph`(7), `opset_import`(8), `metadata_props`(14), `training_info`(20), `functions`(25), `configuration`(26) | ✅ | ⚠️ IR 1–13 ceiling, version-gated fields, opsets, graph, functions including call arity/attributes, metadata, and multi-device checked; remaining graph/type invariants incomplete | ⚠️ IR/opset/graph native; other fields extension | ✅ | ✅ |
+| `ModelProto` | `ir_version`(1), `producer_name`(2), `producer_version`(3), `domain`(4), `model_version`(5), `doc_string`(6), `graph`(7), `opset_import`(8), `metadata_props`(14), `training_info`(20), `functions`(25), `configuration`(26) | ✅ | ⚠️ Positive IR version with no ceiling; known version-gated fields, opsets, graph, functions including call arity/attributes, metadata, and multi-device checked; remaining graph/type invariants incomplete | ⚠️ IR/opset/graph native; other fields extension | ✅ | ✅ |
 | `DeviceConfigurationProto` | `name`(1), `num_devices`(2), `device`(3) | ✅ | ✅ required name, positive count, optional name-list cardinality, unique IDs | ⚠️ extension | ✅ | ✅ |
 | `StringStringEntryProto` | `key`(1), `value`(2) | ✅ | ✅ distinct metadata/external/group-map keys in checked inference scopes | ⚠️ extension | ✅ | ✅ |
 | `TensorAnnotation` | `tensor_name`(1), `quant_parameter_tensor_names`(2) | ✅ | N/A in official v1.20 `checker.cc`; duplicate map keys are checked as metadata hygiene | ⚠️ extension | ✅ | ✅ |
