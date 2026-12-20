@@ -347,7 +347,12 @@ in-place KV bindings bypass it. The engine retains at most 32 entries under
 to disable reuse, including when requests must be isolated. A cache miss or
 insufficient cache space leaves the ordinary execution path available.
 
-For overlapping calls with the same input fingerprint, a worker waits up to
+A ready result can be read concurrently by multiple workers. When the Host
+memory budget denies a new snapshot, the cache releases only entries the new
+snapshot would replace and retries once if any were removed. A failed retry
+leaves the computed request result available without caching it.
+
+On concurrent misses with the same input fingerprint, a worker waits up to
 three seconds per component for publication. It verifies all inputs against the
 snapshot before reuse. If the producer fails, the next worker can compute
 and publish its own result. A worker that times out can execute independently
