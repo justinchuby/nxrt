@@ -349,7 +349,7 @@ impl Engine {
             preparation.clone(),
             scope,
             Some(
-                crate::pipeline::token_policy::SelectionVocabulary::for_workflow(
+                crate::pipeline::token_policy::SelectionVocabulary::for_decoder_workflow(
                     self.workflow_runtime().workflow_spec(),
                     tokenizer,
                     self.metadata

@@ -1455,7 +1455,9 @@ pub(crate) fn decoder_abi_declares_only_fixed_state(
             .kv_outputs
             .as_ref()
             .is_some_and(|ports| !ports.is_empty());
-    has_state_pairs && !has_kv_pairs
+    // Indexed TensorScatter declares fixed buffers separately from whole-state
+    // replacements. Neither contributes growing rows to the paged KV pool.
+    (has_state_pairs || io.static_cache.is_some()) && !has_kv_pairs
 }
 
 /// Build a governor for a component that owns memory but is not the engine.

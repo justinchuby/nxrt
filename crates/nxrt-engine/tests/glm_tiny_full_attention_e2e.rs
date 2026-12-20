@@ -35,11 +35,12 @@
 //! fixtures remain green.
 #![cfg(feature = "native-cuda")]
 
+#[path = "common/reference.rs"]
+mod reference;
+
 use std::path::{Path, PathBuf};
 
-use nxrt_engine::{
-    Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest, NativeDecodeDevice,
-};
+use nxrt_engine::{Engine, EngineConfig, GeneratePrompt, GenerateRequest, NativeDecodeDevice};
 
 /// Locked native CPU/CUDA decode anchor for the committed fixture (seed 0,
 /// prompt `[123]`), verified once and pinned as a regression guard: see
@@ -89,15 +90,10 @@ fn fixture_dir() -> Option<PathBuf> {
     }
 }
 
-fn engine(
-    dir: &Path,
-    backend: EngineDecodeBackend,
-    device: Option<NativeDecodeDevice>,
-) -> anyhow::Result<Engine> {
+fn engine(dir: &Path, device: Option<NativeDecodeDevice>) -> anyhow::Result<Engine> {
     Engine::from_dir(
         dir,
         EngineConfig {
-            decode_backend: backend,
             native_device: device,
             ..EngineConfig::default()
         },
@@ -157,11 +153,7 @@ fn glm_tiny_full_attention_native_cpu_eager_decode_locks_anchor_ids() -> anyhow:
     };
     assert_current_emission(&dir)?;
 
-    let mut cpu = engine(
-        &dir,
-        EngineDecodeBackend::Native,
-        Some(NativeDecodeDevice::Cpu),
-    )?;
+    let mut cpu = engine(&dir, Some(NativeDecodeDevice::Cpu))?;
     let tokens = generate(&mut cpu)?;
     eprintln!("glm52 full-attention native CPU eager tokens: {tokens:?}");
     assert_eq!(tokens, ANCHOR_IDS);
@@ -181,19 +173,11 @@ fn glm_tiny_full_attention_native_cuda_matches_cpu() -> anyhow::Result<()> {
     }
     assert_current_emission(&dir)?;
 
-    let mut cpu = engine(
-        &dir,
-        EngineDecodeBackend::Native,
-        Some(NativeDecodeDevice::Cpu),
-    )?;
+    let mut cpu = engine(&dir, Some(NativeDecodeDevice::Cpu))?;
     let cpu_tokens = generate(&mut cpu)?;
     assert_eq!(cpu_tokens, ANCHOR_IDS);
 
-    let mut cuda = engine(
-        &dir,
-        EngineDecodeBackend::Native,
-        Some(NativeDecodeDevice::Cuda { index: Some(0) }),
-    )?;
+    let mut cuda = engine(&dir, Some(NativeDecodeDevice::Cuda { index: Some(0) }))?;
     let cuda_tokens = generate(&mut cuda)?;
     eprintln!("glm52 full-attention native CUDA tokens: {cuda_tokens:?}");
     assert_eq!(
@@ -216,19 +200,19 @@ fn glm_tiny_full_attention_stock_ort_matches_native_cpu() -> anyhow::Result<()> 
     };
     assert_current_emission(&dir)?;
 
-    let mut native = engine(
-        &dir,
-        EngineDecodeBackend::Native,
-        Some(NativeDecodeDevice::Cpu),
-    )?;
+    let mut native = engine(&dir, Some(NativeDecodeDevice::Cpu))?;
     let native_tokens = generate(&mut native)?;
     assert_eq!(native_tokens, ANCHOR_IDS);
 
-    let mut ort = engine(&dir, EngineDecodeBackend::Ort, None)?;
-    let ort_tokens = generate(&mut ort)?;
+    let ort_tokens = reference::Oracle::open(&dir)?.greedy(
+        GeneratePrompt::TokenIds(vec![123]),
+        ANCHOR_IDS.len(),
+        |_| Ok(()),
+    )?;
     eprintln!("glm52 full-attention stock ORT tokens: {ort_tokens:?}");
     assert_eq!(
-        ort_tokens, native_tokens,
+        ort_tokens,
+        native_tokens.as_slice(),
         "stock ORT execution of the full-attention fallback diverged from the native CPU backend"
     );
     Ok(())

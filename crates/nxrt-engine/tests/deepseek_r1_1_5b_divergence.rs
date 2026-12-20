@@ -33,7 +33,7 @@
 #[path = "common/oracle_lock.rs"]
 mod oracle_lock;
 
-use nxrt_engine::{EngineDecodeBackend, NativeDecodeDevice};
+use nxrt_engine::NativeDecodeDevice;
 
 const DEFAULT_MODEL_DIR: &str =
     "/home/justinchu/glm-e2e-artifacts/deepseek-r1-distill-qwen-1.5b-int4-cuda";
@@ -61,13 +61,7 @@ fn deepseek_r1_1_5b_native_cuda_matches_fp32_cpu_oracle() -> anyhow::Result<()> 
     unsafe {
         std::env::set_var("ONNX_GENAI_EP", "cpu");
     }
-    let cpu_oracle = oracle_lock::generate(
-        &dir,
-        PROMPT,
-        EXPECTED_TOKENS.len(),
-        EngineDecodeBackend::Ort,
-        None,
-    )?;
+    let cpu_oracle = oracle_lock::generate(&dir, PROMPT, EXPECTED_TOKENS.len(), None)?;
     oracle_lock::assert_oracle_argmax(
         "ORT CPU fp32 oracle",
         &cpu_oracle,
@@ -82,7 +76,6 @@ fn deepseek_r1_1_5b_native_cuda_matches_fp32_cpu_oracle() -> anyhow::Result<()> 
         &dir,
         PROMPT,
         EXPECTED_TOKENS.len(),
-        EngineDecodeBackend::Native,
         Some(NativeDecodeDevice::Cuda { index: Some(0) }),
     )?;
     oracle_lock::assert_oracle_argmax(

@@ -276,12 +276,31 @@ fn startup_lora_process_budget_refusal_releases_and_same_authority_retries() -> 
         host: Default::default(),
         device: Default::default(),
     });
-    let mut refused = Engine::from_dir_with_memory_authority_provider(
-        root.path(),
-        config(path.clone(), -1.0, false),
-        policy.clone(),
-    )?;
-    let error = refused.generate(request(false)).expect_err("real Native generation admission must reject its process-governed Host backing under a one-byte process budget");
+    // KV descriptor backing is charged during load, before request admission.
+    let load = || {
+        Engine::from_dir_with_memory_authority_provider(
+            root.path(),
+            config(path.clone(), -1.0, false),
+            policy.clone(),
+        )
+    };
+    let error = load()
+        .err()
+        .expect("one byte cannot fund the Native KV descriptor");
+    assert!(
+        error.chain().any(|cause| cause
+            .downcast_ref::<nxrt_memory_api::MemoryError>()
+            .is_some()),
+        "{error:#}"
+    );
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    manager.set_process_limit(Tier::Host, 64 * 1024 * 1024)?;
+    let mut refused = load()?;
+    // Keep the real loaded owners and leave a single byte for generation.
+    manager.set_process_limit(Tier::Host, manager.process_used(Tier::Host) + 1)?;
+    let error = refused
+        .generate(request(false))
+        .expect_err("one byte of remaining process headroom must refuse generation");
     drop(refused);
     eprintln!("actual startup request process-admission refusal: {error:#}");
     assert!(
@@ -529,7 +548,7 @@ fn startup_lora_worker_factory_rejects_changed_external_payload_and_retries_same
 }
 
 #[test]
-fn startup_lora_runs_native_and_rejects_unsupported_backends_or_devices() -> anyhow::Result<()> {
+fn startup_lora_runs_native_and_rejects_unsupported_devices() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let external = tempfile::tempdir()?;
     let path = external.path().join("backend.gguf");
@@ -541,21 +560,11 @@ fn startup_lora_runs_native_and_rejects_unsupported_backends_or_devices() -> any
         engine.generate(request(false))?.token_ids,
         [tokens.positive; 2]
     );
-    let mut rejected = config(path.clone(), 1.0, false);
-    rejected.decode_backend = EngineDecodeBackend::Ort;
-    let error = Engine::from_dir(root.path(), rejected)
-        .err()
-        .expect("explicit ORT cannot silently run base weights or switch its requested backend");
-    let text = format!("{error:#}");
-    assert!(
-        text.contains("--lora") && text.contains("ORT") && text.contains("Native CPU"),
-        "{text}"
-    );
     let mut rejected = config(path, 1.0, false);
     rejected.native_device = Some(NativeDecodeDevice::Cuda { index: Some(0) });
     let error = Engine::from_dir(root.path(), rejected)
         .err()
-        .expect("an unsupported device choice cannot silently switch to CPU or ORT");
+        .expect("an unsupported device choice cannot silently switch to CPU");
     let text = format!("{error:#}");
     assert!(
         text.contains("Cuda") && text.contains("--device cpu"),

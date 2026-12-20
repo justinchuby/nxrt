@@ -2172,6 +2172,13 @@ impl NativeDecodeSession {
                         )
                     })?
                 }
+                NativeStepInputSource::CacheWriteStart | NativeStepInputSource::CacheValidLength => {
+                    // TensorScatter starts at the old cursor. Attention consumes
+                    // the new valid prefix including every row of this chunk.
+                    let coordinate=if binding.source==NativeStepInputSource::CacheWriteStart{past_len}else{past_len.checked_add(valid_rows).context("fixed cache length overflow")?};
+                    let coordinate=i64::try_from(coordinate)?;
+                    tensor::i64_tensor_with(&allocator,vec![1],|_|coordinate)?
+                }
                 NativeStepInputSource::ValidTokens => {
                     let count = valid_rows.max(1);
                     if use_step_cache && count == 1 {
@@ -3753,7 +3760,9 @@ impl NativeDecodeSession {
             Ok(outputs) => outputs,
             Err(error) => {
                 let diagnosis = diagnose_native_failure(&self.session, &error.to_string());
-                bail!("native in-place decoder forward pass failed{diagnosis}: {error}");
+                return Err(error.context(format!(
+                    "native in-place decoder forward pass failed{diagnosis}"
+                )));
             }
         };
         execution.completed();

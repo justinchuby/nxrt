@@ -523,25 +523,37 @@ impl NativeStateBindings {
                     port.output
                 );
             }
-            // Keep specialized indexed/compressed binding validation authoritative.
-            if declared.is_some_and(|(group, _)| {
-                group.kind == StateKind::CompressedAttention
-                    || matches!(group.update, Some(StateUpdate::IndexedScatter { .. }))
-            }) {
+            if declared.is_some_and(|(group, _)| group.kind == StateKind::CompressedAttention) {
                 continue;
             }
-            let update = declared
-                .and_then(|(g, _)| g.update.clone())
-                .unwrap_or_else(|| {
-                    if explicit_replace.contains(input.as_str()) {
-                        StateUpdate::Replace
-                    } else {
-                        StateUpdate::Append
-                    }
-                });
+            // TensorScatter updates a slice inside the graph. The host receives
+            // a complete fixed tensor and must snapshot it as a replacement.
+            // A logical sequence axis here does not imply a growing output.
+            let indexed = declared.is_some_and(|(group, _)| {
+                matches!(group.update, Some(StateUpdate::IndexedScatter { .. }))
+            });
+            let update = if indexed {
+                anyhow::ensure!(
+                    io.and_then(|abi| abi.static_cache.as_ref())
+                        .is_some_and(|spec| spec.key_cache_inputs.contains(input)
+                            || spec.value_cache_inputs.contains(input)),
+                    "indexed state '{input}' lacks an explicit fixed cache contract"
+                );
+                StateUpdate::Replace
+            } else {
+                declared
+                    .and_then(|(g, _)| g.update.clone())
+                    .unwrap_or_else(|| {
+                        if explicit_replace.contains(input.as_str()) {
+                            StateUpdate::Replace
+                        } else {
+                            StateUpdate::Append
+                        }
+                    })
+            };
             if matches!(update, StateUpdate::Replace) {
                 anyhow::ensure!(
-                    declared.is_none_or(|(group, _)| group.sequence_axis.is_none()),
+                    indexed || declared.is_none_or(|(group, _)| group.sequence_axis.is_none()),
                     "state '{input}' whole replacement must not claim a prefix-reuse sequence axis"
                 );
                 anyhow::ensure!(
@@ -759,7 +771,9 @@ impl NativeStateBindings {
             };
             let fixed_kv = declared.and_then(|(group, port)| fixed_kv_access(group, port, &update));
             let positions = io.and_then(|io| io.position_ids_input.as_deref());
-            let aliasable = fixed_kv == Some(FixedKvAccess::MayAlias);
+            // A declared write-start vector is not the per-token position proof
+            // used by the fixed-slot alias and verification optimizations.
+            let aliasable = !indexed && fixed_kv == Some(FixedKvAccess::MayAlias);
             let multi_slot_alias_producer = if aliasable {
                 positions.and_then(|positions| {
                     fixed_multi_slot_partition(session.graph(), input, output, positions)
@@ -783,7 +797,7 @@ impl NativeStateBindings {
                 });
             let verify_contract = positions
                 .filter(|_| {
-                    fixed_kv.is_some()
+                    !indexed && fixed_kv.is_some()
                         && matches!(meta.dtype, DataType::Float16 | DataType::Float8E4M3FN)
                         && declared.is_some_and(|(group, _)| {
                             nxrt_metadata::named_state_kv_layout(&group.layout)

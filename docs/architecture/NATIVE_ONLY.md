@@ -262,3 +262,16 @@ session. They share sampling primitives with Native but omit product
 scheduling and output transactions, so timings include different host
 work. Both multi-turn arms render the whole conversation. Compare token
 IDs before reusing a prefix and replay the last unprocessed token once.
+
+### Fixed scatter decoder packages
+
+The Native host executor binds both rank-one INT64 control inputs from the
+declared static cache ABI. TensorScatter starts at the committed length.
+Attention sees the length after the valid input rows. Limit the cursor by
+the physical capacity and the package context. The graph returns complete
+replacement buffers, so snapshots retain fixed state and no paged storage
+is inferred. An indexed update alone grants no right to alias memory.
+
+The independent ORT test arm checks cold greedy sequences, top-eight scores
+and Native MTP against target-only generation. These comparisons use raw
+sessions and do not share the production decoding loop.

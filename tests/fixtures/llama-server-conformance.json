@@ -10339,9 +10339,9 @@
       "package_manifest": "crates/nxrt-engine/Cargo.toml",
       "source": "crates/nxrt-engine/tests/startup_lora.rs",
       "target": "test:startup_lora",
-      "test": "startup_lora_runs_native_and_rejects_unsupported_backends_or_devices",
+      "test": "startup_lora_runs_native_and_rejects_unsupported_devices",
       "execution_contract": "Source-linked synthetic Native CPU startup LoRA definition; inspect the revision-bound actual receipt. No CUDA device execution claim.",
-      "assertions": "Native executes the declared low-rank capability; explicit ORT and CUDA device choices reject before publication without switching to base output or another device.",
+      "assertions": "Native executes the declared low-rank capability; an explicit unsupported CUDA device rejects before publication without switching to base output or another device.",
       "source_markers": [],
       "required_features": []
     },

@@ -855,6 +855,8 @@ enum NativeStepInputSource {
     PositionIds,
     LogitsIndices,
     ValidTokens,
+    CacheWriteStart,
+    CacheValidLength,
     Routed,
 }
 

@@ -12,11 +12,12 @@
 //! ```
 #![cfg(feature = "native-cuda")]
 
+#[path = "common/reference.rs"]
+mod reference;
+
 use std::path::{Path, PathBuf};
 
-use nxrt_engine::{
-    Engine, EngineConfig, EngineDecodeBackend, GenerateRequest, GenerateResult, NativeDecodeDevice,
-};
+use nxrt_engine::{Engine, EngineConfig, GenerateRequest, GenerateResult, NativeDecodeDevice};
 
 const DEFAULT_MODEL_DIR: &str = "/home/justinchu/mobius/.scratch/qwen3-0.6b-int4-cuda-postfix";
 const PROMPT: &str = "The capital of France is";
@@ -55,11 +56,10 @@ fn model_dir() -> Option<PathBuf> {
     }
 }
 
-fn generate(dir: &Path, backend: EngineDecodeBackend) -> anyhow::Result<GenerateResult> {
+fn generate(dir: &Path) -> anyhow::Result<GenerateResult> {
     let mut engine = Engine::from_dir(
         dir,
         EngineConfig {
-            decode_backend: backend,
             native_device: Some(NativeDecodeDevice::Cuda { index: Some(0) }),
             ..EngineConfig::default()
         },
@@ -94,7 +94,7 @@ fn qwen3_0_6b_native_cuda_is_coherent_and_matches_ort_for_32_tokens() -> anyhow:
         "Qwen3 ORT parity lock requires CUDAExecutionProvider; available providers: {providers:?}"
     );
 
-    let native = generate(&dir, EngineDecodeBackend::Native)?;
+    let native = generate(&dir)?;
     assert_eq!(
         native.token_ids, EXPECTED_TOKENS,
         "native CUDA Qwen3 greedy stream drifted from the validated anchor"
@@ -105,13 +105,18 @@ fn qwen3_0_6b_native_cuda_is_coherent_and_matches_ort_for_32_tokens() -> anyhow:
         native.text
     );
 
-    let ort = generate(&dir, EngineDecodeBackend::Ort)?;
+    let ort = reference::Oracle::open(&dir)?.greedy(
+        PROMPT.to_owned().into(),
+        EXPECTED_TOKENS.len(),
+        |_| Ok(()),
+    )?;
     assert_eq!(
-        ort.token_ids, EXPECTED_TOKENS,
+        ort, EXPECTED_TOKENS,
         "ORT CUDA Qwen3 greedy stream drifted from the validated anchor"
     );
     assert_eq!(
-        native.token_ids, ort.token_ids,
+        native.token_ids.as_slice(),
+        ort,
         "native CUDA diverged from ORT CUDA within the 32-token parity horizon"
     );
     eprintln!(
