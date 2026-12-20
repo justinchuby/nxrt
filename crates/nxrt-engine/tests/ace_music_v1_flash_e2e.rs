@@ -330,35 +330,52 @@ fn resident_window_pipeline_matches_serial_render_and_resets() -> anyhow::Result
     pipeline["additional_workflows"] = json!({"incremental":stream});
     std::fs::write(&path, serde_json::to_vec(&doc)?)?;
     let mut engine = Engine::from_dir(dir.path(), native_cpu_config())?;
-    for n in [1281, 7, 769] {
+    let factory = engine.invocation_worker_factory()?;
+    // All graph sources and named program metadata must already be resident.
+    dir.close()?;
+    let render = |engine: &mut Engine,
+                  n: i64,
+                  name: Option<&str>,
+                  extent: i64,
+                  control: Option<nxrt_engine::GenerationControl>|
+     -> anyhow::Result<Vec<f32>> {
         let codes: Vec<i64> = (0..n).map(|i| i / 512 + 1).collect();
-        let mut run = |name,
-                       extent,
-                       control: Option<nxrt_engine::GenerationControl>|
-         -> anyhow::Result<Vec<f32>> {
-            let req = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(
-                vec![],
-            )))
-            .with_input("extent", Value::from_slice_i64(&[extent], &[1])?)
-            .with_input("prompt_ids", Value::from_slice_i64(&[1, 2], &[1, 2])?)
-            .with_input("lyric_ids", Value::from_slice_i64(&[3], &[1, 1])?)
-            .with_input("music_codes", Value::from_slice_i64(&codes, &[n])?)
-            .with_input(
-                "noise",
-                Value::from_slice_f32(&vec![0.; n as usize * 128], &[n, 128])?,
-            );
-            let req = match control {
-                Some(c) => req.with_generation_control(c),
-                None => req,
-            };
-            Ok(engine
-                .run_named_pipeline_outputs(name, req)?
-                .aggregate("audio")
-                .unwrap()
-                .to_vec_f32()?)
+
+        let req =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_input("extent", Value::from_slice_i64(&[extent], &[1])?)
+                .with_input("prompt_ids", Value::from_slice_i64(&[1, 2], &[1, 2])?)
+                .with_input("lyric_ids", Value::from_slice_i64(&[3], &[1, 1])?)
+                .with_input("music_codes", Value::from_slice_i64(&codes, &[n])?)
+                .with_input(
+                    "noise",
+                    Value::from_slice_f32(&vec![0.; n as usize * 128], &[n, 128])?,
+                );
+        let req = match control {
+            Some(c) => req.with_generation_control(c),
+            None => req,
         };
+        Ok(engine
+            .run_named_pipeline_outputs(name, req)?
+            .aggregate("audio")
+            .unwrap()
+            .to_vec_f32()?)
+    };
+    let sibling = std::thread::spawn(move || {
+        render(
+            &mut factory.build_worker()?,
+            7,
+            Some("incremental"),
+            7,
+            None,
+        )
+    });
+    let mut short = Vec::new();
+    for n in [1281, 7, 769] {
+        let mut run = |name, extent, control| render(&mut engine, n, name, extent, control);
         let expected = run(None, n, None)?;
         if n == 7 {
+            short = expected.clone();
             let error = run(Some("incremental"), n - 1, None).unwrap_err();
             assert!(
                 format!("{error:#}").contains("must have 6 rows"),
@@ -388,6 +405,7 @@ fn resident_window_pipeline_matches_serial_render_and_resets() -> anyhow::Result
         assert_eq!(run(Some("incremental"), n, None)?, expected);
         assert!(engine.native_component_run_count().unwrap() > n as u64);
     }
+    assert_eq!(sibling.join().unwrap()?, short);
     Ok(())
 }
 

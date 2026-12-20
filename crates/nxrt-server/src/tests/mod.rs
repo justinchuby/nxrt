@@ -3400,7 +3400,7 @@ async fn multiple_workers_still_refuse_a_second_turn_on_one_session() {
 #[test]
 fn multiple_native_workers_fail_closed_for_composite_workflows() {
     let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/onnx_genai_workflows/speech_wav");
+        .join("../../tests/fixtures/onnx_genai_workflows/realtime");
     let error = match AppState::load_with_config(
         &model_dir,
         Some("composite".to_string()),

@@ -3334,7 +3334,81 @@ pub(crate) use workflow::{
 
 pub(crate) use workflow::workflow_literal_value_with_shape;
 
+fn invocation_local(program: &WorkflowSpec) -> bool {
+    program.effects.is_empty()
+        && program
+            .state
+            .values()
+            .all(|s| s.scope == nxrt_metadata::WorkflowStateScope::Invocation)
+        && program.components.values().all(|c| c.effects.is_empty())
+}
+
+/// Only immutable, admitted sources cross owner threads. Each owner builds
+/// its own sessions, scratch storage and resident program bindings locally.
+pub(crate) struct InvocationSources {
+    plan: Arc<runtime_state::WorkflowPlan>,
+    models: WorkflowModels,
+    components: NativeProgramSources,
+    scope: crate::ProcessorAllocationScope,
+}
+
+impl InvocationSources {
+    pub(crate) fn build(&self) -> anyhow::Result<WorkflowRuntime> {
+        let mut components = self.components.build()?;
+        anyhow::ensure!(
+            !components.has_semantic_execution_state()?,
+            "parallel workflow placement introduced persistent kernel state. Use --parallel 1"
+        );
+        let runtime = WorkflowRuntime {
+            plan: Arc::clone(&self.plan),
+            worker: runtime_state::WorkerRuntimeState::new(self.scope.clone()),
+            backend: runtime_state::WorkerBackend::new(
+                self.models
+                    .sibling(self.models.assets.directory.clone(), &Default::default()),
+                Some(RefCell::new(components)),
+            ),
+        };
+        runtime.admit_named_programs()?;
+        Ok(runtime)
+    }
+}
+
 impl WorkflowRuntime {
+    pub(crate) fn invocation_sources(&self) -> anyhow::Result<InvocationSources> {
+        self.require_execution_admitted()?;
+        anyhow::ensure!(
+            self.plan.decode_backend == EngineDecodeBackend::Native
+                && self.plan.adapter_service.is_none()
+                && self.plan.speculative.is_none()
+                && self.worker.hosted_program_sources.borrow().is_none()
+                && invocation_local(&self.plan.workflow)
+                && self
+                    .worker
+                    .named_programs
+                    .borrow()
+                    .values()
+                    .all(|p| invocation_local(&p.plan.workflow)),
+            "parallel invocation workers require independent Native workflows with invocation-local state, no effects, adapters or hosted decoding. Use --parallel 1"
+        );
+        let components = self
+            .backend
+            .native_components
+            .as_ref()
+            .context("parallel workflow requires Native graph sessions. Use --parallel 1")?
+            .try_borrow_mut()
+            .context("workflow components are busy. Create workers before serving requests")?
+            .invocation_sources()?;
+        Ok(InvocationSources {
+            plan: Arc::clone(&self.plan),
+            models: self.backend.models.sibling(
+                self.backend.models.assets.directory.clone(),
+                &Default::default(),
+            ),
+            components,
+            scope: self.worker.session_allocation_scope.clone(),
+        })
+    }
+
     pub(crate) fn run_named_program_outputs(
         &self,
         name: &str,
@@ -3407,12 +3481,7 @@ impl WorkflowRuntime {
                         && self.worker.hosted_program_sources.borrow().is_none()
                         && [&workflow, &self.plan.workflow]
                             .iter()
-                            .all(|p| p.effects.is_empty()
-                                && p.state
-                                    .values()
-                                    .all(|s| s.scope
-                                        == nxrt_metadata::WorkflowStateScope::Invocation)
-                                && p.components.values().all(|c| c.effects.is_empty())),
+                            .all(|p| invocation_local(p)),
                     "resident program '{name}' requires invocation-local, effect-free workflows on the same graph worker"
                 );
                 None

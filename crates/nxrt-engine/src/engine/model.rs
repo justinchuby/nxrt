@@ -149,7 +149,7 @@ impl Engine {
     /// from the workflow so a caller sees one authoritative answer.
     pub(crate) fn from_workflow(
         workflow: crate::pipeline::WorkflowRuntime,
-        governor: EngineResourceGovernor,
+        governor: impl Into<Arc<EngineResourceGovernor>>,
         context_limit: Option<std::num::NonZeroUsize>,
     ) -> anyhow::Result<Box<Self>> {
         let decode_backend = workflow.decode_backend();
@@ -179,7 +179,7 @@ impl Engine {
             prefix_cache: PrefixCache::new(),
             kv_model: None,
             scheduler: Scheduler::new(nxrt_scheduler::SchedulerConfig::default()),
-            governor: Arc::new(governor),
+            governor: governor.into(),
             workflow_sessions: HashMap::new(),
             workflow_session_ids: SharedSessionIds::new(),
             native_session: None,
