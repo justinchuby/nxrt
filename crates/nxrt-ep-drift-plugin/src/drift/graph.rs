@@ -33,7 +33,6 @@ use super::{
     row_binding::{RowBinding, RowIndexCompiler},
 };
 
-mod row_l2;
 mod snake;
 
 static L2_NORMALIZATION_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
@@ -3002,26 +3001,6 @@ fn compile_graph(
                     .map_err(|e| invalid(format!("missing Snake output: {e}")))?;
                 skipped_views.extend(matched.nodes().iter().copied().filter(|&id| id != root));
                 snakes.insert(root, fusion);
-            }
-        }
-    }
-    let mut row_norms = HashMap::new();
-    if subgroup
-        && graph
-            .nodes()
-            .values()
-            .any(|n| n.op_type == "ReduceSumSquare")
-        && builder.supports_x_workgroup(32)?
-    {
-        for matched in matcher
-            .find_matches(&row_l2::PATTERN, closed_options())
-            .map_err(|e| invalid(format!("matching row L2 normalization: {e}")))?
-        {
-            if let Some(fusion) = row_l2::RowNorm::recognize(graph, &matched) {
-                let root = capture_node(&matched, "out")
-                    .map_err(|e| invalid(format!("missing L2 output: {e}")))?;
-                skipped_views.extend(matched.nodes().iter().copied().filter(|&id| id != root));
-                row_norms.insert(root, fusion);
             }
         }
     }
@@ -6197,13 +6176,6 @@ MAIN_FUNCTION($0) {{
                 .map(|v| bind_value(graph, &mut builder, &mut values, v));
             let result = snake::emit(&mut builder, [x?, a?, b?], tensor(graph, fusion.output)?)?;
             values.insert(fusion.output, result);
-            continue;
-        }
-        if let Some(norm) = row_norms.remove(&id) {
-            let x = bind_value(graph, &mut builder, &mut values, norm.input)?;
-            let epsilon = bind_value(graph, &mut builder, &mut values, norm.epsilon)?;
-            let result = norm.emit(&mut builder, &x, &epsilon, tensor(graph, norm.output)?)?;
-            values.insert(norm.output, result);
             continue;
         }
         if let Some(x) = l2_normalizations.remove(&id) {
