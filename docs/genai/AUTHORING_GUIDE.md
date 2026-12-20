@@ -347,6 +347,12 @@ in-place KV bindings bypass it. The engine retains at most 32 entries under
 to disable reuse, including when requests must be isolated. A cache miss or
 insufficient cache space leaves the ordinary execution path available.
 
+For overlapping calls with the same input fingerprint, a worker waits up to
+three seconds per component for publication. It verifies all inputs against the
+snapshot before reuse. If the producer fails, the next worker can compute
+and publish its own result. A worker that times out can execute independently
+without replacing the pending result.
+
 ### Branching a score
 
 To branch a score, load the standalone `continue_codes` variant. Set
