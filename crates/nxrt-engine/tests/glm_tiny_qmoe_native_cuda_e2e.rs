@@ -1,11 +1,11 @@
 //! Native eager-decode regression for the deterministic tiny GLM-5.2
 //! DSA-MoE fixture emitted with two `pkg.nxrt._private::IndexShare` nodes and fused QMoE.
 //!
-//! This native-CUDA regression requires both `cuda` and `native-backend`:
+//! This native-CUDA regression requires `native-cuda`:
 //!
 //! ```bash
 //! CUDA_VISIBLE_DEVICES=1 cargo test -p nxrt-engine \
-//!   --features cuda,native-backend glm_tiny_qmoe
+//!   --features native-cuda glm_tiny_qmoe
 //! ```
 //!
 //! The committed fixture is reproducible with:

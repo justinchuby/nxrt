@@ -1,17 +1,16 @@
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 use crate::{ServerConfig, models_config::ModelSpec};
 pub(crate) use nxrt_serving::registry::*;
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 use std::{
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn bare_gguf_unload_and_waiter_cancellation_cannot_publish_stale_candidates() {
         for disconnect in [false, true] {
@@ -93,7 +92,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod shutdown_load_tests {
     use super::*;
     #[tokio::test]
@@ -198,10 +197,10 @@ mod shutdown_load_tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod lifecycle_tests;
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod phase_d_multi_model_tests {
     use super::*;
     use axum::{
@@ -217,7 +216,6 @@ mod phase_d_multi_model_tests {
         serde_json::from_slice(&bytes).expect("parse json response")
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn admin_http_pin_unpin_and_reload_endpoints() {
         let model_dir =

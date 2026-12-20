@@ -1,5 +1,4 @@
 //! Runtime acceptance for aliases that the static route audit cannot verify.
-#![cfg(feature = "native-backend")]
 
 use axum::{
     body::{Body, to_bytes},

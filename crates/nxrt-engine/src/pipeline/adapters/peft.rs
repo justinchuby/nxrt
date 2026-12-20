@@ -5,7 +5,6 @@ use nxrt_metadata::{AdapterArtifact, AdapterWeightArtifact};
 use nxrt_model_io::{DecodedPair, peft_lora};
 use std::{collections::HashMap, io::Read, path::Path};
 
-#[cfg(any(test, feature = "native-backend"))]
 pub(super) mod inventory;
 
 fn reserve(authority: &dyn MemoryGovernor, bytes: u64) -> anyhow::Result<MemoryLease> {
@@ -109,7 +108,6 @@ pub(super) fn configuration(
 pub(super) struct NormalizedPeft {
     pub(super) targets: HashMap<String, JsonTarget>,
     pub(super) config_digest: [u8; 32],
-    #[cfg(feature = "native-backend")]
     pub(super) header_digest: [u8; 32],
 }
 
@@ -154,13 +152,11 @@ pub(super) fn load(
             })?;
         targets.insert(prefix.to_owned(), JsonTarget { a, b });
     }
-    #[cfg(feature = "native-backend")]
     let header_digest = super::content_digest(source.header_prefix());
     source.finish()?;
     Ok(NormalizedPeft {
         targets,
         config_digest: configuration.digest(),
-        #[cfg(feature = "native-backend")]
         header_digest,
     })
 }

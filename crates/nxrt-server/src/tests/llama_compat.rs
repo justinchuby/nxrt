@@ -42,7 +42,6 @@ fn startup_constraint_fixture() -> tempfile::TempDir {
     scratch
 }
 
-#[cfg(feature = "native-backend")]
 #[tokio::test]
 async fn preset_output_defaults_isolate_real_native_models_and_protocol_presence() {
     let scratch = startup_constraint_fixture();
@@ -1902,7 +1901,6 @@ fn llama_sentinels_and_parameter_spellings_are_preserved() {
     }
 }
 
-#[cfg(feature = "native-backend")]
 #[tokio::test]
 async fn repetition_penalty_alias_survives_http_validation_and_reports_effective_value() {
     let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");

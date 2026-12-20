@@ -31,7 +31,6 @@ fn package() -> PathBuf {
         .join("../../tests/fixtures/onnx_genai_workflows/static_cache")
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_indexed_scatter_expansion_preserves_committed_rows_on_later_failure() -> anyhow::Result<()>
 {
@@ -433,7 +432,6 @@ fn static_cache_rejects_a_negative_destination() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 #[test]
 fn context_ceiling_keeps_authored_fixed_cache_physical_extent_and_actual_raw_backing()
 -> anyhow::Result<()> {

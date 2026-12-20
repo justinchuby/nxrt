@@ -21,7 +21,7 @@
 //! ```bash
 //! QWEN3_6_27B_CUDA_E2E_DIR=/home/justinchu/mary-models/qwen3.6-27b-int4-cuda \
 //! CUDA_VISIBLE_DEVICES=2 cargo test -p nxrt-engine \
-//!   --features cuda,native-backend --test native_autoderive_io_cuda_e2e \
+//!   --features native-cuda --test native_autoderive_io_cuda_e2e \
 //!   -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

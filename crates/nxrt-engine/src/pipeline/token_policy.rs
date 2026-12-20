@@ -134,13 +134,6 @@ fn invoked_components(
 enum SelectionEdgeMode<'a> {
     TokenIdentity,
     MediaDependency,
-    #[cfg_attr(
-        not(feature = "native-backend"),
-        expect(
-            dead_code,
-            reason = "Selected media dependency is constructed only by the Native streaming admission helper"
-        )
-    )]
     SelectedMediaDependency(&'a str),
 }
 
@@ -369,7 +362,6 @@ fn validate_selection_edges(
 
 /// Reuse the canonical causal selection proof for one explicit audio boundary.
 /// An opaque graph's declared edges prove dependency, not its internal mathematics.
-#[cfg(feature = "native-backend")]
 pub(super) fn validate_streaming_media_edges(
     workflow: &WorkflowSpec,
     output: &str,
@@ -1882,7 +1874,6 @@ graph {name: "authored_graph_owned_sampler"
         )
     }
 
-    #[cfg(feature = "native-backend")]
     fn capped_native(path: &std::path::Path) -> Engine {
         Engine::from_dir(
             path,
@@ -1895,7 +1886,6 @@ graph {name: "authored_graph_owned_sampler"
         )
         .unwrap()
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn explicit_global_context_ceiling_stops_real_interpreted_native_generation_and_retries() {
         let root = copied_fixture();
@@ -1955,7 +1945,6 @@ graph {name: "authored_graph_owned_sampler"
             .unwrap();
         assert_eq!(retry.token_ids.len(), 1);
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn interpreted_global_context_ceiling_counts_actual_carried_prompt_before_native_forward() {
         let root = copied_fixture();
@@ -2015,7 +2004,6 @@ graph {name: "authored_graph_owned_sampler"
         assert_eq!(result.finish_reason, FinishReason::Length);
         assert!(engine.native_component_run_count().unwrap() > before);
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn configured_generation_ceiling_refuses_graph_owned_sampler_before_native_forward() {
         let root = copied_fixture();
@@ -2040,7 +2028,6 @@ graph {name: "authored_graph_owned_sampler"
         );
         assert_eq!(engine.native_component_run_count().unwrap(), before);
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn interpreted_computed_media_runtime_policy_masks_a_real_forbidden_raw_argmax() {
         interpreted_computed_media_runtime_policy_masks_a_real_forbidden_raw_argmax_for_backend(
@@ -2090,7 +2077,6 @@ graph {name: "authored_graph_owned_sampler"
             }
         }
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn interpreted_policy_budget_zero_one_and_live_end_force_actual_selection() {
         interpreted_policy_budget_zero_one_and_live_end_force_actual_selection_for_backend(
@@ -2140,7 +2126,6 @@ graph {name: "authored_graph_owned_sampler"
             assert_eq!(result.token_ids.as_slice(), expected);
         }
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn invalid_interpreted_prefix_rejects_before_admission_output_and_nodes_then_retries() {
         invalid_interpreted_prefix_rejects_before_admission_output_and_nodes_then_retries_for_backend(EngineDecodeBackend::Native);
@@ -2224,7 +2209,6 @@ graph {name: "authored_graph_owned_sampler"
             "failed preparation must return scheduler admission for a valid same-runtime retry"
         );
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn live_end_after_real_graph_forward_and_aborted_turn_restore_effects_and_control_isolation() {
         live_end_after_real_graph_forward_and_aborted_turn_restore_effects_and_control_isolation_for_backend(EngineDecodeBackend::Native);
@@ -2344,7 +2328,6 @@ graph {name: "authored_graph_owned_sampler"
             Some(2)
         );
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn constant_binding_and_declared_auxiliary_generation_never_advertise_complete_metrics() {
         constant_binding_and_declared_auxiliary_generation_never_advertise_complete_metrics_for_backend(EngineDecodeBackend::Native);
@@ -2429,7 +2412,6 @@ graph {name:"actual_input_preparation"
                     engine.component_invocations().get("helper_tokens").copied(),
                     auxiliary.then_some(1)
                 );
-                #[cfg(feature = "native-backend")]
                 if backend == EngineDecodeBackend::Native {
                     assert_eq!(
                         engine.native_component_run_count(),
@@ -2440,7 +2422,6 @@ graph {name:"actual_input_preparation"
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn real_recurrent_decoder_without_logical_context_executes_but_is_explicitly_uncovered() {
         real_recurrent_decoder_without_logical_context_executes_but_is_explicitly_uncovered_for_backend(EngineDecodeBackend::Native);
@@ -2566,7 +2547,6 @@ graph {name:"actual_recurrent_accumulator"
             assert_eq!(result.token_ids.as_slice(), [4, 4]);
             assert_eq!(engine.component_invocations().get("decoder"), Some(&2));
             assert_eq!(engine.component_invocations().get("prepare"), Some(&1));
-            #[cfg(feature = "native-backend")]
             if backend == EngineDecodeBackend::Native {
                 assert_eq!(engine.native_component_run_count(), Some(3));
             }
@@ -2657,7 +2637,6 @@ graph {name:"actual_full_prefix_append"
         root
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn stateless_full_prefix_and_single_token_forgetting_have_distinct_actual_coverage() {
         stateless_full_prefix_and_single_token_forgetting_have_distinct_actual_coverage_for_backend(
@@ -2705,7 +2684,6 @@ graph {name:"actual_full_prefix_append"
                     if full_prefix { &[4, 5] } else { &[4, 25] }
                 );
                 assert_eq!(engine.component_invocations().get("decoder"), Some(&2));
-                #[cfg(feature = "native-backend")]
                 if backend == EngineDecodeBackend::Native {
                     assert_eq!(
                         engine.native_component_run_count(),
@@ -2731,7 +2709,6 @@ graph {name:"actual_full_prefix_append"
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn real_hidden_or_auxiliary_target_rows_keep_work_without_forging_logical_rate() {
         real_hidden_or_auxiliary_target_rows_keep_work_without_forging_logical_rate_for_backend(
@@ -2832,7 +2809,6 @@ graph {name:"actual_post_decoder_target_adapter"
                         .copied(),
                     matches!(source, TargetSource::Auxiliary).then_some(2)
                 );
-                #[cfg(feature = "native-backend")]
                 if backend == EngineDecodeBackend::Native {
                     assert_eq!(
                         engine.native_component_run_count(),
@@ -2865,7 +2841,6 @@ graph {name:"actual_post_decoder_target_adapter"
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn graph_owned_sampler_runs_its_authored_graph_and_refuses_rust_masks_before_admission() {
         graph_owned_sampler_runs_its_authored_graph_and_refuses_rust_masks_before_admission_for_backend(EngineDecodeBackend::Native);
@@ -3082,7 +3057,6 @@ graph {name:"actual_post_decoder_target_adapter"
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_interpreted_policy_executes_after_real_ort_load_refusal_in_fresh_process() {
         const CHILD: &str = "NXRT_HOSTED_POLICY_NO_ORT_CHILD";
@@ -3156,7 +3130,6 @@ graph {name:"actual_post_decoder_target_adapter"
         assert_eq!(engine.component_invocations().get("target"), Some(&1));
         println!("actual ORT refusal and Native interpreted token mask verified");
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn declared_selection_abi_requires_host_and_tokenizer_even_without_request_controls() {
         declared_selection_abi_requires_host_and_tokenizer_even_without_request_controls_for_backend(EngineDecodeBackend::Native);
@@ -3257,7 +3230,6 @@ graph {name:"actual_post_decoder_target_adapter"
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn explicit_padded_output_extent_runs_authored_native_policy_without_prefix_or_max_input_inference()
     -> anyhow::Result<()> {
@@ -3624,7 +3596,6 @@ graph {name:"actual_post_decoder_target_adapter"
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn multiple_policy_vocabularies_and_dynamic_provider_width_preserve_one_authority() {
         multiple_policy_vocabularies_and_dynamic_provider_width_preserve_one_authority_for_backend(
@@ -4000,7 +3971,6 @@ graph {{name: "explicit_other_vocabulary"
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn mixed_selection_branches_refuse_early_and_owned_branches_execute_both_paths() {
         mixed_selection_branches_refuse_early_and_owned_branches_execute_both_paths_for_backend(
@@ -4096,7 +4066,7 @@ graph {{name: "explicit_other_vocabulary"
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod structured_tests {
     use super::*;
     fn fixture() -> std::path::PathBuf {

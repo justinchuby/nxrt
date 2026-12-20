@@ -3,7 +3,6 @@ use crate::engine::*;
 
 /// Unique physical-turn output authority. Only the Native participant mints
 /// these keys and its successful commit creates the matching receipt.
-#[cfg(feature = "native-backend")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NativeOutputPhase {
     Open,
@@ -11,19 +10,16 @@ enum NativeOutputPhase {
     Committed,
     Aborted,
 }
-#[cfg(feature = "native-backend")]
 #[derive(Clone)]
 pub(crate) struct NativeTurnOutputAuthority {
     turn: std::rc::Rc<std::cell::Cell<NativeOutputPhase>>,
     physical_origin: std::sync::Arc<()>,
     logical_identity: crate::native_decode::NativeLogicalStateIdentity,
 }
-#[cfg(feature = "native-backend")]
 pub(crate) struct NativeCommittedTurn {
     authority: NativeTurnOutputAuthority,
     _outcome: crate::pipeline::TurnTransactionOutcome,
 }
-#[cfg(feature = "native-backend")]
 impl NativeTurnOutputAuthority {
     pub(crate) fn logical_identity(&self) -> crate::native_decode::NativeLogicalStateIdentity {
         self.logical_identity
@@ -70,12 +66,10 @@ impl NativeTurnOutputAuthority {
             && self.turn.get() == NativeOutputPhase::Committed
     }
 }
-#[cfg(feature = "native-backend")]
 pub(crate) enum NativeBufferedExecution {
     Direct(Box<GenerateResult>),
     Speculative(Box<crate::native_speculative::PendingNativeBufferedGeneration>),
 }
-#[cfg(feature = "native-backend")]
 impl std::ops::Deref for NativeBufferedExecution {
     type Target = GenerateResult;
     fn deref(&self) -> &Self::Target {
@@ -85,7 +79,6 @@ impl std::ops::Deref for NativeBufferedExecution {
         }
     }
 }
-#[cfg(feature = "native-backend")]
 impl std::ops::DerefMut for NativeBufferedExecution {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
@@ -94,7 +87,6 @@ impl std::ops::DerefMut for NativeBufferedExecution {
         }
     }
 }
-#[cfg(feature = "native-backend")]
 impl NativeBufferedExecution {
     pub(crate) fn prepare_history(
         self,
@@ -109,17 +101,14 @@ impl NativeBufferedExecution {
         Ok(PreparedNativeBufferedExecution { output, history })
     }
 }
-#[cfg(feature = "native-backend")]
 enum PreparedNativeBufferedOutput {
     Direct(Box<GenerateResult>),
     Speculative(Box<crate::native_speculative::PreparedNativeBufferedGeneration>),
 }
-#[cfg(feature = "native-backend")]
 pub(crate) struct PreparedNativeBufferedExecution {
     output: PreparedNativeBufferedOutput,
     history: crate::TokenIds,
 }
-#[cfg(feature = "native-backend")]
 impl PreparedNativeBufferedExecution {
     pub(crate) fn complete(
         self,
@@ -141,7 +130,6 @@ impl PreparedNativeBufferedExecution {
 /// Contain a Native state operation at a transaction boundary. Provider
 /// panics become ordinary rollback errors so every remaining participant and
 /// logical-owner poison/recovery path still runs.
-#[cfg(feature = "native-backend")]
 pub(crate) fn native_state_boundary<T>(
     operation: &str,
     work: impl FnOnce() -> anyhow::Result<T>,
@@ -161,7 +149,6 @@ pub(crate) fn native_state_boundary<T>(
     }
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) struct NativeDecoderTurnParticipant {
     #[cfg(feature = "native-cuda")]
     pub(crate) cuda_owner_swap: Option<CudaOwnerSwapUndo>,
@@ -218,7 +205,6 @@ impl CudaOwnerSwapUndo {
     }
 }
 
-#[cfg(feature = "native-backend")]
 #[derive(Clone, Copy)]
 pub(crate) enum NativeSessionTarget {
     /// An implementation cache for a stateless request, not a named conversation.
@@ -226,7 +212,6 @@ pub(crate) enum NativeSessionTarget {
     Conversation(SessionId),
 }
 
-#[cfg(feature = "native-backend")]
 impl NativeSessionTarget {
     pub(crate) fn id(&self) -> SessionId {
         match self {
@@ -235,13 +220,11 @@ impl NativeSessionTarget {
     }
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) struct NativePreparedSessionPrompt {
     pub(crate) prefix: crate::decode_loop::PreparedPrompt,
     pub(crate) semantic_snapshot: Option<(Vec<TokenId>, Arc<NativePrefixSnapshot>)>,
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) fn native_semantic_prefix_key(
     native: &crate::native_decode::NativeDecodeSession,
     prefix: &[TokenId],
@@ -267,7 +250,6 @@ pub(crate) fn native_semantic_prefix_key(
     key
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) enum NativeTurnBaseline {
     Empty,
     Resident {
@@ -292,7 +274,6 @@ pub(crate) enum NativeTurnBaseline {
     },
 }
 
-#[cfg(feature = "native-backend")]
 impl NativeTurnBaseline {
     fn len(&self) -> Option<usize> {
         match self {
@@ -305,7 +286,6 @@ impl NativeTurnBaseline {
     }
 }
 
-#[cfg(feature = "native-backend")]
 #[derive(Clone, Copy)]
 pub(crate) enum NativeTurnPreparation {
     ResolvePromptPrefix,
@@ -313,7 +293,6 @@ pub(crate) enum NativeTurnPreparation {
     ResetPhysicalState,
 }
 
-#[cfg(feature = "native-backend")]
 impl NativeDecoderTurnParticipant {
     pub(crate) fn output_authority(&self) -> &NativeTurnOutputAuthority {
         &self.output_authority

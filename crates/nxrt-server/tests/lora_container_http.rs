@@ -1,5 +1,4 @@
 //! HF PEFT-only and GGUF-only catalogues must select the same actual portable source.
-#![cfg(feature = "native-backend")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},

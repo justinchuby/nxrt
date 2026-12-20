@@ -26,7 +26,7 @@
 //! ```bash
 //! GPT_OSS_20B_CUDA_DIR=/home/justinchu/.foundry/cache/models/Microsoft/gpt-oss-20b-generic-cpu-1/v1 \
 //! CUDA_VISIBLE_DEVICES=2 cargo test -p nxrt-engine \
-//!   --features native-backend,cuda --test gpt_oss_20b_decode_lock \
+//!   --features native-cuda --test gpt_oss_20b_decode_lock \
 //!   -- --ignored --test-threads=1 --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

@@ -442,7 +442,6 @@ mod admission_tests {
         driver.shutdown();
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn portable_native_workflow_missing_ack_is_uncertain() {
         let (response, imported) = oneshot::channel::<anyhow::Result<()>>();
@@ -453,20 +452,17 @@ mod admission_tests {
         ));
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn portable_native_workflow_migrates_between_two_real_serving_workers()
     -> anyhow::Result<()> {
         verify_portable_workflow_migration(false).await
     }
 
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn portable_native_workflow_retirement_failure_keeps_destination() -> anyhow::Result<()> {
         verify_portable_workflow_migration(true).await
     }
 
-    #[cfg(feature = "native-backend")]
     async fn verify_portable_workflow_migration(fail_retirement: bool) -> anyhow::Result<()> {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/decoder");
@@ -648,7 +644,6 @@ mod admission_tests {
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn i32_max_owners_are_refused_by_real_host_backing_before_additional_workers() {
         use nxrt_engine::MemoryAuthorityProvider;
@@ -732,7 +727,6 @@ mod admission_tests {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_partial_startup_joins_owner_and_releases_canonical_memory() {
         use nxrt_engine::MemoryAuthorityProvider;
@@ -1142,7 +1136,6 @@ mod admission_tests {
             transcription: None,
             realtime: None,
             runtime_sampling: false,
-            #[cfg(feature = "native-backend")]
             has_native_decode_session: false,
             speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: crate::driver::WorkflowFacts {
@@ -1183,12 +1176,7 @@ mod admission_tests {
         let mut engine = Engine::from_dir(
             &model_dir,
             nxrt_engine::EngineConfig {
-                decode_backend: if cfg!(feature = "native-backend") {
-                    nxrt_engine::EngineDecodeBackend::Native
-                } else {
-                    nxrt_engine::EngineDecodeBackend::Ort
-                },
-                #[cfg(feature = "native-backend")]
+                decode_backend: nxrt_engine::EngineDecodeBackend::Native,
                 native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
                 ..Default::default()
             },
@@ -1276,7 +1264,6 @@ mod admission_tests {
         );
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_slot_state_and_capacity_are_committed_before_terminal_replies() {
         let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1653,7 +1640,6 @@ mod admission_tests {
             transcription: None,
             realtime: None,
             runtime_sampling: false,
-            #[cfg(feature = "native-backend")]
             has_native_decode_session: false,
             speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: WorkflowFacts {
@@ -1721,7 +1707,6 @@ mod admission_tests {
             transcription: None,
             realtime: None,
             runtime_sampling: false,
-            #[cfg(feature = "native-backend")]
             has_native_decode_session: false,
             speculation: crate::speculation::ResolvedSpeculation::None,
             workflow_facts: WorkflowFacts {
@@ -2223,7 +2208,7 @@ mod driver_delivery_tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod native_batch_queue_tests {
     use super::*;
     use nxrt_engine::TokenBatchSink;
@@ -2539,7 +2524,7 @@ mod native_batch_queue_tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod native_fork_publication_tests {
     use super::*;
 

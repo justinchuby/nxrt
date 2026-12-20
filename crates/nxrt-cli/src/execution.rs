@@ -219,7 +219,6 @@ impl Backend {
                 let snapshot = engine.resource_snapshot();
                 let budget = snapshot.derived_budget;
                 let breakdown = snapshot.breakdown;
-                #[cfg(feature = "native-backend")]
                 let weight_placement =
                     engine
                         .weight_placement_report()
@@ -230,8 +229,6 @@ impl Backend {
                             host_bytes: report.host_bytes,
                             explanation: report.explanation.clone(),
                         });
-                #[cfg(not(feature = "native-backend"))]
-                let weight_placement = None;
                 Some(profile::MemoryUsage {
                     kv_budget_bytes: Some(budget.kv_bytes),
                     kv_max_tokens: Some(budget.max_total_tokens),

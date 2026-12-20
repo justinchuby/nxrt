@@ -459,7 +459,6 @@ mod systemone_audio {
             .unwrap();
         (response.status(), json_body(response).await)
     }
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn systemone_audio_files_alias_executes_native_media_and_preserves_budget() {
         let native_server = |limit| {

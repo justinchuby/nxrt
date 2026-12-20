@@ -1,5 +1,4 @@
 //! Production CLI regression: admitted source files and their embedded prompt template.
-#![cfg(feature = "native-backend")]
 use std::path::Path;
 use std::process::{Command, Output};
 

@@ -7,16 +7,7 @@ use nxrt_metadata::{
     extensions::{DFLASH_FLAT_BLOCK_V1, find},
 };
 
-use crate::engine::{EngineDecodeBackend, PackageExecutionError};
-
-/// Both graph-native speculative drivers execute declared workflow components.
-/// Native availability is a build capability, not a model-family restriction.
-fn component_backend_available(backend: EngineDecodeBackend) -> bool {
-    matches!(
-        backend,
-        EngineDecodeBackend::Auto | EngineDecodeBackend::Ort
-    ) || (cfg!(feature = "native-backend") && backend == EngineDecodeBackend::Native)
-}
+use crate::engine::PackageExecutionError;
 
 type InvocationBindings<'a> = (
     &'a std::collections::BTreeMap<String, String>,
@@ -129,38 +120,26 @@ pub(crate) enum WorkflowExecutionAdmission {
 }
 
 impl WorkflowExecutionAdmission {
-    pub(crate) fn from_metadata(
-        metadata: &InferenceMetadata,
-        backend: EngineDecodeBackend,
-    ) -> Self {
+    pub(crate) fn from_metadata(metadata: &InferenceMetadata) -> Self {
         Self::from_speculative(
             metadata.speculative.as_ref(),
             metadata
                 .pipeline
                 .as_ref()
                 .map(|pipeline| &pipeline.workflow),
-            backend,
         )
     }
 
     pub(crate) fn from_speculative(
         speculative: Option<&SpeculativeContract>,
         workflow: Option<&nxrt_metadata::WorkflowSpec>,
-        backend: EngineDecodeBackend,
     ) -> Self {
         let Some(contract) = speculative else {
             return Self::Admitted;
         };
         match &contract.proposal_execution {
             SpeculativeProposalExecution::CandidateTree { .. } => {
-                let resolved = if component_backend_available(backend) {
-                    resolve_candidate_tree_execution_plan(contract, workflow)
-                } else {
-                    Err(format!(
-                        "backend {backend:?} is unsupported; the production candidate-tree \
-                         executor requires an available workflow component backend; enable native-backend for Native execution"
-                    ))
-                };
+                let resolved = resolve_candidate_tree_execution_plan(contract, workflow);
                 match resolved {
                     Ok(plan) => Self::CandidateTree(Box::new(plan)),
                     Err(reason) => Self::CandidateTreeUnavailable {
@@ -172,8 +151,7 @@ impl WorkflowExecutionAdmission {
             SpeculativeProposalExecution::DflashFlatBlock {
                 version, structure, ..
             } if version == DFLASH_FLAT_BLOCK_V1.version
-                && matches!(structure.as_ref(), DFlashStructure::Base)
-                && component_backend_available(backend) =>
+                && matches!(structure.as_ref(), DFlashStructure::Base) =>
             {
                 Self::Admitted
             }
@@ -1570,10 +1548,7 @@ mod tests {
     #[test]
     fn plain_and_canonical_chained_mtp_remain_admitted() {
         assert_eq!(
-            WorkflowExecutionAdmission::from_metadata(
-                &InferenceMetadata::default(),
-                EngineDecodeBackend::Ort,
-            ),
+            WorkflowExecutionAdmission::from_metadata(&InferenceMetadata::default(),),
             WorkflowExecutionAdmission::Admitted
         );
         let mtp = nxrt_metadata::parse_metadata(
@@ -1584,33 +1559,22 @@ mod tests {
             )
             .expect("canonical chained MTP fixture parses");
         assert_eq!(
-            WorkflowExecutionAdmission::from_metadata(&mtp, EngineDecodeBackend::Ort),
+            WorkflowExecutionAdmission::from_metadata(&mtp),
             WorkflowExecutionAdmission::Admitted
         );
     }
 
     #[test]
-    fn only_implemented_dflash_v1_component_backends_are_admitted() {
+    fn only_implemented_dflash_versions_are_admitted() {
         let dflash = nxrt_metadata::parse_metadata(
             include_str!("../../tests/fixtures/dflash-admission/inference_metadata.yaml"),
             Some("yaml"),
         )
         .expect("DFlash fixture parses");
         assert_eq!(
-            WorkflowExecutionAdmission::from_metadata(&dflash, EngineDecodeBackend::Ort),
+            WorkflowExecutionAdmission::from_metadata(&dflash),
             WorkflowExecutionAdmission::Admitted
         );
-        assert_eq!(
-            WorkflowExecutionAdmission::from_metadata(&dflash, EngineDecodeBackend::Native),
-            if cfg!(feature = "native-backend") {
-                WorkflowExecutionAdmission::Admitted
-            } else {
-                WorkflowExecutionAdmission::DFlashUnavailable {
-                    version: "1".to_string(),
-                }
-            }
-        );
-
         let mut versioned = dflash;
         let SpeculativeProposalExecution::DflashFlatBlock {
             version: declared, ..
@@ -1624,7 +1588,7 @@ mod tests {
         };
         *declared = "2".to_string();
         assert_eq!(
-            WorkflowExecutionAdmission::from_metadata(&versioned, EngineDecodeBackend::Ort),
+            WorkflowExecutionAdmission::from_metadata(&versioned),
             WorkflowExecutionAdmission::DFlashUnavailable {
                 version: "2".to_string(),
             }
@@ -1639,7 +1603,7 @@ mod tests {
         )
         .expect("candidate-tree fixture parses");
         assert!(matches!(
-            WorkflowExecutionAdmission::from_metadata(&candidate, EngineDecodeBackend::Ort),
+            WorkflowExecutionAdmission::from_metadata(&candidate),
             WorkflowExecutionAdmission::CandidateTreeUnavailable {
                 version,
                 reason,
@@ -1656,7 +1620,7 @@ mod tests {
         )
         .expect("candidate tree parses");
         assert!(matches!(
-            WorkflowExecutionAdmission::from_metadata(&tree, EngineDecodeBackend::Ort),
+            WorkflowExecutionAdmission::from_metadata(&tree),
             WorkflowExecutionAdmission::CandidateTreeUnavailable { reason, .. }
                 if reason.contains("tokens")
         ));

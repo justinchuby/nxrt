@@ -1,5 +1,4 @@
 //! Saved PEFT factors applied to a real immutable packed Native projection.
-#![cfg(feature = "native-backend")]
 use crate::{
     AdapterActivation, AdapterSelection, Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt,
     GenerateRequest, NativeDecodeDevice,

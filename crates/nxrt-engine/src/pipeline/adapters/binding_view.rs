@@ -1,10 +1,8 @@
 //! Borrowed source-binding views keep authored metadata and resolved runtime
 //! catalogues separate without cloning large graph names once per artifact.
 use nxrt_metadata::{AdapterFactorStoragePair, AdapterTargetBinding};
-#[cfg(feature = "native-backend")]
 use std::sync::Arc;
 
-#[cfg(feature = "native-backend")]
 pub(super) struct ResolvedAdapterBinding {
     pub(super) target: Arc<str>,
     pub(super) weight_key: Arc<str>,
@@ -15,7 +13,6 @@ pub(super) struct ResolvedAdapterBinding {
 #[derive(Clone, Copy)]
 pub(super) enum AdapterBindings<'a> {
     Authored(&'a [AdapterTargetBinding]),
-    #[cfg(feature = "native-backend")]
     Resolved(&'a [ResolvedAdapterBinding]),
 }
 #[derive(Clone, Copy)]
@@ -30,7 +27,6 @@ impl<'a> AdapterBindings<'a> {
     pub(super) fn names_are_catalogue_owned(self) -> bool {
         match self {
             Self::Authored(_) => false,
-            #[cfg(feature = "native-backend")]
             Self::Resolved(_) => true,
         }
     }
@@ -38,7 +34,6 @@ impl<'a> AdapterBindings<'a> {
     pub(super) fn len(self) -> usize {
         match self {
             Self::Authored(bindings) => bindings.len(),
-            #[cfg(feature = "native-backend")]
             Self::Resolved(bindings) => bindings.len(),
         }
     }
@@ -54,7 +49,6 @@ impl<'a> AdapterBindings<'a> {
                     alpha: b.alpha,
                 }
             }
-            #[cfg(feature = "native-backend")]
             Self::Resolved(bindings) => {
                 let b = &bindings[index];
                 AdapterBindingRef {

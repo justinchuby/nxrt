@@ -292,7 +292,6 @@ impl SessionRegistry {
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     pub fn publish_migration(
         &self,
         client_id: &str,
@@ -338,7 +337,6 @@ impl SessionRegistry {
 
     /// Inspect the current binding without renewing its eviction priority.
     /// This is a snapshot, not a lease or a guarantee of future placement.
-    #[cfg(feature = "native-backend")]
     pub fn inspect_placement(
         &self,
         client_id: &str,
@@ -697,7 +695,6 @@ mod tests {
         assert!(registry.take_for_close("sess-a").is_ok());
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn inspecting_placement_does_not_refresh_eviction_priority() {
         let registry = SessionRegistry::new(2);

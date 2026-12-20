@@ -76,7 +76,6 @@ pub fn preset_config(
         ..EngineConfig::default()
     };
     config.gguf_import.hf_config = hf_config;
-    #[cfg(feature = "native-backend")]
     {
         use nxrt_engine::NativeDecodeDevice;
         config.decode_backend = resolved_backend(backend, device);
@@ -88,7 +87,5 @@ pub fn preset_config(
             }
         }
     }
-    #[cfg(not(feature = "native-backend"))]
-    let _ = device;
     Ok(config)
 }

@@ -51,7 +51,7 @@ Required guards when adding or modifying a multi-path kernel:
 
 Default local builds (`cargo test -p <crate>`) routinely miss CI lanes with stricter flags or different OS semantics:
 
-- **Feature-matrix Clippy (`-D warnings`):** Run `cargo clippy --no-deps --all-targets` with `-D warnings` across the relevant feature flags of every touched crate (e.g., `native-backend`, `cuda` / `native-cuda`, `drift`, `gpu-tests`). This catches `clippy::large_enum_variant` (e.g., unboxed `InferenceSession` in `nxrt-ep-drift-plugin` on `CUDA compile`), `#[cfg]`-gated unused imports, and missing `#[cfg_attr(not(feature = "gpu-tests"), ignore)]` guards (#1909, #1913, #3475).
+- **Feature-matrix Clippy (`-D warnings`):** Run `cargo clippy --no-deps --all-targets` with `-D warnings` across the relevant feature flags of every touched crate (e.g., `--no-default-features`, `native-cuda`, `drift`, `gpu-tests`). This catches `clippy::large_enum_variant` (e.g., unboxed `InferenceSession` in `nxrt-ep-drift-plugin` on `CUDA compile`), `#[cfg]`-gated unused imports, and missing `#[cfg_attr(not(feature = "gpu-tests"), ignore)]` guards (#1909, #1913, #3475).
 - **Windows mandatory file locks (`ERROR_LOCK_VIOLATION`, `Os { code: 33 }`):** On Linux and macOS, walking or reading files in a temp cache directory while a server/router/feed or lock guard still holds an open handle succeeds; on Windows it fails. In filesystem/server tests (`paired_hub_http_tests.rs`, #3475), explicitly drop live server/router/lock handles before inspecting temp directories and skip `.lock` sidecar files when reading artifact bytes.
 
 ## 5. Pre-merge CI hygiene

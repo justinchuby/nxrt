@@ -7,7 +7,6 @@ use crate::memory_authority::{
     SharedMemoryAuthorityProvider,
 };
 
-#[cfg(feature = "native-backend")]
 pub(crate) fn resolve_native_decode_device(
     configured: Option<crate::native_decode::NativeDecodeDevice>,
     session_options: &SessionOptions,
@@ -106,14 +105,12 @@ pub(crate) fn resolve_native_decode_device(
     }
 }
 
-#[cfg(feature = "native-backend")]
 #[derive(Debug)]
 struct SplitPluginBridgeOptions {
     host_resources: Option<crate::NativePluginHostResources>,
     forwarded: Vec<(String, String)>,
 }
 
-#[cfg(feature = "native-backend")]
 fn split_plugin_bridge_options(
     options: &[(String, String)],
 ) -> anyhow::Result<SplitPluginBridgeOptions> {
@@ -149,7 +146,6 @@ fn split_plugin_bridge_options(
 /// looks exactly like one that landed on the GPU (#1064, #1551). The engine
 /// already logs a device further in, but only from a path pipeline models do
 /// not take, so it never appeared for them.
-#[cfg(feature = "native-backend")]
 fn log_resolved_native_decode_device(
     device: &crate::native_decode::NativeDecodeDevice,
     reason: &str,
@@ -177,7 +173,6 @@ fn log_resolved_native_decode_device(
     }
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) fn validate_native_decode_device(
     device: crate::native_decode::NativeDecodeDevice,
 ) -> anyhow::Result<crate::native_decode::NativeDecodeDevice> {
@@ -213,8 +208,7 @@ pub(crate) fn validate_native_decode_device(
             {
                 anyhow::bail!(
                     "native decoder backend CUDA device requires the 'native-cuda' feature, which \
-                     this build of nxrt-engine does not have (it already implies \
-                     'native-backend'); rebuild with `--features native-cuda`, or select a CPU or \
+                     this build of nxrt-engine does not have; rebuild with `--features native-cuda`, or select a CPU or \
                      plugin decode device"
                 )
             }
@@ -224,7 +218,6 @@ pub(crate) fn validate_native_decode_device(
 
 /// Verify that a validated native decode device is backed by a usable hardware
 /// target on this host before admitting an external source for it.
-#[cfg(feature = "native-backend")]
 pub(super) fn ensure_native_decode_device_available(
     device: &crate::native_decode::NativeDecodeDevice,
 ) -> anyhow::Result<()> {
@@ -288,13 +281,10 @@ pub struct EngineResourceGovernor {
     ///
     /// Kept for its Drop: unloading the model returns these bytes to the tier.
     plan: Arc<std::sync::Mutex<ModelMemoryPlan>>,
-    #[cfg(feature = "native-backend")]
     cpu_resources: nxrt_ep_cpu::CpuMemoryResources,
-    #[cfg(feature = "native-backend")]
     host_sources: super::fixed_weights::NativeHostSources,
     // Capability-selected consumers share one actual managed Host domain.
     // Ordinary loads do not opt into it merely by using a Native backend.
-    #[cfg(feature = "native-backend")]
     managed_host_buffers: std::sync::Mutex<Option<nxrt_ep_cpu::CpuBufferMemory>>,
 }
 
@@ -306,11 +296,9 @@ pub(crate) struct HostPlanningDomain {
     resolved: nxrt_scheduler::ResolvedLimits,
     local: nxrt_memory_governor::LedgerGovernor,
     manager: nxrt_memory_governor::ProcessMemoryManager,
-    #[cfg(feature = "native-backend")]
     host_sources: super::fixed_weights::NativeHostSources,
 }
 impl HostPlanningDomain {
-    #[cfg(feature = "native-backend")]
     pub(super) fn resolve(
         limits: &ResourceLimits,
         cuda_device_index: Option<u32>,
@@ -322,7 +310,6 @@ impl HostPlanningDomain {
             provider,
         )
     }
-    #[cfg(feature = "native-backend")]
     fn resolve_with_capacities(
         limits: &ResourceLimits,
         capacities: CapacityProviders,
@@ -357,14 +344,12 @@ impl HostPlanningDomain {
             host_sources,
         })
     }
-    #[cfg(feature = "native-backend")]
     pub(super) fn mapping_admission(
         &self,
     ) -> Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission> {
         self.host_sources.mapping_admission()
     }
 
-    #[cfg(feature = "native-backend")]
     pub(super) fn exclusive_cpu_resources(
         &self,
     ) -> anyhow::Result<(
@@ -398,7 +383,6 @@ enum GovernorMemorySource<'a> {
     Shared {
         memory: EngineMemoryGovernor,
         manager: nxrt_memory_governor::ProcessMemoryManager,
-        #[cfg(feature = "native-backend")]
         host_sources: super::fixed_weights::NativeHostSources,
     },
 }
@@ -479,7 +463,7 @@ impl EngineResourceGovernor {
         cuda_device_index: Option<u32>,
         memory: EngineMemoryGovernor,
         process_memory_manager: nxrt_memory_governor::ProcessMemoryManager,
-        #[cfg(feature = "native-backend")] host_sources: super::fixed_weights::NativeHostSources,
+        host_sources: super::fixed_weights::NativeHostSources,
     ) -> Result<Self, ResourceError> {
         let capacities = capacity_providers_for_device(&limits, cuda_device_index);
         Self::new_with_capacities_and_authority(
@@ -491,7 +475,6 @@ impl EngineResourceGovernor {
             GovernorMemorySource::Shared {
                 memory,
                 manager: process_memory_manager,
-                #[cfg(feature = "native-backend")]
                 host_sources,
             },
         )
@@ -500,7 +483,6 @@ impl EngineResourceGovernor {
     // Budget/device inputs and an optional already-funded planning domain
     // are separate capabilities. Component callers without early payloads
     // resolve fresh local books; Native CPU consumes its original domain.
-    #[cfg(feature = "native-backend")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_shared_cpu_derived_weights(
         limits: ResourceLimits,
@@ -578,7 +560,6 @@ impl EngineResourceGovernor {
             kv_config,
             model_weight_bytes,
             source,
-            #[cfg(feature = "native-backend")]
             None,
         )
     }
@@ -591,9 +572,7 @@ impl EngineResourceGovernor {
         kv_config: ModelKvConfig,
         model_weight_bytes: (u64, u64),
         source: GovernorMemorySource<'_>,
-        #[cfg(feature = "native-backend")] shared_cpu_derived_weights: Option<
-            &nxrt_ep_cpu::CpuMemoryResources,
-        >,
+        shared_cpu_derived_weights: Option<&nxrt_ep_cpu::CpuMemoryResources>,
     ) -> Result<Self, ResourceError> {
         let (model_weights_bytes, reservation_bytes) = model_weight_bytes;
         // Captured before `capacities` is consumed by `ResourceGovernor::new`
@@ -706,7 +685,6 @@ impl EngineResourceGovernor {
                 ..
             } | GovernorMemorySource::Shared { .. }
         );
-        #[cfg(feature = "native-backend")]
         let planned_host_sources = match &source {
             GovernorMemorySource::Resolve { host_planning, .. } => host_planning
                 .as_ref()
@@ -839,7 +817,6 @@ impl EngineResourceGovernor {
                     reason: error.to_string(),
                 })?;
         }
-        #[cfg(feature = "native-backend")]
         // This is a retention ceiling only. Concrete CPU weight payloads claim
         // Host bytes from the same source as block expansions and host KV.
         let weight_offload_host_budget = if std::env::var_os(nxrt_ep_cpu::WEIGHT_OFFLOAD_ENV)
@@ -849,7 +826,6 @@ impl EngineResourceGovernor {
         } else {
             0
         };
-        #[cfg(feature = "native-backend")]
         let host_sources = match planned_host_sources {
             Some(sources) => sources,
             None => super::fixed_weights::NativeHostSources::new(
@@ -863,7 +839,6 @@ impl EngineResourceGovernor {
                 )
             })?,
         };
-        #[cfg(feature = "native-backend")]
         let base_cpu_resources = match shared_cpu_derived_weights.filter(|shared| {
             shared.host_authority_id()
                 == Some(nxrt_memory_governor::MemoryGovernor::authority_id(
@@ -899,7 +874,6 @@ impl EngineResourceGovernor {
                 })?
             }
         };
-        #[cfg(feature = "native-backend")]
         let cpu_resources = base_cpu_resources
             .with_workspace_pool(
                 nxrt_memory_governor::HostWorkspacePool::governed(
@@ -932,11 +906,8 @@ impl EngineResourceGovernor {
             memory,
             process_memory_manager,
             plan: Arc::new(std::sync::Mutex::new(plan)),
-            #[cfg(feature = "native-backend")]
             cpu_resources,
-            #[cfg(feature = "native-backend")]
             host_sources,
-            #[cfg(feature = "native-backend")]
             managed_host_buffers: std::sync::Mutex::new(None),
         })
     }
@@ -997,7 +968,6 @@ impl EngineResourceGovernor {
         )
     }
 
-    #[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
     pub(crate) fn memory(&self) -> &EngineMemoryGovernor {
         &self.memory
     }
@@ -1091,7 +1061,6 @@ impl EngineResourceGovernor {
             }))
     }
 
-    #[cfg(feature = "native-backend")]
     pub(crate) fn byte_budget_after_native_load(&self) -> nxrt_scheduler::ByteBudget {
         use nxrt_memory_governor::MemoryGovernor as _;
 
@@ -1108,12 +1077,10 @@ impl EngineResourceGovernor {
         ))
     }
 
-    #[cfg(feature = "native-backend")]
     pub(crate) fn host_sources(&self) -> super::fixed_weights::NativeHostSources {
         self.host_sources.clone()
     }
 
-    #[cfg(feature = "native-backend")]
     pub(crate) fn mapping_admission(
         &self,
     ) -> Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission> {
@@ -1123,7 +1090,6 @@ impl EngineResourceGovernor {
     /// Cold managed payload resources over the exact existing Host books and
     /// process manager. Callers select this only for an actual owned-storage
     /// capability; ordinary Native loads retain their configured policy.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn managed_cpu_memory_resources(
         &self,
         cache_retention: nxrt_ep_cpu::CpuCacheRetention,
@@ -1148,7 +1114,6 @@ impl EngineResourceGovernor {
             .context("attach managed Host payload backing to the Engine's canonical CPU resources; keep workspace, derived weights and ordinary payloads on the same authority/process manager")
     }
 
-    #[cfg(feature = "native-backend")]
     pub(crate) fn cpu_memory_resources(
         &self,
         cache_retention: nxrt_ep_cpu::CpuCacheRetention,
@@ -1503,13 +1468,6 @@ pub(crate) fn governor_kv_config(
     Ok(ModelKvConfig::known(page_size_bytes, tokens_per_page))
 }
 
-#[cfg_attr(
-    all(not(feature = "native-backend"), not(test)),
-    expect(
-        dead_code,
-        reason = "native KV admission is used only by the native backend"
-    )
-)]
 pub(crate) fn governor_native_kv_config(
     kv_model: Option<&KvModelInfo>,
     config: &EngineConfig,
@@ -1672,7 +1630,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn preplanned_host_limit_changes_are_configuration_conflicts() {
         use nxrt_memory_governor::MemoryGovernor;
@@ -1714,7 +1671,6 @@ mod tests {
         assert_eq!(manager.process_used(nxrt_memory_api::Tier::Host), 0);
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn preplanning_mapping_and_final_governor_use_identical_host_books_and_manager()
     -> anyhow::Result<()> {
@@ -1775,7 +1731,6 @@ mod tests {
 
     use super::*;
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn auxiliary_cpu_resources_reuse_actual_domain_and_outlive_governor() -> anyhow::Result<()> {
         use nxrt_memory_api::{MemoryRole, Tier};
@@ -1853,7 +1808,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn worker_cpu_resources_use_the_final_shared_host_books() {
         use nxrt_ep_api::ExecutionProvider;
@@ -1926,7 +1880,6 @@ mod tests {
     /// is the one that matters: after #1551 made an undeclared device probe for
     /// an accelerator, asking for the CPU on a GPU machine must still get the
     /// CPU, or the flag would be unable to express what it exists to express.
-    #[cfg(feature = "native-backend")]
     #[test]
     fn an_explicitly_requested_device_is_never_second_guessed() {
         use crate::native_decode::NativeDecodeDevice;
@@ -1960,7 +1913,7 @@ mod tests {
     /// so it now probes instead. The assertion is written against the probe
     /// rather than against a fixed device so that it is meaningful on both a GPU
     /// box and a CPU-only one.
-    #[cfg(all(feature = "native-backend", feature = "native-cuda"))]
+    #[cfg(feature = "native-cuda")]
     #[test]
     fn an_undeclared_device_probes_for_an_accelerator_instead_of_assuming_the_cpu() {
         use crate::native_decode::NativeDecodeDevice;
@@ -2397,7 +2350,6 @@ mod tests {
         assert_eq!(kv_config.bytes_per_token(), None);
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn plugin_bridge_options_split_host_resources_and_forward_others() {
         let options = vec![
@@ -2430,6 +2382,6 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 #[path = "native_host_source_tests.rs"]
 mod native_host_source_tests;

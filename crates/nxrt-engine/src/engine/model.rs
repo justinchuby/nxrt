@@ -7,7 +7,6 @@ use super::*;
 /// that must borrow the session field disjointly from other mutable fields.
 pub(crate) const MISSING_ORT_SESSION: &str = "ORT backend must own a decoder session";
 
-#[cfg(feature = "native-backend")]
 pub(crate) type ExternalKvRequest = dyn Fn(
         &mut Engine,
         GenerateRequest,
@@ -36,7 +35,7 @@ pub struct Engine {
     pub(crate) context_limit: Option<std::num::NonZeroUsize>,
     #[cfg(feature = "workflow-test-support")]
     pub(crate) workflow_selection_test_gate: Option<crate::config::WorkflowSelectionTestGate>,
-    #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+    #[cfg(any(test, feature = "test-output-staging"))]
     pub(crate) native_stream_test_gate: Option<crate::config::NativeStreamTestGate>,
 
     /// Runtime-only authority that binds prepared session forks to this engine.
@@ -91,14 +90,10 @@ pub struct Engine {
     pub(crate) session: Option<Arc<Session>>,
     /// Native decoder session. Native execution is single-request and serialized
     /// by the server's fallback driver in this first milestone.
-    #[cfg(feature = "native-backend")]
     pub(crate) native_session: Option<crate::native_decode::NativeDecodeSession>,
-    #[cfg(feature = "native-backend")]
     pub(crate) resident_decoder_state: crate::native_decode::resident::ResidentState,
-    #[cfg(feature = "native-backend")]
     pub(crate) native_adapters: Option<crate::pipeline::NativeAdapterRuntime>,
     /// Load-time static device/host placement plan for pageable weight layers.
-    #[cfg(feature = "native-backend")]
     pub(crate) weight_placement: Option<WeightPlacementReport>,
     /// Memory strategy inferred at load before applying any strategy-specific policy.
     pub(crate) memory_strategy_plan: MemoryStrategyPlan,
@@ -106,50 +101,38 @@ pub struct Engine {
     /// The active session (whose KV is loaded in `native_session`) is tracked by
     /// `native_active_session`. When switching, the engine re-prefills from the
     /// target session's token history.
-    #[cfg(feature = "native-backend")]
     pub(crate) native_sessions: HashMap<SessionId, NativeSessionState>,
     /// Which native session currently has its KV state loaded in `native_session`.
-    #[cfg(feature = "native-backend")]
     pub(crate) native_active_session: Option<SessionId>,
     /// Mints native session ids, in their own shared namespace.
-    #[cfg(feature = "native-backend")]
     pub(crate) native_session_ids: SharedSessionIds,
     /// Monotonic counter for LRU access stamps. Kept separate from the id
     /// counter so that touching a session does not consume session ids.
-    #[cfg(feature = "native-backend")]
     pub(crate) native_access_counter: u64,
     /// Implicit "default" native session used by the stateless `generate()` path
     /// for transparent KV reuse.
-    #[cfg(feature = "native-backend")]
     pub(crate) native_default_session: Option<SessionId>,
     /// Maximum retained native session token histories before LRU eviction.
-    #[cfg(feature = "native-backend")]
     pub(crate) native_max_sessions: usize,
     /// Native shared-KV proposer loaded from the same metadata contract.
-    #[cfg(feature = "native-backend")]
     /// Native recurrent/past snapshots keyed by semantic token prefixes.
-    #[cfg(feature = "native-backend")]
     pub(crate) native_recurrent_prefix_stats: RecurrentPrefixCacheStats,
     /// Optional two-tier RAM + SSD block-chained prefix & recurrent-sidecar
     /// cache store (active-trimmed KV + exact-boundary GDN/Conv/PLE sidecars).
-    #[cfg(feature = "native-backend")]
     pub(crate) tiered_prefix_store: Option<Arc<nxrt_kv::TieredPrefixStore>>,
     /// Stable model source hint used to namespace tiered prefix blocks when
     /// `state_identity` is not computed.
-    #[cfg(feature = "native-backend")]
     pub(crate) tiered_prefix_model_hint: Vec<u8>,
     /// Optional draft model used by the speculative decoding path.
     pub(crate) draft: Option<DraftModel>,
     /// Optional MTP head and target-side projections.
     pub(crate) ort_mtp: Option<MtpModel>,
     /// Exactly one separately mutable Native proposer is loaded at a time.
-    #[cfg(feature = "native-backend")]
     pub(crate) native_proposer: Option<NativeProposerModel>,
     /// Zero-reload hot-switchable speculative proposer pool (MTP, DFlash2, EAGLE-3).
     pub(crate) proposer_pool: Arc<std::sync::Mutex<crate::speculative::pool::ProposerPool>>,
     /// Retained target device & GGUF import policy for hot-attaching sidecars
     /// onto an already-loaded Engine without reloading the trunk.
-    #[cfg(feature = "native-backend")]
     pub(crate) sidecar_load_context: Option<SidecarLoadContext>,
     /// Optional EAGLE-3 head and target-side embedding.
     pub(crate) eagle3: Option<Eagle3Model>,
@@ -176,7 +159,6 @@ pub struct Engine {
     /// sharing the immutable ORT session has dropped.
     pub(crate) _shared_memory_plan:
         Option<Arc<std::sync::Mutex<crate::engine::memory_plan::ModelMemoryPlan>>>,
-    #[cfg(feature = "native-backend")]
     pub(crate) external_kv_request: Option<Arc<ExternalKvRequest>>,
     /// ORT environment — MUST be the LAST field so it (and the plugin EP factory it owns via
     /// RegisterExecutionProviderLibrary) drops AFTER every Session/draft/mtp/eagle3 field above.
@@ -217,7 +199,7 @@ impl Engine {
         // duplicated into the decode core.
         Ok(Box::new(Engine {
             context_limit,
-            #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+            #[cfg(any(test, feature = "test-output-staging"))]
             native_stream_test_gate: None,
             #[cfg(feature = "workflow-test-support")]
             workflow_selection_test_gate: None,
@@ -236,41 +218,26 @@ impl Engine {
             workflow_sessions: HashMap::new(),
             workflow_session_ids: SharedSessionIds::new(),
             session: None,
-            #[cfg(feature = "native-backend")]
             native_session: None,
-            #[cfg(feature = "native-backend")]
             resident_decoder_state: Default::default(),
-            #[cfg(feature = "native-backend")]
             native_adapters: None,
-            #[cfg(feature = "native-backend")]
             weight_placement: None,
             memory_strategy_plan,
-            #[cfg(feature = "native-backend")]
             native_sessions: HashMap::new(),
-            #[cfg(feature = "native-backend")]
             native_active_session: None,
-            #[cfg(feature = "native-backend")]
             native_session_ids: SharedSessionIds::new(),
-            #[cfg(feature = "native-backend")]
             native_access_counter: 0,
-            #[cfg(feature = "native-backend")]
             native_default_session: None,
-            #[cfg(feature = "native-backend")]
             native_max_sessions: 0,
-            #[cfg(feature = "native-backend")]
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
-            #[cfg(feature = "native-backend")]
             tiered_prefix_store: None,
-            #[cfg(feature = "native-backend")]
             tiered_prefix_model_hint: Vec::new(),
             draft: None,
             ort_mtp: None,
-            #[cfg(feature = "native-backend")]
             native_proposer: None,
             proposer_pool: Arc::new(std::sync::Mutex::new(
                 crate::speculative::pool::ProposerPool::new(),
             )),
-            #[cfg(feature = "native-backend")]
             sidecar_load_context: None,
             eagle3: None,
             tokenizer: None,
@@ -280,7 +247,6 @@ impl Engine {
             last_speculative_stats: SpeculativeStats::default(),
             connector: ConnectorBridge::null(),
             _shared_memory_plan: None,
-            #[cfg(feature = "native-backend")]
             external_kv_request: None,
             _prepared_model: None,
             _environment: None,
@@ -288,7 +254,6 @@ impl Engine {
     }
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) struct NativePrefixSnapshot {
     pub(crate) snapshot: crate::native_decode::NativePastSnapshot,
     pub(crate) loaded_identity: Option<[u8; 32]>,
@@ -299,7 +264,6 @@ pub(crate) struct NativePrefixSnapshot {
 /// Per-conversation state for native session-persistent KV reuse.
 /// The authoritative token history lives here; the `NativeDecodeSession`'s
 /// `current_len` represents the *KV-materialized* position.
-#[cfg(feature = "native-backend")]
 pub(crate) struct NativeSessionState {
     /// Advances on every committed physical boundary, including no-emission turns.
     pub(crate) commit_version: NativeSessionCommitVersion,
@@ -321,10 +285,8 @@ pub(crate) struct NativeSessionState {
     pub(crate) poison: Option<String>,
 }
 
-#[cfg(feature = "native-backend")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NativeSessionCommitVersion(u64);
-#[cfg(feature = "native-backend")]
 impl NativeSessionCommitVersion {
     pub(crate) const fn initial() -> Self {
         Self(0)
@@ -336,16 +298,13 @@ impl NativeSessionCommitVersion {
 
 /// One immutable executable boundary and its complete funding lifetime. Sharing
 /// this owner never shares mutable decoder state: restore copies into live state.
-#[cfg(feature = "native-backend")]
 #[derive(Clone)]
 pub(crate) struct NativeRetainedExecution(std::rc::Rc<NativeFundedBoundary>);
-#[cfg(feature = "native-backend")]
 struct NativeFundedBoundary {
     snapshot: crate::native_decode::NativePastSnapshot,
     proposer: super::native_proposer_state::NativeProposerState,
     physical_origin: std::sync::Arc<()>,
 }
-#[cfg(feature = "native-backend")]
 impl NativeRetainedExecution {
     pub(crate) fn new(
         mut snapshot: crate::native_decode::NativePastSnapshot,
@@ -399,13 +358,11 @@ impl NativeRetainedExecution {
     }
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) enum NativeProposerModel {
     Mtp(Box<MtpModel>),
     Draft(Arc<super::native_proposer::NativeDraftExecutor>),
     Eagle(std::rc::Rc<super::native_eagle::NativeEagleExecutor>),
 }
-#[cfg(feature = "native-backend")]
 impl NativeProposerModel {
     pub(crate) fn as_eagle(
         &self,
@@ -431,7 +388,6 @@ impl NativeProposerModel {
 
 pub(crate) enum MtpHeadModel {
     Ort(Arc<Session>),
-    #[cfg(feature = "native-backend")]
     Native(Arc<crate::pipeline::NativeProposerGraph>),
 }
 impl MtpHeadModel {
@@ -445,7 +401,6 @@ impl MtpHeadModel {
             return self.decode(options);
         }
         match self {
-            #[cfg(feature = "native-backend")]
             Self::Native(head) => Ok(
                 nxrt_ort::MtpDecodeSession::from_executor_with_state_bindings(
                     head.executor(),
@@ -466,7 +421,6 @@ impl MtpHeadModel {
             Self::Ort(session) => {
                 nxrt_ort::MtpDecodeSession::new_owned(Arc::clone(session), options)?
             }
-            #[cfg(feature = "native-backend")]
             Self::Native(head) => {
                 nxrt_ort::MtpDecodeSession::from_executor(head.executor(), options)?
             }
@@ -477,14 +431,12 @@ impl MtpHeadModel {
 /// Sealed evidence from the actual target, not a metadata promise or a token
 /// counter. Cloning only shares existing authority/origin owners; no execution
 /// or allocation is performed while creating an execution driver/import proof.
-#[cfg(feature = "native-backend")]
 #[derive(Clone)]
 pub(crate) struct ValidatedNativeMtpTarget {
     origin: Arc<()>,
     identity: Option<[u8; 32]>,
     scope: crate::ProcessorAllocationScope,
 }
-#[cfg(feature = "native-backend")]
 impl ValidatedNativeMtpTarget {
     pub(crate) fn admit(
         target: &crate::native_decode::NativeDecodeSession,
@@ -514,7 +466,6 @@ impl ValidatedNativeMtpTarget {
 
 /// A Prepared owner is published only after actual target admission, complete
 /// loaded-head inventory validation and successful funded physical construction.
-#[cfg(feature = "native-backend")]
 pub(crate) enum NativeMtpModelOwner {
     ReferenceBackend,
     Prepared {
@@ -524,9 +475,7 @@ pub(crate) enum NativeMtpModelOwner {
 }
 
 pub(crate) struct MtpModel {
-    #[cfg(feature = "native-backend")]
     pub(crate) native_portable_binding: Option<[u8; 32]>,
-    #[cfg(feature = "native-backend")]
     pub(crate) native_owner: NativeMtpModelOwner,
     pub(crate) config: MtpConfig,
     pub(crate) runtime_config: ResolvedMtpConfig,
@@ -539,22 +488,18 @@ pub(crate) struct MtpModel {
 }
 
 impl MtpModel {
-    #[cfg(feature = "native-backend")]
     pub(crate) fn hidden_width(&self) -> anyhow::Result<usize> {
         self.runtime_config.hc_mult.checked_mul(self.config.hidden_size)
             .filter(|&width| width > 0)
             .context("Native MTP target hidden width is zero or overflows usize; correct the declared hidden size and channel multiplier")
     }
 
-    #[cfg(feature = "native-backend")]
     pub(crate) fn portable_binding_identity(&self) -> anyhow::Result<[u8; 32]> {
         self.native_portable_binding.context("Native MTP portable state needs its complete head/projection/state-binding identity fixed at load; enable native_state_files when loading the original package")
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn native_graph(&self) -> anyhow::Result<&crate::pipeline::NativeProposerGraph> {
         super::native_proposer_state::mtp_head(self)
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn prepare_native_owner(
         session: &MtpHeadModel,
         config: &ResolvedMtpConfig,
@@ -592,7 +537,6 @@ impl MtpModel {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     pub(crate) fn native_physical_owner(
         &self,
     ) -> anyhow::Result<crate::native_speculative::NativeScopedMtpProposer> {
@@ -603,7 +547,6 @@ impl MtpModel {
             ),
         }
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn native_target_contract(&self) -> anyhow::Result<ValidatedNativeMtpTarget> {
         match &self.native_owner {
             NativeMtpModelOwner::Prepared { target, .. } => Ok(target.clone()),
@@ -612,13 +555,11 @@ impl MtpModel {
             ),
         }
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn capture_native_state(
         &self,
     ) -> anyhow::Result<crate::native_speculative::NativeMtpState> {
         self.native_physical_owner()?.capture_state()
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn validate_native_state(
         &self,
         state: &crate::native_speculative::NativeMtpState,
@@ -626,7 +567,6 @@ impl MtpModel {
         let owner = self.native_physical_owner()?;
         state.validate(super::native_proposer_state::mtp_head(self)?, &owner)
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn restore_native_state(
         &self,
         state: &crate::native_speculative::NativeMtpState,
@@ -634,7 +574,6 @@ impl MtpModel {
         let owner = self.native_physical_owner()?;
         state.restore(super::native_proposer_state::mtp_head(self)?, &owner)
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn require_native_execution_state(&self) -> anyhow::Result<()> {
         self.native_physical_owner()?;
         self.native_target_contract()?;
@@ -646,7 +585,6 @@ impl MtpModel {
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     pub(crate) fn native_execution(
         &self,
         width: usize,
@@ -709,7 +647,6 @@ pub(crate) struct Eagle3Model {
     pub(crate) num_speculative_tokens: usize,
 }
 
-#[cfg(feature = "native-backend")]
 #[derive(Clone)]
 pub(crate) struct SidecarLoadContext {
     pub(crate) trunk_supports_mtp: bool,
@@ -727,28 +664,18 @@ pub(crate) struct SidecarLoadContext {
 
 impl Engine {
     pub(crate) fn trunk_supports_gguf_mtp(&self) -> bool {
-        #[cfg(feature = "native-backend")]
         {
             self.sidecar_load_context
                 .as_ref()
                 .is_some_and(|ctx| ctx.trunk_supports_mtp)
         }
-        #[cfg(not(feature = "native-backend"))]
-        {
-            false
-        }
     }
 
     pub(crate) fn trunk_supports_dflash2(&self) -> bool {
-        #[cfg(feature = "native-backend")]
         {
             self.native_session
                 .as_ref()
                 .is_some_and(|s| s.has_hidden_tap_output() && s.has_verify_trace_outputs())
-        }
-        #[cfg(not(feature = "native-backend"))]
-        {
-            false
         }
     }
 
@@ -756,16 +683,11 @@ impl Engine {
     /// proposer pool, loaded sidecars, active mode, and acceptance telemetry.
     pub fn speculative_pool_status(&self) -> crate::SpeculativePoolStatus {
         let hot_switch_ready = {
-            #[cfg(feature = "native-backend")]
             {
                 self.native_session
                     .as_ref()
                     .is_some_and(|s| s.has_verify_trajectories())
                     || self.trunk_supports_gguf_mtp()
-            }
-            #[cfg(not(feature = "native-backend"))]
-            {
-                false
             }
         };
         let trunk_supports_mtp = self.trunk_supports_gguf_mtp();
@@ -798,7 +720,6 @@ impl Engine {
         {
             return Ok(());
         }
-        #[cfg(feature = "native-backend")]
         {
             let started = std::time::Instant::now();
             let Some(native) = self.native_session.as_mut() else {
@@ -977,19 +898,11 @@ impl Engine {
 
     /// Telemetry snapshot for the two-tier RAM+SSD prefix block cache, if enabled.
     pub fn tiered_prefix_cache_stats(&self) -> Option<nxrt_kv::TieredPrefixStats> {
-        #[cfg(feature = "native-backend")]
-        {
-            self.tiered_prefix_store.as_ref().map(|s| s.stats())
-        }
-        #[cfg(not(feature = "native-backend"))]
-        {
-            None
-        }
+        self.tiered_prefix_store.as_ref().map(|s| s.stats())
     }
 
     /// Wait for any pending background SSD prefix block writes to complete.
     pub fn flush_tiered_prefix_cache(&self) {
-        #[cfg(feature = "native-backend")]
         if let Some(store) = &self.tiered_prefix_store {
             store.flush();
         }
@@ -1033,7 +946,6 @@ impl Engine {
         activate: Option<SpeculativeMode>,
     ) -> anyhow::Result<crate::SpeculativePoolStatus> {
         crate::speculative::pool::validate_sidecar_path(path)?;
-        #[cfg(feature = "native-backend")]
         {
             let ctx = self.sidecar_load_context.as_ref().context(
                 "hot-attaching GGUF speculative sidecars requires a loaded Native decoder engine",
@@ -1178,11 +1090,6 @@ impl Engine {
             }
             Ok(self.speculative_pool_status())
         }
-        #[cfg(not(feature = "native-backend"))]
-        {
-            let _ = (kind, activate);
-            anyhow::bail!("speculative sidecar pool requires native-backend feature")
-        }
     }
 
     /// Detach a speculative sidecar from the Engine's proposer pool. If the
@@ -1220,7 +1127,6 @@ impl Engine {
         Ok(self.speculative_pool_status())
     }
 
-    #[cfg(feature = "native-backend")]
     pub(super) fn resolve_native_speculation_options(&self, options: &mut GenerateOptions) {
         if options.speculative_mode.is_none() {
             options.speculative_mode = Some(self.speculative_mode.clone());
@@ -1232,7 +1138,6 @@ impl Engine {
         }
     }
     pub(crate) fn mtp_model(&self) -> Option<&MtpModel> {
-        #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
             return self
                 .native_proposer
@@ -1261,7 +1166,6 @@ mod ownership_tests {
         assert_arc_session(&draft.session);
         match &mtp.session {
             MtpHeadModel::Ort(session) => assert_arc_session(session),
-            #[cfg(feature = "native-backend")]
             MtpHeadModel::Native(_) => {}
         }
         assert_arc_session(&eagle3.session);
@@ -1273,7 +1177,7 @@ mod ownership_tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod native_commit_version_tests {
     use super::NativeSessionCommitVersion;
 

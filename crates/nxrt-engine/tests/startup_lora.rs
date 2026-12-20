@@ -1,5 +1,4 @@
 //! Startup registration reaches real ordinary Native factors, never model-name routing.
-#![cfg(feature = "native-backend")]
 use nxrt_engine::{
     AdapterSelection, Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
     NativeDecodeDevice, StartupLoraAdapter,

@@ -1,5 +1,4 @@
 //! Authored linear-power spectra execute through the Native workflow and head.
-#![cfg(feature = "native-backend")]
 use nxrt_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GenerateOptions, GeneratePrompt, GenerateRequest,
     NativeDecodeDevice, PipelineGenerateRequest,

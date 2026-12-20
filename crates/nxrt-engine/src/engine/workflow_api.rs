@@ -23,7 +23,6 @@ use crate::pipeline::{
 };
 
 impl Engine {
-    #[cfg(feature = "native-backend")]
     fn take_native_pipeline_request_inputs(
         &self,
         request: &mut PipelineGenerateRequest,
@@ -87,7 +86,6 @@ impl Engine {
     /// Resolve tensor-bearing streaming requests through the same declared
     /// decoder edges as buffered requests. Native output uses the reserved
     /// batch sink; interpreted workflows retain whole-turn publication.
-    #[cfg(feature = "native-backend")]
     pub fn generate_with_pipeline_stream_callbacks(
         &mut self,
         mut request: PipelineGenerateRequest,
@@ -138,7 +136,6 @@ impl Engine {
     }
 
     fn reject_unbound_windowed_image(&self) -> anyhow::Result<()> {
-        #[cfg(feature = "native-backend")]
         anyhow::ensure!(
             self._prepared_model
                 .as_ref()
@@ -408,11 +405,8 @@ impl Engine {
         mut on_admitted: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
-        #[cfg(feature = "native-backend")]
         self.require_nonresident_decoder("pipeline generation")?;
-        #[cfg(feature = "native-backend")]
         let mut request = request;
-        #[cfg(feature = "native-backend")]
         if let Some(prepared) = &self._prepared_model {
             prepared.admit_image_request(&mut request)?;
         }
@@ -434,15 +428,12 @@ impl Engine {
         // fused executor when this runtime has one. Sending it down the
         // tensor-binding path instead would quietly give up all three for a
         // request that asked for none of it.
-        #[cfg(feature = "native-backend")]
         let mut request = request;
-        #[cfg(feature = "native-backend")]
         if let Some(values) = self.take_native_pipeline_request_inputs(&mut request)? {
             return self.with_native_request_inputs(&values, |engine| {
                 engine.generate_with_pipeline_tool_policy_callbacks(request, on_admitted, callback)
             });
         }
-        #[cfg(feature = "native-backend")]
         if self.native_session.is_some()
             && self
                 ._prepared_model
@@ -707,7 +698,6 @@ impl Engine {
         &self,
         mut request: PipelineGenerateRequest,
     ) -> anyhow::Result<PipelineGenerateRequest> {
-        #[cfg(feature = "native-backend")]
         if let Some(prepared) = &self._prepared_model {
             prepared.admit_image_request(&mut request)?;
         }
@@ -741,7 +731,6 @@ impl Engine {
     }
 
     pub fn adapter_lifecycle_diagnostic(&self) -> crate::pipeline::AdapterLifecycleDiagnostic {
-        #[cfg(feature = "native-backend")]
         if let Some(adapters) = &self.native_adapters {
             return adapters.diagnostic();
         }
@@ -750,7 +739,6 @@ impl Engine {
 
     /// Effective runtime ceiling on simultaneously resident adapters in the LRU cache.
     pub fn adapter_cache_max_entries(&self) -> usize {
-        #[cfg(feature = "native-backend")]
         if let Some(adapters) = &self.native_adapters {
             return adapters.max_entries();
         }
@@ -782,7 +770,6 @@ impl Engine {
 
     /// Rewind a Native workflow's replayed decoder history while retaining
     /// its committed encoder source and frames.
-    #[cfg(feature = "native-backend")]
     pub fn rewind_workflow_session_decoder(
         &mut self,
         session_id: &str,
@@ -883,12 +870,10 @@ impl Engine {
 
     /// Native component invocations performed by this package's workflow, or
     /// `None` when it is not running the native backend.
-    #[cfg(feature = "native-backend")]
     pub fn native_component_run_count(&self) -> Option<u64> {
         Some(&*self.workflow).and_then(WorkflowRuntime::native_component_run_count)
     }
 
-    #[cfg(feature = "native-backend")]
     pub fn native_device_residency_counts(&self) -> Option<(u64, u64)> {
         Some(&*self.workflow).and_then(WorkflowRuntime::native_device_residency_counts)
     }
@@ -1014,7 +999,6 @@ mod tests {
     }
 }
 
-#[cfg(feature = "native-backend")]
 /// Resolve direct public SSA edges to decoder ports. A workflow requiring
 /// preprocessing keeps its interpreter; no public input is silently dropped.
 fn native_request_input_ports(
@@ -1148,7 +1132,7 @@ fn native_request_input_ports(
     Ok(Some(result))
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod native_request_mapping_tests {
     use super::native_request_input_ports;
     use nxrt_metadata::{WorkflowInputSource, WorkflowSpec, WorkflowStep};
@@ -1224,7 +1208,7 @@ mod native_request_mapping_tests {
         );
     }
 }
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod audio_kv_detector_tests {
     #[test]
     fn actual_native_audio_fixture_detects_wrong_conditioned_past_and_reset_matches_fresh() {

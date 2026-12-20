@@ -559,6 +559,16 @@ mod in_memory_source_tests {
     }
 
     #[test]
+    fn tokenizer_read_error_reports_path_and_io_cause() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("missing-tokenizer.json");
+        let cause = std::fs::read(&path).unwrap_err();
+        let message = Tokenizer::from_file(&path).err().unwrap().to_string();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains(&cause.to_string()), "{message}");
+    }
+
+    #[test]
     fn tokenizer_loading_never_reads_generation_sidecars() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("tokenizer.json");

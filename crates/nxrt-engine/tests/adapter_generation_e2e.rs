@@ -1,4 +1,3 @@
-#![cfg(feature = "native-backend")]
 // Adapter selection must change executed token logits, not just catalog state.
 use nxrt_engine::{
     AdapterActivation, AdapterSelection, Engine, EngineConfig, GenerateOptions, GeneratePrompt,

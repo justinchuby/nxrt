@@ -5,8 +5,6 @@
 //! integer `com.microsoft::QMoE`. This fixture locks that exact native path with
 //! a sparse top-k int4 QMoE block.
 
-#![cfg(feature = "native-backend")]
-
 use std::path::{Path, PathBuf};
 
 use nxrt_engine::{

@@ -1,5 +1,4 @@
 //! Effort request/default precedence through real Native buffered/SSE consumers.
-#![cfg(feature = "native-backend")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},

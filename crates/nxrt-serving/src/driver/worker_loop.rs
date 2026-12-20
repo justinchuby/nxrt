@@ -14,10 +14,8 @@ use nxrt_engine::{Engine, GenerateOptions, GenerateRequest, GenerateToken, Sessi
 use tokio::sync::{mpsc, oneshot};
 
 use crate::image_generation::ProducedImage;
-#[cfg(feature = "native-backend")]
 use crate::lease::ModelSessionPlacement;
 use crate::metrics::GenerationMetrics;
-#[cfg(feature = "native-backend")]
 use crate::worker::SessionPlacement;
 use crate::world_model::{ProducedTensor, ProducedWorldOutput};
 
@@ -79,7 +77,6 @@ pub(super) fn reject_shutdown_command(command: DriverCommand) {
             let _ = admission.send(Err(failure.clone()));
             let _ = events.try_send(DriverEvent::Error(failure));
         }
-        #[cfg(feature = "native-backend")]
         DriverCommand::StreamSpeech {
             admission, events, ..
         } => {
@@ -636,7 +633,6 @@ pub(super) fn deferred_permit_holder_count(deferred: &VecDeque<DriverCommand>) -
     deferred
         .iter()
         .filter(|command| {
-            #[cfg(feature = "native-backend")]
             if matches!(command, DriverCommand::StreamSpeech { .. }) {
                 return true;
             }
@@ -903,7 +899,6 @@ pub(super) fn handle_driver_command(
     mut command: DriverCommand,
     completion: &mut Option<crate::slots::SlotExecution>,
 ) {
-    #[cfg(feature = "native-backend")]
     if let DriverCommand::StreamSpeech {
         authority, events, ..
     } = &command
@@ -913,7 +908,6 @@ pub(super) fn handle_driver_command(
         publish_slot_completion(engine, completion);
         return;
     }
-    #[cfg(feature = "native-backend")]
     if let DriverCommand::StreamSpeech {
         request, permit, ..
     } = &mut command
@@ -944,7 +938,6 @@ pub(super) fn handle_driver_command(
         _ => {}
     }
     let _phase = nxrt_engine::execution_metrics::phase_for_worker_command(match &command {
-        #[cfg(feature = "native-backend")]
         DriverCommand::StreamSpeech { .. } => {
             nxrt_engine::execution_metrics::ExecutionClass::Multimodal
         }
@@ -1079,7 +1072,6 @@ pub(super) fn handle_driver_command(
             drop(held_lease);
             complete_driver_reply(engine, completion, response, result, ());
         }
-        #[cfg(feature = "native-backend")]
         DriverCommand::ExportWorkflowSession {
             source,
             limits,
@@ -1100,7 +1092,6 @@ pub(super) fn handle_driver_command(
             })();
             complete_driver_reply(engine, completion, response, result, ());
         }
-        #[cfg(feature = "native-backend")]
         DriverCommand::ImportWorkflowSession {
             source,
             registry,
@@ -1195,7 +1186,6 @@ pub(super) fn handle_driver_command(
         // one with the right role or it does not, and the runtime says which.
         // Refusing them up front by package kind would have been a guess about
         // the same question the workflow already answers.
-        #[cfg(feature = "native-backend")]
         DriverCommand::StreamSpeech {
             request,
             audio_output,
@@ -1593,21 +1583,14 @@ pub(super) fn run_generation(
             let _ = sender.send(Ok(()));
         }
     };
-    #[cfg(feature = "native-backend")]
     let mut sink =
         matches!(delivery_mode, GenerationDelivery::Streaming).then(|| NativeBatchSink {
             events: events.clone(),
             metrics: metrics.clone(),
         });
-    #[cfg(feature = "native-backend")]
     let stream = sink
         .as_mut()
         .map(|s| s as &mut dyn nxrt_engine::TokenBatchSink);
-    #[cfg(not(feature = "native-backend"))]
-    let stream = {
-        let _ = delivery_mode;
-        None
-    };
     let result = engine.serve(
         nxrt_engine::ServingRequest {
             request,
@@ -1708,7 +1691,6 @@ pub(super) fn run_fim_generation(
             prompt: nxrt_engine::GeneratePrompt::TokenIds(tokens),
             options,
         };
-        #[cfg(feature = "native-backend")]
         {
             if matches!(delivery_mode, GenerationDelivery::Streaming)
                 && engine.has_native_decode_session()
@@ -1734,16 +1716,6 @@ pub(super) fn run_fim_generation(
                     Some(&mut callback),
                 )
             }
-        }
-        #[cfg(not(feature = "native-backend"))]
-        {
-            engine.generate_fim_request_with_config_and_callbacks(
-                request,
-                &fim_config,
-                Some(control),
-                Some(&mut admitted),
-                Some(&mut callback),
-            )
         }
     };
     publish_slot_completion(engine, completion);

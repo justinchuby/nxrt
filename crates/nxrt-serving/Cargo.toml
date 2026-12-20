@@ -12,9 +12,7 @@ categories = ["science", "asynchronous"]
 test-support = ["dep:axum", "dep:tokio-stream"]
 # Test-only provider-return/selection gate; no HTTP or CLI surface.
 workflow-test-support = ["nxrt-engine/workflow-test-support"]
-default = ["native-backend"]
-# Enables native decoder execution for models containing native-only operators.
-native-backend = ["nxrt-engine/native-backend"]
+default = []
 
 [dependencies]
 nxrt-decode = { workspace = true }

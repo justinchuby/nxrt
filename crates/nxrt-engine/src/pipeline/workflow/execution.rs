@@ -1546,50 +1546,27 @@ impl WorkflowRuntime {
         observation: Option<&super::execution_observation::ProviderObservation>,
         private_host_workspace: bool,
     ) -> anyhow::Result<Vec<(String, Value)>> {
-        #[cfg(not(feature = "native-backend"))]
-        let _ = private_host_workspace;
         match self.plan.decode_backend {
             EngineDecodeBackend::Native => {
-                #[cfg(feature = "native-backend")]
-                {
-                    let _ = (workflow, component, selected_declaration, component_symbols);
-                    let set = self.backend.native_components.as_ref().with_context(|| {
-                        format!(
-                            "native workflow backend selected but ONNX component \
+                let _ = (workflow, component, selected_declaration, component_symbols);
+                let set = self.backend.native_components.as_ref().with_context(|| {
+                    format!(
+                        "native workflow backend selected but ONNX component \
                              '{selected_component}' has no native session"
-                        )
-                    })?;
-                    set.borrow_mut().run_component(
-                        selected_component,
-                        resolved,
-                        selected_outputs,
-                        output_shapes,
-                        observation,
-                        if private_host_workspace {
-                            super::native_component::NativeHostInvocationStorage::PrivateScratch
-                        } else {
-                            super::native_component::NativeHostInvocationStorage::CompletedReusable
-                        },
                     )
-                }
-                #[cfg(not(feature = "native-backend"))]
-                {
-                    let _ = (
-                        workflow,
-                        component,
-                        selected_component,
-                        selected_declaration,
-                        component_symbols,
-                        resolved,
-                        selected_outputs,
-                        output_shapes,
-                        observation,
-                    );
-                    unreachable!(
-                        "validate_pipeline_backend_request rejects Native without the \
-                         native-backend feature"
-                    )
-                }
+                })?;
+                set.borrow_mut().run_component(
+                    selected_component,
+                    resolved,
+                    selected_outputs,
+                    output_shapes,
+                    observation,
+                    if private_host_workspace {
+                        super::native_component::NativeHostInvocationStorage::PrivateScratch
+                    } else {
+                        super::native_component::NativeHostInvocationStorage::CompletedReusable
+                    },
+                )
             }
             EngineDecodeBackend::Ort | EngineDecodeBackend::Auto => {
                 let _ = output_shapes;

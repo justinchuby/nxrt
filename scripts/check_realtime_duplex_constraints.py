@@ -119,7 +119,7 @@ def main() -> None:
     output = Path(tempfile.mkdtemp(prefix="duplex-", dir=args.log_dir))
     command = [
         "cargo", "test", "-p", "nxrt-server", "--lib", "-j", str(args.jobs),
-        "--no-default-features", "--features", "metrics,native-backend,cuda-13000",
+        "--no-default-features", "--features", "metrics",
     ]
     if args.offline:
         command.append("--offline")

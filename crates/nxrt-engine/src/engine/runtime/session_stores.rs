@@ -16,7 +16,6 @@ impl SessionStore for HostedSessions<'_> {
     }
 
     fn rewind(&mut self, id: SessionId, target: CheckedPosition) -> anyhow::Result<()> {
-        #[cfg(feature = "native-backend")]
         if self.0.decode_backend == EngineDecodeBackend::Native {
             if target.get() != target.current().get() {
                 self.0
@@ -177,14 +176,12 @@ impl SessionStore for OrtSessions<'_> {
 /// The native backend as a [`SessionStore`]: a token history in
 /// `Engine::native_sessions` and one in-process decoder that is rewound or reset
 /// only while it holds this session's KV (`native_active_session`).
-#[cfg(feature = "native-backend")]
 pub(super) struct NativeSessions<'a>(pub(super) &'a mut Engine);
 
 /// Commit a logical rewind only after any required materialized-state rewind.
 ///
 /// A target at or beyond the decoder cursor removes only unmaterialized logical
 /// tokens, so capability checks for a physical CSA/HCA rewind do not apply.
-#[cfg(feature = "native-backend")]
 pub(super) fn apply_native_rewind(
     truncate_logical: impl FnOnce(usize),
     logical_target: usize,
@@ -201,7 +198,6 @@ pub(super) fn apply_native_rewind(
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) fn poison_native_generation(
     sessions: &mut HashMap<SessionId, NativeSessionState>,
     identity: crate::native_decode::NativeLogicalStateIdentity,
@@ -217,7 +213,6 @@ pub(crate) fn poison_native_generation(
     true
 }
 
-#[cfg(feature = "native-backend")]
 pub(super) fn healthy_native_identity(
     id: SessionId,
     state: &NativeSessionState,
@@ -235,14 +230,12 @@ pub(super) fn healthy_native_identity(
     })
 }
 
-#[cfg(feature = "native-backend")]
 impl SessionLen for NativeSessions<'_> {
     fn logical_len(&self, id: SessionId) -> Option<usize> {
         native_logical_len(self.0, id)
     }
 }
 
-#[cfg(feature = "native-backend")]
 impl SessionStore for NativeSessions<'_> {
     fn validate_rewind(&self, id: SessionId, _target: CheckedPosition) -> anyhow::Result<()> {
         self.0.ensure_native_session_dispatchable(id)?;

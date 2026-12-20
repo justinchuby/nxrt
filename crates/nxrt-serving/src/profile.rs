@@ -22,15 +22,10 @@ pub fn perfetto_event_count() -> usize {
 /// Native runtime and execution-provider spans share the engine timeline when
 /// the native backend is present. The server remains usable without it.
 fn runtime_trace_events() -> Vec<serde_json::Value> {
-    #[cfg(feature = "native-backend")]
     {
         nxrt_engine::runtime_trace::collected_events()
             .into_iter()
             .filter_map(|event| serde_json::to_value(event).ok())
             .collect()
-    }
-    #[cfg(not(feature = "native-backend"))]
-    {
-        Vec::new()
     }
 }

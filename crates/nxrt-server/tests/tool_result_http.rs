@@ -1,5 +1,4 @@
 //! Real Native media handling for external harness tool-result content.
-#![cfg(feature = "native-backend")]
 #[path = "support/tool_fixture.rs"]
 mod tool_fixture;
 use axum::{

@@ -295,7 +295,7 @@ queue, holding both across model load and execution:
 
 ```sh
 cargo test --offline -p nxrt-engine --no-default-features \
-  --features native-backend --lib \
+  --lib \
   native_decode::fixed_capacity_import::real_qwen4_fixed_capacity_import_8_to_16_logical_prefix \
   -- --exact --ignored --nocapture
 ```

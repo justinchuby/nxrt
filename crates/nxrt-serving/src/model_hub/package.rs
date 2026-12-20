@@ -943,7 +943,6 @@ pub(crate) mod tests {
                         }
                     }
                 }
-                #[cfg(feature = "native-backend")]
                 {
                     {
                         let paths = std::iter::once(spec.path.as_ref())
@@ -1526,7 +1525,6 @@ pub(crate) mod tests {
         assert_eq!(trace.lock().unwrap().len(), 2);
         task.abort();
     }
-    #[cfg(feature = "native-backend")]
     #[tokio::test]
     async fn explicit_named_variant_roots_transfer_and_execute_distinct_native_graphs() {
         let (client, trace, server) = variant_hub(

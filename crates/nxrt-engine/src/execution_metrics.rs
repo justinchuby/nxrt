@@ -1038,7 +1038,6 @@ mod tests {
         let _ = <RateStepBinding as AmbiguousIfSend<_>>::check;
         let _ = <VerificationObservation as AmbiguousIfSend<_>>::check;
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn disabled_engine_executes_without_any_server_worker_context() {
         let _disabled = ExecutionObservation::Disabled.enter_worker();
@@ -1058,7 +1057,6 @@ mod tests {
         request.options.greedy = true;
         assert_eq!(engine.generate(request).unwrap().token_ids, vec![1, 1]);
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn explicitly_enabled_engine_ticket_refuses_missing_worker_before_compute() {
         let _disabled = ExecutionObservation::Disabled.enter_worker();
@@ -1321,14 +1319,12 @@ mod tests {
         }
         Ok(())
     }
-    #[cfg(feature = "native-backend")]
     mod cycle_decoder {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/build_ngram_decoder.rs"
         ));
     }
-    #[cfg(feature = "native-backend")]
     fn cycle_engine(seeded: bool) -> anyhow::Result<(tempfile::TempDir, crate::Engine, [u32; 3])> {
         let root = tempfile::tempdir()?;
         let ids = cycle_decoder::build_cycle(
@@ -1355,7 +1351,6 @@ mod tests {
         )?;
         Ok((root, engine, ids))
     }
-    #[cfg(feature = "native-backend")]
     fn cycle_request(
         ids: [u32; 3],
         seeded: bool,
@@ -1370,7 +1365,6 @@ mod tests {
         request.options.stop_on_eos = false;
         request
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn actual_native_speculative_cancel_distinguishes_proposal_verify_and_selection()
     -> anyhow::Result<()> {
@@ -1435,7 +1429,6 @@ mod tests {
         }
         Ok(())
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn actual_native_speculative_stops_count_only_verified_prefix_and_publication_failure_keeps_matched_acceptance()
     -> anyhow::Result<()> {
@@ -1535,7 +1528,6 @@ mod tests {
         }
         Ok(())
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn actual_native_speculative_partial_acceptance_offsets_the_seed_position() -> anyhow::Result<()>
     {
@@ -1615,7 +1607,6 @@ mod tests {
         }
         Ok(())
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn actual_native_chunked_verify_counts_full_physical_width_and_retains_completed_chunks()
     -> anyhow::Result<()> {

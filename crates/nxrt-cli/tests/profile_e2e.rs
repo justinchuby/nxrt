@@ -88,7 +88,6 @@ fn generate_profile_provider_comes_from_explicit_ort_reference_run() {
 
 /// Exercise the process entry point as well as Native generation: Windows'
 /// small process-main stack must not prevent the default command from running.
-#[cfg(feature = "native-backend")]
 #[test]
 fn generate_defaults_to_native_and_profiles_the_actual_backend() {
     let directory = scratch();
@@ -126,7 +125,6 @@ fn generate_defaults_to_native_and_profiles_the_actual_backend() {
 
 /// This uses the Cargo-built executable and maintained tiny ONNX fixture. It
 /// verifies live Native execution/output and trace export, not a wheel launcher.
-#[cfg(feature = "native-backend")]
 #[test]
 fn native_generate_trace_contains_execution_events_matching_the_profile_backend() {
     let directory = scratch();

@@ -1,5 +1,4 @@
 //! One real Native model owner serves root generation and named decisions.
-#![cfg(feature = "native-backend")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},

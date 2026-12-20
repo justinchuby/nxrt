@@ -1,5 +1,4 @@
 //! Real Native decoded-content constraints; raw grammar keeps raw vocabulary semantics.
-#![cfg(feature = "native-backend")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},

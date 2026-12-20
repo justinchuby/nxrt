@@ -6230,7 +6230,7 @@ mod rollback_residency_tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod named_version_driver_tests {
     use super::*;
     use std::sync::{

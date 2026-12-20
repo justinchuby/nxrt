@@ -30,15 +30,12 @@ required-features = ["native-cuda"]
 
 [[test]]
 name = "deepseek_v2_tiny_qmoe_native_e2e"
-required-features = ["native-backend"]
 
 [[test]]
 name = "native_workflow_smoke"
-required-features = ["native-backend"]
 
 [[test]]
 name = "native_workflow_parity"
-required-features = ["native-backend"]
 
 # Asserts a process-global CUDA live-allocation count, so it needs a process
 # with no sibling test building or dropping CUDA engines underneath it.
@@ -65,37 +62,18 @@ required-features = ["native-cuda"]
 [features]
 # Deterministic observation of actual interpreted/speculative selection; no output substitution.
 workflow-test-support = []
-default = ["cuda-13000", "native-backend"]
+default = ["cuda-13000"]
 # Test-only fault injection for transaction publication regression tests in
 # dependent crates. It is deliberately off every production feature path.
-test-output-staging = ["native-backend"]
-staged-kv-tail-test-probe = ["native-backend", "nxrt-session/staged-kv-tail-test-probe"]
+test-output-staging = []
+staged-kv-tail-test-probe = ["nxrt-session/staged-kv-tail-test-probe"]
 gpu-tests = [
     "native-cuda",
     "nxrt-ep-cuda/gpu-tests",
     "nxrt-session/gpu-tests",
 ]
-native-backend = [
-    "dep:nxrt-ep-cpu",
-    "nxrt-ep-cpu/tracing",
-    "dep:nxrt-session",
-    "dep:nxrt-tracer",
-]
-# Our hand-written CUDA EP (`nxrt-ep-cuda`), on top of everything
-# `ort-cuda` gives you. This is a strict superset: `native-cuda` = `ort-cuda` +
-# our kernels + the native backend that can actually reach them.
-#
-# `native-backend` is enabled deliberately rather than left to the caller.
-# Without it `nxrt-session` is absent, our EP is compiled but
-# unreachable, and the build silently behaves exactly like `ort-cuda` while
-# looking like it should not -- a trap that has cost real measurement time.
-#
-# Runtime EP selection still goes through `ONNX_GENAI_EP`; without
-# `nxrt-ort/cuda`, a `cuda` request is rejected at session creation rather
-# than silently falling back to CPU. The CUDA API version is selected by exactly
-# one `cuda-*` feature; this crate defaults to CUDA 13.0.
+# Native CPU sessions are always available. GPU kernels remain opt-in.
 native-cuda = [
-    "native-backend",
     "ort-cuda",
     "nxrt-session/cuda",
     "dep:nxrt-ep-cuda",
@@ -111,25 +89,25 @@ ort-cuda = ["nxrt-ort/cuda", "nxrt-cuda-memory/cudart"]
 # one of these when overriding the default CUDA 13.0 binding set.
 cuda-12060 = [
     "nxrt-ort/cuda-12060",
-    "nxrt-session?/cuda-12060",
+    "nxrt-session/cuda-12060",
     "nxrt-ep-cuda?/cuda-12060",
     "nxrt-cuda-memory?/cuda-12060",
 ]
 cuda-12080 = [
     "nxrt-ort/cuda-12080",
-    "nxrt-session?/cuda-12080",
+    "nxrt-session/cuda-12080",
     "nxrt-ep-cuda?/cuda-12080",
     "nxrt-cuda-memory?/cuda-12080",
 ]
 cuda-12090 = [
     "nxrt-ort/cuda-12090",
-    "nxrt-session?/cuda-12090",
+    "nxrt-session/cuda-12090",
     "nxrt-ep-cuda?/cuda-12090",
     "nxrt-cuda-memory?/cuda-12090",
 ]
 cuda-13000 = [
     "nxrt-ort/cuda-13000",
-    "nxrt-session?/cuda-13000",
+    "nxrt-session/cuda-13000",
     "nxrt-ep-cuda?/cuda-13000",
     "nxrt-cuda-memory?/cuda-13000",
 ]
@@ -146,16 +124,16 @@ nxrt-memory-governor = { workspace = true }
 nxrt-scheduler = { workspace = true }
 nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.8", default-features = false }
 nxrt-runtime-config = { workspace = true }
-nxrt-ep-cpu = { workspace = true, optional = true }
+nxrt-ep-cpu = { workspace = true, features = ["tracing"] }
 nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.8", optional = true, default-features = false }
 nxrt-cuda-memory = { workspace = true, optional = true, default-features = false }
 nxrt-ep-api = { workspace = true }
 nxrt-ir = { workspace = true }
 nxrt-loader = { workspace = true }
 onnx-std = { workspace = true }
-nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.8", optional = true, default-features = false }
+nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.8", default-features = false }
 nxrt-decode = { workspace = true }
-nxrt-tracer = { workspace = true, optional = true }
+nxrt-tracer = { workspace = true }
 prost = { workspace = true }
 memmap2 = { workspace = true }
 # Stable physical file identity for linked external weights on Unix/Windows.

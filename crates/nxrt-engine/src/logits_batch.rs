@@ -1,11 +1,8 @@
 //! Backend-neutral logits whose numeric backing outlives queued row consumers.
-#[cfg(feature = "native-backend")]
 use anyhow::Context as _;
 
-#[cfg(feature = "native-backend")]
 use nxrt_session::{OwnedHostArray, PendingHostArray};
 use std::ops::{Deref, Index};
-#[cfg(feature = "native-backend")]
 use std::{ops::Range, sync::Arc};
 
 pub struct LogitsBatch {
@@ -15,7 +12,6 @@ enum BatchStorage {
     // Existing ORT/host producer ownership, without a Native governance claim.
     Host(Vec<Vec<f32>>),
     Rows(Vec<LogitsRow>),
-    #[cfg(feature = "native-backend")]
     Array {
         owner: Arc<OwnedHostArray<f32>>,
         rows: usize,
@@ -35,7 +31,6 @@ pub(crate) struct WorkingLogitsRow {
 }
 impl WorkingLogitsRow {
     pub(crate) fn from_fresh_forward(row: LogitsRow) -> Self {
-        #[cfg(feature = "native-backend")]
         if let RowStorage::Array { owner, .. } = &row.storage {
             owner.require_backing_release();
         }
@@ -53,7 +48,6 @@ impl Deref for WorkingLogitsRow {
 }
 enum RowStorage {
     Host(Vec<f32>),
-    #[cfg(feature = "native-backend")]
     Array {
         owner: Arc<OwnedHostArray<f32>>,
         range: Range<usize>,
@@ -73,7 +67,6 @@ impl LogitsBatch {
             storage: BatchStorage::Rows(rows),
         }
     }
-    #[cfg(feature = "native-backend")]
     pub fn from_array(
         owner: OwnedHostArray<f32>,
         rows: usize,
@@ -121,7 +114,6 @@ impl LogitsBatch {
         match &mut self.storage {
             BatchStorage::Host(rows) => rows.pop().map(LogitsRow::from_host_row),
             BatchStorage::Rows(rows) => rows.pop(),
-            #[cfg(feature = "native-backend")]
             BatchStorage::Array { owner, rows, width } => {
                 *rows -= 1;
                 Some(LogitsRow {
@@ -137,7 +129,6 @@ impl LogitsBatch {
         match &self.storage {
             BatchStorage::Host(rows) => rows.len(),
             BatchStorage::Rows(rows) => rows.len(),
-            #[cfg(feature = "native-backend")]
             BatchStorage::Array { rows, .. } => *rows,
         }
     }
@@ -148,7 +139,6 @@ impl LogitsBatch {
         match &self.storage {
             BatchStorage::Host(rows) => rows.get(index).map(Vec::as_slice),
             BatchStorage::Rows(rows) => rows.get(index).map(LogitsRow::as_slice),
-            #[cfg(feature = "native-backend")]
             BatchStorage::Array { owner, rows, width } => {
                 if index >= *rows {
                     None
@@ -185,7 +175,6 @@ impl LogitsBatch {
                     )
                 })?
                 .try_clone(),
-            #[cfg(feature = "native-backend")]
             BatchStorage::Array { owner, rows, width } => {
                 anyhow::ensure!(
                     index < *rows,
@@ -220,7 +209,6 @@ impl LogitsBatch {
                 .get_mut(index)
                 .ok_or_else(|| anyhow::anyhow!("logits row index {index} is out of bounds"))?
                 .try_mut(),
-            #[cfg(feature = "native-backend")]
             BatchStorage::Array { owner, rows, width } => {
                 anyhow::ensure!(
                     index < *rows,
@@ -336,7 +324,6 @@ impl LogitsRow {
                 copy.extend_from_slice(row);
                 Ok(Self::from_host_row(copy))
             }
-            #[cfg(feature = "native-backend")]
             RowStorage::Array { owner, range } => Ok(Self {
                 storage: RowStorage::Array {
                     owner: Arc::clone(owner),
@@ -349,7 +336,6 @@ impl LogitsRow {
     pub fn as_slice(&self) -> &[f32] {
         match &self.storage {
             RowStorage::Host(row) => row,
-            #[cfg(feature = "native-backend")]
             RowStorage::Array { owner, range } => &owner.as_slice()[range.clone()],
         }
     }
@@ -360,11 +346,8 @@ impl LogitsRow {
         &mut self,
         private_scratch: bool,
     ) -> anyhow::Result<&mut [f32]> {
-        #[cfg(not(feature = "native-backend"))]
-        let _ = private_scratch;
         match &mut self.storage {
             RowStorage::Host(row) => Ok(row),
-            #[cfg(feature = "native-backend")]
             RowStorage::Array { owner, range } => {
                 if Arc::get_mut(owner).is_none() {
                     let copy = owner.try_clone_range(range.clone()).with_context(|| format!("admit mutable Native logits row {range:?} while retaining its immutable source"))?;
@@ -468,7 +451,6 @@ pub struct LogitsIntoIter {
 enum IntoIterStorage {
     Host(std::vec::IntoIter<Vec<f32>>),
     Rows(std::vec::IntoIter<LogitsRow>),
-    #[cfg(feature = "native-backend")]
     Array {
         owner: Option<Arc<OwnedHostArray<f32>>>,
         start: usize,
@@ -484,7 +466,6 @@ impl Iterator for LogitsIntoIter {
             IntoIterStorage::Host(rows) => rows.next().map(|row| LogitsRow {
                 storage: RowStorage::Host(row),
             }),
-            #[cfg(feature = "native-backend")]
             IntoIterStorage::Array {
                 owner,
                 start,
@@ -525,7 +506,6 @@ impl DoubleEndedIterator for LogitsIntoIter {
             IntoIterStorage::Host(rows) => rows.next_back().map(|row| LogitsRow {
                 storage: RowStorage::Host(row),
             }),
-            #[cfg(feature = "native-backend")]
             IntoIterStorage::Array {
                 owner,
                 start,
@@ -557,7 +537,6 @@ impl ExactSizeIterator for LogitsIntoIter {
         match &self.storage {
             IntoIterStorage::Host(rows) => rows.len(),
             IntoIterStorage::Rows(rows) => rows.len(),
-            #[cfg(feature = "native-backend")]
             IntoIterStorage::Array { start, end, .. } => *end - *start,
         }
     }
@@ -570,7 +549,6 @@ impl IntoIterator for LogitsBatch {
             storage: match self.storage {
                 BatchStorage::Host(rows) => IntoIterStorage::Host(rows.into_iter()),
                 BatchStorage::Rows(rows) => IntoIterStorage::Rows(rows.into_iter()),
-                #[cfg(feature = "native-backend")]
                 BatchStorage::Array { owner, rows, width } => IntoIterStorage::Array {
                     owner: Some(owner),
                     start: 0,
@@ -582,7 +560,7 @@ impl IntoIterator for LogitsBatch {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};

@@ -7,7 +7,7 @@
 //! ```bash
 //! DEEPSEEK_V2_LITE_CUDA_DIR=/path/to/deepseek-v2-lite-real-int4-post434 \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
-//!   --features native-backend,cuda --test deepseek_v2_lite_decode_lock \
+//!   --features native-cuda --test deepseek_v2_lite_decode_lock \
 //!   -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

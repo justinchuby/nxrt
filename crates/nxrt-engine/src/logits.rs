@@ -531,7 +531,6 @@ impl ProcessorChain {
         self.optional_start = Some(self.processors.len());
     }
 
-    #[cfg(feature = "native-backend")]
     pub(crate) fn has_dynamic_passthrough(&self) -> bool {
         self.has_dynamic_passthrough
     }
@@ -555,7 +554,6 @@ impl ProcessorChain {
 
     /// Static portable-transform eligibility ignoring whether a live
     /// dynamic-passthrough control (e.g. "End thinking") has fired.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn has_static_device_transforms(&self) -> bool {
         !self.masks_undefined_output_ids() && self.device_transforms.is_some()
     }
@@ -600,7 +598,6 @@ impl ProcessorChain {
     pub fn is_empty(&self) -> bool {
         self.processors.is_empty() && !self.masks_undefined_output_ids()
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn supports_raw_greedy_speculation(&self) -> bool {
         !self.masks_undefined_output_ids()
             && !self.selection_feedback
@@ -614,7 +611,6 @@ impl ProcessorChain {
     /// Static single-forward greedy eligibility ignoring live control state
     /// so an armed `End thinking` signal falls back cleanly to a single
     /// host-processed step inside the sidecar loop rather than aborting.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn supports_raw_greedy_speculation_static(&self) -> bool {
         !self.masks_undefined_output_ids()
             && !self.selection_feedback

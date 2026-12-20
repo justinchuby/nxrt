@@ -39,7 +39,6 @@ pub(crate) async fn responses_tokens(
     super::completion_samples::reject_multiple(&body)?;
     let handle = super::completions::resolve_body_model(&state, &body).await?;
     let request = response_request(body, handle.output_constraint.as_ref())?;
-    #[cfg(feature = "native-backend")]
     reject_windowed_chat_images(&handle, &request)?;
     super::llama::validate_extensions(&request)?;
     Ok(Json(
@@ -54,7 +53,6 @@ pub(crate) async fn messages_tokens(
     body.entry("max_tokens").or_insert(json!(1));
     let handle = super::completions::resolve_body_model(&state, &body).await?;
     let request = anthropic_request(body, handle.output_constraint.as_ref())?;
-    #[cfg(feature = "native-backend")]
     reject_windowed_chat_images(&handle, &request)?;
     super::llama::validate_extensions(&request)?;
     Ok(Json(
@@ -583,7 +581,6 @@ async fn serve(
     handle: Arc<ModelHandle>,
     protocol: Protocol,
 ) -> Result<Response, ApiError> {
-    #[cfg(feature = "native-backend")]
     reject_windowed_chat_images(&handle, &request)?;
     if matches!(protocol, Protocol::Responses) && request.logprobs {
         let transformed = responses_probability_projection_required(
@@ -613,7 +610,6 @@ async fn serve(
     Ok(stream_response(response, protocol, ping))
 }
 
-#[cfg(feature = "native-backend")]
 fn reject_windowed_chat_images(
     handle: &ModelHandle,
     request: &ChatCompletionRequest,

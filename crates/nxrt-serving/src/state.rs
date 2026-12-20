@@ -465,7 +465,6 @@ impl RuntimeConfig {
     pub fn validate(mut self) -> anyhow::Result<Self> {
         // Server defaults must affect admission before an Engine is published,
         // including catalogs larger than the active composition capacity.
-        #[cfg(feature = "native-backend")]
         if let Some(width) = self.max_batch {
             self.engine_config.native_decode_batch.get_or_insert(width);
         }
@@ -944,7 +943,6 @@ pub fn selected_model_config(
         selected_config.engine_config.mmproj = preset
             .resolved_mmproj(config.engine_config.mmproj.as_ref())
             .with_context(|| format!("resolve mmproj source for model {:?}", spec.id))?;
-        #[cfg(feature = "native-backend")]
         if preset.device.is_some() {
             selected_config.engine_config.native_device = selection.native_device;
         }
@@ -1040,10 +1038,7 @@ fn build_selected_handle(
         None
     };
     if let Some(plan) = &config.placement_plan {
-        #[cfg(feature = "native-backend")]
         let identity = prepared.as_ref().and_then(|p| p.import_identity());
-        #[cfg(not(feature = "native-backend"))]
-        let identity = None;
         plan.check_identity(&spec.id, identity)?;
     }
     let package = if let Some(prepared) = &prepared {

@@ -1,5 +1,4 @@
 //! Real socket acceptance of discovered ordinary Native adapter targets.
-#![cfg(feature = "native-backend")]
 use nxrt_engine::{EngineConfig, EngineDecodeBackend, NativeDecodeDevice};
 use nxrt_server::{AppState, ParallelWorkerCount, ServerConfig, app};
 use serde_json::{Value, json};

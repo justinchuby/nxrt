@@ -4,17 +4,12 @@
 //! model-free prompt lookup. All sources feed the same target verification,
 //! longest-prefix acceptance, correction-token, and KV rewind path.
 
-#[cfg(feature = "native-backend")]
 pub(crate) mod ngram_checkpoint;
-#[cfg(any(feature = "native-backend", test))]
 pub(crate) mod ngram_map;
-#[cfg(any(feature = "native-backend", test))]
 pub(crate) mod ngram_mod;
 pub(crate) mod pool;
 
-#[cfg(feature = "native-backend")]
 mod mtp_identity;
-#[cfg(feature = "native-backend")]
 pub(crate) use mtp_identity::execution_identity as mtp_execution_identity;
 
 use crate::logits_batch::{LogitsBatch, LogitsRow};
@@ -46,7 +41,6 @@ use crate::{
 };
 use anyhow::Context;
 use nxrt_ir::DataType as IrDataType;
-#[cfg(feature = "native-backend")]
 use nxrt_ir::WeightRef;
 use nxrt_kv::KvCacheOps;
 use nxrt_loader::WeightStore;
@@ -350,7 +344,6 @@ pub(crate) enum MtpLmHead {
     /// int4 `MatMulNBits` shared LM-head projected on the GPU (or CPU) via a
     /// standalone single-node session that reuses the target's quantised
     /// initializers zero-copy. Selected when the target LM-head is quantised.
-    #[cfg(feature = "native-backend")]
     Quantized(QuantizedDraftLmHead),
 }
 
@@ -359,7 +352,6 @@ impl LmHead for MtpLmHead {
         match self {
             Self::Linear(lm_head) => lm_head.vocab_size(),
             Self::TargetInitializer(lm_head) => lm_head.vocab_size(),
-            #[cfg(feature = "native-backend")]
             Self::Quantized(lm_head) => lm_head.vocab_size(),
         }
     }
@@ -368,7 +360,6 @@ impl LmHead for MtpLmHead {
         match self {
             Self::Linear(lm_head) => lm_head.logits(hidden, out),
             Self::TargetInitializer(lm_head) => lm_head.logits(hidden, out),
-            #[cfg(feature = "native-backend")]
             Self::Quantized(lm_head) => lm_head.logits(hidden, out),
         }
     }
@@ -381,7 +372,6 @@ impl LmHead for MtpLmHead {
 /// decode step (during proposal), so it never affects CUDA-graph capture of the
 /// target decode step.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
 pub(crate) enum DraftProjectionDevice {
     Cpu,
     Cuda {
@@ -393,10 +383,8 @@ pub(crate) enum DraftProjectionDevice {
 /// Exact Host resources are supplied by the Engine or explicitly standalone
 /// caller, independently of which device executes the projection.
 #[derive(Clone)]
-#[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
 pub(crate) struct DraftProjection {
     pub device: DraftProjectionDevice,
-    #[cfg(feature = "native-backend")]
     pub cpu_resources: nxrt_ep_cpu::CpuMemoryResources,
 }
 
@@ -444,7 +432,6 @@ pub(crate) fn load_target_initializer_adapters(
     // session that reuses the target's own quantised initializers zero-copy —
     // running *outside* the captured decode step, so capture-safety is preserved.
     if lm_head_dims.len() != 2 || !is_dense_float_dtype(lm_head_weight.weight().dtype()) {
-        #[cfg(feature = "native-backend")]
         if let Some(projection) = projection {
             let (lm_head, head_vocab) = build_quantized_draft_lm_head(
                 Arc::clone(&store),
@@ -514,7 +501,6 @@ pub(crate) fn load_target_initializer_adapters(
 /// CUDA-graph capture of the target step (fallbacks stay at zero). Draft-token
 /// exactness is not required for correctness — drafts are verified against the
 /// target, so an imperfect projection only lowers the acceptance rate.
-#[cfg(feature = "native-backend")]
 pub(crate) struct QuantizedDraftLmHead {
     session: Arc<std::sync::Mutex<nxrt_session::InferenceSession>>,
     input_name: String,
@@ -522,7 +508,6 @@ pub(crate) struct QuantizedDraftLmHead {
     vocab: usize,
 }
 
-#[cfg(feature = "native-backend")]
 impl std::fmt::Debug for QuantizedDraftLmHead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("QuantizedDraftLmHead")
@@ -532,7 +517,6 @@ impl std::fmt::Debug for QuantizedDraftLmHead {
     }
 }
 
-#[cfg(feature = "native-backend")]
 impl Clone for QuantizedDraftLmHead {
     fn clone(&self) -> Self {
         Self {
@@ -544,7 +528,6 @@ impl Clone for QuantizedDraftLmHead {
     }
 }
 
-#[cfg(feature = "native-backend")]
 impl LmHead for QuantizedDraftLmHead {
     fn vocab_size(&self) -> usize {
         self.vocab
@@ -605,10 +588,8 @@ impl LmHead for QuantizedDraftLmHead {
 /// is hardcoded. The three quantised initializers are reused zero-copy from the
 /// same [`WeightStore`], which is handed to the projection session so its mmap
 /// stays alive.
-#[cfg(feature = "native-backend")]
 #[derive(Debug)]
 struct ProjectionScaleBytes(nxrt_ep_cpu::CpuOwnedBytes);
-#[cfg(feature = "native-backend")]
 impl nxrt_ir::TensorByteStorage for ProjectionScaleBytes {
     fn as_bytes(&self) -> &[u8] {
         self.0.as_slice()
@@ -618,11 +599,11 @@ impl nxrt_ir::TensorByteStorage for ProjectionScaleBytes {
 // Thread-local pressure injection keeps the real Engine load path and the
 // exact one-byte conversion shortfall independent of earlier descriptor
 // admissions. It never changes production allocation policy.
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 thread_local! {
     static SCALE_CONVERSION_PRESSURE: std::cell::RefCell<Option<(nxrt_memory_governor::ProcessMemoryManager, u64)>> = const { std::cell::RefCell::new(None) };
 }
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 fn with_scale_conversion_pressure_for_test<T>(
     manager: &nxrt_memory_governor::ProcessMemoryManager,
     expected_bytes: u64,
@@ -640,7 +621,6 @@ fn with_scale_conversion_pressure_for_test<T>(
     run()
 }
 
-#[cfg(feature = "native-backend")]
 fn widen_projection_scales(
     source: &WeightRef,
     raw: &[u8],
@@ -702,7 +682,6 @@ fn widen_projection_scales(
     })))
 }
 
-#[cfg(feature = "native-backend")]
 fn fill_projection_scales(dtype: IrDataType, raw: &[u8], target: &mut [u8]) {
     for (source, destination) in raw.chunks_exact(2).zip(target.chunks_exact_mut(4)) {
         let bits = u16::from_le_bytes([source[0], source[1]]);
@@ -714,7 +693,6 @@ fn fill_projection_scales(dtype: IrDataType, raw: &[u8], target: &mut [u8]) {
     }
 }
 
-#[cfg(feature = "native-backend")]
 fn build_quantized_draft_lm_head(
     store: Arc<WeightStore>,
     lm_head_name: &str,
@@ -1230,29 +1208,24 @@ where
 
     /// Native managed execution keeps per-forward cache/temporary admissions
     /// with its actual participant instead of reserving one stale block bound.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn native_vocab_size(&self) -> usize {
         self.lm_head.vocab_size()
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn with_native_decode_ref<R>(
         &self,
         run: impl FnOnce(&MtpDecodeSession<'a>) -> anyhow::Result<R>,
     ) -> anyhow::Result<R> {
         run(&self.session)
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn with_native_decode<R>(
         &mut self,
         run: impl FnOnce(&mut MtpDecodeSession<'a>, &E, &L) -> anyhow::Result<R>,
     ) -> anyhow::Result<R> {
         run(&mut self.session, &self.embedder, &self.lm_head)
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn tensor_snapshot(&self) -> nxrt_ort::MtpPastSnapshot {
         self.session.snapshot_past()
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn restore_tensor_snapshot(
         &mut self,
         state: &nxrt_ort::MtpPastSnapshot,
@@ -2164,7 +2137,6 @@ impl Engine {
         // target BEFORE the verify window destructively advances it, so the
         // accept path can commit it to exactly the accepted prefix. Inert for
         // every non-native / pure-dense target (returns `None`).
-        #[cfg(feature = "native-backend")]
         let recurrent_snapshot = match state.decode_state.native_recurrent_runner_mut() {
             Some(native) => Some(native.snapshot_recurrent_state()?),
             None => None,
@@ -2207,7 +2179,6 @@ impl Engine {
         // in `assemble_commit_tokens`; this only rebuilds the destructive
         // rolling caches (snapshot + accepted-token re-advance), then squares
         // the paged length bookkeeping so that rewind becomes a no-op.
-        #[cfg(feature = "native-backend")]
         if let Some(snapshot) = recurrent_snapshot.as_ref() {
             self.commit_native_recurrent_target(
                 session_id,
@@ -2628,7 +2599,6 @@ impl Engine {
     /// leaves the native attention KV at `base_len + accepted`, so this squares
     /// the paged length bookkeeping the runner mirrors, letting the ordinary
     /// rewind in [`Self::assemble_commit_tokens`] become a no-op.
-    #[cfg(feature = "native-backend")]
     fn commit_native_recurrent_target(
         &mut self,
         session_id: SessionId,
@@ -3042,7 +3012,6 @@ mod tests {
     use std::path::Path;
     use std::sync::{Mutex, OnceLock};
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_engine_auxiliary_half_scales_refuse_retry_and_outlive_engine() -> anyhow::Result<()> {
         use crate::{
@@ -3277,7 +3246,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     fn projection_scale_resources(
         limit: u64,
     ) -> (
@@ -3304,7 +3272,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "native-backend")]
     fn half_projection_scales_admit_before_conversion_and_retain_final_physical_owner()
     -> anyhow::Result<()> {
         use nxrt_memory_api::{MemoryRole, Tier};
@@ -3367,7 +3334,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "native-backend")]
     fn half_projection_scale_validation_and_nonfinite_bits_preserve_source_semantics()
     -> anyhow::Result<()> {
         use nxrt_memory_api::Tier;
@@ -3442,7 +3408,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "native-backend")]
     fn native_half_scale_projection_uses_actual_host_domain_after_source_drop() -> anyhow::Result<()>
     {
         use nxrt_memory_api::{MemoryRole, Tier};
@@ -3539,7 +3504,6 @@ mod tests {
     /// while every other column stays at the zero code (8) makes that column the
     /// unique argmax, independent of the exact scale, proving the projection
     /// routes hidden→logits through the real quantised kernel rather than a stub.
-    #[cfg(feature = "native-backend")]
     #[test]
     fn quantized_draft_lm_head_projects_int4_argmax() -> anyhow::Result<()> {
         use nxrt_ir::{

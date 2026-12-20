@@ -170,7 +170,6 @@ impl ProcessorHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "native-backend")]
     #[test]
     fn managed_history_unpublished_replacements_restore_physical_baseline_and_retry_without_trimming()
     -> anyhow::Result<()> {

@@ -663,13 +663,13 @@ pub enum NativeStateFilePolicy {
 /// Deterministic dependent-crate test gate after an actual queue-admitted
 /// Native batch. Absent from production feature sets and never substitutes
 /// token output or physical execution.
-#[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+#[cfg(any(test, feature = "test-output-staging"))]
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct NativeStreamTestGate(
     std::sync::Arc<dyn Fn(usize, NativeStreamTestCancellation) + Send + Sync>,
 );
-#[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+#[cfg(any(test, feature = "test-output-staging"))]
 impl NativeStreamTestGate {
     pub fn new(gate: impl Fn(usize, NativeStreamTestCancellation) + Send + Sync + 'static) -> Self {
         Self(std::sync::Arc::new(gate))
@@ -678,7 +678,7 @@ impl NativeStreamTestGate {
         (self.0)(count, NativeStreamTestCancellation(control));
     }
 }
-#[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+#[cfg(any(test, feature = "test-output-staging"))]
 impl std::fmt::Debug for NativeStreamTestGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("NativeStreamTestGate")
@@ -687,11 +687,11 @@ impl std::fmt::Debug for NativeStreamTestGate {
 
 /// Test-only observation of the real request cancellation probe. This handle
 /// cannot synthesize cancellation or commit a generation.
-#[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+#[cfg(any(test, feature = "test-output-staging"))]
 #[derive(Clone, Debug)]
 #[doc(hidden)]
 pub struct NativeStreamTestCancellation(crate::pipeline::GenerationControl);
-#[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+#[cfg(any(test, feature = "test-output-staging"))]
 impl NativeStreamTestCancellation {
     pub fn observe(&self) -> anyhow::Result<bool> {
         self.0
@@ -782,7 +782,8 @@ impl std::fmt::Debug for WorkflowProviderTestObserver {
 /// `set_workflow_provider_test_observer`, `set_native_stream_test_gate`).
 #[cfg(any(
     feature = "workflow-test-support",
-    all(feature = "native-backend", any(test, feature = "test-output-staging"))
+    test,
+    feature = "test-output-staging"
 ))]
 #[derive(Debug, Clone, Default)]
 #[doc(hidden)]
@@ -791,7 +792,7 @@ pub struct EngineTestHooks {
     pub(crate) workflow_selection_test_gate: Option<WorkflowSelectionTestGate>,
     #[cfg(feature = "workflow-test-support")]
     pub(crate) workflow_provider_test_observer: Option<WorkflowProviderTestObserver>,
-    #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+    #[cfg(any(test, feature = "test-output-staging"))]
     pub(crate) native_stream_test_gate: Option<NativeStreamTestGate>,
 }
 
@@ -818,7 +819,8 @@ pub struct EngineConfig {
 
     #[cfg(any(
         feature = "workflow-test-support",
-        all(feature = "native-backend", any(test, feature = "test-output-staging"))
+        test,
+        feature = "test-output-staging"
     ))]
     #[doc(hidden)]
     pub __test_hooks: EngineTestHooks,
@@ -835,16 +837,12 @@ pub struct EngineConfig {
     /// Explicit authored model-package variant. Flat directories reject a selector.
     pub package_variant: Option<String>,
     /// Optional mixed execution policy for an immutable Native host decoder.
-    #[cfg(feature = "native-backend")]
     pub host_placement: Option<std::sync::Arc<dyn crate::native_decode::HostPlacement>>,
     /// Optional Host prefill sibling for an immutable, fixed-state plugin decoder.
-    #[cfg(feature = "native-backend")]
     pub host_prefill: Option<crate::native_decode::HostPrefill>,
     /// Share forward pressure across owners that compete for the same devices.
-    #[cfg(feature = "native-backend")]
     pub prefill_load: Option<std::sync::Arc<crate::native_decode::PrefillParticipant>>,
     /// Optional layer partition competing with the whole fixed decoder.
-    #[cfg(feature = "native-backend")]
     pub fixed_pipeline: Option<crate::engine::FixedPipeline>,
     /// Native decoder device override. `None` follows the execution provider in
     /// [`nxrt_ort::SessionOptions`], including `ONNX_GENAI_EP`.
@@ -852,11 +850,9 @@ pub struct EngineConfig {
     /// Varying ONNX port axes for device-owned KV on standard text generation.
     /// When set, package load requires a strict native plugin with a shared
     /// tensor allocator. Decoder port roles come from the package workflow.
-    #[cfg(feature = "native-backend")]
     pub native_shared_kv_axes: Option<Vec<(String, usize, crate::NativeDecodeExtent)>>,
     /// Maximum idle compiled shape profiles retained by shared KV generation.
     /// Each profile may retain GPU memory. None releases profiles as requests advance.
-    #[cfg(feature = "native-backend")]
     pub native_shared_kv_profile_cache: Option<std::num::NonZeroUsize>,
     /// Persistent native decode batch extent: how many sequences one fused
     /// forward advances (#750). `None` defers to
@@ -878,7 +874,6 @@ pub struct EngineConfig {
     /// [`Fp16`](nxrt_session::DecodePrecision::Fp16) opts an
     /// fp32-activation int4/block-32 GPU decoder onto the fp16-fused kernels.
     /// A strict no-op for every other model, so the default path is unchanged.
-    #[cfg(feature = "native-backend")]
     pub decode_precision: nxrt_session::DecodePrecision,
     /// Tokens per KV page.
     pub page_size: usize,
@@ -963,7 +958,6 @@ pub enum BackendConfig {
     /// Explicit ONNX Runtime reference backend.
     Ort,
     /// Native execution backend with its applicable device, batch, and precision settings.
-    #[cfg(feature = "native-backend")]
     Native {
         device: Option<crate::NativeDecodeDevice>,
         decode_batch: Option<usize>,
@@ -981,19 +975,16 @@ impl EngineConfig {
                 self.decode_backend = match backend {
                     BackendConfig::Auto => EngineDecodeBackend::Auto,
                     BackendConfig::Ort => EngineDecodeBackend::Ort,
-                    #[cfg(feature = "native-backend")]
                     BackendConfig::Native { .. } => unreachable!(),
                 };
                 self.native_device = None;
                 self.native_decode_batch = None;
-                #[cfg(feature = "native-backend")]
                 {
                     self.native_shared_kv_axes = None;
                     self.native_shared_kv_profile_cache = None;
                     self.decode_precision = nxrt_session::DecodePrecision::Model;
                 }
             }
-            #[cfg(feature = "native-backend")]
             BackendConfig::Native {
                 device,
                 decode_batch,
@@ -1043,13 +1034,13 @@ impl EngineConfig {
         self
     }
 
-    #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+    #[cfg(any(test, feature = "test-output-staging"))]
     #[doc(hidden)]
     pub fn set_native_stream_test_gate(&mut self, gate: Option<NativeStreamTestGate>) {
         self.__test_hooks.native_stream_test_gate = gate;
     }
 
-    #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+    #[cfg(any(test, feature = "test-output-staging"))]
     #[doc(hidden)]
     pub fn with_native_stream_test_gate(mut self, gate: Option<NativeStreamTestGate>) -> Self {
         self.__test_hooks.native_stream_test_gate = gate;
@@ -1133,27 +1124,21 @@ impl Default for EngineConfig {
             adapter_cache_max_entries: None,
             #[cfg(any(
                 feature = "workflow-test-support",
-                all(feature = "native-backend", any(test, feature = "test-output-staging"))
+                test,
+                feature = "test-output-staging"
             ))]
             __test_hooks: EngineTestHooks::default(),
             decode_backend: EngineDecodeBackend::Native,
             package_variant: None,
-            #[cfg(feature = "native-backend")]
             host_placement: None,
-            #[cfg(feature = "native-backend")]
             host_prefill: None,
-            #[cfg(feature = "native-backend")]
             prefill_load: None,
-            #[cfg(feature = "native-backend")]
             fixed_pipeline: None,
             native_device: None,
-            #[cfg(feature = "native-backend")]
             native_shared_kv_axes: None,
-            #[cfg(feature = "native-backend")]
             native_shared_kv_profile_cache: None,
             native_decode_batch: None,
             native_state_files: NativeStateFilePolicy::Disabled,
-            #[cfg(feature = "native-backend")]
             decode_precision: nxrt_session::DecodePrecision::Model,
             page_size: 16,
             scheduler: SchedulerConfig::default(),

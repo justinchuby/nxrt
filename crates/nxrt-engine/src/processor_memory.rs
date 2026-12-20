@@ -11,12 +11,7 @@ use std::sync::{Arc, Mutex};
 mod sealed {
     pub trait Sealed {}
 }
-#[cfg(feature = "native-backend")]
 pub trait ProcessorElement: sealed::Sealed + nxrt_session::HostElement {
-    const ZERO: Self;
-}
-#[cfg(not(feature = "native-backend"))]
-pub trait ProcessorElement: sealed::Sealed + Copy + Send + Sync + 'static {
     const ZERO: Self;
 }
 macro_rules! element {
@@ -129,14 +124,12 @@ enum ScopeStorage {
     /// External Rust backing and explicitly bounded standalone callers retain their
     /// own typed allocations with a real pre-allocation payload grant.
     ExternalHost,
-    #[cfg(feature = "native-backend")]
     Host {
         allocator: nxrt_session::HostTensorAllocator,
         already_funded: bool,
     },
 }
 impl ProcessorAllocationScope {
-    #[cfg(feature = "native-backend")]
     pub(crate) fn ensure_matching_host_allocator(
         &self,
         allocator: &nxrt_session::HostTensorAllocator,
@@ -156,7 +149,6 @@ impl ProcessorAllocationScope {
     pub(crate) fn same_scope(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn host_authority_id(&self) -> nxrt_memory_governor::MemoryAuthorityId {
         self.inner.memory.authority_id(Tier::Host)
     }
@@ -195,7 +187,6 @@ impl ProcessorAllocationScope {
             }),
         })
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn host(
         memory: Arc<dyn MemoryGovernor + Send + Sync>,
         manager: &nxrt_memory_governor::ProcessMemoryManager,
@@ -246,7 +237,6 @@ impl ProcessorAllocationScope {
     /// Callers binding this capability to an EP must match its actual ordinary
     /// Host allocation proof before allocating backing. This is not a complete
     /// allocator/RSS receipt or an issuer carried by a borrowed EP kernel scope.
-    #[cfg(feature = "native-backend")]
     pub fn host_resource_funding(&self) -> anyhow::Result<nxrt_ep_api::resources::ResourceFunding> {
         let manager = self.inner.manager.as_ref().context(
             "cold Host metadata requires the owning Host/process manager; use the Engine processor scope rather than a standalone or device-only budget",
@@ -341,7 +331,6 @@ impl ProcessorAllocationScope {
         }
         let needs_grant = match &self.inner.storage {
             ScopeStorage::ExternalHost => true,
-            #[cfg(feature = "native-backend")]
             ScopeStorage::Host { already_funded, .. } => !already_funded,
         };
         let grant = if needs_grant {
@@ -370,7 +359,6 @@ impl ProcessorAllocationScope {
                 let values = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(pointer.as_ptr(), length)) };
                 ArrayStorage::Reference(values)
             }
-            #[cfg(feature="native-backend")]
             ScopeStorage::Host { allocator, .. }=>ArrayStorage::Host(allocator.array::<T>(length).with_context(||format!("allocate {role:?} processor payload of {length} elements ({bytes} bytes) in its Host domain; release retained state or increase Host headroom"))?),
         };
         Ok(ProcessorArray {
@@ -397,7 +385,6 @@ impl ProcessorExternalAdmission {
     }
     /// Hand a preflighted share to its independent backing owner without a
     /// second capacity claim. An oversized split leaves this owner unchanged.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn split_off(&mut self, bytes: u64) -> anyhow::Result<Self> {
         anyhow::ensure!(
             bytes <= self.bytes,
@@ -464,7 +451,6 @@ pub struct ProcessorArray<T: ProcessorElement> {
 enum ArrayStorage<T: ProcessorElement> {
     Empty,
     Reference(Box<[T]>),
-    #[cfg(feature = "native-backend")]
     Host(nxrt_session::OwnedHostArray<T>),
 }
 /// A local numeric candidate that must not enter the published idle cache
@@ -512,7 +498,6 @@ impl<T: ProcessorElement> ProcessorArray<T> {
     /// Ask the original Host provider to retire this backing at its final drop.
     /// Reference storage already releases its backing and grant on drop.
     pub(crate) fn require_backing_release(&self) {
-        #[cfg(feature = "native-backend")]
         if let ArrayStorage::Host(array) = &self.data {
             array.require_backing_release();
         }
@@ -521,7 +506,6 @@ impl<T: ProcessorElement> ProcessorArray<T> {
         match &self.data {
             ArrayStorage::Empty => &[],
             ArrayStorage::Reference(values) => values,
-            #[cfg(feature = "native-backend")]
             ArrayStorage::Host(values) => values.as_slice(),
         }
     }
@@ -529,7 +513,6 @@ impl<T: ProcessorElement> ProcessorArray<T> {
         match &mut self.data {
             ArrayStorage::Empty => &mut [],
             ArrayStorage::Reference(values) => values,
-            #[cfg(feature = "native-backend")]
             ArrayStorage::Host(values) => values.as_mut_slice(),
         }
     }
@@ -576,7 +559,6 @@ impl crate::Engine {
     pub fn processor_allocation_scope(&self) -> anyhow::Result<ProcessorAllocationScope> {
         let memory: Arc<dyn MemoryGovernor + Send + Sync> =
             Arc::new(self.governor.memory().clone());
-        #[cfg(feature = "native-backend")]
         if self.decode_backend == crate::EngineDecodeBackend::Native {
             let allocator = if let Some(decoder) = self.native_session.as_ref() {
                 Some(crate::native_decode::host_tensors_for_session(
@@ -634,7 +616,6 @@ impl<T: ProcessorElement> AsRef<[T]> for ProcessorArray<T> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    #[cfg(feature = "native-backend")]
     #[test]
     fn standalone_payload_scope_cannot_masquerade_as_managed_session_host_funding() {
         let scope = super::ProcessorAllocationScope::standalone(4096);
@@ -649,7 +630,6 @@ pub(crate) mod tests {
         assert_eq!(scope.inner.memory.used(nxrt_memory_api::Tier::Host), 0);
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn cold_scope_metadata_keeps_actual_host_quota_and_rejects_standalone_issuance() {
         struct Metadata {
@@ -694,7 +674,6 @@ pub(crate) mod tests {
         assert_eq!(manager.process_used(Tier::Host), 0);
     }
     use super::*;
-    #[cfg(feature = "native-backend")]
     fn assert_engine_scope_process_quota_and_last_owner(
         engine: crate::Engine,
     ) -> anyhow::Result<()> {
@@ -730,7 +709,6 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_primitive_workflow_scope_enforces_process_quota_and_keeps_last_owner()
     -> anyhow::Result<()> {
@@ -769,7 +747,6 @@ pipeline:
         assert_engine_scope_process_quota_and_last_owner(engine)
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn native_component_workflow_scope_enforces_process_quota_without_decoder_or_ort()
     -> anyhow::Result<()> {
@@ -994,7 +971,6 @@ pipeline:
         assert_eq!(zero.bytes(), 0);
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn matching_native_scope_funds_opaque_output_beside_managed_arrays_once() {
         struct OwnedText {
@@ -1072,7 +1048,6 @@ pipeline:
         assert!(manager.snapshot().unwrap().external_capacities.is_empty());
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn concurrent_opaque_admission_uses_one_canonical_scope_domain() {
         let manager =
@@ -1139,14 +1114,12 @@ pipeline:
         assert_eq!(books.used(Tier::Host), 0);
     }
 
-    #[cfg(feature = "native-backend")]
     fn allocator(
         manager: &nxrt_memory_governor::ProcessMemoryManager,
         books: Arc<LedgerGovernor>,
     ) -> nxrt_session::HostTensorAllocator {
         allocator_in_memory(nxrt_ep_cpu::CpuBufferMemory::governed(manager, books).unwrap())
     }
-    #[cfg(feature = "native-backend")]
     pub(crate) fn allocator_in_memory(
         memory: nxrt_ep_cpu::CpuBufferMemory,
     ) -> nxrt_session::HostTensorAllocator {
@@ -1178,7 +1151,6 @@ pipeline:
         .unwrap();
         session.host_tensor_allocator().unwrap()
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn matching_domain_charges_once_and_retains_actual_funding_until_last_array_owner() {
         let manager = nxrt_memory_governor::ProcessMemoryManager::new().unwrap();
@@ -1206,7 +1178,6 @@ pipeline:
         assert_eq!(books.used(Tier::Host), 0);
         assert!(manager.snapshot().unwrap().allocations.is_empty());
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn foreign_manager_or_authority_uses_scope_grant_without_foreign_allocations() {
         for foreign_authority in [false, true] {

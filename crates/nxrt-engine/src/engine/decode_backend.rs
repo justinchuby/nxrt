@@ -17,16 +17,11 @@ pub(crate) fn admit_native_only_device_backend(
         requested_decode_backend(config.decode_backend)? != EngineDecodeBackend::Ort,
         "{profile} requires the Native backend; select decode_backend=Native and remove an ONNX_GENAI_BACKEND=ort override instead of silently running CPU/ORT"
     );
-    #[cfg(feature = "native-backend")]
     {
         let mut config = config;
         config.decode_backend = EngineDecodeBackend::Native;
         Ok(config)
     }
-    #[cfg(not(feature = "native-backend"))]
-    anyhow::bail!(
-        "{profile} requires the native-backend build feature; rebuild with Native support before selecting this profile"
-    )
 }
 
 /// Startup factor files explicitly require the proven Native low-rank capability.
@@ -47,17 +42,10 @@ pub(crate) fn admit_startup_lora_backend(config: EngineConfig) -> anyhow::Result
             "--lora/--lora-scaled startup registration requires Native CPU, received device {device:?}; explicitly select --device cpu instead of an implicit device fallback"
         );
     }
-    #[cfg(feature = "native-backend")]
     {
         let mut config = config;
         config.decode_backend = EngineDecodeBackend::Native;
         Ok(config)
-    }
-    #[cfg(not(feature = "native-backend"))]
-    {
-        anyhow::bail!(
-            "--lora/--lora-scaled requires the native-backend build feature; rebuild nxrt with --features native-backend and select Native CPU before registering adapter files"
-        )
     }
 }
 
@@ -73,16 +61,7 @@ pub(crate) fn admit_keyed_weight_backend(
         requested != EngineDecodeBackend::Ort,
         "graph_weights requires the Native backend; select --backend native or materialize ordinary ONNX external data for the ORT reference backend"
     );
-    #[cfg(feature = "native-backend")]
-    {
-        Ok(EngineDecodeBackend::Native)
-    }
-    #[cfg(not(feature = "native-backend"))]
-    {
-        anyhow::bail!(
-            "graph_weights requires the native-backend build feature; rebuild with Native support or export ordinary ONNX external data"
-        )
-    }
+    Ok(EngineDecodeBackend::Native)
 }
 
 pub(crate) fn resolve_decode_backend(
@@ -95,39 +74,11 @@ pub(crate) fn resolve_decode_backend(
         admit_keyed_weight_backend(requested_decode_backend(requested)?, keyed_weights)?;
     match requested {
         EngineDecodeBackend::Ort => Ok(EngineDecodeBackend::Ort),
-        EngineDecodeBackend::Native => {
-            #[cfg(feature = "native-backend")]
-            {
-                Ok(EngineDecodeBackend::Native)
-            }
-            #[cfg(not(feature = "native-backend"))]
-            {
-                let _ = (model_path, limits);
-                anyhow::bail!(
-                    "native decoder backend was requested, but this binary was not built with \
-                     native decoder support. Rebuild the CLI with \
-                     `cargo build -p nxrt-cli --features native-backend` for the native \
-                     CPU/backend path, or `--features native-cuda` when you need the native CUDA \
-                     EP. To run this model on ONNX Runtime instead, pass --backend ort, set \
-                     decode_backend = EngineDecodeBackend::Ort, or set ONNX_GENAI_BACKEND=ort."
-                )
-            }
-        }
+        EngineDecodeBackend::Native => Ok(EngineDecodeBackend::Native),
         EngineDecodeBackend::Auto => {
             if model_requires_native_backend(model_path, limits)? {
-                #[cfg(feature = "native-backend")]
                 {
                     return Ok(EngineDecodeBackend::Native);
-                }
-                #[cfg(not(feature = "native-backend"))]
-                {
-                    anyhow::bail!(
-                        "model contains native-only operators (pkg.nxrt._private::BlockQuantizedMatMul); \
-                         rebuild the CLI with --features native-backend (or --features \
-                         native-cuda for the native CUDA EP) and select \
-                         decode_backend = EngineDecodeBackend::Native \
-                         (or ONNX_GENAI_BACKEND=native)"
-                    );
                 }
             }
             Ok(EngineDecodeBackend::Ort)
@@ -193,7 +144,6 @@ pub(crate) fn model_requires_native_backend(
     model_path: &Path,
     limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<bool> {
-    #[cfg(feature = "native-backend")]
     {
         let bytes = nxrt_loader::read_model_binary(model_path, limits).with_context(|| {
             format!(
@@ -205,14 +155,8 @@ pub(crate) fn model_requires_native_backend(
             .context("Failed to parse ONNX model while selecting decoder backend")?;
         Ok(model_proto_requires_native_backend(&model))
     }
-    #[cfg(not(feature = "native-backend"))]
-    {
-        let _ = (model_path, limits);
-        Ok(false)
-    }
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) fn model_proto_requires_native_backend(model: &nxrt_loader::proto::ModelProto) -> bool {
     const DOMAIN: &str = "pkg.nxrt._private";
     const OP_TYPE: &str = "BlockQuantizedMatMul";
@@ -249,7 +193,6 @@ pub(crate) fn admit_stateful_ngram_backend(
     Ok(())
 }
 
-#[cfg(feature = "native-backend")]
 pub(crate) fn reject_native_request_speculation(options: &GenerateOptions) -> anyhow::Result<()> {
     // A width override has meaning only with an actual selected proposal
     // policy. Every public proposal family now has a Native graph/host driver.
@@ -267,13 +210,11 @@ pub(crate) fn reject_native_request_speculation(options: &GenerateOptions) -> an
 }
 
 /// Prompt-lookup speculation parameters resolved for a native request.
-#[cfg(feature = "native-backend")]
 pub(crate) struct NativeSpeculationPlan {
     pub(crate) kind: NativeSpeculationKind,
     pub(crate) width: usize,
 }
 
-#[cfg(feature = "native-backend")]
 #[derive(Clone, Copy)]
 pub(crate) enum NativeSpeculationKind {
     PromptLookup { ngram: usize, max_tokens: usize },
@@ -296,7 +237,6 @@ pub(crate) enum NativeSpeculationKind {
 /// proposers retain their explicit raw-greedy/no-feedback/no-logprobs admission;
 /// their guaranteed seeds and batched acceptance depend on that proof.
 /// Non-greedy requests remain outside this deterministic verification policy.
-#[cfg(feature = "native-backend")]
 pub(crate) fn native_speculation_plan(
     options: &GenerateOptions,
     chain: &crate::logits::ProcessorChain,
@@ -383,7 +323,7 @@ pub(crate) fn native_speculation_plan(
     Some(NativeSpeculationPlan { kind, width })
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod prediction_limit_tests {
     use super::*;
     #[test]
@@ -666,15 +606,7 @@ mod keyed_backend_tests {
         );
         for requested in [EngineDecodeBackend::Auto, EngineDecodeBackend::Native] {
             let result = admit_keyed_weight_backend(requested, true);
-            #[cfg(feature = "native-backend")]
             assert_eq!(result.unwrap(), EngineDecodeBackend::Native);
-            #[cfg(not(feature = "native-backend"))]
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("native-backend build feature")
-            );
         }
     }
 }
@@ -717,7 +649,6 @@ mod hybrid_expert_backend_tests {
         );
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn hybrid_expert_offloading_preserves_explicit_native_configuration() {
         for graph_offload in [false, true] {

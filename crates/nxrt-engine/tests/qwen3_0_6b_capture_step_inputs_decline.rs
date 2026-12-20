@@ -25,7 +25,7 @@
 //! export CUDA_VISIBLE_DEVICES=4
 //! export ONNX_GENAI_ORT_LIB=$ORT_ROOT/lib/libonnxruntime.so.1.27.0
 //! QWEN3_0_6B_CUDA_E2E_DIR=/home/justinchu/mobius/.scratch/qwen3-0.6b-int4-cuda-postfix \
-//! cargo test -p nxrt-engine --features cuda,native-backend \
+//! cargo test -p nxrt-engine --features native-cuda \
 //!   --test qwen3_0_6b_capture_step_inputs_decline -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

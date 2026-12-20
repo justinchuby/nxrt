@@ -1,5 +1,3 @@
-#![cfg(feature = "native-backend")]
-
 use nxrt_engine::{
     CompressedStateLoadRefusal, CompressedStatePathStats, NativeDecodeDevice,
     NativeDecodeMetadataRefusal, NativeDecodeSession, compressed_state_map_lookups,

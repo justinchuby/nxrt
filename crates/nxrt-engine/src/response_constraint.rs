@@ -2758,7 +2758,6 @@ mod tests {
         assert_eq!(execution.memory_governor().used(Tier::Host), 0);
     }
 
-    #[cfg(feature = "native-backend")]
     #[test]
     fn managed_content_capacity_candidates_retire_on_drop_error_poison_and_overshadow_without_retiring_committed_history()
     -> anyhow::Result<()> {

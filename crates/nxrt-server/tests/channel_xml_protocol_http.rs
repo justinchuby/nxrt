@@ -1,6 +1,5 @@
 //! Actual Native inference acceptance. Run only after registry activation on
 //! the final source revision; these definitions are not runtime evidence.
-#![cfg(feature = "native-backend")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},

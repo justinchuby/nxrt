@@ -328,16 +328,11 @@ pub(super) fn write_merged_trace(path: &Path) -> anyhow::Result<()> {
 /// The native runtime's spans as Chrome trace events, or empty when the native
 /// backend is not compiled in.
 fn runtime_trace_events() -> Vec<serde_json::Value> {
-    #[cfg(feature = "native-backend")]
     {
         nxrt_engine::runtime_trace::collected_events()
             .into_iter()
             .filter_map(|event| serde_json::to_value(&event).ok())
             .collect()
-    }
-    #[cfg(not(feature = "native-backend"))]
-    {
-        Vec::new()
     }
 }
 

@@ -19,7 +19,7 @@
 //! source .cudaenv.sh
 //! CUDA_VISIBLE_DEVICES=7 ONNX_GENAI_RUN_CUDA_SMOKE=1 \
 //!   ONNX_GENAI_LEVERB_MODEL=/home/justinchu/glm-e2e-artifacts/glm-4-9b-int4-cuda \
-//!   cargo test -p nxrt-engine --features cuda,native-backend \
+//!   cargo test -p nxrt-engine --features native-cuda \
 //!   --release leverb_phase0 -- --ignored --nocapture
 //! ```
 //!

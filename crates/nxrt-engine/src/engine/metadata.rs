@@ -391,7 +391,6 @@ fn metadata_device_name(device: MetadataDevice) -> String {
 /// interface port with unknown rank fails conversion rather than masquerading
 /// as a scalar. Only the graph interface (port names, dtypes, shapes) is needed
 /// — external weight data is never read.
-#[cfg(any(feature = "native-backend", test))]
 pub(crate) fn decoder_graph_info_from_model_path(
     model_path: &Path,
     limits: &nxrt_loader::OnnxLoadLimits,

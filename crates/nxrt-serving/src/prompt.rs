@@ -227,7 +227,6 @@ pub async fn prepare_chat_input(
     .map_err(|error| InputError::invalid_request(error.to_string()))?;
     let image_urls = request.image_urls();
     let input_audio = request.input_audio();
-    #[cfg(feature = "native-backend")]
     if let Some(model) = handle
         .prepared_model
         .as_ref()
@@ -410,7 +409,6 @@ pub async fn prepare_chat_input(
     })
 }
 
-#[cfg(feature = "native-backend")]
 async fn prepare_windowed_chat_input(
     request: &ChatCompletionRequest,
     handle: &ModelHandle,

@@ -226,7 +226,6 @@ impl ResolvedMtpConfig {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     pub(crate) fn require_native_state_contract(&self) -> anyhow::Result<()> {
         for cell in &self.recurrent_cells {
             anyhow::ensure!(
@@ -349,7 +348,6 @@ impl ResolvedMtpConfig {
             .map(|cell| (cell.binding.input.clone(), cell.binding.output.clone()))
             .collect()
     }
-    #[cfg(feature = "native-backend")]
     fn is_indexed_capacity_port(&self, name: &str) -> bool {
         self.recurrent_cells
             .iter()
@@ -360,7 +358,6 @@ impl ResolvedMtpConfig {
     /// Validate the complete loaded head inventory, rather than accepting
     /// only the declared-to-loaded half of a recurrence binding. No copies or
     /// admissions are needed to inspect the actual immutable graph contract.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn require_native_head_contract(
         &self,
         session: &nxrt_ort::MtpDecodeSession<'_>,
@@ -488,14 +485,12 @@ impl ResolvedMtpConfig {
     }
 
     /// Actual state semantics, independent of proposer/model identity.
-    #[cfg(feature = "native-backend")]
     pub(crate) fn needs_target_history_replay(&self) -> bool {
         self.cache_scope() == MtpCacheScope::AcceptedPrefix
             || self.kernel_state_lifetime
                 == nxrt_metadata::ProposalKernelStateLifetime::AcceptedPrefix
     }
 
-    #[cfg(feature = "native-backend")]
     pub(crate) fn require_native_target_replay(
         &self,
         target: &crate::native_decode::NativeDecodeSession,

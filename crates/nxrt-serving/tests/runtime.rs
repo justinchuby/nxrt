@@ -1,5 +1,4 @@
 //! External consumer contract. No imports of the HTTP adapter or engine internals.
-#![cfg(feature = "native-backend")]
 use nxrt_serving::{
     ChatMessage, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
     NativeDecodeDevice, Runtime, RuntimeConfig,

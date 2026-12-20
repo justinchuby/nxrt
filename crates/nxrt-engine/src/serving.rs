@@ -10,7 +10,6 @@ use crate::{
 /// Media already prepared for the loaded engine.
 pub enum GenerationMedia {
     Tensors(crate::multimodal::MultimodalInput),
-    #[cfg(feature = "native-backend")]
     WindowedCpu(Box<crate::multimodal::windowed_image::PreparedWindowedChatImage>),
 }
 
@@ -74,10 +73,7 @@ impl Engine {
             tool_call_policy,
             control,
         } = turn;
-        #[cfg(not(feature = "native-backend"))]
-        let _ = stream;
         match media {
-            #[cfg(feature = "native-backend")]
             Some(GenerationMedia::WindowedCpu(image)) => {
                 anyhow::ensure!(
                     session_id.is_none() && !tool_call_policy.observes_output(),
@@ -101,7 +97,6 @@ impl Engine {
                 if let Some(id) = session_id {
                     bound = bound.with_session_id(id.to_string());
                 }
-                #[cfg(feature = "native-backend")]
                 if let Some(sink) = stream {
                     return self
                         .generate_with_pipeline_stream_callbacks(bound, admitted, token, sink);
@@ -109,7 +104,6 @@ impl Engine {
                 self.generate_with_pipeline_callbacks(bound, admitted, token)
             }
             None => {
-                #[cfg(feature = "native-backend")]
                 if let Some(sink) = stream
                     && self.has_native_decode_session()
                 {

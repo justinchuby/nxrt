@@ -2,7 +2,6 @@
 
 use super::*;
 
-#[cfg(feature = "native-backend")]
 #[derive(Clone, Copy)]
 enum NativePipelineCache {
     Ordinary,
@@ -11,7 +10,6 @@ enum NativePipelineCache {
     MediaDevice(SessionId),
 }
 
-#[cfg(feature = "native-backend")]
 struct NativePipelineInvocation<'a> {
     request: PipelineGenerateRequest,
     cache: NativePipelineCache,
@@ -21,7 +19,6 @@ struct NativePipelineInvocation<'a> {
     )>,
 }
 
-#[cfg(feature = "native-backend")]
 impl NativePipelineCache {
     fn is_media(self) -> bool {
         !matches!(self, Self::Ordinary)
@@ -34,7 +31,6 @@ impl NativePipelineCache {
         }
     }
 }
-#[cfg(feature = "native-backend")]
 use crate::PipelineGenerateRequest;
 
 use super::session_state::{CheckedPosition, SessionLen, SessionStore};
@@ -52,10 +48,6 @@ struct OrtPrefixSnapshot {
     _lease: nxrt_memory_governor::MemoryLease,
 }
 
-fn generate_uses_scheduler(_backend: EngineDecodeBackend) -> bool {
-    true
-}
-
 /// Inspect owned cache payloads, never merely a remembered token history.
 fn retained_prefix_cache_tokens(cache: &mut PrefixCache, tokens: &[TokenId]) -> usize {
     let snapshot = cache
@@ -70,7 +62,6 @@ impl SessionLen for Engine {
         if !self.holds_decode_core() {
             return hosted_logical_len(self, id);
         }
-        #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
             return native_logical_len(self, id);
         }
@@ -92,7 +83,6 @@ fn ort_logical_len(engine: &Engine, id: SessionId) -> Option<usize> {
     engine.sessions.get(&id).map(|state| state.tokens.len())
 }
 
-#[cfg(feature = "native-backend")]
 fn native_logical_len(engine: &Engine, id: SessionId) -> Option<usize> {
     engine
         .native_sessions
@@ -102,29 +92,25 @@ fn native_logical_len(engine: &Engine, id: SessionId) -> Option<usize> {
 
 mod output_policy;
 mod session_stores;
-#[cfg(all(feature = "native-backend", feature = "test-output-staging"))]
+#[cfg(feature = "test-output-staging")]
 use output_policy::TEST_NATIVE_OUTPUT_STAGE_LIMIT;
 use output_policy::preserve_tool_protocol_markers;
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 pub(crate) use output_policy::with_native_owner_admission_hook;
-#[cfg(feature = "native-backend")]
 pub(crate) use output_policy::{CommitOnlyTokenStager, native_output_stage_limit};
 pub(crate) use output_policy::{EndTokenPolicy, apply_eos_policy};
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 use output_policy::{TEST_NATIVE_OWNER_ADMISSION, with_native_output_stage_limit_for_test};
 use session_stores::HostedSessions;
 pub(super) use session_stores::OrtSessions;
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 use session_stores::apply_native_rewind;
-#[cfg(feature = "native-backend")]
 pub(crate) use session_stores::poison_native_generation;
-#[cfg(feature = "native-backend")]
 use session_stores::{NativeSessions, healthy_native_identity};
 
 pub(crate) use super::turn_lifecycle::DecoderTurnParticipant;
 #[cfg(test)]
 use super::turn_lifecycle::restore_full_prompt_pages;
-#[cfg(feature = "native-backend")]
 pub(crate) use super::turn_lifecycle::{
     NativeBufferedExecution, NativeCommittedTurn, NativeDecoderTurnParticipant,
     NativePreparedSessionPrompt, NativeSessionTarget, NativeTurnBaseline,
@@ -142,7 +128,6 @@ fn generation_budget_cap(cap: ScheduledBudgetCap) -> GenerationBudgetCap {
     }
 }
 
-#[cfg(feature = "native-backend")]
 fn native_workspace_query_rows(
     prompt_rows: usize,
     plan: Option<&NativeSpeculationPlan>,
@@ -397,7 +382,6 @@ impl Engine {
         )
     }
 
-    #[cfg(feature = "native-backend")]
     fn prepare_native_ngram_execution(
         &self,
         kind: NativeSpeculationKind,
@@ -468,7 +452,6 @@ impl Engine {
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     fn generate_native_cold_with_callback(
         &mut self,
         mut request: GenerateRequest,
@@ -490,7 +473,6 @@ impl Engine {
         })
     }
 
-    #[cfg(feature = "native-backend")]
     /// Run one stateless text or still-image request on an explicitly prepared
     /// Native CPU windowed-image Engine. Use the decoder's original delimiter
     /// tokens for image requests. Coordinates and continuation are derived
@@ -520,7 +502,6 @@ impl Engine {
     /// or accepting a replacement prompt or raw workflow inputs. Output
     /// callbacks fire only after the Native owner commits and the non-reusable
     /// image state is retired. A pre-commit failure preserves the previous owner.
-    #[cfg(feature = "native-backend")]
     pub fn generate_prepared_windowed_cpu(
         &mut self,
         image: crate::multimodal::windowed_image::PreparedWindowedChatImage,
@@ -612,7 +593,6 @@ impl Engine {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     fn worker_for_prepared_windowed_image(
         &self,
         image: &crate::multimodal::windowed_image::PreparedWindowedChatImage,
@@ -624,7 +604,6 @@ impl Engine {
             .context("prepared windowed chat image belongs to a different loaded model; prepare the image with this worker's model")
     }
 
-    #[cfg(feature = "native-backend")]
     fn generate_windowed_cpu_inner(
         &mut self,
         request: GenerateRequest,
@@ -672,7 +651,6 @@ impl Engine {
         self.generate_bound_windowed_image(bound, cache, admission, callback)
     }
 
-    #[cfg(feature = "native-backend")]
     fn generate_bound_windowed_image(
         &mut self,
         bound: crate::multimodal::windowed_image::BoundWindowedTurn<'_>,
@@ -700,7 +678,6 @@ impl Engine {
         )
     }
 
-    #[cfg(feature = "native-backend")]
     pub(super) fn generate_native_pipeline_with_callbacks(
         &mut self,
         mut request: PipelineGenerateRequest,
@@ -766,7 +743,6 @@ impl Engine {
         })
     }
 
-    #[cfg(feature = "native-backend")]
     fn generate_native_cold_with_callback_with_bound_adapters(
         &mut self,
         mut request: GenerateRequest,
@@ -1306,26 +1282,10 @@ impl Engine {
         )
     }
 
-    #[cfg(not(feature = "native-backend"))]
-    fn generate_native_cold_with_callback(
-        &mut self,
-        _request: GenerateRequest,
-        _tool_call_policy: ToolCallPolicy,
-        _control: Option<&crate::pipeline::GenerationControl>,
-        _admission_callback: Option<&mut dyn FnMut()>,
-        _callback: Option<&mut GenerateTokenCallback<'_>>,
-    ) -> anyhow::Result<GenerateResult> {
-        anyhow::bail!(
-            "native decoder backend requires building nxrt-engine with the 'native-backend' feature"
-        )
-    }
-
-    #[cfg(feature = "native-backend")]
     pub(super) fn next_native_session_id(&mut self) -> SessionId {
         self.native_session_ids.mint()
     }
 
-    #[cfg(feature = "native-backend")]
     pub(super) fn next_native_commit_version(
         &self,
         id: SessionId,
@@ -1334,13 +1294,11 @@ impl Engine {
     }
 
     /// Stamp a session as most-recently-used and return the new stamp.
-    #[cfg(feature = "native-backend")]
     pub(super) fn touch_native_session(&mut self) -> u64 {
         self.native_access_counter = self.native_access_counter.saturating_add(1);
         self.native_access_counter
     }
 
-    #[cfg(feature = "native-backend")]
     pub(super) fn native_turn_identity(
         &self,
         id: SessionId,
@@ -1355,7 +1313,6 @@ impl Engine {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     fn ensure_native_session_dispatchable(
         &self,
         id: SessionId,
@@ -1367,7 +1324,6 @@ impl Engine {
         healthy_native_identity(id, state)
     }
 
-    #[cfg(feature = "native-backend")]
     fn create_native_session_state(&mut self) -> anyhow::Result<SessionId> {
         if self.decode_backend != EngineDecodeBackend::Native {
             anyhow::bail!("native session state requires the native decode backend");
@@ -1411,7 +1367,6 @@ impl Engine {
     /// victim releases both its Host tensor owners and snapshot lease. Their
     /// payload budget is enforced by the central resource governor, independent
     /// of this logical-session count limit.
-    #[cfg(feature = "native-backend")]
     pub(super) fn evict_native_sessions(&mut self, keep: SessionId) {
         while self.native_max_sessions != 0 && self.native_sessions.len() > self.native_max_sessions
         {
@@ -1441,7 +1396,6 @@ impl Engine {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     pub(super) fn default_native_session(&mut self) -> anyhow::Result<SessionId> {
         if let Some(id) = self.native_default_session
             && self.native_sessions.contains_key(&id)
@@ -1476,7 +1430,6 @@ impl Engine {
         control: Option<crate::pipeline::GenerationControl>,
         mut admitted: Option<&mut dyn FnMut()>,
     ) -> anyhow::Result<PrefillResult> {
-        #[cfg(feature = "native-backend")]
         self.require_nonresident_decoder("standalone prefill")?;
         let _phase =
             crate::execution_metrics::phase(crate::execution_metrics::ExecutionClass::Prompt);
@@ -1573,7 +1526,6 @@ impl Engine {
         if let Some(control) = &control {
             control.check(crate::pipeline::GenerationBoundary::BeforeWorkflowNode)?;
         }
-        #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
             return self.prefill_native(&tokens, request.cold_start, control.as_ref(), admitted);
         }
@@ -1700,7 +1652,6 @@ impl Engine {
         }
     }
 
-    #[cfg(feature = "native-backend")]
     fn prefill_native(
         &mut self,
         tokens: &[TokenId],
@@ -1871,7 +1822,6 @@ impl Engine {
     /// caller-owned device KV. Supply a fresh decoder for the same package and
     /// allocator compatible with its plugin device. The request owns the decoder
     /// until completion, including when generation returns an error.
-    #[cfg(feature = "native-backend")]
     pub fn generate_with_external_kv<B: crate::interop::ExternalDeviceAllocation>(
         &mut self,
         request: GenerateRequest,
@@ -1886,7 +1836,6 @@ impl Engine {
     /// Enable caller-owned device KV for ordinary text requests on this Engine.
     /// Requests share the admitted ONNX source and immutable weights, while each
     /// gets a fresh prefix and its own execution state.
-    #[cfg(feature = "native-backend")]
     pub fn configure_external_kv<B: crate::interop::ExternalDeviceAllocation + 'static>(
         &mut self,
         decoder: crate::NativeExternalKvDecoder<B>,
@@ -1915,7 +1864,6 @@ impl Engine {
 
     /// Enable shared KV by discovering an allocator on the selected native plugin.
     /// The decoder ABI and varying axes describe the package's ONNX ports.
-    #[cfg(feature = "native-backend")]
     pub fn configure_plugin_shared_kv(
         &mut self,
         device: crate::NativeDecodeDevice,
@@ -1941,7 +1889,6 @@ impl Engine {
         })
     }
 
-    #[cfg(feature = "native-backend")]
     fn external_kv_model_path(&self) -> anyhow::Result<std::path::PathBuf> {
         self.require_nonresident_decoder("external KV")?;
         self.require_workflow_execution_admitted()?;
@@ -1961,7 +1908,6 @@ impl Engine {
         Ok(path)
     }
 
-    #[cfg(feature = "native-backend")]
     fn validate_external_kv_model(&self, decoder_path: &std::path::Path) -> anyhow::Result<()> {
         let path = self.external_kv_model_path()?;
         let model_path = path
@@ -1976,7 +1922,6 @@ impl Engine {
         Ok(())
     }
 
-    #[cfg(feature = "native-backend")]
     fn run_external_kv_request<B: crate::interop::ExternalDeviceAllocation>(
         &mut self,
         request: GenerateRequest,
@@ -2098,7 +2043,7 @@ impl Engine {
         &self.speculative_mode
     }
 
-    #[cfg(all(test, feature = "native-backend"))]
+    #[cfg(test)]
     pub(crate) fn admit_native_cursor_test_turn(
         &mut self,
     ) -> anyhow::Result<NativeDecoderTurnParticipant> {
@@ -2112,7 +2057,6 @@ impl Engine {
     }
 
     /// Native CUDA decode diagnostics from the engine-owned session.
-    #[cfg(feature = "native-backend")]
     pub fn native_cuda_debug_stats(&self) -> Option<crate::native_decode::CudaKvDebugStats> {
         self.native_session
             .as_ref()
@@ -2129,7 +2073,6 @@ impl Engine {
     /// construction, so a harness that wants to observe the real
     /// capture-plus-streaming behaviour must go through the engine.
     /// Trusted resident decoders are only accessible through named turns.
-    #[cfg(feature = "native-backend")]
     pub fn native_decode_session_mut(
         &mut self,
     ) -> Option<&mut crate::native_decode::NativeDecodeSession> {
@@ -2145,7 +2088,6 @@ impl Engine {
     /// entry points cannot express: they tokenize a prompt, and the whole point
     /// is to pin the *exact* ids an oracle agreed on. Exposed here rather than
     /// on the native session so a caller never needs the interpreter type.
-    #[cfg(feature = "native-backend")]
     pub fn generate_native_from_token_ids(
         &mut self,
         prompt_tokens: &[TokenId],
@@ -2168,7 +2110,6 @@ impl Engine {
         })
     }
 
-    #[cfg(feature = "native-backend")]
     fn generate_native_from_token_ids_with_bound_adapters(
         &mut self,
         prompt_tokens: &[TokenId],
@@ -2204,7 +2145,6 @@ impl Engine {
     /// session for still runs the same declared loop, with the interpreter
     /// invoking the component from its own artifact.
     pub(crate) fn holds_decode_core(&self) -> bool {
-        #[cfg(feature = "native-backend")]
         if self.native_session.is_some() {
             return true;
         }
@@ -2389,14 +2329,7 @@ impl Engine {
 
     /// Static weight placement computed from `device_policy` at model load.
     pub fn weight_placement_report(&self) -> Option<&WeightPlacementReport> {
-        #[cfg(feature = "native-backend")]
-        {
-            self.weight_placement.as_ref()
-        }
-        #[cfg(not(feature = "native-backend"))]
-        {
-            None
-        }
+        self.weight_placement.as_ref()
     }
 
     pub fn memory_strategy_plan(&self) -> &MemoryStrategyPlan {
@@ -2468,7 +2401,6 @@ impl Engine {
         self.connector.stats().clone()
     }
 
-    #[cfg(feature = "native-backend")]
     pub fn recurrent_prefix_cache_stats(&self) -> RecurrentPrefixCacheStats {
         self.native_recurrent_prefix_stats
     }
@@ -2587,11 +2519,9 @@ impl Engine {
         admission_callback: Option<&mut dyn FnMut()>,
         token_callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
-        #[cfg(feature = "native-backend")]
         self.require_nonresident_decoder("stateless generation")?;
         let _decoded_text_control = crate::decoded_text_control::bind(control.as_ref());
         self.require_workflow_execution_admitted()?;
-        #[cfg(feature = "native-backend")]
         if let Some(generate) = self.external_kv_request.clone() {
             anyhow::ensure!(
                 !tool_call_policy.observes_output(),
@@ -2625,7 +2555,6 @@ impl Engine {
                 token_callback,
             );
         }
-        #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
             // Every supported Native proposer participates in the prepared
             // session transaction. Merely specifying a mode (including None)
@@ -2649,18 +2578,6 @@ impl Engine {
                 admission_callback,
                 token_callback,
             );
-        }
-        if !generate_uses_scheduler(self.decode_backend) {
-            #[cfg(not(feature = "native-backend"))]
-            {
-                return self.generate_native_cold_with_callback(
-                    request,
-                    tool_call_policy,
-                    control.as_ref(),
-                    admission_callback,
-                    token_callback,
-                );
-            }
         }
 
         let session_id = self.create_session()?;
@@ -2878,7 +2795,6 @@ impl Engine {
                 callback,
             );
         }
-        #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
             if priority != Priority::Normal {
                 anyhow::bail!("native backend does not support prioritized session generation");
@@ -3329,17 +3245,13 @@ impl Engine {
 
 mod sessions;
 use sessions::SessionDecodeLoopBackend;
-#[cfg(any(feature = "native-backend", test))]
 use sessions::normalize_session_prompt;
 
 // ─── Native session shims and implementation ────────────────────────────────
 
-#[cfg(feature = "native-backend")]
 mod native_request;
-#[cfg(feature = "native-backend")]
 mod native_stream;
 
-#[cfg(feature = "native-backend")]
 mod native_entry;
 
 #[cfg(test)]

@@ -32,9 +32,8 @@ pub mod fim;
 pub mod gbnf;
 pub mod indentation;
 mod json_prefix;
-#[cfg(feature = "native-backend")]
 mod keyed_weights;
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod keyed_weights_tests;
 pub(crate) mod kv_bridge;
 pub(crate) mod kv_sizing;
@@ -44,7 +43,6 @@ pub mod multimodal;
 pub mod processor_memory;
 pub mod processor_workspace;
 pub mod reasoning_spans;
-#[cfg(feature = "native-backend")]
 mod state_identity;
 pub use logits::PreparedProcessorChain;
 mod canonical_decode_bound;
@@ -57,7 +55,6 @@ mod channel_xml;
 mod generation_payload;
 mod response_channels;
 pub use response_channels::{ChannelTextFragments, ResponseChannels};
-#[cfg(feature = "native-backend")]
 mod native_file_publication;
 
 mod processor_history;
@@ -75,15 +72,11 @@ pub use processor_memory::{
 pub use processor_workspace::ProcessorWorkspace;
 mod memory_authority;
 mod model_f32_weights;
-#[cfg(feature = "native-backend")]
 pub mod native_decode;
 pub mod native_decode_device;
-#[cfg(feature = "native-backend")]
 mod native_model_source;
-#[cfg(feature = "native-backend")]
 pub(crate) mod native_speculative;
 pub mod pipeline;
-#[cfg(feature = "native-backend")]
 pub use pipeline::{WorkflowStateFileLimits, WorkflowStateFileSummary};
 pub mod pipeline_cache;
 pub(crate) mod platform_capacity;
@@ -94,7 +87,6 @@ pub mod realtime;
 pub mod reasoning;
 mod response_constraint;
 pub mod response_template;
-#[cfg(feature = "native-backend")]
 pub mod runtime_trace;
 pub mod sampling;
 pub(crate) mod session;
@@ -106,12 +98,10 @@ pub mod tokenization;
 mod tool_catalog;
 pub mod transcription;
 
-#[cfg(feature = "native-backend")]
 pub use engine::{
     NativeSessionCheckpoint, NativeSessionSnapshot, NativeSlotState, NativeStateFileReadError,
     NativeStateFileSummary,
 };
-#[cfg(feature = "native-backend")]
 pub use native_decode::NativeStateFileLimits;
 
 pub use config::{
@@ -163,7 +153,6 @@ pub use memory_authority::{
     DeviceCompatibilityDomain, DeviceMemoryAuthority, EngineMemoryAccounting, HostMemoryAuthority,
     MemoryAuthorityProvider,
 };
-#[cfg(feature = "native-backend")]
 pub use native_decode::{
     CompressedRecordStateInfo, CompressedStateLoadRefusal, CompressedStatePathStats,
     CompressedStateTensorPhase, CompressedStateTransitionRefusal, CudaGraphDebugStats,
@@ -201,9 +190,7 @@ pub use platform_capacity::{
 /// Kept outside the crate root so the default engine surface stays focused on
 /// backend-agnostic generation and session management.
 pub mod interop {
-    #[cfg(feature = "native-backend")]
     pub use nxrt_ep_api::ExternalDeviceAllocation;
-    #[cfg(feature = "native-backend")]
     pub use nxrt_ep_cpu::set_decode_thread_budget as set_cpu_decode_thread_budget;
 }
 pub use nxrt_memory_governor::MappedGrowthMetrics;
@@ -221,14 +208,7 @@ pub use nxrt_memory_governor::ProcessMemoryManager;
 /// is set. It stays behind its own switch because the per-phase timing is
 /// deliberately fine-grained enough to perturb what it measures.
 pub fn executor_phase_stats() -> Vec<(&'static str, u128, u64)> {
-    #[cfg(feature = "native-backend")]
-    {
-        nxrt_session::diagnostics::exec_phase_stats()
-    }
-    #[cfg(not(feature = "native-backend"))]
-    {
-        Vec::new()
-    }
+    nxrt_session::diagnostics::exec_phase_stats()
 }
 
 /// Latest native activation-memory planner measurement.
@@ -241,7 +221,6 @@ pub struct ActivationMemoryPlanSummary {
     pub unknown_sizes: usize,
 }
 
-#[cfg(feature = "native-backend")]
 impl From<nxrt_session::ActivationMemoryPlanStats> for ActivationMemoryPlanSummary {
     fn from(stats: nxrt_session::ActivationMemoryPlanStats) -> Self {
         Self {
@@ -288,7 +267,6 @@ pub struct VmmArenaStats {
     pub unaccounted_committed_bytes: u64,
 }
 
-#[cfg(feature = "native-backend")]
 pub use nxrt_session::DecodePrecision;
 pub use pipeline::{
     AdapterActivation, AdapterLifecycleDiagnostic, AdapterSelection, AudioOutputFormat,
@@ -310,12 +288,8 @@ pub use speculative::{
 #[cfg(test)]
 pub(crate) fn fixture_engine_config() -> EngineConfig {
     EngineConfig {
-        #[cfg(feature = "native-backend")]
         decode_backend: EngineDecodeBackend::Native,
-        #[cfg(feature = "native-backend")]
         native_device: Some(NativeDecodeDevice::Cpu),
-        #[cfg(not(feature = "native-backend"))]
-        decode_backend: EngineDecodeBackend::Ort,
         ..EngineConfig::default()
     }
 }
@@ -339,11 +313,12 @@ pub use token_batch::{
 /// Opt-in test instrumentation hooks (feature-gated, not part of the stable SDK).
 #[cfg(any(
     feature = "workflow-test-support",
-    all(feature = "native-backend", any(test, feature = "test-output-staging"))
+    test,
+    feature = "test-output-staging"
 ))]
 #[doc(hidden)]
 pub mod test_support {
-    #[cfg(all(feature = "native-backend", any(test, feature = "test-output-staging")))]
+    #[cfg(any(test, feature = "test-output-staging"))]
     pub use crate::config::{NativeStreamTestCancellation, NativeStreamTestGate};
     #[cfg(feature = "workflow-test-support")]
     pub use crate::config::{

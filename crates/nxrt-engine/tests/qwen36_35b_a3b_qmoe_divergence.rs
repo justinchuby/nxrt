@@ -86,7 +86,7 @@
 //! QWEN36_A3B_QMOE_E2E_DIR=/home/justinchu/qwen36-35b-a3b-qmoe-artifacts \
 //! QWEN36_A3B_DENSE_E2E_DIR=/home/justinchu/qwen36-35b-a3b-artifacts \
 //! QWEN36_A3B_FP32_ORACLE_DIR=/home/justinchu/qwen36-35b-a3b-fp32-oracle \
-//! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine --features native-backend,cuda \
+//! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine --features native-cuda \
 //!   --test qwen36_35b_a3b_qmoe_divergence -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

@@ -1,14 +1,9 @@
-#[cfg(feature = "native-backend")]
 mod discovery;
 mod gguf;
-#[cfg(feature = "native-backend")]
 mod json_inventory;
 mod peft;
-#[cfg(any(feature = "native-backend", test))]
 mod source_inventory;
-#[cfg(feature = "native-backend")]
 pub(crate) mod startup;
-#[cfg(feature = "native-backend")]
 pub(crate) use discovery::{NativeAdapterPlan, NativeAdapterRuntime};
 mod binding_view;
 use super::row_state::{RowPlan, RowScopedState, gather_rows, prepare_table_rows};
@@ -375,11 +370,9 @@ pub(super) struct AdapterTargetWeights {
 
 struct LoadedAdapter {
     targets: HashMap<Arc<str>, HashMap<Arc<str>, Vec<AdapterTargetWeights>>>,
-    #[cfg(feature = "native-backend")]
     _catalogue: Option<Rc<discovery::NativeAdapterCatalogue>>,
     _lease: MemoryLease,
     source_identity: AdapterSourceIdentity,
-    #[cfg(feature = "native-backend")]
     source_header_digest: Option<[u8; 32]>,
 }
 
@@ -397,7 +390,6 @@ struct JsonTarget {
 pub(crate) const DEFAULT_ADAPTER_CACHE_ENTRIES: usize = 16;
 
 pub(super) struct AdapterCache {
-    #[cfg(feature = "native-backend")]
     catalogue: Option<Rc<discovery::NativeAdapterCatalogue>>,
     entries: HashMap<String, LoadedAdapter>,
     authority: Option<Rc<dyn MemoryGovernor>>,
@@ -411,7 +403,6 @@ pub(super) struct AdapterCache {
 impl Default for AdapterCache {
     fn default() -> Self {
         Self {
-            #[cfg(feature = "native-backend")]
             catalogue: None,
             entries: HashMap::new(),
             authority: None,
@@ -611,24 +602,18 @@ impl AdapterCache {
         name: &str,
         artifact: &AdapterArtifact,
     ) -> anyhow::Result<()> {
-        #[cfg(feature = "native-backend")]
         let catalogue_owner = self.catalogue.clone();
-        #[cfg(feature = "native-backend")]
         let root = catalogue_owner
             .as_ref()
             .map_or(root, |catalogue| catalogue.source_root(name));
         if let Some(loaded) = self.entries.get(name) {
-            #[cfg(feature = "native-backend")]
             if let Some(catalogue) = &self.catalogue {
                 catalogue.verify_source(name, loaded)?;
             }
-            #[cfg(feature = "native-backend")]
             let weight = match &self.catalogue {
                 Some(catalogue) => catalogue.weight(name)?,
                 None => select_portable_adapter_source(artifact)?,
             };
-            #[cfg(not(feature = "native-backend"))]
-            let weight = select_portable_adapter_source(artifact)?;
             match loaded.source_identity {
                 AdapterSourceIdentity::Json => {}
                 AdapterSourceIdentity::PeftConfig(expected) => {
@@ -666,7 +651,6 @@ impl AdapterCache {
             self.plans.clear();
         }
         let authority=self.authority.as_deref().context("adapter weight cache has no host-memory authority; construct the runtime with its model governor")?;
-        #[cfg(feature = "native-backend")]
         let loaded = if let Some(catalogue) = &self.catalogue {
             let mut loaded = load_adapter(
                 root,
@@ -682,8 +666,6 @@ impl AdapterCache {
         } else {
             load_declared_adapter(root, service, artifact, authority)?
         };
-        #[cfg(not(feature = "native-backend"))]
-        let loaded = load_declared_adapter(root, service, artifact, authority)?;
         if !self.previously_loaded.insert(name.to_string()) {
             self.diagnostic.reloads += 1;
         }
@@ -1008,14 +990,12 @@ fn load_adapter(
         "adapter artifact '{}' changed size while loading; replace model artifacts atomically between loads",
         path.display()
     );
-    #[cfg(feature = "native-backend")]
     let source_header_digest;
     let (mut bundles, source_identity) = match weight.format {
         AdapterWeightFormat::Json => {
             let bundle: JsonBundle = serde_json::from_slice(&bytes).with_context(|| {
                 format!("adapter artifact '{}' is invalid JSON", path.display())
             })?;
-            #[cfg(feature = "native-backend")]
             {
                 source_header_digest = Some(content_digest(&bytes));
             }
@@ -1031,7 +1011,6 @@ fn load_adapter(
                 &bytes,
                 authority,
             )?;
-            #[cfg(feature = "native-backend")]
             {
                 source_header_digest = Some(loaded.header_digest);
             }
@@ -1042,7 +1021,6 @@ fn load_adapter(
         }
         AdapterWeightFormat::Gguf => {
             let loaded = gguf::load(artifact, bindings, &geometry_index, weight, &bytes)?;
-            #[cfg(feature = "native-backend")]
             {
                 source_header_digest = Some(loaded.header_digest);
             }
@@ -1145,9 +1123,7 @@ fn load_adapter(
         targets,
         _lease: lease,
         source_identity,
-        #[cfg(feature = "native-backend")]
         source_header_digest,
-        #[cfg(feature = "native-backend")]
         _catalogue: None,
     })
 }
@@ -1828,7 +1804,6 @@ mod tests {
             "{error:#}"
         );
     }
-    #[cfg(feature = "native-backend")]
     #[test]
     fn unresolved_discovery_workflow_is_rejected_before_loading_a_real_decoder() {
         mod fixture {

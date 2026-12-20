@@ -18,7 +18,7 @@
 //! ```bash
 //! ONNX_GENAI_QWEN05B_CUDA_DIR=/path/to/qwen2.5-0.5b-q4_0-mobius \
 //! CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-engine \
-//!   --features cuda,native-backend --test qwen2_5_0_5b_managed_vmm_default_e2e \
+//!   --features native-cuda --test qwen2_5_0_5b_managed_vmm_default_e2e \
 //!   -- --ignored --nocapture
 //! ```
 #![cfg(feature = "native-cuda")]

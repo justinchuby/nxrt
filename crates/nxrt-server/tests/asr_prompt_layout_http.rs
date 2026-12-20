@@ -1,5 +1,4 @@
 //! Native multipart ASR role/layout and language regression, no model-name dispatch.
-#![cfg(feature = "native-backend")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},

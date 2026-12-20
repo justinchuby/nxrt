@@ -512,5 +512,5 @@ impl Engine {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
+#[cfg(test)]
 mod tests;

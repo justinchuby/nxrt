@@ -1,6 +1,5 @@
 //! Actual computed-media graphs keep interpretation while a declared runtime
 //! selection edge applies canonical grammar/reasoning before publication.
-#![cfg(feature = "native-backend")]
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
