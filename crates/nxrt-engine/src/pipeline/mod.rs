@@ -1608,6 +1608,13 @@ impl WorkflowRuntime {
         // only (`PipelineAssets::graph_io_metadata`) so the package's I/O
         // contract stays available without an ORT session.
         let native_device = if decode_backend == EngineDecodeBackend::Native {
+            anyhow::ensure!(
+                !matches!(
+                    config.native_device,
+                    Some(crate::NativeDecodeDevice::Cuda { .. })
+                ),
+                "explicit Native CUDA plugin does not support interpreted workflow composition yet; use a compatible authored decoder package or select another device"
+            );
             Some(crate::engine::resolve_native_decode_device(
                 config.native_device.clone(),
                 &session_options,

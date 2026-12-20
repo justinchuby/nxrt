@@ -1013,7 +1013,8 @@ fn bare_gguf_prepared_auto_placement_is_frozen_and_rejects_explicit_device_chang
         Err(error) => error,
     };
     assert!(
-        format!("{error:#}").contains("admitted Native placement Cpu"),
+        format!("{error:#}")
+            .contains("prepared bare GGUF does not support the explicit Native CUDA plugin"),
         "{error:#}"
     );
     let mut engine = Engine::from_prepared(prepared, policy).unwrap();
@@ -1144,7 +1145,7 @@ fn bare_gguf_plugin_preparation_preserves_exact_placement_authority() {
 }
 
 #[test]
-fn bare_gguf_explicit_accelerator_refuses_before_source_admission_without_cpu_fallback() {
+fn bare_gguf_explicit_cuda_refuses_before_source_admission_without_cpu_fallback() {
     let root = tempfile::tempdir().unwrap();
 
     let path = root.path().join("explicit-device.gguf");
@@ -1154,16 +1155,7 @@ fn bare_gguf_explicit_accelerator_refuses_before_source_admission_without_cpu_fa
     )
     .unwrap();
     let mut policy = config();
-    // Without `native-cuda`, CUDA:0 is unsupported; with `native-cuda`, an
-    // out-of-range ordinal is unavailable and must still refuse before source
-    // admission without silently falling back to CPU.
-    policy.native_device = Some(crate::NativeDecodeDevice::Cuda {
-        index: Some(if cfg!(feature = "native-cuda") {
-            u32::MAX
-        } else {
-            0
-        }),
-    });
+    policy.native_device = Some(crate::NativeDecodeDevice::Cuda { index: Some(0) });
     let error = match Engine::from_dir_with_session_options(
         &path,
         policy,
@@ -1174,7 +1166,9 @@ fn bare_gguf_explicit_accelerator_refuses_before_source_admission_without_cpu_fa
     };
     let message = format!("{error:#}");
     assert!(
-        message.contains("device") && (message.contains("Cuda") || message.contains("CUDA")),
+        message.contains("bare GGUF")
+            && message.contains("explicit Native CUDA plugin")
+            && message.contains("select Native CPU explicitly"),
         "{message}"
     );
     assert_eq!(
@@ -1187,7 +1181,7 @@ fn bare_gguf_explicit_accelerator_refuses_before_source_admission_without_cpu_fa
 #[cfg(feature = "native-cuda")]
 #[cfg_attr(not(feature = "gpu-tests"), ignore)]
 #[test]
-fn bare_gguf_loads_and_generates_repeatedly_on_native_cuda() {
+fn bare_gguf_loads_and_generates_repeatedly_on_automatic_native_cuda() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("cuda-bare.gguf");
     std::fs::write(
@@ -1199,8 +1193,23 @@ fn bare_gguf_loads_and_generates_repeatedly_on_native_cuda() {
     let cpu_policy = config();
     let mut cpu_engine = Engine::from_dir(&path, cpu_policy).unwrap();
     let mut cuda_policy = config();
+    cuda_policy.native_device = None;
+    let mut cuda_engine = Engine::from_dir_with_session_options(
+        &path,
+        cuda_policy.clone(),
+        SessionOptions::with_execution_provider(nxrt_ort::ep_selection("cuda")),
+    )
+    .unwrap();
+    let prepared = Arc::clone(cuda_engine._prepared_model.as_ref().unwrap());
+    assert_eq!(
+        prepared.import().unwrap().device,
+        crate::NativeDecodeDevice::Cuda { index: Some(0) }
+    );
     cuda_policy.native_device = Some(crate::NativeDecodeDevice::Cuda { index: Some(0) });
-    let mut cuda_engine = Engine::from_dir(&path, cuda_policy).unwrap();
+    let Err(error) = Engine::from_prepared(prepared, cuda_policy) else {
+        panic!("an explicit selector must not reopen an automatically prepared built-in decoder");
+    };
+    assert!(format!("{error:#}").contains("does not support the explicit Native CUDA plugin"));
 
     let make_req = || crate::GenerateRequest {
         prompt: crate::GeneratePrompt::TokenIds(vec![0, 1, 3]),

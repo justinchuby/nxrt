@@ -240,6 +240,54 @@ fn tiny_native_cold_engine() -> anyhow::Result<Engine> {
     )
 }
 
+#[cfg(feature = "native-cuda")]
+#[test]
+fn explicit_native_cuda_engine_rejects_missing_plugin() -> anyhow::Result<()> {
+    const CHILD: &str = "NXRT_TEST_EXPLICIT_NATIVE_CUDA_MISSING_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir()?;
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::explicit_native_cuda_engine_rejects_missing_plugin"
+                )
+                .strip_prefix("nxrt_engine::")
+                .expect("Engine libtest path"),
+            ])
+            .env(CHILD, "1")
+            .env(
+                nxrt_ep_api::abi::cuda_plugin::CUDA_EP_LIB_ENV,
+                directory.path().join("missing-native-cuda-plugin"),
+            )
+            .output()?;
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return Ok(());
+    }
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
+    let Err(error) = Engine::from_dir(
+        &fixture,
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(crate::NativeDecodeDevice::Cuda { index: Some(0) }),
+            ..Default::default()
+        },
+    ) else {
+        anyhow::bail!("explicit Native CUDA loaded with a missing plugin");
+    };
+    let message = format!("{error:#}");
+    assert!(message.contains("missing-native-cuda-plugin"), "{message}");
+    assert!(message.contains("no fallback was performed"), "{message}");
+    Ok(())
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn resident_named_turn_uses_commit_and_abort_boundary() -> anyhow::Result<()> {
@@ -319,6 +367,43 @@ fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "native-cuda"))]
+#[test]
+#[ignore = "requires device 0 and the CUDA cdylib discoverable by ordinary Engine selection"]
+fn explicit_native_cuda_resolves_and_runs_a_named_decoder() -> anyhow::Result<()> {
+    let config = EngineConfig {
+        native_device: Some(crate::NativeDecodeDevice::Cuda { index: Some(0) }),
+        ..Default::default()
+    };
+    let authority =
+        crate::DeviceMemoryAuthority::new(crate::DeviceCompatibilityDomain::Cuda(0), 64 << 20);
+    let spec = crate::engine::governor::explicit_cuda_selection(&config, &Default::default())?
+        .context("explicit Native CUDA did not resolve to a strict Device plugin")?
+        .spec(authority.clone())?;
+    let directory = tempfile::tempdir()?;
+    let mut engine = tiny_native_cold_engine()?;
+    engine.native_session = Some(crate::native_decode::resident::load_resident_fixture(
+        engine.governor(),
+        directory.path(),
+        false,
+        spec,
+    )?);
+    let session = engine.native_session.as_ref().unwrap().inference_session();
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        session
+            .graph()
+            .nodes()
+            .values()
+            .map(|node| node.op_type.as_str())
+            .collect::<Vec<_>>(),
+        ["NativePluginFused"]
+    );
+    exercise_resident_named_turn(&mut engine, false)?;
+    assert!(authority.used_bytes() > 0);
     Ok(())
 }
 

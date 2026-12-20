@@ -287,6 +287,81 @@ fn relu_graph(extent: usize) -> Graph {
     graph
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+fn explicit_cuda_missing_plugin_never_falls_back() -> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "NXRT_TEST_EXPLICIT_CUDA_MISSING_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let exe = std::env::current_exe()?;
+        let expected = exe.join("missing-cuda-plugin");
+        let result = std::process::Command::new(exe)
+            .args(["--exact", "explicit_cuda_missing_plugin_never_falls_back"])
+            .env(CHILD, &expected)
+            .env(nxrt_ep_api::abi::cuda_plugin::CUDA_EP_LIB_ENV, &expected)
+            .output()?;
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return Ok(());
+    }
+    let result = InferenceSession::builder()
+        .model_graph(relu_graph(2), Default::default())
+        .device(explicit_cuda_preference())
+        .build();
+    let Err(error) = result else {
+        panic!("explicit CUDA accepted a missing plugin");
+    };
+    assert!(error.to_string().contains("missing-cuda-plugin"), "{error}");
+    let mut automatic = InferenceSession::builder()
+        .model_graph(relu_graph(2), Default::default())
+        .build()?;
+    let x = Tensor::from_f32(&[2], &[-2., 3.])?;
+    assert_eq!(automatic.run(&[("x", &x)])?[0].to_vec_f32(), [0., 3.]);
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn explicit_cuda_preference() -> nxrt_session::DevicePreference {
+    nxrt_session::DevicePreference::Explicit {
+        device_type: DeviceType::Cuda,
+        index: 0,
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires device 0 and the configured CUDA cdylib discoverable by ordinary Session selection"]
+fn explicit_cuda_device_preferences_use_the_configured_plugin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut session = InferenceSession::builder()
+        .model_graph(relu_graph(2), Default::default())
+        .device(explicit_cuda_preference())
+        .build()?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    let node = session
+        .graph()
+        .nodes()
+        .values()
+        .next()
+        .expect("one CUDA partition");
+    let artifact = node
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .expect("explicit CUDA must load a Device plugin partition");
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let x = Tensor::from_f32(&[2], &[-2., 3.])?;
+    assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [0., 3.]);
+    let mut preferred = InferenceSession::builder()
+        .model_graph(relu_graph(2), Default::default())
+        .device(nxrt_session::DevicePreference::Gpu { index: Some(0) })
+        .build()?;
+    assert_eq!(preferred.device_id(), nxrt_ir::DeviceId::cuda(0));
+    assert_eq!(preferred.run(&[("x", &x)])?[0].to_vec_f32(), [0., 3.]);
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std::error::Error>> {

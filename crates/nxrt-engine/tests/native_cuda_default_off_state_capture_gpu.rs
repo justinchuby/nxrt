@@ -1,9 +1,10 @@
 use std::path::Path;
 
 use nxrt_engine::{
-    CompressedStatePathStats, NativeDecodeCudaOptions, NativeDecodeDevice, NativeDecodeSession,
+    CompressedStatePathStats, Engine, EngineConfig, EngineDecodeBackend,
     compressed_state_map_lookups, native_cuda_provider_construction_attempts,
 };
+use nxrt_ort::{SessionOptions, ep_selection};
 use nxrt_session::DeviceBindingTransferStats;
 
 static CUDA_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -14,21 +15,18 @@ static CUDA_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     ignore = "requires a CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 fn parked_named_cuda_checkpoint_restores_original_capture_bindings() -> anyhow::Result<()> {
-    use nxrt_engine::{
-        Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
-        SessionPromptMode,
-    };
+    use nxrt_engine::{GeneratePrompt, GenerateRequest, SessionPromptMode};
 
     let _guard = CUDA_TEST_LOCK.lock().expect("CUDA test lock poisoned");
     let fixture = fixture_model();
-    let mut engine = Engine::from_dir(
+    let mut engine = Engine::from_dir_with_session_options(
         fixture.parent().expect("fixture package directory"),
         EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
-            native_device: Some(NativeDecodeDevice::Cuda { index: Some(0) }),
             native_decode_batch: Some(1),
             ..EngineConfig::default()
         },
+        SessionOptions::with_execution_provider(ep_selection("cuda")),
     )?;
     let request = |tokens: Vec<u32>, count| {
         let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(tokens));
@@ -115,18 +113,19 @@ fn default_off_state_is_zero_work_during_real_cuda_capture_and_replay() -> anyho
 
     let provider_before = native_cuda_provider_construction_attempts();
     let map_lookups_before = compressed_state_map_lookups();
-    let mut session = NativeDecodeSession::load_with_cuda_options(
-        fixture_model(),
-        NativeDecodeDevice::Cuda { index: Some(0) },
-        NativeDecodeCudaOptions {
-            decode_batch: None,
-            kv_max_len: Some(32),
-            metadata_max_len: None,
-            graph_capture: Some(true),
-            weight_offload_enabled: None,
-            weight_offload_stable_va: None,
+    let fixture = fixture_model();
+    let mut engine = Engine::from_dir_with_session_options(
+        fixture.parent().expect("fixture package directory"),
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_decode_batch: Some(1),
+            ..Default::default()
         },
+        SessionOptions::with_execution_provider(ep_selection("cuda")),
     )?;
+    let session = engine
+        .native_decode_session_mut()
+        .expect("real CUDA decoder");
     assert_eq!(
         native_cuda_provider_construction_attempts() - provider_before,
         1,
@@ -172,7 +171,7 @@ fn default_off_state_is_zero_work_during_real_cuda_capture_and_replay() -> anyho
         "Absent/Disabled compressed state must perform zero lookup, allocation, copy, sync, \
          telemetry, metadata-clone, and environment-read work"
     );
-    drop(session);
+    drop(engine);
     assert_eq!(
         compressed_state_map_lookups(),
         map_lookups_before,

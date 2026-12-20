@@ -1831,7 +1831,7 @@ fn select_execution_provider(
             device_type: DeviceType::Cpu,
             index: 0,
         } => session_build::auto_detect_cpu_ep(),
-        DevicePreference::Gpu { index } => cuda_execution_provider(index.unwrap_or(0)),
+        DevicePreference::Gpu { index } => preferred_gpu_execution_provider(index.unwrap_or(0)),
         DevicePreference::Explicit {
             device_type: DeviceType::Cuda,
             index,
@@ -1940,12 +1940,62 @@ pub fn load_cuda_plugin_provider(
 }
 
 #[cfg(feature = "cuda")]
+fn preferred_gpu_execution_provider(
+    index: u32,
+) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
+    Ok(std::sync::Arc::new(
+        nxrt_ep_cuda::CudaExecutionProvider::initialized(index)?,
+    ))
+}
+
+#[cfg(not(feature = "cuda"))]
+fn preferred_gpu_execution_provider(
+    index: u32,
+) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
+    Err(SessionError::ExecutionProviderUnavailable(format!(
+        "CUDA:{index} requested, but nxrt-session was built without the `cuda` feature"
+    )))
+}
+
+#[cfg(feature = "cuda")]
 fn cuda_execution_provider(
     index: u32,
 ) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
-    let mut ep = nxrt_ep_cuda::CudaExecutionProvider::new(index)?;
-    nxrt_ep_api::ExecutionProvider::initialize(&mut ep, &Default::default())?;
-    Ok(std::sync::Arc::new(ep))
+    use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginDeviceGeometry, StrictDevicePluginSpec};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use std::sync::Arc;
+
+    if nxrt_ep_api::offload::DeviceOffloadPolicy::from_env().enabled {
+        return Err(SessionError::ExecutionProviderUnavailable(format!(
+            "CUDA:{index} uses the strict Device plugin, which requires resident weights; disable CUDA weight offload or select CPU explicitly"
+        )));
+    }
+    let library = nxrt_ep_api::abi::cuda_plugin::discover_cuda_plugin_library()?;
+    let unavailable = |reason: &dyn std::fmt::Display| {
+        SessionError::ExecutionProviderUnavailable(format!(
+            "CUDA:{index} could not open the Device memory budget for plugin '{}': {reason}; verify the NVIDIA driver and device ordinal or select CPU explicitly",
+            library.display(),
+        ))
+    };
+    let ordinal = i32::try_from(index).map_err(|error| unavailable(&error))?;
+    let info = nxrt_cuda_memory::cudart::device_memory_info(ordinal)
+        .map_err(|error| unavailable(&error))?;
+    if info.total_bytes == 0 {
+        return Err(unavailable(&"the driver reported zero total VRAM"));
+    }
+    let ledger =
+        LeaseLedger::new_for_device(DeviceKey::device(index), info.free_bytes as u64, 0, 0);
+    let memory = GovernedDeviceMemory::new(index, Arc::new(LedgerGovernor::new(ledger)))
+        .map_err(|error| unavailable(&error))?;
+    // SAFETY: discovery selects the trusted first-party CUDA plugin image.
+    let spec = unsafe {
+        StrictDevicePluginSpec::configured_cuda(library, memory, PluginDeviceGeometry::Static)
+    }?;
+    Ok(Arc::new(PluginExecutionProvider::new(
+        spec,
+        session_build::auto_detect_cpu_ep()?,
+    )?))
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -1953,7 +2003,7 @@ fn cuda_execution_provider(
     index: u32,
 ) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
     Err(SessionError::ExecutionProviderUnavailable(format!(
-        "CUDA:{index} requested, but nxrt-session was built without the `cuda` feature"
+        "CUDA:{index} requires nxrt-session's `cuda` feature and the CUDA-enabled plugin; rebuild and install the plugin or select CPU explicitly"
     )))
 }
 
