@@ -67,8 +67,9 @@ EP 负责能力判断、内核编译和设备工作提交。原生 Session 可�
 在 `gfx942` 上，可以另行启用针对带掩码的 Flash Attention 的 HIP Graph 路径。它要求
 掩码转换和使用 FP16 KV 缓存的注意力能交给同一个封闭分区，不支持该分区时直接报错。
 
-每次执行该分区时，掩码转换和注意力由同一张 HIP Graph 提交，完成后才返回。它不在调用
-之间复用图，也不捕获整个模型；普通 ROCm 设备选择的默认行为不变。参见
+调用级模式每次执行时录图，不跨调用复用。另有显式启用的保留回放路径：对符合条件的
+共享掩码分区，可在解码步之间复用 HIP Graph，KV 留在设备端，确认完成后才返回主机
+输出。两种路径都不捕获整个模型，普通 ROCm 设备选择的默认行为不变。参见
 [AMD GPU 插件加载和 HIP Graph 配置](../../docs/architecture/EP_PLUGIN_ABI.md#runtime-discovery-for-the-amd-gpu-plugin)。
 
 ### 在 Apple Silicon 上使用 ANE

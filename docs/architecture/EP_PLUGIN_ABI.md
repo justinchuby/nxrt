@@ -119,9 +119,20 @@ graph in its compiled routing order. The private Native
 `nxrt.device_submission` v1 capability certifies the active Compute
 context, its exact stream and the lifetime of its State and bindings.
 The existing invocation fence gates publication and retirement; an
-uncertain fence quarantines both the graph and its bindings. Neither
-profile changes ordinary ROCm placement, permits eager fallback, or
-retains graph addresses across invocations.
+uncertain fence quarantines both the graph and its bindings. These two
+per-invocation paths do not retain graph addresses across calls.
+
+Retained replay is a separate Native-private opt-in for eligible symbolic
+strict Device aggregate partitions with a single shared mask conversion. The
+caller prepares a replay from the compiled invocation with maximum symbolic
+extents and the exact compiled past/present port pairs. Two disjoint private
+KV banks carry the last completed state and receive the next result. The
+provider can update and reuse the HIP Graph executable across steps within
+the declared extents. It exposes no Device buffer handles; Host results and
+new KV state are published only after completion and readback succeed. An
+unconfirmed submission quarantines its graph and backing instead of reusing
+them. Neither retained nor invocation-local execution captures the whole model,
+changes ordinary ROCm placement, or permits eager fallback.
 
 ### Closed rewrites with strict Device initializers
 
