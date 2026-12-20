@@ -27,6 +27,7 @@ nxrt-ep-amdgpu-plugin
 nxrt-tensor
 nxrt-eager
 nxrt-cuda-memory
+nxrt-cuda-sampling
 nxrt-metadata
 nxrt-symphonia-mkv
 nxrt-symphonia-isomp4

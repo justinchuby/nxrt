@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Delegate device-side sampling to nxrt-cuda-sampling. Retain captured buffers through every synchronous reduction.
 - Safe Rust adapter over ONNX Runtime (`nxrt-ort-sys`) for ORT-backed inference, I/O binding, and ORT allocator integration.
 - Captured ORT input updates and transfer ordering; raw CUDA operations come from `nxrt-cuda-memory`.
 

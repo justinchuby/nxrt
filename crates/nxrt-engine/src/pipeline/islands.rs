@@ -701,8 +701,7 @@ impl ExecutionIsland {
     }
 
     fn record_device_memory(&self) {
-        // `cuda_rt` comes from `nxrt-ort/cuda`, which `ort-cuda` enables and
-        // `native-cuda` enables transitively, so this one gate covers both paths.
+        // Only reference sessions build these execution islands.
         #[cfg(not(feature = "ort-cuda"))]
         return;
 

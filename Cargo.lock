@@ -2676,6 +2676,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nxrt-cuda-sampling"
+version = "0.1.0-dev.9"
+dependencies = [
+ "cudarc",
+ "nxrt-cuda-version-guard",
+ "nxrt-ir",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "nxrt-cuda-version-guard"
 version = "0.1.0-dev.9"
 
@@ -2732,6 +2743,7 @@ dependencies = [
  "libc",
  "memmap2",
  "nxrt-cuda-memory",
+ "nxrt-cuda-sampling",
  "nxrt-decode",
  "nxrt-ep-api",
  "nxrt-ep-cpu",
@@ -3339,6 +3351,7 @@ dependencies = [
  "half",
  "libloading 0.8.9",
  "nxrt-cuda-memory",
+ "nxrt-cuda-sampling",
  "nxrt-decode",
  "nxrt-ir",
  "nxrt-kv",

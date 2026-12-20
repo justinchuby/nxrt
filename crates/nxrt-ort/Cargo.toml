@@ -25,27 +25,33 @@ cuda = [
     "nxrt-cuda-memory/cudart",
     "dep:libloading",
     "dep:cudarc",
+    "dep:nxrt-cuda-sampling",
 ]
 # Weak passthroughs keep selecting a CUDA API version from activating the
 # optional cudarc dependency unless `cuda` is also enabled.
 cuda-12060 = [
+    "nxrt-cuda-sampling?/cuda-12060",
     "cudarc?/cuda-12060",
     "nxrt-cuda-memory?/cuda-12060",
 ]
 cuda-12080 = [
+    "nxrt-cuda-sampling?/cuda-12080",
     "cudarc?/cuda-12080",
     "nxrt-cuda-memory?/cuda-12080",
 ]
 cuda-12090 = [
+    "nxrt-cuda-sampling?/cuda-12090",
     "cudarc?/cuda-12090",
     "nxrt-cuda-memory?/cuda-12090",
 ]
 cuda-13000 = [
+    "nxrt-cuda-sampling?/cuda-13000",
     "cudarc?/cuda-13000",
     "nxrt-cuda-memory?/cuda-13000",
 ]
 
 [dependencies]
+nxrt-cuda-sampling = { workspace = true, optional = true }
 nxrt-ir = { workspace = true }
 nxrt-model-io = { workspace = true }
 nxrt-memory-api = { workspace = true }

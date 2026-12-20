@@ -36,8 +36,6 @@ pub mod allocator;
 pub mod binding;
 pub mod decode;
 
-#[cfg(feature = "cuda")]
-pub mod device_sampler;
 pub mod env;
 pub mod error;
 pub mod governed_allocator;

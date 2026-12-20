@@ -38,6 +38,7 @@ members = [
     "crates/nxrt-memory",
     "crates/nxrt-virtual-memory",
     "crates/nxrt-cuda-memory",
+    "crates/nxrt-cuda-sampling",
     "crates/nxrt-memory-api",
     "crates/nxrt-memory-governor",
     "crates/nxrt-cpuinfo",
@@ -126,6 +127,7 @@ default-members = [
     "crates/nxrt-memory",
     "crates/nxrt-virtual-memory",
     "crates/nxrt-cuda-memory",
+    "crates/nxrt-cuda-sampling",
     "crates/nxrt-memory-api",
     "crates/nxrt-memory-governor",
     "crates/nxrt-memory-abi",
@@ -245,6 +247,7 @@ nxrt-ir = { path = "crates/nxrt-ir", version = "=0.1.0-dev.9" }
 nxrt-einsum-conformance = { path = "crates/nxrt-einsum-conformance", version = "=0.1.0-dev.9" }
 nxrt-memory = { path = "crates/nxrt-memory", version = "=0.1.0-dev.9" }
 nxrt-virtual-memory = { path = "crates/nxrt-virtual-memory", version = "=0.1.0-dev.9" }
+nxrt-cuda-sampling = { path = "crates/nxrt-cuda-sampling", version = "=0.1.0-dev.9", default-features = false }
 nxrt-cuda-memory = { path = "crates/nxrt-cuda-memory", version = "=0.1.0-dev.9" }
 nxrt-memory-api = { path = "crates/nxrt-memory-api", version = "=0.1.0-dev.9" }
 nxrt-memory-governor = { path = "crates/nxrt-memory-governor", version = "=0.1.0-dev.9" }
