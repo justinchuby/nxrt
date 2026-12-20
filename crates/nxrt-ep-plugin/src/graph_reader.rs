@@ -837,6 +837,47 @@ impl OutboundGraphReader {
         unsafe { self.device_rewrite_metadata_from_api(crate::status::host_api(), graph) }
     }
 
+    /// SAFETY: `graph` is the live callback projection used to construct `self`.
+    pub(crate) unsafe fn owned_unsqueeze_metadata(
+        &self,
+        graph: *const ort::OrtGraph,
+        owned: &[ValueId],
+    ) -> Result<HashMap<String, Arc<nxrt_ir::TensorData>>, String> {
+        let names = self
+            .graph
+            .nodes()
+            .values()
+            .filter(|node| {
+                node.is_default_domain()
+                    && node.op_type == "Unsqueeze"
+                    && crate::shared_shapes::native_shape_operands(node) == Some(&[1][..])
+            })
+            .filter_map(|node| node.inputs().get(1).copied().flatten())
+            .filter(|id| owned.contains(id) && self.graph.is_constant_initializer(*id))
+            .filter_map(|id| {
+                let value = self.graph.value(id);
+                let name = value.name.as_deref()?;
+                let dims = nxrt_ir::as_static_shape(value.tensor_shape()?)?;
+                (value.dtype() == DataType::Int64 && dims.len() == 1).then_some((name, dims))
+            })
+            .collect::<HashMap<_, _>>();
+        if names.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut metadata = unsafe {
+            Self::read_initializer_metadata(
+                crate::status::host_api(),
+                graph,
+                &self.constant_initializer_names,
+                |name| names.contains_key(name),
+            )
+        }?;
+        metadata.retain(|name, tensor| {
+            tensor.dtype == DataType::Int64 && names.get(name.as_str()) == Some(&tensor.dims)
+        });
+        Ok(metadata)
+    }
+
     unsafe fn device_rewrite_metadata_from_api(
         &self,
         api: *const ort::OrtApi,

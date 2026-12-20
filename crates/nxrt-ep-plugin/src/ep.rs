@@ -572,6 +572,19 @@ fn ep_get_capability_inner(
     } else {
         Vec::new()
     };
+    let owned_axes = if !exported.host_accessible && !strict_initializers.is_empty() {
+        match unsafe { reader.owned_unsqueeze_metadata(graph, &strict_initializers) } {
+            Ok(metadata) => Some(metadata),
+            Err(error) => {
+                return fail_status(&format!("GetCapability: owned Unsqueeze axes: {error}"));
+            }
+        }
+    } else {
+        None
+    };
+    let shape_metadata = owned_axes
+        .as_ref()
+        .unwrap_or_else(|| reader.initializer_metadata());
 
     // Is this a non-CPU (GPU) EP? Two capability-time gates below are specific to
     // the GPU plugin and must not disturb the CPU plugin, whose paths already
@@ -633,7 +646,13 @@ fn ep_get_capability_inner(
         }
     } else {
         let claim = unsafe {
-            plan_device_initializer_rewrite(exported, &reader, graph, &strict_initializers)
+            plan_device_initializer_rewrite(
+                exported,
+                &reader,
+                graph,
+                &strict_initializers,
+                shape_metadata,
+            )
         }
         .and_then(|rewrite| {
             if rewrite.is_some() {
@@ -735,11 +754,17 @@ fn ep_get_capability_inner(
                         let strategy = crate::compute::ShapeInference::for_graph_node(
                             ir_node,
                             ir_graph,
-                            Some(reader.initializer_metadata()),
+                            Some(shape_metadata),
                             &input_shapes,
                             ir_node.outputs().len(),
                         );
-                        if shape_inference_reads_runtime_values(&strategy, ir_node) {
+                        if shape_inference_reads_runtime_values(&strategy, ir_node)
+                            || (!exported.host_accessible
+                                && !exported.staged_device_partitions
+                                && exported.device_initializer_ownership
+                                    != crate::factory::DeviceInitializerOwnership::None
+                                && invalid_device_unsqueeze(ir_node, ir_graph, &strategy))
+                        {
                             return false;
                         }
                     }
@@ -793,7 +818,7 @@ fn ep_get_capability_inner(
                 let si = crate::compute::ShapeInference::for_graph_node(
                     node,
                     ir_graph,
-                    Some(reader.initializer_metadata()),
+                    Some(shape_metadata),
                     &input_shapes,
                     num_outputs,
                 );
@@ -990,6 +1015,7 @@ unsafe fn plan_device_initializer_rewrite(
     reader: &OutboundGraphReader,
     graph: *const ort::OrtGraph,
     owned: &[nxrt_ir::ValueId],
+    shape_metadata: &std::collections::HashMap<String, Arc<nxrt_ir::TensorData>>,
 ) -> Result<Option<crate::compile_optimizer::DeviceRewrite>, String> {
     if !exported.device_initializer_rewrites
         || exported.host_accessible
@@ -999,7 +1025,7 @@ unsafe fn plan_device_initializer_rewrite(
         return Ok(None);
     }
     let metadata = unsafe { reader.device_rewrite_metadata(graph) }?;
-    exported.ep.with(|provider| {
+    let rewrite = exported.ep.with(|provider| {
         crate::compile_optimizer::device_initializer_rewrite(
             reader.to_ir_graph(),
             &metadata,
@@ -1008,7 +1034,22 @@ unsafe fn plan_device_initializer_rewrite(
             &exported.registry_entries,
             exported.operator_exclusions,
         )
-    })
+    })?;
+    Ok(rewrite.filter(|rewrite| {
+        rewrite.graph.nodes().values().all(|node| {
+            if !is_input_axes_unsqueeze(node, &rewrite.graph) {
+                return true;
+            }
+            let shape = crate::compute::ShapeInference::for_graph_node(
+                node,
+                &rewrite.graph,
+                Some(shape_metadata),
+                &[],
+                node.outputs().len(),
+            );
+            !invalid_device_unsqueeze(node, &rewrite.graph, &shape)
+        })
+    }))
 }
 
 // The shared kernel registry can execute OneHot-28, but that schema is
@@ -1307,6 +1348,37 @@ pub(super) fn shape_inference_reads_runtime_values(
     }
 }
 
+fn is_input_axes_unsqueeze(node: &nxrt_ir::Node, graph: &nxrt_ir::Graph) -> bool {
+    node.is_default_domain()
+        && node.op_type == "Unsqueeze"
+        && graph
+            .effective_opset(node)
+            .is_some_and(|version| version >= 13)
+}
+
+fn invalid_device_unsqueeze(
+    node: &nxrt_ir::Node,
+    graph: &nxrt_ir::Graph,
+    shape: &crate::compute::ShapeInference,
+) -> bool {
+    if !is_input_axes_unsqueeze(node, graph) {
+        return false;
+    }
+    let (
+        [Some(data), Some(axes)],
+        [Some(_)],
+        crate::compute::ShapeInference::Unsqueeze { axes: planned },
+    ) = (node.inputs(), node.outputs(), shape)
+    else {
+        return true;
+    };
+    !node.attributes.is_empty()
+        || !graph.is_constant_initializer(*axes)
+        || graph.value(*data).tensor_shape().is_none_or(|shape| {
+            nxrt_ir::shape_transform::unsqueeze(shape, planned, nxrt_ir::Dim::Static(1)).is_err()
+        })
+}
+
 /// Preserve each output's own type. An omitted operand has no SSA value, so
 /// only a declared or inferred type fact for that exact schema/slot can type its scratch.
 fn compiled_output_dtypes(
@@ -1454,6 +1526,24 @@ fn ep_compile_inner(
             Vec::new()
         };
         let owns_initializers = !owned_initializers.is_empty();
+        let owned_axes =
+            if owns_initializers && !exported.host_accessible && !exported.staged_device_partitions
+            {
+                match unsafe { reader.owned_unsqueeze_metadata(graph_ptr, &owned_initializers) } {
+                    Ok(metadata) => Some(metadata),
+                    Err(error) => {
+                        cleanup_partial_infos(out_infos, i);
+                        return fail_status(&format!(
+                            "Compile: subgraph {i} owned Unsqueeze axes: {error}"
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+        let shape_metadata = owned_axes
+            .as_ref()
+            .unwrap_or_else(|| reader.initializer_metadata());
         // Keep ORT schema admission identical to the ordinary compilation path.
         let partition_allowed = source.nodes().values().all(|node| {
             !excludes_schema_revision(exported.operator_exclusions, node)
@@ -1539,7 +1629,13 @@ fn ep_compile_inner(
 
         let device_rewrite = if owns_initializers {
             match unsafe {
-                plan_device_initializer_rewrite(exported, &reader, graph_ptr, &owned_initializers)
+                plan_device_initializer_rewrite(
+                    exported,
+                    &reader,
+                    graph_ptr,
+                    &owned_initializers,
+                    shape_metadata,
+                )
             } {
                 Ok(rewrite) => rewrite,
                 Err(reason) => {
@@ -1855,11 +1951,23 @@ fn ep_compile_inner(
                         crate::compute::ShapeInference::for_graph_node(
                             node,
                             ir_graph,
-                            Some(reader.initializer_metadata()),
+                            Some(shape_metadata),
                             &shapes_opt,
                             num_outputs,
                         )
                     };
+                    if exported.device_initializer_ownership
+                        != crate::factory::DeviceInitializerOwnership::None
+                        && !exported.host_accessible
+                        && !exported.staged_device_partitions
+                        && invalid_device_unsqueeze(node, ir_graph, &shape_inference)
+                    {
+                        cleanup_partial_infos(out_infos, i);
+                        return fail_status(&format!(
+                            "Compile: subgraph {i} Unsqueeze node '{}' needs valid immutable owned axes for Device shape planning; bind a fixed Int64 axes initializer",
+                            node.name,
+                        ));
+                    }
                     if matches!(
                         &shape_inference,
                         crate::compute::ShapeInference::KernelSizedOutputs
@@ -2635,6 +2743,229 @@ fn dtype_to_onnx_tensor_elem(dtype: DataType) -> ort::ONNXTensorElementDataType 
 
 #[cfg(test)]
 mod tests {
+    mod owned_axes {
+        use super::super::*;
+        use nxrt_ep_api::{DeviceBuffer, DeviceId, EpConfig, Fence, Kernel, KernelMatch, Result};
+        use nxrt_ir::{
+            Graph, Node, NodeId, Shape, TensorData, TensorLayout, WeightRef, static_shape,
+        };
+
+        struct DeviceProbe(nxrt_ep_cpu::CpuExecutionProvider);
+        impl ExecutionProvider for DeviceProbe {
+            fn name(&self) -> &str {
+                "owned_axes_probe"
+            }
+            fn device_type(&self) -> DeviceType {
+                DeviceType::Cuda
+            }
+            fn device_id(&self) -> DeviceId {
+                self.0.device_id()
+            }
+            fn initialize(&mut self, config: &EpConfig) -> Result<()> {
+                self.0.initialize(config)
+            }
+            fn shutdown(&mut self) -> Result<()> {
+                self.0.shutdown()
+            }
+            fn allocate(&self, bytes: usize, align: usize) -> Result<DeviceBuffer> {
+                self.0.allocate(bytes, align)
+            }
+            fn deallocate(&self, buffer: DeviceBuffer) -> Result<()> {
+                self.0.deallocate(buffer)
+            }
+            fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, bytes: usize) -> Result<()> {
+                self.0.copy(src, dst, bytes)
+            }
+            fn copy_async(
+                &self,
+                src: &DeviceBuffer,
+                dst: &mut DeviceBuffer,
+                bytes: usize,
+            ) -> Result<Fence> {
+                self.0.copy_async(src, dst, bytes)
+            }
+            fn sync(&self) -> Result<()> {
+                self.0.sync()
+            }
+            fn supports_op(
+                &self,
+                node: &Node,
+                opset: u64,
+                shapes: &[Shape],
+                dtypes: &[DataType],
+                layouts: &[TensorLayout],
+            ) -> KernelMatch {
+                self.0.supports_op(node, opset, shapes, dtypes, layouts)
+            }
+            fn get_kernel(
+                &self,
+                node: &Node,
+                shapes: &[Vec<usize>],
+                opset: u64,
+            ) -> Result<Box<dyn Kernel>> {
+                self.0.get_kernel(node, shapes, opset)
+            }
+        }
+
+        unsafe extern "C" fn add_claim(
+            support: *mut ort::OrtEpGraphSupportInfo,
+            _: *const *const ort::OrtNode,
+            count: usize,
+            options: *const ort::OrtNodeFusionOptions,
+        ) -> ort::OrtStatusPtr {
+            let owns = unsafe { options.as_ref() }.is_some_and(|o| o.drop_constant_initializers);
+            unsafe { *support.cast::<(usize, bool)>() = (count, owns) };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn get_ep_api() -> *const ort::OrtEpApi {
+            static API: std::sync::OnceLock<ort::OrtEpApi> = std::sync::OnceLock::new();
+            API.get_or_init(|| ort::OrtEpApi {
+                EpGraphSupportInfo_AddNodesToFuse: Some(add_claim),
+                ..Default::default()
+            })
+        }
+
+        #[test]
+        fn ordinary_unsqueeze_without_declared_input_rank_keeps_runtime_shape_planning() {
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 29);
+            let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 4]));
+            graph.mark_value_shape_unknown(x);
+            let axes = graph.create_named_value("axes", DataType::Int64, static_shape([2]));
+            graph.set_initializer(
+                axes,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Int64,
+                    vec![2],
+                    [1_i64.to_le_bytes(), 2_i64.to_le_bytes()].concat(),
+                ))),
+            );
+            let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 1, 1, 4]));
+            let mut node = Node::new(NodeId(0), "Unsqueeze", vec![Some(x), Some(axes)], vec![y]);
+            node.version = Some(29);
+            let node = graph.insert_node(node);
+            let strategy = crate::compute::ShapeInference::for_graph_node(
+                graph.node(node),
+                &graph,
+                None,
+                &[vec![], vec![Some(2)]],
+                1,
+            );
+            assert!(
+                matches!(strategy, crate::compute::ShapeInference::Unsqueeze { axes } if axes == [1, 2])
+            );
+        }
+
+        #[test]
+        #[cfg_attr(
+            miri,
+            ignore = "isolates the process-global callback API in a test child"
+        )]
+        fn strict_owned_unsqueeze_axes_reach_capability_and_compile() {
+            // Other unit tests intentionally reset the process-global API.
+            if std::env::var_os("OWNED_AXES_TEST_CHILD").is_none() {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "ep::tests::owned_axes::strict_owned_unsqueeze_axes_reach_capability_and_compile", "--nocapture"])
+                    .env("OWNED_AXES_TEST_CHILD", "1")
+                    .output().unwrap();
+                let stdout = String::from_utf8_lossy(&result.stdout);
+                assert!(
+                    result.status.success() && stdout.contains("1 passed"),
+                    "{stdout}\n{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                return;
+            }
+            for (axes, dtype, runtime, initializer, valid) in [
+                (vec![1_i64, 2], DataType::Int64, false, true, true),
+                (vec![-1], DataType::Int64, false, true, true),
+                (vec![1, -3], DataType::Int64, false, true, false),
+                (vec![-4], DataType::Int64, false, true, false),
+                (vec![0; 65], DataType::Int64, false, true, false),
+                (vec![-1], DataType::Int32, false, true, false),
+                (vec![-1], DataType::Int64, true, false, false),
+                (vec![-1], DataType::Int64, true, true, false),
+            ] {
+                let mut graph = Graph::new();
+                graph.set_opset_import("", 29);
+                let data_dtype = if axes == [1, 2] {
+                    DataType::Bool
+                } else {
+                    DataType::Float32
+                };
+                let x = graph.create_named_value("x", data_dtype, static_shape([1, 4]));
+                let axes_id = graph.create_named_value("axes", dtype, static_shape([axes.len()]));
+                let y = graph.create_named_value(
+                    "y",
+                    data_dtype,
+                    static_shape(if axes == [1, 2] {
+                        vec![1, 1, 1, 4]
+                    } else {
+                        vec![1, 4, 1]
+                    }),
+                );
+                graph.add_input(x);
+                if runtime {
+                    graph.add_input(axes_id);
+                }
+                if initializer {
+                    let mut data = Vec::new();
+                    for &axis in &axes {
+                        if dtype == DataType::Int64 {
+                            data.extend(axis.to_le_bytes());
+                        } else {
+                            data.extend((axis as i32).to_le_bytes());
+                        }
+                    }
+                    graph.set_initializer(
+                        axes_id,
+                        WeightRef::Inline(Arc::new(TensorData::from_raw(
+                            dtype,
+                            vec![axes.len()],
+                            data,
+                        ))),
+                    );
+                }
+                graph.add_output(y);
+                let mut node = Node::new(
+                    NodeId(0),
+                    "Unsqueeze",
+                    vec![Some(x), Some(axes_id)],
+                    vec![y],
+                );
+                node.version = Some(29);
+                graph.insert_node(node);
+                nxrt_ep_api::abi::with_ort_graph(&graph, |host, raw| {
+                    let api = Box::leak(Box::new(ort::OrtApi { GetEpApi: Some(get_ep_api), ..*host }));
+                    unsafe { crate::status::set_host_api(api) };
+                    let mut ep = ExportedEp::new(Box::new(DeviceProbe(
+                        nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
+                    )));
+                    ep.device_initializer_ownership = crate::factory::DeviceInitializerOwnership::Provider;
+                    let ep = ptr::from_mut(&mut ep).cast::<ort::OrtEp>();
+                    let mut claim = (0usize, false);
+                    let status = unsafe { ep_get_capability(ep, raw, ptr::from_mut(&mut claim).cast()) };
+                    unsafe { nxrt_ep_api::abi::check_host_status(std::path::Path::new("owned axes"), "GetCapability", status) }.unwrap();
+                    assert_eq!(claim, if valid { (1, true) } else { (0, false) }, "{axes:?} {dtype:?} runtime={runtime}");
+                    let mut raw = raw;
+                    let mut info = ptr::null_mut();
+                    let status = unsafe { ep_compile(ep, &mut raw, ptr::null_mut(), 1, &mut info, ptr::null_mut()) };
+                    let result = unsafe { nxrt_ep_api::abi::check_host_status(std::path::Path::new("owned axes"), "Compile", status) };
+                    if valid {
+                        result.unwrap();
+                        assert!(!info.is_null());
+                        let compiled = unsafe { &*info.cast::<crate::compute::ExportedComputeInfo>() };
+                        assert!(matches!(&compiled.entries[0].shape_inference, crate::compute::ShapeInference::Unsqueeze { axes: actual } if *actual == axes));
+                        unsafe { ep_release_node_compute_infos(ep, &mut info, 1) };
+                    } else {
+                        assert!(result.is_err());
+                        assert!(info.is_null());
+                    }
+                }).unwrap();
+            }
+        }
+    }
+
     use super::*;
     use std::ptr;
 

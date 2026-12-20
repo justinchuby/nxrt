@@ -1832,43 +1832,9 @@ pub(super) fn infer_shapes(
         }
 
         ShapeInference::Unsqueeze { axes } => {
-            if inputs.is_empty() {
-                return Err("Unsqueeze: no inputs".into());
-            }
-            let in_rank = inputs[0].shape.len();
-            let out_rank = in_rank + axes.len();
-            // Normalise axes with respect to output rank.
-            let mut norm_axes: Vec<usize> = axes
-                .iter()
-                .map(|&a| {
-                    let ax = if a < 0 {
-                        (out_rank as i64 + a) as usize
-                    } else {
-                        a as usize
-                    };
-                    if ax >= out_rank {
-                        Err(format!(
-                            "Unsqueeze: axis {a} out of range for output rank {out_rank}"
-                        ))
-                    } else {
-                        Ok(ax)
-                    }
-                })
-                .collect::<Result<_, _>>()?;
-            norm_axes.sort_unstable();
-
-            let mut out = vec![1usize; out_rank];
-            let mut src = 0;
-            let mut ax_iter = norm_axes.iter().peekable();
-            for (i, slot) in out.iter_mut().enumerate() {
-                if ax_iter.peek() == Some(&&i) {
-                    ax_iter.next();
-                    // slot stays 1
-                } else {
-                    *slot = inputs[0].shape[src];
-                    src += 1;
-                }
-            }
+            let input = inputs.first().ok_or("Unsqueeze: no inputs")?;
+            let out = nxrt_ir::shape_transform::unsqueeze(input.shape, axes, 1)
+                .map_err(|why| format!("Unsqueeze: {why}"))?;
             Ok(vec![out])
         }
 
