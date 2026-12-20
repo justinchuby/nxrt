@@ -1136,6 +1136,13 @@ def export_lm(
         taps = ace_music_dspark.target_taps(config, layout, loop_cfg["depth"])
         table = map_safetensors(drafter / "model.safetensors", destination=out_dir / "drafter.safetensors")
 
+        # Some releases embed independent copies of the target vocabulary.
+        # Compare once per candidate before building the proposal and block graphs.
+        embedding = lm_tensors["model.language_model.embed_tokens.weight"]
+        for key in ("embed_tokens.weight", "lm_head.weight"):
+            if key in table:
+                table[key] = safetensor_export.share_identical_view(table[key], embedding)
+
         def tensor(name, rows):
             if name not in table:
                 raise ValueError(f"Missing {name} in {drafter}. Use the full DSpark checkpoint.")

@@ -10,6 +10,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import onnx_ir as ir
 import torch
 from onnx_ir import tensor_adapters
@@ -108,6 +109,27 @@ def external_tensor(name, source):
         dtype=tensor_adapters.from_torch_dtype(storage.dtype),
         shape=ir.Shape(list(source.shape)), name=name, base_dir=storage.path.parent,
     )
+
+
+def share_identical_view(source, candidate):
+    """Reuse a package-local checkpoint range only after a bitwise comparison."""
+    if (source.dtype != candidate.dtype or source.shape != candidate.shape
+            or not source.is_contiguous() or not candidate.is_contiguous() or not source.numel()):
+        return source
+
+    def mapped(value):
+        # external_tensor checks offsets and bounds, including sliced views.
+        view = external_tensor("shared weight", value)
+        path = value.untyped_storage().checkpoint.path
+        return np.memmap(path, dtype=np.uint8, mode="r", offset=view.offset, shape=(view.length,))
+
+    left, right = mapped(source), mapped(candidate)
+    # Bound temporary comparison storage independently of the embedding size.
+    chunk = 1 << 20
+    for start in range(0, len(left), chunk):
+        if not np.array_equal(left[start:start + chunk], right[start:start + chunk]):
+            return source
+    return candidate
 
 
 def contiguous_view(source):
