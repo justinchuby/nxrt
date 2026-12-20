@@ -729,7 +729,10 @@ impl Region {
             let rows = packed::activation_rows(x, k)?;
             if k == 0
                 || n == 0
-                || k.max(n) > MAX_CHANNELS
+                // At the channel limit the compiler can reject the
+                // transposed FP32 input stride even for a single bank.
+                || k >= MAX_CHANNELS
+                || n > MAX_CHANNELS
                 || !k.is_multiple_of(ane::DataType::Float32.aligned_row_stride(1))
                 || rows == 0
                 || rows > i32::MAX as usize

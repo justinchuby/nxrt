@@ -717,6 +717,13 @@ mod tests {
         assert_eq!((r.k, r.n, r.rows), (1024, 512, 128));
         assert!(Region::parse(g.node(id), &[vec![128, 1024], vec![1, 1024, 512]]).is_none());
         assert!(Region::parse(g.node(id), &[vec![128, 1023], vec![1024, 512]]).is_none());
+        assert!(
+            Region::parse(
+                g.node(id),
+                &[vec![64, MAX_CHANNELS], vec![MAX_CHANNELS, 2048]]
+            )
+            .is_none()
+        );
         g.add_input(w);
         assert!(!p.candidate(&g, g.node(id)));
         let bytes: Vec<_> = (0..12).flat_map(|x| (x as f32).to_le_bytes()).collect();
