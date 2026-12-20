@@ -1531,6 +1531,63 @@ fn emits_and_executes_native_opset29_ops_and_4d_gqa_attention() {
 }
 
 #[test]
+fn flatten_uses_one_node_for_matrix_and_vector_results() {
+    for (shape, start, end, output, axis) in [
+        ([2, 3, 4], 0, -2, vec![6, 4], Some(2)),
+        ([2, 3, 4], -2, -1, vec![2, 12], Some(1)),
+        ([0, 3, 4], 1, 2, vec![0, 12], Some(1)),
+        ([2, 0, 4], 0, 1, vec![0, 4], Some(2)),
+        ([2, 3, 4], 0, -1, vec![24], None),
+        ([2, 0, 4], 0, -1, vec![0], None),
+    ] {
+        let tensor = |name: &str| json!({"as_tensor":{"name":name}});
+        let ep = wrap_ep(
+            json!({
+                "inputs":[tensor("x")], "outputs":[tensor("y")],
+                "nodes":[{"target":"torch.ops.aten.flatten.using_ints","inputs":[
+                    {"name":"self","arg":tensor("x"),"kind":1},
+                    {"name":"start_dim","arg":{"as_int":start},"kind":1},
+                    {"name":"end_dim","arg":{"as_int":end},"kind":1}],
+                    "outputs":[tensor("y")],"metadata":{},"name":"flatten"}],
+                "tensor_values":{"x":dense_meta(7,&shape),"y":dense_meta(7,&output)},
+                "sym_int_values":{}, "sym_bool_values":{}
+            }),
+            json!({
+                "input_specs":[{"user_input":{"arg":tensor("x")}}],
+                "output_specs":[{"user_output":{"arg":tensor("y")}}]
+            }),
+            Some(vec!["x"]),
+        );
+        let mut b = Pt2FixtureBuilder::new("package/");
+        b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
+        let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+        let nodes = imported.graph.nodes();
+        assert_eq!(nodes.len(), 1);
+        let node = nodes.values().next().unwrap();
+        if let Some(axis) = axis {
+            assert_eq!(node.op_type, "Flatten");
+            assert_eq!(
+                node.attr("axis").and_then(nxrt_ir::Attribute::as_int),
+                Some(axis)
+            );
+        } else {
+            assert_eq!(node.op_type, "Reshape");
+        }
+        let shape = shape.map(|d| d as usize);
+        let data: Vec<_> = (0..shape.iter().product::<usize>())
+            .map(|v| v as f32)
+            .collect();
+        let x = Tensor::from_f32(&shape, &data).unwrap();
+        let outs = native_cpu_session(imported).run(&[("x", &x)]).unwrap();
+        assert_eq!(
+            outs[0].shape,
+            output.iter().map(|&v| v as usize).collect::<Vec<_>>()
+        );
+        assert_eq!(outs[0].to_vec_f32(), data);
+    }
+}
+
+#[test]
 fn boolean_selection_flattens_only_full_masks_and_expands_only_for_broadcast() {
     for (index, xs, ms, expands, expected) in [
         (true, vec![2, 2], vec![2, 2], 0, vec![1., 4.]),

@@ -2304,7 +2304,14 @@ fn metal_v5_whole_graph_parallel_topk_preserves_payloads_and_ties() -> anyhow::R
     use std::sync::Arc;
 
     let device = metal_device()?;
-    for (channels, count, pad) in [(256, 9, 0), (1030, 65, 0), (1030, 65, 37)] {
+    for (channels, count, pad) in [
+        (256, 9, 0),
+        (1030, 65, 0),
+        (1030, 65, 37),
+        (4099, 5, 0),
+        (32768, 31, 0),
+        (248077, 30, 0),
+    ] {
         let mut samples = vec![0_f32; channels];
         if channels > 256 {
             for (index, score) in samples.iter_mut().enumerate() {

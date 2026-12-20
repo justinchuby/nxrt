@@ -2,6 +2,10 @@
 //!
 //! Usage: run_workflow_package [--variant NAME] [--mapped-plugin PROVIDER LIBRARY] <package_dir> <spec.json> [more specs...]
 //!
+//! Set `program` in a spec to run a named additional workflow. Use `-` as
+//! the spec argument to read one JSON-encoded spec path per stdin line. The
+//! runner prints a completion line after publishing each outputs.json.
+//!
 //! The spec names the request inputs, the raw little-endian tensor file backing
 //! each one, and where the outputs should be written. It exists so an external
 //! reference implementation can be compared against this runtime numerically
@@ -22,6 +26,7 @@
 //! Each output tensor is written to `<outputs_dir>/<name>.bin` and its shape and
 //! dtype recorded in `<outputs_dir>/outputs.json`.
 
+use anyhow::Context;
 use nxrt_engine::{
     Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest, NativeDecodeDevice,
     NativePluginHostResources, PipelineGenerateRequest,
@@ -29,6 +34,7 @@ use nxrt_engine::{
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
 use serde::Deserialize;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
@@ -46,6 +52,7 @@ fn default_dtype() -> String {
 
 #[derive(Deserialize)]
 struct Spec {
+    program: Option<String>,
     #[serde(default = "default_steps")]
     max_new_tokens: usize,
     outputs_dir: String,
@@ -105,7 +112,7 @@ fn run_spec(engine: &mut Engine, spec_path: &Path, load_ms: f64) -> anyhow::Resu
     }
 
     let ran = std::time::Instant::now();
-    let outputs = engine.run_pipeline_outputs(request)?;
+    let outputs = engine.run_named_pipeline_outputs(spec.program.as_deref(), request)?;
     let elapsed = ran.elapsed();
 
     let out_dir = spec_base.join(&spec.outputs_dir);
@@ -136,7 +143,7 @@ fn run_spec(engine: &mut Engine, spec_path: &Path, load_ms: f64) -> anyhow::Resu
         out_dir.join("outputs.json"),
         serde_json::to_vec_pretty(&serde_json::Value::Object(manifest))?,
     )?;
-    println!("wrote {} outputs to {}", outputs.len(), out_dir.display());
+    eprintln!("wrote {} outputs to {}", outputs.len(), out_dir.display());
     Ok(())
 }
 
@@ -181,13 +188,36 @@ fn arguments(
     Ok((config, package_dir, spec_paths))
 }
 
+fn serve_specs(
+    reader: impl BufRead,
+    mut writer: impl Write,
+    mut run: impl FnMut(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    for (index, line) in reader.lines().enumerate() {
+        let path: PathBuf = serde_json::from_str(&line?)
+            .with_context(|| format!("expected a JSON spec path on stdin line {}", index + 1))?;
+        run(&path)?;
+        writeln!(writer, "ok")?;
+        writer.flush()?;
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let (config, package_dir, spec_paths) = arguments(std::env::args().skip(1))?;
     let started = std::time::Instant::now();
     let mut engine = Engine::from_dir(&package_dir, config)?;
-    let load_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let mut load_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let mut run = |path: &Path| {
+        run_spec(&mut engine, path, std::mem::take(&mut load_ms))
+            .with_context(|| format!("run workflow spec {}", path.display()))
+    };
     for spec_path in &spec_paths {
-        run_spec(&mut engine, spec_path, load_ms)?;
+        if spec_path == Path::new("-") {
+            serve_specs(std::io::stdin().lock(), std::io::stdout().lock(), &mut run)?;
+        } else {
+            run(spec_path)?;
+        }
     }
     Ok(())
 }
@@ -195,6 +225,27 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdin_acknowledges_only_completed_specs() {
+        let mut ack = Vec::new();
+        let mut calls = Vec::new();
+        let input = b"\"a b.json\"\n\"two.json\"\ninvalid\n";
+        let error = serve_specs(&input[..], &mut ack, |path| {
+            calls.push(path.to_owned());
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(
+            calls,
+            [PathBuf::from("a b.json"), PathBuf::from("two.json")]
+        );
+        assert_eq!(ack, b"ok\nok\n");
+        assert!(error.to_string().contains("line 3"));
+        ack.clear();
+        assert!(serve_specs(&input[..], &mut ack, |_| anyhow::bail!("failed")).is_err());
+        assert!(ack.is_empty());
+    }
 
     #[test]
     fn package_selection_is_explicit_and_applies_to_every_spec() {

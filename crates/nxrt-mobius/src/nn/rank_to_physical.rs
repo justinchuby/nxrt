@@ -80,11 +80,10 @@ impl Module for RankToPhysical {
         let width = op.onnx("Add", &[(&span).into(), Input::I64(1)], &[])?;
         let count_shape = op.shape(&input.boundary_counts)?;
         let batch = op.onnx(
-            "Gather",
-            &[(&count_shape).into(), Input::I64(0)],
-            &[("axis", Attribute::Int(0))],
+            "Shape",
+            &[(&input.boundary_counts).into()],
+            &[("end", Attribute::Int(1))],
         )?;
-        let batch = unsqueeze(op, &batch)?;
         let width = unsqueeze(op, &width)?;
         let table_shape = op.onnx(
             "Concat",
@@ -103,27 +102,13 @@ impl Module for RankToPhysical {
             ],
         )?;
         let cumulative = op.onnx("CumSum", &[(&histogram).into(), Input::I64(1)], &[])?;
-        // Flatten only queries and selection width; explicit allowzero preserves
-        // empty S or W, without ambiguous inferred dimensions or copied zeros.
+        // Keep the batch axis even when the query or selection extent is zero.
         let rank_shape = op.shape(&input.selected_ranks)?;
-        let queries = op.onnx(
-            "Gather",
-            &[(&rank_shape).into(), Input::I64(1)],
-            &[("axis", Attribute::Int(0))],
+        let flat = op.onnx(
+            "Flatten",
+            &[(&input.selected_ranks).into()],
+            &[("axis", Attribute::Int(1))],
         )?;
-        let selections = op.onnx(
-            "Gather",
-            &[(&rank_shape).into(), Input::I64(2)],
-            &[("axis", Attribute::Int(0))],
-        )?;
-        let length = op.mul(&queries, &selections)?;
-        let length = unsqueeze(op, &length)?;
-        let flat_shape = op.onnx(
-            "Concat",
-            &[(&batch).into(), (&length).into()],
-            &[("axis", Attribute::Int(0))],
-        )?;
-        let flat = reshape(op, &input.selected_ranks, &flat_shape)?;
         // Clamp before subtraction so extreme unavailable ranks cannot overflow
         // rank - global_min. Producer guarantees the actual boundary span fits.
         let clamped = op.onnx("Max", &[(&flat).into(), (&minimum).into()], &[])?;

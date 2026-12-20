@@ -681,6 +681,24 @@ class PackageTest(FloatWorkflowTest):
                 self.assertEqual("lyric_ids" in workflow["inputs"], name == "planned")
                 self.assertEqual(doc["package"]["tokenizer"]["artifacts"][0]["location"], "lm_tokenizer.json")
 
+            planned = json.loads((root / "planned.yaml").read_text())["pipeline"]
+            shared = planned["workflow"]
+            self.assertEqual(shared["manifest"]["resident_programs"], ["plan", "abc"])
+            self.assertEqual(set(planned["additional_workflows"]), {"plan", "abc"})
+            registry = shared["components"]
+            self.assertEqual(registry["text_coda"]["implementation"]["artifact"], "text_coda.onnx")
+            for name, program in planned["additional_workflows"].items():
+                self.assertNotIn("components", program)
+                self.assertEqual(program["steps"][0]["component"], name + "_prefix")
+                loop = program["steps"][1]
+                calls = [step["component"] for step in loop["steps"] if step["kind"] == "invoke"]
+                self.assertEqual(calls, ["lm_prelude", "lm_recurrent_block", "lm_recurrent_block",
+                                         "text_coda", name + "_policy"])
+                self.assertTrue(set(calls).issubset(registry))
+                groups = program["serving"]["state_service"]["groups"]
+                for key in ("coda_kv", "coda_ssm", "coda_conv"):
+                    self.assertEqual(set(groups[key]["port_templates"]), {"text_coda"})
+
     def test_variants_use_the_same_graphs_and_transfer_code_rows(self):
         import json
 

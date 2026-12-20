@@ -1262,6 +1262,22 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             if s == e {
                 return Ok(vec![ctx.builder.identity(x)]);
             }
+            // A complete collapse has no other extents to make -1 ambiguous.
+            if s == 0 && e + 1 == rank as i64 {
+                let vector = ctx.builder.const_i64_vec(&[-1]);
+                return Ok(vec![ctx.builder.reshape(x, vector, false)]);
+            }
+            // Flatten partitions at axis. A two-dimensional result leaves
+            // either the first or the last input dimension untouched.
+            if e - s == rank as i64 - 2 {
+                let axis = if s == 0 { e + 1 } else { s };
+                return Ok(vec![ctx.builder.emit1(
+                    "Flatten",
+                    vec![Some(x)],
+                    ctx.builder.dtype(x),
+                    vec![("axis", Attribute::Int(axis))],
+                )]);
+            }
             // Explicitly multiply collapsed extents instead of `-1` so zero-sized outer
             // dimensions (e.g. [0, 2, 3] flattened over dims 1..=2 -> [0, 6]) work with allowzero=1.
             let mut parts = Vec::new();

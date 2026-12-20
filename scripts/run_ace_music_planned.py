@@ -120,8 +120,13 @@ def run(args):
     chat = chat_prompt(args.caption, lyrics)
     timing = {"stages_ms": {}}
 
+    pipeline = json.loads((package / "planned.yaml").read_text())["pipeline"]
+    programs = pipeline.get("additional_workflows", {})
+    if not {"plan", "abc"}.issubset(programs):
+        raise ValueError("Re-export --planning --only metadata to include resident plan and abc programs")
+
     def invoke(name, prefix, count, **texts):
-        workflow = json.loads((package / f"{name}.yaml").read_text())["pipeline"]["workflow"]
+        workflow = pipeline["workflow"] if name == "planned" else programs[name]
         capacity = workflow["inputs"]["package.sequence_capacity"]["default"]
         ids = lm.encode(prefix, add_special_tokens=False).ids
         remaining = capacity - len(ids)
@@ -134,10 +139,14 @@ def run(args):
             np.asarray(row, dtype="<i8").tofile(root / filename)
             inputs.append(dict(name=port, dtype="i64", file=filename, shape=[1, len(row)]))
         spec = root / f"{name}.json"
-        spec.write_text(json.dumps(dict(prompt_tokens=ids, inputs=inputs,
-                                        outputs_dir=name, max_new_tokens=min(count, remaining))))
-        plugin = ["--mapped-plugin", *args.mapped_plugin] if args.mapped_plugin else []
-        subprocess.run([args.runner, "--variant", name, *plugin, package, spec], check=True)
+        spec.write_text(json.dumps(dict(
+            program=None if name == "planned" else name,
+            prompt_tokens=ids, inputs=inputs, outputs_dir=name, max_new_tokens=min(count, remaining),
+        )))
+        worker.stdin.write(json.dumps(str(spec)) + "\n")
+        worker.stdin.flush()
+        if worker.stdout.readline() != "ok\n":
+            raise ValueError(f"Workflow runner did not finish {name}. Check the diagnostics for {spec}")
         directory = root / name
         manifest = json.loads((directory / "outputs.json").read_text())
         timing["stages_ms"][name] = manifest["__timing_ms"]
@@ -149,11 +158,16 @@ def run(args):
         (root / f"{name}.txt").write_text(result)
         return result
 
-    plan = invoke("plan", chat, 1024)
-    parse_plan(plan)
-    score = invoke("abc", chat + plan + "\n<abc>\n", 8192)
-    prefix, prompt, words, frames = song_inputs(chat, plan, score, args.caption, lyrics, args.lyrics_language)
-    invoke("planned", prefix, frames, prompt_ids=prompt, lyric_ids=words)
+    plugin = ["--mapped-plugin", *args.mapped_plugin] if args.mapped_plugin else []
+    command = [args.runner, "--variant", "planned", *plugin, package, "-"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as worker:
+        plan = invoke("plan", chat, 1024)
+        parse_plan(plan)
+        score = invoke("abc", chat + plan + "\n<abc>\n", 8192)
+        prefix, prompt, words, frames = song_inputs(chat, plan, score, args.caption, lyrics, args.lyrics_language)
+        invoke("planned", prefix, frames, prompt_ids=prompt, lyric_ids=words)
+    if worker.returncode:
+        raise subprocess.CalledProcessError(worker.returncode, command)
     timing["wall_seconds"] = time.monotonic() - started
     timing["audio_seconds"] = frames / 25
     (root / "timing.json").write_text(json.dumps(timing, indent=2))
