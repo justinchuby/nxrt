@@ -112,3 +112,62 @@ fn shared_image_decode_publishes_actual_shape() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a built MLX dylib and Metal GPU"]
+fn private_conversion_and_fusion_keep_weight_and_output_slots() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, TensorData, WeightRef};
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 11);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([3]));
+    let bias = graph.create_named_value("bias", DataType::Float32, static_shape([3]));
+    let sum = graph.create_named_value("sum", DataType::Float32, static_shape([3]));
+    let gate = graph.create_named_value("gate", DataType::Float32, static_shape([3]));
+    let activation = graph.create_named_value("activation", DataType::Float32, static_shape([3]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([3, 1]));
+    graph.add_input(x);
+    graph.set_initializer(
+        bias,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![3],
+            [1f32, -2., 3.]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        ))),
+    );
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(bias)],
+        vec![sum],
+    ));
+    graph.insert_node(Node::new(NodeId(1), "Sigmoid", vec![Some(sum)], vec![gate]));
+    graph.insert_node(Node::new(
+        NodeId(2),
+        "Mul",
+        vec![Some(sum), Some(gate)],
+        vec![activation],
+    ));
+    let mut expand = Node::new(NodeId(3), "Unsqueeze", vec![Some(activation)], vec![y]);
+    expand
+        .attributes
+        .insert("axes".into(), Attribute::Ints(vec![1]));
+    graph.insert_node(expand);
+    graph.add_output(y);
+    graph.add_output(sum);
+
+    let mut session = session(graph)?;
+    for values in [[-2f32, 2., -1.], [1., -1., 4.]] {
+        let input = Tensor::from_f32(&[3], &values)?;
+        let actual = session.run(&[("x", &input)])?;
+        let expected = [values[0] + 1., values[1] - 2., values[2] + 3.];
+        assert_eq!(actual[1].to_vec_f32(), expected);
+        assert_eq!(actual[0].shape, [3, 1]);
+        for (value, x) in actual[0].to_vec_f32().into_iter().zip(expected) {
+            assert!((value - x / (1. + (-x).exp())).abs() < 1e-6);
+        }
+    }
+    Ok(())
+}

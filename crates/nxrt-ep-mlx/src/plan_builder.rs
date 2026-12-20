@@ -19,6 +19,8 @@ use crate::ort_graph::{DimensionMetadata, OrtGraphSnapshot};
 use crate::registry::NodeView;
 use crate::sys::ort;
 
+mod optimize;
+
 struct GraphSidecars {
     nodes: HashMap<NodeId, *const ort::OrtNode>,
     initializers: HashMap<ValueId, InitData>,
@@ -56,19 +58,23 @@ pub(crate) unsafe fn build_plan(
     let sidecars = unsafe { GraphSidecars::capture(api, graph, &snapshot, &context_initializers)? };
     let ctx_input_names = boundary_names(&ctx_inputs, &snapshot);
     let ctx_output_names = boundary_names(&ctx_outputs, &snapshot);
-    let no_enclosing_initializers = HashMap::new();
-    let nodes = build_graph(
-        api,
-        &snapshot,
-        &sidecars,
-        &ctx_inputs,
-        &ctx_input_names,
-        &ctx_outputs,
-        &HashSet::new(),
-        &no_enclosing_initializers,
-        true,
-        immutable_sources,
-    )?;
+    let lower = |api: &ort::OrtApi, graph: &OrtGraphSnapshot, bindings: &GraphSidecars| {
+        build_graph(
+            api,
+            graph,
+            bindings,
+            &ctx_input_names,
+            &ctx_output_names,
+            &HashSet::new(),
+            &HashMap::new(),
+            true,
+            immutable_sources,
+        )
+    };
+    let nodes = match optimize::partition(api, &snapshot, &sidecars, lower) {
+        Some(nodes) => nodes,
+        None => lower(api, &snapshot, &sidecars)?,
+    };
 
     let has_control_flow = any_control_flow(&nodes);
     let has_compile_barrier = has_compile_barrier(&nodes);
@@ -380,9 +386,8 @@ fn build_graph(
     api: &ort::OrtApi,
     snapshot: &OrtGraphSnapshot,
     sidecars: &GraphSidecars,
-    ctx_inputs: &HashMap<ValueId, usize>,
     ctx_input_names: &HashMap<String, usize>,
-    ctx_outputs: &HashMap<ValueId, usize>,
+    ctx_output_names: &HashMap<String, usize>,
     enclosing_names: &HashSet<String>,
     enclosing_inits: &HashMap<String, InitializerBinding>,
     root: bool,
@@ -393,20 +398,22 @@ fn build_graph(
             .initializers
             .iter()
             .map(|(&value, data)| {
-                let binding =
-                    if let Some(&index) = ctx_inputs.get(&value).filter(|_| immutable_sources) {
-                        // The ABI certifies this initializer as constant and the fused
-                        // node supplies this actual input slot. Only metadata or an
-                        // owned small literal survives Compile; Compute reads the live
-                        // slot and obtains its owner via
-                        // the existing immutable-source API (or copies under stock ORT).
-                        InitializerBinding::Context {
-                            index,
-                            metadata: context_initializer_metadata(data),
-                        }
-                    } else {
-                        InitializerBinding::Owned(unsafe { own_init_data(data)? })
-                    };
+                let binding = if let Some(&index) = ctx_input_names
+                    .get(&snapshot.values[&value].name)
+                    .filter(|_| immutable_sources)
+                {
+                    // The ABI certifies this initializer as constant and the fused
+                    // node supplies this actual input slot. Only metadata or an
+                    // owned small literal survives Compile; Compute reads the live
+                    // slot and obtains its owner via
+                    // the existing immutable-source API (or copies under stock ORT).
+                    InitializerBinding::Context {
+                        index,
+                        metadata: context_initializer_metadata(data),
+                    }
+                } else {
+                    InitializerBinding::Owned(unsafe { own_init_data(data)? })
+                };
                 Ok((snapshot.values[&value].name.clone(), binding))
             })
             .collect::<Result<HashMap<_, _>, String>>()?
@@ -482,11 +489,7 @@ fn build_graph(
                         tensor_ref(name, Src::Intermediate, 0, None)
                     } else if let Some(init) = inits.get(&name) {
                         init.tensor(name)
-                    } else if let Some(&index) = if root {
-                        ctx_inputs.get(value)
-                    } else {
-                        ctx_input_names.get(&name)
-                    } {
+                    } else if let Some(&index) = ctx_input_names.get(&name) {
                         tensor_ref(name, Src::CtxInput, index, None)
                     } else if enclosing_names.contains(&name) {
                         tensor_ref(name, Src::Intermediate, 0, None)
@@ -506,14 +509,14 @@ fn build_graph(
                 },
                 Some(value) => {
                     let name = snapshot.values[value].name.clone();
-                    let external = root && ctx_outputs.contains_key(value);
+                    let external = root && ctx_output_names.contains_key(&name);
                     OutRef {
                         otype: snapshot.values[value]
                             .tensor
                             .as_ref()
                             .and_then(|tensor| tensor.dtype)
                             .map_or(0, |dtype| dtype.to_onnx() as u32),
-                        ctx_index: if external { ctx_outputs[value] } else { 0 },
+                        ctx_index: if external { ctx_output_names[&name] } else { 0 },
                         name,
                         external,
                     }
@@ -532,7 +535,6 @@ fn build_graph(
                 api,
                 child,
                 child_sidecars,
-                ctx_inputs,
                 ctx_input_names,
                 &HashMap::new(),
                 &visible,

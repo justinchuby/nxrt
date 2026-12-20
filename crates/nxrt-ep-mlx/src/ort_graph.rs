@@ -1,9 +1,8 @@
-//! A safe, owned snapshot of the optimized `OrtGraph` exposed to a plugin EP.
+//! Owned graph metadata at capability discovery and partition compilation.
 //!
-//! This is deliberately not an ONNX protobuf loader: ORT has already optimized
-//! and partitioned the graph when this boundary is called. Initializer *metadata*
-//! is captured here, but initializer bytes remain owned and copied by `plan_builder::build_plan`
-//! during Compile because ORT's borrowed initializer storage cannot outlive that call.
+//! NXRT can supply the original ONNX revisions. The MLX compiler joins
+//! attributes and bindings to this topology before its private rewrites.
+//! Borrowed initializer storage cannot outlive Compile.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, c_char};
@@ -60,10 +59,10 @@ pub(crate) struct InitializerMetadata {
     pub shape: Option<Vec<DimensionMetadata>>,
 }
 
-/// A fully-owned representation of one optimized ORT graph.
+/// A fully-owned representation of one ABI graph.
 ///
 /// `ir` contains the graph topology. The accompanying maps preserve the stable
-/// names and ORT node IDs that identify the optimized ABI objects without
+/// names and ORT node IDs that identify the source ABI objects without
 /// extending their lifetimes. `node_schema_versions` records the schema version
 /// selected by ORT for each node domain; `ir.opset_imports` is populated from
 /// ORT's declared graph operator-set table.
@@ -198,11 +197,7 @@ impl<'a> Capture<'a> {
             unsafe { self.capture_node(raw_node)? };
         }
 
-        // `Graph::initializers` requires a `WeightRef`, which would imply an
-        // execution-owned byte copy. This metadata-only layer intentionally
-        // leaves it empty, so a valid graph that returns an initializer directly
-        // cannot satisfy `Graph::validate` until a later ownership layer joins
-        // the existing Compile-time initializer copies.
+        // Storage ownership is resolved later, while compiling this partition.
         Ok(self.snapshot)
     }
 
@@ -311,6 +306,7 @@ impl<'a> Capture<'a> {
             )?
         };
         self.snapshot.onnx_ir_version = onnx_ir_version;
+        self.snapshot.ir.ir_version = (onnx_ir_version > 0).then_some(onnx_ir_version);
         let mut count = 0;
         unsafe {
             self.status(
