@@ -40,6 +40,7 @@ impl Tensor {
 }
 
 struct Entry {
+    fingerprint: u64,
     component: String,
     inputs: Vec<Tensor>,
     outputs: Vec<Tensor>,
@@ -82,8 +83,8 @@ impl Entry {
     }
 }
 
-// Fingerprints only coordinate overlapping requests. A collision can delay
-// an unrelated call but can never authorize reuse without Entry::matches.
+// Fingerprints select candidates and coordinate overlapping calls. A collision
+// can delay a request but never authorizes reuse without Entry::matches.
 #[derive(Default)]
 struct Pending {
     hasher: RandomState,
@@ -103,7 +104,7 @@ impl Drop for Claim<'_> {
 }
 
 impl Pending {
-    fn claim(&self, component: &str, inputs: &[(&str, &Value)]) -> Option<Claim<'_>> {
+    fn fingerprint(&self, component: &str, inputs: &[(&str, &Value)]) -> Option<u64> {
         let mut h = self.hasher.build_hasher();
         component.hash(&mut h);
         for (name, value) in inputs {
@@ -112,7 +113,10 @@ impl Pending {
             value.shape().hash(&mut h);
             value.as_raw_bytes().ok()?.hash(&mut h);
         }
-        let key = h.finish();
+        Some(h.finish())
+    }
+
+    fn claim(&self, key: u64) -> Option<Claim<'_>> {
         let mut keys = self.keys.lock().ok()?;
         if keys.contains(&key) {
             // Never tie worker availability indefinitely to another request.
@@ -154,51 +158,64 @@ impl PrefillCache {
         if self.budget == 0 || !inputs.iter().any(|(_, v)| v.shape().contains(&0)) {
             return execute();
         }
-        // Claim before lookup so a late arrival sees the previous publication.
-        // Only the owner may publish. Timeouts still check the ready cache.
-        let claim = self.pending.claim(component, inputs);
-        // Compare exact names, dtypes, extents and bytes. Never hold the lock
-        // across provider, tensor access or memory authority callbacks.
-        let candidates = self
-            .entries
-            .lock()
-            .ok()
-            .map(|q| q.clone())
-            .unwrap_or_default();
-        if let Some(hit) = candidates
-            .iter()
-            .find(|entry| entry.matches(component, inputs))
-        {
+        let Some(key) = self.pending.fingerprint(component, inputs) else {
+            return execute();
+        };
+        // Warm hits do not wait for other readers. Recheck after claiming a
+        // miss because another worker may have published in the meantime.
+        let hit = self.lookup(key, component, inputs);
+        let claim = if hit.is_none() {
+            self.pending.claim(key)
+        } else {
+            None
+        };
+        if let Some(hit) = hit.or_else(|| self.lookup(key, component, inputs)) {
             drop(claim);
             let replay = hit.replay(&self.scope);
             if let Ok(mut entries) = self.entries.lock()
-                && let Some(index) = entries.iter().position(|e| Arc::ptr_eq(e, hit))
+                && let Some(index) = entries.iter().position(|e| Arc::ptr_eq(e, &hit))
                 && let Some(entry) = entries.remove(index)
                 && replay.is_some()
             {
                 entries.push_front(entry);
             }
             // Reclaim unfunded hits before running the ordinary path. The
-            // candidate snapshot keeps the last grant alive outside the lock.
-            drop(candidates);
+            // hit keeps the last grant alive outside the lock.
+            drop(hit);
             return match replay {
                 Some(outputs) => Ok(outputs),
                 None => execute(),
             };
         }
-        drop(candidates);
         let outputs = execute()?;
         if claim.is_some() {
-            self.remember(component, inputs, &outputs);
+            self.remember(key, component, inputs, &outputs);
         }
         Ok(outputs)
     }
 
+    fn lookup(&self, key: u64, component: &str, inputs: &[(&str, &Value)]) -> Option<Arc<Entry>> {
+        // Keep unrelated grants available for eviction during large comparisons.
+        // Tensor access and final grant drops must stay outside the mutex.
+        let candidates: Vec<_> = self
+            .entries
+            .lock()
+            .ok()?
+            .iter()
+            .filter(|entry| entry.fingerprint == key)
+            .cloned()
+            .collect();
+        candidates
+            .into_iter()
+            .find(|entry| entry.matches(component, inputs))
+    }
+
     fn remember(
         &self,
+        fingerprint: u64,
         component: &str,
         inputs: &[(&str, &Value)],
-        outputs: &Outputs,
+        outputs: &[(String, Value)],
     ) -> Option<()> {
         let bytes = inputs
             .iter()
@@ -210,11 +227,25 @@ impl PrefillCache {
         if bytes == 0 || bytes > self.budget {
             return None;
         }
-        let grant = self
-            .scope
-            .reserve_external(bytes, ProcessorAllocationRole::History)
-            .ok()?;
+        let reserve = || {
+            self.scope
+                .reserve_external(bytes, ProcessorAllocationRole::History)
+        };
+        let grant = match reserve() {
+            Ok(grant) => grant,
+            Err(_) => {
+                // A full cache may itself prevent admission. Only retire
+                // entries the replacement would displace, then retry once.
+                let evicted = self.trim_for(&mut *self.entries.lock().ok()?, bytes);
+                if evicted.is_empty() {
+                    return None;
+                }
+                drop(evicted);
+                reserve().ok()?
+            }
+        };
         let entry = Arc::new(Entry {
+            fingerprint,
             component: component.to_owned(),
             inputs: inputs
                 .iter()
@@ -226,9 +257,17 @@ impl PrefillCache {
                 .collect::<Option<_>>()?,
             grant,
         });
-        // Bound lookup work even for components with tiny or empty tensors.
-        const MAX_ENTRIES: usize = 32;
+        // A different worker may have published while we copied the tensors.
         let mut entries = self.entries.lock().ok()?;
+        let evicted = self.trim_for(&mut entries, bytes);
+        entries.push_front(entry);
+        drop(entries);
+        drop(evicted);
+        Some(())
+    }
+
+    fn trim_for(&self, entries: &mut VecDeque<Arc<Entry>>, bytes: u64) -> VecDeque<Arc<Entry>> {
+        const MAX_ENTRIES: usize = 32;
         let mut remaining = self.budget - bytes;
         let keep = entries
             .iter()
@@ -238,11 +277,7 @@ impl PrefillCache {
                 Some(())
             })
             .count();
-        let evicted = entries.split_off(keep);
-        entries.push_front(entry);
-        drop(entries);
-        drop(evicted);
-        Some(())
+        entries.split_off(keep)
     }
 }
 
@@ -284,9 +319,15 @@ mod tests {
         let cache = PrefillCache::new(4096, ProcessorAllocationScope::standalone(8192));
         let empty = Value::from_slice_i64(&[], &[0])?;
         let inputs = [("past", &empty)];
-        let owner = cache.pending.claim("a", &inputs).unwrap();
+        let owner = cache
+            .pending
+            .claim(cache.pending.fingerprint("a", &inputs).unwrap())
+            .unwrap();
         let other = Value::from_slice_i64(&[], &[1, 0])?;
-        let distinct = cache.pending.claim("a", &[("past", &other)]).unwrap();
+        let distinct = cache
+            .pending
+            .claim(cache.pending.fingerprint("a", &[("past", &other)]).unwrap())
+            .unwrap();
         drop(distinct);
         cache.run("a", &inputs, || {
             Ok(vec![("out".into(), Value::from_slice_i64(&[5], &[1])?)])
@@ -349,6 +390,59 @@ mod tests {
         run("a", &live, "x", &a)?;
         assert_eq!(calls.get(), 9);
         assert_eq!(hit[0].1.to_vec_i64()?, [1]);
+        Ok(())
+    }
+
+    #[test]
+    fn fingerprint_collision_still_requires_exact_inputs() -> anyhow::Result<()> {
+        let cache = PrefillCache::new(128, ProcessorAllocationScope::standalone(256));
+        let empty = Value::from_slice_i64(&[], &[0])?;
+        let x = Value::from_slice_i64(&[1], &[1])?;
+        let y = Value::from_slice_i64(&[2], &[1])?;
+        let inputs = [("past", &empty), ("value", &x)];
+        let other = [("past", &empty), ("value", &y)];
+        let key = cache.pending.fingerprint("a", &inputs).unwrap();
+        cache
+            .remember(
+                key,
+                "a",
+                &other,
+                &[("out".into(), Value::from_slice_i64(&[2], &[1])?)],
+            )
+            .unwrap();
+        assert!(cache.lookup(key, "a", &other).is_some());
+        assert!(cache.lookup(key, "a", &inputs).is_none());
+        let result = cache.run("a", &inputs, || {
+            Ok(vec![("out".into(), Value::from_slice_i64(&[1], &[1])?)])
+        })?;
+        assert_eq!(result[0].1.to_vec_i64()?, [1]);
+        assert!(cache.lookup(key, "a", &other).is_some());
+        assert!(cache.lookup(key, "a", &inputs).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn full_host_scope_can_replace_a_cold_entry() -> anyhow::Result<()> {
+        // Two 16-byte snapshots plus room for an 8-byte replay, but not
+        // enough for a third snapshot until an old grant is returned.
+        let cache = PrefillCache::new(32, ProcessorAllocationScope::standalone(40));
+        let empty = Value::from_slice_i64(&[], &[0])?;
+        let calls = Cell::new(0);
+        let run = |n: i64| -> anyhow::Result<()> {
+            let input = Value::from_slice_i64(&[n], &[1])?;
+            let outputs = cache.run("c", &[("past", &empty), ("x", &input)], || {
+                calls.set(calls.get() + 1);
+                Ok(vec![("out".into(), Value::from_slice_i64(&[n], &[1])?)])
+            })?;
+            assert_eq!(outputs[0].1.to_vec_i64()?, [n]);
+            Ok(())
+        };
+        for n in [1, 2, 1, 3, 3, 1] {
+            run(n)?;
+        }
+        assert_eq!(calls.get(), 3, "the new and most recent entries must hit");
+        run(2)?;
+        assert_eq!(calls.get(), 4, "only the oldest entry should be replaced");
         Ok(())
     }
 
