@@ -409,6 +409,8 @@ fn resident_window_pipeline_matches_serial_render_and_resets() -> anyhow::Result
     let pipeline = &mut doc["pipeline"];
     let mut render = pipeline["additional_workflows"]["render_audio"].clone();
     render["inputs"]["extent"] = json!({"role":{"kind":"opaque"},"source":{"kind":"application","name":"extent"},"contract":{"dtype":"int64","shape":[1]}});
+    // Both resident programs share the same group, including the window worker.
+    render["steps"][3]["steps"][2]["iteration"]["locality_group"] = json!("solver");
     let mut stream = render.clone();
     stream["outputs"]["audio"]["media"]["delivery"] = json!("streaming");
     stream["manifest"] = json!({"window_edges":[
@@ -426,6 +428,21 @@ fn resident_window_pipeline_matches_serial_render_and_resets() -> anyhow::Result
     render["manifest"] = json!({"streaming_program":"incremental"});
     pipeline["workflow"] = render;
     pipeline["additional_workflows"] = json!({"incremental":stream});
+    for (pointer, group) in [
+        ("/pipeline/workflow/steps/3/iteration", "outer"),
+        ("/pipeline/workflow/steps/3/steps/2/iteration", " "),
+        ("/pipeline/workflow/steps/4/iteration", "emitter"),
+    ] {
+        let mut invalid = doc.clone();
+        invalid.pointer_mut(pointer).unwrap()["locality_group"] = json!(group);
+        std::fs::write(&path, serde_json::to_vec(&invalid)?)?;
+        let metadata = nxrt_metadata::load_metadata(&path)?;
+        let errors = nxrt_metadata::validate_metadata(&metadata).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("locality_group")),
+            "{errors:?}"
+        );
+    }
     std::fs::write(&path, serde_json::to_vec(&doc)?)?;
     let mut engine = Engine::from_dir(dir.path(), native_cpu_config())?;
     let factory = engine.invocation_worker_factory()?;

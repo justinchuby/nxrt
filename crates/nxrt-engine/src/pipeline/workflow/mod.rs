@@ -1702,8 +1702,8 @@ pub(crate) trait WorkflowNodeHost {
     }
 
     /// Poll cancellation while waiting without invoking user checkpoints.
-    fn cancellation_requested(&self) -> bool {
-        false
+    fn check_wait(&self) -> anyhow::Result<()> {
+        Ok(())
     }
 
     /// Observe an authored control boundary while the generic transaction is

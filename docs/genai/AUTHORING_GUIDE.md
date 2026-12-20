@@ -561,6 +561,38 @@ the music even at the same seed. Smaller initial buffers can stall on
 slower devices. Compare first audio and playback stalls both cold and warm
 before choosing a setting. Buffered generation retains its own schedule.
 
+#### Keeping repeated graph calls together
+
+A Native workflow can ask workers sharing one loaded model to finish a
+compute loop before another worker starts a loop with the same
+`iteration.locality_group`. Use a nonblank name on the innermost loop.
+Its body must contain only effect-free graph calls. For example, a solver
+with a rank-one iteration counter can declare
+
+```yaml
+iteration:
+  value: flow.index
+  contract: {dtype: int64, shape: [1]}
+  locality_group: denoise
+```
+
+The interpreter acquires the group after setup and releases it when the
+loop exits, including on error. Loops limited to one iteration skip the
+wait. Different names and independent model loads do not compete for
+the same group. Waiting workers poll cancellation and can proceed
+independently after three seconds. The hint cannot enforce synchronization
+or protect mutable state. Do not rely on it for correctness.
+
+The ACE Music export option `--group-denoising` applies this hint to each
+window's solver across the buffered, streaming and render programs. It
+can reduce recompilation when workers repeatedly switch between input
+shapes that cannot stay compiled together. It leaves code generation
+and audio decoding outside the group. Measure both submission orders.
+A short stream arriving behind a longer solver can wait longer for first
+audio even when the pair finishes sooner.
+
+#### Batching
+
 For throughput, queue independent requests by stage and compatible shape.
 The current export is single-row. Concurrent workers can reuse stored codes,
 but true tensor batching requires batch-aware graphs and explicit per-row

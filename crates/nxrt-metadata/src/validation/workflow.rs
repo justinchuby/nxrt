@@ -1582,6 +1582,25 @@ pub(super) fn validate_workflow_node(
                 body_effects.insert(domain.clone(), merge.body_input.clone());
             }
             if let Some(iteration) = iteration {
+                if let Some(group) = &iteration.locality_group {
+                    let graph_call = |node: &WorkflowNode| {
+                        matches!(node,
+                            WorkflowNode::Invoke { component, effects, .. }
+                            if effects.is_empty() && workflow.components.get(component).is_some_and(|c|
+                                matches!(c.implementation, crate::ComponentImplementation::Onnx { .. } | crate::ComponentImplementation::Graph)
+                            )
+                        )
+                    };
+                    let flat = match body.as_ref() {
+                        WorkflowNode::Sequence { nodes } => {
+                            !nodes.is_empty() && nodes.iter().all(graph_call)
+                        }
+                        node => graph_call(node),
+                    };
+                    if group.trim().is_empty() || !flat {
+                        errors.push(format!("{path}.iteration.locality_group '{group}' needs a nonblank name and a flat body of effect-free graph calls. Remove the hint or place it on an inner compute loop"));
+                    }
+                }
                 if iteration.contract.dtype != "int64"
                     || !matches!(iteration.contract.rank(), 0 | 1)
                 {

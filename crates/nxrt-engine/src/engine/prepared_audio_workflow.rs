@@ -689,6 +689,7 @@ impl Program<'_> {
             max_iterations: "mask.passes".into(),
             termination: WorkflowLoopTermination::Predicate,
             iteration: Some(Box::new(WorkflowLoopIteration {
+                locality_group: None,
                 value: "mask.round".into(),
                 contract: scalar("int64"),
             })),

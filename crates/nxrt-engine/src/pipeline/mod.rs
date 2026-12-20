@@ -3364,6 +3364,7 @@ pub(crate) struct InvocationSources {
     plan: Arc<runtime_state::WorkflowPlan>,
     models: WorkflowModels,
     components: NativeProgramSources,
+    loop_locality: Arc<nxrt_scheduler::locality::LoopLocality>,
     component_cache: Option<Arc<component_cache::ComponentCache>>,
     scope: crate::ProcessorAllocationScope,
 }
@@ -3375,6 +3376,7 @@ impl InvocationSources {
             !components.has_semantic_execution_state()?,
             "parallel workflow placement introduced persistent kernel state. Use --parallel 1"
         );
+        components.loop_locality = self.loop_locality.clone();
         components.component_cache = self.component_cache.clone();
         let runtime = WorkflowRuntime {
             plan: Arc::clone(&self.plan),
@@ -3420,6 +3422,7 @@ impl WorkflowRuntime {
                 self.backend.models.assets.directory.clone(),
                 &Default::default(),
             ),
+            loop_locality: components.loop_locality.clone(),
             component_cache: components.component_cache.clone(),
             components: components.invocation_sources()?,
             scope: self.worker.session_allocation_scope.clone(),

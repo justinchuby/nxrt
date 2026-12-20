@@ -11,6 +11,7 @@ pub mod byte_budget;
 pub mod fleet;
 pub mod governor;
 pub mod host_lease;
+pub mod locality;
 pub mod policy;
 pub mod pressure;
 pub mod residency;

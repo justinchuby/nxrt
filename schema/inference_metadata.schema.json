@@ -7553,6 +7553,13 @@
           "$ref": "#/$defs/TensorContract",
           "description": "`int64` scalar or rank-one broadcast contract."
         },
+        "locality_group": {
+          "description": "Best-effort scheduling hint for flat graph loops. Native workers\nsharing this model prefer to finish a loop body sequence before\nanother worker starts a loop in the same named group.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "value": {
           "description": "SSA value containing the current zero-based iteration.",
           "type": "string"
