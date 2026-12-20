@@ -10,6 +10,10 @@ on:
       - "MODULE.bazel*"
       - "scripts/bazel/**"
       - "rust-toolchain.toml"
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - "**/build.rs"
+      - "crates/nxrt-cpuinfo/vendor/cpuinfo"
 
 permissions:
   contents: read
@@ -20,8 +24,16 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Check the Cargo workspace inventory
+        run: |
+          python3 scripts/bazel/generate.py
+          git diff --exit-code -- scripts/bazel/packages.bzl
       - name: Build and run the Rust targets with the pinned Bazel version
         run: |
-          bazelisk test --lockfile_mode=error //...
+          bazelisk test --jobs=4 --lockfile_mode=error //...
+          bazel-bin/nxrt --version
+          bazel-bin/nxrt-server-bin --help
           bazel-bin/nxrt-router --help
           git diff --exit-code -- Cargo.lock MODULE.bazel.lock

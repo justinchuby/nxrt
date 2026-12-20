@@ -31,8 +31,7 @@ fn main() {
             .expect("UTF-8 asset path")
             .replace('\\', "/");
         source.push_str(&format!(
-            "{relative:?} => Some(include_bytes!({:?})),\n",
-            path.to_str().expect("UTF-8 path")
+            "{relative:?} => Some(include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/vendor/llama-chat/assets/\", {relative:?}))),\n"
         ));
     }
     source.push_str("_ => None, } }\n");

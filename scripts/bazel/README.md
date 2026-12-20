@@ -1,24 +1,49 @@
 # Bazel for nxrt
 
-Install [Bazelisk](https://github.com/bazelbuild/bazelisk) and the host C/C++ build tools.
-Run from the repository root. Bazelisk reads `.bazelversion` and rules_rust reads
-`rust-toolchain.toml`. The first build needs network access for toolchains and dependencies.
+Install [Bazelisk](https://github.com/bazelbuild/bazelisk), the pinned Rust
+toolchain, a host C/C++ toolchain, CMake and libclang. Run from the repository
+root. Bazelisk reads `.bazelversion` and rules_rust reads `rust-toolchain.toml`.
+The first build needs network access for toolchains and dependencies.
 
 ```sh
-bazelisk build //:nxrt-router
-bazelisk run //:nxrt-router -- --help
-bazelisk test //:nxrt-kv-test //:nxrt-kv-page_contracts
+git submodule update --init --recursive
+bazelisk build //:nxrt //:nxrt-server-bin //:nxrt-router
+bazelisk run //:nxrt -- --help
+bazelisk test //:nxrt-cli-prompt //:nxrt-engine-speculative
 bazelisk test //...
 ```
 
-The root [BUILD.bazel](../../BUILD.bazel) lists the supported crates. These include
-ONNX IR and shape inference, activation planning, quantization, the cost model,
-memory contracts and governor, paged KV, scheduling, protocol tracing, the router
-and several leaf libraries. The IR target runs the original Rust build script on
-the checked-in ONNX schema. The scheduler links the replay checker only in tests.
-Use Cargo for the full workspace, including the inference CLI, engine, EPs,
-Python packages, feature matrices, doctests and release builds. The ML Drift
-`native/BUILD` overlay runs in its own upstream workspace.
+The [workspace inventory](packages.bzl) covers default libraries and binaries
+of all Cargo members. Use the package name for a library, e.g. `//:nxrt-engine`,
+and the executable name for a binary. The facade and router libraries use
+`//:nxrt-lib` and `//:nxrt-router-lib`. The standalone server executable uses
+`//:nxrt-server-bin`. Shared and static variants of a Rust library add
+`-shared` and `-static`. A cdylib-only package keeps its package name.
+
+```sh
+bazelisk build //:nxrt-ep-cpu //:nxrt-ep-cuda //:nxrt-ep-qnn
+bazelisk build //:nxrt-ep-cpu-plugin-shared //:nxrt-ep-cuda-plugin-shared
+bazelisk build //:nxrt-ep-drift-plugin-shared //:nxrt-ep-ane-shared
+bazelisk query 'filter("nxrt-ep-", //:*)'
+```
+
+Cargo platform guards still apply. For instance, the AMD GPU plugin has
+its implementation on Linux. Building a plugin does not supply its runtime
+drivers. The ML Drift native overlay belongs in the upstream Drift workspace.
+The Apple Silicon MLX plugin requires a local patched SDK and Xcode Metal
+tools. Follow the [SDK instructions](../../crates/nxrt-ep-mlx-plugin/README.md),
+then build this manual target explicitly with the exported absolute prefix.
+
+```sh
+bazelisk build --repo_env=MLX_PREFIX //:nxrt-ep-mlx-plugin
+```
+
+Bazel tracks the SDK prefix, headers and dylibs. Keep the SDK installed at
+that prefix for runtime loading. The IR, server assets, CPUInfo and MLX use
+the same code generators as Cargo. Use Cargo for all feature combinations,
+the full test matrix, doctests, wheel and release packaging, including
+vendored notice staging. Bazel builds Python extension libraries against the
+workspace stable ABI. The CLI and engine tests use checked-in tiny models.
 
 ## Disk use across worktrees
 
@@ -47,12 +72,15 @@ entire `target` directory, which may contain nested working trees.
 
 ## Maintaining the build
 
-- Add an `nxrt_crate` call for each supported library. Declare workspace edges
-  explicitly. The macro reads external dependencies, proc macros and editions
-  from crate_universe. It discovers both `tests/*.rs` and `tests/*/main.rs`.
-  Declare non-Rust inputs and build scripts explicitly.
-- Cargo owns `Cargo.lock`. When manifests or the Rust toolchain change, update
-  Cargo first, then run `bazelisk test //...` to refresh `MODULE.bazel.lock`
-  and review the lockfile diff. Check a clean resolution with
-  `bazelisk test --lockfile_mode=error //...`. Run the Bazel workflow manually
-  for source-only changes. Changes to Bazel configuration trigger it on PRs.
+Run `python3 scripts/bazel/generate.py` after workspace or manifest changes.
+It reads locked Cargo metadata and the normal workspace dependency tree with
+all target platforms to record default features, target kinds and internal
+edges. Review new platform predicates and build scripts. The Bazel rules
+resolve registry dependencies from the root manifests and Cargo.lock via
+crate_universe. Add sandbox-safe suites in [rust.bzl](rust.bzl) or declare
+their runtime inputs in [BUILD.bazel](../../BUILD.bazel).
+
+Cargo owns `Cargo.lock`. After updating it or the toolchain, run
+`bazelisk test //...`, review `MODULE.bazel.lock`, then verify with
+`bazelisk test --lockfile_mode=error //...`. The Bazel workflow checks
+inventory drift on build changes and can be dispatched for source changes.

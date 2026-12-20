@@ -1,1 +1,1 @@
-exports_files(["rust.bzl"])
+exports_files(["model_test.sh"])

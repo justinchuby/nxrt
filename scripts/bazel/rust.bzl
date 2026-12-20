@@ -1,75 +1,57 @@
-"""Native Rust targets for the Cargo workspace, one action per crate."""
+"""Cargo-style suites that can run with declared inputs in a Bazel sandbox."""
 
-load("@crates//:crates.bzl", "all_crate_deps", "crate_edition")
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("@crates//:crates.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
-def nxrt_crate(
-        name,
-        deps = [],
-        binary = False,
-        dev = False,
-        unit = True,
-        test_deps = None,
-        test_features = [],
-        integration_deps = [],
-        fixtures = []):
-    """Declare a workspace library and discover Cargo-style integration suites.
+_SUITES = [
+    "nxrt-runtime-config",
+    "nxrt-cuda-version-guard",
+    "nxrt-dlpack",
+    "nxrt-operator-selection",
+    "nxrt-memory-api",
+    "nxrt-memory-governor",
+    "nxrt-kv",
+    "nxrt-protocol-trace",
+    "nxrt-scheduler",
+    "nxrt-router",
+    "nxrt-ir",
+    "nxrt-shape-inference",
+    "nxrt-memory",
+    "nxrt-cost-model",
+    "nxrt-quantization",
+]
+
+def crate_tests(name, package, lib, options):
+    """Reuse the production crate graph, adding test-only dependencies where needed.
 
     Args:
-        name: Cargo package under crates/.
-        deps: Workspace dependencies and build script, if any.
-        binary: Also build src/main.rs.
-        dev: Include external dev dependencies (skip benchmark-only dependencies).
-        unit: Compile the library test harness.
-        test_deps: Replacement workspace dependencies for the test library.
-        test_features: Additional Cargo features for the test library only.
-        integration_deps: Extra test libraries used by integration suites.
-        fixtures: Files included at compile time by integration tests.
+        name: Cargo package name.
+        package: Directory containing the manifest.
+        lib: Bazel library target name.
+        options: Library attributes for test-specific variants.
     """
-    package = "crates/" + name
-    edition = crate_edition(package_name = package)
-    external = all_crate_deps(package_name = package, normal = True)
-    macros = all_crate_deps(package_name = package, proc_macro = True)
-    lib = name + "-lib" if binary else name
-    crate_name = name.replace("-", "_")
-    library = dict(
-        srcs = native.glob([package + "/src/**/*.rs"], exclude = [package + "/src/main.rs"]),
-        crate_name = crate_name,
-        crate_root = package + "/src/lib.rs",
-        edition = edition,
-        proc_macro_deps = macros,
-    )
-    rust_library(
-        name = lib,
-        deps = deps + external,
-        **library,
-    )
-    if binary:
-        rust_binary(
-            name = name,
-            srcs = [package + "/src/main.rs"],
-            crate_name = crate_name,
-            edition = edition,
-            deps = [":" + lib] + deps + external,
-            proc_macro_deps = macros,
-        )
+    if name not in _SUITES:
+        return
+    deps = options["deps"]
+    edition = options["edition"]
+    macros = options["proc_macro_deps"]
+    dev = name in ["nxrt-kv", "nxrt-protocol-trace", "nxrt-scheduler", "nxrt-router"]
+    fixtures = native.glob([package + "/tests/fixtures/patterns/*.ortpattern"]) if name == "nxrt-ir" else []
+    integration_deps = [":nxrt-einsum-conformance"] if name in ["nxrt-ir", "nxrt-shape-inference"] else []
 
-    # Cargo unifies features for test dependencies. Build the replay checker
-    # and its consumers separately so production never links the checker.
-    if test_deps != None:
-        deps = test_deps
-    if test_features or test_deps != None:
+    # Only test consumers should link the protocol replay checker.
+    if name in ["nxrt-scheduler", "nxrt-protocol-trace"]:
         lib = name + "-conformance"
-        rust_library(
-            name = lib,
-            testonly = True,
-            crate_features = test_features,
-            deps = deps + external,
-            **library,
-        )
+        variant = dict(options)
+        if name == "nxrt-scheduler":
+            deps = [":nxrt-protocol-trace-conformance" if d == ":nxrt-protocol-trace" else d for d in deps]
+            variant["deps"] = deps
+        else:
+            variant["crate_features"] = options["crate_features"] + ["conformance"]
+        rust_library(name = lib, testonly = True, **variant)
 
     extra = all_crate_deps(package_name = package, normal_dev = True) if dev else []
-    if unit:
+    if name != "nxrt-memory":
         rust_test(
             name = name + "-test",
             size = "small",
@@ -89,6 +71,6 @@ def nxrt_crate(
             crate_root = root,
             compile_data = fixtures,
             edition = edition,
-            deps = [":" + lib] + integration_deps + deps + external + extra,
+            deps = [":" + lib] + integration_deps + deps + extra,
             proc_macro_deps = macros,
         )

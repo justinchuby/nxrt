@@ -1,6 +1,8 @@
 module(name = "nxrt")
 
+bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_rust", version = "0.76.1")
+bazel_dep(name = "rules_shell", version = "0.6.1")
 
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(
@@ -10,6 +12,23 @@ rust.toolchain(
 
 # Cargo owns the dependency versions. Never write back from Bazel.
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+
+# hound ships a license file that collides with :license on macOS.
+crate.render_config(generate_rules_license_metadata = False)
+crate.annotation(
+    build_script_env = {
+        "PYO3_NO_PYTHON": "1",
+        "PYO3_BUILD_EXTENSION_MODULE": "1",
+    },
+    crate = "pyo3-ffi",
+)
+crate.annotation(
+    build_script_env = {
+        "PYO3_NO_PYTHON": "1",
+        "PYO3_BUILD_EXTENSION_MODULE": "1",
+    },
+    crate = "pyo3",
+)
 crate.from_cargo(
     name = "crates",
     cargo_lockfile = "//:Cargo.lock",
@@ -17,3 +36,11 @@ crate.from_cargo(
     skip_cargo_lockfile_overwrite = True,
 )
 use_repo(crate, "crates")
+
+mlx_sdk = use_repo_rule("//scripts/bazel:local.bzl", "mlx_sdk")
+
+mlx_sdk(name = "mlx_sdk")
+
+cmake_tool = use_repo_rule("//scripts/bazel:local.bzl", "cmake_tool")
+
+cmake_tool(name = "cmake_tool")
