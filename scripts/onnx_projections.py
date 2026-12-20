@@ -64,10 +64,82 @@ def _same_shape(gate: ir.Value, up: ir.Value) -> bool:
     return isinstance(widths[0], int) and widths[0] == widths[1]
 
 
+def _standard(value, *kinds):
+    node = value.producer() if value is not None else None
+    if node is not None and not node.domain and not node.overload and node.op_type in kinds:
+        return node
+    return None
+
+
+def _drop_unused(graph, value):
+    # Only prune the generated scalar and shape expressions we disconnected.
+    node = _standard(value, "Constant", "Cast", "CastLike", "Expand", "Shape", "Concat")
+    if node is None or node.graph is not graph or len(node.outputs) != 1 or value.uses() or value.is_graph_output():
+        return
+    inputs = tuple(node.inputs)
+    graph.remove(node, safe=True)
+    for operand in inputs:
+        _drop_unused(graph, operand)
+
+
+def use_optional_state_inputs(graph: ir.Graph) -> None:
+    """Omit generated zero defaults, retaining state port types and external weights."""
+    if graph.opset_imports.get("") != OPSET:
+        raise ValueError(f"State export requires ONNX opset {OPSET}")
+    for node in list(graph):
+        if node.domain or node.overload or node.op_type not in ("CausalConvWithState", "LinearAttention"):
+            continue
+        linear = node.op_type == "LinearAttention"
+        for slot in ((3,) if linear else (2, 3)):
+            if slot >= len(node.inputs):
+                continue
+            value = node.inputs[slot]
+            expand = _standard(value, "Expand")
+            if expand is None:
+                continue
+            scalar = expand.inputs[0]
+            cast = _standard(scalar, "Cast", "CastLike")
+            zero = _standard(cast.inputs[0] if cast is not None else scalar, "Constant")
+            if zero is None or set(zero.attributes) != {"value_float"} or zero.attributes["value_float"].as_float() != 0:
+                continue
+            if linear:
+                # Omitting past_state changes present_state to the query dtype.
+                dtype = ir.DataType.FLOAT
+                if cast is not None:
+                    dtype = (ir.DataType(cast.attributes["to"].as_int()) if cast.op_type == "Cast"
+                             else cast.inputs[1].dtype)
+                if dtype is None or dtype != node.inputs[0].dtype:
+                    continue
+            node.replace_input_with(slot, None)
+            _drop_unused(graph, value)
+        while node.inputs[-1] is None:
+            node.resize_inputs(len(node.inputs) - 1)
+
+
+def _use_swish(graph):
+    # A sigmoid output gate alone is not SiLU. The multiplier must be the
+    # exact same value that went into Sigmoid.
+    for node in list(graph):
+        if node.domain or node.overload or node.op_type != "Mul" or node.attributes:
+            continue
+        for x, gate in (node.inputs, node.inputs[::-1]):
+            sigmoid = _standard(gate, "Sigmoid")
+            if (sigmoid is None or sigmoid.attributes or sigmoid.inputs[0] is not x
+                    or gate.is_graph_output() or len(gate.uses()) != 1):
+                continue
+            node.replace_input_with(0, x)
+            node.resize_inputs(1)
+            node.op_type = "Swish"
+            node.version = OPSET
+            graph.remove(sigmoid, safe=True)
+            break
+
+
 def use_gated_activations(graph: ir.Graph) -> None:
     """Fuse private activation products only when Mul cannot broadcast."""
     if graph.opset_imports.get("") != OPSET:
         raise ValueError(f"Gated activation export requires ONNX opset {OPSET}")
+    _use_swish(graph)
     for node in list(graph):
         if node.domain or node.overload or node.op_type != "Mul" or node.attributes:
             continue

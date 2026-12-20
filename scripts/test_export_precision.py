@@ -11,7 +11,7 @@ import onnx
 import onnx_ir as ir
 
 import export_precision as precision
-from onnx_projections import use_gated_activations, use_linear_gemm
+from onnx_projections import use_gated_activations, use_linear_gemm, use_optional_state_inputs
 
 
 def model_with_weight(dtype):
@@ -22,6 +22,60 @@ def model_with_weight(dtype):
 
 
 class ProjectionTest(unittest.TestCase):
+    def test_decomposed_silu_product_requires_same_gate(self):
+        for same in (False, True):
+            x, up = [ir.val(name, ir.DataType.FLOAT, shape=(2, 3)) for name in ("x", "up")]
+            sig = ir.node("Sigmoid", [x])
+            act = ir.node("Mul", [sig.outputs[0], x if same else up])
+            y = ir.val("y", ir.DataType.FLOAT, shape=(2, 3))
+            product = ir.node("Mul", [up, act.outputs[0]], outputs=[y])
+            graph = ir.Graph([x, up], [y], nodes=[sig, act, product], opset_imports={"": 29}, name="gate")
+            use_gated_activations(graph)
+            if same:
+                self.assertEqual(list(graph), [product])
+                self.assertEqual(product.op_type, "SwiGLU")
+                self.assertEqual(list(product.inputs), [x, up])
+            else:
+                self.assertEqual([n.op_type for n in graph], ["Sigmoid", "Mul", "Mul"])
+            onnx.checker.check_model(ir.to_proto(ir.Model(graph, ir_version=14)), full_check=True)
+
+    def test_zero_state_does_not_change_recurrence_precision(self):
+        for dtype in (ir.DataType.FLOAT, ir.DataType.FLOAT16):
+            q = ir.val("q", dtype, shape=(1, 2, 4))
+            zero = ir.node("Constant", [], {"value_float": 0.0})
+            dims = ir.node("Constant", [], {"value_ints": [1, 1, 4, 4]})
+            state = ir.node("Expand", [zero.outputs[0], dims.outputs[0]])
+            y = ir.val("y", dtype, shape=(1, 2, 4))
+            present = ir.val("present", ir.DataType.FLOAT, shape=(1, 1, 4, 4))
+            attention = ir.node("LinearAttention", [q, q, q, state.outputs[0]],
+                                {"q_num_heads": 1, "kv_num_heads": 1, "update_rule": "linear"}, outputs=[y, present])
+            graph = ir.Graph([q], list(attention.outputs), nodes=[zero, dims, state, attention],
+                             name="state", opset_imports={"": 29})
+            use_optional_state_inputs(graph)
+            self.assertEqual(len(attention.inputs), 3 if dtype == ir.DataType.FLOAT else 4)
+            self.assertEqual(len(graph), 1 if dtype == ir.DataType.FLOAT else 4)
+            onnx.checker.check_model(ir.to_proto(ir.Model(graph, ir_version=14)), full_check=True)
+
+    def test_optional_zero_conv_inputs_preserve_observed_values(self):
+        x = ir.val("x", ir.DataType.FLOAT, shape=(1, 2, 3))
+        w = ir.val("w", ir.DataType.FLOAT, shape=(2, 1, 4))
+        zero = ir.node("Constant", [], {"value_float": 0.0})
+        cast = ir.node("CastLike", [zero.outputs[0], w])
+        channels = ir.node("Constant", [], {"value_ints": [2]})
+        bias = ir.node("Expand", [cast.outputs[0], channels.outputs[0]])
+        shape = ir.node("Shape", [x])
+        past = ir.node("Expand", [cast.outputs[0], shape.outputs[0]])
+        y, state = [ir.val(name, ir.DataType.FLOAT, shape=(1, 2, 3)) for name in ("y", "state")]
+        conv = ir.node("CausalConvWithState", [x, w, bias.outputs[0], past.outputs[0]], outputs=[y, state])
+        graph = ir.Graph([x, w], [y, state, channels.outputs[0]],
+                         nodes=[zero, cast, channels, bias, shape, past, conv], name="conv", opset_imports={"": 29})
+        use_optional_state_inputs(graph)
+        self.assertEqual(list(conv.inputs), [x, w])
+        self.assertEqual(list(graph), [channels, conv])
+        graph.outputs.pop()
+        graph.remove(channels)
+        onnx.checker.check_model(ir.to_proto(ir.Model(graph, ir_version=14)), full_check=True)
+
     def test_glu_preserves_attributes_order_and_observable_activations(self):
         for op, attr, fused in [("Swish", {"alpha": 1.702}, "SwiGLU"),
                                 ("Gelu", {"approximate": "tanh"}, "GeGLU")]:

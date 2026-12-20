@@ -15,6 +15,11 @@ pub struct WindowInputs {
     pub past_key: Value,
 }
 impl SlidingWindowMask {
+    /// ONNX Attention counts preceding keys only. Width includes the current key.
+    pub(crate) fn left_extent(&self) -> i64 {
+        self.width - 1
+    }
+
     pub fn width(&self) -> usize {
         self.width as usize
     }

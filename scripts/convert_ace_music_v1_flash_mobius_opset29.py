@@ -48,11 +48,11 @@ from mobius.models.qwen35 import Qwen35DecoderLayer
 
 if __package__:
     from . import ace_music_generation, export_precision, safetensor_export
-    from .onnx_projections import OPSET, use_gated_activations, use_linear_gemm
+    from .onnx_projections import OPSET, use_gated_activations, use_linear_gemm, use_optional_state_inputs
     from .safetensor_export import map_safetensors
 else:
     import ace_music_generation, export_precision, safetensor_export
-    from onnx_projections import OPSET, use_gated_activations, use_linear_gemm
+    from onnx_projections import OPSET, use_gated_activations, use_linear_gemm, use_optional_state_inputs
     from safetensor_export import map_safetensors
 
 IR_VERSION = 14
@@ -89,6 +89,7 @@ def _normalize_to_standard_opset29(model: ir.Model) -> ir.Model:
 
     graph.opset_imports.clear()
     graph.opset_imports[""] = OPSET
+    use_optional_state_inputs(graph)
     use_linear_gemm(graph)
     use_gated_activations(graph)
     model.ir_version = IR_VERSION
@@ -132,6 +133,10 @@ def _match_weight_operands(graph: ir.Graph) -> None:
             if not output.is_graph_output() and output.dtype in (ir.DataType.BFLOAT16, ir.DataType.FLOAT16):
                 output.type = None
                 output.shape = None
+    # Cache conversions by SSA value and target dtype. A direct low-precision
+    # consumer may also read the original port behind a generated FP32 boundary.
+    casts = {}
+    restores = []
     native = {v for v in graph.initializers.values() if "checkpoint_dtype" in v.meta}
     for node in list(graph):
         if node.op_type == "Transpose" and node.inputs[0] in native:
@@ -175,9 +180,11 @@ def _match_weight_operands(graph: ir.Graph) -> None:
                         f"{value.name} ({value.dtype}) need matching types. "
                         "Use a mixed-type operator or compatible checkpoint."
                     )
-            cast = ir.node("Cast", [value], {"to": int(dtype)})
-            graph.insert_before(node, cast)
-            node.replace_input_with(index, cast.outputs[0])
+            if (value, dtype) not in casts:
+                cast = ir.node("Cast", [value], {"to": int(dtype)})
+                graph.insert_before(node, cast)
+                casts[value, dtype] = cast.outputs[0]
+            node.replace_input_with(index, casts[value, dtype])
         for output in node.outputs:
             if not output.uses() and not output.is_graph_output():
                 continue
@@ -186,7 +193,14 @@ def _match_weight_operands(graph: ir.Graph) -> None:
             output.type = ir.TensorType(dtype)
             restored = ir.val(name, dtype=ir.DataType.FLOAT, shape=output.shape)
             output.replace_all_uses_with(restored, replace_graph_outputs=True)
-            graph.insert_after(node, ir.node("Cast", [output], {"to": int(ir.DataType.FLOAT)}, outputs=[restored]))
+            restore = ir.node("Cast", [output], {"to": int(ir.DataType.FLOAT)}, outputs=[restored])
+            graph.insert_after(node, restore)
+            casts[restored, dtype] = output
+            restores.append(restore)
+    for restore in restores:
+        value = restore.outputs[0]
+        if not value.uses() and not value.is_graph_output():
+            graph.remove(restore, safe=True)
 
 
 def _save_model_external(model: ir.Model, path: Path, *, check: bool = True) -> None:
@@ -706,45 +720,30 @@ def _dit_gdn_with_query(
     return_query: bool = False,
 ) -> tuple[ir.Value, ir.Value | None]:
     """Run mobius Qwen35GatedDeltaNet and optionally return the post-conv unnormalized Q for refiner."""
-    output, _, _ = gdn(op, hidden_states, None, None)
+    output, conv_state, _ = gdn(op, hidden_states, None, None)
     if not return_query:
         return output, None
 
-    # Recover post-conv query [B, T, key_dim] identically to dit_tower.py::_gdn_with_query.
-    batch_dim = op.Shape(hidden_states, start=0, end=1)
-    qkv = gdn.in_proj_qkv(op, hidden_states)
-    q_proj = op.Slice(
-        qkv,
-        op.Constant(value_ints=[0]),
-        op.Constant(value_ints=[gdn.key_dim]),
-        op.Constant(value_ints=[2]),
-    )
-    q_t = op.Transpose(q_proj, perm=[0, 2, 1])  # [B, key_dim, T]
-    conv_w_q = op.Slice(
-        gdn.conv1d.weight,
-        op.Constant(value_ints=[0]),
-        op.Constant(value_ints=[gdn.key_dim]),
-        op.Constant(value_ints=[0]),
-    )
-    zero_state = op.Expand(
-        op.CastLike(op.Constant(value_float=0.0), hidden_states),
-        op.Concat(batch_dim, op.Constant(value_ints=[gdn.key_dim, gdn.conv_kernel_size - 1]), axis=0),
-    )
-    conv_bias = op.Expand(
-        op.CastLike(op.Constant(value_float=0.0), gdn.conv1d.weight),
-        op.Constant(value_ints=[gdn.key_dim]),
-    )
-    q_conv, _ = op.CausalConvWithState(
-        q_t,
-        conv_w_q,
-        conv_bias,
-        zero_state,
-        activation="silu",
-        _domain="com.microsoft",
-        _outputs=2,
-    )
-    q_out = op.Transpose(q_conv, perm=[0, 2, 1])  # [B, T, key_dim]
-    return output, q_out
+    # The recurrent block already projects and convolves all QKV channels.
+    # Follow its returned state to the very same depthwise convolution and
+    # reuse Q before per-head normalization, including on reversed scans.
+    conv = conv_state.producer()
+    if (conv is not None and conv.op_type == "CausalConvWithState"
+            and conv.domain in ("", "com.microsoft") and len(conv.outputs) == 2 and conv.outputs[1] is conv_state):
+        for transpose in conv.outputs[0].consumers():
+            if (transpose.domain or transpose.op_type != "Transpose" or "perm" not in transpose.attributes
+                    or tuple(transpose.attributes["perm"].as_ints()) != (0, 2, 1)):
+                continue
+            for split in transpose.outputs[0].consumers():
+                if (not split.domain and split.op_type == "Split" and len(split.outputs) == 3
+                        and split.inputs[0] is transpose.outputs[0] and "axis" in split.attributes
+                        and split.attributes["axis"].as_int() in (-1, 2) and len(split.inputs) == 2):
+                    sizes = split.inputs[1].producer()
+                    if (sizes is not None and sizes.op_type == "Constant" and "value_ints" in sizes.attributes
+                            and tuple(sizes.attributes["value_ints"].as_ints()) == (gdn.key_dim, gdn.key_dim, gdn.value_dim)):
+                        return output, split.outputs[0]
+    raise ValueError("Expected the GDN state from a CausalConvWithState followed by a QKV "
+                     "transpose and split. Check the Mobius GDN layout before exporting the refiner.")
 
 
 def export_dit_step(dit_tensors: dict[str, torch.Tensor], dit_cfg: dict, out_dir: Path, *, max_pos: int = 2048) -> Path:

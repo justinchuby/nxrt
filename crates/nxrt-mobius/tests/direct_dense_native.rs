@@ -370,8 +370,15 @@ fn assert_fixture(
             .filter_map(|(id, node)| (node.op_type == "Attention").then_some(id))
             .collect::<Vec<_>>();
         for id in attention_nodes {
-            assert!(wrong_graph.node(id).inputs()[3].is_some());
-            wrong_graph.replace_input(id, 3, None);
+            assert!(wrong_graph.node(id).inputs()[3].is_none());
+            let left = wrong_graph
+                .node_mut(id)
+                .attributes_mut()
+                .remove("left_window_size");
+            assert_eq!(
+                left.and_then(|v| v.as_int()),
+                fixture.attention_window.map(|n| n as i64 - 1)
+            );
         }
         let mut wrong = InferenceSession::builder()
             .model_graph_with_keyed_weights(

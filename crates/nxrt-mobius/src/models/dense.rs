@@ -2021,10 +2021,7 @@ pub(crate) struct CausalAttentionOptions<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum CausalAttentionMask<'a> {
     AppendOrder {
-        window: Option<&'a SlidingWindowMask>,
-    },
-    AppendOrderMasked {
-        mask: &'a Value,
+        mask: Option<&'a Value>,
         window: Option<&'a SlidingWindowMask>,
     },
     PositionOrder {
@@ -2088,26 +2085,9 @@ pub(crate) fn causal_attention(
         scale => (query, scale),
     };
     let (window, left_window_size, is_causal) = match mask {
-        CausalAttentionMask::AppendOrder { window } => (
-            window
-                .map(|mask| {
-                    mask.forward(
-                        op,
-                        WindowInputs {
-                            query: query.clone(),
-                            past_key: past_key.clone(),
-                        },
-                    )
-                })
-                .transpose()?,
-            None,
-            1,
-        ),
-        CausalAttentionMask::AppendOrderMasked { mask, window } => (
-            Some(mask.clone()),
-            window.map(|w| (w.width() - 1) as i64),
-            1,
-        ),
+        CausalAttentionMask::AppendOrder { mask, window } => {
+            (mask.cloned(), window.map(SlidingWindowMask::left_extent), 1)
+        }
         CausalAttentionMask::PositionOrder {
             window,
             mask,
@@ -2121,20 +2101,13 @@ pub(crate) fn causal_attention(
                     key_positions: history.clone(),
                 },
             )?;
-            let position = match window {
-                Some(window) => {
-                    let keep = window.forward(
-                        op,
-                        WindowInputs {
-                            query: query.clone(),
-                            past_key: past_key.clone(),
-                        },
-                    )?;
-                    position.intersect(op, keep)?
-                }
-                None => position,
-            };
-            (Some(position.into_value()), None, 0)
+            // Position order alone need not follow append order. The optional
+            // local window also imposed append causality on the original mask.
+            (
+                Some(position.into_value()),
+                window.map(SlidingWindowMask::left_extent),
+                i64::from(window.is_some()),
+            )
         }
         CausalAttentionMask::PrefixWindow {
             mask,
@@ -2672,15 +2645,9 @@ impl CausalBlock {
                         sinks: self.sinks.as_ref(),
                         mask: match &self.mask {
                             ResolvedCausalMask::AppendOrder { window } => {
-                                if let Some(mask) = input.attention_mask.as_ref() {
-                                    CausalAttentionMask::AppendOrderMasked {
-                                        mask,
-                                        window: window.as_ref(),
-                                    }
-                                } else {
-                                    CausalAttentionMask::AppendOrder {
-                                        window: window.as_ref(),
-                                    }
+                                CausalAttentionMask::AppendOrder {
+                                    mask: input.attention_mask.as_ref(),
+                                    window: window.as_ref(),
                                 }
                             }
                             ResolvedCausalMask::PositionOrder { window, mask } => {

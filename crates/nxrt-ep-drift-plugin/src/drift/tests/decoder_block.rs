@@ -930,16 +930,18 @@ fn metal_v5_decoder_cache_feeds_next_whole_graph_dispatch() -> anyhow::Result<()
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_onnx_attention() -> anyhow::Result<()> {
-    check_whole_graph_onnx_attention(3)?;
-    check_whole_graph_onnx_attention(0)
+    check_whole_graph_onnx_attention(3, None)?;
+    check_whole_graph_onnx_attention(0, None)?;
+    check_whole_graph_onnx_attention(3, Some(1))?;
+    check_whole_graph_onnx_attention(0, Some(0))
 }
 
-fn check_whole_graph_onnx_attention(past: i32) -> anyhow::Result<()> {
+fn check_whole_graph_onnx_attention(past: i32, left: Option<usize>) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, Node, NodeId};
 
     let device = metal_device()?;
     let mut graph = ir();
-    graph.set_opset_import(String::new(), 24);
+    graph.set_opset_import(String::new(), if left.is_some() { 29 } else { 24 });
     let (batch, heads, kv_heads, queries, depth, vd) = (2, 4, 2, 2, 8, 4);
     let total = past + queries;
     let shapes: [Shape; 10] = [
@@ -959,8 +961,10 @@ fn check_whole_graph_onnx_attention(past: i32) -> anyhow::Result<()> {
         .enumerate()
         .map(|(i, &shape)| value(&mut graph, i, shape))
         .collect::<Vec<_>>();
-    for &id in &ids[..6] {
-        graph.add_input(id);
+    let masked = left != Some(1);
+    let slots: Vec<_> = (0..6).filter(|&i| masked || i != 3).collect();
+    for &i in &slots {
+        graph.add_input(ids[i]);
     }
     for slot in [9, 7, 8] {
         graph.add_output(ids[slot]);
@@ -968,11 +972,19 @@ fn check_whole_graph_onnx_attention(past: i32) -> anyhow::Result<()> {
     let mut node = Node::new(
         NodeId(0),
         "Attention",
-        ids[..6].iter().copied().map(Some).collect(),
+        ids[..6]
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (masked || i != 3).then_some(id))
+            .collect(),
         ids[6..9].to_vec(),
     );
     node.attributes
         .insert("is_causal".into(), Attribute::Int(1));
+    if let Some(left) = left {
+        node.attributes
+            .insert("left_window_size".into(), Attribute::Int(left as i64));
+    }
     graph.insert_node(node);
     graph.insert_node(Node::new(
         NodeId(1),
@@ -992,16 +1004,16 @@ fn check_whole_graph_onnx_attention(past: i32) -> anyhow::Result<()> {
         })
         .collect();
     values[3].fill(0.);
-    values[3][1] = -0.75;
-    values[3][total as usize..].fill(f32::NEG_INFINITY);
+    if masked {
+        values[3][1] = -0.75;
+    }
+    if left.is_none() {
+        values[3][total as usize..].fill(f32::NEG_INFINITY);
+    }
     let executable = crate::drift::graph::compile(&device, &graph)?;
     eprintln!("decoder-block-probe mode=onnx-grouped-attention sample=1");
-    let inputs = if past == 0 {
-        &[0, 1, 2, 3][..]
-    } else {
-        &[0, 1, 2, 3, 4, 5][..]
-    };
-    host_run(&executable, &mut values, inputs, &[9, 7, 8])?;
+    let inputs: Vec<_> = slots.into_iter().filter(|&i| past != 0 || i < 4).collect();
+    host_run(&executable, &mut values, &inputs, &[9, 7, 8])?;
 
     let (batch, heads, kv_heads, queries, past, depth, vd, total) = (
         batch as usize,
@@ -1036,7 +1048,7 @@ fn check_whole_graph_onnx_attention(past: i32) -> anyhow::Result<()> {
                     [(query_head * queries + q) * depth..(query_head * queries + q + 1) * depth];
                 let logits: Vec<_> = (0..total)
                     .map(|k| {
-                        if k > past + q {
+                        if k > past + q || left.is_some_and(|l| k + l < past + q) {
                             return f32::NEG_INFINITY;
                         }
                         let key = &values[7]

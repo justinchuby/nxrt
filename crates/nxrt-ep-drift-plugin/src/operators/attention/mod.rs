@@ -23,6 +23,7 @@ pub(super) struct AttentionSpec {
     q_heads: Option<usize>,
     kv_heads: Option<usize>,
     causal: bool,
+    window: i32,
     scale: Option<f32>,
     softcap: f32,
     mask_present: bool,
@@ -65,6 +66,8 @@ impl AttentionSpec {
         let mut q_heads = None;
         let mut kv_heads = None;
         let mut causal = false;
+        let mut left = -1;
+        let mut right = -1;
         let mut scale = None;
         let mut softcap = 0.0f32;
         for (name, value) in &node.attributes {
@@ -74,6 +77,8 @@ impl AttentionSpec {
                 "is_causal" if matches!(value.as_int(), Some(0 | 1)) => {
                     causal = value.as_int()? == 1
                 }
+                "left_window_size" if opset >= 25 => left = value.as_int()?,
+                "right_window_size" if opset >= 25 => right = value.as_int()?,
                 "scale" => scale = Some(value.as_float()?),
                 "softcap" => softcap = value.as_float()?,
                 "softmax_precision" if matches!(value.as_int(), Some(0 | 1)) => {}
@@ -87,7 +92,18 @@ impl AttentionSpec {
         {
             return None;
         }
+        // Causal attention already excludes all future keys. The score
+        // shader counts the current key in its window, ONNX does not.
+        if left < -1 || right < -1 || (!causal && right >= 0) {
+            return None;
+        }
+        let window = if left < 0 {
+            -1
+        } else {
+            i32::try_from(left).ok()?.checked_add(1)?
+        };
         Some(Self {
+            window,
             q_heads,
             kv_heads,
             causal,
@@ -583,6 +599,7 @@ impl AttentionSpec {
         require_materialized_scores: bool,
     ) -> Option<Attention<'a>> {
         let Self {
+            window,
             q_heads,
             kv_heads,
             causal,
@@ -634,6 +651,11 @@ impl AttentionSpec {
             0
         };
         if external_cache && inputs.get(6)?.as_slice() != [batch] {
+            return None;
+        }
+        // For an append the absolute query origin is past. Cross-attention
+        // with unequal lengths needs a different alignment policy.
+        if window > 0 && !external_cache && qseq != kseq {
             return None;
         }
         let total = kseq.checked_add(past)?;
@@ -729,7 +751,7 @@ impl AttentionSpec {
                 softcap.to_bits() as i32,
                 i32::from(mask_present && inputs[3].is_empty()),
                 0,
-                -1,
+                window,
                 0,
                 0,
             ],
@@ -993,4 +1015,30 @@ MAIN_FUNCTION($0) {
         )
     }?;
     Ok(values.remove(0))
+}
+
+#[test]
+fn standard_window_uses_inclusive_shader_width() {
+    use nxrt_ir::{Attribute, NodeId, ValueId};
+    let mut n = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(ValueId(0)); 3],
+        vec![ValueId(1)],
+    );
+    n.attributes.insert("is_causal".into(), Attribute::Int(1));
+    for (left, width) in [
+        (-2, None),
+        (-1, Some(-1)),
+        (0, Some(1)),
+        (5, Some(6)),
+        (i64::MAX, None),
+    ] {
+        n.attributes
+            .insert("left_window_size".into(), Attribute::Int(left));
+        assert!(AttentionSpec::parse(&n, 24).is_none());
+        for opset in [25, 29] {
+            assert_eq!(AttentionSpec::parse(&n, opset).map(|s| s.window), width);
+        }
+    }
 }
