@@ -924,6 +924,7 @@ impl Engine {
             }
         };
 
+        self.connector.reset_stats();
         if let Some((_, planned)) = windowed {
             // Both the scheduler slot and the original owner's undo are held.
             // The projector uses its own session and cannot mutate the decoder.
@@ -1267,6 +1268,9 @@ impl Engine {
                 Ok((result, ()))
             },
             |engine, _| {
+                if invocation_owner.is_none() && !cache.is_media() {
+                    engine.publish_connector(retained);
+                }
                 if matches!(cache, NativePipelineCache::StatelessMediaHost) {
                     engine.reset_session(retained).context(
                         "stateless image generation committed but its non-reusable Native state could not be retired; reload the worker",
@@ -1428,7 +1432,7 @@ impl Engine {
         &mut self,
         request: PrefillRequest,
         control: Option<crate::pipeline::GenerationControl>,
-        mut admitted: Option<&mut dyn FnMut()>,
+        admitted: Option<&mut dyn FnMut()>,
     ) -> anyhow::Result<PrefillResult> {
         self.require_nonresident_decoder("standalone prefill")?;
         let _phase =
@@ -1526,130 +1530,7 @@ impl Engine {
         if let Some(control) = &control {
             control.check(crate::pipeline::GenerationBoundary::BeforeWorkflowNode)?;
         }
-        if self.decode_backend == EngineDecodeBackend::Native {
-            return self.prefill_native(&tokens, request.cold_start, control.as_ref(), admitted);
-        }
-        let session = self.create_session()?;
-        let result = (|| -> anyhow::Result<PrefillResult> {
-            self.admit_generate_request_with_scheduler(session, tokens.len(), 0, Priority::Normal)?;
-            let result = (|| -> anyhow::Result<PrefillResult> {
-                let mut state = self
-                    .sessions
-                    .remove(&session)
-                    .context("prefill session disappeared before admission")?;
-                (|| -> anyhow::Result<PrefillResult> {
-                    let turn = DecoderTurnParticipant::admit(
-                        self.workflow.next_turn_transaction_id(),
-                        &mut state,
-                        self.last_speculative_stats,
-                        self.connector.stats().clone(),
-                    )?;
-                    let result = (|| -> anyhow::Result<PrefillResult> {
-                        if let Some(callback) = admitted.as_mut() {
-                            callback();
-                        }
-                        let prefix_cache_hit_len = if request.cold_start {
-                            if self.connector.is_active() {
-                                self.connector.reset_stats();
-                            }
-                            state.tokens.extend_from_slice(&tokens);
-                            0
-                        } else {
-                            self.prepare_session_prefix(session, &mut state, &tokens)?
-                        };
-                        if let Some(control) = &control {
-                            control.report_prompt_progress(crate::pipeline::PromptProgress {
-                                total: tokens.len(),
-                                cache: prefix_cache_hit_len,
-                                processed: prefix_cache_hit_len,
-                                elapsed: std::time::Duration::ZERO,
-                            })?;
-                        }
-                        crate::execution_metrics::cached(crate::execution_metrics::ExecutedTokens(
-                            prefix_cache_hit_len,
-                        ));
-                        let started = std::time::Instant::now();
-                        // This also runs a no-KV decoder: ensure_session_kv_current
-                        // alone would skip its entire forward pass.
-                        let _ = next_session_token_logits(
-                            self.session.as_deref().context(MISSING_ORT_SESSION)?,
-                            self.kv_model.as_ref(),
-                            &mut self.kv_cache,
-                            session,
-                            &mut state,
-                        )?;
-                        self.ensure_session_kv_current(session, &mut state)?;
-                        let elapsed = started.elapsed();
-                        if let Some(control) = &control {
-                            control
-                                .check(crate::pipeline::GenerationBoundary::AfterDecoderForward)?;
-                            control.report_prompt_progress(crate::pipeline::PromptProgress {
-                                total: tokens.len(),
-                                cache: prefix_cache_hit_len,
-                                processed: tokens.len(),
-                                elapsed,
-                            })?;
-                            control.require_commit()?;
-                        }
-                        Ok(PrefillResult {
-                            timings: crate::GenerationTimings {
-                                speculative: None,
-                                prompt_tokens: tokens.len() - prefix_cache_hit_len,
-                                cached_prompt_tokens: prefix_cache_hit_len,
-                                generated_tokens: 0,
-                                prompt_elapsed: elapsed,
-                                generation_elapsed: std::time::Duration::ZERO,
-                            },
-                            prompt_tokens: tokens.len(),
-                            prefix_cache_hit_len,
-                            retained_cache_tokens: 0,
-                        })
-                    })();
-                    let mut ctx = (&mut *self, Some(state));
-                    super::turn_lifecycle::resolve_turn_without_publication(
-                        "prompt-only decoder",
-                        &mut ctx,
-                        turn,
-                        control.as_ref(),
-                        result,
-                        |(engine, _), turn, result| {
-                            turn.commit(engine)?;
-                            Ok(result)
-                        },
-                        |(engine, state), result| {
-                            let state = state.as_ref().expect("admitted prefill session state");
-                            if let Err(error) =
-                                engine.insert_cached_prefixes(session, state, tokens.len())
-                            {
-                                tracing::debug!(
-                                    %error,
-                                    "prefill committed but optional prefix publication failed"
-                                );
-                            }
-                            result.retained_cache_tokens =
-                                retained_prefix_cache_tokens(&mut engine.prefix_cache, &tokens);
-                            Ok(())
-                        },
-                        |(engine, state), turn, reason| {
-                            let state = state.as_mut().expect("admitted prefill session state");
-                            turn.abort(engine, session, state, reason).map(|_| ())
-                        },
-                        |(engine, state)| {
-                            if let Some(state) = state.take() {
-                                engine.sessions.insert(session, state);
-                            }
-                        },
-                    )
-                })()
-            })();
-            self.scheduler.complete(session);
-            result
-        })();
-        let closed = self.close_session(session);
-        match (result, closed) {
-            (Ok(result), Ok(())) => Ok(result),
-            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
-        }
+        self.prefill_native(&tokens, request.cold_start, control.as_ref(), admitted)
     }
 
     fn prefill_native(
@@ -1685,6 +1566,7 @@ impl Engine {
                 if let Some(callback) = admitted.as_mut() {
                     callback();
                 }
+                self.connector.reset_stats();
                 let prefix_reusable = self.prefix_reuse_permitted();
                 let prefix = self
                     .native_sessions
@@ -1713,6 +1595,21 @@ impl Engine {
                     native.reset()?;
                     native.bind_logical_state(identity)?;
                     self.native_active_session = Some(session);
+                    if prefix_reusable
+                        && !cold_start
+                        && self.connector.is_active()
+                        && let Some(model) = self.kv_model.as_ref()
+                        && native.connector_available()
+                    {
+                        let fetch = self.connector.fetch_extension(
+                            session,
+                            tokens,
+                            0,
+                            tokens.len(),
+                            nxrt_kv::Device::Cpu,
+                        );
+                        reused = native.restore_connector(model, fetch)?;
+                    }
                 } else if reused < native.current_len() {
                     native.rewind(reused)?;
                 }
@@ -1801,6 +1698,7 @@ impl Engine {
                     Ok(result)
                 },
                 |engine, _| {
+                    engine.publish_connector(session);
                     engine.evict_native_sessions(session);
                     Ok(())
                 },

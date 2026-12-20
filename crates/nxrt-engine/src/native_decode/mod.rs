@@ -87,6 +87,7 @@ mod state_bindings;
 pub(crate) use state_bindings::{
     FixedKvAccess, FixedStageSeed, fixed_kv_access, fixed_multi_slot_partition, fixed_stage_seeds,
 };
+mod connector;
 mod tiered_prefix;
 mod verify_traces;
 use hidden::NativeConditioningOutputs;
