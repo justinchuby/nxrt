@@ -209,13 +209,15 @@ impl CudaOwnerSwapUndo {
 pub(crate) enum NativeSessionTarget {
     /// An implementation cache for a stateless request, not a named conversation.
     CachedRequest(SessionId),
+    /// An execution identity with no entry in the logical session store.
+    DisposableResident(SessionId),
     Conversation(SessionId),
 }
 
 impl NativeSessionTarget {
     pub(crate) fn id(&self) -> SessionId {
         match self {
-            Self::CachedRequest(id) | Self::Conversation(id) => *id,
+            Self::CachedRequest(id) | Self::DisposableResident(id) | Self::Conversation(id) => *id,
         }
     }
 }
@@ -254,7 +256,8 @@ pub(crate) enum NativeTurnBaseline {
     Empty,
     Resident {
         candidate: crate::native_decode::resident::ResidentCandidate,
-        length: usize,
+        /// Only named turns advance the decoder's shared cursor.
+        rollback_position: Option<usize>,
     },
     ExactCpu(crate::native_decode::sequence_state::SequenceState),
     CudaPrefix {
@@ -278,7 +281,9 @@ impl NativeTurnBaseline {
     fn len(&self) -> Option<usize> {
         match self {
             Self::Empty => None,
-            Self::Resident { length, .. } => Some(*length),
+            Self::Resident {
+                rollback_position, ..
+            } => *rollback_position,
             Self::ExactCpu(boundary) => Some(boundary.position()),
             Self::PreservedPrefix { length, .. } | Self::CudaPrefix { length, .. } => Some(*length),
             Self::Complete { snapshot, .. } => Some(snapshot.len()),
@@ -381,20 +386,38 @@ impl NativeDecoderTurnParticipant {
             .as_ref()
             .filter(|native| native.has_resident_plan())
         {
-            let length = native.current_len();
-            let owner = engine.native_active_session;
             anyhow::ensure!(
-                matches!(target, NativeSessionTarget::Conversation(_))
-                    && matches!(preparation, NativeTurnPreparation::ResolvePromptPrefix)
-                    && engine.native_proposer.is_none()
-                    && (owner == Some(session_id) || (owner.is_none() && length == 0)),
+                matches!(preparation, NativeTurnPreparation::ResolvePromptPrefix)
+                    && engine.native_proposer.is_none(),
                 "trusted Device decoder only supports one named, append-only conversation without speculation; reload the model to change physical owners"
             );
-            let tokens = engine.native_sessions[&session_id].tokens.as_slice();
-            anyhow::ensure!(
-                length < prompt.len() && tokens.get(..length) == prompt.get(..length),
-                "trusted Device decoder cannot rewind or replace resident state at position {length}; append to the committed prefix"
-            );
+            let (candidate, rollback_position) = if matches!(
+                target,
+                NativeSessionTarget::DisposableResident(_)
+            ) {
+                anyhow::ensure!(
+                    native.supports_disposable_resident_turn(),
+                    "buffered stateless generation requires fixed resident state geometry; use a buffered named session for growing Device state"
+                );
+                (
+                    crate::native_decode::resident::ResidentCandidate::disposable(),
+                    None,
+                )
+            } else {
+                let length = native.current_len();
+                let owner = engine.native_active_session;
+                anyhow::ensure!(
+                    matches!(target, NativeSessionTarget::Conversation(_))
+                        && (owner == Some(session_id) || (owner.is_none() && length == 0)),
+                    "trusted Device decoder only supports one named, append-only conversation without speculation; reload the model to change physical owners"
+                );
+                let tokens = engine.native_sessions[&session_id].tokens.as_slice();
+                anyhow::ensure!(
+                    length < prompt.len() && tokens.get(..length) == prompt.get(..length),
+                    "trusted Device decoder cannot rewind or replace resident state at position {length}; append to the committed prefix"
+                );
+                (engine.resident_decoder_state.begin(length), Some(length))
+            };
             return Ok(Self {
                 #[cfg(feature = "native-cuda")]
                 cuda_owner_swap: None,
@@ -409,8 +432,8 @@ impl NativeDecoderTurnParticipant {
                 session_id,
                 identity,
                 baseline: NativeTurnBaseline::Resident {
-                    candidate: engine.resident_decoder_state.begin(),
-                    length,
+                    candidate,
+                    rollback_position,
                 },
                 node_undo: None,
                 proposer_undo: None,
@@ -418,6 +441,10 @@ impl NativeDecoderTurnParticipant {
                 connector_stats: engine.connector.stats().clone(),
             });
         }
+        anyhow::ensure!(
+            !matches!(target, NativeSessionTarget::DisposableResident(_)),
+            "disposable Device turn requires an admitted resident decoder; reload the requested model"
+        );
         #[cfg(feature = "native-cuda")]
         {
             anyhow::ensure!(
@@ -661,12 +688,17 @@ impl NativeDecoderTurnParticipant {
         self.output_authority.turn.set(NativeOutputPhase::Aborted);
         engine.last_speculative_stats = self.speculative_stats;
         engine.connector.restore_stats(self.connector_stats);
-        if let NativeTurnBaseline::Resident { length, .. } = &self.baseline {
-            let decoder = engine
-                .native_session
-                .as_mut()
-                .context("trusted Device decoder disappeared during abort; reload the model")?;
-            decoder.current_len = *length;
+        if let NativeTurnBaseline::Resident {
+            rollback_position, ..
+        } = &self.baseline
+        {
+            if let Some(position) = rollback_position {
+                let decoder = engine
+                    .native_session
+                    .as_mut()
+                    .context("trusted Device decoder disappeared during abort; reload the model")?;
+                decoder.current_len = *position;
+            }
             return Ok(self.turn.abort(reason)?);
         }
         #[cfg(feature = "native-cuda")]

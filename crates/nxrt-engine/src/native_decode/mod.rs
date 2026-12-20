@@ -4188,13 +4188,14 @@ impl NativeDecodeSession {
         if prompt_tokens.is_empty() {
             bail!("native generation requires at least one prompt token");
         }
-        let resume_from = if resident.is_some() {
+        let resume_from = if let Some(candidate) = resident.as_deref() {
+            let position = candidate.position();
             anyhow::ensure!(
-                prefix.tokens() == self.current_len && self.current_len < prompt_tokens.len(),
+                prefix.tokens() == position && position < prompt_tokens.len(),
                 "trusted Device decoder requires a nonempty append at position {}; extend the committed prefix",
-                self.current_len
+                position
             );
-            self.current_len
+            position
         } else if let PreparedPrompt::Exact { tokens } = prefix {
             anyhow::ensure!(
                 tokens == self.current_len && tokens < prompt_tokens.len(),

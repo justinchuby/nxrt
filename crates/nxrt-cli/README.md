@@ -74,9 +74,9 @@ be proven). It is always enabled.
 ## Device selection
 
 Explicit `--device cuda` or `--device cuda:1` requires a `native-cuda` build
-and a separately built CUDA plugin. It never falls back. Bare GGUF, ordinary
-stateless decoder generation, capture, weight lending, and streaming on
-plugin-backed decoders are not supported by this explicit route yet. Leave
+and a separately built CUDA plugin. It never falls back. Buffered Engine
+generation supports compatible authored decoders. Bare GGUF, capture, weight
+lending, and resumable streaming with this plugin are not supported yet. Leave
 device selection automatic for the existing built-in CUDA route, or use
 `--device cpu` for CPU execution.
 

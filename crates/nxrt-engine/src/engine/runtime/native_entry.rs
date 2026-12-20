@@ -600,6 +600,7 @@ impl Engine {
     ) -> anyhow::Result<GenerateResult> {
         self.workflow.discard_committed_output_publications();
         let session_id = target.id();
+        let disposable = matches!(target, NativeSessionTarget::DisposableResident(_));
         request.options.validate()?;
         let mut options = request.options;
         if custom_sampler.is_some() {
@@ -626,7 +627,9 @@ impl Engine {
                 supplied,
                 options.session_prompt_mode,
             )?,
-            NativeSessionTarget::CachedRequest(_) => supplied,
+            NativeSessionTarget::CachedRequest(_) | NativeSessionTarget::DisposableResident(_) => {
+                supplied
+            }
         };
         if prompt_tokens.is_empty() {
             anyhow::bail!("prompt must contain at least one token");
@@ -662,7 +665,7 @@ impl Engine {
             !resident_dispatch
                 || (speculation.is_none()
                     && options.semantic_prefix_len.is_none()
-                    && !options.cold_start),
+                    && (disposable || !options.cold_start)),
             "trusted Device decoder does not support speculation, cold starts or semantic prefix snapshots; remove those request options"
         );
         let block_runtime = speculation
@@ -673,10 +676,22 @@ impl Engine {
                 )
             })
             .transpose()?;
-        if !self.native_sessions.contains_key(&session_id) {
-            anyhow::bail!("session {session_id} not found");
-        }
-        let identity = self.ensure_native_session_dispatchable(session_id)?;
+        let identity = if disposable {
+            anyhow::ensure!(
+                self.native_session
+                    .as_ref()
+                    .is_some_and(|native| native.supports_disposable_resident_turn()),
+                "buffered stateless generation requires fixed resident state geometry; use a buffered named session for growing Device state"
+            );
+            anyhow::ensure!(
+                matches!(options.speculative_mode, None | Some(SpeculativeMode::None))
+                    && options.num_speculative_tokens.is_none(),
+                "buffered stateless Device generation does not support speculative requests; remove the speculation mode and width"
+            );
+            self.native_turn_identity(session_id)?
+        } else {
+            self.ensure_native_session_dispatchable(session_id)?
+        };
         // Proposer admission is read-only with respect to committed session/KV state.
         // Complete it before admitting any participant that can reset that state.
         let prepared_speculation = match speculation.as_ref().map(|plan| (plan.kind, plan.width)) {
@@ -743,7 +758,9 @@ impl Engine {
                 .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?
                 .validate_mode(explicit_mode, trunk_supports_mtp, trunk_supports_dflash2)?;
         }
-        let next_version = self.next_native_commit_version(session_id)?;
+        let next_version = (!disposable)
+            .then(|| self.next_native_commit_version(session_id))
+            .transpose()?;
         let budget_cap =
             self.admit_native_generation(session_id, prompt_tokens.len(), &mut options, priority)?;
         let mut staged_output =
@@ -757,8 +774,9 @@ impl Engine {
                     | NativeSpeculationKind::GgufEagle3
             )
         );
-        let admit_needs_reset = options.cold_start
-            || (force_fresh_prefill && matches!(target, NativeSessionTarget::Conversation(_)));
+        let admit_needs_reset = !disposable
+            && (options.cold_start
+                || (force_fresh_prefill && matches!(target, NativeSessionTarget::Conversation(_))));
         let admitted_turn = if admit_needs_reset {
             NativeDecoderTurnParticipant::admit_reset(self, target, &prompt_tokens)
         } else {
@@ -772,7 +790,9 @@ impl Engine {
             }
         };
 
-        self.last_speculative_stats = SpeculativeStats::default();
+        if !disposable {
+            self.last_speculative_stats = SpeculativeStats::default();
+        }
         let workspace = if resident_dispatch {
             Ok(())
         } else {
@@ -802,7 +822,9 @@ impl Engine {
 
         let mut pending_semantic_snapshot = None;
         let result = (|| -> anyhow::Result<NativeBufferedExecution> {
-            self.connector.reset_stats();
+            if !disposable {
+                self.connector.reset_stats();
+            }
             let mut prepared = if force_fresh_prefill {
                 self.prepare_native_semantic_owner(target, identity)?;
                 let native = self
@@ -817,9 +839,11 @@ impl Engine {
                     prefix: crate::decode_loop::PreparedPrompt::Reused { tokens: 0 },
                     semantic_snapshot: None,
                 }
-            } else if let NativeTurnBaseline::Resident { length, .. } = &turn.baseline {
+            } else if let NativeTurnBaseline::Resident { candidate, .. } = &turn.baseline {
                 NativePreparedSessionPrompt {
-                    prefix: crate::decode_loop::PreparedPrompt::Exact { tokens: *length },
+                    prefix: crate::decode_loop::PreparedPrompt::Exact {
+                        tokens: candidate.position(),
+                    },
                     semantic_snapshot: None,
                 }
             } else {
@@ -990,11 +1014,15 @@ impl Engine {
             if let Some(control) = control {
                 control.require_commit()?;
             }
-            let history = self.admit_native_token_history(
-                chain.allocation_scope().clone(),
-                &prompt_tokens,
-                &result.token_ids,
-            )?;
+            let history = if disposable {
+                crate::TokenIds::default()
+            } else {
+                self.admit_native_token_history(
+                    chain.allocation_scope().clone(),
+                    &prompt_tokens,
+                    &result.token_ids,
+                )?
+            };
             result.prepare_history(history)
         });
         super::turn_lifecycle::resolve_turn(
@@ -1005,6 +1033,10 @@ impl Engine {
             result,
             |engine, turn, prepared| {
                 let committed = turn.commit()?;
+                if disposable {
+                    let (result, _, _) = prepared.complete(committed)?;
+                    return Ok((result, ()));
+                }
                 if resident_dispatch {
                     engine.native_active_session = Some(session_id);
                 }
@@ -1012,7 +1044,8 @@ impl Engine {
                     .native_sessions
                     .get_mut(&session_id)
                     .expect("exclusive Native commit retains its logical owner")
-                    .commit_version = next_version;
+                    .commit_version =
+                    next_version.expect("non-disposable turn admitted its version");
                 let (result, history, map) = prepared.complete(committed)?;
                 // Staging validation and cancellation must finish before any
                 // durable history or retention policy changes. The exclusive
@@ -1035,6 +1068,10 @@ impl Engine {
                 Ok((result, ()))
             },
             |engine, result| {
+                if disposable {
+                    result.retained_cache_tokens = 0;
+                    return Ok(());
+                }
                 engine.publish_connector(session_id);
                 engine.evict_native_sessions(session_id);
                 result.retained_cache_tokens = engine

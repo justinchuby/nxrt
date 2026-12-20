@@ -2365,7 +2365,6 @@ impl Engine {
         admission_callback: Option<&mut dyn FnMut()>,
         token_callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
-        self.require_nonresident_decoder("stateless generation")?;
         let _decoded_text_control = crate::decoded_text_control::bind(control.as_ref());
         self.require_workflow_execution_admitted()?;
         if let Some(generate) = self.external_kv_request.clone() {
@@ -2397,6 +2396,29 @@ impl Engine {
             request.generation_control = control;
             return self.generate_with_pipeline_callbacks(
                 request,
+                admission_callback,
+                token_callback,
+            );
+        }
+        if self
+            .native_session
+            .as_ref()
+            .is_some_and(|native| native.has_resident_plan())
+        {
+            anyhow::ensure!(
+                self.native_session
+                    .as_ref()
+                    .is_some_and(|native| native.supports_disposable_resident_turn()),
+                "trusted Device decoder does not support stateless generation; use explicitly selected Native CUDA with fixed resident state or a buffered named session"
+            );
+            let id = self.next_native_session_id();
+            return self.generate_native_in_session_with_callbacks(
+                NativeSessionTarget::DisposableResident(id),
+                Priority::Normal,
+                request,
+                None,
+                tool_call_policy,
+                control.as_ref(),
                 admission_callback,
                 token_callback,
             );
