@@ -103,6 +103,10 @@ fn mtp_kernel_lifetime_omission_preserves_each_original_state_contract() {
             .proposal_execution,
     )
     .expect("serialize default MTP proposal metadata");
+    assert_eq!(serialized["kind"], "recurrent_head");
+    let mut retired = serialized.clone();
+    retired["kind"] = serde_json::json!("mtp");
+    assert!(serde_json::from_value::<SpeculativeProposalExecution>(retired).is_err());
     assert!(serialized.get("kernel_state_lifetime").is_none());
     let mut explicit = serialized;
     explicit["kernel_state_lifetime"] = serde_json::json!("session_retained");

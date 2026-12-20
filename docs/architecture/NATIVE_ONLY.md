@@ -86,9 +86,8 @@ of the merged result, including the reference and ABI jobs.
 Mobius recognizes MTP and EAGLE-3 head signatures, resolves port names and
 cache axes, and maps model-specific proposals to structural contracts.
 `nxrt-metadata` describes a recurrent head, conditioning, state lifetime and
-cache recurrence. The serialized `kind: mtp` discriminator is unchanged so
-existing packages retain their meaning. The engine owns orchestration,
-rollback and device lifetimes. Mobius never constructs an execution session.
+cache recurrence. Regenerate older proposal packages with Mobius.
+The engine owns orchestration, rollback and device lifetimes. Mobius never constructs an execution session.
 
 | Former Rust import | Owner |
 | --- | --- |
@@ -125,9 +124,9 @@ The metadata layer validates declared geometry, axes, state, ownership and
 versioned semantics. It cannot infer an architecture from tensor names.
 The Rust proposal variants `RecurrentHead` and `MaskedBlock` describe how
 a proposal is produced. Model-specific exporters in Mobius supply the
-bindings. Existing package discriminators `mtp` and `dflash_flat_block`
-and extension identities remain stable. Consumers that index generated
-schema definitions by name should use `MaskedBlock*` in place of `DFlash*`
+bindings. Use `kind: recurrent_head` and `kind: masked_block`. The latter uses
+`onnx-genai.masked-block` versions 1 and 2. Retired proposal names are rejected.
+Consumers that index generated schema definitions by name should use `MaskedBlock*` in place of `DFlash*`
 and `MaskedBlockLayout` in place of `DFlashBlockLayout`.
 
 ### Explicit execution during migration
@@ -239,7 +238,7 @@ Mobius resolves GGUF target and draft compatibility, graph inputs, hidden
 width, layer order, vocabulary mapping and weight aliases. Engine admits
 the source files and owns sessions, memory limits, verification, rollback
 and token generation. The metadata crate only describes portable contracts.
-Old wire discriminators remain readable.
+Regenerate packages that used earlier proposal discriminators.
 
 ### Serving validation
 

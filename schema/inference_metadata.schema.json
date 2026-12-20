@@ -5174,7 +5174,7 @@
               "uniqueItems": true
             },
             "kind": {
-              "const": "dflash_flat_block",
+              "const": "masked_block",
               "type": "string"
             },
             "outputs": {
@@ -5309,7 +5309,7 @@
               "description": "Optional independent lifetime for the head's kernel execution state.\nOmission follows `state`: proposal-local kernels reset on every\noutcome; accepted-prefix kernels require accepted-prefix alignment."
             },
             "kind": {
-              "const": "mtp",
+              "const": "recurrent_head",
               "type": "string"
             },
             "state": {

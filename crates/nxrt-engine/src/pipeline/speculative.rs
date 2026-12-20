@@ -1391,7 +1391,7 @@ impl<'a> DFlashPlan<'a> {
         } = &contract.proposal_execution
         else {
             anyhow::bail!(
-                "speculative.proposal_execution is not dflash_flat_block; candidate-tree, \
+                "speculative.proposal_execution is not masked_block; candidate-tree, \
                  chained, and generic block contracts are independent proposal forms"
             );
         };

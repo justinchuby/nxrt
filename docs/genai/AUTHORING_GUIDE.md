@@ -303,8 +303,8 @@ model-family heuristics. Supported `proposal_execution` shapes:
 | --- | --- |
 | `block` | Independent draft model or self-speculative parallel block |
 | `chained` | Autoregressive drafter / EAGLE-3 (with `recurrent` or `folded_carry_output` + `token_embedding`) |
-| `mtp` | Multi-Token Prediction heads (`bsh` / `bshc`, `weights`, `ProposalLocal` / `AcceptedPrefix` state) |
-| `dflash_flat_block` | DFlash parallel block diffusion drafter (`version: "1"` / `"2"`) |
+| `recurrent_head` | Multi-Token Prediction heads (`bsh` / `bshc`, `weights`, `ProposalLocal` / `AcceptedPrefix` state) |
+| `masked_block` | Parallel masked proposals such as DFlash. Native executes version `"1"` and rejects version `"2"` at admission. |
 | `candidate_tree` | Branching tree speculation (Medusa / EAGLE-2 / Sequoia via parent pointers or ancestor mask) |
 
 Always list every state cell that must roll back together in `rollback_state`

@@ -598,7 +598,7 @@ speculative:
   proposer: proposer_component
   target: target_component
   proposal_execution:
-    kind: dflash_flat_block
+    kind: masked_block
     version: "{version}"
     conditioning:
       sources:
